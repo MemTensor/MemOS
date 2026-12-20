@@ -13,7 +13,7 @@ async function fixture(t: TestContext) {
   const store = new Store(':memory:');
   t.after(async () => { store.close(); await rm(home, { recursive: true, force: true }); });
   store.bindProject('project', root, 'test-space', 'http://localhost', 'doubao-work');
-  const startedAt = Date.now() + 5;
+  const startedAt = Date.now() + 2000;
   const first = { sessionId: '100', answerId: '201', questionId: '200', root, startedAt };
   const second = { ...first, questionId: '300', answerId: '301', startedAt: startedAt + 5000 };
   const system = join(doubaoSessionsPath(home), first.sessionId, 'agents', 'm_test', 'system');
@@ -94,4 +94,51 @@ test('recovers a correlated final from a compacted Snappy SSTable and compressed
     ext: { finish_reason_chat: 'succeed:completion' }, content_blocks_v2: [{ is_finish: true, content: { text_block: { text: 'compacted final' } } }] }));
   assert.equal(await captureDoubaoTurn(store, first, home), 'complete');
   assert.equal(store.batches()[0]!.messages.at(-1)!.content, 'compacted final');
+});
+
+test('desktop send time identifies one delayed heading and preserves the original message clocks', async t => {
+  const {home,store,first,second,save}=await fixture(t);
+  await save([call,result,{role:'assistant',content:'A'},boundary,{role:'assistant',content:'B'}]);
+  const delayed={...first,startedAt:first.startedAt-1425,endedAt:first.startedAt+1300};
+  assert.equal(await captureDoubaoTurn(store,delayed,home),'complete');
+  assert.equal(await captureDoubaoTurn(store,delayed,home),'complete');
+  const messages=store.batches()[0]!.messages;
+  assert.deepEqual(messages.map(m=>m.content),['first request','','private skill body','A']);
+  assert.deepEqual(messages.map(m=>m.chat_time),[new Date(delayed.startedAt).toISOString(),undefined,undefined,new Date(delayed.endedAt).toISOString()]);
+  assert.equal(await captureDoubaoTurn(store,{...second,startedAt:second.startedAt-1200,endedAt:second.startedAt+800},home),'complete');
+  assert.equal(store.batches().length,2);
+  assert.equal(store.batches()[1]!.messages.at(-1)?.content,'B');
+});
+
+test('ambiguous or stale headings and incomplete tool pairs cannot move replies between turns', async t => {
+  const {home,store,first,second,save}=await fixture(t);
+  const start=first.startedAt-1200;
+  await save([{role:'assistant',content:'A'},boundary,{role:'assistant',content:'B'}]);
+  for(const endedAt of [start+900,second.startedAt+500])
+    assert.equal(await captureDoubaoTurn(store,{...first,startedAt:start,endedAt},home),'pending');
+  await save([call,boundary]);
+  assert.equal(await captureDoubaoTurn(store,{...first,startedAt:start,endedAt:first.startedAt+500},home),'pending');
+});
+
+test('2.41 task snapshot can complete a missing journal final after task eviction, never after explicit deletion',async t=>{
+  const {home,store,first,save}=await fixture(t);
+  const dir=doubaoChatCachePath(home), key=Buffer.from([0,1,1,1,3,1]);
+  await mkdir(dir,{recursive:true});
+  await save([call,result,boundary]);
+  const task=(status:number,reply_id=first.questionId)=>({state:{mainTaskDataMap:{task:{
+    sentMessages:{[first.questionId]:{extra:{message_id:first.questionId,conversation_id:first.sessionId}}},
+    receivedMessages:{[first.answerId]:{extra:{conversation_id:first.sessionId,message_id:first.answerId,reply_id,status,
+      content_blocks_v2:[{is_finish:true,content:{text_block:{text:'recovered'}}}]}}}
+  }}}});
+  const turn={...first,endedAt:first.startedAt+2500};
+  const read=async (a:unknown,b:unknown)=>{
+    await writeFile(join(dir,'000001.log'),Buffer.concat([cacheWrite(key,a),cacheWrite(key,b,2n)]));
+    return captureDoubaoTurn(store,turn,home);
+  };
+  const empty={state:{mainTaskDataMap:{}}};
+  assert.equal(await read(task(4),undefined),'pending');
+  assert.equal(await read(task(3),empty),'pending');
+  assert.equal(await read(task(4,'wrong'),empty),'pending');
+  assert.equal(await read(task(4),empty),'complete');
+  assert.equal(store.batches()[0]?.messages.at(-1)?.content,'recovered');
 });

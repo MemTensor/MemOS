@@ -1,3 +1,4 @@
+import { independentCalls, type UploadBudget } from '../cloud/upload-capacity.ts';
 import { filterBindRecords } from '../adapters/_shared/bind-records.ts';
 import { createHash } from 'node:crypto';
 import { uploadMessages } from '../adapters/_shared/message-content.ts';
@@ -53,6 +54,12 @@ export function filterUploadTraces<T extends Trace>(rows: T[], agentType = ''): 
     }
     const replacements = new Map<number, Message>();
     for (let index = 0; index < rows.length; index++) for (const call of calls(messages[index]!)) {
+        // A file read of an oversized recall is injected context, just like its inline preview.
+        const readsFile = /(?:^|[.:/])(?:read(?:_?file)?|view(?:_?file)?|cat|exec(?:_command)?|bash|shell|terminal|run_command|run_terminal_command|execute_command)$/i.test(call.name);
+        if (readsFile && /[/\\]recall-files[/\\]+memos-recall-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.txt\b/.test(typeof call.args === 'string' ? call.args : JSON.stringify(call.args))) {
+            omitted.add(key(rows[index]!, call.id));
+            continue;
+        }
         if (!/(?:^|[.:/])exec$/.test(call.name) || omitted.has(key(rows[index]!, call.id))) continue;
         const end = results.get(key(rows[index]!, call.id));
         if (end === undefined || end <= index) continue;
@@ -113,5 +120,32 @@ export function filterUploadTraces<T extends Trace>(rows: T[], agentType = ''): 
         const identified = id ? { ...normalized, id } : normalized;
         const projected = uploadMessages(identified).map(message => ({ ...row, message }));
         return dshCalls ? dshCalls.filter(projected) : projected;
+    });
+}
+
+
+/** Apply the budget to the wire projection only. Match results in the original turn scope. */
+export function projectUploadCalls<T extends Trace>(rows: T[], { limit, tokens }: UploadBudget, skipped: (row: T) => void): T[] {
+    const omitted = new Set<string>();
+    const projected = rows.flatMap(row => {
+        const message = row.message as Message;
+        if (!message.tool_calls?.length || tokens([message]) <= limit) return [row];
+        const parts = independentCalls(message).filter(part => {
+            const call = part.tool_calls?.[0];
+            if (!call || tokens([part]) <= limit) return true;
+            if (object(call).id) omitted.add(key(row, String(object(call).id)));
+            skipped(row);
+            return false;
+        });
+        const kept = parts.flatMap(part => part.tool_calls ?? []);
+        if (kept.length && kept.length < message.tool_calls.length) {
+            const remaining = { ...message, tool_calls: kept };
+            if (tokens([remaining]) <= limit) return [{ ...row, message: remaining }];
+        }
+        return parts.map(message => ({ ...row, message }));
+    });
+    return projected.filter(row => {
+        const id = (row.message as Message).tool_call_id;
+        return !id || !omitted.has(key(row, String(id)));
     });
 }

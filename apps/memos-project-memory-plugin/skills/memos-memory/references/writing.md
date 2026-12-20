@@ -16,7 +16,7 @@ A request to update something does not establish that the old record is identifi
 - Proactively retain useful experience, explicit user preferences, confirmed project progress, important decisions, effective constraints, verified results, and reusable lessons from failures discovered during task work. Use your judgment without waiting for another question or a separate request to remember.
 - Save concise records with applicable conditions and necessary evidence. Avoid unverified claims, duplicate material, unrelated uploads, sensitive credentials, and information the user explicitly excludes from retention.
 - The plugin handles automatic conversation archiving; do not upload another copy of an entire turn.
-- `memos add` optionally accepts `--space-id`. Without it, write to all Spaces bound to the current Agent and project, or personal memory if unbound. With it, write only to that bound Space.
+- `memos add` optionally accepts `--space-id`. Without it, write to all Spaces bound to the current Agent and project, or personal memory for an ordinary unbound project. A session that lost its last Space through revocation cannot write to personal memory or a replacement Space. Start a new session after access is restored. With it, write only to that bound Space.
 - `correct` uses the same destination selection. Its original memory ID is a reference inside a correction message and does not determine the destination Space automatically; check the intended scope.
 
 ## Material and confirmed conclusions

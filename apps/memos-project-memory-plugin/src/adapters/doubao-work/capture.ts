@@ -11,18 +11,26 @@ import type { DoubaoTurn } from './host.ts';
 export const doubaoSessionsPath = (home = homedir()) =>
   join(home, 'Library/Application Support/DoubaoWork/Default/.doubaowork/agent_mode/workspace/.sessions');
 
-function turnRows(assignment: string, trajectory: string, startedAt: number): Message[] | undefined {
+function turnRows(assignment: string, trajectory: string, startedAt: number, endedAt?: number): Message[] | undefined {
   const headings = [...assignment.matchAll(/^## \[(\d{4}-\d\d-\d\dT[^\]\r\n]+)\] 需求\r?\n/gm)];
   const requests = headings.map((h, i) => ({
     time: Date.parse(h[1]), text: assignment.slice(h.index + h[0].length, headings[i + 1]?.index).trim(),
   }));
-  const index = requests.findIndex(request => request.time === startedAt);
-  if (index < 0 || requests.some((r, i) => !r.text || !Number.isFinite(r.time) || i > 0 && r.time <= requests[i - 1].time)) return;
   // Only complete, newline-committed records establish a turn boundary.
-  if (!trajectory.endsWith('\n')) return;
-  const lines = trajectory.trimEnd().split('\n').map(line => sourceRow(object(JSON.parse(line))));
+  if (trajectory && !trajectory.endsWith('\n')) return;
+  const lines = trajectory ? trajectory.trimEnd().split('\n').map(line => sourceRow(object(JSON.parse(line)))) : [];
+  if (requests.some((r,i) => !r.text || !Number.isFinite(r.time) || i > 0 && r.time <= requests[i-1].time)) return;
+  // Legacy started_at_ms is the heading time. New send timestamps precede
+  // assignment creation. Only a single heading inside a completed turn is safe.
+  let index = requests.findIndex(r => r.time === startedAt);
+  if (index < 0) {
+    if (endedAt === undefined) return;
+    index = requests.findIndex(r => r.time > startedAt && r.time <= endedAt);
+    if (index < 0 || requests[index+1]?.time <= endedAt) return;
+  }
+  const prompt = requests[index].text;
   let group = 0;
-  const selected: Message[] = [{ role: 'user', content: requests[index].text }];
+  const selected: Message[] = [{ role: 'user', content: prompt }];
   for (const [ordinal, row] of lines.entries()) {
     if (row.role === 'user') {
       const text = typeof row.content === 'string' ? row.content.trim() : undefined;
@@ -49,7 +57,7 @@ function turnRows(assignment: string, trajectory: string, startedAt: number): Me
     if (row.role === 'assistant' && typeof row.reasoning_content === 'string') message.reasoning_content = row.reasoning_content;
     selected.push(messageMetadata(message, row));
   }
-  return group >= index && selected.length > 1 ? selected : undefined;
+  return group >= index ? selected : undefined;
 }
 
 function pairedTools(rows: Message[]): boolean {
@@ -90,17 +98,15 @@ export async function readDoubaoTurn(turn: DoubaoTurn & { endedAt?: number }, ho
       if (selected) return;
       const trajectory = join(system, 'trajectory.jsonl');
       if (await realpath(trajectory) !== trajectory) return;
-      selected = turnRows(assignment, await readFile(trajectory, 'utf8'), turn.startedAt);
+      selected = turnRows(assignment, await readFile(trajectory, 'utf8'), turn.startedAt, turn.endedAt);
       if (!selected || !pairedTools(selected)) return;
     }
     if (!selected) return;
     const last = selected.at(-1)!;
-    const cached = await cachedDoubaoReply(doubaoChatCachePath(home), turn);
-    if (cached === null) return;
-    if (last.role === 'assistant' && String(last.content).trim() && !last.tool_calls?.length) {
-      if (cached !== undefined && cached !== last.content) return;
-    } else {
-      if (last.role !== 'tool' || !cached) return;
+    if (last.role !== 'assistant' || !String(last.content).trim() || last.tool_calls?.length) {
+      if (last.role !== 'tool' && last.role !== 'user') return;
+      const cached = await cachedDoubaoReply(doubaoChatCachePath(home), turn);
+      if (!cached) return;
       selected.push({ role: 'assistant', content: cached });
     }
     selected[0].id = turn.questionId;

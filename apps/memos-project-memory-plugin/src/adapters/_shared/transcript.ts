@@ -1,4 +1,7 @@
-import { readFile } from 'node:fs/promises';
+import { stat } from 'node:fs/promises';
+import { createReadStream } from 'node:fs';
+import { createZstdDecompress } from 'node:zlib';
+import { StringDecoder } from 'node:string_decoder';
 import { createHash } from 'node:crypto';
 import type { Message, TraceInput } from '../types.ts';
 
@@ -114,27 +117,60 @@ export function asMessage(raw: unknown): Message | undefined {
   return undefined;
 }
 
-/** Raw rows are retained, including unknown metadata. Snapshot rereads deduplicate by native IDs. */
-export async function readTranscript(path: string, sourceNamespace=path): Promise<TraceInput[]> {
-  const content = await readFile(path, 'utf8');
-  const lines = content.split('\n');
-  const rows: TraceInput[] = [];
+/** Decode concatenated Zstd frames without materializing the complete transcript. */
+export async function* transcriptLines(path: string): AsyncGenerator<string> {
+  const size = (await stat(path)).size, text = new StringDecoder('utf8');
+  let offset = 0, buffer = '';
+  while (offset < size) {
+    const file = createReadStream(path, {start: offset, end: size - 1});
+    const decoder = path.endsWith('.zstd') ? createZstdDecompress() : undefined;
+    const stream = decoder ? file.pipe(decoder) : file;
+    file.on('error', error => stream.destroy(error));
+    try {
+      for await (const bytes of stream) {
+        buffer += text.write(Buffer.from(bytes));
+        let end: number;
+        while ((end = buffer.indexOf('\n')) >= 0) {
+          const line = buffer.slice(0, end); buffer = buffer.slice(end + 1);
+          yield line;
+        }
+      }
+      const consumed = decoder ? decoder.bytesWritten : size - offset;
+      if (!consumed) throw new Error('Compressed transcript made no progress');
+      offset += consumed;
+    } finally { file.destroy(); stream.destroy(); }
+  }
+  yield buffer + text.end();
+}
+
+/** Preserve the existing IDs and duplicate handling while consuming JSONL progressively. */
+export async function* transcriptRows(lines: AsyncIterable<string>, sourceNamespace: string): AsyncGenerator<TraceInput> {
   const duplicates = new Map<string, number>();
-  for (const [index, line] of lines.entries()) {
-    if (!line.trim()) continue;
+  const parse = (line: string, last: boolean): TraceInput | undefined => {
+    if (!line.trim()) return;
     let raw: unknown;
     try { raw = sourceRow(object(JSON.parse(line))); } catch {
-      // A concurrent writer may not have completed the final JSONL record yet.
-      if (index === lines.length - 1) break;
-      raw = { type:'unparsed', text:line };
+      if (last) return; // A concurrent writer may not have completed the final JSONL record.
+      raw = {type:'unparsed', text:line};
     }
-    const item=object(raw); const msg=object(item.message); const payload=object(item.payload);
+    const item=object(raw), msg=object(item.message), payload=object(item.payload);
     const identity=textField(item,'uuid','id','message_id','messageId') ?? textField(msg,'id') ?? textField(payload,'id','call_id');
     const signature=createHash('sha256').update(line).digest('hex');
     const occurrence=(duplicates.get(identity ?? signature) ?? 0)+1;duplicates.set(identity ?? signature,occurrence);
-    // Retain versions of growing/rewritten records; never collapse identical separate source occurrences.
     const sourceId=identity ? `${sourceNamespace}:${identity}:${signature}` : `${sourceNamespace}:record:${signature}:${occurrence}`;
-    rows.push({sourceId,raw,message:asMessage(raw),nativeTurnId:textField(item,'turn_id','prompt_id','promptId','generation_id','turnId') ?? (typeof item.turnId==='number'?String(item.turnId):undefined) ?? textField(payload,'turn_id')});
+    return {sourceId,raw,message:asMessage(raw),nativeTurnId:textField(item,'turn_id','prompt_id','promptId','generation_id','turnId') ?? (typeof item.turnId==='number'?String(item.turnId):undefined) ?? textField(payload,'turn_id')};
+  };
+  let pending: string | undefined;
+  for await (const line of lines) {
+    if (pending !== undefined) { const row=parse(pending,false); if(row) yield row; }
+    pending=line;
   }
+  if (pending !== undefined) { const row=parse(pending,true); if(row) yield row; }
+}
+
+/** Raw rows are retained, including unknown metadata. Snapshot rereads deduplicate by native IDs. */
+export async function readTranscript(path: string, sourceNamespace=path): Promise<TraceInput[]> {
+  const rows: TraceInput[] = [];
+  for await (const row of transcriptRows(transcriptLines(path),sourceNamespace)) rows.push(row);
   return rows;
 }

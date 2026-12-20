@@ -6,11 +6,11 @@ import test from 'node:test';
 import { codexShellCommand, codexShellHook } from '../../src/adapters/codex-cli/shell.ts';
 import { commandName, help } from '../../src/cli/personal.ts';
 import type { Request } from '../../src/cli/run.ts';
-import { CodexShellCalls } from '../../src/server/codex-shell-calls.ts';
+import { ShellCalls } from '../../src/server/shell-calls.ts';
 
 function fixture() {
   const active = new Map<string, string>();
-  const calls = new CodexShellCalls(async ({nativeSessionId, nativeTurnId, context}) => {
+  const calls = new ShellCalls(async ({nativeSessionId, nativeTurnId, context}) => {
     const turn = active.get(String(nativeSessionId));
     const token = `private-${nativeSessionId}-${turn}`;
     return {context: turn && turn === nativeTurnId && (context === undefined || context === token) ? token : ''};

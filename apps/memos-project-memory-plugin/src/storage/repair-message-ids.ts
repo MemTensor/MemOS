@@ -17,7 +17,7 @@ export type MessageIdRepairReport = {
 const rejected = (error: unknown) => typeof error === 'string' && /\b409\b/.test(error)
     && /message IDs must be unique in a request|MESSAGE_ID_CONFLICT/.test(error);
 const body = ({ id: _id, ...message }: Message) => message;
-const blocked = '重复消息 ID 已修复；原请求被 HTTP 409 拒绝，保留发送次数与来源，请显式补传';
+const blocked = '重复消息 ID 已修复；原请求被 HTTP 409 拒绝，保留发送次数与来源，上传保持停止';
 
 /** Offline maintenance only: never sends, resets attempts, or edits accepted/uncertain evidence. */
 export function repairRejectedMessageIds(db: DatabaseSync, options: { apply?: boolean; batchId?: string } = {}): MessageIdRepairReport {

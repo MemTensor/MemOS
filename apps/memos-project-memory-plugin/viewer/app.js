@@ -10,15 +10,89 @@ const memoryTypes = { decision: t("决策"), experience: t("经验"), timeline: 
 const memoryFilters = { options: {agents: [], projects: []}, agent: '', project: '', time: 'all', from: '', to: '' };
 const shanghaiDay = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai' });
 let memoryListRequest = 0, memoryDetailRequest = 0, memoryTrigger;
-let projectOptions = [], projectLoad = 0, projectPoll;
+let projectOptions = [], projectLoad = 0;
 const projectCache = new Map(), projectSelections = new Map(), projectRequests = new Map();
 let projectAgent = '';
+const bindingFilters = { agent: '', path: '' };
+const bindingPageSize = 10;
+let bindingPage = 1;
 let projectSpaceMode = 'create', projectSaving = false, pendingProjectBinding;
 let customProjectDomain = '', projectDomainSelection = '';
 let selectedProject, sessionRequest = 0;
 const traceProjectMemory = new Map();
 let traceTime = 'all', traceDates = { from: '', to: '' };
 let serviceError = '';
+let reconnectTimer, reconnectAttempt = 0, disconnected = false;
+function queueReconnect() {
+  disconnected = true;
+  if (reconnectTimer || !globalThis.setTimeout) return;
+  const delay = Math.min(1000 * 2 ** Math.min(reconnectAttempt++, 5), 30000);
+  reconnectTimer = setTimeout(async () => {
+    reconnectTimer = undefined;
+    try { await reload(); disconnected = false; reconnectAttempt = 0; }
+    catch (error) { connectionError(error); }
+  }, delay);
+}
+function connectionError(error) {
+  setText($('#connection'), serviceError ? t("后台服务需更新") : t("本地服务连接失败"));
+  $('#connection').className = 'badge error'; notify(errorText(error.message), true);
+  if (!serviceError) queueReconnect();
+}
+let accessRevision, accessPid, accessCheckedAt;
+function clearSpaceViews(keepTopic = false) {
+  memoryListRequest++; projectLoad++;
+  projectCache.clear(); projectRequests.clear(); projectOptions = [];
+  state.bindings = [];
+  for (const dialog of document.querySelectorAll('.space-drawer[open]')) dialog.close();
+  clear('#project-list');
+  clear('#binding-pages');
+  memory.topics = null;
+  if (!keepTopic) {
+    memoryDetailRequest++;
+    if ($('#memory-dialog').open) $('#memory-dialog').close();
+    Object.assign(memory, { topic: null, entries: null, pages: {} });
+    for (const selector of ['#memory-summary', '#memory-context', '#memory-entry-title', '#memory-topic-id',
+        '#memory-entries', '#memory-entry-pages']) clear(selector);
+  }
+  memoryFilters.agent = ''; memoryFilters.project = '';
+  memoryFilters.options = { agents: [], projects: [] };
+  renderMemoryFilters();
+  renderMemoryTable(t("正在读取…"));
+}
+async function acceptSpaceAccess(health) {
+  const next = health.spaceAccessRevision, prior = accessRevision, pid = accessPid;
+  if (next === undefined || (health.pid === pid && next < prior)) return false;
+  const changed = prior !== undefined && (pid !== health.pid || prior !== next);
+  let keepTopic = false;
+  const topic = memory.topic;
+  if (changed && pid === health.pid && topic?.space_id && $('#memory-dialog').open) {
+    const query = new URLSearchParams({ space_id: topic.space_id, since: prior });
+    const result = await api('/api/memories/access?' + query).catch(() => null);
+    if (prior !== accessRevision || pid !== accessPid) return false;
+    keepTopic = result?.current === true && topic === memory.topic;
+  }
+  accessRevision = next;
+  accessPid = health.pid;
+  accessCheckedAt = health.spaceAccessCheckedAt;
+  if (changed) clearSpaceViews(keepTopic);
+  return changed;
+}
+async function refreshSpaceAccess() {
+  await api('/api/memories/spaces');
+  return acceptSpaceAccess(await api('/api/health'));
+}
+async function monitorConnection() {
+  try {
+    const health = await api('/api/health');
+    if (health.state && health.state !== 'ready') throw new Error('Local service is upgrading');
+    const changed = await acceptSpaceAccess(health);
+    if (disconnected || changed) {
+      await reload(); disconnected = false; reconnectAttempt = 0;
+      if (changed) notify(t("Space 访问权限或云连接已变更，已更新本地绑定。"));
+    }
+  } catch (error) { connectionError(error); }
+  setTimeout(monitorConnection, 10000);
+}
 let overviewTab = 'summary', diagnosticPage = 1, diagnosticListRequest = 0, diagnosticRequest = 0;
 let selectedDiagnostic, diagnosticTrigger, settingsTrigger;
 const pageInfo = {
@@ -49,7 +123,11 @@ function pageNotifier() {
   };
 }
 async function api(path, body, method = 'POST') {
-  const response = await fetch(path, body === undefined ? {} : { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  let response;
+  try {
+    response = await fetch(path, { ...(body === undefined ? {} : { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }), signal: globalThis.AbortSignal?.timeout(10000) });
+  } catch (error) { queueReconnect(); throw error; }
+  if (response.status === 503) queueReconnect();
   const result = await response.json();
   if (!response.ok) {
     const error = new Error(result.error?.message ?? result.error ?? result.message ?? `请求失败：${response.status}`);
@@ -95,15 +173,15 @@ function renderPage() {
     if (selectedSession && $('#session-detail').dataset.loading === 'true') void openSession(selectedSession, tracePage);
     else renderSessions();
   }
-  if (pageName() === 'agents') return renderAgents();
+  if (pageName() === 'agents') return renderAgents({ backgroundAuthorization: true });
 }
 async function reload() {
   const name = pageName(), request = ++reloadRequest;
   if (noticePage !== name) clearNotices();
   if (name !== 'sessions') sessionRequest++;
-  memoryListRequest++; memoryDetailRequest++;
+  memoryListRequest++;
+  if (name !== 'memories') memoryDetailRequest++;
   if (name !== 'memories' && $('#memory-dialog').open) $('#memory-dialog').close();
-  if (projectPoll) { clearTimeout(projectPoll); projectPoll = undefined; }
   document.querySelectorAll('.page').forEach(node => { node.hidden = node.id !== name; });
   document.querySelectorAll('.nav').forEach(node => { node.classList.toggle('active', node.dataset.page === name); attr(node, 'aria-current', node.dataset.page === name ? 'page' : 'false'); });
   setText($('#page-title'), pageInfo[name]);
@@ -111,10 +189,13 @@ async function reload() {
   try {
     const health = await api('/api/health');
     if (request !== reloadRequest || name !== pageName()) return;
-    if (health.apiVersion !== 15) {
+    if (health.apiVersion !== 19 && !health.supportedApiVersions?.includes(19)) {
       serviceError = '后台服务版本已过期，请重新打开 Viewer 更新服务。';
       throw new Error(serviceError);
     }
+    if (health.state && health.state !== 'ready') throw new Error('Local service is upgrading');
+    await acceptSpaceAccess(health);
+    if (request !== reloadRequest || name !== pageName()) return;
     if (name === 'memories') return loadMemoryTopics(memory.topics?.current ?? 1, true);
     const [nextState, nextConfig, nextAdapters] = await Promise.all([
       name === 'projects' ? api('/api/bind').then(bindings => ({ bindings }))
@@ -219,7 +300,8 @@ async function loadMemoryEntries(page = memory.pages[memory.type] ?? 1) {
   const notice = $('#memory-detail-notice'); notice.hidden = true;
   renderMemoryEntries(t("正在读取…"));
   try {
-    const result = await memoryPage('entries', { topic_id: topicId(memory.topic), type: memory.type }, page);
+    const result = await memoryPage('entries', { topic_id: topicId(memory.topic), type: memory.type,
+      ...(memory.topic.space_id ? { space_id: memory.topic.space_id } : {}) }, page);
     if (!current()) return;
     memory.entries = result; memory.pages[memory.type] = result.current; renderMemoryEntries();
   } catch (error) {
@@ -401,7 +483,6 @@ function renderOverview() {
   }
   const storage = state.captureCapacity;
   let localStatus = t("运行正常");
-  if (storage?.status === 'warning') localStatus = t("本地数据库及 WAL 已达 2 GiB");
   if (storage?.status === 'stopped') localStatus = t("存储容量不足，已暂停新增采集");
   setText($('#local-status'), localStatus);
   const processingLabels = [];
@@ -434,6 +515,7 @@ function renderOverview() {
   if (overviewTab === 'diagnostics') return loadDiagnostics(diagnosticPage);
 }
 function renderProjects() {
+  setText($('#space-checked-at'), accessCheckedAt ? t("权限校验于 {0}", dateText(new Date(accessCheckedAt), true)) : '');
   const select = $('#project-form select[name="agentType"]'), selected = select.value;
   select.replaceChildren();
   const placeholder = el('option', t("选择 Agent")); placeholder.value = ''; select.append(placeholder);
@@ -443,71 +525,25 @@ function renderProjects() {
   const report = pageNotifier();
   const loading = loadProjectOptions().catch(error => report(errorText(error.message), true));
   renderBindings();
-  pollProjects();
   return loading;
 }
-function renderBindings() {
-  const list = clear('#project-list'), bindings = (state.bindings ?? []).filter(scope => scope.configured !== false && scope.spaceIds?.length);
+function renderBindings(page = bindingPage) {
+  const list = clear('#project-list'), agent = $('#binding-agent');
+  const available = (state.bindings ?? []).filter(scope => scope.configured !== false && scope.spaceIds?.length);
+  const agents = new Set(available.map(scope => scope.agentType).filter(Boolean));
+  setFilterOptions(agent, t("全部 Agent"), Array.from(agents, id => [id, agentName(id)]), agent.value);
+  const bindings = available.filter(scope =>
+    (!bindingFilters.agent || scope.agentType === bindingFilters.agent) &&
+    (!bindingFilters.path || scope.root?.toLowerCase().includes(bindingFilters.path)));
   setText($('#binding-count'), bindings.length);
-  if (bindings.length) list.append(projectBindingTable(bindings, adapters, openProjectSpaces,
-    (scope, trigger) => changeHistory(scope, trigger, false), (scope, trigger) => changeHistory(scope, trigger, true)));
-  else empty(list, t("暂无绑定关系"));
-}
-function pollProjects() {
-  if (projectPoll) clearTimeout(projectPoll);
-  projectPoll = undefined;
-  if (pageName() !== 'projects' || !(state.bindings ?? []).some(({history}) => history?.uploading
-    || ['pending', 'scanning'].includes(history?.status)
-    || history?.automatic?.some(job => job.phase === 'scan' || job.phase === 'upload'))) return;
-  projectPoll = setTimeout(async () => {
-    projectPoll = undefined;
-    const request = reloadRequest;
-    try {
-      const bindings = await api('/api/bind');
-      if (pageName() !== 'projects' || request !== reloadRequest) return;
-      state = { ...state, bindings }; renderBindings();
-    } catch (error) { if (pageName() === 'projects' && request === reloadRequest) notify(errorText(error.message), true); }
-    pollProjects();
-  }, 2000);
-}
-function confirmHistoryUpload(scope) {
-  const dialog = $('#history-upload-dialog');
-  setText($('#history-upload-project'), scope.name);
-  setText($('#history-upload-count'), t("{0} 条独立轨迹记录", scope.history.pending));
-  dialog.returnValue = '';
-  return new Promise(resolve => {
-    dialog.addEventListener('close', () => resolve(dialog.returnValue === 'upload'), { once: true });
-    dialog.showModal(); $('#history-upload-cancel').focus();
-  });
-}
-async function changeHistory(scope, trigger, scan) {
-  const report = pageNotifier();
-  await action(trigger, async () => {
-    if (!scan) {
-      const bindings = await api('/api/bind');
-      const current = bindings.find(item => item.id === scope.id);
-      if (!current?.spaceIds?.length) throw new Error('当前绑定已变化，请刷新后重试');
-      state = { ...state, bindings }; scope = current;
-      if (!scope.history?.canUpload || scope.history.uploading) { renderBindings(); return; }
-      const confirmCount = scope.history.historyUploadConfirmCount;
-      if (!Number.isSafeInteger(confirmCount) || confirmCount <= 0) throw new Error('请重新打开 Viewer 更新后台后再上传');
-      if (scope.history.pending > confirmCount && !await confirmHistoryUpload(scope)) { renderBindings(); return; }
-    }
-    setText(trigger, scan ? t("扫描中…") : t("上传中…"));
-    scope.history = { ...scope.history, ...(scan ? { status: 'scanning' } : { uploading: true, canUpload: false, uploadError: undefined }) };
-    pollProjects();
-    let failure;
-    try { await api(`/api/projects/${encodeURIComponent(scope.id)}/history${scan ? '/scan' : ''}`, {}); }
-    catch (error) { failure = error.message; }
-    try { state = { ...state, bindings: await api('/api/bind') }; }
-    catch (error) { failure ??= error.message; }
-    const current = state.bindings?.find(item => item.id === scope.id) ?? scope;
-    if (failure) current.history = { ...current.history, uploading: false,
-      ...(scan ? { status: 'failed', error: failure } : { uploadError: failure }) };
-    failure ??= scan ? current.history?.error : current.history?.uploadError;
-    report(failure ?? (scan ? t("历史会话扫描已执行。") : current.history?.uploading ? t("历史正在分批上传。") : t("历史上传已完成。")), !!failure);
-    if (pageName() === 'projects') renderBindings();
-    pollProjects();
+  const pages = Math.max(1, Math.ceil(bindings.length / bindingPageSize));
+  bindingPage = Math.min(page, pages);
+  const start = (bindingPage - 1) * bindingPageSize;
+  if (bindings.length) list.append(projectBindingTable(bindings.slice(start, start + bindingPageSize), adapters, openProjectSpaces));
+  else empty(list, available.length ? t("没有匹配的绑定关系") : t("暂无绑定关系"));
+  memoryPagination('#binding-pages', { current: bindingPage, pages }, next => {
+    renderBindings(next);
+    $('#binding-filters').scrollIntoView?.({ block: 'nearest' });
   });
 }
 function openProjectSpaces(project, trigger) {
@@ -559,7 +595,9 @@ function displayProjectOptions(agentType, projects) {
   const bindings = (state.bindings ?? []).filter(scope => scope.agentType === agentType);
   projectOptions = projects.map(project => {
     const binding = bindings.find(scope => scope.root === project.root);
-    return binding ? { ...project, name: agentType === 'doubao-work' ? project.name : binding.name, spaceIds: binding.spaceIds, bindingStatus: binding.spaceIds.length ? 'bound' : 'unbound' } : project;
+    if (!binding) return project;
+    const bindingStatus = binding.spaceIds.length ? 'bound' : binding.bindingStatus ?? project.bindingStatus ?? 'unbound';
+    return { ...project, name: agentType === 'doubao-work' ? project.name : binding.name, spaceIds: binding.spaceIds, bindingStatus };
   });
   const options = [el('option', !agentType ? t("先选择 Agent") : projects.length ? t("选择本地项目") : projectCache.has(agentType) ? t("未发现项目") : t("正在读取项目…"))];
   options[0].value = '';
@@ -587,8 +625,8 @@ async function loadProjectOptions(refresh = false) {
     let loading = projectRequests.get(agentType);
     if (!loading) {
       loading = api(`/api/projects?agentType=${encodeURIComponent(agentType)}${refresh ? '&refresh=1' : ''}`)
-        .then(projects => { projectCache.set(agentType, projects); return projects; })
-        .finally(() => projectRequests.delete(agentType));
+        .then(projects => { if (projectRequests.get(agentType) === loading) projectCache.set(agentType, projects); return projects; })
+        .finally(() => { if (projectRequests.get(agentType) === loading) projectRequests.delete(agentType); });
       projectRequests.set(agentType, loading);
     }
     const projects = await loading;
@@ -643,9 +681,12 @@ function openCustomDomain() {
   $('#domain-custom-name').focus();
   updateProjectSelection();
 }
+function projectSpaceBlocked(project) {
+  return ['creating', 'other-connection'].includes(project?.bindingStatus);
+}
 function updateProjectSelection() {
   const form = $('#project-form'), project = projectOptions.find(project => project.root === form.elements.root.value);
-  const blocked = project && ['creating', 'uncertain'].includes(project.bindingStatus);
+  const blocked = projectSpaceBlocked(project);
   const create = projectSpaceMode === 'create';
   form.elements.agentType.disabled = projectSaving;
   form.elements.root.disabled = projectSaving || !projectOptions.length;
@@ -661,8 +702,10 @@ function updateProjectSelection() {
   const value = create ? form.elements.spaceName.value : form.elements.spaceId.value;
   form.querySelector('button[type="submit"]').disabled = projectSaving || !project || !!blocked || !create && !value.trim() || create && $('#domain-custom-dialog').open;
   setText($('#project-submit-label'), projectSaving ? create ? t("正在创建…") : t("正在绑定…") : create ? t("新建并绑定") : t("绑定 Space"));
-  setText($('#project-space-help'), blocked ? t("空间创建结果尚待确认，暂不可绑定。") : '');
-  $('#project-space-help').hidden = !blocked;
+  const help = project?.bindingStatus === 'other-connection' ? t("该项目关联了其他云连接，请切回原连接管理绑定。")
+    : blocked ? t("云端正在创建 Space，请稍后重试。") : '';
+  setText($('#project-space-help'), help);
+  $('#project-space-help').hidden = !help;
   $('#project-directory').hidden = !project;
   setText($('#project-directory'), project?.root ?? '');
 }
@@ -800,7 +843,7 @@ async function openSession(id, pageNumber = 1) {
   const request = ++sessionRequest;
   const target = clear('#session-detail'); target.className = 'empty'; target.dataset.loading = 'true'; setText(target, t("正在读取轮次…"));
   try {
-    const detail = await api(`/api/sessions/${encodeURIComponent(id)}?page=${pageNumber}&size=10&unit=turn`);
+    const detail = await api(`/api/sessions/${encodeURIComponent(id)}?page=${pageNumber}&size=10&unit=turn&view=compact`);
     if (request !== sessionRequest || selectedSession !== id || tracePage !== pageNumber || pageName() !== 'sessions') return;
     renderSessionDetail(detail);
   } catch (error) {
@@ -900,21 +943,45 @@ async function changeAdapter(agent, operation, notice, skillDirectory) {
   catch (error) { if (current()) notifyAgent(t("{0} 接入{1}已完成，刷新失败：{2}", agent.name ?? agent.id, label, errorText(error.message)), true); }
 }
 
-async function renderAgents() {
-  const request = reloadRequest, available = await api('/api/adapters');
-  const codex = available.find(agent => agent.id === 'codex-cli' && agent.installed);
-  if (codex) {
-    try { codex.authorization = await api('/api/adapters/codex-cli/authorization'); }
-    catch { codex.authorization = { status: 'unknown' }; }
-  }
-  if (pageName() !== 'agents' || request !== reloadRequest) return;
+async function renderAgents({ backgroundAuthorization = false } = {}) {
+  const request = reloadRequest, available = await api('/api/adapters?defaultsOnly=1');
+  const current = () => pageName() === 'agents' && request === reloadRequest;
+  if (!current()) return;
   adapters = available;
   const list = clear('#agent-list');
+  let checkAuthorization;
   for (const agent of adapters) {
-    const authorization = agent.id === 'codex-cli' && agent.installed ? codexHookStatus(agent.authorization) : undefined;
-    const card = el('section', '', 'card'), heading = el('div', '', 'agent-title'); heading.append(el('h2', agent.name ?? agent.id), badge(authorization?.tone ?? (agent.installed ? 'installed' : 'unverified'), authorization?.label ?? (agent.installed ? t("已适配") : t("未适配")))); card.append(heading);
-    if (authorization) card.append(el('p', authorization.message, 'muted'));
-    info(card, [[t("宿主检测"), agent.detected ? t("已检测到") : t("未检测到")], [t("探测版本"), agent.version], [t("适配版本"), Array.isArray(agent.versions) ? joinText(agent.versions, ', ') : JSON.stringify(agent.versions ?? null)], [t("兼容核对"), agent.support === 'version-matched' ? t("版本匹配") : agent.support === 'not-detected' ? t("未检测到宿主") : t("待核实")]]);
+    const authorization = agent.id === 'codex-cli' && agent.installed;
+    const incompatible = agent.support === 'incompatible';
+    const card = el('section', '', 'card'), heading = el('div', '', 'agent-title');
+    const status = incompatible ? badge('blocked', agent.installed ? t("已安装") : t("不兼容"))
+      : authorization ? badge('unverified', t("正在检查授权…"))
+      : badge(agent.installed ? 'installed' : 'unverified', agent.installed ? t("已适配") : t("未适配"));
+    const name = el('h2', agent.name ?? agent.id);
+    heading.append(name, status); card.append(heading);
+    if (authorization) {
+      const message = el('p', '', 'muted');
+      attr(message, 'aria-live', 'polite');
+      card.append(message);
+      checkAuthorization = async () => {
+        const result = await api('/api/adapters/codex-cli/authorization').catch(() => ({ status: 'unknown' }));
+        if (!current() || adapters !== available) return;
+        agent.authorization = result;
+        const next = codexHookStatus(result);
+        heading.replaceChildren(name, badge(next.tone, next.label));
+        setText(message, next.message);
+        return agent;
+      };
+    }
+    const supported = agent.versionBefore ? t("早于 {0}", agent.versionBefore)
+      : Array.isArray(agent.versions) ? joinText(agent.versions, ', ') : JSON.stringify(agent.versions ?? null);
+    const compatibility = {
+      'version-matched': t("版本匹配"), 'range-matched': t("符合范围"),
+      'not-detected': t("未检测到宿主"), incompatible: t("不兼容"),
+    };
+    info(card, [[t("宿主检测"), agent.detected ? t("已检测到") : t("未检测到")], [t("探测版本"), agent.version],
+      [t("适配版本"), supported], [t("兼容核对"), compatibility[agent.support] ?? t("待核实")]]);
+    if (agent.id === 'cursor-cli' && incompatible) card.append(el('p', t("此版本请通过 Grok Build 接入。"), 'muted'));
     const usageNotes = agentUsageNotes(agent);
     if (usageNotes.length) {
       const notes = el('details', '', 'detail'), items = el('ul', '', 'agent-notes');
@@ -923,27 +990,39 @@ async function renderAgents() {
     }
     let skillDirectory;
     if (agent.id === 'qwenwork-cn' && !agent.installed) {
+      const advanced = el('details', '', 'detail');
+      advanced.append(el('summary', t("手动指定 Skill 目录（可选）")));
       const label = el('label', t("千问办公个人 Skill 目录"));
       skillDirectory = el('input'); skillDirectory.type = 'text'; skillDirectory.name = 'skillDirectory';
       attr(skillDirectory, 'aria-label', t("千问办公个人 Skill 目录"));
       attr(skillDirectory, 'placeholder', t("填写千问办公当前账号的目录绝对路径"));
       label.append(skillDirectory);
-      card.append(label, el('p', t("当前版本需手动指定一次宿主提供的路径；目录尚不存在也可安装，后续更新自动沿用。"), 'muted'));
+      advanced.append(label, el('p', t("默认自动识别。仅在无法识别隔离账号时填写，后续更新沿用安装目录。"), 'muted'));
+      card.append(advanced);
     }
     const controls = el('div', '', 'actions'), notice = el('div', '', 'notice');
     notice.hidden = true; attr(notice, 'role', 'status'); attr(notice, 'aria-live', 'polite');
     for (const [label, operation] of agent.installed ? [[t("更新接入配置"), 'repair'], [t("卸载 MemOS 接入"), 'uninstall']] : [[t("安装 MemOS 接入"), 'install']]) {
-      controls.append(button(label, () => changeAdapter(agent, operation, notice, skillDirectory?.value), operation === 'install' ? '' : 'secondary'));
+      const blocked = operation !== 'uninstall' && (incompatible || (agent.versionBefore && !agent.detected));
+      if (blocked) {
+        const control = el('button', label, 'unavailable');
+        control.type = 'button';
+        control.disabled = true;
+        controls.append(control);
+      } else {
+        controls.append(button(label, () => changeAdapter(agent, operation, notice, skillDirectory?.value?.trim() || undefined), operation === 'install' ? '' : 'secondary'));
+      }
     }
     if (authorization) controls.append(button(t("重新检查授权"), async () => {
       const generation = noticeGeneration;
-      await renderAgents();
-      const latest = adapters.find(item => item.id === 'codex-cli' && item.installed);
+      const latest = await renderAgents();
       if (latest && pageName() === 'agents' && generation === noticeGeneration) notifyAgent(agentActionMessage(latest, 'repair'));
     }));
     card.append(controls, notice); list.append(card);
   }
   if (!adapters.length) empty(list, t("未加载 Agent 配置"));
+  const pending = checkAuthorization?.();
+  if (!backgroundAuthorization) return pending;
 }
 let clearSavedKey = false, revealedSavedKey = null, keyVisibilityRequest = 0;
 function updateApiKeyVisibility(visible = false) {
@@ -954,16 +1033,19 @@ function updateApiKeyVisibility(visible = false) {
   attr(toggle, 'aria-pressed', String(visible));
   toggle.disabled = !key.value && (!config.keyConfigured || clearSavedKey);
 }
+function configuredBaseUrl() {
+  return (config.baseUrl ?? '').replace(/\/api\/openmem\/v1\/?$/, '');
+}
 function renderSettings() {
   const form = $('#config-form');
+  form.elements.baseUrl.value = configuredBaseUrl();
   form.elements.userId.value = config.userId ?? '';
-  form.elements.historyUploadConfirmCount.value = config.historyUploadConfirmCount ?? '';
   form.elements.historyLookbackUnit.value = config.historyLookback.unit;
   form.elements.historyLookbackCount.value = config.historyLookback.count;
   form.elements.historyLookbackCount.max = config.historyLimits[config.historyLookback.unit];
   form.elements.historyTurnLimit.value = config.historyTurnLimit;
   form.elements.historyTurnLimit.max = config.historyLimits.turns;
-  setText($('#history-upload-settings-hint'), t("新绑定的 Space 会自动上传所选范围内最近完成的对话，最多回溯 {0} 个月。", config.historyLimits.months));
+  setText($('#automatic-history-settings-hint'), t("新绑定的 Space 会自动上传所选范围内最近完成的对话，最多回溯 {0} 个月。", config.historyLimits.months));
   clearSavedKey = false;
   keyVisibilityRequest++; revealedSavedKey = null;
   form.elements.apiKey.value = '';
@@ -989,7 +1071,51 @@ function selectOverviewTab(name, load = true) {
   if (name !== 'diagnostics') diagnosticListRequest++;
   if (load && name === 'diagnostics') return loadDiagnostics(1);
 }
+let reviewPage = 1, reviewRequest = 0;
+async function loadReviews(page = reviewPage) {
+  const request = ++reviewRequest, panel = $('#upload-reviews');
+  if (!panel) return;
+  try {
+    const result = await api('/api/upload-reviews?page=' + page);
+    if (request !== reviewRequest || overviewTab !== 'diagnostics') return;
+    reviewPage = result.page;
+    panel.hidden = !result.total;
+    const target = clear('#review-items');
+    setText($('#review-total'), t("共 {0} 个批次", result.total));
+    for (const item of result.items) {
+      const details = el('details'), summary = el('summary'), actions = el('div', '', 'actions');
+      summary.append(el('strong', agentName(item.agentType)), el('span', joinText([item.spaceId, formatDate(item.enqueuedAt), t("{0} 条消息，约 {1} tokens", item.messageCount, item.tokens)])));
+      details.append(summary);
+      info(details, [[t("会话 ID"), item.sessionId], ['Space ID', item.spaceId], [t("批次 ID"), item.batchId], [t("错误原因"), errorText(item.error)]]);
+      const refs = el('details');
+      refs.append(el('summary', t("查看消息 ID 和原始时间")));
+      for (const ref of item.references) refs.append(el('p', [ref.role, ref.id, ref.chat_time].filter(Boolean).join(' · '), 'hint'));
+      details.append(refs);
+      const resolve = async decision => {
+        const prompt = decision === 'received' ? t("已核实该 Space 收到了整个批次？确认后将停止重传。")
+          : t("已核实该 Space 未收到该批次？将按当前容量重新拆批并排队，误判可能造成重复上传。");
+        if (!window.confirm(String(prompt) + '\n' + item.spaceId + ' / ' + item.batchId)) return;
+        const {queued} = await api('/api/upload-reviews', {batchId:item.batchId, spaceId:item.spaceId, connectionId:item.connectionId, decision});
+        notify(decision === 'received' ? t("已记录接收确认") : t("已重新排队 {0} 个批次", queued));
+        await loadReviews();
+      };
+      actions.append(button(t("确认已接收"), () => resolve('received')), button(t("确认未接收，重新拆批"), () => resolve('retry')),
+        button(t("暂不处理"), () => { details.open = false; }, 'text-button'));
+      details.append(actions); target.append(details);
+    }
+    const pages = Math.ceil(result.total / result.size);
+    if (pages > 1) {
+      const bar = el('div', '', 'pagination'), prev = button(t("← 上一页"), () => loadReviews(reviewPage-1)), next = button(t("下一页 →"), () => loadReviews(reviewPage+1));
+      prev.disabled = reviewPage <= 1; next.disabled = reviewPage >= pages;
+      bar.append(prev, el('span', t("第 {0} / {1} 页", reviewPage, pages)), next); target.append(bar);
+    }
+  } catch (error) {
+    if (request !== reviewRequest) return;
+    panel.hidden = false; clear('#review-items'); setText($('#review-total'), errorText(error.message));
+  }
+}
 async function loadDiagnostics(page = 1) {
+  void loadReviews();
   const request = ++diagnosticListRequest, endpoint = $('#diagnostic-filter').value || '';
   setText($('#diagnostic-total'), t("正在读取…"));
   clear('#diagnostic-pagination');
@@ -1039,7 +1165,7 @@ async function openDiagnostic(id) {
 async function toggleUpload() {
   const report = pageNotifier();
   await api('/api/config', { paused: !config.paused }, 'PUT'); await reload();
-  report(config.paused ? t("上传已暂停。采集继续保留在本地。") : t("已恢复自动上传。暂停期间的轮次可在项目页手动上传。"));
+  report(config.paused ? t("上传已暂停。采集继续保留在本地。") : t("已恢复自动上传。暂停期间的轮次继续保留在本地。"));
 }
 
 window.addEventListener('hashchange', () => {
@@ -1096,22 +1222,51 @@ $('#memory-dialog').addEventListener('close', () => {
   if (pageName() === 'memories' && memoryTrigger?.isConnected) memoryTrigger.focus();
   memoryTrigger = null;
 });
-$('#refresh-memory-entries').addEventListener('click', event => action(event.currentTarget, () => loadMemoryEntries()));
+$('#refresh-memory-entries').addEventListener('click', event => action(event.currentTarget, async () => {
+  const topic = memory.topic;
+  try {
+    if (await refreshSpaceAccess()) {
+      await reload();
+      notify(t("Space 访问权限或云连接已变更，已更新本地绑定。"));
+    }
+    if (topic && topic === memory.topic) await loadMemoryEntries();
+  } catch (error) {
+    if (topic !== memory.topic) return;
+    setText($('#memory-detail-notice'), errorText(error.message)); $('#memory-detail-notice').hidden = false;
+  }
+}));
 $('#refresh').addEventListener('click', (event) => {
   if (event.currentTarget.disabled) return;
   return action(event.currentTarget, async () => {
     if (pageName() === 'memories') {
       setText($('#refresh-label'), t("刷新中…"));
-      try { await loadMemoryTopics(memory.topics?.current ?? 1, true); }
+      try {
+        const changed = await refreshSpaceAccess();
+        if (pageName() !== 'memories') return;
+        await loadMemoryTopics(memory.topics?.current ?? 1, true);
+        if (changed) notify(t("Space 访问权限或云连接已变更，已更新本地绑定。"));
+      }
       finally { setText($('#refresh-label'), t("刷新")); }
       return;
     }
+    const changed = pageName() === 'projects' && config.connectionConfigured && await refreshSpaceAccess();
     if (pageName() === 'projects') await loadProjectOptions(true);
     await reload();
+    if (changed) notify(t("Space 访问权限或云连接已变更，已更新本地绑定。"));
     if (pageName() === 'sessions' && selectedSession) await openSession(selectedSession, tracePage);
   });
 });
 $('#pause-overview').addEventListener('click', (event) => action(event.currentTarget, toggleUpload));
+$('#binding-filters').addEventListener('submit', event => {
+  event.preventDefault();
+  bindingFilters.agent = $('#binding-agent').value;
+  bindingFilters.path = $('#binding-path').value.trim().toLowerCase();
+  renderBindings(1);
+});
+$('#binding-filters').addEventListener('reset', () => {
+  bindingFilters.agent = bindingFilters.path = '';
+  renderBindings(1);
+});
 $('#project-form select[name="agentType"]').addEventListener('change', () => { const report = pageNotifier(); void loadProjectOptions().catch(error => report(errorText(error.message), true)); });
 $('#project-form select[name="root"]').addEventListener('change', () => {
   const form = $('#project-form'); form.elements.spaceId.value = ''; form.elements.spaceName.value = ''; resetProjectDomain(); updateProjectSelection();
@@ -1153,7 +1308,7 @@ $('#project-form').addEventListener('submit', async (event) => {
   const dialog = $('#space-create-dialog');
   if (projectSaving || dialog.open) return;
   const project = projectOptions.find(project => project.root === form.elements.root.value);
-  if (!project || !form.elements.agentType.value || ['creating', 'uncertain'].includes(project.bindingStatus)) return;
+  if (!project || !form.elements.agentType.value || projectSpaceBlocked(project)) return;
   const create = projectSpaceMode === 'create', value = (create ? form.elements.spaceName.value : form.elements.spaceId.value).trim();
   const domain = create ? projectDomain() : '';
   if (!create && !value || create && $('#domain-custom-dialog').open) return;
@@ -1206,21 +1361,18 @@ $('#config-form').addEventListener('submit', (event) => {
   return action(form.querySelector('button[type="submit"]'), async () => {
     try {
       const body = {
-        historyUploadConfirmCount: Number(form.elements.historyUploadConfirmCount.value),
         historyLookback: { count: Number(form.elements.historyLookbackCount.value), unit: form.elements.historyLookbackUnit.value },
         historyTurnLimit: Number(form.elements.historyTurnLimit.value),
       };
+      const baseUrl = form.elements.baseUrl.value.trim();
+      if (baseUrl !== configuredBaseUrl()) body.baseUrl = baseUrl;
       if (form.elements.apiKey.value && form.elements.apiKey.value !== revealedSavedKey || clearSavedKey) {
         body.apiKey = form.elements.apiKey.value;
         body.authMode = 'token';
       }
       config = await api('/api/config', body, 'PUT');
-      if (Object.hasOwn(body, 'apiKey')) {
-        memoryListRequest++; memoryDetailRequest++;
-        if ($('#memory-dialog').open) $('#memory-dialog').close();
-        memory.topics = null; memoryFilters.agent = ''; memoryFilters.project = '';
-        memoryFilters.options = { agents: [], projects: [] }; renderMemoryFilters();
-        if (pageName() === 'memories') renderMemoryTable(t("正在读取…"));
+      if (Object.hasOwn(body, 'apiKey') || Object.hasOwn(body, 'baseUrl')) {
+        clearSpaceViews();
       }
       renderSettings(); await reload(); setText($('#config-notice'), t("设置已保存。"));
     } catch (error) { setText($('#config-notice'), t("保存失败：{0}", errorText(error.message))); throw error; }
@@ -1298,4 +1450,5 @@ $('#export-diagnostics').addEventListener('click', event => action(event.current
   link.href = url; link.download = 'memos-project-memory-diagnostics.json'; link.click(); setTimeout(() => URL.revokeObjectURL(url), 1000);
 }));
 
-reload().catch((error) => { setText($('#connection'), serviceError ? t("后台服务需更新") : t("本地服务连接失败")); $('#connection').className = 'badge error'; notify(errorText(error.message), true); });
+reload().catch(connectionError);
+setTimeout(monitorConnection, 10000);

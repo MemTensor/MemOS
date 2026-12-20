@@ -4,11 +4,16 @@ import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import fs from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
-import { installAdapter, uninstallAdapter, updateInstalledAdapters } from '../../src/adapters/installer.ts';
+import { installAdapter, uninstallAdapter, deployAdapters } from '../../src/adapters/installer.ts';
+const originalPath = process.env.PATH;
 
 async function fixture(t: test.TestContext) {
   const home = await mkdtemp('/tmp/memos-codex-install-');
-  t.after(() => rm(home, { recursive: true, force: true }));
+  const bin = join(home, 'bin');
+  await mkdir(bin);
+  await writeFile(join(bin, 'codex'), '#!/bin/sh\nprintf "codex-cli 0.149.0\\n"\n', { mode: 0o755 });
+  process.env.PATH = bin;
+  t.after(async () => { process.env.PATH = originalPath; await rm(home, { recursive: true, force: true }); });
   await mkdir(join(home, '.codex'));
   return { home, cwd: home };
 }
@@ -22,8 +27,8 @@ test('Codex owns one stdio MCP config block alongside hooks and preserves unrela
   const first = await readFile(path, 'utf8');
   assert.ok(first.startsWith(original));
   assert.match(first, /\[mcp_servers\.memos\]/);
-  assert.match(first, /codex-cli\/mcp\.ts/);
-  assert.equal((await updateInstalledAdapters(options))[0]!.status, 'unchanged');
+  assert.match(first, /mcp\/server\.ts/);
+  assert.equal((await deployAdapters(options)).find(item => item.id === 'codex-cli')?.status, 'unchanged');
   assert.equal(await readFile(path, 'utf8'), first);
   await uninstallAdapter('codex-cli', options);
   assert.equal(await readFile(path, 'utf8'), original);
@@ -41,7 +46,7 @@ test('Codex rejects unowned or edited MCP registration before changing hooks or 
   await installAdapter('codex-cli', options);
   const edited = (await readFile(path, 'utf8')).replace(/command = .*\n/, 'command = "my-command"\n');
   await writeFile(path, edited);
-  assert.equal((await updateInstalledAdapters(options))[0]!.status, 'failed');
+  assert.equal((await deployAdapters(options)).find(item => item.id === 'codex-cli')?.status, 'failed');
   await assert.rejects(uninstallAdapter('codex-cli', options), /MCP/);
   assert.equal(await readFile(path, 'utf8'), edited);
   assert.ok(await readFile(join(options.home, '.codex/hooks.json')));
@@ -126,7 +131,7 @@ test('Codex transactional uninstall preserves Skill files referenced by another 
   await assert.rejects(readFile(manifestPath), { code: 'ENOENT' });
 });
 
-test('Codex CLI-only installation and repair preserve the existing MCP configuration', async t => {
+test('explicit CLI-only repair preserves foreign MCP while default deployment reports the conflict', async t => {
   const options = await fixture(t);
   const config = join(options.home, '.codex/config.toml');
   const original = '[mcp_servers.memos]\ncommand = "existing-user-server"\n';
@@ -134,7 +139,19 @@ test('Codex CLI-only installation and repair preserve the existing MCP configura
   await installAdapter('codex-cli', {...options, codexShellOnly:true});
   const hooks = JSON.parse(await readFile(join(options.home, '.codex/hooks.json'), 'utf8'));
   assert.ok(hooks.hooks.PreToolUse.some((entry: {matcher: string}) => entry.matcher === 'Bash'));
-  assert.equal((await updateInstalledAdapters(options))[0]?.status, 'unchanged');
+  await installAdapter('codex-cli', options);
+  assert.equal((await deployAdapters(options)).find(item => item.id === 'codex-cli')?.status, 'failed');
   await uninstallAdapter('codex-cli', options);
   assert.equal(await readFile(config, 'utf8'), original);
+});
+
+test('default deployment upgrades a Codex CLI-only record to include MCP', async t => {
+  const options = await fixture(t);
+  await installAdapter('codex-cli', { ...options, codexShellOnly: true });
+  const results = await deployAdapters(options);
+  assert.equal(results.find(item => item.id === 'codex-cli')?.status, 'updated');
+  const manifest = JSON.parse(await readFile(join(options.home, '.memos-project-memory/adapters/codex-cli.json'), 'utf8'));
+  assert.equal(manifest.codexShellOnly, undefined);
+  assert.equal(manifest.mcp.status, 'configured');
+  assert.match(await readFile(join(options.home, '.codex/config.toml'), 'utf8'), /\[mcp_servers\.memos\]/);
 });

@@ -39,7 +39,7 @@ test('admin and account-space HTTP requests enforce their private execution head
     const f = await fixture(t), old = await f.open('old');
     await f.open('new');
     let personalCalls = 0;
-    t.mock.method(f.service.personal, 'execute', async () => { personalCalls++; return { ok: true, status: 'OK', data: { spaces: [] }, error: null }; });
+    t.mock.method(f.service.personal, 'execute', async () => { personalCalls++; return { ok: true, status: 'OK', data: { code: 0, data: [] }, error: null }; });
     const command = { command: 'config set', input: { key: 'defaults.agent_id', value: 'must-not-write' } };
     assert.equal((await f.post('/api/admin', command, old.token)).status, 'CONTEXT_MISSING');
     assert.notEqual(f.service.config.value.personalDefaults?.agent_id, 'must-not-write');
@@ -65,11 +65,12 @@ test('account-space results arriving after the originating turn changes are disc
     let calls = 0;
     t.mock.method(f.service.personal, 'execute', async () => {
         calls++; await f.open('new');
-        return { ok: true, status: 'OK', data: { spaces: [{ id: 'late-result' }] }, error: null };
+        return { ok: true, status: 'OK', data: { code: 0, data: { list: [{ space_id: 'late-result', space_name: 'Expired' }] } }, error: null };
     });
     const result = await f.post('/api/spaces/list', { scope: 'account' }, old.token);
     assert.equal(result.status, 'CONTEXT_MISSING');
     assert.equal(result.data, null);
+    assert.equal(f.service.store.row("SELECT 1 FROM space_names WHERE spaceId='late-result'"), undefined);
     assert.equal(calls, 1);
 });
 

@@ -269,7 +269,7 @@ import { projectSearchContent } from '../../src/recall/format.ts';
       const input = { topics: [], decisions: [hit], experiences: [], timelines: [], episodes: [], messages: [] };
       const before = structuredClone(input);
       assert.equal(projectSearchContent(input),
-          '- [decisions id="decision-id" space_id="space-id" topic_id="topic-id" conversation_id="direct-conversation"] Current decision\n  continued'
+          'Decisions (1)\n- [decisions id="decision-id" space_id="space-id" topic_id="topic-id" conversation_id="direct-conversation"] Current decision\n  continued'
           + '\n  来源 conversation_id="first-conversation"\n  来源 conversation_id="second-conversation"'
           + '\n  conflicts=[{"content":"Conflicting decision","create_time":"2026-12-08T10:00:00+08:00","user_ids":["member-a"]},{"content":"Another conflict","user_ids":["member-b"]}]');
       assert.deepEqual(input, before);

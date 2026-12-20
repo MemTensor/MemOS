@@ -1,15 +1,20 @@
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { countUploadText, splitUploadRows, restoreUploadFragments, uploadTokens, pendingUploadRows, uploadFragmentKey } from '../../src/cloud/upload-capacity.ts';
+import { independentCalls, countUploadText, splitUploadRows, restoreUploadFragments, pendingUploadRows, uploadFragmentKey } from '../../src/cloud/upload-capacity.ts';
 import { type Message } from '../../src/adapters/types.ts';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { PluginService, Store } from '../helpers/configured-service.ts';
-import { messageRequest } from '../../src/cloud/upload.ts';
+import { messageRequest, uploadBudget } from '../../src/cloud/upload.ts';
 import { defaultUploadMaxTokens, Configuration } from '../../src/config/config.ts';
 import { Deliveries } from '../../src/storage/deliveries.ts';
 import { CaptureCapacityError } from '../../src/storage/capture-capacity.ts';
+
+// A content-only budget isolates Unicode splitting from the variable length of fragment IDs.
+const textBudget = (limit: number) => ({ limit, tokens: (messages: Message[]) =>
+    messages.reduce((sum, message) => sum + countUploadText(String(message.content)), 0) });
+const wireBudget = (limit: number) => uploadBudget(limit, 'user', { id: 'session', agentType: 'host' }, 'space');
 
 // cl100k-tokenizer
 {
@@ -33,8 +38,8 @@ import { CaptureCapacityError } from '../../src/storage/capture-capacity.ts';
   test('nonmonotonic BPE prefix counts still find a lossless fragment within budget', () => {
       for (const content of ['删除删除', '返回返回', '删除删除A']) {
           const message: Message = { id: 'merged-prefix', role: 'user', content };
-          const pieces = splitUploadRows([{ message }], 1).flat().map(row => row.message);
-          assert.ok(pieces.every(piece => uploadTokens([piece]) <= 1), content);
+          const pieces = splitUploadRows([{ message }], textBudget(1)).flat().map(row => row.message);
+          assert.ok(pieces.every(piece => textBudget(1).tokens([piece]) <= 1), content);
           assert.equal(pieces.map(piece => piece.content).join(''), content);
           assert.deepEqual(restoreUploadFragments(pieces), [message]);
       }
@@ -44,29 +49,47 @@ import { CaptureCapacityError } from '../../src/storage/capture-capacity.ts';
 // upload-tokens
 {
   test('packing is exact at the token boundary and keeps fitting call/result pairs together', () => {
-      const rows = [{ message: { role: 'user', content: '中'.repeat(19000) } }, { message: { role: 'assistant', content: '乙' } }];
-      assert.deepEqual(splitUploadRows(rows, 19000).map(part => uploadTokens(part.map(row => row.message))), [19000, 2]);
+      const budget = wireBudget(defaultUploadMaxTokens);
+      const user = { role: 'user', content: '中' };
+      user.content = '中'.repeat(budget.limit - budget.tokens([user]) + 1);
+      const rows = [{ message: user }, { message: { role: 'assistant', content: '乙' } }];
+      assert.equal(budget.tokens([user]), budget.limit);
+      assert.deepEqual(splitUploadRows(rows, budget), [[rows[0]], [rows[1]]]);
       const messages: Message[] = [{ role: 'user', content: '问题' },
           { role: 'assistant', content: '', tool_calls: [{ id: 'call', function: { name: 'run', arguments: '{}' } }] },
           { role: 'tool', content: '结果', tool_call_id: 'call' }];
-      const parts = splitUploadRows(messages.map(message => ({ message })), 3);
+      const parts = splitUploadRows(messages.map(message => ({ message })), wireBudget(budget.tokens(messages.slice(1))));
       assert.deepEqual(parts.map(part => part.map(row => row.message.role)), [['user'], ['assistant', 'tool']]);
+  });
+
+  test('escaped tool output is split before dispatch without changing the source text', () => {
+      const content = JSON.stringify({ output: '\\'.repeat(300) + '"quoted"\n'.repeat(10) });
+      const limit = countUploadText(content);
+      const message: Message = { id: 'result', role: 'tool', tool_call_id: 'call', chat_time: '2026-12-14T07:29:00Z', content };
+      const parts = splitUploadRows([{ message }], wireBudget(limit));
+      assert.ok(parts.length > 1);
+      for (const part of parts) {
+          const wire = messageRequest('user', { id: 'session', agentType: 'host' }, 'space', part.map(row => row.message));
+          assert.ok(countUploadText(JSON.stringify(wire)) <= limit);
+          assert.ok(wire.messages.every(m => m.tool_call_id === 'call' && m.chat_time === message.chat_time));
+      }
+      assert.deepEqual(restoreUploadFragments(parts.flat().map(row => row.message)), [message]);
   });
 
   test('lossless fragments keep Unicode, whitespace, IDs and times, resume at uncovered offsets and stay local', () => {
       const original: Message = { id: 'source', role: 'tool', tool_call_id: 'call', chat_time: '2026-12-09T04:42:21.000Z',
           content: '  中文\nhello world\t𠀀🧑‍💻\n继续 完整正文  ' };
       const before = structuredClone(original);
-      const pieces = splitUploadRows([{ message: original }], 4).flat();
+      const pieces = splitUploadRows([{ message: original }], textBudget(4)).flat();
       assert.ok(pieces.length > 1);
       assert.equal(pieces.map(row => row.message.content).join(''), original.content);
       assert.deepEqual(restoreUploadFragments(pieces.map(row => row.message)), [original]);
       const received = pieces.slice(0, 2).map(row => row.message);
       const remaining = pendingUploadRows([{ message: original }], received);
-      const resumed = splitUploadRows(remaining, 3).flat().map(row => row.message);
+      const resumed = splitUploadRows(remaining, textBudget(3)).flat().map(row => row.message);
       assert.deepEqual(restoreUploadFragments([...received, ...resumed]), [original]);
       for (const piece of pieces) {
-          assert.ok(uploadTokens([piece.message]) <= 4);
+          assert.ok(textBudget(4).tokens([piece.message]) <= 4);
           assert.equal(piece.message.chat_time, original.chat_time);
           assert.equal(piece.message.tool_call_id, original.tool_call_id);
       }
@@ -78,12 +101,12 @@ import { CaptureCapacityError } from '../../src/storage/capture-capacity.ts';
 
   test('a partial fragment receipt cannot cover a whole source, and an oversized atomic call is retained explicitly', () => {
       const message: Message = { id: 'source', role: 'assistant', content: '正文正文正文' };
-      const pieces = splitUploadRows([{ message }], 2).flat().map(row => row.message);
+      const pieces = splitUploadRows([{ message }], textBudget(2)).flat().map(row => row.message);
       assert.ok(restoreUploadFragments(pieces.slice(0, 1)).every(value => Object.hasOwn(value, uploadFragmentKey)));
       const call: Message = { id: 'call-message', role: 'assistant', content: '',
           tool_calls: [{ id: 'call', function: { name: 'run', arguments: '{"text":"超长中文工具参数"}' } }] };
       const before = structuredClone(call);
-      assert.throws(() => splitUploadRows([{ message: call }], 2), /tool call exceeds the token limit/);
+      assert.throws(() => splitUploadRows([{ message: call }], wireBudget(50)), /tool call exceeds the token limit/);
       assert.deepEqual(call, before);
   });
 
@@ -116,8 +139,94 @@ import { CaptureCapacityError } from '../../src/storage/capture-capacity.ts';
           reopen() { service.close(); service = new PluginService(home, { home, codexRoots: [] }); mockCloud(); } };
   }
 
+  for (const complete of [true, false]) test('history subtracts ' + (complete ? 'complete' : 'partial') + ' independent call receipts after restart', async t => {
+      const f = fixture(t);
+      f.capture([{ role:'assistant', content:'before', tool_calls:['a','b'].map(id => ({id,function:{name:'run',arguments:'{}'}})) }]);
+      const batch = f.service.store.batches()[0]!;
+      const pieces = independentCalls(batch.messages[0]!);
+      assert.equal(pieces.length,3);
+      f.service.deliveries.queueLive();
+      f.service.store.db.prepare('UPDATE batches SET messages=? WHERE id=?').run(JSON.stringify(pieces.slice(0,complete ? 3 : 2)), batch.id);
+      f.service.deliveries.update(f.service.deliveries.pending()[0]!, {status:'accepted',attempts:1,taskId:'legacy'});
+      f.reopen();
+      const {store,deliveries}=f.service;
+      store.db.prepare('UPDATE bindings SET boundAt=?').run(new Date(Date.now()+3000).toISOString());
+      const records=[{nativeSessionId:'native',sourceId:String(store.row('SELECT sourceId FROM traces')!.sourceId)}];
+      const queued=[...deliveries.sessionHistoryBatches(f.project.scopeId,'space','native',records)];
+      assert.equal(queued.length,complete ? 0 : 1);
+      assert.deepEqual(deliveries.pending().flatMap(row=>JSON.parse(row.messages)),complete ? [] : pieces.slice(2));
+  });
+
+  test('late traces go only to original destinations and keep the first snapshot frozen', async t => {
+      const f=fixture(t);
+      f.capture([{role:'assistant',content:'original'}]);
+      await f.service.sync();
+      f.reopen();
+      const {store,config}=f.service;
+      for (const id of ['space','new']) store.setSpaceDomains(config.value.baseUrl,id,['编程']);
+      store.bind(f.project.scopeId,'new',config.value.baseUrl);
+      const time=new Date(Date.now()+2000).toISOString();
+      const late={sourceId:'late',nativeTurnId:'turn',raw:{timestamp:time,message:{id:'late',chat_time:time,role:'assistant',content:'late'}}};
+      assert.equal(store.capture(f.session.id,[late]),1);
+      assert.equal(store.capture(f.session.id,[late]),0);
+      await f.service.sync();
+      f.reopen();
+      await f.service.sync();
+      assert.deepEqual(f.uploads.map(part=>part.map(m=>m.content)),[['original'],['late']]);
+      assert.equal(f.uploads[1]![0]!.chat_time,time);
+      assert.equal(f.service.store.rows("SELECT 1 FROM batch_deliveries WHERE spaceId='new'").length,0);
+      assert.deepEqual(f.service.store.batches()[0]!.messages.map(m=>m.content),['original']);
+  });
+
+  test('live packing counts the entire dispatched JSON, including IDs, clocks, escapes and tool calls', async t => {
+      assert.equal(defaultUploadMaxTokens, 17500);
+      const f = fixture(t);
+      const rows: Message[] = Array.from({length: 330}, (_, i) => ({
+          role: 'assistant', content: 'same "text"\\\n' + i,
+          tool_calls: [{ id: 'call-' + i, type: 'function', function: { name: 'lookup', arguments: JSON.stringify({ path: 'x\\y' }) } }],
+      }));
+      f.capture(rows);
+      const sent: Message[] = [], sizes: number[] = [];
+      f.service.cloud.call = async <T>(endpoint: string, body: any): Promise<T> => {
+          if (endpoint === 'get/status') return { status: 'completed', task_id: body.task_id } as T;
+          sizes.push(countUploadText(JSON.stringify(body)));
+          sent.push(...body.messages);
+          return { success: true, task_id: 'full-' + sizes.length } as T;
+      };
+      await f.service.sync();
+      assert.ok(sizes.length > 1 && sizes.every(size => size <= defaultUploadMaxTokens), String(sizes));
+      assert.deepEqual(sent.flatMap(m => m.tool_calls ?? []), rows.flatMap(m => m.tool_calls ?? []));
+      assert.ok(sent.every(m => m.chat_time && m.id && !Object.hasOwn(m, uploadFragmentKey)));
+  });
+
+  test('late output after an upgrade honors split assistant and wrapped tool result receipts', async t => {
+      const f = fixture(t);
+      const block = {type:'text',text:'original tool output'};
+      f.capture([{role:'user',content:'question'},{role:'assistant',content:[
+          {type:'text',text:'before'},{type:'tool-call',id:'c',name:'run',arguments:'{}'}
+      ]},{role:'tool',tool_call_id:'c',content:[block]}]);
+      await f.service.sync();
+      const batch = f.service.store.batches()[0]!;
+      const [question,assistant,tool] = batch.messages;
+      assert.equal(assistant!.content,'before');
+      assert.equal(tool!.content,block.text);
+      const {tool_calls,...prose} = assistant!;
+      const previous = JSON.stringify([question,{...prose,id:assistant!.id+':part:0'},
+          {...assistant,id:assistant!.id+':part:1',content:''},{...tool,content:JSON.stringify([block])}]);
+      f.service.store.db.prepare('UPDATE batches SET messages=? WHERE id=?').run(previous,batch.id);
+      f.reopen();
+      const time = new Date(Date.now()+2000).toISOString();
+      f.service.store.capture(f.session.id,[{sourceId:'late',nativeTurnId:'turn',raw:{timestamp:time,message:{role:'assistant',content:'new',id:'late',chat_time:time}}}]);
+      f.service.store.db.prepare('UPDATE bindings SET boundAt=?').run(new Date(Date.now()+5000).toISOString());
+      const catalog=f.service.store.rows('SELECT sourceId FROM traces ORDER BY id').map(row=>({sourceId:String(row.sourceId),nativeSessionId:'native'}));
+      const queued=[...f.service.deliveries.sessionHistoryBatches(f.session.objectId,'space','native',catalog)];
+      const additions=queued.filter(id=>typeof id==='string').flatMap(id=>JSON.parse(String(f.service.store.row('SELECT messages FROM batches WHERE id=?',id)?.messages)));
+      assert.deepEqual(additions.map(row=>row.content),['new']);
+      assert.equal(f.service.store.row('SELECT messages FROM batches WHERE id=?',batch.id)?.messages,previous);
+  });
+
   test('late native output appends after queued fragments without rewriting or resending their bodies', async t => {
-      const f = fixture(t, 20), text = '正文'.repeat(50);
+      const f = fixture(t, 190), text = '正文'.repeat(250);
       f.capture([{ role: 'user', content: '问题' }, { role: 'assistant', content: text }]);
       f.service.deliveries.queueLive();
       const frozen = f.service.store.rows("SELECT b.id,b.messages FROM batches b JOIN batch_deliveries d ON d.batchId=b.id ORDER BY b.rowid");
@@ -130,7 +239,7 @@ import { CaptureCapacityError } from '../../src/storage/capture-capacity.ts';
   });
 
   test('late output does not resend an uncertain fragment while the remaining fragments can continue', async t => {
-      const f = fixture(t, 20), text = '甲'.repeat(80);
+      const f = fixture(t, 190), text = '甲'.repeat(240);
       f.capture([{ role: 'assistant', content: text }]);
       f.service.deliveries.queueLive();
       const first = f.service.deliveries.nextPending()!;
@@ -141,42 +250,162 @@ import { CaptureCapacityError } from '../../src/storage/capture-capacity.ts';
       f.service.store.capture(f.session.id, [{ sourceId: 'late', raw: { timestamp: time,
           message: { id: 'late', role: 'assistant', content: '迟到正文', chat_time: time } } }]);
       await f.service.sync();
-      assert.equal(f.uploads.flat().map(message => message.content).join(''), '甲'.repeat(70) + '迟到正文');
+      assert.equal(f.uploads.flat().map(message => message.content).join(''), text.slice(unknown.map(m => m.content).join('').length) + '迟到正文');
       assert.ok(unknown.every(message => !f.uploads.flat().some(sent => sent.id === message.id)));
       assert.equal(f.service.store.row('SELECT acceptanceUnknown FROM batch_deliveries WHERE batchId=?', first.batchId)?.acceptanceUnknown, 1);
   });
 
-  test('a confirmed cloud token rejection splits smaller, preserves the refused snapshot and keeps every result', async t => {
-      const f = fixture(t), text = '中文正文'.repeat(100);
-      f.capture([{ role: 'assistant', content: text }]);
-      const original = f.service.store.batches()[0]!, accepted: Message[][] = [], rejected: string[] = [];
-      f.service.cloud.call = async <T>(endpoint: string, body: any): Promise<T> => {
-          if (endpoint === 'get/status') return { status: 'completed', task_id: body.task_id } as T;
-          if (uploadTokens(body.messages) > 110) {
-              rejected.push(JSON.stringify(body.messages));
-              throw Object.assign(new Error('Input token limit exceeded'), { httpStatus: 429, businessCode: 40305, uncertain: false });
-          }
-          accepted.push(body.messages);
-          return { success: true, task_id: 'receipt-' + accepted.length } as T;
+  for (const businessCode of [40305, '40305']) test('token overflow keeps an uncertain receipt across restart and history sync (' + typeof businessCode + ')', async t => {
+      const f = fixture(t);
+      f.capture([{role:'assistant', content:'before', tool_calls:[{id:'call',function:{name:'run',arguments:'{}'}}]},
+          {role:'tool',tool_call_id:'call',content:'long result '.repeat(50)}]);
+      const original = f.service.store.batches()[0]!;
+      let attempts = 0;
+      f.service.cloud.call = async () => {
+          attempts++;
+          throw Object.assign(new Error('Input token limit exceeded'), { httpStatus: 429, businessCode, uncertain: false });
       };
       await f.service.sync();
-      assert.ok(rejected.length > 0 && accepted.length > 1);
-      assert.equal(accepted.flat().map(message => message.content).join(''), text);
+      assert.equal(attempts, 1);
+      const rows = f.service.store.rows('SELECT * FROM batch_deliveries');
+      assert.equal(rows.length, 1);
+      assert.equal(rows[0]!.status, 'blocked');
+      assert.equal(rows[0]!.acceptanceUnknown, 1);
+      assert.match(String(rows[0]!.error), /40305.*Verify before resending/);
+      f.reopen();
+      f.service.configure({uploadMaxTokens:180});
+      await f.service.sync();
+      assert.deepEqual(f.uploads, []);
       assert.deepEqual(f.service.store.batches().find(batch => batch.id === original.id)!.messages, original.messages);
-      assert.ok(f.service.store.rows("SELECT * FROM batch_deliveries WHERE status='cancelled'").every(row => !row.acceptanceUnknown));
       const raw = f.service.store.rows('SELECT sourceId FROM traces');
-      assert.equal(f.service.deliveries.historyPending(f.project.scopeId, raw.map(row => ({ nativeSessionId: 'native', sourceId: String(row.sourceId) }))), 0);
+      f.service.store.db.prepare('UPDATE bindings SET boundAt=? WHERE objectId=?').run(new Date(Date.now() + 2000).toISOString(), f.project.scopeId);
+      assert.throws(() => [...f.service.deliveries.sessionHistoryBatches(f.project.scopeId, 'space', 'native',
+          raw.map(row => ({ nativeSessionId: 'native', sourceId: String(row.sourceId) })))], /待核对/);
+      assert.equal(f.service.store.rows('SELECT * FROM batch_deliveries').length, 1);
   });
 
-  test('an indivisible oversized tool argument reports a visible block while retaining all original data', async t => {
+  for (const decision of ['received','retry'] as const) test('review an uncertain upload once with decision ' + decision, async t => {
+      const f=fixture(t);
+      const text='preserved '.repeat(400);
+      f.capture([{role:'assistant',content:text}]);
+      f.service.cloud.call=async()=>{throw Object.assign(new Error('limit'),{businessCode:40305});};
+      await f.service.sync();
+      f.reopen();
+      const {deliveries,store}=f.service;
+      const [review]=deliveries.reviews().items;
+      assert.ok(review);
+      assert.equal(review.messageCount,1);
+      assert.equal(review.sessionId,f.session.id);
+      assert.ok(review.tokens>180);
+      assert.ok(!JSON.stringify(review).includes('preserved'));
+      assert.throws(()=>deliveries.resolveReview({...review,spaceId:'other',decision}));
+      assert.throws(()=>deliveries.resolveReview({...review,decision:'invalid'}));
+      t.mock.timers.enable({apis:['Date'],now:Date.now()+3000});
+      f.service.configure({uploadMaxTokens:180,paused:true});
+      if(decision==='retry') assert.throws(()=>deliveries.resolveReview({...review,decision}));
+      f.service.configure({paused:false});
+      if(decision==='retry') {
+          const full=t.mock.method(deliveries,'canQueue',()=>false);
+          assert.throws(()=>deliveries.resolveReview({...review,decision}));
+          full.mock.restore();
+          assert.equal(deliveries.reviews().items.length,1);
+      }
+      const result=deliveries.resolveReview({...review,decision});
+      assert.throws(()=>deliveries.resolveReview({...review,decision}));
+      assert.equal(deliveries.reviews().items.length,0);
+      assert.equal(store.batches().find(batch=>batch.id===review.batchId)!.messages[0]!.content,text);
+      f.reopen();
+      await f.service.sync();
+      assert.equal(f.uploads.length,result.queued);
+      if(decision==='retry'){
+          assert.ok(f.uploads.length>1);
+          assert.equal(f.uploads.flat().map(m=>m.content).join(''),text);
+      } else assert.deepEqual(f.uploads,[]);
+      assert.equal(f.service.deliveries.reviews().items.length,0);
+      assert.equal(f.service.store.row('SELECT taskId FROM batch_deliveries WHERE batchId=?',review.batchId)?.taskId,null);
+  });
+
+  test('40305 holds only the affected Space and lets subsequent turns through', async t => {
+      const f = fixture(t);
+      const { store, config } = f.service;
+      for (const id of ['space', 'second']) store.setSpaceDomains(config.value.baseUrl, id, ['编程']);
+      store.bind(f.project.scopeId, 'second', config.value.baseUrl);
+      f.capture([{ role: 'assistant', content: 'original' }]);
+      const send = f.service.cloud.call.bind(f.service.cloud);
+      const sent: string[] = [];
+      f.service.cloud.call = async <T>(endpoint: string, body: any): Promise<T> => {
+          if (endpoint === 'add/message') {
+              sent.push(body.space_ids[0] + '/' + body.messages.map((m: Message) => m.content).join(','));
+              if (body.space_ids[0] === 'space' && body.messages[0].content === 'original')
+                  throw Object.assign(new Error('Input token limit exceeded'), { businessCode: 40305, uncertain: true });
+          }
+          return send<T>(endpoint, body);
+      };
+      await f.service.sync();
+      const time = new Date(Date.now() + 2000).toISOString();
+      store.startTurn(f.session.id, 'next');
+      store.capture(f.session.id, [{ sourceId: 'later', nativeTurnId: 'next', raw: { timestamp: time,
+          message: { role: 'assistant', content: 'later', id: 'later', chat_time: time } } }]);
+      store.finalizeTurn(f.session.id, 'next');
+      await f.service.sync();
+      assert.deepEqual(sent.sort(), ['second/later', 'second/original', 'space/later', 'space/original']);
+  });
+
+  test('skip only the atomic oversized call and its result, preserving siblings across restart', async t => {
+      const f = fixture(t, 190);
+      const bad = { id: 'bad', type: 'function', function: { name: 'run', arguments: 'too long '.repeat(120) } };
+      const good = { id: 'good', type: 'function', function: { name: 'run', arguments: '{}' } };
+      f.capture([{role:'user',content:'ask'}, {role:'assistant',content:'before',tool_calls:[bad,good]},
+          {role:'tool',content:'omit result',tool_call_id:'bad'}, {role:'tool',content:'keep result',tool_call_id:'good'},
+          {role:'assistant',content:'after'}]);
+      const raw = f.service.store.rows('SELECT raw,message FROM traces');
+      f.service.deliveries.queueLive();
+      f.reopen();
+      await f.service.sync();
+      const sent = f.uploads.flat();
+      assert.deepEqual(sent.flatMap(m=>m.tool_calls??[]).map((call:any)=>call.id), ['good']);
+      assert.deepEqual(sent.filter(m=>m.role==='tool').map(m=>m.tool_call_id), ['good']);
+      assert.equal(sent.at(-1)?.content, 'after');
+      assert.ok(sent.every(m=>m.chat_time===JSON.parse(String(raw[0]!.message)).chat_time));
+      assert.deepEqual(f.service.store.rows('SELECT raw,message FROM traces'),raw);
+  });
+
+  for (const mode of ['lowered','siblings']) test('repack tool calls after '+mode+' limit, keep unrelated messages', async t => {
+      const f=fixture(t,mode==='siblings'?125:1000);
+      const calls=['one','two'].map(id=>({id,type:'function',function:{name:'run',arguments:id==='one'&&mode!=='siblings'?'long '.repeat(250):'{}'}}));
+      f.capture([{role:'user',content:'ask'},{role:'assistant',content:'',tool_calls:calls},
+          {role:'tool',tool_call_id:'one',content:'first'},{role:'tool',tool_call_id:'two',content:'second'},
+          {role:'assistant',content:'after'}]);
+      f.service.deliveries.queueLive();
+      if(mode==='lowered') f.service.configure({uploadMaxTokens:180});
+      await f.service.sync();
+      const sent=f.uploads.flat();
+      const expected=mode==='siblings'?['one','two']:['two'];
+      assert.deepEqual(sent.flatMap(m=>m.tool_calls??[]).map((call:any)=>call.id),expected);
+      assert.deepEqual(sent.filter(m=>m.role==='tool').map(m=>m.tool_call_id),expected);
+      assert.ok(sent.some(m=>m.content==='after'));
+      assert.equal(f.service.store.rows("SELECT 1 FROM batch_deliveries WHERE status='blocked'").length,0);
+  });
+
+  test('restart recovers only unattempted legacy oversize blocks from the stored snapshot', async t => {
+      const f=fixture(t,180);
+      f.capture([{role:'assistant',content:'',tool_calls:[{id:'big',function:{name:'run',arguments:'long '.repeat(250)}}]},
+          {role:'assistant',content:'retained'}]);
+      f.service.store.updateBatch(f.service.store.batches()[0]!.id,{status:'blocked',error:'A tool call exceeds the token limit; the complete trace has been retained'});
+      f.reopen();
+      await f.service.sync();
+      assert.deepEqual(f.uploads.flat().map(m=>m.content),['retained']);
+  });
+
+  test('an indivisible oversized tool argument stays local with a diagnostic while retaining all original data', async t => {
       const f = fixture(t, 2);
       f.capture([{ role: 'assistant', content: '', tool_calls: [{ id: 'call', type: 'function',
           function: { name: 'run', arguments: '{"text":"无法无损拆开的工具参数"}' } }] }]);
       const original = f.service.store.batches()[0]!, raw = f.service.store.rows('SELECT * FROM traces');
       await f.service.sync();
       const batch = f.service.store.batches()[0]!;
-      assert.equal(batch.status, 'blocked');
-      assert.match(String(batch.error), /tool call exceeds the token limit/);
+      assert.equal(batch.status, 'local_only');
+      assert.ok(f.service.store.row("SELECT 1 FROM diagnostics WHERE message LIKE 'OVERSIZED_CALL_SKIPPED%'"));
       assert.deepEqual(batch.messages, original.messages);
       assert.deepEqual(f.service.store.rows('SELECT * FROM traces'), raw);
       assert.equal(f.uploads.length, 0);
@@ -265,7 +494,37 @@ import { CaptureCapacityError } from '../../src/storage/capture-capacity.ts';
       return { project_detail_list: { topics: [], decisions: [], experiences: [], timelines: [], episodes: [], messages: [] } };
   }
 
-  test('a saturated cloud leaves deliveries unclaimed and rechecks binding before sending', async t => {
+  test('a saturated search queue does not stall the independent uploader', async t => {
+      const home = directory(t);
+      const service = new PluginService(home, { home, codexRoots: [] });
+      t.after(() => service.stop());
+      service.configure({ apiKey: 'fixture' });
+      service.store.bindProject('Project', '/project', 'A', service.config.value.baseUrl, 'qwen-code');
+      const event = { agentType: 'qwen-code', nativeSessionId: 'session', cwd: '/project', turnKey: 'turn' };
+      await service.event({ ...event, event: 'turn-start', records: [{ sourceId: 'source', raw: { role: 'user', content: 'text', timestamp: new Date().toISOString() } }] });
+      await service.event({ ...event, event: 'turn-end' });
+      const release = deferred(), pool = service.cloud.searches;
+      const send = t.mock.method(service.cloud.uploads, 'post', async () => Response.json({code: 0, data: {success: true, task_id: 'receipt'}}));
+      t.mock.method(pool, 'post', async () => {
+          await release.promise;
+          return Response.json({code: 0, data: searchData()});
+      });
+      const searches = Array.from({length: 21}, () => service.cloud.call('search/memory', {}));
+      const flushing = service.sync();
+      try {
+          await t.waitFor(() => assert.equal(send.mock.callCount(), 1));
+          assert.equal(pool.backlogged, true);
+          await flushing;
+          assert.equal(service.store.row("SELECT count(*) n FROM batch_deliveries WHERE status='sending'")!.n, 0);
+      } finally {
+          release.resolve();
+          await Promise.all([...searches, flushing]);
+      }
+      assert.equal(send.mock.callCount(), 1);
+      assert.equal(service.store.row("SELECT count(*) n FROM batch_deliveries WHERE status='accepted' AND taskId='receipt'")!.n, 1);
+  });
+
+  test('pending searches do not block uploads, and unbound deliveries are skipped', async t => {
       const home = directory(t);
       const service = new PluginService(home, { home, codexRoots: [] });
       t.after(() => service.stop());
@@ -275,27 +534,30 @@ import { CaptureCapacityError } from '../../src/storage/capture-capacity.ts';
       await service.event({ ...event, event: 'turn-start', records: [{ sourceId: 'source', raw: { role: 'user', content: 'text', timestamp: new Date().toISOString() } }] });
       await service.event({ ...event, event: 'turn-end' });
 
-      const release = deferred(), waiting = deferred();
-      const nextRelease = service.cloud.nextRelease.bind(service.cloud);
-      t.mock.method(service.cloud, 'nextRelease', () => { waiting.resolve(); return nextRelease(); });
+      const release = deferred();
       let uploads = 0;
-      t.mock.method(globalThis, 'fetch', async (url: string) => {
-          if (url.endsWith('add/message')) uploads++;
+      t.mock.method(service.cloud.uploads, 'post', async (url: string) => {
+          assert.ok(url.endsWith('add/message'));
+          uploads++;
+          return Response.json({ code: 0, data: { success: true, task_id: 'receipt' } });
+      });
+      t.mock.method(service.cloud.searches, 'post', async () => {
           await release.promise;
           return Response.json({ code: 0, data: searchData() });
       });
-      const reads = Array.from({ length: 4 }, () => service.cloud.call('search/memory', {}));
+      const reads = Array.from({ length: 5 }, () => service.cloud.call('search/memory', {}));
       const flushing = service.sync();
       try {
-          await waiting.promise;
-          const row = service.store.row('SELECT status,attempts FROM batch_deliveries')!;
-          assert.equal(row.status, 'pending');
-          assert.equal(row.attempts, 0);
-          service.store.unbind(project.scopeId, 'A');
+          await t.waitFor(() => assert.equal(uploads, 1));
       } finally {
           release.resolve();
           await Promise.all([...reads, flushing]);
       }
-      assert.equal(uploads, 0);
+      const next = { ...event, turnKey: 'next' };
+      await service.event({ ...next, event: 'turn-start', records: [{ sourceId: 'next', raw: { role: 'user', content: 'next', timestamp: new Date().toISOString() } }] });
+      await service.event({ ...next, event: 'turn-end' });
+      service.store.unbind(project.scopeId, 'A');
+      await service.sync();
+      assert.equal(uploads, 1);
   });
 }

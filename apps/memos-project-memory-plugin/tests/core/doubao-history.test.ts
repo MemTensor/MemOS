@@ -33,15 +33,20 @@ async function fixture(t: TestContext) {
     return {home, store, root, path, journal, ended, started, history, scopeId};
 }
 
-test('history import rejects changed bodies with stable native IDs or changed project membership', async t => {
-    const {home,store,history,scopeId,journal,path,started} = await fixture(t);
-    await installAdapter('doubao-work',{home}); await history.scan(scopeId);
+test('automatic history skips changed bodies with stable native IDs or changed project membership', async t => {
+    const {home,store,history,scopeId,journal,path,started,ended} = await fixture(t);
+    await installAdapter('doubao-work',{home});
+    const from = new Date(started - 1000).toISOString(), cutoff = new Date(ended + 1000).toISOString();
+    const original = await history.selectTurns(scopeId,from,cutoff,10);
+    assert.equal(original.turns.length,1);
     await writeFile(journal,JSON.stringify({role:'assistant',content:'replaced'})+'\n');
-    await assert.rejects(history.materialize(scopeId), /轨迹已变化/);
-    await history.scan(scopeId);
+    assert.deepEqual(await history.materializeSelected(scopeId,original.turns,cutoff),{records:[],skipped:1});
+    const replaced = await history.selectTurns(scopeId,from,cutoff,10);
+    assert.equal(replaced.turns.length,1);
     await writeFile(journal,'');
-    await assert.rejects(history.materialize(scopeId), /轨迹已变化/);
+    assert.deepEqual(await history.materializeSelected(scopeId,replaced.turns,cutoff),{records:[],skipped:1});
     await appendFile(path,metadata('100','/other','301',started));
-    await assert.rejects(history.materialize(scopeId), /归属或源身份已变化/);
+    assert.deepEqual(await history.materializeSelected(scopeId,replaced.turns,cutoff),{records:[],skipped:1});
     assert.equal(store.row('SELECT COUNT(*) n FROM sessions')?.n,0);
+    assert.equal(store.row('SELECT COUNT(*) n FROM traces')?.n,0);
 });

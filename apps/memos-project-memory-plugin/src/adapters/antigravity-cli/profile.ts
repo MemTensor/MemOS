@@ -10,6 +10,6 @@ export const profile: AdapterProfile = {
   ],
   "skillPath": ".gemini/config/skills",
   "retention": "history",
-  "limitations": ["Creating a Space in conversation requires a native turn_id from PreInvocation or a verifiable user record ID in the exact transcriptPath. The current turn is not guessed without source evidence."],
+  "limitations": ["Creating a Space in conversation requires a native turn_id from PreInvocation or a verifiable user record ID in the exact transcriptPath. The current turn is not guessed without source evidence.", "Shell commands require an explicit matching turn ID on PreToolUse. A step index cannot identify a user turn."],
   "configPath": ".gemini/config/hooks.json"
 };

@@ -196,7 +196,7 @@ import { repairRejectedMessageIds } from '../../src/storage/repair-message-ids.t
       const generated = sourceMessageId({ nativeSessionId: 'native', sourceId: 'generated' });
       assert.equal(generated?.length, 42);
       assert.equal(sourceMessageId({ nativeSessionId: 'native', sourceId: 'generated' }), generated);
-      const fragments = splitUploadRows([{ message: local[1] }], 2).flat().map(row => row.message);
+      const fragments = splitUploadRows([{ message: local[1] }], { limit: 2, tokens: rows => rows.reduce((n, row) => n + String(row.content).length, 0) }).flat().map(row => row.message);
       assert.ok(fragments.length > 1);
       assert.ok(fragments.every(message => String(message.id).length <= 42));
       assert.equal(new Set(fragments.map(message => message.id)).size, fragments.length);
@@ -227,10 +227,11 @@ import { repairRejectedMessageIds } from '../../src/storage/repair-message-ids.t
           store.db.prepare("INSERT INTO batch_deliveries(batchId,baseUrl,connectionId,spaceId,kind,status,attempts,taskId) VALUES(?,?,?,?,?,'completed',1,'accepted')")
               .run(batch.id, baseUrl, batch.connectionId, 'space', 'live');
           const before = store.rows('SELECT * FROM batches');
-          deliveries.queueHistory(project.scopeId, ['space'], [{ nativeSessionId: 'native', sourceId }]);
+          store.db.prepare('UPDATE bindings SET boundAt=? WHERE objectId=?').run(new Date(Date.now() + 2000).toISOString(), project.scopeId);
+          const added = [...deliveries.sessionHistoryBatches(project.scopeId, 'space', 'native', [{ nativeSessionId: 'native', sourceId }])];
           if (receiptId === 'execution') assert.deepEqual(store.rows('SELECT * FROM batches'), before);
           else assert.equal(store.batches().length, 2);
-          assert.equal(deliveries.historyPending(project.scopeId, [{ nativeSessionId: 'native', sourceId }]), receiptId === 'execution' ? 0 : 1);
+          assert.equal(added.length, receiptId === 'execution' ? 0 : 1);
       } finally { store.close(); }
   });
 }

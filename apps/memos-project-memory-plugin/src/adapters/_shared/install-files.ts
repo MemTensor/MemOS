@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { chmod, cp, lstat, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { object } from './transcript.ts';
 
@@ -13,7 +13,14 @@ export interface InstallPlan {
   instructions: string[];
   skillRoots?: string[];
 }
-export const digest = (text: string): string => createHash('sha256').update(text).digest('hex');
+export const digest = (text: string | Uint8Array): string => createHash('sha256').update(text).digest('hex');
+function customizedSkillName(version: unknown, names: Set<string>): string {
+  const label = typeof version === 'string' && /^[a-z0-9][a-z0-9.+_-]{0,99}$/i.test(version) ? version : 'unknown';
+  const stem = `SKILL-${label}-customized`;
+  let name = stem + '.md', index = 0;
+  while (names.has(name)) name = `${stem}-${++index}.md`;
+  return name;
+}
 export async function readText(path: string): Promise<string | null> {
   try { return await readFile(path, 'utf8'); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null; throw error; }
@@ -51,7 +58,7 @@ export async function installPath(path: string): Promise<string> {
   }
 }
 export function recordedPaths(manifest: Record<string, unknown>): string[] {
-  return [...ownedFiles(manifest).map(file => file.path), ...[manifest.configPath, object(manifest.dshConfig).path, object(manifest.codexConfig).path].filter((path): path is string => typeof path === 'string')];
+  return [...ownedFiles(manifest).map(file => file.path), ...[manifest.configPath, object(manifest.dshConfig).path, object(manifest.codexConfig).path, object(manifest.mcpConfig).path, object(manifest.workbuddyPlugin).path].filter((path): path is string => typeof path === 'string')];
 }
 
 /** Resolve every owner before uninstall changes configuration or removes files. */
@@ -172,9 +179,9 @@ export async function commitInstallPlans(plans: InstallPlan[], others: Record<st
   return changed;
 }
 
-/** MemOS owns its Skill directories as a complete bundle, including unrecorded legacy versions. */
+/** Replace managed bundles transactionally while retaining customized entry-point archives. */
 async function prepareSkillTrees(plans: InstallPlan[], others: Record<string, unknown>[]) {
-  type Tree = { path: string; files: Map<string,string> | null; owners: Set<string>; original?: string | null; backup?: string; next?: string | null };
+  type Tree = { path: string; files: Map<string,string> | null; owners: Set<string>; archives?: Map<string,Buffer>; removals?: Set<string>; original?: string | null; backup?: string; next?: string | null };
   const roots = new Map<string,Set<string>>(), trees = new Map<string,Tree>();
   const memos = (name: string) => name === 'memos' || name.startsWith('memos-');
   for (const plan of plans) {
@@ -189,7 +196,8 @@ async function prepareSkillTrees(plans: InstallPlan[], others: Record<string, un
     for (let directory = dirname(path); dirname(directory) !== directory; directory = dirname(directory)) {
       if (!memos(basename(directory))) continue;
       const root = await installPath(dirname(directory));
-      if (roots.has(root)) return { path: join(root,basename(directory)), file: relative(directory,path) };
+      const treePath = join(root,basename(directory));
+      if (roots.has(root) || trees.get(treePath)?.removals) return { path: treePath, file: relative(directory,path) };
     }
   }
   for (const [root, owners] of roots) {
@@ -198,12 +206,61 @@ async function prepareSkillTrees(plans: InstallPlan[], others: Record<string, un
       const path = join(root,entry.name); trees.set(path,{path,files:null,owners});
     }
   }
+  const external = new Set(await Promise.all(others.filter(manifest => manifest.installed !== false).flatMap(ownedFiles).map(file => installPath(file.path))));
+  // Uninstall only recorded, unshared directories; updates may also retire old bundles.
+  for (const plan of plans) if (plan.manifest === null) for (const file of ownedFiles(plan.previous)) {
+    if (basename(file.path) !== 'SKILL.md' || !memos(basename(dirname(file.path))) || external.has(await installPath(file.path))) continue;
+    const path = join(await installPath(dirname(dirname(file.path))), basename(dirname(file.path)));
+    const tree: Tree = trees.get(path) ?? { path, files: null, owners: new Set<string>() };
+    tree.removals ??= new Set(); tree.owners.add(plan.id); trees.set(path, tree);
+  }
   for (const plan of plans) for (const file of plan.writes) {
     const location = await locate(file.path); if (!location) continue;
     const tree = trees.get(location.path) ?? {path:location.path,files:null,owners:roots.get(dirname(location.path))!};
     tree.files ??= new Map();
     if (tree.files.has(location.file) && tree.files.get(location.file) !== file.text) throw new Error(`Conflicting adapter contents for shared file: ${file.path}`);
     tree.files.set(location.file,file.text); trees.set(tree.path,tree);
+  }
+  // Original hashes and version labels belong to the previous owners, not the incoming release.
+  const known = new Map<string,{hashes:Set<string>;versions:Set<unknown>}>();
+  for (const plan of plans) for (const file of ownedFiles(plan.previous)) if (basename(file.path) === 'SKILL.md') {
+    const location = await locate(file.path); if (!location || location.file !== 'SKILL.md') continue;
+    const entry = known.get(location.path) ?? {hashes:new Set<string>(),versions:new Set<unknown>()};
+    entry.hashes.add(file.hash); entry.versions.add(plan.previous.pluginVersion); known.set(location.path,entry);
+  }
+  for (const tree of trees.values()) {
+    const entries = await readdir(tree.path,{withFileTypes:true}).catch(error => {
+      if (['ENOENT','ENOTDIR'].includes(error.code)) return []; throw error;
+    });
+    for (const entry of entries) if (entry.isFile() && /^SKILL-.*-customized(?:-\d+)?\.md$/.test(entry.name) && !tree.files?.has(entry.name)) {
+      tree.archives ??= new Map(); tree.archives.set(entry.name,await readFile(join(tree.path,entry.name)));
+      if (!tree.removals) tree.files ??= new Map();
+    }
+    const current = await readFile(join(tree.path,'SKILL.md')).catch(error => {
+      if (['ENOENT','ENOTDIR'].includes(error.code)) return null; throw error;
+    });
+    const previous = known.get(tree.path), next = tree.files?.get('SKILL.md');
+    if (current !== null && (previous ? !previous.hashes.has(digest(current)) : next === undefined || !current.equals(Buffer.from(next)))) {
+      const version = previous?.versions.size === 1 ? previous.versions.values().next().value : undefined;
+      const name = customizedSkillName(version,new Set([...entries.map(entry=>entry.name),...tree.files?.keys()??[],...tree.archives?.keys()??[]]));
+      tree.archives ??= new Map(); tree.archives.set(name,current);
+      if (!tree.removals) tree.files ??= new Map();
+      for (const plan of plans) if (tree.owners.has(plan.id)) plan.instructions.push(`Saved customized Skill: ${join(tree.path,name)}`);
+    }
+  }
+  for (const plan of plans) if (plan.manifest === null) for (const file of ownedFiles(plan.previous)) {
+    const location = await locate(file.path), tree = location && trees.get(location.path);
+    if (!location || !tree?.removals || external.has(await installPath(file.path))) continue;
+    const stat = await lstat(file.path).catch(error => { if (['ENOENT','ENOTDIR'].includes(error.code)) return null; throw error; });
+    if (!stat) continue;
+    if (location.file === 'SKILL.md') { tree.removals.add(location.file); continue; }
+    let linked = stat.isSymbolicLink();
+    for (let directory = dirname(location.file); directory !== '.' && !linked; directory = dirname(directory))
+      linked = (await lstat(join(tree.path,directory))).isSymbolicLink();
+    if (linked) { plan.instructions.push(`Preserved the legacy file link and its target: ${file.path}`); continue; }
+    const current = await readFile(file.path);
+    if (digest(current) === file.hash) tree.removals.add(location.file);
+    else plan.instructions.push(`Preserved the modified legacy file: ${file.path}`);
   }
   async function fingerprint(path: string): Promise<string | null> {
     const hash = createHash('sha256');
@@ -218,6 +275,7 @@ async function prepareSkillTrees(plans: InstallPlan[], others: Record<string, un
     catch (error) { if (object(error).code !== 'ENOENT') throw error; return null; }
   }
   async function matches(tree: Tree) {
+    if (tree.removals) return tree.removals.size === 0 && !tree.archives?.size && !tree.files;
     if (!tree.files) return tree.original === null;
     let count = 0;
     async function visit(path: string): Promise<boolean> {
@@ -229,11 +287,11 @@ async function prepareSkillTrees(plans: InstallPlan[], others: Record<string, un
         for (const child of await readdir(path)) if (!await visit(join(path,child))) return false;
         return true;
       }
-      const text = tree.files!.get(name);
+      const text = tree.files!.get(name) ?? tree.archives?.get(name);
       if (!stat.isFile() || text === undefined || !(await readFile(path)).equals(Buffer.from(text))) return false;
       count++; return true;
     }
-    return await visit(tree.path) && count === tree.files.size;
+    return await visit(tree.path) && count === tree.files.size + (tree.archives?.size ?? 0);
   }
   const changed = new Set<string>(), replacements: Tree[] = [];
   for (const tree of trees.values()) {
@@ -242,8 +300,11 @@ async function prepareSkillTrees(plans: InstallPlan[], others: Record<string, un
   }
   for (const manifest of others) if (manifest.installed !== false) for (const file of ownedFiles(manifest)) {
     const location = await locate(file.path), tree = location && replacements.find(tree => tree.path === location.path);
-    if (tree && (!tree.files?.has(location!.file) || digest(tree.files.get(location!.file)!) !== file.hash))
-      throw new Error(`Shared file requires updating its other configured Agent(s) together: ${file.path}`);
+    if (tree) {
+      const next = tree.files?.get(location!.file) ?? tree.archives?.get(location!.file);
+      if (tree.removals && !tree.removals.has(location!.file) && next === undefined) continue;
+      if (next === undefined || digest(next) !== file.hash) throw new Error(`Shared file requires updating its other configured Agent(s) together: ${file.path}`);
+    }
   }
   return {
     changed,
@@ -254,13 +315,17 @@ async function prepareSkillTrees(plans: InstallPlan[], others: Record<string, un
         await mkdir(dirname(tree.path),{recursive:true});
         tree.backup = await mkdtemp(join(dirname(tree.path),'.memos-skill-update-'));
         const next = join(tree.backup,'new');
-        if (tree.files) {
-          await mkdir(next);
-          for (const [name,text] of tree.files) { const path=join(next,name); await mkdir(dirname(path),{recursive:true}); await writeFile(path,text,{mode:0o600}); }
+        const keep = tree.files || tree.removals || tree.archives?.size;
+        if (keep) {
+          if (tree.removals && tree.original !== null && !(await lstat(tree.path)).isSymbolicLink())
+            await cp(tree.path,next,{recursive:true,dereference:false,verbatimSymlinks:true});
+          else await mkdir(next);
+          for (const name of tree.removals ?? []) await rm(join(next,name),{force:true});
+          for (const [name,text] of [...tree.files??[],...tree.archives??[]]) { const path=join(next,name); await mkdir(dirname(path),{recursive:true}); await writeFile(path,text,{mode:0o600}); }
           tree.next = await fingerprint(next);
         }
         if (tree.original !== null) await rename(tree.path,join(tree.backup,'old'));
-        if (tree.files) await rename(next,tree.path);
+        if (keep) await rename(next,tree.path);
       }
     },
     async rollback() {

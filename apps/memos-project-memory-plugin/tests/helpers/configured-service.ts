@@ -50,3 +50,11 @@ export class Store extends Storage {
         if (this.temporaryHome) rmSync(this.temporaryHome, { recursive: true, force: true });
     }
 }
+
+// Supply a complete account snapshot independently of the project's memory API.
+export function accountSpaces(service: Service, ...ids: string[]) {
+    const execute = service.personal.execute.bind(service.personal);
+    service.personal.execute = async (command, input) => command === 'space list'
+        ? { ok: true, status: 'SUCCESS', data: { code: 0, data: { list: ids.map(space_id => ({ space_id })) } }, error: null }
+        : execute(command, input);
+}

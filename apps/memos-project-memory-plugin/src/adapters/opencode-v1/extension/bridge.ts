@@ -1,3 +1,4 @@
+import { retrievalNotice } from '../../_shared/memory-guidance.ts';
 import { randomUUID } from 'node:crypto';
 import { messageMetadata } from '../../_shared/transcript.ts';
 import { isMemoryActive, serviceRequest } from '../../_shared/client.ts';
@@ -20,6 +21,7 @@ export class Bridge {
  readonly creationContexts = new Map<string, CreateCallContext>();
  private readonly retrievals = new Map<string, { conversationId: string; content: string; delivered: boolean }>();
  private readonly overviews = new Map<string,{content:string;sessionId:string;delivered:boolean;acknowledged:boolean}>();
+ private readonly deferred = new Map<string, TraceInput[]>();
  private readonly pending = new Map<string, Promise<EventResult>>();
  readonly agent: string; readonly cwd: string; readonly send: Send;
  constructor(agent: string, cwd: string, send: Send = sendEvent) { this.agent=agent;this.cwd=cwd;this.send=send; }
@@ -31,14 +33,17 @@ export class Bridge {
   this.clear(session); return false;
  }
  private clear(session: string) { this.contexts.delete(session);this.retrievals.delete(session);this.overviews.delete(session);if(!this.send.createContext)this.turns.delete(session); }
+ currentCreation(session:string,key?:string) {
+  return key && this.turns.get(session)===key ? this.creationContexts.get(session) : undefined;
+ }
  async start(session: string) { return this.dispatch(session,'session-start'); }
- async prepareCreation(session:string,event:AgentEvent['event'],turnKey?:string,createdAt?:string) {
+ private async prepareCreation(session:string,event:AgentEvent['event'],turnKey?:string,createdAt?:string) {
   if(!this.send.createContext)return;
   throwIfExpired(currentBudget().deadlineAt);
   this.creationContexts.delete(session);
   const creation=await this.send.createContext(createIdentity({agentType:this.agent,nativeSessionId:session,cwd:this.cwd,event,turnKey,createdAt:createdAt ?? new Date().toISOString()}));
   throwIfExpired(currentBudget().deadlineAt);
-  if(creation.createContext)this.creationContexts.set(session,creation);
+  if(event==='turn-start'&&creation.createContext)this.creationContexts.set(session,creation);
  }
  async turn(session: string, key: string, records: TraceInput[] = [], userInput?: string) {
   if (!session || !key) throw new Error('Host session and user input identity are required');
@@ -61,12 +66,40 @@ export class Bridge {
    }
    if(this.send.createContext&&event!=='trace-available') {
     const startedAt = records?.map(record => messageMetadata(record.message ?? {role:'user',content:''},record.raw).chat_time).filter((time):time is string=>!!time).sort()[0];
-    await this.prepareCreation(session,event,turnKey,startedAt);
+    try { await this.prepareCreation(session,event,turnKey,startedAt); }
+    catch { throwIfExpired(deadlineAt); process.stderr.write('[memos-project-memory] CONTEXT_UNAVAILABLE\n'); }
    }
-   if (!await this.active(session)) return {sessionId:'',conversationId:null,context:'',overview:''};
+   const empty = {sessionId:'',conversationId:null,context:'',overview:''};
+   let result: EventResult, admitted=false;
+   try {
+    if (!await this.active(session)) { this.deferred.delete(session); return empty; }
+    throwIfExpired(deadlineAt);
+    admitted=true;
+    const pending=this.deferred.get(session);
+    if(pending?.length) input.records=[...pending,...records??[]];
+    result=await this.send(input);
+    this.deferred.delete(session);
+   } catch(error) {
+    throwIfExpired(deadlineAt);
+    if(!this.send.createContext)throw error;
+    const code=(error as {code?:string})?.code;
+    const oversized=code==='CAPTURE_TOO_LARGE'||code==='PAYLOAD_TOO_LARGE';
+    // Only retry already-read traces. Never replay a lifecycle event or bind a trace to a later turn.
+    if(oversized||event==='session-end')this.deferred.delete(session);
+    else if(admitted&&input.records?.length&&turnKey){
+     const unique=new Map<string,TraceInput>();
+     for(const record of input.records){
+      const nativeTurnId=record.nativeTurnId??turnKey;
+      unique.set(JSON.stringify([nativeTurnId,record.sourceId]),{...record,nativeTurnId});
+     }
+     this.deferred.set(session,[...unique.values()]);
+    }
+    process.stderr.write('[memos-project-memory] '+(oversized?'CAPTURE_TOO_LARGE':'CAPTURE_UNAVAILABLE')+'\n');
+    return {...empty,retrieval:{status:'UNAVAILABLE',content:''}};
+   }
    throwIfExpired(deadlineAt);
-   const result=await this.send(input);
-   throwIfExpired(deadlineAt);
+   // A trace response can refer to the previous stored turn when turn-start failed.
+   if(event==='trace-available'&&turnKey&&!this.contexts.has(session))return result;
    const overview=this.overviews.get(session);
    if(event==='session-start') {
     this.overviews.set(session,{content:result.overview,sessionId:result.sessionId,
@@ -76,7 +109,7 @@ export class Bridge {
    } else if(overview)overview.sessionId=result.sessionId;
    const previous=this.retrievals.get(session);
    if (result.retrieval && result.conversationId) this.retrievals.set(session,{conversationId:result.conversationId,
-    content:result.retrieval.content,delivered:previous?.conversationId===result.conversationId&&previous.delivered});
+    content:retrievalNotice(result.retrieval.status)||result.retrieval.content,delivered:previous?.conversationId===result.conversationId&&previous.delivered});
    else if(previous?.conversationId!==result.conversationId)this.retrievals.delete(session);
    if (result.sessionId) this.contexts.set(session,result);
    else {this.contexts.delete(session);this.retrievals.delete(session);}
