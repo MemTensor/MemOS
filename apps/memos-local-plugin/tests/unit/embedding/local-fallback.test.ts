@@ -138,6 +138,43 @@ describe("non-Windows local embedding process fallback", () => {
     expect(pipeline).toHaveBeenCalledTimes(1);
   });
 
+  it("drops a cached in-process extractor that fails at inference time", async () => {
+    pipeline.mockResolvedValueOnce(async () => {
+      throw unsupportedDeviceError();
+    });
+    const p = provider();
+    const pending = p.embed(["hello"], "query", ctx());
+    await vi.waitFor(() => expect(fork).toHaveBeenCalledTimes(1));
+    const child = children[0]!;
+    await vi.waitFor(() => expect(child.send).toHaveBeenCalledTimes(1));
+    const request = child.send.mock.calls[0]![0] as { id: number };
+    child.emit("message", {
+      type: "result",
+      id: request.id,
+      vectors: [[1, 0]],
+    });
+    await expect(pending).resolves.toEqual([[1, 0]]);
+
+    // The broken in-process extractor must not stay cached for other providers.
+    pipeline.mockResolvedValueOnce(async () => ({
+      data: new Float32Array([1, 2]),
+    }));
+    await expect(provider().embed(["x"], "query", ctx())).resolves.toEqual([
+      [1, 2],
+    ]);
+    expect(pipeline).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not fall back for unsupported-device errors with a non-empty device list", async () => {
+    pipeline.mockRejectedValueOnce(
+      new Error('Unsupported device: "cpu". Should be one of: wasm, webgpu.'),
+    );
+    await expect(provider().embed(["hello"], "query", ctx())).rejects.toThrow(
+      "Unsupported device",
+    );
+    expect(fork).not.toHaveBeenCalled();
+  });
+
   it("does not fall back for unrelated in-process errors", async () => {
     pipeline.mockRejectedValueOnce(new Error("model download failed"));
     await expect(
