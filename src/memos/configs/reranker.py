@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field
 class RerankerConfigFactory(BaseModel):
     """
     {
-      "backend": "http_bge" | "cosine_local" | "noop",
+      "backend": "http_bge" | "assetfeed" | "cosine_local" | "noop",
       "config": { ... backend-specific ... }
     }
     """
