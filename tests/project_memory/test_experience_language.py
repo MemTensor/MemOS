@@ -153,13 +153,23 @@ def test_no_language_detection_for_other_memory_types():
 
 
 @pytest.mark.parametrize("lang", ["zh", "en"])
-def test_project_facts_and_member_corrections_are_experience_only(lang):
+def test_experience_prompts_focus_on_execution_and_feedback(lang):
     prompt = experience.prompt({"experience_limit": "123"}, lang)
     merge = prompts.EXP_MERGE if lang == "zh" else prompts.EXP_MERGE_EN
-    assert ("项目知识" if lang == "zh" else "project knowledge") in prompt
-    assert ("人类反馈" if lang == "zh" else "human feedback") in prompt
+    assert ("① Agent 执行与试错" if lang == "zh" else "1. Agent execution") in prompt
+    assert ("② 人类反馈" if lang == "zh" else "2. Human feedback") in prompt
+    for text in (prompt, merge):
+        for term in (
+            "项目知识",
+            "项目事实",
+            "项目约束",
+            "project knowledge",
+            "project fact",
+            "project constraint",
+        ):
+            assert term not in text.lower()
     assert "new_card.quote" in merge
-    assert ("依赖关系" if lang == "zh" else "dependencies") in merge
+    assert ("操作细节" if lang == "zh" else "operational detail") in merge
 
 
 @pytest.mark.parametrize("quote", ["检查路由表。", "不存在的方案。"])
@@ -279,7 +289,7 @@ def test_experience_prompt_gives_alternative_examples_and_rechecks_benefit(
             "包括适用范围、例外以及后续变更、撤销或恢复",
             "成员或 Agent 明确报告、可以核对的项目进展",
             "先判断信息属于哪类记忆，再判断其复用价值",
-            "③ 人类反馈",
+            "② 人类反馈",
             "团队决策（decision）或任务进展（timeline）的，一律不得抽取为经验",
             "## 输出前核验",
             "复述团队决策（decision）或任务进展（timeline），就删除该草稿",
@@ -289,7 +299,7 @@ def test_experience_prompt_gives_alternative_examples_and_rechecks_benefit(
             "scope, exceptions and subsequent changes, withdrawals or reinstatements",
             "verifiable project progress explicitly reported by a member or the Agent",
             "Identify the memory type before assessing reuse value",
-            "3. Human feedback",
+            "2. Human feedback",
             "never extract a team decision (decision) or task progress (timeline) as an experience",
             "## Checks before output",
             "Discard it if it merely restates a team decision (decision) or task progress (timeline)",
