@@ -291,7 +291,9 @@ export class InProcessLocalEmbeddingProvider implements EmbeddingProvider {
  */
 function isUnsupportedDeviceError(error: unknown): boolean {
   return (
-    error instanceof Error && error.message.startsWith("Unsupported device:")
+    error instanceof Error &&
+    error.message.startsWith("Unsupported device:") &&
+    error.message.endsWith("Should be one of: .")
   );
 }
 
@@ -312,24 +314,28 @@ export class LocalEmbeddingProvider implements EmbeddingProvider {
       this.isolated ??= acquireLocalEmbeddingProcess();
       return this.isolated.embed(texts, ctx);
     }
-    return this.inProcess.embed(texts, role, ctx).catch((error: unknown) => {
-      if (!isUnsupportedDeviceError(error)) throw error;
-      // Another module sharing the host process may have injected its own
-      // ONNX runtime (for example a host memory or embedding plugin). The
-      // isolated child starts without that runtime, so retry there and stay
-      // there for this provider.
-      this.useIsolated = true;
-      this.isolated ??= acquireLocalEmbeddingProcess();
-      return this.isolated.embed(texts, ctx);
-    });
+    return this.inProcess
+      .embed(texts, role, ctx)
+      .catch(async (error: unknown) => {
+        if (!isUnsupportedDeviceError(error)) throw error;
+        // Another module sharing the host process may have injected its own
+        // ONNX runtime (for example a host memory or embedding plugin). The
+        // isolated child starts without that runtime, so retry there and stay
+        // there for this provider. Drop the in-process cache too: the error
+        // can surface at inference time after the pipeline was created, and
+        // the broken extractor must not stay referenced.
+        this.useIsolated = true;
+        await this.inProcess.close();
+        this.isolated ??= acquireLocalEmbeddingProcess();
+        return this.isolated.embed(texts, ctx);
+      });
   }
 
   async close(): Promise<void> {
+    await this.inProcess.close();
     if (this.isolated) {
       releaseLocalEmbeddingProcess(this.isolated);
       this.isolated = undefined;
-    } else {
-      await this.inProcess.close();
     }
   }
 }
