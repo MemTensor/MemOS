@@ -19,7 +19,7 @@ import { runInNewContext } from 'node:vm';
     const nodes = new Map<string, Element>();
     const node = (id: string) => { if (!nodes.has(id)) nodes.set(id, new Element()); return nodes.get(id)!; };
     const form = node('#config-form');
-    for (const name of ['apiKey', 'userId', 'historyUploadConfirmCount', 'historyLookbackCount', 'historyLookbackUnit', 'historyTurnLimit', 'submit']) {
+    for (const name of ['baseUrl', 'apiKey', 'userId', 'historyLookbackCount', 'historyLookbackUnit', 'historyTurnLimit', 'submit']) {
       const field = new Element(); field.name = name; form.elements[name] = field;
     }
     const document = { querySelector: node, querySelectorAll: () => [], createElement: () => new Element(), addEventListener() {} };
@@ -35,10 +35,11 @@ import { runInNewContext } from 'node:vm';
       if (path === '/api/config/reveal-key') return { ok: true, json: revealKey };
       const body = JSON.parse(options.body);
       if (body.apiKey !== undefined) savedKey = body.apiKey;
+      if (body.baseUrl && new URL(body.baseUrl).pathname === '/') body.baseUrl = body.baseUrl.replace(/\/+$/, '') + '/api/openmem/v1';
       return { ok: true, json: async () => ({ ...body, historyLimits: { days: 92, months: 3, turns: 50000 }, apiKey: undefined, apiKeyLength: savedKey.length, keyConfigured: !!savedKey }) };
     } };
     runInNewContext(source + `\nreload = async () => {}; globalThis.app = { setConfig(next) { config = next; }, renderSettings };`, context);
-    context.app.setConfig({ authMode: 'token', baseUrl: 'https://example.invalid/api/openmem/v1', userId: 'user', uploadMaxTokens: 39000, historyLookback: { count: 7, unit: 'days' }, historyTurnLimit: 1000, historyLimits: { days: 92, months: 3, turns: 50000 }, historyUploadConfirmCount: 100, connectionConfigured: true, keyConfigured: true, apiKeyLength: 12 });
+    context.app.setConfig({ authMode: 'token', baseUrl: 'https://memos.example.invalid/api/openmem/v1', userId: 'user', uploadMaxTokens: 39000, historyLookback: { count: 7, unit: 'days' }, historyTurnLimit: 1000, historyLimits: { days: 92, months: 3, turns: 50000 }, connectionConfigured: true, keyConfigured: true, apiKeyLength: 12 });
     return { app: context.app, form, requests, clear: node('#clear-api-key'), toggle: node('#toggle-api-key'),
       dialog: node('#settings-dialog'), notice: node('#config-notice'), setReveal(fn: typeof revealKey) { revealKey = fn; } };
   }
@@ -53,6 +54,27 @@ import { runInNewContext } from 'node:vm';
     assert.equal(field.type, 'password'); assert.equal(field.value, 'replacement');
     await h.form.listeners.submit!({ preventDefault() {}, currentTarget: h.form });
     assert.equal(JSON.parse(h.requests[0]!.options.body).apiKey, 'replacement');
+  });
+
+  test('settings show only the cloud domain and save a replacement without replacing the saved Key', async () => {
+    const h = await harness(); h.app.renderSettings();
+    assert.equal(h.form.elements.baseUrl!.value, 'https://memos.example.invalid');
+    h.form.elements.baseUrl!.value = ' https://another.invalid ';
+    await h.form.listeners.submit!({ preventDefault() {}, currentTarget: h.form });
+    const request = h.requests[0]!;
+    assert.equal(request.path, '/api/config');
+    assert.equal(request.options.method, 'PUT');
+    const body = JSON.parse(request.options.body);
+    assert.equal(body.baseUrl, 'https://another.invalid');
+    assert.equal(Object.hasOwn(body, 'apiKey'), false);
+    assert.equal(h.form.elements.baseUrl!.value, body.baseUrl);
+    assert.match(h.notice.text, /设置已保存/);
+  });
+
+  test('saving other settings does not resubmit the displayed cloud domain as a connection change', async () => {
+    const h = await harness(); h.app.renderSettings();
+    await h.form.listeners.submit!({ preventDefault() {}, currentTarget: h.form });
+    assert.equal(Object.hasOwn(JSON.parse(h.requests[0]!.options.body), 'baseUrl'), false);
   });
 
   test('settings discard a revealed Key on close and ignore a reveal response after clearing', async () => {
@@ -85,93 +107,36 @@ import { runInNewContext } from 'node:vm';
     fields.historyTurnLimit!.value = '2400';
     await h.form.listeners.submit!({ preventDefault() {}, currentTarget: h.form });
     assert.deepEqual(JSON.parse(h.requests.at(-1)!.options.body), {
-      historyUploadConfirmCount: 100, historyLookback: { count: 2, unit: 'months' }, historyTurnLimit: 2400,
+      historyLookback: { count: 2, unit: 'months' }, historyTurnLimit: 2400,
     });
   });
 }
 
-// viewer-history
-{
-  class Element {
-    children: Element[] = []; textContent = ''; className = ''; hidden = false; disabled = false;
-    open = false; returnValue = ''; focused = false;
-    listeners: Record<string, (...args:any[])=>any> = {}; attributes:Record<string,string> = {};
-    append(...nodes:Element[]) { this.children.push(...nodes); }
-    replaceChildren(...nodes:Element[]) { this.children=nodes;this.textContent=''; }
-    addEventListener(name:string,callback:(...args:any[])=>any) { this.listeners[name]=callback; }
-    setAttribute(name:string,value:string) { this.attributes[name]=value; }
-    showModal() { this.open = true; }
-    close(value = this.returnValue) { if (!this.open) return; this.returnValue = value; this.open = false; this.listeners.close?.(); }
-    focus() { this.focused = true; }
-    get text():string { return this.textContent+this.children.map(node=>node.text).join(''); }
-  }
-  async function harness() {
-    const nodes=new Map<string,Element>(),requests:Array<{path:string;options:any;finish(body:unknown,status?:number):void;fail(error:Error):void}>=[],timers=new Map<number,()=>Promise<void>>();
-    let timer=0;
-    const node=(selector:string)=>{if(!nodes.has(selector))nodes.set(selector,new Element());return nodes.get(selector)!;};
-    const document={createElement:()=>new Element(),querySelector:node,querySelectorAll:()=>[],addEventListener(){}};
-    (globalThis as any).document=document;
-    // @ts-expect-error viewer is intentionally plain browser JavaScript
-    const view=await import('../viewer/view.js');
-    const source=(await readFile(new URL('../viewer/app.js',import.meta.url),'utf8')).replace(/^import .*?;\n/,'').replace(/\nreload\(\)\.catch\([\s\S]*$/,'');
-    const context:any={...view,document,window:{location:{hash:''},scrollTo(){},addEventListener(){},confirm(){throw new Error('System confirmation is forbidden');}},setTimeout:(callback:()=>Promise<void>)=>{timers.set(++timer,callback);return timer;},clearTimeout:(id:number)=>timers.delete(id),fetch:(path:string,options:any)=>new Promise((resolve,reject)=>requests.push({path,options,finish:(body,status=200)=>resolve({ok:status===200,status,json:async()=>body}),fail:reject}))};
-    runInNewContext(source+`\nglobalThis.app={setState(next){state=next;window.location.hash='#projects';},changeHistory,renderBindings,pollProjects};`,context);
-    return {app:context.app,node,requests,view,timers};
-  }
-  const flush=()=>new Promise(resolve=>setImmediate(resolve));
-  const state=(scope:any)=>({bindings:[{...structuredClone(scope),history:{historyUploadConfirmCount:100,...structuredClone(scope.history)}}],projects:[{id:'wrong-project',name:'不应显示'}],sessions:[],tasks:[],batches:[],recalls:[],diagnostics:[]});
-  const scope={id:'agent/project',agentType:'codex-cli',name:'当前绑定',spaceIds:['space'],history:{status:'ready',pending:1,uploading:false,canUpload:true}};
+test('Viewer retires history controls, confirmation settings and dedicated binding polling', async () => {
+  const html = await readFile(new URL('../viewer/index.html', import.meta.url), 'utf8');
+  const app = await readFile(new URL('../viewer/app.js', import.meta.url), 'utf8');
+  assert.equal(/history-upload-dialog|historyUploadConfirmCount/.test(html), false);
+  assert.equal(/changeHistory|confirmHistoryUpload|pollProjects|projectPoll|historyUploadConfirmCount/.test(app), false);
+});
 
-  test('101 independent records confirmed by the user submit once regardless of Space count',async()=>{
-    const h=await harness(),current=structuredClone(scope);
-    h.app.setState(state(current));const operation=h.app.changeHistory(current,new Element(),false);
-    h.requests[0].finish(state({...scope,spaceIds:['A','B'],history:{...scope.history,status:'ready',pending:101}}).bindings);await flush();
-    assert.equal(h.node('#history-upload-dialog').open,true);
-    assert.match(h.node('#history-upload-count').text,/101/);
-    assert.equal(h.node('#history-upload-project').text,scope.name);
-    assert.equal(h.node('#history-upload-cancel').focused,true);
-    assert.equal(h.requests.length,1);
-    h.node('#history-upload-dialog').close('upload');await flush();
-    assert.equal(h.requests[1].path,'/api/projects/agent%2Fproject/history');h.requests[1].finish({});await flush();
-    h.requests[2].finish(state({...scope,history:{status:'ready',pending:0,recordCount:101,uploading:false}}).bindings);await operation;
-    assert.match(h.node('#project-list').text,/已完成/);assert.equal(h.requests.filter(r=>r.options?.method==='POST').length,1);
-  });
-
-  test('automatic status is per Space, shows skips and errors, and polls until all jobs finish', async () => {
-    const h = await harness();
-    const automatic = [
-      {spaceId:'space-1', phase:'scan', skippedTurns:0, skippedMessages:0},
-      {spaceId:'space-2', phase:'upload', skippedTurns:2, skippedMessages:3},
-      {spaceId:'space-3', phase:'done', skippedTurns:0, skippedMessages:0},
-      {spaceId:'space-4', phase:'failed', skippedTurns:0, skippedMessages:0, error:'source unavailable'},
-    ];
-    const project = {...scope, spaceIds:automatic.map(job => job.spaceId), history:{...scope.history,automatic}};
-    h.app.setState(state(project));
-    h.app.renderBindings();
-    const list = h.node('#project-list');
-    assert.match(list.text,/space-1 · 扫描中/);
-    assert.match(list.text,/space-2 · 上传中 · 跳过 2 轮、3 条消息/);
-    assert.match(list.text,/space-3 · 已完成/);
-    assert.match(list.text,/space-4 · 失败 · source unavailable/);
-    assert.match(list.text,/上传历史/);
-    assert.match(list.text,/扫描历史/);
-    // @ts-expect-error viewer is intentionally plain browser JavaScript
-    const {setLanguage} = await import('../viewer/i18n.js');
-    try {
-      setLanguage('en',list);
-      assert.match(list.text,/space-2 · Uploading · Skipped 2 turns and 3 messages/);
-    } finally { setLanguage('zh',list); }
-    h.app.pollProjects();
-    assert.equal(h.timers.size,1);
-    const [id,callback] = [...h.timers][0]!;
-    h.timers.delete(id);
-    const poll = callback();
-    assert.equal(h.requests[0]!.path,'/api/bind');
-    h.requests[0]!.finish(state({...project, history:{...project.history, automatic:automatic.map(job => ({...job,phase:'done'}))}}).bindings);
-    await poll;
-    assert.equal(h.timers.size,0);
-  });
-}
+test('the automatic history settings heading switches between Chinese and English', async () => {
+  const html = await readFile(new URL('../viewer/index.html', import.meta.url), 'utf8');
+  const title = html.match(/<h3>([^<]+)<\/h3>\s*<p class="hint" id="automatic-history-settings-hint"/)?.[1];
+  assert.ok(title, 'automatic history settings heading exists');
+  const text = { nodeType: 3, data: title };
+  const root = { tagName: 'DIV', childNodes: [text], getAttribute: () => null, querySelectorAll: () => [] };
+  // @ts-expect-error Viewer translations are intentionally plain browser JavaScript.
+  const { getLanguage, initTranslations, setLanguage } = await import('../viewer/i18n.js');
+  const previous = getLanguage();
+  try {
+    setLanguage('zh', root);
+    initTranslations(root);
+    setLanguage('en', root);
+    assert.equal(text.data, 'Automatic History Upload');
+    setLanguage('zh', root);
+    assert.equal(text.data, '自动历史上传');
+  } finally { setLanguage(previous, root); }
+});
 
 // viewer-hook-authorization
 {
@@ -200,7 +165,7 @@ import { runInNewContext } from 'node:vm';
       fetch: async (path: string) => {
         requests.push(path);
         if (unavailable && path.endsWith('/authorization')) throw new Error('offline');
-        return { ok: true, json: async () => path === '/api/adapters'
+        return { ok: true, json: async () => path === '/api/adapters?defaultsOnly=1'
           ? [{ id: 'codex-cli', name: 'Codex', installed: true, limitations: ['Hook trust'] }]
           : path.endsWith('/authorization') ? { status } : { installed: true, authorization: { status } } };
       } };
@@ -270,8 +235,8 @@ import { runInNewContext } from 'node:vm';
     runInNewContext(source + `
     let reloadCount = 0;
     reload = async () => { reloadCount++; };
-    globalThis.app = { setProjectSpaceMode, loadProjectOptions, setBindings(bindings) { state.bindings = bindings; }, get reloadCount() { return reloadCount; },
-      select() { window.location.hash='#projects'; adapters=[{agentId:'codex-cli',name:'Codex CLI',installed:true}]; projectOptions=[{name:'First',root:'/first'}]; }
+    globalThis.app = { setProjectSpaceMode, loadProjectOptions, displayProjectOptions, renderBindings, setBindings(bindings) { state.bindings = bindings; }, get reloadCount() { return reloadCount; },
+      select(bindingStatus) { window.location.hash='#projects'; adapters=[{agentId:'codex-cli',name:'Codex CLI',installed:true}]; projectOptions=[{name:'First',root:'/first',bindingStatus}]; }
     };`, context);
     context.app.select(); form.elements.agentType.value = 'codex-cli'; form.elements.root.value = '/first';
     const event = (currentTarget: Element) => ({ currentTarget, target: currentTarget, preventDefault() {} });
@@ -280,6 +245,97 @@ import { runInNewContext } from 'node:vm';
     return { app: context.app, form, node, requests, alerts, submit, click };
   }
   const body = (request: Request) => JSON.parse(request.options.body);
+
+  test('binding filters apply locally to eligible rows and leave the project form alone', async () => {
+    const { app, node, form, requests } = await harness();
+    const filters = node('#binding-filters'), agent = node('#binding-agent'), path = node('#binding-path');
+    const submit = () => filters.listeners.submit!({ preventDefault() {} });
+    const count = () => node('#binding-count').textContent;
+    app.setBindings([
+      { agentType: 'codex-cli', root: '/Team/Alpha', spaceIds: ['a','b'] },
+      { agentType: 'codex-cli', root: '/Other/Alpha', spaceIds: ['c'], name: 'Team' },
+      { agentType: 'workbuddy', root: '/Team/Beta', spaceIds: ['d'] },
+      { agentType: 'hidden', root: '/Team/Gamma', spaceIds: ['e'], configured: false },
+      { agentType: 'empty', root: '/Team/Delta', spaceIds: [] },
+    ]);
+    app.renderBindings();
+    assert.deepEqual(agent.children.map(option => option.value), ['', 'codex-cli', 'workbuddy']);
+    agent.value = 'codex-cli';
+    assert.equal(count(), '3');
+    submit(); assert.equal(count(), '2');
+    path.value = '  eAm/  ';
+    app.renderBindings(); assert.equal(count(), '2');
+    submit(); assert.equal(count(), '1');
+    agent.value = ''; submit(); assert.equal(count(), '2');
+    agent.value = 'workbuddy'; path.value = 'Alpha'; submit(); assert.equal(count(), '0');
+    assert.equal(node('#project-list').children[0]?.textContent, '没有匹配的绑定关系');
+    filters.listeners.reset!(); assert.equal(count(), '3');
+    assert.equal(form.elements.agentType.value, 'codex-cli');
+    assert.equal(form.elements.root.value, '/first');
+    assert.equal(requests.length, 0);
+  });
+
+  test('binding pages show ten filtered projects, reset on search and clamp after removal', async () => {
+    const { app, node, requests } = await harness();
+    const bindings = Array.from({length: 28}, (_, i) => ({
+      id: String(i), agentType: i % 2 ? 'workbuddy' : 'codex-cli', root: '/team/' + i, spaceIds: ['a'],
+    }));
+    const rows = () => node('#project-list').children[0]!.children[1]!.children;
+    const firstId = () => rows()[0]!.children[2]!.children[0]!.attributes['data-scope-id'];
+    const pager = () => node('#binding-pages').children[0]!.children;
+    const next = () => pager()[2]!.listeners.click!();
+    app.setBindings(bindings); app.renderBindings();
+    assert.equal(rows().length, 10); assert.equal(pager()[0]!.disabled, true);
+    await next(); assert.equal(firstId(), '10');
+    await next(); assert.equal(rows().length, 8); assert.equal(pager()[2]!.disabled, true);
+    node('#binding-agent').value = 'workbuddy';
+    node('#binding-filters').listeners.submit!({ preventDefault() {} });
+    assert.equal(node('#binding-count').textContent, '14');
+    assert.equal(firstId(), '1'); assert.equal(rows().length, 10);
+    await next(); assert.equal(firstId(), '21'); assert.equal(rows().length, 4);
+    node('#binding-filters').listeners.reset!();
+    assert.equal(firstId(), '0');
+    await next(); await next();
+    app.setBindings(bindings.slice(0, 20)); app.renderBindings();
+    assert.equal(firstId(), '10'); assert.equal(pager()[2]!.disabled, true);
+    app.setBindings(bindings.slice(0, 10)); app.renderBindings();
+    assert.equal(node('#binding-pages').children.length, 0);
+    assert.equal(requests.length, 0);
+  });
+
+  test('Viewer explains a binding under another connection without exposing its Space IDs', async () => {
+    const h = await harness();
+    h.app.select('other-connection');
+    h.app.setProjectSpaceMode('create');
+    assert.equal(h.form.elements.submit.disabled,true);
+    assert.match(h.node('#project-space-help').textContent,/其他云连接/);
+    h.app.setProjectSpaceMode('bind');
+    await h.submit();
+    assert.equal(h.requests.length,0);
+  });
+
+  test('Viewer blocks active creation and re-enables both actions when unbound', async () => {
+    const h = await harness();
+    h.form.elements.spaceId.value = 'existing';
+    h.app.select('creating');
+    h.app.setProjectSpaceMode('bind');
+    assert.equal(h.form.elements.submit.disabled, true);
+    await h.submit();
+    assert.equal(h.requests.length, 0);
+    h.app.setBindings([{ agentType: 'codex-cli', name: 'First', root: '/first', spaceIds: [], bindingStatus: 'unbound' }]);
+    h.app.displayProjectOptions('codex-cli', [{ name: 'First', root: '/first', bindingStatus: 'creating' }]);
+    h.form.elements.root.value = '/first';
+    h.app.setProjectSpaceMode('create');
+    assert.equal(h.form.elements.submit.disabled, false);
+    assert.equal(h.node('#project-space-help').hidden, true);
+    h.app.setProjectSpaceMode('bind');
+    assert.equal(h.form.elements.spaceId.disabled, false);
+    assert.equal(h.form.elements.submit.disabled, false);
+    const binding = h.submit();
+    assert.deepEqual(body(h.requests[0]!), { name: 'First', root: '/first', agentType: 'codex-cli', spaceId: 'existing' });
+    h.requests[0]!.finish({ id: 'project', scopeId: 'scope' }); await binding;
+    assert.equal(h.app.reloadCount, 1);
+  });
 
   test('a known created Space ID survives binding failure and retry uses only existing binding', async () => {
     const h = await harness(); h.app.setProjectSpaceMode('create'); h.form.elements.spaceName.value = '已创建空间'; await h.submit();

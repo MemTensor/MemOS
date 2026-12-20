@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DoubaoHost } from '../../src/adapters/doubao-work/host.ts';
 
-import { logName, ack, metadata, lifecycle } from '../helpers/doubao-log.ts';
+import { logName, ack, metadata, lifecycle, line } from '../helpers/doubao-log.ts';
 
 async function setup(t: TestContext) {
   const home = await mkdtemp(join(tmpdir(), 'memos-doubao-metadata-'));
@@ -30,3 +30,22 @@ test('conflicting workspace, duplicate ACK index, failed end and missing native 
   await appendFile(path,lifecycle('100','201','301',true,{cancel_source:'user'})+metadata('100','/other','301',100)+lifecycle('100','201','301',true));await host.refresh();
   assert.deepEqual(host.completed(),[]);
 });
+
+test('2.38.25 verifies local CLI identity using query_send_timestamp without running_messages', async t => {
+  const {home,path:log,host} = await setup(t), start = Date.now()-3000;
+  await writeFile(log,workspace('100',home)+ack('100','201',1)+lifecycle('100','201','301',false,{query_send_timestamp:start}));
+  await host.refresh();
+  assert.equal(host.active('100','301')?.startedAt,start);
+  assert.equal(host.active('100','201'),undefined);
+  await appendFile(log,lifecycle('100','201','301',true,{query_send_timestamp:start}));
+  await host.refresh();
+  assert.equal(host.active('100','301'),undefined);
+  assert.equal(host.completed()[0]?.questionId,'201');
+  await appendFile(log,lifecycle('100','201','301',false,{query_send_timestamp:start+1}));
+  await host.refresh();
+  assert.deepEqual(host.completed(),[]);
+});
+
+function workspace(sid: string, root: string) {
+  return line({type:'event',eventName:'general_agent_task_param_workspace_changed',meta:{chatId:sid,resWorkspace:root}});
+}

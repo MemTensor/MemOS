@@ -1,8 +1,8 @@
 import { adapterConfigured } from '../adapters/installer.ts';
 import { isoTime } from '../adapters/_shared/transcript.ts';
 import { randomUUID } from 'node:crypto';
-import { chmodSync, realpathSync } from 'node:fs';
-import { sep } from 'node:path';
+import { chmodSync } from 'node:fs';
+import { resolve } from 'node:path';
 import type { Store, Session } from './store.ts';
 
 export interface MemoryScope {
@@ -98,31 +98,18 @@ ON CONFLICT(projectId,agentType) DO UPDATE SET id=excluded.id`).run(projectId, a
     }
 
     resolve(agentType: string, cwd: string, requireCurrentConnection = true): MemoryScope | undefined {
-        let projectId = this.store.projectForDirectory(cwd, agentType)?.id;
-        if (agentType === 'workbuddy') {
-            try {
-                const directory = realpathSync.native(cwd);
-                let depth = 0;
-                for (const project of this.store.rows('SELECT id,root FROM projects ORDER BY CASE WHEN id=? THEN 0 ELSE 1 END,createdAt,rowid', projectId ?? null)) {
-                    try {
-                        const root = realpathSync.native(String(project.root));
-                        if (root.length > depth && (directory === root || directory.startsWith(root.endsWith(sep) ? root : root + sep))) {
-                            projectId = String(project.id); depth = root.length;
-                        }
-                    } catch { /* An unavailable directory cannot establish a new match. */ }
-                }
-                if (!depth) projectId = undefined;
-            } catch { /* Keep the existing path lookup when the source directory is unavailable. */ }
-        }
+        const projectId = this.store.projectForDirectory(cwd)?.id;
         if (!projectId) return undefined;
         const row = this.store.row('SELECT id FROM project_agents WHERE projectId=? AND agentType=?', projectId, agentType);
         const scope = row?.id ? this.get(String(row.id)) : undefined;
         return scope?.spaceIds.length && this.configured(agentType) && (!requireCurrentConnection || this.store.matchesConnection(scope.connectionId)) ? scope : undefined;
     }
 
-    forSession(session: Pick<Session, 'objectId' | 'agentType'>): MemoryScope | undefined {
+    forSession(session: Pick<Session, 'objectId' | 'agentType' | 'cwd'> & Partial<Pick<Session, 'parentNativeSessionId' | 'nativeSessionId'>>): MemoryScope | undefined {
+        if (session.nativeSessionId && this.store.revokedSession(session.agentType, session.nativeSessionId)) return;
         const scope = this.get(session.objectId);
-        return scope?.agentType === session.agentType && this.configured(session.agentType) && scope.spaceIds.length && this.store.matchesConnection(scope.connectionId) ? scope : undefined;
+        return scope?.agentType === session.agentType && (resolve(session.cwd) === scope.root || !!session.parentNativeSessionId)
+            && this.configured(session.agentType) && scope.spaceIds.length && this.store.matchesConnection(scope.connectionId) ? scope : undefined;
     }
 
     allows(scopeId: string, sourceTime: string | undefined): boolean {

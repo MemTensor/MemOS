@@ -57,7 +57,7 @@ On first upgrade, `~/.memos/config.yaml` contributes only credentials and identi
 
 ## Environment and reloads
 
-Server environment overrides files. `MEMOS_BASE_URL` defaults to `https://test-memos-playgroud.memtensor.cn/api`; `MEMOS_API_PREFIX` defaults to `/openmem/v1`. Their combined URL serves all capabilities, using `MEMOS_API_KEY`. Supported defaults also include `MEMOS_CONVERSATION_ID`, `MEMOS_FRAMEWORK`, `MEMOS_AGENT_ID`, `MEMOS_APP_ID`, `MEMOS_RUN_ID`, and `MEMOS_MULTI_VIEW_ENABLED`. `MEMOS_USER_ID` no longer changes the fixed user. Overrides are not persisted; a running server needs a restart to read new environment values.
+Server environment overrides files. Replace the non-routable example domain with your service address before using cloud features. `MEMOS_BASE_URL` defaults to `https://memos.example.invalid/api`; `MEMOS_API_PREFIX` defaults to `/openmem/v1`. Their combined URL serves all capabilities, using `MEMOS_API_KEY`. Supported defaults also include `MEMOS_CONVERSATION_ID`, `MEMOS_FRAMEWORK`, `MEMOS_AGENT_ID`, `MEMOS_APP_ID`, `MEMOS_RUN_ID`, and `MEMOS_MULTI_VIEW_ENABLED`. `MEMOS_USER_ID` no longer changes the fixed user. Overrides are not persisted; a running server needs a restart to read new environment values.
 
 A saved value may therefore differ from a subsequent effective get/show value. Explain this possibility and inspect within the requested troubleshooting scope; do not repeatedly set it or remove environment settings unasked. Framework may also come from runtime detection.
 

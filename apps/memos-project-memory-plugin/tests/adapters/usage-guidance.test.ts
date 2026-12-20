@@ -103,3 +103,22 @@ test('distributed Skills have English instructions and intact local reference li
   }
  }
 });
+
+test('automatic recall displays only safe failure notices and a single conflict reminder', async () => {
+ const input={hook_event_name:'UserPromptSubmit',session_id:'native',cwd:'/tmp',prompt:'question',turn_id:'turn',timestamp:1796875200000};
+ for (const [status,notice] of [['UNAVAILABLE','Memory retrieval is temporarily unavailable.'],
+   ['CONTEXT_MISSING','Memory retrieval context is unavailable.'],['EMPTY','']] as const) {
+  const request:Send=Object.assign(async()=>({sessionId:'s',conversationId:'t',context:'',overview:'',
+   retrieval:{status,content:'',error:{message:'SECRET_ERROR'}}}),{activation:async()=>true});
+  const output:any=await processHook('claude-code',input,{request});
+  const text=output.hookSpecificOutput.additionalContext;
+  assert.equal(text.split('Memories may conflict.').length-1,1);
+  assert.doesNotMatch(text,/SECRET_ERROR/);
+  if(notice)assert.ok(text.endsWith(notice));
+  else assert.doesNotMatch(text,/unavailable/);
+  const {Bridge}=await import('../../src/adapters/opencode-v1/extension/bridge.ts');
+  const bridge=new Bridge('opencode-v1','/tmp',request);
+  await bridge.turn('native','turn',[],'question');
+  assert.equal(bridge.context('native'),notice);
+ }
+});

@@ -36,6 +36,11 @@
         </div>
       </div>
       <div id="overview-diagnostics" role="tabpanel" aria-labelledby="overview-diagnostics-tab" hidden>
+        <section id="upload-reviews" class="card" hidden>
+          <div class="card-heading"><h2>待核对批次</h2><span id="review-total" class="hint"></span></div>
+          <p class="hint">请先核对目标 Space 中的会话。结果不确定时可暂不处理，插件会保留原快照并暂停该批次重传。</p>
+          <div id="review-items" aria-live="polite"></div>
+        </section>
         <section class="card"><div class="card-heading"><div><h2>诊断记录</h2></div><button id="export-diagnostics" type="button" class="secondary">导出诊断 JSON</button></div>
           <div class="diagnostic-filters"><label>云服务操作<select id="diagnostic-filter"><option value="">全部操作</option><option value="create/space">新建 Space</option><option value="get/space">读取 Space</option><option value="get/memory">读取记忆概览</option><option value="search/memory">记忆检索</option><option value="add/message">轨迹上传</option><option value="get/status">查询处理状态</option></select></label><span id="diagnostic-total" class="hint"></span></div>
           <div class="diagnostic-table-scroll"><table class="diagnostic-table"><thead><tr><th>最近发生</th><th>云服务操作</th><th>错误摘要与范围</th><th>次数</th><th>详情</th></tr></thead><tbody id="diagnostics"></tbody></table></div><div id="diagnostic-pagination"></div>
@@ -70,17 +75,21 @@
           </div>
         </form>
       </section>
-      <section class="card binding-relations"><div class="card-heading"><div class="project-relations-title"><h2>绑定关系</h2><span id="binding-count" class="project-binding-count">0</span></div></div><div id="project-list"></div></section>
+      <section class="card binding-relations">
+        <div class="card-heading"><div class="project-relations-title"><h2>绑定关系</h2><span id="binding-count" class="project-binding-count" aria-live="polite">0</span><span class="hint" id="space-checked-at"></span></div></div>
+        <form id="binding-filters" aria-label="筛选绑定关系">
+          <select id="binding-agent" aria-label="选择 Agent"><option value="">全部 Agent</option></select>
+          <input id="binding-path" type="search" aria-label="项目路径关键字" placeholder="输入项目路径关键字" autocomplete="off" spellcheck="false">
+          <button type="submit">确定</button>
+          <button type="reset" class="secondary">重置</button>
+        </form>
+        <div id="project-list"></div>
+        <div id="binding-pages"></div>
+      </section>
     </section>
     <dialog id="space-create-dialog" class="space-create-dialog" aria-labelledby="space-create-title">
       <div class="space-create-body"><div class="space-create-icon" aria-hidden="true">＋</div><h2 id="space-create-title">确认新建 Space</h2><dl class="space-create-summary"><dt>Space 名称</dt><dd id="space-confirm-name"></dd><dt>Domain</dt><dd id="space-confirm-domain"></dd><dt>Agent</dt><dd id="space-confirm-agent"></dd><dt>本地项目</dt><dd id="space-confirm-project"></dd></dl></div>
       <div class="space-create-actions"><button id="space-create-cancel" class="secondary" type="button">取消</button><button id="space-create-confirm" type="button">确认新建并绑定</button></div>
-    </dialog>
-    <dialog id="history-upload-dialog" class="space-create-dialog" aria-labelledby="history-upload-title" aria-describedby="history-upload-description">
-      <form method="dialog">
-        <div class="space-create-body"><div class="space-create-icon" aria-hidden="true">↑</div><h2 id="history-upload-title">确认上传历史</h2><p id="history-upload-description" class="hint">历史会话将按容量分批上传，已成功上传的内容不会重复发送。</p><dl class="space-create-summary"><dt>本地项目</dt><dd id="history-upload-project"></dd><dt>待上传</dt><dd id="history-upload-count"></dd></dl></div>
-        <div class="space-create-actions"><button id="history-upload-cancel" class="secondary" type="submit" value="cancel">取消</button><button id="history-upload-confirm" type="submit" value="upload">开始上传</button></div>
-      </form>
     </dialog>
     <dialog id="domain-custom-dialog" class="space-create-dialog" aria-labelledby="domain-custom-title">
       <form id="domain-custom-form">
@@ -136,19 +145,19 @@
     <div class="viewer-drawer-header"><h2 id="settings-title">设置</h2><button id="close-settings" class="text-button" type="button" aria-label="关闭设置">关闭 ×</button></div>
     <div class="viewer-drawer-body"><h3>云连接</h3>
       <form id="config-form" class="stack-form">
+        <label for="settings-base-url">接口地址<input id="settings-base-url" name="baseUrl" type="url" required autocomplete="url" spellcheck="false"></label>
         <div class="api-key-field">
           <label for="settings-api-key">MemOS API Key</label>
           <div><input id="settings-api-key" name="apiKey" type="password" autocomplete="new-password" spellcheck="false"><button id="toggle-api-key" type="button" class="secondary" aria-label="显示 API Key" aria-controls="settings-api-key" aria-pressed="false">显示</button><button id="clear-api-key" type="button" class="secondary" aria-label="清除 API Key">清除</button></div>
         </div>
         <label>用户标识<input name="userId" readonly></label>
-        <h3>历史会话上传</h3>
-        <p class="hint" id="history-upload-settings-hint"></p>
+        <h3>自动历史上传</h3>
+        <p class="hint" id="automatic-history-settings-hint"></p>
         <div class="inline-form">
           <label class="grow">时间范围<input name="historyLookbackCount" type="number" min="1" step="1" required></label>
           <label>单位<select name="historyLookbackUnit"><option value="days">天</option><option value="months">个月</option></select></label>
         </div>
         <label>最多上传轮数<input name="historyTurnLimit" type="number" min="1" step="1" required></label>
-        <label>手动上传确认条数<input name="historyUploadConfirmCount" type="number" min="1" step="1" required></label>
         <button type="submit">保存设置</button>
         <p id="config-notice" class="hint" role="status" aria-live="polite"></p>
       </form>

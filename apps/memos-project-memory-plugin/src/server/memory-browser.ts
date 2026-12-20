@@ -1,20 +1,21 @@
+import { accountSpaceList } from '../cloud/personal.ts';
+import { invalidResponse, verifyPage } from './memory-access.ts';
 import { profiles } from '../adapters/registry.ts';
 import { object } from '../adapters/_shared/transcript.ts';
 import type { PluginService } from './service.ts';
 
 export async function memorySpaces(service: PluginService) {
-    const result = await service.personal.execute('space list', {});
+    const result = await service.listSpaces({ scope: 'account' });
     if (!result.ok) throw new Error(result.error?.message ?? 'Failed to read cloud Spaces');
-    const payload = object(result.data).data;
-    const list = Array.isArray(payload) ? payload : object(payload).list;
-    if (!Array.isArray(list)) throw new Error('MemOS list/space response lacks the Space list');
-    return { list };
+    const list = accountSpaceList(result.data);
+    if (!list) throw new Error('MemOS list/space response lacks the Space list');
+    return { list: list.filter(row => !service.spaceAccess.blocked(String(object(row).space_id))) };
 }
 
 function currentBindings(service: PluginService) {
     return service.store.rows(`SELECT DISTINCT b.spaceId, a.agentType, p.id AS projectId, p.name, p.root
         FROM bindings b JOIN project_agents a ON a.id=b.objectId JOIN projects p ON p.id=a.projectId
-        WHERE b.connectionId=? AND b.spaceId IS NOT NULL ORDER BY p.root, p.id, a.agentType`, service.store.connectionId());
+        WHERE b.connectionId=? AND b.spaceId IS NOT NULL AND NOT space_suspended(b.spaceId) ORDER BY p.root, p.id, a.agentType`, service.store.connectionId());
 }
 
 export function memoryFilters(service: PluginService) {
@@ -47,10 +48,21 @@ function dateSelector(params: URLSearchParams) {
     return { filter: { and: [{ update_time: range }] } };
 }
 
-export async function readPage(service: PluginService, selector: Record<string, unknown>, page: number, size: number): Promise<Record<string, unknown> & { total: number }> {
+export async function readPage(service: PluginService, selector: Record<string, unknown>, page: number, size: number,
+    spaceId = typeof selector.space_id === 'string' ? selector.space_id : undefined): Promise<Record<string, unknown> & { total: number }> {
+    const revision = service.spaceAccess.revision, config = service.config.revision;
+    if (service.spaceAccess.inFlight && !await service.spaceAccess.settle())
+        throw new Error('Cloud connection configuration changed; refresh the memory list');
+    if (spaceId && service.spaceAccess.blocked(spaceId))
+        throw new Error('Space access has been revoked');
     const data = await service.cloud.call('get/memory', { ...selector, page, size });
+    if (service.spaceAccess.inFlight) await service.spaceAccess.settle();
+    if (config !== service.config.revision) throw new Error('Cloud connection configuration changed; refresh the memory list');
+    const rows = data.entry_detail_list ?? data.topic_detail_list;
+    if (service.spaceAccess.invalidated(revision, spaceId ? [spaceId] : []) || service.spaceAccess.containsDeniedSpace(data, Array.isArray(rows) ? rows : []))
+        throw new Error('Space access changed; refresh the memory list');
     const total = data.total;
-    if (typeof total !== 'number' || !Number.isSafeInteger(total) || total < 0) throw new Error('MemOS get/memory returned an invalid total');
+    if (typeof total !== 'number' || !Number.isSafeInteger(total) || total < 0) invalidResponse('MemOS get/memory returned an invalid total');
     // Some project responses include only total and the list.
     return { ...data, total, current: data.current ?? page, size: data.size ?? size, pages: data.pages ?? Math.ceil(total / size) };
 }
@@ -68,11 +80,12 @@ async function accountTopics(service: PluginService, page: number, size: number,
         return readPage(service, { space_id: spaceId, ...dates }, page, size);
     }
     const revision = service.config.revision;
-    const checkConnection = () => {
-        if (revision !== service.config.revision) throw new Error('Cloud connection configuration changed; refresh the memory list');
-    };
-    const { list } = await memorySpaces(service);
-    checkConnection();
+    if (service.spaceAccess.inFlight) await service.spaceAccess.settle();
+    // Pagination uses the last synchronized inventory. It never starts an independent list request.
+    const list = service.spaceAccess.currentSpaces();
+    if (revision !== service.config.revision) throw new Error('Cloud connection configuration changed; refresh the memory list');
+    if (!list) throw new Error('Refresh the account Space list to verify access');
+    const access = service.spaceAccess.revision;
     const spaces = new Map<string, string>();
     for (const item of list) {
         const { space_id, space_name } = object(item);
@@ -93,23 +106,34 @@ async function accountTopics(service: PluginService, page: number, size: number,
     }
 
     const data = await topicPage(service, [...spaces.keys()], page, size, dates);
+    if (revision !== service.config.revision || service.spaceAccess.invalidated(access, [...spaces.keys()]))
+        throw new Error('Space access changed; refresh the memory list');
     return { ...data, topic_detail_list: data.topic_detail_list.map(topic => ({
         ...topic, space_name: spaces.get(topic.space_id), project_roots: [...(roots.get(topic.space_id) ?? [])],
     })) };
 }
 
-export async function topicPage(service: PluginService, spaceIds: string[], page: number, size: number, selector: Record<string, unknown> = {}) {
+export async function spaceTopicPage(service: PluginService, spaceId: string, page: number, size: number,
+    check: () => void, selector: Record<string, unknown> = {}) {
+    const data = await readPage(service, { space_id: spaceId, ...selector }, page, size);
+    check();
+    const topics = verifyPage(data.topic_detail_list, spaceId);
+    return { total: data.total, current: data.current, size: data.size, pages: data.pages,
+        topic_detail_list: topics.map(topic => ({ ...topic, space_id: spaceId })) };
+}
+
+export async function topicPage(service: PluginService, spaceIds: string[], page: number, size: number,
+    selector: Record<string, unknown> = {}, assertBindings?: () => void) {
     const revision = service.config.revision;
     const rows = [];
     const offset = (page - 1) * size;
     let total = 0;
     // Stable space order lets us skip non-overlapping pages. Sequential reads occupy at most one cloud slot.
     for (const spaceId of [...new Set(spaceIds)].sort()) {
-        const fetchPage = async (number: number) => {
-            const data = await readPage(service, { space_id: spaceId, ...selector }, number, size);
+        const fetchPage = (number: number) => spaceTopicPage(service, spaceId, number, size, () => {
+            assertBindings?.();
             if (revision !== service.config.revision) throw new Error('Cloud connection configuration changed; refresh the memory list');
-            return { total: data.total, topics: data.topic_detail_list as Record<string, unknown>[] };
-        };
+        }, selector);
         const first = await fetchPage(1);
         const from = Math.max(0, offset - total), to = Math.min(first.total, offset + size - total);
         total += first.total;
@@ -117,11 +141,9 @@ export async function topicPage(service: PluginService, spaceIds: string[], page
         for (let number = Math.floor(from / size) + 1; number <= Math.ceil(to / size); number++) {
             const data = number === 1 ? first : await fetchPage(number);
             const base = (number - 1) * size;
-            if (data.total !== first.total || data.topics.length !== Math.min(size, first.total - base))
+            if (data.total !== first.total || data.topic_detail_list.length !== Math.min(size, first.total - base))
                 throw new Error('The cloud Topic list changed; refresh before retrying');
-            for (const topic of data.topics.slice(Math.max(0, from - base), to - base)) {
-                rows.push({ ...topic, space_id: spaceId });
-            }
+            rows.push(...data.topic_detail_list.slice(Math.max(0, from - base), to - base));
         }
     }
     return { topic_detail_list: rows, total, current: page, size, pages: Math.ceil(total / size) };
@@ -136,5 +158,9 @@ export async function memoryPage(service: PluginService, params: URLSearchParams
     const topicId = params.get('topic_id')?.trim(), type = params.get('type');
     if (!topicId) throw new Error('Select a Topic');
     if (type !== 'decision' && type !== 'experience' && type !== 'timeline') throw new Error('Select a valid record category');
-    return readPage(service, { topic_id: topicId, type }, page, size);
+    const spaceId = params.get('space_id')?.trim();
+    const result = await readPage(service, { topic_id: topicId, type }, page, size, spaceId);
+    if (spaceId && typeof result.space_id === 'string' && result.space_id !== spaceId)
+        invalidResponse('Topic does not belong to the requested Space');
+    return result;
 }

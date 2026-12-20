@@ -1,9 +1,20 @@
 import type { PluginService } from './service.ts';
 import type { PersonalResult } from '../cloud/personal.ts';
-import { object } from '../adapters/_shared/transcript.ts';
+import { verifyPage, readDetail } from './memory-access.ts';
+import { operationFailure } from '../cloud/errors.ts';
 import { readPage, topicPage } from './memory-browser.ts';
 
-export async function listMemory(service: PluginService, input: Record<string, unknown>, spaceIds: string[]): Promise<PersonalResult> {
+export async function entryPage(service: PluginService, spaceIds: string[], topicId: string, type: string,
+    page: number, size: number, assertBindings: () => void) {
+    const { value } = await readDetail(service, topicId, spaceIds, assertBindings);
+    const data = await readPage(service, { topic_id: topicId, type }, page, size, String(value.space_id));
+    assertBindings();
+    const spaceId = String(value.space_id);
+    const rows = verifyPage(data.entry_detail_list, spaceId, topicId);
+    return { data, spaceId, rows };
+}
+
+export async function listMemory(service: PluginService, input: Record<string, unknown>, spaceIds: string[], assertBindings?: () => void): Promise<PersonalResult> {
     const fail = (status: string, message: string): PersonalResult => ({ ok: false, status, data: null, error: { message } });
     const { topic_id, type, page = 1, size = 10 } = input;
     if (Object.keys(input).some(key => !['topic_id', 'type', 'page', 'size', 'include_preference', 'include_tool_memory'].includes(key)))
@@ -15,29 +26,18 @@ export async function listMemory(service: PluginService, input: Record<string, u
     if (topic_id !== undefined && (typeof topic_id !== 'string' || !topic_id.trim() || typeof type !== 'string' || !['decision', 'experience', 'timeline'].includes(type)))
         return fail('INVALID_INPUT', 'Provide a Topic ID and type decision, experience or timeline');
     if (!spaceIds.length) {
-        if (topic_id !== undefined) return fail('INVALID_INPUT', 'Topic browsing requires a bound project');
+        if (topic_id !== undefined) return fail('NOT_BOUND', 'No usable project Space binding');
         return service.personal.execute('list', input);
     }
     if ('include_preference' in input || 'include_tool_memory' in input)
         return fail('INVALID_INPUT', 'Preference and tool-memory options apply only to personal-memory lists');
-    const revision = service.config.revision;
+    if (!assertBindings) return fail('NOT_BOUND', 'No usable project Space binding');
     try {
-        if (typeof topic_id === 'string') {
-            const detail = await service.personal.execute('show', { memory_id: topic_id });
-            if (!detail.ok) return { ...detail, data: null };
-            const topic = object(object(detail.data).data);
-            if (topic.id !== topic_id || typeof topic.space_id !== 'string')
-                return fail('UNAVAILABLE', 'Cloud Topic response lacks a matching ID and Space ID');
-            if (!spaceIds.includes(topic.space_id))
-                return fail('INVALID_INPUT', 'Topic is not in the current project bindings');
-            if (revision !== service.config.revision) throw new Error('Cloud connection configuration changed; refresh the memory list');
-        }
         const data = typeof topic_id === 'string'
-            ? await readPage(service, { topic_id, type }, Number(page), Number(size))
-            : await topicPage(service, spaceIds, Number(page), Number(size));
-        if (revision !== service.config.revision) throw new Error('Cloud connection configuration changed; refresh the memory list');
-        return { ok: true, status: 'SUCCESS', data, error: null };
+            ? (await entryPage(service, spaceIds, topic_id, String(type), Number(page), Number(size), assertBindings)).data
+            : await topicPage(service, spaceIds, Number(page), Number(size), {}, assertBindings);
+        return { ok:true, status:'SUCCESS', data, error:null };
     } catch (error) {
-        return fail('UNAVAILABLE', service.error(error));
+        return operationFailure(error, service.error(error));
     }
 }

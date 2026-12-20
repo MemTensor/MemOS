@@ -193,19 +193,19 @@ test('an in-flight list completes its initial scope while subsequent expired ide
     assert.deepEqual(f.personalCalls, []);
 });
 
-test('removing a binding during list pagination preserves the initial project response', async t => {
+test('removing a binding during list pagination suppresses the stale project response', async t => {
     const f = await fixture(t);
     f.projectReply(async () => {
         f.service.store.unbind(f.scopes[0]!, 'space');
         return { total: 1, topic_detail_list: [{ id: 'removed-space-topic' }] };
     });
     const result = await f.post({});
-    assert.equal(result.ok, true, JSON.stringify(result));
-    assert.deepEqual(page(result).topic_detail_list.map((topic: any) => topic.id), ['removed-space-topic']);
+    assert.equal(result.status, 'NOT_BOUND');
+    assert.equal(result.data, null);
     assert.deepEqual(f.personalCalls, []);
 });
 
-test('identity or binding changes during a Topic lookup preserve the initial entries request', async t => {
+test('a Topic lookup survives a turn change but stops on binding revocation', async t => {
     for (const change of ['identity', 'binding']) await t.test(change, async t => {
         const f = await fixture(t);
         f.personalReply(async () => {
@@ -214,6 +214,12 @@ test('identity or binding changes during a Topic lookup preserve the initial ent
             return { ok: true, status: 'SUCCESS', error: null, data: { code: 0, data: { id: 'topic', space_id: 'space' } } };
         });
         const result = await f.cli(['list', '--topic-id', 'topic', '--type', 'decision']);
+        if (change === 'binding') {
+            assert.equal(result.status, 'NOT_BOUND');
+            assert.equal(result.data, null);
+            assert.equal(f.projectCalls.length, 0);
+            return;
+        }
         assert.equal(result.ok, true, JSON.stringify(result));
         assert.deepEqual(page(result).entry_detail_list, [{ id: 'decision-entry' }]);
         assert.deepEqual(f.projectCalls, [{ endpoint: 'get/memory', input: { topic_id: 'topic', type: 'decision', page: 1, size: 10 } }]);
@@ -237,7 +243,7 @@ test('cloud configuration changes during list pagination suppress the previous c
     assert.deepEqual(f.personalCalls, []);
 });
 
-test('a scope change while reading the first Space still completes the initial bound Space snapshot', async t => {
+test('a cross-Space list continues after turn changes but stops before reading revoked Spaces', async t => {
     for (const change of ['identity', 'binding']) await t.test(change, async t => {
         const f = await fixture(t, 'qwen-code', ['a', 'b']);
         f.projectReply(async (_endpoint, input) => {
@@ -248,6 +254,12 @@ test('a scope change while reading the first Space still completes the initial b
             return { total: 1, topic_detail_list: [{ id: input.space_id + '-topic' }] };
         });
         const result = await f.post({});
+        if (change === 'binding') {
+            assert.equal(result.status, 'NOT_BOUND');
+            assert.equal(result.data, null);
+            assert.equal(f.projectCalls.length, 1);
+            return;
+        }
         assert.equal(result.ok, true, JSON.stringify(result));
         assert.deepEqual(page(result).topic_detail_list.map((topic: any) => [topic.id, topic.space_id]), [['a-topic', 'a'], ['b-topic', 'b']]);
         assert.equal(page(result).total, 2);

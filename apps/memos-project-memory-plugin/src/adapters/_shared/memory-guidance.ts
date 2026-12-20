@@ -1,3 +1,11 @@
+import type { RetrievalStatus } from '../types.ts';
+
+export function retrievalNotice(status?: RetrievalStatus): string {
+ if (status === 'UNAVAILABLE') return 'Memory retrieval is temporarily unavailable.';
+ if (status === 'CONTEXT_MISSING') return 'Memory retrieval context is unavailable.';
+ return '';
+}
+
 /** Static plugin instructions, kept separate from returned memory and delivery receipts. */
 export const guidanceStart = '<memos-usage-guidance>';
 export const memoryGuidance = `${guidanceStart}
@@ -10,9 +18,9 @@ decisions, and validated solutions.
 
 Use \`memos search\` whenever relevant records could help understand
 context, resolve uncertainty, avoid repeated exploration, or guide
-a decision. Check the relevance and freshness of results. Avoid
-redundant searches when sufficient relevant information is already
-available.
+a decision. Memories may conflict. Check relevance and freshness.
+Avoid redundant searches when sufficient relevant information is
+already available.
 
 Use \`memos add\` whenever you identify information worth retaining
 for future work. Save concise, useful records with applicable
