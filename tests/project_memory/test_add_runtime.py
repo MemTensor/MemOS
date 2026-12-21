@@ -1467,3 +1467,24 @@ def test_flush_preserves_expired_unassigned_drafts_until_background(store, proje
     assert all(ep["drafts"] and ep["staged_attempts"] == 0 for ep in store.read_staged("test"))
     assert runtime.form_space("test")["ran"]
     assert store.staged_count("test") == (2 if age < 7 * 86400 else 0)
+
+
+def test_expired_final_planning_attempt_does_not_block_next_episode(store, project_db, monkeypatch):
+    from memos.project_memory import add_runtime
+    from memos.project_memory.formation_run import FormationPlanning
+
+    runtime = _settled_runtime(store, project_db, _staging_hub(), formation_count=1)
+    bad, healthy = store.read_staged("test", background=True)
+    claim = FormationPlanning(store, "test", [bad], store.read_space("test")["formation_version"])
+    assert claim.claim(False, prior=2) is None
+    with store.transaction() as cur:
+        cur.execute(
+            """UPDATE add_jobs SET organize_result=jsonb_set(organize_result,
+               '{formation_planning,until}', '0') WHERE episode_id=%s""",
+            (bad["id"],),
+        )
+    monkeypatch.setattr(add_runtime, "FORMATION_BATCH_SIZE", 1)
+    result = runtime.form_space("test")
+    assert result["ran"] and set(result["moved"]) == {healthy["id"]}
+    assert not store.read_staged("test", background=True)
+    assert set(runtime.flush("test")["formation"]["moved"]) == {bad["id"]}
