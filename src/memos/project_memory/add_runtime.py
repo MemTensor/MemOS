@@ -36,6 +36,7 @@ from .add_commit import DraftWitnessError, EpisodeFenceError, commit_formation
 from .add_index import index_changeset
 from .add_merge import VersionConflictError, attach_metadata, prepare_merge
 from .add_queue import AddQueue, QueueSettings
+from .add_queue.recovery import AddRecovery
 from .add_queue.steps import EntryStep, ExtractStep, SegmentStep, StepContext, TopicStep
 from .add_vectors import SourceVectors
 from .entry_budget import guarded
@@ -145,6 +146,7 @@ class EpisodeAddRuntime:
             EntryStep(db, self.context),
         ]
         self.queue = AddQueue(db, self.steps, queue_settings)
+        self.recovery = AddRecovery(store)
         self._stopped = threading.Event()
         self._thread: threading.Thread | None = None
         self._formation_thread: threading.Thread | None = None
@@ -245,6 +247,7 @@ class EpisodeAddRuntime:
             try:
                 self.acceptance.close_due()
                 self._start_formation_scan()
+                self.recovery.warn_if_blocked()
             except Exception as exc:
                 logger.warning("Project Add timer will retry (%s)", type(exc).__name__)
             try:

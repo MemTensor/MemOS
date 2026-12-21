@@ -112,6 +112,9 @@ def episode_timeline(episode: dict[str, Any], events: list[dict[str, Any]]) -> d
             # Background work can finish on either side of the Entry commit.
             usage.append(detail.get("usage") or [])
             metadata_run_ms += int(detail.get("run_ms") or 0)
+        elif kind == "replayed":
+            finished = None
+            outcome = "pending"
         elif kind == "finished":
             finished = at
             outcome = detail.get("outcome") or outcome

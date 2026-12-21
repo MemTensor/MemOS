@@ -348,3 +348,11 @@ def test_late_metadata_cost_counts_without_extending_entry_latency():
     assert timeline["metadata_run_ms"] == 3000
     assert timeline["processing_ms"] == timeline["run_ms"] == 1000
     assert timeline["unfinished_stages"] == 0
+
+
+def test_replay_reopens_the_failed_timeline_until_the_new_run_finishes():
+    events = [_event("finished", 1, outcome="failed"), _event("replayed", 2)]
+    pending = episode_timeline({"id": "e", "outcome": "pending"}, events)
+    assert pending["finished_at"] is None and pending["outcome"] == "pending"
+    events.append(_event("finished", 3, outcome="staged"))
+    assert episode_timeline({"id": "e", "outcome": "staged"}, events)["outcome"] == "staged"

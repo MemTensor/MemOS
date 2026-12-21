@@ -1949,6 +1949,65 @@ def delete_messages(schema: str) -> str:
 # ---------- Add job claims, leases and retries ----------
 
 
+# Follow only edges blocked by the claim gate. A failed S4 and an independent S2
+# never participate. Start from active jobs, not the complete history of failures.
+ADD_BLOCKERS = """
+WITH RECURSIVE waiting AS (
+    SELECT j.space_id, j.conversation_key, j.episode_id, j.stage, j.task_ids,
+           j.update_time, p.episode_id AS prior, p.stage AS prior_stage,
+           p.failed_stage, p.update_time AS failed_at,
+           COALESCE(p.error->>'reason', p.error->>'type') AS reason
+    FROM add_jobs j JOIN episodes e ON e.id = j.episode_id
+    JOIN add_jobs p ON p.episode_id = e.previous_episode_id AND p.space_id=j.space_id
+        AND p.conversation_key=j.conversation_key
+    WHERE j.stage IN (1,3,4) AND (j.lease_until IS NULL OR j.lease_until <= now())
+      AND (j.next_retry_time IS NULL OR j.next_retry_time <= now())
+      AND (p.stage <= j.stage OR (p.stage=6 AND COALESCE(p.failed_stage,0)<=least(j.stage,3)))
+), blocked AS (
+    SELECT episode_id, prior AS blocker_id, failed_stage, reason,
+           greatest(update_time, failed_at) AS since
+    FROM waiting WHERE prior_stage=6
+    UNION ALL
+    SELECT w.episode_id, b.blocker_id, b.failed_stage, b.reason, greatest(w.update_time,b.since)
+    FROM waiting w JOIN blocked b ON w.prior=b.episode_id
+)
+SELECT w.space_id, w.conversation_key, b.blocker_id, b.failed_stage, b.reason,
+       min(b.since) AS blocked_since, count(DISTINCT task) AS affected_tasks,
+       greatest(0,extract(epoch FROM now()-min(b.since)))::bigint AS wait_seconds,
+       array_agg(DISTINCT b.episode_id) AS waiting_ids
+FROM blocked b JOIN waiting w USING (episode_id)
+CROSS JOIN LATERAL unnest(w.task_ids) AS task
+GROUP BY w.space_id,w.conversation_key,b.blocker_id,b.failed_stage,b.reason
+ORDER BY blocked_since, b.blocker_id"""
+
+
+ADD_JOB_DIAGNOSIS = """
+SELECT j.episode_id, j.stage, j.failed_stage, j.update_time, j.attempt, j.error,
+       e.previous_episode_id, j.lease_until, j.next_retry_time,
+       CASE WHEN j.stage=0 THEN 'open' WHEN j.stage=5 THEN 'completed'
+            WHEN j.stage=6 THEN 'failed'
+            WHEN j.lease_until > now() THEN 'running'
+            WHEN j.next_retry_time > now() THEN 'retry_wait'
+            WHEN j.stage<>2 AND (p.stage<=j.stage OR
+                (p.stage=6 AND COALESCE(p.failed_stage,0)<=least(j.stage,3))) THEN 'waiting'
+            WHEN j.lease_until IS NOT NULL THEN 'lease_expired'
+            ELSE 'ready' END AS state
+FROM add_jobs j JOIN episodes e ON e.id=j.episode_id
+LEFT JOIN add_jobs p ON p.episode_id=e.previous_episode_id
+WHERE j.space_id=%s AND e.space_id=j.space_id AND e.conversation_key=j.conversation_key
+  AND j.episode_id=%s"""
+
+
+REPLAY_ADD_JOB = """
+UPDATE add_jobs SET stage=failed_stage, failed_stage=NULL, attempt=0, error=NULL,
+    next_retry_time=NULL, update_time=clock_timestamp(),
+    organize_result=organize_result - 's2_expirations' - 's4_expirations'
+WHERE space_id=%s AND episode_id=%s AND stage=6 AND failed_stage BETWEEN 1 AND 4
+  AND lease_token IS NULL AND lease_until IS NULL AND topic_ids='{}'
+  AND NOT (coalesce(organize_result,'{}') ?| array['receipt','lanes'])
+"""
+
+
 JOB_FIELDS = tuple(AddJob.model_fields)
 
 
