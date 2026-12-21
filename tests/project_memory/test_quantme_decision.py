@@ -12,7 +12,6 @@ import pytest
 from memos.project_memory.add_commit import (
     DraftWitnessError,
     _assert_witnesses,
-    _has_adoption_witness,
 )
 from memos.project_memory.add_extraction import extract_episode
 from memos.project_memory.judge import Answer
@@ -374,10 +373,9 @@ def test_commit_checks_an_agent_citation_against_the_committed_trajectory():
 
 
 def test_an_agent_citation_can_be_the_adoption_witness():
-    episode = _committed_episode()
-    draft = episode["drafts"][0]
-    rows = {message["message_id"]: message for message in episode["messages"]}
-    assert _has_adoption_witness(draft, rows["m1"], rows)
+    _assert_witnesses(None, _committed_episode())
+    with pytest.raises(DraftWitnessError, match="earlier assistant proposal"):
+        _assert_witnesses(None, _committed_episode("不在 Agent 回复里的方案"))
 
 
 def test_one_valid_proposal_cannot_hide_a_future_citation():

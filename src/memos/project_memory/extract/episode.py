@@ -23,6 +23,7 @@ from memos.project_memory.add_evidence import (
     timeline_order,
     unwitnessed_tokens,
 )
+from memos.project_memory.add_identity import MessageIndex
 from memos.project_memory.add_limits import LIMITS, cut_at_sentence
 from memos.project_memory.config import all_decisions, enabled_entry_types
 from memos.project_memory.judge import ModelError
@@ -433,7 +434,14 @@ def extract_episode(
     enabled = enabled_entry_types(entry_types)
     messages = [msg for msg in messages if msg["role"] != "system"]
     previous_messages = [msg for msg in previous_messages or [] if msg["role"] != "system"]
-    anchors = episode.get("anchors") or collect_anchors(messages, episode.get("resource_bindings"))
+    index_map = MessageIndex(messages, previous_messages)
+    messages, previous_messages = index_map.current, index_map.previous
+    if (saved.get("reading") or {}).get("message_aliases", {}) != index_map.aliases:
+        # A checkpoint with different window IDs cannot safely supply verified drafts.
+        saved = {}
+    anchors = episode.get("anchors")
+    if not anchors or index_map.aliases:
+        anchors = collect_anchors(messages, episode.get("resource_bindings"))
     result = {
         "episode_summary": "",
         "drafts": [],
@@ -446,7 +454,7 @@ def extract_episode(
         "carry": None,
     }
     if not messages or all(_GREETING.fullmatch(m.get("content") or "") for m in messages):
-        return result
+        return index_map.restore(result)
 
     # Previous is linked by upload sequence. A completely newer Episode cannot
     # supply context, evidence or a running summary for a historical backfill.
@@ -523,7 +531,13 @@ def extract_episode(
             **(
                 {}
                 if legacy
-                else {"reading": {"quiet": sorted(quiet), "clipped": jsonable(clipped)}}
+                else {
+                    "reading": {
+                        "quiet": sorted(quiet),
+                        "clipped": jsonable(clipped),
+                        **({"message_aliases": index_map.aliases} if index_map.aliases else {}),
+                    }
+                }
             ),
             "windows_done": done,
             "carry": carry,
@@ -784,4 +798,4 @@ def extract_episode(
     )
     if drafts:
         result["extract_status"] = "drafted"
-    return result
+    return index_map.restore(result)

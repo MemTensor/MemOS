@@ -277,7 +277,8 @@ def test_extract_repairs_the_failed_drafts_and_marks_the_rest_committed():
     assert job.drafts[0].model_dump(mode="json")["content"] == "新"
 
 
-def test_timeline_repair_and_judge_receive_the_users_original_request():
+@pytest.mark.parametrize("reused", [False, True])
+def test_timeline_repair_and_judge_receive_the_users_original_request(reused):
     from memos.project_memory.judge import Answer
 
     draft = {
@@ -287,6 +288,8 @@ def test_timeline_repair_and_judge_receive_the_users_original_request():
         "quote": "The latency chart was created.",
         "source_refs": [{"message_id": "answer"}],
     }
+    if reused:
+        draft["message_seq"] = 2
     episode = {"id": "episode", "drafts": [draft], "user_language_sample": "Now publish it."}
     data = {
         "topic_plan": {"staging_episode": episode},
@@ -305,11 +308,22 @@ def test_timeline_repair_and_judge_receive_the_users_original_request():
                 "role": "assistant",
                 "turn_id": "1",
                 "message_id": "answer",
+                "message_seq": 2,
                 "content": draft["quote"],
             },
             {"role": "user", "turn_id": "2", "message_id": "next", "content": "Now publish it."},
         ]
     }
+    if reused:
+        step.store.load_episode.return_value["messages"].append(
+            {
+                "role": "assistant",
+                "turn_id": "2",
+                "message_id": "answer",
+                "message_seq": 4,
+                "content": "Published.",
+            }
+        )
     step.work(_job(organize_result=JsonPart.model_validate(data)))
     assert hub.calls[0][1]["user_language_sample"] == request
     assert hub.judge.call_args.args[1]["drafts"][0]["user_language_sample"] == request
