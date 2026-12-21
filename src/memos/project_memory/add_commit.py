@@ -417,6 +417,17 @@ def _write_topics(
         _stamp_entries(create.entries, edit.get("embedding_model_id"))
     failed = {eid for failure in failures for eid in failure["entry_ids"]}
     for edit, update in zip(updates, change_set.updates, strict=True):
+        if update.delete_entry_ids:
+            # The storage delete removes the whole row. Unlink shared entries only
+            # after the lane fence, in the same transaction as the remaining writes.
+            cursor.execute(
+                sql.DETACH_SHARED_ENTRIES,
+                {"space": space, "topic": update.topic_id, "ids": update.delete_entry_ids},
+            )
+            detached = {row["id"] for row in cursor.fetchall()}
+            update.delete_entry_ids = [
+                eid for eid in update.delete_entry_ids if eid not in detached
+            ]
         _stamp_entries(update.upsert_entries, edit.get("embedding_model_id"))
         _retain_vectors(cursor, update)
         _repair_vectors(cursor, edit, update, committed[update.topic_id], failed)

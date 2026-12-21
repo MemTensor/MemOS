@@ -178,3 +178,24 @@ def test_source_only_update_preserves_vector_and_archive_clears_it(store):
     change["topics"][0]["topic"]["experiences"][0]["archived"] = True
     db.commit(store, "archive", index_changeset(change, embed, 3, model_id="model"))
     assert _rows(store)[text]["vector"] is None
+
+
+def test_removing_one_topic_preserves_other_searchable_memberships(store):
+    basis = _seed(store, 2)
+    with store.transaction() as cur:
+        cur.execute("""INSERT INTO topics(id,space_id,topic_name,topic_summary,topic_description,
+                     first_chat_time,last_chat_time) VALUES ('other','space','other','','',now(),now())""")
+        cur.execute("""UPDATE project_entries SET topic_ids=array_append(topic_ids,'other')
+                       WHERE content='history 0'""")
+    change = _proposal(store, "remove", basis)
+    edit = change["topics"][0]
+    edit["topic"]["timeline"] = [
+        r for r in edit["topic"]["timeline"] if r["content"] == "progress remove"
+    ]
+    embed = _backend()
+    db.commit(store, "remove", index_changeset(change, embed, 3, model_id="model"))
+    embed.assert_called_once_with(["progress remove"])
+    result = {t["id"]: [r["content"] for r in t["timeline"]] for t in store.read_topics("space")}
+    assert result == {basis["id"]: ["progress remove"], "other": ["history 0"]}
+    assert _rows(store)["history 0"]["vector"] == "[1,0,0]"
+    assert "history 1" not in _rows(store)
