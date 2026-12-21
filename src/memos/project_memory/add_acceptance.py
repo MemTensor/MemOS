@@ -287,6 +287,10 @@ class AddAcceptance:
             calls.update(
                 {call["id"]: call for call in message.get("tool_calls") or [] if call.get("id")}
             )
+        if not rows:
+            raise AddRequestError(
+                "INVALID_PARAM", "messages contain no writable project content after filtering"
+            )
         insert_message_rows(cursor, rows)
         return turns, rows, batch_start
 
