@@ -59,22 +59,10 @@ def _decision_draft(item: dict, episode_id: str) -> DecisionDraft:
 _REPLACED_DECISION_KEYS = {"history", "conflicts", "sources", "content", "time"}
 
 
-_SAME_OBJECT = (
-    "`new` 和 `existing` 是不是在给同一个对象定规则？对象指规则作用的那个具体事物，例如某个班次、"
-    "某类货品、某个接口、某个命令、某个文件、某张报表或某个配置项。对象不同时（如早班和夜班、"
-    "冷链货和冷冻货、写 README 和改表结构），即使规则写法一样、取值不同，也答 no；"
-    "对象相同、只是做法或取值不同，答 yes。"
-)
-
 _RELEVANT = (
     "`candidates` 里 id 为 `{cid}` 的已有结论，和 `new` 是不是在给同一个对象定规则、说的是同一件事？"
     "对象不同时（如早班和夜班、导出和导入、写 README 和改表结构），即使写法相似也答 no；"
     "对象相同、只是做法或取值不同，答 yes。"
-)
-
-_MERGE_GATE = (
-    "`proposal` 是按 `existing` 处理这条新说法后的结论。把它直接作为当前结论，是否会丢掉新说法或"
-    "旧结论里的意思、或把两件不同的事并成一件？会就答 no，不会答 yes。"
 )
 
 
@@ -99,35 +87,6 @@ def _relevant_decisions(hub: ModelHub, draft: Any, prior: list[Any]) -> list[Any
     }
     rejected = rejected_keys(judge, "dec.relevant", state, questions)
     return [candidate for candidate in prior if f"rel:{candidate.id}" not in rejected]
-
-
-def _merge_gate(hub: ModelHub, draft: Any, target: Any, memory: Decision) -> bool:
-    """Whether the merged conclusion may stand as current. Only an explicit no sends it to add."""
-    judge = getattr(hub, "judge", None)
-    if judge is None:
-        return True
-    state = {
-        "new": {"content": draft.content, "quote": draft.quote},
-        "existing": {"content": target.content},
-        "proposal": {"content": memory.content},
-    }
-    return "keep" not in rejected_keys(judge, "dec.gate", state, {"keep": noul(_MERGE_GATE)})
-
-
-def _same_object(hub: ModelHub, draft: Any, target: Any) -> bool:
-    """False only when the judge says the two rule on different objects; any doubt keeps the plan."""
-    judge = getattr(hub, "judge", None)
-    if judge is None:
-        return True
-    state = {
-        "new": {"content": draft.content, "quote": draft.quote},
-        "existing": {
-            "content": target.content,
-            "quote": next((s.quote for s in target.sources if s.quote), ""),
-        },
-    }
-    questions = {"same": {"type": "noul", "route": "jev", "instructions": _SAME_OBJECT}}
-    return "same" not in rejected_keys(judge, "dec.same_object", state, questions)
 
 
 def _add_decision(
@@ -214,22 +173,10 @@ def _prepare_decision(
     candidates = {key: value for key, value in candidates.items() if key in kept}
     homes = {key: value for key, value in homes.items() if key in kept}
     rows = _decision_rows(hub, draft, prior, snapshot["topic_name"])
-    judge = getattr(hub, "judge", None)
     plans = []
     seen: set[str] = set()
     for row in rows:
-        plan = decision.decide(draft, row, candidates, judge=judge)
-        chosen = candidates.get(plan.decision_id or "")
-        if (
-            chosen is not None
-            and plan.action == decision.OP_REWRITE
-            and not _same_object(hub, draft, chosen)
-        ):
-            plan = decision.Plan(
-                action=decision.OP_ADD,
-                reason=plan.reason,
-                guarded=[*plan.guarded, "新决策和那条决策的对象不同：按新增，不改定"],
-            )
+        plan = decision.decide(draft, row, candidates)
         if plan.action == decision.OP_ADD or not plan.decision_id:
             continue
         if plan.decision_id in seen:
@@ -250,7 +197,6 @@ def _prepare_decision(
     # target, so a correction is never applied twice.
     for plan in plans:
         _apply_plan(
-            hub,
             snapshot,
             homes,
             candidates,
@@ -260,37 +206,17 @@ def _prepare_decision(
             draft,
             plan,
             touched=touched,
-            warnings=warnings,
         )
 
 
 def _decision_rows(hub: ModelHub, draft: Any, prior: list[Any], topic_name: str) -> list[dict]:
-    """The model's comparison, one row per relevant conclusion.
-
-    The first call sees the whole shortlist and names the conclusion the statement belongs to.
-    Every other relevant conclusion is then asked about on its own: a statement that corrects
-    two rules must not leave the second one silently untouched. The target named by the first
-    call is not asked again.
-    """
+    """Compare all targets once. A miss yields one add, even with multiple candidates."""
     if not prior:
         return [{}]
-    rows = [decision.update(hub, [draft], prior, topic_name, require_complete=True)[0]]
-    named = rows[0].get("decision_id")
-    if named is None:
-        # The shortlist saw every candidate and named none: asking each one again would only
-        # spend calls on conclusions the statement does not rule on.
-        return rows
-    for candidate in prior:
-        if candidate.id == named:
-            continue
-        rows.append(
-            decision.update(hub, [draft], [candidate], topic_name, require_complete=True)[0]
-        )
-    return rows
+    return decision.update(hub, [draft], prior, topic_name, require_complete=True)
 
 
 def _apply_plan(
-    hub: ModelHub,
     snapshot: dict,
     homes: dict,
     candidates: dict,
@@ -301,7 +227,6 @@ def _apply_plan(
     plan: Any,
     *,
     touched: set[str] | None,
-    warnings: list[str] | None,
 ) -> None:
     """Apply one decision plan to the conclusion it names."""
     conversation = episode.get("conversation_id") or ""
@@ -317,21 +242,6 @@ def _apply_plan(
         # for a previously published ID, even though the statement is unchanged.
         if touched is not None:
             touched.add(target.id)
-        return
-    if plan.action in (decision.OP_REWRITE, decision.OP_JOIN) and not _merge_gate(
-        hub, draft, target, memory
-    ):
-        # The merge would lose or distort a statement: keep both, as a new conclusion.
-        if warnings is not None:
-            warnings.append(f"GATE_REJECTED:{item['draft_id']}")
-        _add_decision(
-            snapshot,
-            episode,
-            item,
-            topic_id,
-            draft,
-            touched=touched,
-        )
         return
     if touched is not None:
         touched.add(target.id)

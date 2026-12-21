@@ -66,10 +66,7 @@ SCOPE_GROUP: dict[str, str] = {
     "episode.assign": "topic",
     "dec.select": "merge.decision",
     "dec.retained": "merge.decision",
-    "dec.explicit_change": "merge.decision",
-    "dec.same_object": "merge.decision",
     "dec.relevant": "merge.decision",
-    "dec.gate": "merge.decision",
     "exp.relevant": "merge.experience",
 }
 # A group whose only purpose is saving calls must not spend one when Jev cannot answer.
