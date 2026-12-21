@@ -150,26 +150,25 @@ def test_dropped_drafts_are_kept_with_the_episode(add_store, project_db, space):
     assert episode["draft_notes"][0]["reason"] == "message_not_in_episode"
 
 
-def test_a_summary_vector_failure_is_retried(add_store, project_db, space):
-    """The summary vector fails the stage, whose retry extracts again and writes the summary
-    once with its vector."""
+@pytest.mark.parametrize("failures", [0, 1, 2])
+def test_only_the_summary_vector_is_retried(add_store, project_db, space, failures):
     hub = _draft_writer("verify release", "v", "verify release")
     down = ConnectionError("provider unavailable")
-    embed = Mock(side_effect=[down, [[0, 1, 0]]])
+    embed = Mock(side_effect=[down] * failures + [[[0, 1, 0]]])
     episode_id = _accept(
         add_store,
         project_db,
         {"role": "user", "message_id": "v", "content": "verify release"},
         {"role": "assistant", "message_id": "r", "content": "release verified"},
     )
-    assert drain(project_db, _steps(project_db, add_store, hub, embed)) == 3
+    assert drain(project_db, _steps(project_db, add_store, hub, embed)) == 2 + failures
     with add_store.transaction(readonly=True) as cur:
         cur.execute("SELECT DISTINCT turn_embed_status FROM messages")
         assert cur.fetchall() == [{"turn_embed_status": "pending"}]  # S1 embeds nothing
         cur.execute("SELECT episode_summary, embedding::text FROM episodes")
         assert cur.fetchone() == {"episode_summary": "verify release", "embedding": "[0,1,0]"}
-    # One summary plus one call per kind, in each of the two extraction runs.
-    assert hub.write.call_count == 8
+    assert hub.write.call_count == 4
+    assert embed.call_count == 1 + failures
     episode = add_store.load_episode(episode_id)
     assert (episode["stage"], episode["attempt"], episode["warnings"]) == (3, 0, [])
 
@@ -181,6 +180,7 @@ def test_the_last_try_keeps_the_summary_without_a_vector(add_store, project_db, 
         add_store, project_db, {"role": "user", "message_id": "v", "content": "verify release"}
     )
     assert drain(project_db, _steps(project_db, add_store, hub, embed)) == 4
+    assert hub.write.call_count == 4 and embed.call_count == 3
     episode = add_store.load_episode(episode_id)
     assert (episode["stage"], episode["outcome"]) == (3, "pending")
     assert episode["warnings"] == ["EVIDENCE_EMBEDDING_UNAVAILABLE"]

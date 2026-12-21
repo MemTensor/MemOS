@@ -170,3 +170,23 @@ def test_boundary_prompts_use_the_available_evidence_for_each_direction():
     assert (
         "yes for continuation" in question and "summary" in question and "last turn" not in question
     )
+
+
+def test_one_request_combines_switches_with_previous_episode():
+    from memos.project_memory.add_boundary import judge_segment
+
+    hub = Judge({"continues": "no", "t2": "yes"})
+    switch, boundary = judge_segment(hub, TURNS, 0, PREVIOUS)
+    assert switch.starts == (2,) and not boundary.continues_previous
+    ((scope, state, questions),) = hub.calls
+    assert scope == "episode.switch" and set(questions) == {"continues", "t1", "t2"}
+    assert state["turn"] == TURNS[0] and state["previous"]["summary"] == PREVIOUS["episode_summary"]
+
+
+def test_segment_outage_keeps_only_rule_boundaries():
+    from memos.project_memory.add_boundary import judge_segment
+
+    hub = Judge(ModelError("timeout"))
+    switch, boundary = judge_segment(hub, TURNS, 1, PREVIOUS)
+    assert not switch.starts and boundary.continues_previous and not boundary.judged
+    assert len(hub.calls) == 1

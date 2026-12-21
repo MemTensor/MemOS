@@ -7,8 +7,9 @@ stage and its tokens are split among the Tasks of the Episode in proportion to t
 of their Turns, with largest-remainder rounding so the Task shares add up exactly to the Episode's
 total. Call counts are not split: each Task reports the calls of the Episodes it shares.
 
-Event times come from the API worker clock, except an Episode finished by a commit, which uses the
-database clock; components are clamped at zero so a small skew between them cannot go negative.
+Claims and releases use database timestamps. Worker durations use the monotonic clock.
+The Task's wall_ms covers the union of closed Episode intervals, while work_ms sums all runs.
+processing_ms retains its original meaning from the last closure to final completion.
 Episodes finished before event recording fall back to the row's update time (`finished_estimated`).
 """
 
@@ -21,9 +22,14 @@ from memos.llms.usage import COUNTERS, merge_usage
 from memos.project_dbs import sql
 from memos.project_dbs.item import AddStage, add_outcome
 
+from .add_layout import aware_time
+from .add_timing import EpisodeClock, phase_totals
+
 
 if TYPE_CHECKING:
     from datetime import datetime
+
+    from .add_timing import Span
 
 
 ATTRIBUTION = "turn_characters"
@@ -40,7 +46,9 @@ def _iso(value: datetime | None) -> str | None:
     return value.isoformat() if value is not None else None
 
 
-def episode_timeline(episode: dict[str, Any], events: list[dict[str, Any]]) -> dict[str, Any]:
+def episode_timeline(
+    episode: dict[str, Any], events: list[dict[str, Any]], *, task_spans: list[Span] | None = None
+) -> dict[str, Any]:
     """Phases of one Episode: buffering, then queueing, running and retry waits per stage.
 
     A stage end is matched to its claim by lease token: the next stage can be claimed before the
@@ -51,9 +59,9 @@ def episode_timeline(episode: dict[str, Any], events: list[dict[str, Any]]) -> d
     finished = None
     finished_estimated = False
     outcome = episode.get("outcome")
-    queue_ms = run_ms = retry_wait_ms = metadata_run_ms = 0
+    clock = EpisodeClock(closed)
+    run_ms = metadata_run_ms = 0
     publishes = claims = retries = 0
-    published_at = waiting_since = None
     stages: list[dict[str, Any]] = []
     claimed: dict[str, dict[str, Any]] = {}
     usage: list[list[dict[str, Any]]] = []
@@ -63,24 +71,21 @@ def episode_timeline(episode: dict[str, Any], events: list[dict[str, Any]]) -> d
             opened = at
         elif kind == "closed":
             closed = at
+            clock.enqueue(at, {})
         elif kind == "published":
             publishes += 1
-            if waiting_since is not None:
-                retry_wait_ms += _ms(waiting_since, at) or 0
-                waiting_since = None
-            if published_at is None:
-                published_at = at
+            if clock.published is None:
+                clock.published = at
         elif kind == "claimed":
             claims += 1
-            waited = _ms(published_at, at) or 0
-            queue_ms += waited
-            published_at = None
+            ready = clock.claim(at, detail)
             stage = {
                 "label": detail.get("label"),
                 "stage": event.get("stage"),
                 "attempt": event.get("attempt"),
                 "claimed_at": _iso(at),
-                "queue_ms": waited,
+                "ready_at": _iso(ready),
+                "queue_ms": _ms(ready, at),
                 "run_ms": None,
             }
             stages.append(stage)
@@ -91,12 +96,15 @@ def episode_timeline(episode: dict[str, Any], events: list[dict[str, Any]]) -> d
             usage.append(rows)
             run = int(detail.get("run_ms") or 0)
             run_ms += run
+            clock.done(at, detail)
             stage = claimed.pop(detail.get("token"), None)
             if stage is None:  # No recorded claim (e.g. claimed before event recording).
                 stage = {"label": detail.get("label"), "stage": event.get("stage")}
                 stages.append(stage)
             stage.update(
                 run_ms=run,
+                ended_at=_iso(at),
+                retry_at=detail.get("retry_at"),
                 next_stage=detail.get("next_stage"),
                 outcome=detail.get("outcome"),
                 applied=detail.get("applied"),
@@ -107,12 +115,15 @@ def episode_timeline(episode: dict[str, Any], events: list[dict[str, Any]]) -> d
             # A worker whose lease was taken over did not move the Episode into a retry.
             if detail.get("next_stage") == "retry_wait" and detail.get("applied"):
                 retries += 1
-                waiting_since = at
         elif kind == "metadata_done":
             # Background work can finish on either side of the Entry commit.
             usage.append(detail.get("usage") or [])
             metadata_run_ms += int(detail.get("run_ms") or 0)
-        elif kind == "finished":
+        elif kind == "replayed":
+            clock.enqueue(at, {})
+            finished = None
+            outcome = "pending"
+        elif kind == "finished" and episode.get("outcome") != "pending":
             finished = at
             outcome = detail.get("outcome") or outcome
     if finished is None and episode.get("outcome") not in (None, "pending"):
@@ -121,6 +132,14 @@ def episode_timeline(episode: dict[str, Any], events: list[dict[str, Any]]) -> d
         finished = episode.get("updated_at")
         finished_estimated = finished is not None
     processing = _ms(closed, finished)
+    intervals = clock.intervals(
+        closed, finished or episode.get("observed_at"), pending=finished is None
+    )
+    if task_spans is not None:
+        task_spans.extend(intervals)
+    totals = phase_totals(intervals)
+    if processing is None:
+        totals["other_ms"] = None
     return {
         "episode_id": episode["id"],
         "space_id": episode.get("space_id"),
@@ -133,13 +152,9 @@ def episode_timeline(episode: dict[str, Any], events: list[dict[str, Any]]) -> d
         "finished_estimated": finished_estimated,
         "buffer_ms": _ms(opened, closed),
         "processing_ms": processing,
-        "queue_ms": queue_ms,
-        "run_ms": run_ms,
+        **totals,
+        "work_ms": run_ms,
         "metadata_run_ms": metadata_run_ms,
-        "retry_wait_ms": retry_wait_ms,
-        "other_ms": max(0, processing - queue_ms - run_ms - retry_wait_ms)
-        if processing is not None
-        else None,
         "publishes": publishes,
         "claims": claims,
         "retries": retries,
@@ -248,23 +263,25 @@ def task_metrics(
             if episode["extracted"]
             else "closed"
         )
-    episode_ids = [episode["id"] for episode in episodes]
-    cursor.execute(sql.TASK_EVENTS, (episode_ids,))
-    events: dict[str, list[dict]] = defaultdict(list)
+    # The job and its events must describe the same committed transition. A
+    # second SELECT under READ COMMITTED could observe a retry or replay in between.
     sizes: dict[tuple[str, str], int] = {}
     members: list[dict[str, Any]] = []
-    for row in cursor.fetchall():
-        events[row["episode_id"]].append(row)
-        if row["event"] == "turn":
-            detail = row["detail"]
-            sizes[(row["episode_id"], detail.get("turn_id"))] = int(detail.get("chars") or 0)
-            members.append(
-                {
-                    "episode_id": row["episode_id"],
-                    "task_id": detail.get("task_id"),
-                    "turn_id": detail.get("turn_id"),
-                }
-            )
+    for episode in episodes:
+        events = episode["stage_events"]
+        for row in events:
+            row["at"] = aware_time(row["at"])
+            if row["event"] == "turn":
+                detail = row["detail"]
+                sizes[(episode["id"], detail.get("turn_id"))] = int(detail.get("chars") or 0)
+                members.append(
+                    {
+                        "episode_id": episode["id"],
+                        "task_id": detail.get("task_id"),
+                        "turn_id": detail.get("turn_id"),
+                    }
+                )
+        events.sort(key=lambda event: event["at"])
     counted = {member["episode_id"] for member in members}
     for episode in episodes:
         if episode["id"] not in counted:
@@ -282,10 +299,11 @@ def task_metrics(
         (row["accepted_at"] for row in own if row["accepted_at"] is not None), default=None
     )
     timelines = []
+    task_spans: list[Span] = []
     task_usage = []
     complete = True
     for episode in episodes:
-        timeline = episode_timeline(episode, events[episode["id"]])
+        timeline = episode_timeline(episode, episode["stage_events"], task_spans=task_spans)
         episode_weights = weights[episode["id"]]
         share = episode_weights.get(task_id, 0) / max(1, sum(episode_weights.values()))
         timeline.update(
@@ -311,6 +329,8 @@ def task_metrics(
     all_finished = bool(finished) and all(finished)
     closed_at = max(closed) if all_closed else None
     completed_at = max(finished) if all_finished else None
+    wall = phase_totals(task_spans)
+    measured = all_closed and all_finished
     return {
         "accepted_at": _iso(accepted),
         "closed_at": _iso(closed_at),
@@ -318,6 +338,9 @@ def task_metrics(
         "close_wait_ms": _ms(accepted, closed_at),
         "processing_ms": _ms(closed_at, completed_at),
         "latency_ms": _ms(accepted, completed_at),
+        "wall_ms": sum(wall.values()) if measured else None,
+        "work_ms": sum(timeline["work_ms"] for timeline in timelines),
+        **{name: value if measured else None for name, value in wall.items()},
         "usage": _usage_summary(
             merge_usage(*task_usage),
             complete and all_finished,

@@ -16,7 +16,13 @@ def _timeline_refs(row: dict) -> tuple:
     """The original SourceRefs that identify one timeline statement across drafts."""
     return tuple(
         sorted(
-            (str(ref.get("message_id")), ref.get("source_path"), ref.get("start"), ref.get("end"))
+            (
+                str(ref.get("message_id")),
+                ref.get("message_seq", row.get("message_seq")),
+                ref.get("source_path"),
+                ref.get("start"),
+                ref.get("end"),
+            )
             for ref in row.get("source_refs") or []
             if isinstance(ref, dict)
         )

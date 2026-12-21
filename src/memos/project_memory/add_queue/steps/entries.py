@@ -87,6 +87,7 @@ class EntryStep(AddStep):
             self.ctx.embedder,
             self.ctx.dim,
             model_id=self.ctx.embedding_model_id,
+            cache=self.ctx.projection_cache,
         )
         from memos.project_memory.entry_groups import refresh_candidates
 

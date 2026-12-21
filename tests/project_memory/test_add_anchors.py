@@ -62,7 +62,13 @@ def test_every_anchor_starts_unchecked_with_a_key():
 
 
 def test_tool_arguments_give_strength_line_and_snippet_hash():
-    anchors = collect_anchors(MESSAGES)
+    from copy import deepcopy
+
+    rows = deepcopy(MESSAGES)
+    for i, call in enumerate(rows[2]["tool_calls"]):
+        call["id"] = str(i)
+        rows.append({**_row(f"result-{i}", "tool", '{"exit_code":0}'), "tool_call_id": str(i)})
+    anchors = collect_anchors(rows)
     edit = _by(anchors, "edit", "src/cache.py")
     assert (edit["strength"], edit["change_kind"]) == ("strong", "modified")
     assert (edit["line_hint"], edit["snippet_sha256"]) == (42, _sha("ttl = 30"))
@@ -278,3 +284,110 @@ def test_file_locations_are_not_limited_to_a_fixed_list_of_languages():
         ("src/ext.pyx", 40),
         ("i18n/en.po", 12),
     ]
+
+
+def _operation(name, result, **arguments):
+    call = {"id": "c", **_call(name, **arguments)}
+    request = _row("request", "assistant", calls=[call])
+    reply = {**_row("reply", "tool", result), "tool_call_id": "c", "origin_task_id": "next"}
+    return request, reply
+
+
+def test_tool_results_control_inheritance_and_assignment_even_with_an_old_strong_path():
+    from memos.project_memory.add_evidence import anchor_keys, strong_anchor_keys
+    from tests.project_memory.test_add_algorithm_gating import (
+        STRONG,
+        attachment,
+        episode,
+        plan_for,
+        recall_candidates,
+        topic,
+    )
+
+    for result, ok in [
+        ("Error: edit failed", False),
+        ('{"success":false,"exit_code":0}', False),
+        ('{"exit_code":1}', False),
+        ("nothing here", False),
+        ("", False),
+        ("Successfully edited file", True),
+        ('{"success":true}', True),
+    ]:
+        anchors = collect_anchors(_operation("edit_file", result, path="src/cache.py"))
+        anchor = anchors[0]
+        assert (anchor["change_kind"] == "modified") == ok
+        assert bool(strong_anchor_keys(anchors)) == ok
+        current = episode(
+            "new",
+            anchors=anchors,
+            anchor_keys=anchor_keys(anchors),
+            previous={"result": {"topic_ids": ["prior"]}},
+        )
+        candidates = recall_candidates(
+            current, [topic("prior", anchors=STRONG, anchor_keys=["path:src/cache.py"])]
+        )
+        recall = candidates[0]["recall"]
+        assert bool(recall["shared_strong_anchors"]) == ok
+        assert recall["inherited"] == ok
+        assert (
+            bool(
+                plan_for(current, candidates, [attachment("prior", basis="shared_anchor")])[
+                    "assignments"
+                ]
+            )
+            == ok
+        )
+
+
+def test_duplicate_unmatched_and_cross_scope_results_never_confirm_edits():
+    from memos.project_memory.add_evidence import strong_anchor_keys
+
+    request, reply = _operation("edit_file", "success", path="src/cache.py")
+    bindings = [{"binding_id": "git", "paths": {"src/cache.py": "cache"}}]
+    for rows in [
+        [request],
+        [request, reply, reply],
+        [request, request, reply],
+        [reply, request],
+        *[
+            [request, {**reply, k: "other"}]
+            for k in ("project_id", "conversation_key", "agent_id", "tool_call_id")
+        ],
+    ]:
+        anchors = collect_anchors(rows, bindings)
+        assert anchors and not strong_anchor_keys(anchors)
+
+
+def test_patch_and_shell_paths_keep_exact_argument_offsets():
+    patch = "*** Begin Patch\n*** Update File: src/my pool.py\n*** Move to: src/b.py\n*** Delete File: src/c.py\n*** Add File: src/d.py\n*** End Patch"
+    for name, args, expected in [
+        (
+            "apply_patch",
+            {"patch": patch},
+            {
+                "src/my pool.py": "modified",
+                "src/b.py": "moved",
+                "src/c.py": "deleted",
+                "src/d.py": "created",
+            },
+        ),
+        (
+            "exec_command",
+            {"cmd": "cat './src/my pool.py' > out/tmp.py"},
+            {"src/my pool.py": "viewed", "out/tmp.py": "modified"},
+        ),
+    ]:
+        request, reply = _operation(name, '{"exit_code":0}', **args)
+        anchors = collect_anchors([request, reply])
+        assert {a["path"]: a["change_kind"] for a in anchors} == expected
+        for a in anchors:
+            ref = a["source_refs"][0]
+            assert (
+                request["tool_calls"][0]["function"]["arguments"][ref["start"] : ref["end"]]
+                == a["quote"]
+            )
+    assert not collect_anchors(_operation("example", "success", patch=patch))
+    assert all(
+        a["strength"] == "weak"
+        for a in collect_anchors(_operation("apply_patch", "partial failure", patch=patch))
+    )

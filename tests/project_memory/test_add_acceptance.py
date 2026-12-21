@@ -421,8 +421,8 @@ def test_keeps_system_source_without_turn_or_anchor_authority(add_store):
     # A system message stores no row and opens no turn, but takes a message_seq.
     assert [row["role"] for row in episode["messages"]] == ["user"]
     assert [row["message_seq"] for row in episode["messages"]] == [2]
-    assert [row["turn_id"] for row in episode["messages"]] == ["message-a"]
-    assert episode["turns"][0]["turn_id"] == "message-a"
+    assert [row["message_id"] for row in episode["messages"]] == ["message-a"]
+    assert episode["messages"][0]["turn_id"] == episode["turns"][0]["turn_id"] == "turn:1"
     assert "role_id" not in episode["messages"][0]
     # Anchors come from extraction, which never reads the system context.
     writer = SimpleNamespace(write=lambda *_args: {"episode_summary": "", "drafts": []})
