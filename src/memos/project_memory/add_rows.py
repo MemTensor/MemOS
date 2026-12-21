@@ -51,6 +51,7 @@ from .add_chunks import (
     _trim,
     _units,
 )
+from .add_code import declaration_windows
 from .add_python import python_windows
 
 
@@ -103,7 +104,11 @@ def _code_windows(text: str, settings: ChunkSettings, parts: tuple[str, ...]) ->
         size = _non_space(text[s:e])
         windows = [(s, e, size)]
         if size > budget:
-            windows = [] if diff else python_windows(text, s, e, budget)
+            windows = []
+            if not diff:
+                windows = python_windows(text, s, e, budget) or declaration_windows(
+                    text, s, e, budget
+                )
         if not windows:
             lines = [(ls, le, _non_space(text[ls:le])) for ls, le in _spans(text, s, e, _NEWLINE)]
             windows = _greedy(lines, budget)
