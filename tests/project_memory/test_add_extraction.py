@@ -232,7 +232,7 @@ def test_a_quote_written_differently_is_still_the_same_statement():
     assert draft["quote"] == message["content"][4:29]
 
 
-def test_a_reworded_quote_is_judged_and_stored_as_the_source_slice():
+def test_a_reworded_quote_requires_extraction_repair_not_rejudgment():
     message = row("ask", "user", "连接池改成 8 个连接，超时就没了。", role_id="alice")
     output = {
         "episode_summary": "调池",
@@ -242,30 +242,14 @@ def test_a_reworded_quote_is_judged_and_stored_as_the_source_slice():
         }],
     }  # fmt: skip
 
-    def decide(scope, state, questions):
-        if scope == "episode.quote.semantic.decision":
-            return {
-                "same": Answer("same", "yes"),
-                "field": Answer("field", "/content"),
-            }
-        if scope == "episode.gate.decision":
-            return {
-                k: Answer(k, "yes" if k.startswith(("statement:", "authorize:")) else "no")
-                for k in questions
-            }
-        return {}
-
-    judge = GateJudge(output, decide)
-    (draft,) = extract_episode(judge, {"id": "e"}, [message])["drafts"]
-
-    assert [scope for scope, *_ in judge.asked if scope.startswith("episode.quote")] == [
-        "episode.quote.semantic.decision"
-    ]
-    assert draft["source_refs"][0]["message_id"] == "ask"
-    assert "连接池" in draft["quote"] and "8 个连接" in draft["quote"]
+    judge = SoftJudge(output, {})
+    result = extract_episode(judge, {"id": "e"}, [message])
+    assert not result["drafts"]
+    assert result["draft_notes"][0]["reason"] == "quote_not_found"
+    assert all(scope == "episode.chatter" for scope, *_ in judge.asked)
 
 
-def test_a_missing_value_the_model_confirms_is_not_replaced(monkeypatch):
+def test_a_missing_value_uses_the_original_quote(monkeypatch):
     monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", "legacy")
     message = row("one", "user", "超时时间设成 500 毫秒。", role_id="alice")
     output = {
@@ -282,11 +266,12 @@ def test_a_missing_value_the_model_confirms_is_not_replaced(monkeypatch):
     result = extract_episode(judge, {"id": "e"}, [message])
 
     (draft,) = result["drafts"]
-    assert draft["content"] == "超时时间设为 500ms"
-    assert all(note["reason"] != "content_replaced_by_quote" for note in result["draft_notes"])
+    assert draft["content"] == draft["quote"]
+    assert any(note["reason"] == "content_replaced_by_quote" for note in result["draft_notes"])
+    assert not any("witnessed" in scope for scope, *_ in judge.asked)
 
 
-def test_validation_witnessed_goes_to_the_model_when_the_words_differ():
+def test_validation_requires_source_span_even_when_a_judge_would_accept():
     ask = row("ask", "user", "导出偶尔超时，先查连接池再改", role_id="alice")
     reply = row("fix", "assistant", "连接池上限调到 16 后不再超时")
     tool = row("run", "tool", "pytest tests/export ... 12 passed in 0.8s")
@@ -302,7 +287,8 @@ def test_validation_witnessed_goes_to_the_model_when_the_words_differ():
 
     (draft,) = extract_episode(judge, {"id": "e"}, [ask, reply, tool])["drafts"]
 
-    assert draft["card"]["validation_witnessed"] is True
+    assert draft["card"]["validation_witnessed"] is False
+    assert not any("validation" in scope for scope, *_ in judge.asked)
 
 
 def test_unwitnessed_value_falls_back_to_the_source_words(monkeypatch):
@@ -1685,35 +1671,6 @@ def test_timeline_prompt_separates_milestones_and_requires_reported_evidence():
     assert "`t1`" in question and "overstates a partial result" in question
 
 
-@pytest.mark.parametrize("kind", ["timeline", "decision", "experience", None])
-@pytest.mark.parametrize("mode", ["legacy", "all"])
-def test_only_timeline_checks_phase_and_scope_in_soft_validation(kind, mode, monkeypatch):
-    from memos.project_memory import decision_prompts
-    from memos.project_memory.extract import soft
-
-    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", mode)
-    questions = {}
-
-    def judge(scope, state, specs):
-        questions.update(specs)
-        return {}
-
-    soft.quote_meaning(judge, {"message_id": "m", "content": "已合并"}, "已提交", kind=kind)
-    soft.content_witnessed(judge, "发布 20%", "测试 20%", ["20%"], kind)
-    quote = questions["same"]["question"]
-    content = questions["faithful"]["question"]
-    if kind == "decision" and mode == "all":
-        assert quote == decision_prompts.SAME_QUOTE
-        assert content == decision_prompts.SUPPORTED_VALUES.format(missing="20%")
-        return
-    assert "已提交" in quote and "发布 20%" in content
-    if kind == "timeline":
-        assert "submission and merge" in quote and "different verification scope" in content
-    else:
-        assert quote == soft._QUOTE_QUESTION.format(quote="已提交")
-        assert content == soft._CONTENT_QUESTION.format(missing="20%", content="发布 20%")
-
-
 @pytest.mark.parametrize("supported", [True, False])
 def test_experience_why_and_failed_attempt_with_later_success_in_one_window(supported):
     reason = "导出器在内存里保留了全部订单"
@@ -1751,30 +1708,18 @@ def test_experience_why_and_failed_attempt_with_later_success_in_one_window(supp
     assert draft["card"]["validation_witnessed"] is True
 
 
-@pytest.mark.parametrize("verdict", ["yes", "no", "unsure"])
-def test_why_uses_only_verified_context_in_the_existing_experience_gate(verdict):
+def test_why_must_appear_in_verified_context():
     cause = "慢查询长期占用池中连接"
-    output = _experience_output()
-    raw = output["drafts"][0]
-    raw["context"] = [{"message_id": "ask", "quote": cause}]
-    raw["card"]["why"] = "慢查询使可用连接不足"
     rows = _experience_rows()
     rows[0]["content"] += "。" + cause + "。"
-
-    def decide(scope, state, questions):
-        if scope != "episode.gate.experience":
-            return {}
-        (item,) = state["drafts"]
-        assert item["context"] == [cause]
-        assert item["quote"] == raw["quote"]
-        assert item["card"]["why"] == raw["card"]["why"]
-        assert len(questions) == 2
-        return {key: Answer(key, verdict if key.startswith("why:") else "yes") for key in questions}
-
-    hub = GateJudge(output, decide)
-    (draft,) = extract_episode(hub, {"id": "e"}, rows, entry_types={"experience"})["drafts"]
-    assert draft["card"]["why"] == (raw["card"]["why"] if verdict == "yes" else None)
-    assert sum(scope == "episode.gate.experience" for scope, _, _ in hub.asked) == 1
+    for reason in [cause, "慢查询使可用连接不足"]:
+        output = _experience_output()
+        raw = output["drafts"][0]
+        raw["context"] = [{"message_id": "ask", "quote": cause}]
+        raw["card"]["why"] = reason
+        hub = Writer(output)
+        (draft,) = extract_episode(hub, {"id": "e"}, rows, entry_types={"experience"})["drafts"]
+        assert draft["card"]["why"] == (cause if reason == cause else None)
 
 
 def test_shortened_experience_quotes_restore_only_the_main_quote():
@@ -1861,7 +1806,7 @@ def test_validation_does_not_join_messages_or_guess_between_clipped_sources():
     assert not cards[1]["card"]["validation_witnessed"]
 
 
-def test_validation_fallback_uses_late_evidence_and_one_shared_budget():
+def test_validation_matches_late_evidence_without_joining_unrelated_spans():
     from memos.project_memory.extract.common import _witness_validations
 
     left = "passed test_connection_one"
@@ -1881,34 +1826,8 @@ def test_validation_fallback_uses_late_evidence_and_one_shared_budget():
             [left, left + " …[省略]… " + right, "no match", "second result " + right + " extra"]
         )
     ]
-    calls = []
-
-    def judge(scope, state, questions):
-        calls.append((scope, state, questions))
-        return {k: Answer(k, "yes") for k in questions}
-
-    _witness_validations(cards, messages, judge)
-    (call,) = calls
-    assert call[0] == "episode.experience.validation"
-    assert set(call[2]) == {"witnessed:1", "witnessed:2", "witnessed:3"}
-    snippets = call[1]["episode"]
-    assert sum(len(s["text"]) for s in snippets) <= 6000
-    text = " ".join(s["text"] for s in snippets)
-    assert left in text and right in text and "early context" in text
-    assert text.count(right) == 1
-    assert "check pool" in str(call)
-    assert all(d["card"]["validation_witnessed"] for d in cards)
-
-
-def test_validation_context_preserves_distant_hits_in_one_tool_result():
-    from memos.project_memory.extract.soft import _validation_context
-
-    left, right = "run integration suite", "integration suite passed"
-    sources = [("a", "tool", left + "x" * 12000 + right)]
-    excerpts = _validation_context({"d": {"validation": f"{left} …[省略]… {right}!"}}, sources)
-    text = " ".join(item["text"] for item in excerpts)
-    assert left in text and right in text
-    assert len(text) <= 6001
+    _witness_validations(cards, messages)
+    assert [d["card"]["validation_witnessed"] for d in cards] == [True, False, False, False]
 
 
 def _tool_explanation(mid, content, role="assistant", **kwargs):

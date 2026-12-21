@@ -578,7 +578,6 @@ def extract_episode(
         "agent_notes": agent_notes,
         "aliases": aliases,
         "truncations": experience_cuts,
-        "judge": getattr(hub, "judge", None),
     }
 
     def state() -> dict[str, Any]:
@@ -837,7 +836,7 @@ def extract_episode(
             dropped,
             dropped + len(drafts),
         )
-    _witness_validations(drafts, messages, getattr(hub, "judge", None), truncated=experience_cuts)
+    _witness_validations(drafts, messages, truncated=experience_cuts)
     drafts, gated = _gate_experiences(hub, drafts, notes, sources)
     dropped += gated
     distinct = _distinct_progress(drafts, notes)
