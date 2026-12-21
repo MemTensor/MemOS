@@ -215,3 +215,20 @@ def test_postgres_replays_only_the_planned_timeline_destinations(
     assert {
         g["topic_id"] for g in plan["groups"] if any(d["draft_id"] == did for d in g["drafts"])
     } == targets
+
+
+def test_weak_route_uses_direct_evidence_then_stable_id_and_flags_ties():
+    for reverse in (False, True):
+        for quote, message, target in [
+            ("搜索已部署", "", "search"),
+            ("已完成", "搜索上线", "search"),
+            ("已完成", "", "export"),
+        ]:
+            plan = _plan("Completed a release")
+            if reverse:
+                plan["assignments"].reverse()
+            for group in plan["assignments"]:
+                group["episodes"][0]["drafts"][0].update(quote=quote, message_text=message)
+            routed = attach_metadata(Writer(_reply(), _reply()), plan)
+            assert routed["timeline_routes"]["d1"] == [target]
+            assert ("LOW_CONFIDENCE_ROUTE:d1" in routed["warnings"]) == (target == "export")

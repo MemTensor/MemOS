@@ -635,11 +635,45 @@ def _decision_quotes(topic: dict) -> list[dict]:
 
 
 def _evidence(episode: dict) -> list[dict]:
-    return [
-        {"kind": draft["kind"], "quote": _clip(draft["quote"])}
-        for draft in (episode.get("drafts") or [])[:_EVIDENCE_LIMIT]
-        if isinstance(draft.get("quote"), str) and draft["quote"].strip()
-    ]
+    """Spend the four quotes on different cited objects and new terms first."""
+    choices = []
+    for draft in episode.get("drafts") or []:
+        quote = draft.get("quote")
+        if not isinstance(quote, str) or not quote.strip():
+            continue
+        quote = _clip(quote)
+        terms = _terms(quote)
+        # anchor_ids includes unrelated observations of the whole Episode.
+        objects = set(draft.get("citations") or [])
+        choices.append((quote, draft["kind"], terms, objects, time_key(draft.get("chat_time"))))
+    selected = []
+    covered = set()
+    cited = set()
+    kinds = set()
+
+    def priority(item):
+        quote, kind, terms, objects, when = item
+        novelty = len(terms - covered) / max(1, len(terms))
+        return (
+            bool(objects - cited),
+            novelty,
+            kind not in kinds,
+            kind == "decision",
+            when,
+            len(terms),
+            quote,
+            kind,
+            sorted(objects),
+        )
+
+    while choices and len(selected) < _EVIDENCE_LIMIT:
+        quote, kind, terms, objects, _ = max(choices, key=priority)
+        selected.append({"kind": kind, "quote": quote})
+        covered.update(terms)
+        cited.update(objects)
+        kinds.add(kind)
+        choices = [item for item in choices if item[0] != quote]
+    return selected
 
 
 def _candidate_view(candidate: dict, *, quotes: bool = False) -> dict:

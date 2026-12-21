@@ -1091,3 +1091,20 @@ def test_one_formation_groups_shared_release_rule_and_handles_existing_and_stage
     }
     wait = plan["staged_updates"][-1]
     assert wait["status"] == "active" and wait["reason"] == "FORMATION_INSUFFICIENT_EVIDENCE"
+
+
+def test_evidence_budget_is_stable_and_covers_distinct_work():
+    from itertools import permutations
+
+    from memos.project_memory.add_algorithm import _evidence
+
+    drafts = [
+        {"kind": "timeline", "quote": "支付接口" + stage}
+        for stage in ["开发", "测试", "部署", "验收"]
+    ]
+    drafts.append({"kind": "decision", "quote": "搜索模块决定采用 HNSW 索引"})
+    expected = _evidence({"drafts": drafts})
+    assert len(expected) == 4 and drafts[-1] in expected
+    for order in permutations(drafts):
+        assert _evidence({"drafts": order}) == expected
+    assert _evidence({"drafts": [drafts[0]] * 5}) == [drafts[0]]
