@@ -81,8 +81,8 @@ class RuntimeSettings:
     """PROJECT_MEMORY_<NAME> environment variables; the queue's are QueueSettings."""
 
     scan_seconds: int = 60
-    formation_count: int = 10
-    formation_interval: int = 7200
+    formation_count: int = 5
+    formation_interval: int = 1800
     input_budget: int = 12_000
     experience_extra_budget: int = 2_048
 
