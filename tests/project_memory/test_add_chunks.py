@@ -485,3 +485,31 @@ def test_mixed_fences_and_unclosed_tail():
     baseline = run([msg(1, "user", unclosed.replace("```go", "```xx"))], settings)
     actual = run([msg(1, "user", unclosed)], settings)
     assert [r.source_end for r in actual] == [r.source_end for r in baseline]
+
+
+@pytest.mark.parametrize(
+    ("language", "head"),
+    [("bash", "function deployN {"), ("sh", "deployN() \n{"), ("Shell", "deployN () {")],
+)
+def test_shell_functions_stay_whole(language, head):
+    functions = [
+        head.replace("N", str(i)) + '\n  echo "结果 }" # {\n  echo ${HOME}\n} # done'
+        for i in range(6)
+    ]
+    assert_protected(language, functions)
+
+
+@pytest.mark.parametrize("outer", ["", "deploy() {"])
+def test_shell_continuations_stay_whole_even_inside_large_functions(outer):
+    commands = [f"  echo step{i} \\\n    --name 'release' \\\n    --verbose" for i in range(6)]
+    assert_protected("bash", commands, outer=outer, close="}" if outer else "")
+
+
+@pytest.mark.parametrize("tail", ["cat <<EOF\n}\nEOF", 'echo "unfinished', "fn() {", "echo x \\"])
+def test_uncertain_shell_uses_original_line_fallback(tail):
+    body = "~~~bash\n" + "foo() {\n  echo ok\n}\n" * 6 + tail + "\n~~~"
+    settings = ChunkSettings(code_chars=24)
+    rows = run([msg(1, "user", body)], settings)
+    baseline = run([msg(1, "user", body.replace("bash", "xxxx"))], settings)
+    assert [r.source_end for r in rows] == [r.source_end for r in baseline]
+    assert field(rows) == body
