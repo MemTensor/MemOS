@@ -365,6 +365,9 @@ def test_status_screens_its_own_candidates_in_one_generation(mode):
     assert deps == {"x": ["a"]} and changes["a"]["status"] == 1
     assert parts["R1"]["content"] == REST
     assert len(llm.calls) == 1 and "history_candidates" in str(llm.calls[0])
+    system = llm.calls[0][0]["content"]
+    assert "missing entry" not in system
+    assert "history_matches and selection" in system
     assert len(jev.calls) == int(mode in ("timeout", "malformed"))
 
 

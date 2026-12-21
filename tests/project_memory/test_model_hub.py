@@ -55,15 +55,16 @@ def _judge_llm(answers):
     return FakeLLM({"answers": {q: {"noul": 0.9} for q in answers}})
 
 
-def test_llm_only_hub_answers_every_question_with_the_judge_prompt():
-    llm = _judge_llm(["a", "b"])
-    hub = ModelHub(llm=llm)
-    out = hub.judge(
-        "episode.quote.semantic", {"x": 1}, {"a": {"type": "noul"}, "b": {"type": "noul"}}
-    )
-    assert {k: v.value for k, v in out.items()} == {"a": YES, "b": YES}
-    # One call, through the LLM judge protocol.
-    assert len(llm.calls) == 1
+@pytest.mark.parametrize(
+    "scope",
+    ["episode.assign", "dec.select", "dec.gate", "exp.gate", "episode.gate.timeline", "unknown"],
+)
+def test_no_implicit_llm_judgment_for_unavailable_or_retired_scopes(scope):
+    llm = _judge_llm(["a"])
+    hub = ModelHub(llm=llm, jev={})
+    with pytest.raises(ModelError):
+        hub.judge(scope, {}, {"a": {"type": "choice", "criteria": {"reject": "skip"}}})
+    assert not llm.calls
 
 
 def test_write_always_goes_to_the_llm_even_with_jev():
@@ -84,12 +85,16 @@ def test_a_mapped_scope_goes_to_its_group_and_not_the_llm():
     assert llm.calls == []
 
 
-def test_a_scope_without_a_group_is_answered_by_the_llm():
+@pytest.mark.parametrize("answers", [None, [], {"a": "yes"}, {"a": Answer("a", "bad")}])
+def test_malformed_screening_response_is_uncertain(answers):
+    from unittest.mock import Mock
+
     llm = _judge_llm(["a"])
-    jev = FakeJev({"a": NO})
+    jev = Mock()
+    jev.answer.return_value = answers
     hub = ModelHub(llm=llm, jev=jev)
-    assert hub.judge("episode.quote.semantic", {}, {"a": {"type": "noul"}})["a"].value == YES
-    assert jev.calls == []
+    assert hub.judge("episode.chatter", {}, {"a": {"type": "noul"}})["a"].value == UNSURE
+    assert not llm.calls
 
 
 def test_a_routing_hint_is_not_sent_to_the_backend():
@@ -270,7 +275,7 @@ def test_jev_configs_let_a_group_override_the_default(monkeypatch):
     _clear_jev_env(monkeypatch)
     monkeypatch.setenv("PROJECT_MEMORY_JEV_URL", "https://default.invalid/judge")
     monkeypatch.setenv("PROJECT_MEMORY_JEV_MODEL", "default-model")
-    monkeypatch.setenv("PROJECT_MEMORY_JEV_GATE_DECISION_MODEL", "gate-model")
+    monkeypatch.setenv("PROJECT_MEMORY_JEV_MERGE_DECISION_MODEL", "gate-model")
     monkeypatch.setenv("PROJECT_MEMORY_JEV_TOPIC_URL", "https://topic.invalid/judge")
 
     configs = jev_configs()
@@ -280,8 +285,8 @@ def test_jev_configs_let_a_group_override_the_default(monkeypatch):
         "model": "default-model",
         "timeout": 30.0,
     }
-    assert configs["gate.decision"]["model"] == "gate-model"
-    assert configs["gate.decision"]["url"] == "https://default.invalid/judge"
+    assert configs["merge.decision"]["model"] == "gate-model"
+    assert configs["merge.decision"]["url"] == "https://default.invalid/judge"
     assert configs["topic"]["url"] == "https://topic.invalid/judge"
     assert configs["topic"]["model"] == "default-model"
 
@@ -338,3 +343,19 @@ def test_topic_jev_http_is_one_strict_batch(monkeypatch, answers, valid):
     post.assert_called_once()
     assert set(post.call_args.kwargs["json"]["questions"]) == {"a", "b"}
     assert len(llm.calls) == int(not valid)
+
+
+def test_only_optional_jev_scopes_remain():
+    from memos.project_memory.config import JEV_GROUPS
+    from memos.project_memory.judge import SCOPE_GROUP
+
+    assert set(SCOPE_GROUP) == {
+        "episode.switch",
+        "episode.boundary",
+        "episode.chatter",
+        "episode.assign",
+        "dec.relevant",
+        "dec.select",
+        "exp.relevant",
+    }
+    assert set(SCOPE_GROUP.values()) == set(JEV_GROUPS) and len(JEV_GROUPS) == 5

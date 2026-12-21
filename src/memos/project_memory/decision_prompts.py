@@ -174,9 +174,9 @@ Return only JSON. Use input IDs. Check that no id has two actions.
 _SCREENED = """
 Judge all new_decisions together, including those without a historical match.
 Compare incoming decisions with each other for revisions, replacements and objections.
-history_matches limits only comparisons with existing_decisions. For each new ID,
-consider only its listed historical targets and their objections. A missing entry
-means no historical target for that ID. Verify each suggested relation and clause
+For each new ID, the allowed targets in existing_decisions are those from
+{match_sources} and their objections. If neither a target nor its parent is
+listed for this ID, do not affect it. Verify each suggested relation and clause
 against the full evidence. When source_ref is present, read sources[source_ref].
 Use effective_time when present for the most recent scope change. If crucial evidence
 is missing, return only {"needs_evidence":true}.
@@ -232,7 +232,7 @@ is insufficient, return only {"needs_evidence":true}.
 """
 
 
-def status_prompt(*, screened: bool, partial: bool) -> str:
+def status_prompt(*, screened: bool, partial: bool, inline: bool = False) -> str:
     """Use the same action format for every Decision configuration."""
     prompt = STATUS.replace("{empty_partials}", ',"partial_replacements":[]' if partial else "")
     if partial:
@@ -244,5 +244,8 @@ def status_prompt(*, screened: bool, partial: bool) -> str:
             "A changed existing row must target a NEW active decision or, for a displaced "
             "objection only, its applicable retained ref.",
         )
-    additions = (_SCREENED if screened else "") + (_PARTIAL if partial else "")
+    sources = "history_matches and selection combined" if inline else "history_matches"
+    additions = _SCREENED.replace("{match_sources}", sources) if screened else ""
+    if partial:
+        additions += _PARTIAL
     return prompt.replace("[user]", additions + "[user]")
