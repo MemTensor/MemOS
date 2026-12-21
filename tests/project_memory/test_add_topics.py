@@ -17,7 +17,6 @@ from memos.project_memory.add_queue.steps import (
 from memos.project_memory.judge import Answer
 from tests.project_memory import test_add_store
 from tests.project_memory.helpers import (
-    decision_gate,
     drain,
     extract_reply,
     model_hub,
@@ -26,9 +25,6 @@ from tests.project_memory.helpers import (
 
 
 add_store = test_add_store.add_store
-# The merge asks whether a recalled entry is about the same matter and may be kept; a double
-# that answers "no" would turn every restatement into a second conclusion.
-_MERGE_SCOPES = frozenset({"exp.relevant", "exp.gate"})
 
 
 @pytest.fixture
@@ -86,11 +82,9 @@ def hub_for(*, cluster=True, assign=None, continues="yes"):
     hub.write.side_effect = write
 
     def judge(scope, _state, questions):
-        if scope == "episode.gate.decision":
-            return decision_gate(questions)
         if scope == "episode.boundary":
             return {q: Answer(q, continues) for q in questions}
-        if scope in _MERGE_SCOPES:
+        if scope == "exp.relevant":
             return {q: Answer(q, "yes") for q in questions}
         return {q: Answer(q, "no") for q in questions}
 
@@ -192,14 +186,10 @@ def test_a_switch_drops_the_previous_topic_from_recall(add_store, project_db, sp
     drain(project_db, steps)
     _add(acceptance, "two", "We ship on Friday.")
     drain(project_db, steps)
-    # The third Episode continues the second; every other question stays "no" (a "yes" on
-    # preference would drop the Decision draft as a personal pick), except the decision gate:
-    # the statements above are decisions.
-    hub.judge.side_effect = lambda scope, state, questions: (
-        decision_gate(questions)
-        if scope == "episode.gate.decision"
-        else {q: Answer(q, "yes" if scope == "episode.boundary" else "no") for q in questions}
-    )
+    # The third Episode continues the second.
+    hub.judge.side_effect = lambda scope, state, questions: {
+        q: Answer(q, "yes" if scope == "episode.boundary" else "no") for q in questions
+    }
     _add(acceptance, "three", "We keep shipping on Friday.")
     drain(project_db, steps)
     # First Episode: nothing before it; second: does not continue; third: continues.

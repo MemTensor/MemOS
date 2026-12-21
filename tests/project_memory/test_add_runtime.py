@@ -805,7 +805,7 @@ def test_attachments_parse_in_the_background_after_acceptance(store, project_db)
 def test_extraction_first_parses_attachments_still_pending(store, project_db, body):
     hub = model_hub()
     hub.judge.side_effect = lambda scope, state, questions: {
-        key: Answer(key, "yes" if scope == "episode.gate.timeline" else "no") for key in questions
+        key: Answer(key, "no") for key in questions
     }
     episodes = []
 
@@ -886,8 +886,7 @@ def test_greeting_with_inline_release_notes_reaches_timeline(store, project_db):
 
     hub.write.side_effect = write
     hub.judge.side_effect = lambda scope, state, questions: {
-        key: Answer(key, "yes" if scope in {"episode.chatter", "episode.gate.timeline"} else "no")
-        for key in questions
+        key: Answer(key, "yes" if scope == "episode.chatter" else "no") for key in questions
     }
     runtime = _runtime(store, project_db, hub, formation_count=1)
     task = runtime.accept(
@@ -996,7 +995,6 @@ def test_two_spaces_eighty_messages_publish_five_topics(
     from datetime import datetime, timezone
 
     from memos.project_memory.judge import Answer
-    from tests.project_memory.helpers import decision_gate
 
     monkeypatch.setenv("PROJECT_MEMORY_DECISION_SELECT", "false")
     monkeypatch.setenv("PROJECT_MEMORY_DECISION_STATUS_TOP_K", "0")
@@ -1010,10 +1008,6 @@ def test_two_spaces_eighty_messages_publish_five_topics(
     hub = model_hub()
 
     def judge(scope, state, questions):
-        if scope == "episode.gate.decision":
-            answers = decision_gate(questions)
-            answers.update({k: Answer(k, "no") for k in questions if k.startswith("temporary:")})
-            return answers
         return {k: Answer(k, "no") for k in questions}
 
     def write(scope, prompt, inputs):
@@ -1231,7 +1225,7 @@ def test_reused_message_ids_reach_both_tasks_and_timeline_entries(store, project
 
     hub.write.side_effect = write
     hub.judge.side_effect = lambda scope, state, questions: {
-        key: Answer(key, "yes" if scope == "episode.gate.timeline" else "no") for key in questions
+        key: Answer(key, "no") for key in questions
     }
     runtime = _runtime(store, project_db, hub, formation_count=1)
     texts = ["CSV export shipped.", "PDF export shipped."]

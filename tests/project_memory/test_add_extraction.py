@@ -1345,7 +1345,7 @@ def test_empty_decision_extraction_is_final(text):
 
 
 @pytest.mark.parametrize("value", ["30 seconds", "30000ms", "3.5%"])
-def test_space_decision_keeps_numbers_outside_the_final_quote(monkeypatch, value):
+def test_space_decision_keeps_numbers_outside_the_final_quote(value):
     first = row("m1", "user", f"All APIs use {value}.", turn_id="t1")
     final = row(
         "m2",
@@ -1367,12 +1367,7 @@ def test_space_decision_keeps_numbers_outside_the_final_quote(monkeypatch, value
         ],
     }
 
-    def decide(scope, state, questions):
-        if scope != "episode.gate.decision":
-            return {}
-        return {k: Answer(k, "yes" if k.startswith("statement:") else "no") for k in questions}
-
-    judge = GateJudge({"episode_summary": "API timeouts", "drafts": [group]}, decide)
+    judge = GateJudge({"episode_summary": "API timeouts", "drafts": [group]}, lambda *_: {})
     result = extract_episode(judge, {"id": "e"}, [first, final], entry_types=["decision"])
     (draft,) = result["drafts"]
     assert draft["content"] == content
@@ -1383,7 +1378,7 @@ def test_space_decision_keeps_numbers_outside_the_final_quote(monkeypatch, value
 
 
 @pytest.mark.parametrize("identifier", ["PG17", "src/cache.py"])
-def test_space_decision_still_checks_identifiers(monkeypatch, identifier):
+def test_space_decision_still_checks_identifiers(identifier):
     quote = "Set the timeout to 30 seconds."
     item = {
         "kind": "decision",
