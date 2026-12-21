@@ -1048,6 +1048,55 @@ def test_experience_extra_budget_is_independent(monkeypatch):
     assert runtime.context.experience_extra_budget == 73
 
 
+@pytest.mark.parametrize("during_planning", [False, True])
+def test_formation_isolates_poison_episode_and_continues_in_same_scan(
+    store, project_db, monkeypatch, during_planning
+):
+    from memos.project_memory import add_runtime
+
+    hub = _staging_hub()
+    runtime = _settled_runtime(store, project_db, hub, formation_count=1)
+    first, bad = [e["id"] for e in store.read_staged("test", background=True)]
+    write = hub.write.side_effect
+    merge = add_runtime.prepare_merge
+    seen = []
+
+    def fail_if_bad(ids):
+        seen.append(ids)
+        if bad in ids:
+            raise ModelError("cannot process this input")
+
+    def plan(scope, prompt, inputs):
+        if during_planning and scope == "episode.formation":
+            fail_if_bad([e["id"] for e in inputs["episodes"]])
+        return write(scope, prompt, inputs)
+
+    def prepare(hub, plan, **kwargs):
+        if not during_planning and plan.get("formation"):
+            fail_if_bad([ep["id"] for a in plan["assignments"] for ep in a["episodes"]])
+        return merge(hub, plan, **kwargs)
+
+    hub.write.side_effect = plan
+    monkeypatch.setattr(add_runtime, "prepare_merge", prepare)
+    for _ in range(2):
+        assert not _runtime(store, project_db, hub, formation_count=1).form_space("test")["ran"]
+    result = _runtime(store, project_db, hub, formation_count=1).form_space("test")
+    assert result["ran"] and set(result["moved"]) == {first}
+    assert store.load_episode(first)["receipt_topic_ids"]
+    assert not store.load_episode(bad)["receipt_topic_ids"]
+    assert sum(bad in ids for ids in seen) == 3
+
+    # An exhausted item cannot take the only slot in a later batch or block a new plan.
+    monkeypatch.setattr(add_runtime, "FORMATION_BATCH_SIZE", 1)
+    _add(runtime, "third", "Set a timeout for new connections.", run=False)
+    (third,) = runtime.acceptance.close_open("test")
+    _drain(runtime)
+    result = _runtime(store, project_db, hub, formation_count=1).form_space("test")
+    assert result["ran"] and set(result["moved"]) == {third}
+    assert sum(bad in ids for ids in seen) == 3
+    assert store.load_episode(bad)["stage"] == 5
+
+
 def test_formation_budget_survives_restarts_and_force_can_resume(store, project_db, monkeypatch):
     from memos.project_memory import add_runtime
     from memos.project_memory.judge import ModelError
@@ -1065,24 +1114,31 @@ def test_formation_budget_survives_restarts_and_force_can_resume(store, project_
         for i in range(5):
             result = _runtime(store, project_db, hub).form_space("test", force=i == 0)
             assert not result["ran"] and result["reason"] == "MODEL_CALL_FAILED"
-        assert len(calls) == 3
-        (plan,) = add_runtime.pending_formation_plans(store, "test")
-        owner = store.load_episode(plan["attachment"]["owner"])
-        assert owner["stage"] == 5
-        progress = owner["organize_result"]["formation_run"]
-        assert progress["failures"] == 3 and "provider payload" not in str(progress)
-    assert runtime.flush("test")["formation"]["ran"]
-    assert "formation_run" not in store.load_episode(owner["id"])["organize_result"]
+        # Two joint attempts, then one isolated final attempt per member.
+        assert len(calls) == 4
+        plans = add_runtime.pending_formation_plans(store, "test")
+        assert len(plans) == 2
+        for plan in plans:
+            owner = store.load_episode(plan["attachment"]["owner"])
+            assert owner["stage"] == 5
+            progress = owner["organize_result"]["formation_run"]
+            assert progress["failures"] == 3 and "provider payload" not in str(progress)
+    assert len(runtime.flush("test")["formation"]["moved"]) == 2
+    assert not add_runtime.pending_formation_plans(store, "test")
 
 
 def test_formation_planning_failure_cannot_loop_across_scans(store, project_db):
     hub = _staging_hub(formation_error=True)
     runtime = _settled_runtime(store, project_db, hub, formation_count=2)
-    for _ in range(5):
+    for i in range(5):
         runtime = _runtime(store, project_db, hub, formation_count=2)
-        assert runtime.form_space("test")["reason"] == "FORMATION_MODEL_UNAVAILABLE"
-    count = [c.args[0] for c in hub.write.call_args_list].count("episode.formation")
-    assert count == 3
+        result = runtime.form_space("test")
+        assert result["reason"] == ("FORMATION_MODEL_UNAVAILABLE" if i < 3 else "NO_STAGED")
+    batches = [
+        c.args[2]["episodes"] for c in hub.write.call_args_list if c.args[0] == "episode.formation"
+    ]
+    assert [len(batch) for batch in batches] == [2, 2, 1, 1]
+    assert not store.read_staged("test", background=True)
     assert _runtime(store, project_db, _staging_hub()).flush("test")["formation"]["ran"]
 
 

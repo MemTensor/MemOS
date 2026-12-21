@@ -261,10 +261,18 @@ WHERE j.episode_id = %s AND (%s::text IS NULL OR EXISTS (
     SELECT 1 FROM spaces s WHERE s.id = j.space_id AND s.project_id = %s))"""
 
 
+# Detached work is resumed from its durable plan. Exhausted singletons stay
+# available for operator flush, but cannot occupy a slot in another automatic batch.
+_AUTO_FORMATION = """NOT (COALESCE(j.organize_result, '{}'::jsonb) ? 'formation_plan')
+    AND j.organize_result->'staged'->>'status' IS DISTINCT FROM 'moved'
+    AND COALESCE((j.organize_result->'formation_planning'->>'failures')::int,0) < 3"""
+
+
 def read_space(lock: bool) -> str:
     return f"""SELECT s.*, s.clear_time AS cleared_at, s.last_formation_time AS last_formation_at,
            (SELECT COUNT(*) FROM add_jobs j
              WHERE j.space_id = s.id AND {staged_jobs("j")}
+               AND {_AUTO_FORMATION}
                AND (s.last_formation_time IS NULL
                     OR j.update_time > s.last_formation_time
                     OR j.organize_result->'staged'->>'awaiting_formation'='true'))
@@ -328,6 +336,7 @@ _RETRY = "COALESCE((j.organize_result->'staged'->>'attempts')::int, 0) > 0"
 READ_FORMATION_BATCH = (
     _STAGED_ROWS
     + f"""
+AND {_AUTO_FORMATION}
 ORDER BY row_number() OVER (PARTITION BY {_RETRY}
     ORDER BY COALESCE((j.organize_result->'staged'->>'last_attempt_at')::timestamptz,
                       (j.organize_result->'staged'->>'at')::timestamptz, j.accept_time), e.id),
