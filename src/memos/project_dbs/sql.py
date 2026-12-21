@@ -276,6 +276,11 @@ def read_space(lock: bool) -> str:
 STAGED_SPACE_IDS = f"SELECT DISTINCT space_id FROM add_jobs WHERE {staged_jobs()} ORDER BY space_id"
 
 
+# Use immutable Episode creation times, independent of job retries and Topic moves.
+RECENT_EPISODE_COUNT = """SELECT count(*) AS n FROM episodes
+WHERE space_id = %s AND create_time > %s AND create_time <= %s"""
+
+
 STAGED_COUNT = f"SELECT COUNT(*) AS n FROM add_jobs WHERE space_id = %s AND {staged_jobs()}"
 
 

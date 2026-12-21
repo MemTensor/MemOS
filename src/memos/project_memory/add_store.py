@@ -39,6 +39,7 @@ transient hand-off of the current stage (e.g. the Formation plan of a quiet Spac
 from __future__ import annotations
 
 from contextlib import contextmanager
+from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
 from memos.project_dbs import sql
@@ -389,6 +390,12 @@ class PostgresAddStore:
         with self.transaction(readonly=True) as cursor:
             cursor.execute(sql.STAGED_SPACE_IDS)
             return [row["space_id"] for row in cursor.fetchall()]
+
+    def recent_episode_count(self, space_id: str, now: datetime) -> int:
+        """Space usage over the trailing 30 minutes, including already filed Episodes."""
+        with self.transaction(readonly=True) as cursor:
+            cursor.execute(sql.RECENT_EPISODE_COUNT, (space_id, now - timedelta(minutes=30), now))
+            return cursor.fetchone()["n"]
 
     def staged_count(self, space_id: str) -> int:
         """Staged Episodes of a Space, without the read_staged page limit."""
