@@ -454,13 +454,14 @@ VALUES (%s, %s, %s, %s, %s, (
        AND j.stage <> {int(AddStage.EPISODE_OPEN)}
        AND e.message_seq_end < %s AND %s
      ORDER BY e.message_seq_end DESC LIMIT 1
-), %s, %s, %s)"""
+), %s, %s, %s)
+RETURNING previous_episode_id"""
 
 
-OPEN_JOB = f"""INSERT INTO add_jobs (episode_id, space_id, conversation_key, user_id, task_ids,
+OPEN_JOB = f"""INSERT INTO add_jobs (episode_id, previous_episode_id, space_id, conversation_key, user_id, task_ids,
                       stage, accept_time, close_due_time, organize_result,
                       update_time)
-VALUES (%s, %s, %s, %s, %s, {int(AddStage.EPISODE_OPEN)}, %s, %s, %s, %s)"""
+VALUES (%s, %s, %s, %s, %s, %s, {int(AddStage.EPISODE_OPEN)}, %s, %s, %s, %s)"""
 
 
 EXTEND_EPISODE = """UPDATE episodes SET message_seq_end = %s,
@@ -1948,9 +1949,7 @@ def claim_job(schema: str, stage: AddStage, *, limit_inflight: bool) -> str:
                 's4_expirations',COALESCE((j.organize_result->>'s4_expirations')::int,0)+1)
             END,"""
     if stage != AddStage.EXTRACT:
-        # The previous Episode is the one episodes.previous_episode_id names.
-        gate = f"""JOIN {schema}.episodes e ON e.id = j.episode_id
-            LEFT JOIN {schema}.add_jobs p ON p.episode_id = e.previous_episode_id
+        gate = f"""LEFT JOIN {schema}.add_jobs p ON p.episode_id = j.previous_episode_id
             WHERE (p.episode_id IS NULL
                    OR (p.stage <> {int(AddStage.FAILED)} AND p.stage > {int(stage)})
                    OR (p.stage = {int(AddStage.FAILED)}
@@ -2011,9 +2010,16 @@ def expire_entry_job(schema: str) -> str:
         WHERE episode_id=%s AND stage=4 AND lease_token=%s"""
 
 
-def advance_job(schema: str) -> str:
-    return f"""UPDATE {schema}.add_jobs
-    SET stage = %s, user_id = %s, task_ids = %s, drafts = %s,
+def advance_job(schema: str, stage: AddStage) -> str:
+    # A split may have moved our predecessor to its last segment. All new
+    # segments skip S1, so refresh once here, before S3/S4 need the exact tail.
+    refresh = ""
+    if stage == AddStage.SEGMENT:
+        refresh = f"""previous_episode_id = (
+            SELECT e.previous_episode_id FROM {schema}.episodes e WHERE e.id = j.episode_id
+        ), """
+    return f"""UPDATE {schema}.add_jobs j
+    SET {refresh}stage = %s, user_id = %s, task_ids = %s, drafts = %s,
         organize_result = %s, topic_ids = %s, attempt = 0, error = NULL,
         failed_stage = NULL, lease_token = NULL, lease_until = NULL,
         next_retry_time = NULL, update_time = now()
@@ -2096,7 +2102,7 @@ def insert_episodes(schema: str) -> str:
 def insert_split_jobs(schema: str) -> str:
     return f"""INSERT INTO {schema}.add_jobs (stage, user_id, task_ids,
             drafts, organize_result, topic_ids, episode_id, space_id,
-            conversation_key, accept_time, stage_events)
+            conversation_key, accept_time, stage_events, previous_episode_id)
         VALUES %s"""
 
 
