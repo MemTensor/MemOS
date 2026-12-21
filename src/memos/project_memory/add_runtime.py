@@ -81,8 +81,8 @@ class RuntimeSettings:
     """PROJECT_MEMORY_<NAME> environment variables; the queue's are QueueSettings."""
 
     scan_seconds: int = 60
-    formation_count: int = 10
-    formation_interval: int = 7200
+    formation_count: int = 5
+    formation_interval: int = 1800
     input_budget: int = 12_000
     experience_extra_budget: int = 2_048
 
@@ -384,6 +384,7 @@ class EpisodeAddRuntime:
             space,
             staged,
             now,
+            recent_episodes=self.store.recent_episode_count(space_id, now),
             formation_count=self.settings.formation_count,
             formation_interval=self.settings.formation_interval,
         ):

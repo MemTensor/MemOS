@@ -8,6 +8,7 @@ from collections import Counter
 from itertools import zip_longest
 from typing import TYPE_CHECKING, Any
 
+from memos.log import get_logger
 from memos.project_dbs.evidence import source_records
 
 from .add_evidence import strong_anchor_keys, unwitnessed_tokens
@@ -26,6 +27,8 @@ if TYPE_CHECKING:
 
     from .judge import ModelHub
 
+
+logger = get_logger(__name__)
 
 FORMATION_BATCH_SIZE = 50
 
@@ -1222,19 +1225,56 @@ def organize_episode(
     return jsonable(plan)
 
 
+def _formation_threshold(space: dict, base: int, recent: int) -> int:
+    """First arrival is special. Subsequent batches warm up from three to the usage target."""
+    if not space.get("last_formation_at"):
+        return 1
+    if base < 3:  # Explicit small-batch overrides used by deployments and replays.
+        return base
+    # Keep a one-Episode tolerance around the baseline. Only sustained volume
+    # above that band adds one slot for every two additional Episodes.
+    target = base - 2 if recent <= base - 2 else base + max(0, recent - base) // 2
+    rounds = int(space.get("formation_version", 10))
+    return max(3, min(10, rounds + 2, target))
+
+
 def formation_due(
-    space: dict, staged: list[dict], now: datetime, *, formation_count: int, formation_interval: int
+    space: dict,
+    staged: list[dict],
+    now: datetime,
+    *,
+    formation_count: int,
+    formation_interval: int,
+    recent_episodes: int | None = None,
 ) -> bool:
-    """Whether a quiet Space's staged Episodes have waited long enough for Formation."""
+    """Use Space-wide volume to size the batch and fresh staged work to fill it."""
     if not staged:
         return False
-    if int(space.get("staged_since_last_formation") or 0) >= formation_count:
-        return True
-    oldest = space.get("first_staged_at") or min(
-        (ep["staged_at"] for ep in staged if ep.get("staged_at")), key=time_key, default=now
+
+    new = int(space.get("staged_since_last_formation") or 0)
+    recent = formation_count if recent_episodes is None else recent_episodes
+    threshold = _formation_threshold(space, formation_count, recent)
+    start = (
+        space.get("last_formation_at")
+        or space.get("first_staged_at")
+        or min((ep["staged_at"] for ep in staged if ep.get("staged_at")), key=time_key, default=now)
     )
-    last = space.get("last_formation_at") or oldest
-    return now.timestamp() - time_key(last) >= formation_interval
+    elapsed = max(0, int(now.timestamp() - time_key(start)))
+    reason = (
+        "interval" if elapsed >= formation_interval else "count" if new >= threshold else "wait"
+    )
+    log = logger.debug if reason == "wait" else logger.info
+    log(
+        "Formation scan space_id=%s new=%d recent=%d base=%d threshold=%d elapsed_s=%d reason=%s",
+        space.get("id"),
+        new,
+        recent,
+        formation_count,
+        threshold,
+        elapsed,
+        reason,
+    )
+    return reason != "wait"
 
 
 def organize_staged(

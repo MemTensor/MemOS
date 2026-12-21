@@ -424,18 +424,116 @@ def test_flush_resumes_unpublished_plan_then_forms_new_backlog(store, project_db
     assert [c.args[0] for c in hub.write.call_args_list].count("episode.formation") == 2
 
 
-def test_quiet_space_forms_staged_episodes_only_after_the_interval(store, project_db):
-    runtime = _runtime(store, project_db, _staging_hub(), formation_interval=3600)
+def test_formation_defaults_and_overrides(monkeypatch):
+    monkeypatch.delenv("PROJECT_MEMORY_FORMATION_COUNT", raising=False)
+    monkeypatch.delenv("PROJECT_MEMORY_FORMATION_INTERVAL", raising=False)
+    settings = RuntimeSettings.from_env()
+    assert (settings.formation_count, settings.formation_interval) == (5, 1800)
+    monkeypatch.setenv("PROJECT_MEMORY_FORMATION_COUNT", "1")
+    monkeypatch.setenv("PROJECT_MEMORY_FORMATION_INTERVAL", "600")
+    settings = RuntimeSettings.from_env()
+    assert (settings.formation_count, settings.formation_interval) == (1, 600)
+
+
+def test_first_staged_episode_can_publish_on_the_next_scan(store, project_db):
+    runtime = _runtime(store, project_db, _staging_hub())
     _add(runtime, "alice", "Pool size is 8 connections.", run=False)
-    _add(runtime, "bob", "Keep the pool at 8 connections per worker.", run=False)
     runtime.acceptance.close_open("test")
     _drain(runtime)
-    assert len(store.read_staged("test")) == 2
+    assert store.staged_count("test") == 1
+    (formed,) = runtime.form_due_spaces()
+    (topic,) = project_db.list_topics("test", published_only=True).items
+    assert formed["created_topic_ids"] == [topic.id]
+    assert store.staged_count("test") == 0
 
-    assert runtime.form_due_spaces() == []
+
+def test_formation_uses_new_staged_arrivals_across_workers(store, project_db):
+    hub = _staging_hub(cluster=False)
+    runtime = _runtime(store, project_db, hub)
+
+    def stage(start, end):
+        for i in range(start, end):
+            _add(runtime, f"user-{i}", f"Set the pool size to {i + 1}.", run=False)
+        runtime.acceptance.close_open("test")
+        _drain(runtime)
+
+    # No cluster is also a completed attempt. Its remaining drafts are retries.
+    stage(0, 1)
+    assert runtime.form_space("test")["ran"]
+    stage(1, 2)
+    assert _runtime(store, project_db, hub).form_space("test")["reason"] == "NOT_DUE"
+    stage(2, 3)
     assert runtime.form_space("test")["reason"] == "NOT_DUE"
-    later = runtime.now() + timedelta(hours=2)
-    runtime.now = lambda: later
+    stage(3, 4)
+    assert runtime.form_space("test")["ran"]
+
+    with store.transaction() as cur:
+        cur.execute("UPDATE spaces SET formation_version=10 WHERE id='test'")
+    stage(4, 9)
+    assert store.read_space("test")["staged_since_last_formation"] == 5
+    assert runtime.form_space("test")["reason"] == "NOT_DUE"
+    stage(9, 14)
+    assert _runtime(store, project_db, hub).form_space("test")["ran"]
+    assert store.read_space("test")["staged_since_last_formation"] == 0
+
+
+def test_formation_volume_counts_filed_episodes_once_across_spaces(store, project_db):
+    from memos.project_memory.add_algorithm import formation_due
+
+    runtime = _runtime(store, project_db, _staging_hub())
+    _add(runtime, "alice", "Pool size is 8 connections.", run=False)
+    runtime.acceptance.close_open("test")
+    _drain(runtime)
+    assert runtime.form_space("test")["created_topic_ids"]
+    assert store.staged_count("test") == 0
+    with store.transaction() as cur:
+        cur.execute("SELECT create_time FROM episodes WHERE space_id='test'")
+        start = cur.fetchone()["create_time"]
+        cur.execute("INSERT INTO spaces (id,space_name,project_id) VALUES ('other','O','project')")
+        cur.execute(
+            """INSERT INTO episodes(id,space_id,conversation_key,message_seq_start,
+            message_seq_end,first_chat_time,last_chat_time,create_time)
+            SELECT i::text,'test',i::text,1,1,now(),now(),%s + i * interval '6 minutes'
+            FROM generate_series(1,15) i""",
+            (start,),
+        )
+    assert store.recent_episode_count("other", start) == 0
+    assert store.recent_episode_count("test", start) == 1
+    # A mature Space receives one Episode every six minutes. Scan every minute,
+    # including immediately after Formation. The usage window does not reset.
+    space = {"formation_version": 10, "last_formation_at": start + timedelta(minutes=24)}
+    staged = []
+    triggered = []
+    for minute in range(25, 85):
+        now = start + timedelta(minutes=minute)
+        if minute % 6 == 0:
+            staged.append({"staged_at": now, "awaiting_formation": True})
+        recent = store.recent_episode_count("test", now)
+        assert recent == 5
+        space["staged_since_last_formation"] = len(staged)
+        if formation_due(
+            space, staged, now, recent_episodes=recent, formation_count=5, formation_interval=1800
+        ):
+            triggered.append((minute, len(staged)))
+            space["last_formation_at"] = now
+            space["formation_version"] += 1
+            staged.clear()
+    assert triggered == [(54, 5), (84, 5)]
+    assert store.recent_episode_count("test", start + timedelta(minutes=120)) == 0
+
+
+def test_quiet_space_retries_unclustered_episodes_only_after_the_interval(store, project_db):
+    runtime = _runtime(store, project_db, _staging_hub(cluster=False))
+    _add(runtime, "alice", "Pool size is 8 connections.", run=False)
+    runtime.acceptance.close_open("test")
+    _drain(runtime)
+    (first,) = runtime.form_due_spaces()
+    assert first["ran"] and not first["created_topic_ids"]
+    last = store.read_space("test")["last_formation_at"]
+    runtime = _runtime(store, project_db, _staging_hub())
+    runtime.now = lambda: last + timedelta(seconds=1799)
+    assert runtime.form_space("test")["reason"] == "NOT_DUE"
+    runtime.now = lambda: last + timedelta(seconds=1800)
     (formed,) = runtime.form_due_spaces()
     assert formed["ran"] is True
     assert store.read_staged("test") == []
