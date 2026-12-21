@@ -21,7 +21,7 @@ from .decision_join import apply_joins, joined_replays, validate_joins
 from .decision_prompts import status_prompt
 from .decision_recall import prepare_vectors, retrieve, retrieve_candidates, status_guard
 from .decision_retained import materialize_retained, validate_partials
-from .decision_select import select_decisions
+from .decision_select import inline_inputs, inline_instructions, inline_matches, select_decisions
 from .decision_update import attach_sources, validate_updates
 from .entry_recall import _draft_anchor_keys
 from .judge import ModelError, ModelHub
@@ -60,10 +60,18 @@ def judge_batch(
     new: list[dict],
     *,
     history_matches: dict[str, list[dict]] | None = None,
+    dependencies: dict | None = None,
     retained: dict | None = None,
 ) -> dict[str, dict]:
     if not entry_checkpoint.active():
-        return _judge(hub, old, new, history_matches=history_matches, retained=retained)
+        return _judge(
+            hub,
+            old,
+            new,
+            history_matches=history_matches,
+            retained=retained,
+            dependencies=dependencies,
+        )
     # Carry the surviving statements (including objections) forward in time.
     # Nothing becomes durable as an entry until every segment has validated.
     live = {r["id"]: r for r in old}
@@ -86,12 +94,17 @@ def judge_batch(
 
         def compute(history=history, segment=segment, matches=matches):
             split = {} if retained is not None else None
-            judged = _judge(hub, history, segment, history_matches=matches, retained=split)
-            return {"updates": judged, "parts": split or {}}
+            links = {}
+            judged = _judge(
+                hub, history, segment, history_matches=matches, retained=split, dependencies=links
+            )
+            return {"updates": judged, "parts": split or {}, "links": links}
 
         value = entry_checkpoint.memo(
             "dec.status", [history, segment, matches, retained is not None], compute
         )
+        if dependencies is not None:
+            dependencies.update(value.get("links", {}))
         if parts.keys() & value["parts"].keys():
             raise ModelError("dec.status duplicate split reference across batches")
         parts.update(value["parts"])
@@ -123,6 +136,7 @@ def _judge(
     new: list[dict],
     *,
     history_matches: dict[str, list[dict]] | None = None,
+    dependencies: dict | None = None,
     retained: dict | None = None,
 ) -> dict[str, dict]:
     """Validate the complete result before it can reach a write transaction."""
@@ -134,9 +148,16 @@ def _judge(
     pairs = None
     if history_matches is not None:
         inputs.update(_shared_sources(new))
-        inputs["history_matches"] = history_matches
-        pairs = _history_pairs(history_matches, old)
+        inputs.update(inline_inputs(old, history_matches))
+        fixed = {
+            key: [v for v in values if not v.get("pending")]
+            for key, values in history_matches.items()
+        }
+        inputs["history_matches"] = {key: v for key, v in fixed.items() if v}
+        pairs = _history_pairs(inputs["history_matches"], old)
     prompt = status_prompt(screened=history_matches is not None, partial=retained is not None)
+    if "history_candidates" in inputs:
+        prompt = prompt.replace("[user]", inline_instructions() + "[user]")
     disputed_splits: set[str] = set()
     for attempt in range(2):
         result = hub.write("dec.status", prompt, inputs)
@@ -146,9 +167,17 @@ def _judge(
             # Publish only the successful attempt. A rejected plan must not leave
             # derived rows in the caller's output, even if the next reply differs.
             parts = {} if retained is not None else None
-            changes = _validated_status(
-                result, old, new, known, pending, pairs, parts, history_matches
-            )
+            resolved = inputs.get("history_matches")
+            if "history_candidates" in inputs:
+                if not isinstance(result, dict):
+                    raise ModelError("dec.status requires an object")
+                result = dict(result)
+                matched = inline_matches(inputs, result.pop("selection", None))
+                resolved = dict(resolved)
+                for key, items in matched.items():
+                    resolved[key] = [*resolved.get(key, []), *items]
+                pairs = _history_pairs(resolved, old)
+            changes = _validated_status(result, old, new, known, pending, pairs, parts, resolved)
             for key in disputed_splits:
                 if changes.get(key, {}).get("status") == ARCHIVED and not any(
                     p["old_id"] == key for p in (parts or {}).values()
@@ -164,6 +193,9 @@ def _judge(
                 ):
                     raise ModelError("dec.status verify retained scope and coverage")
                 retained.update(parts)
+            if dependencies is not None and "history_candidates" in inputs:
+                for key in inputs["history_candidates"]:
+                    dependencies[key] = [item["id"] for item in matched.get(key, [])]
             return changes
         except ModelError as exc:
             if attempt:
@@ -518,9 +550,17 @@ def _route(
         return {}
     selected, matches = select_decisions(hub, old, new, candidates)
     if dependencies is not None:
-        dependencies.update({key: [r["id"] for r in values] for key, values in matches.items()})
+        dependencies.update(
+            {
+                key: [r["id"] for r in values]
+                for key, values in matches.items()
+                if not any(v.get("pending") for v in values)
+            }
+        )
     logger.info("dec.status new=%d history=%d selected=%d", len(new), len(old), len(selected))
-    return judge_batch(hub, selected, new, history_matches=matches, retained=retained)
+    return judge_batch(
+        hub, selected, new, history_matches=matches, retained=retained, dependencies=dependencies
+    )
 
 
 def plan_status(

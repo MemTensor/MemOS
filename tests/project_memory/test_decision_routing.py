@@ -342,3 +342,67 @@ def test_split_needs_a_later_incoming_replacement(day):
     hub.write.return_value = _partial("a", "b")
     with pytest.raises(ModelError, match="later"):
         status.judge_batch(hub, [], [_event("a", 2, OLD), _event("b", day, NEW)], retained={})
+
+
+@pytest.mark.parametrize("mode", ["missing", "partial", "timeout", "malformed", "open"])
+def test_status_screens_its_own_candidates_in_one_generation(mode):
+    from memos.project_memory.judge import ModelHub
+    from tests.project_memory.test_model_hub import FakeJev, FakeLLM
+
+    old = [_event("a", 1, OLD), _event("b", 1, "Keep logs.")]
+    new = [_event("x", 2, NEW)]
+    reply = _partial("a", "x")
+    reply["selection"] = {"x": "matched", "x:a": "partial:a.c1"}
+    llm = FakeLLM(reply)
+    jev = FakeJev(error=ModelError("timeout") if mode == "timeout" else None)
+    backends = {"missing": {}, "partial": {"topic": jev}}.get(mode, {"merge.decision": jev})
+    hub = ModelHub(llm, backends)
+    if mode == "open":
+        hub._breakers.open = Mock(return_value=True)
+    deps = {}
+    parts = {}
+    changes = status._route(hub, old, new, {"x": ["a", "b"]}, parts, deps)
+    assert deps == {"x": ["a"]} and changes["a"]["status"] == 1
+    assert parts["R1"]["content"] == REST
+    assert len(llm.calls) == 1 and "history_candidates" in str(llm.calls[0])
+    assert len(jev.calls) == int(mode in ("timeout", "malformed"))
+
+
+def test_inline_selection_cannot_grant_other_candidates():
+    hub = Mock()
+    hub.judge.side_effect = ModelError("down")
+    hub.write.return_value = {
+        "selection": {"x": "matched", "x:b": "replace:b.c1"},
+        "actions": [db.change("b", "archived", "x"), db.change("x", "active")],
+    }
+    with pytest.raises(ModelError, match="dec.select"):
+        status._route(
+            hub,
+            [_event("a", 1, OLD), _event("b", 1, OLD)],
+            [_event("x", 2, NEW)],
+            {"x": ["a"]},
+            None,
+        )
+    hub.judge.assert_called_once()
+    assert hub.write.call_count == 2
+
+
+def test_inline_status_checkpoint_preserves_matches_and_draft_boundaries():
+    from memos.project_memory.entry_checkpoint import checkpoints
+
+    saved = {}
+    old = [_event("a", 1, OLD), _event("b", 1, "Keep logs.")]
+    hub = Mock()
+    hub.judge.side_effect = ModelError("down")
+    hub.write.return_value = {
+        "selection": {"x": "matched", "x:a": "conflict:a.c1"},
+        "actions": [db.change("x", "conflict", "a")],
+    }
+    for _ in range(2):
+        deps = {}
+        with checkpoints(saved, saved.update):
+            status._route(hub, old, [_event("x", 2, NEW)], {"x": ["a", "b"]}, None, deps)
+        assert deps == {"x": ["a"]}
+    hub.write.assert_called_once()
+    with checkpoints(saved, saved.update), pytest.raises(ModelError, match="dec.select"):
+        status._route(hub, old, [_event("x", 2, NEW)], {"x": ["b"]}, None, {})
