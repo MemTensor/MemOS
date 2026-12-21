@@ -253,7 +253,7 @@ def test_continuation_compares_with_the_previous_episode(add_store, project_db, 
     assert len(_turns(add_store)) == 2 and not any(t["embedded"] for t in _turns(add_store))
 
 
-def test_continuation_outage_is_retried_then_assumes_continuity(add_store, project_db, space):
+def test_continuation_outage_immediately_assumes_continuity(add_store, project_db, space):
     acceptance = AddAcceptance(add_store, db=project_db)
     hub = model_hub()
     hub.judge.side_effect = ModelError("judge down")
@@ -267,8 +267,7 @@ def test_continuation_outage_is_retried_then_assumes_continuity(add_store, proje
     drain(project_db, [step])
     _accept(acceptance, "t2", "More on the export.")
     (second,) = acceptance.close_open("s")
-    # Two failed tries are counted; the third falls back instead of failing the Episode.
-    assert drain(project_db, [step]) == 3
+    assert drain(project_db, [step]) == 1
     job = next(row for row in _jobs(add_store) if row["episode_id"] == second)
     assert (job["stage"], job["outcome"], job["attempt"]) == (2, "pending", 0)
     assert job["organize_result"]["warnings"] == ["BOUNDARY_MODEL_UNAVAILABLE"]
@@ -285,5 +284,5 @@ def test_continuation_outage_is_retried_then_assumes_continuity(add_store, proje
             (second,),
         )
         assert [(r["next"], r["error"]) for r in cursor.fetchall()] == [
-            ("retry_wait", "ModelError"), ("retry_wait", "ModelError"), ("extract", None)
+            ("extract", None)
         ]  # fmt: skip

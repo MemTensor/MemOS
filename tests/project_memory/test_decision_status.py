@@ -783,6 +783,7 @@ def test_formation_files_retained_descendants_and_preserves_detail(setup, monkey
         prior = next(r["id"] for r in inputs["existing_decisions"] if r["content"] == parent)
         return {
             "actions": [change(key, "active"), change(prior, "archived", key)],
+            "retained_verified": {prior: True},
             "partial_replacements": [
                 {
                     "old_id": prior,
@@ -801,10 +802,6 @@ def test_formation_files_retained_descendants_and_preserves_detail(setup, monkey
 
     hub.write.side_effect = write
 
-    def review(scope, state, questions):
-        return {k: Answer(k, "yes") for k in questions} if scope == "dec.retained" else {}
-
-    hub.judge.side_effect = review
     runtime = queue._runtime(store, project_db, hub, formation_count=4)
     for i, text in enumerate([first, payment, search, "Set the connection pool size to 8."]):
         user = f"member-{i}"

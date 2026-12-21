@@ -9,7 +9,7 @@ import pytest
 
 from memos.project_memory import decision as dec
 from memos.project_memory import experience as exp
-from memos.project_memory.judge import Answer, ModelError
+from memos.project_memory.judge import ModelError
 from memos.project_memory.types import (
     EXP_CANDIDATE,
     EXP_VERIFIED,
@@ -42,19 +42,6 @@ def _draft(content="B 方案", message="m1", time="2026-10-30T10:00:00+08:00", *
     return DecisionDraft(message, "q", content, user_id="user_b", name="用户B", time=time, **extra)
 
 
-class Judge:
-    """Answers every yes/no question with one value (or raises, for the failure path)."""
-
-    def __init__(self, value="yes", error=None):
-        self.value = value
-        self.error = error
-
-    def __call__(self, scope, state, questions):
-        if self.error is not None:
-            raise self.error
-        return {key: Answer(key, self.value, "") for key in questions}
-
-
 @pytest.mark.parametrize(
     ("row", "action", "target"),
     [
@@ -72,7 +59,12 @@ def test_decide_turns_the_comparison_into_an_action(row, action, target):
 
 
 def test_a_later_statement_that_asks_for_a_change_rewrites_the_conclusion():
-    plan = dec.decide(_draft(), {"decision_id": "d1"}, {"d1": _decision()}, judge=Judge("yes"))
+    d = _decision()
+    d.user_ids.append("other")
+    draft = _draft(message_text="请改成 B。")
+    plan = dec.decide(
+        draft, {"decision_id": "d1", "explicit_change": True, "change_quote": "请改成 B"}, {"d1": d}
+    )
     assert plan.action == dec.OP_REWRITE
 
 
@@ -80,12 +72,12 @@ def test_a_later_statement_that_only_offers_another_option_stays_a_conflict():
     # Someone else supports the conclusion, so the author's alternative is a real disagreement.
     d = _decision()
     d.user_ids = ["user_b", "user_c"]
-    plan = dec.decide(_draft(), {"decision_id": "d1"}, {"d1": d}, judge=Judge("no"))
+    plan = dec.decide(_draft(), {"decision_id": "d1"}, {"d1": d})
     assert plan.action == dec.OP_CONFLICT
 
 
 def test_a_sole_supporter_stating_a_different_value_rewrites_their_own_rule():
-    plan = dec.decide(_draft(), {"decision_id": "d1"}, {"d1": _decision()}, judge=Judge("no"))
+    plan = dec.decide(_draft(), {"decision_id": "d1"}, {"d1": _decision()})
     assert plan.action == dec.OP_REWRITE
     assert "只有这一位成员支持" in plan.guarded[-1]
 
@@ -94,7 +86,9 @@ def test_an_unreadable_change_judgment_keeps_the_statement_as_a_conflict():
     d = _decision()
     d.user_ids = ["user_b", "user_c"]
     plan = dec.decide(
-        _draft(), {"decision_id": "d1"}, {"d1": d}, judge=Judge(error=ModelError("x"))
+        _draft(),
+        {"decision_id": "d1", "explicit_change": True, "change_quote": "unsupported"},
+        {"d1": d},
     )
     assert plan.action == dec.OP_CONFLICT
 
@@ -131,7 +125,7 @@ def test_reaffirm_keeps_the_conclusion_and_takes_the_later_time():
 
 def test_an_earlier_statement_goes_to_history_even_when_it_asks_for_a_change():
     old = _draft(time="2026-10-28T10:00:00+08:00", change_reason="A 方案太慢")
-    plan = dec.decide(old, {"decision_id": "d1"}, {"d1": _decision()}, judge=Judge("yes"))
+    plan = dec.decide(old, {"decision_id": "d1"}, {"d1": _decision()})
     assert plan.action == dec.OP_ARCHIVE
     after, _ = dec.apply(_decision(), plan, old, "conv")
     assert after.content == "A 方案" and after.user_ids == ["user_b"]
@@ -208,10 +202,10 @@ def test_sibling_rules_from_one_message_never_revise_each_other():
     d.sources = [Source("conv", "m-sample", "留样 125 克，保存 48 小时。")]
     sibling = _draft("每道菜留样 125 克。", message="m-sample")
     row = {"decision_id": "d1"}
-    plan = dec.decide(sibling, row, {"d1": d}, judge=Judge("yes"))
+    plan = dec.decide(sibling, row, {"d1": d})
     assert plan.action == "add" and plan.decision_id is None and plan.guarded
     later = _draft("每道菜留样 150 克。", "m-later")
-    assert dec.decide(later, row, {"d1": d}, judge=Judge("yes")).action == "rewrite"
+    assert dec.decide(later, row, {"d1": d}).action == "rewrite"
 
 
 # ── 经验 ───────────────────────────────────────────────────────────────────

@@ -65,16 +65,17 @@ SCOPE_GROUP: dict[str, str] = {
     "episode.experience.validation": "gate.experience",
     "episode.assign": "topic",
     "dec.select": "merge.decision",
-    "dec.retained": "merge.decision",
-    "dec.explicit_change": "merge.decision",
-    "dec.same_object": "merge.decision",
     "dec.relevant": "merge.decision",
-    "dec.gate": "merge.decision",
     "exp.relevant": "merge.experience",
-    "exp.gate": "merge.experience",
 }
 # A group whose only purpose is saving calls must not spend one when Jev cannot answer.
-GROUP_FALLBACK = {"chatter": "unsure"}
+PREFILTERS = {
+    "episode.switch",
+    "episode.boundary",
+    "episode.chatter",
+    "dec.relevant",
+    "exp.relevant",
+}
 # Consecutive Jev failures that open a group, and how long it stays open.
 JEV_FAILURES_BEFORE_OPEN = 3
 JEV_COOLDOWN_SECONDS = 60.0
@@ -490,8 +491,8 @@ def _warn_unmapped(scope: str) -> None:
     logger.warning("[ProjectMemory] %s 没有 Jev 分组，判定走大模型", scope)
 
 
-def _fallback_name(group: str | None) -> str:
-    return GROUP_FALLBACK.get(group or "", "llm")
+def _fallback_name(scope: str) -> str:
+    return "unsure" if scope in PREFILTERS else "llm"
 
 
 def _warn_legacy(*prefixes: str) -> None:
@@ -564,9 +565,11 @@ class ModelHub:
         self, group: str | None, scope: str, state: dict[str, Any], asked: dict[str, Any]
     ) -> dict[str, Answer]:
         """What answers a Jev question Jev cannot: the LLM, or a fixed conservative answer."""
-        if _fallback_name(group) == "unsure":
+        if _fallback_name(scope) == "unsure":
             return {
-                q: Answer(q, "") if spec.get("type") == "choice" else Answer(q, UNSURE)
+                q: Answer(q, "")
+                if spec.get("type") == "choice"
+                else Answer(q, UNSURE, "jev_unavailable")
                 for q, spec in asked.items()
             }
         return self._require(self.llm_backend).answer(scope, state, asked)
@@ -618,7 +621,7 @@ class ModelHub:
             logger.warning(
                 "[ProjectMemory] %s 的 Jev 判定失败，按 %s 回退：%s",
                 scope,
-                _fallback_name(group),
+                _fallback_name(scope),
                 type(exc).__name__ if remaining() is not None else exc,
             )
             return self._fallback(group, scope, state, asked)
