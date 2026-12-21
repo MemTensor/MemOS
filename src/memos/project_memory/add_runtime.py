@@ -29,7 +29,7 @@ from memos.log import get_logger
 from memos.project_dbs.exceptions import LeaseLostError, ProjectDBError
 
 from .add_acceptance import AddAcceptance
-from .add_algorithm import FORMATION_BATCH_SIZE, formation_due, organize_staged
+from .add_algorithm import FORMATION_BATCH_SIZE, formation_due, organize_staged, recall_candidates
 from .add_attachment import pending_formation_plans, refresh_topic_plan
 from .add_attachments import AttachmentParser
 from .add_commit import DraftWitnessError, EpisodeFenceError, commit_formation
@@ -395,7 +395,7 @@ class EpisodeAddRuntime:
                 self.hub,
                 staged,
                 space,
-                self.store.read_topics(space_id),
+                candidates=self.store.read_candidates(staged, recall_candidates),
                 now=now,
                 count_attempt=not force,
             )

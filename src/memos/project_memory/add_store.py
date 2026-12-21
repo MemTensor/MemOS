@@ -53,7 +53,7 @@ from .add_layout import aware_time, load_space_topics
 
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Sequence
+    from collections.abc import Callable, Iterator, Sequence
     from datetime import datetime
 
 
@@ -351,6 +351,37 @@ class PostgresAddStore:
         """A Space's Topics."""
         with self.transaction(readonly=True) as cursor:
             return load_space_topics(cursor, space_id, topic_ids)
+
+    def read_candidates(self, episodes: list[dict], rank: Callable) -> dict[str, list[dict]]:
+        """Rank from lightweight signals and load the union of winners in the same snapshot.
+
+        The ranker is purely local. Both indexed recall and model calls run outside
+        this transaction.
+        """
+        from .add_algorithm import RecallIndex
+
+        if not episodes:
+            return {}
+        space = episodes[0]["space_id"]
+        if any(ep["space_id"] != space for ep in episodes):
+            raise ValueError("A recall batch must belong to one Space")
+        with self.transaction(readonly=True) as cur:
+            cur.execute(sql.REPEATABLE_READ)
+            cur.execute(sql.RECALL_SIGNALS, (space, space))
+            topics = cur.fetchall()
+            for topic in topics:
+                topic["anchor_keys"] = anchor_keys(topic.get("anchors") or [])
+                topic["recent_progress"] = list(reversed(topic.pop("latest") or []))
+            index = RecallIndex(space, topics)
+            selected = {ep["id"]: rank(ep, index) for ep in episodes}
+            ids = sorted({row["id"] for rows in selected.values() for row in rows})
+            if not ids:
+                return selected
+            full = {t["id"]: t for t in load_space_topics(cur, space, ids)}
+        return {
+            eid: [{**full[row["id"]], "recall": row["recall"]} for row in rows]
+            for eid, rows in selected.items()
+        }
 
     # ---------- Default Topic ----------
     def staged_space_ids(self) -> list[str]:
