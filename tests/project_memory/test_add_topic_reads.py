@@ -183,3 +183,59 @@ def test_recall_batch_reuses_statistics_but_never_a_previous_snapshot(store, mon
         [episode("new", episode_summary="newterm")], algo.recall_candidates
     )
     assert [r["id"] for r in newer["new"]] == ["topic_9"]
+
+
+def test_attached_commit_does_not_reload_full_entries_under_the_space_lock(store, monkeypatch):
+    from unittest.mock import Mock
+
+    from memos.project_memory import add_attachment, add_commit
+    from tests.project_memory.test_add_incremental_vectors import (
+        _attached,
+        _backend,
+        index_changeset,
+    )
+    from tests.project_memory.test_add_incremental_vectors import _seed as seed_vectors
+
+    basis = seed_vectors(store, 20)
+    reads = Mock(wraps=add_attachment._snapshots)
+    monkeypatch.setattr(add_attachment, "_snapshots", reads)
+    changes = _attached(store, basis)
+    # One durable assignment snapshot, one current baseline before model work.
+    assert reads.call_count == 2
+    edit = index_changeset(changes, _backend(), 3, model_id="model")
+    full = Mock(wraps=add_commit.load_space_topics)
+    monkeypatch.setattr(add_commit, "load_space_topics", full)
+    test_add_commit.commit(store, "attached", edit)
+    assert not full.called
+    (after,) = store.read_topics("space")
+    assert len(after["timeline"]) == 21
+
+
+def test_commit_inputs_retain_visibility_versions_and_conflict_keys(store):
+    from copy import deepcopy
+
+    from memos.project_memory import add_layout
+    from memos.project_memory.add_commit import _entry_versions
+    from memos.project_memory.add_index import index_changeset
+    from tests.project_memory.test_add_incremental_vectors import _backend, _proposal
+    from tests.project_memory.test_add_incremental_vectors import _seed as seed_vectors
+    from tests.project_memory.test_add_layout import TOPIC
+
+    base = seed_vectors(store, 3)
+    change = _proposal(store, "cards", base)
+    topic = change["topics"][0]["topic"]
+    topic["decisions"] = deepcopy(TOPIC["decisions"])
+    topic["experiences"] = deepcopy(TOPIC["experiences"])
+    test_add_commit.commit(store, "cards", index_changeset(change, _backend(), 3, model_id="model"))
+    (full,) = store.read_topics("space")
+    with store.transaction(readonly=True) as cur:
+        (small,) = add_layout.load_commit_topics(cur, "space", [full["id"]])
+        assert not add_layout.load_commit_topics(cur, "other", [full["id"]])
+    assert _entry_versions(small) == _entry_versions(full)
+    assert small["projection_keys"] == full["projection_keys"]
+    assert small["decisions"][0]["content"] == full["decisions"][0]["content"]
+    for key in ("problem", "apply_steps"):
+        assert small["experiences"][0]["card"][key] == full["experiences"][0]["card"][key]
+    assert "history" not in small["decisions"][0]
+    assert "content" not in small["timeline"][0]
+    assert "sources" not in small["experiences"][0]

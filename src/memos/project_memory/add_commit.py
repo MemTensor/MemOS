@@ -46,6 +46,7 @@ from .add_layout import (
     ENTRY_FIELDS,
     aware_time,
     current_schema,
+    load_commit_topics,
     load_space_topics,
     mark_topics,
     vector_values,
@@ -336,18 +337,19 @@ def _write_topics(
     unfiled = [edit for edit in edits if edit.get("topicless")]
     edits = [edit for edit in edits if not edit.get("topicless")]
     updates = [edit for edit in edits if edit["expected_version"] is not None]
+    creates = [edit for edit in edits if edit["expected_version"] is None]
+    lanes = bool(changeset.get("attachment") or unfiled)
     committed = {}
     if updates:
-        rows = load_space_topics(
-            cursor,
-            space,
-            [edit["topic"]["id"] for edit in updates],
+        # Only attached plans with a complete merge basis can use a narrow recheck.
+        # Legacy plans diff against the current rows and still need all their fields.
+        load = (
+            load_commit_topics
+            if lanes and all(e.get("basis") for e in updates)
+            else load_space_topics
         )
+        rows = load(cursor, space, [edit["topic"]["id"] for edit in updates])
         committed = {row["id"]: row for row in rows}
-    creates = [edit for edit in edits if edit["expected_version"] is None]
-    # Attached plans commit their entries by lanes, without the Topic version fence, and the
-    # summary and description S3 put in the plan.
-    lanes = bool(changeset.get("attachment") or unfiled)
     if lanes:
         for edit in updates:
             tid = edit["topic"]["id"]
