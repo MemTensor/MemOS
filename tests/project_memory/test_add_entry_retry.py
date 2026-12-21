@@ -278,9 +278,7 @@ def test_extract_repairs_the_failed_drafts_and_marks_the_rest_committed():
 
 
 @pytest.mark.parametrize("reused", [False, True])
-def test_timeline_repair_and_judge_receive_the_users_original_request(reused):
-    from memos.project_memory.judge import Answer
-
+def test_timeline_repair_checks_the_original_request_in_one_call(reused):
     draft = {
         "kind": "timeline",
         "draft_id": "d",
@@ -295,10 +293,8 @@ def test_timeline_repair_and_judge_receive_the_users_original_request(reused):
         "topic_plan": {"staging_episode": episode},
         "retry": {"round": 1, "drafts": [{"draft_id": "d", "reason": "unsupported"}]},
     }
-    hub = RepairHub({"draft": {"content": draft["quote"]}})
-    hub.judge = Mock(
-        side_effect=lambda scope, state, questions: {key: Answer(key, "yes") for key in questions}
-    )
+    hub = RepairHub({"draft": {"content": draft["quote"], "verified_change": True}})
+    hub.judge = Mock()
     step = _step(ExtractStep, hub)
     request = "Draw a latency chart."
     step.store.load_episode.return_value = {
@@ -324,9 +320,13 @@ def test_timeline_repair_and_judge_receive_the_users_original_request(reused):
                 "content": "Published.",
             }
         )
-    step.work(_job(organize_result=JsonPart.model_validate(data)))
+    job = _job(organize_result=JsonPart.model_validate(data))
+    step.work(job)
+    assert [scope for scope, _ in hub.calls] == ["draft.repair"]
     assert hub.calls[0][1]["user_language_sample"] == request
-    assert hub.judge.call_args.args[1]["drafts"][0]["user_language_sample"] == request
+    hub.judge.assert_not_called()
+    plan = job.organize_result.model_dump()["topic_plan"]
+    assert plan["staging_episode"]["drafts"][0]["content"] == draft["quote"]
 
 
 def test_experience_repair_only_accepts_extracted_card_fields():
