@@ -51,6 +51,9 @@ def test_decision_templates_preserve_source_and_time(monkeypatch, partial):
     assert "in English" not in text
     assert "same language as the input text" in text
     assert "each rule" in text
+    assert "If no target or several fit" in text
+    assert "essential condition or required unit is missing" in text
+    assert "Keep clear decisions from the same or earlier messages" in text
     assert "surrounding messages" not in text
     for term in (
         "137",
@@ -262,3 +265,11 @@ def test_exclusions_and_rejected_alternatives_have_distinct_roles():
     assert "unadopted alternative" in decision_prompts.EXTRACT
     assert "unadopted alternative" in decision_prompts.STATUS
     assert "overrides earlier terms" in decision_prompts.EXTRACT
+
+
+def test_group_context_cannot_override_or_spread_to_multiple_rules():
+    group = {"kind": "decision", "message_id": "m", "context": [{"message_id": "a"}]}
+    first = {"quote": "first", "context": []}
+    assert decision.expand_rules([{**group, "rules": [first]}])[0]["context"] == []
+    rules = decision.expand_rules([{**group, "rules": [first, {"quote": "second"}]}])
+    assert "context" not in rules[1]

@@ -224,6 +224,7 @@ def test_retry_preserves_split_after_mixed_replacement_actions():
     status.judge_batch(hub, [_event("a", 1, OLD)], [_event("x", 2, NEW)], retained=parts)
     assert set(parts) == {"R1"}
     assert "keep the split" in hub.write.call_args.args[1]
+    assert "each split old_id mapped to true" in hub.write.call_args.args[1]
 
 
 def test_retry_retires_the_objection_that_proposed_the_winning_value():

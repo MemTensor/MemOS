@@ -39,6 +39,10 @@ def expand_rules(groups: list) -> list:
                 drafts.append({})
                 continue
             draft = {**rule, "message_id": group.get("message_id"), "kind": KIND}
+            # Some responses put context beside a single rule. Its references
+            # still go through the ordinary source and chronology checks.
+            if len(rules) == 1 and "context" in group:
+                draft.setdefault("context", group["context"])
             category = draft.get("category")
             if isinstance(category, str):
                 draft["category"] = _CATEGORY.get(category, category)
