@@ -175,9 +175,9 @@ def test_staged_conflict_resolution_and_retrieval(setup, monkeypatch, select):
         )
     finally:
         reader.close()
-    decisions = result["project_mem"]["decisions"]
-    assert [r["status"] for r in decisions] == [1, 1, 0]
-    assert [r["id"] for r in decisions] == [r["id"] for r in rows]
+    (current,) = result["project_mem"]["decisions"]
+    assert current["status"] == 0 and current["id"] == rows[2]["id"]
+    assert [r["id"] for r in current["history"]] == [r["id"] for r in rows[:2]]
 
 
 def test_concurrent_snapshot_must_retry(setup):
@@ -211,8 +211,12 @@ def test_compact_retrieval_survives_http_schema():
     a = hit("a", "2026-01-02T10:00:00+08:00")
     b = hit("b", "2026-01-02T03:00:00+00:00")
     conflict = hit("c", "2026-01-02T04:00:00+00:00")
+    old = hit("old", "2026-01-01T10:00:00+08:00")
+    old.update(content="60 seconds", reason="updated", change_sources=[])
+    a["content"] = "90 seconds"
+    a["history"] = [old]
     a["conflicts"] = [conflict]
-    items = chronological_decisions([b, a, a])
+    items = chronological_decisions([{**old, "status": 1}, b, a, a])
     data = {
         "topics": [],
         "decisions": items,
@@ -226,6 +230,11 @@ def test_compact_retrieval_survives_http_schema():
     )
     rows = response.model_dump()["data"]["project_mem"]["decisions"]
     assert [r["id"] for r in rows] == ["a", "b", "c"]
+    assert rows[0]["content"].endswith("| active] 90 seconds")
+    (prior,) = rows[0]["history"]
+    assert prior["content"].endswith("| archived] 60 seconds")
+    assert prior["reason"] == "updated"
+    assert "history" not in rows[1] and "history" not in rows[2]
     assert "| alice | conflict]" in rows[2]["content"]
     assert "2026-01-02T10:00:00+08:00" in rows[0]["content"]
 
@@ -542,7 +551,8 @@ def test_scope_evidence_and_author_survive_storage_and_recall(setup):
         )
     finally:
         reader.close()
-    history, current = result["project_mem"]["decisions"]
+    (current,) = result["project_mem"]["decisions"]
+    (history,) = current["history"]
     assert "| archived]" in history["content"] and "| active]" in current["content"]
     assert subject in current["content"] and statement in current["content"]
 
@@ -632,7 +642,8 @@ def test_recalled_statements_display_their_own_speakers():
         ],
     )
     hit = _search_entry(current, SimpleNamespace(space_id="x"), 1)
-    old, new = chronological_decisions([hit])
+    (new,) = chronological_decisions([hit])
+    (old,) = new["history"]
     assert "| Jo (editor) | archived]" in old["content"]
     assert "| Sam (reviewer) | active]" in new["content"]
     assert old["user_ids"] == ["j"] and new["user_ids"] == ["s"]
