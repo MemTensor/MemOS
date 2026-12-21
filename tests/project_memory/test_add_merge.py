@@ -1097,10 +1097,10 @@ def _experience_plan(apply_steps="先查连接池上限"):
     return data
 
 
-def test_experience_relevance_and_gate_helpers():
+def test_experience_relevance_excludes_only_explicit_no():
     from types import SimpleNamespace
 
-    from memos.project_memory.merge_experience import _merge_gate, _relevant_cards
+    from memos.project_memory.merge_experience import _relevant_cards
     from memos.project_memory.types import ExperienceCard
 
     new = ExperienceCard(id="new", task="导出超时", apply_steps="先查连接池上限")
@@ -1113,14 +1113,6 @@ def test_experience_relevance_and_gate_helpers():
     )
 
     assert _relevant_cards(hub, new, [related, other]) == [related]
-
-    hub = SimpleNamespace(
-        judge=lambda scope, state, questions: {
-            key: SimpleNamespace(value="no" if scope == "exp.gate" else "yes") for key in questions
-        }
-    )
-    proposal = {"apply_steps": "先预热再发布，预热失败改查连接池"}
-    assert _merge_gate(hub, new, related, proposal) is False
 
 
 def test_without_a_relevant_card_the_merge_call_is_skipped():
@@ -1136,7 +1128,7 @@ def test_without_a_relevant_card_the_merge_call_is_skipped():
     assert len(change["topics"][0]["topic"]["experiences"]) == 2
 
 
-def test_an_experience_gate_no_adds_the_card_instead():
+def test_valid_experience_update_needs_no_second_judgment():
     data = _experience_plan()
     writer = JudgingWriter(
         {
@@ -1158,19 +1150,10 @@ def test_an_experience_gate_no_adds_the_card_instead():
             ]
         }
     )
-    writer.judge = lambda scope, state, questions: {
-        key: SimpleNamespace(value="no" if scope == "exp.gate" else "yes") for key in questions
-    }
-
     change = prepare_merge(writer, data)
-
-    assert "exp.merge" in writer.calls
-    experiences = change["topics"][0]["topic"]["experiences"]
-    assert [row["card"]["apply_steps"] for row in experiences] == [
-        "预热后再发布",
-        "先查连接池上限",
-    ]
-    assert any(warning.startswith("GATE_REJECTED:") for warning in change["warnings"])
+    assert writer.calls == ["exp.relevant", "exp.merge"]
+    (updated,) = change["topics"][0]["topic"]["experiences"]
+    assert updated["card"]["apply_steps"] == "先预热再发布，预热失败改查连接池"
 
 
 def _two_rules():

@@ -71,7 +71,6 @@ SCOPE_GROUP: dict[str, str] = {
     "dec.relevant": "merge.decision",
     "dec.gate": "merge.decision",
     "exp.relevant": "merge.experience",
-    "exp.gate": "merge.experience",
 }
 # A group whose only purpose is saving calls must not spend one when Jev cannot answer.
 PREFILTERS = {
