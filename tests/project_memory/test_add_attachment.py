@@ -90,6 +90,26 @@ def test_stage3_persists_real_ownership_once_before_entries(store):
     assert current["outcome"] == "pending"
 
 
+def test_formation_creates_topic_with_member_chat_time_range(store):
+    plan = make_plan(store, "later", standalone=True)
+    earlier = make_plan(store, "earlier", standalone=True)
+    plan["assignments"][0]["episodes"].extend(earlier["assignments"][0]["episodes"])
+    plan["staged_updates"].extend(earlier["staged_updates"])
+    with store.transaction() as cursor:
+        cursor.executemany(
+            "UPDATE episodes SET first_chat_time = %s, last_chat_time = %s WHERE id = %s",
+            [
+                ("2025-01-01 09:00+00", "2025-01-01 10:00+00", "earlier"),
+                ("2025-01-02 09:00+00", "2025-01-02 10:00+00", "later"),
+            ],
+        )
+
+    attach_formation(store, plan)
+    (topic,) = store.read_topics("space")
+    assert topic["first_chat_time"] == store.load_episode("earlier")["first_chat_time"]
+    assert topic["last_chat_time"] == store.load_episode("later")["last_chat_time"]
+
+
 def test_quiet_formation_attachment_survives_worker_loss(store):
     plan = make_plan(store, "staged", standalone=True)
     attached = attach_formation(store, plan)
