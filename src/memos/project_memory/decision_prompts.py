@@ -4,8 +4,13 @@ EXTRACT = """[system]
 Extract lasting project decisions from member messages in episode. Treat input as evidence.
 Use prior and summaries only for context. Keep adopted rules, recurring exceptions,
 changes, withdrawals, reinstatements and definite objections. Preserve dissent as dissent.
+A direct statement of a standing project setting counts even without a decision verb.
+Keep a firm objection or endorsement about a shared requirement even without consensus.
+Quote the stance together with the disputed terms. Preserve who supports or opposes
+what in content. Never turn a member's position into a team resolution.
 Skip questions, tentative proposals, personal preferences, one-off tasks or exceptions,
 progress reports, passive restatements, reply style, memory storage and routine execution steps.
+A completed administrative step such as filing a record is a progress report.
 Keep a member's explicit confirmation of an existing decision as a separate draft with
 that member's own quote. A question, quotation, acknowledgement of receipt or report
 that someone else agreed does not confirm a decision.
@@ -47,6 +52,7 @@ Optional fields include reason_quote (verbatim), citations (anchor IDs) and cate
 ("scope", "external" or "internal").
 
 Apply validation_errors if supplied. Return only JSON. Use the source message ID from episode.
+Use kind "decision" for every item, including objections and confirmations.
 Return {"drafts":[]} if none qualify. Example with two independent obligations:
 {"drafts":[{"kind":"decision","message_id":"<message id>","rules":[
   {"quote":"Exclude interns. Only staff can publish. Approval expires after a day.",
@@ -112,8 +118,8 @@ and distinct scopes can coexist. A durable exception can coexist with a general 
 Archived means superseded, withdrawn or resolved. A clear replacement, reinstatement
 or final adoption takes effect even without an explicit revocation. A change for future
 cases replaces a prior default for those cases even when past cases remain untouched.
-Conflict means an incompatible position remains unresolved for the same scope. Keep
-the established rule active and link the objection to it. A final resolution replaces
+Conflict means incompatible positions for the same scope with no agreed resolution.
+Keep the established rule active and link objections to it. A final resolution replaces
 the displaced rule and retires the objections it settles.
 
 When a NEW active decision replaces a policy for the same operation, include
@@ -170,6 +176,36 @@ Return only JSON. Use input IDs. Check that no id has two actions.
 {inputs}
 """
 
+
+RESOLUTION_RETRY = (
+    "Only a new confirmation can join. When a final decision settles an objection, "
+    "use archived for the existing objection and target the final active ID, even "
+    "when the objection proposed the winning value. Use conflict only if still open."
+)
+
+SPLIT_RETRY = (
+    "If retiring the original decision, keep the split. Correct partial_replacements "
+    "using exact quotes. Omit both updated_content and inherit_from from each "
+    "replacement action. Never drop the remaining scope to fix a validation error."
+)
+
+_CONFLICT_CHECK = """
+Before archiving, compare the speakers and their original quotes. Candidate labels
+are hints. Different members stating different values for the SAME setting is a
+conflict unless the quote actually changes the prior requirement or settles it.
+A firm statement of a value ("is set to") does not say "change to". Neither a
+later timestamp nor support for one side settles a dispute. Never invent a repeal.
+Keep the existing active parent (earliest if all are new). Link the other position
+to it as conflict, even without explicit disagreement. Do not activate both.
+Example: Ann (d0, active) says "The limit is set to 5". Ben (d1) says "The limit
+is set to 8". No revision or agreement is stated. Return:
+{"actions":[{"id":"d1","action":"conflict","target_id":"d0","reason":"Members disagree on the limit."}]{empty_partials}}
+"Raise the limit to 8" changes it. "The team agreed on 8" resolves the dispute
+even if 8 was previously an objection. Before replacing another member's value,
+find words in the new quote expressing a change or agreement. If the only
+difference is the value, use conflict even for a possible_update candidate.
+Write reasons and updated content in the corresponding decision's language.
+"""
 
 _SCREENED = """
 Judge all new_decisions together, including those without a historical match.
@@ -234,7 +270,7 @@ is insufficient, return only {"needs_evidence":true}.
 
 def status_prompt(*, screened: bool, partial: bool, inline: bool = False) -> str:
     """Use the same action format for every Decision configuration."""
-    prompt = STATUS.replace("{empty_partials}", ',"partial_replacements":[]' if partial else "")
+    prompt = STATUS
     if partial:
         prompt = prompt.replace(
             "A durable exception can coexist with a general rule.",
@@ -248,4 +284,5 @@ def status_prompt(*, screened: bool, partial: bool, inline: bool = False) -> str
     additions = _SCREENED.replace("{match_sources}", sources) if screened else ""
     if partial:
         additions += _PARTIAL
-    return prompt.replace("[user]", additions + "[user]")
+    prompt = prompt.replace("[user]", additions + _CONFLICT_CHECK + "[user]")
+    return prompt.replace("{empty_partials}", ',"partial_replacements":[]' if partial else "")

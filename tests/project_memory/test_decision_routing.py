@@ -215,6 +215,30 @@ def test_invalid_partial_plan_retries_once_without_committing_partial_state():
     assert '"partial_replacements":[]' in hub.write.call_args.args[1]
 
 
+def test_retry_preserves_split_after_mixed_replacement_actions():
+    hub = Mock()
+    mixed = _partial("a", "x")
+    mixed["actions"][1].update(updated_content=NEW, inherit_from=[])
+    hub.write.side_effect = [mixed, _partial("a", "x")]
+    parts = {}
+    status.judge_batch(hub, [_event("a", 1, OLD)], [_event("x", 2, NEW)], retained=parts)
+    assert set(parts) == {"R1"}
+    assert "keep the split" in hub.write.call_args.args[1]
+
+
+def test_retry_retires_the_objection_that_proposed_the_winning_value():
+    hub = Mock()
+    old = [db.event("a", 1), dict(db.event("b", 2, 2), parent_decision_id="a")]
+    common = [db.change("a", "archived", "x"), db.change("x", "active")]
+    hub.write.side_effect = [
+        {"actions": [*common, {"id": "b", "action": "join", "target_id": "x"}]},
+        {"actions": [*common, db.change("b", "archived", "x")]},
+    ]
+    changes = status.judge_batch(hub, old, [db.event("x", 3)])
+    assert changes["b"]["status"] == status.ARCHIVED
+    assert "winning value" in hub.write.call_args.args[1]
+
+
 def test_evidence_deduplication_is_lossless():
     new = [dict(db.event(key, 1), source_message="One original message") for key in ("a", "b")]
     compact = status._shared_sources(new)
