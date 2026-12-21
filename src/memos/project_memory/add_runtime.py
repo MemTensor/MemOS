@@ -384,6 +384,7 @@ class EpisodeAddRuntime:
             space,
             staged,
             now,
+            recent_episodes=self.store.recent_episode_count(space_id, now),
             formation_count=self.settings.formation_count,
             formation_interval=self.settings.formation_interval,
         ):

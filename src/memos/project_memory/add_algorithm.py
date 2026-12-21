@@ -31,7 +31,6 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 FORMATION_BATCH_SIZE = 50
-_USAGE_WINDOW = 5 * 60
 
 
 # Sibling work in one module shares vocabulary, so recall alone cannot separate it.
@@ -1226,41 +1225,41 @@ def organize_episode(
     return jsonable(plan)
 
 
+def _formation_threshold(space: dict, base: int, recent: int) -> int:
+    """First arrival is special. Subsequent batches warm up from three to the usage target."""
+    if not space.get("last_formation_at"):
+        return 1
+    if base < 3:  # Explicit small-batch overrides used by deployments and replays.
+        return base
+    # Keep a one-Episode tolerance around the baseline. Only sustained volume
+    # above that band adds one slot for every two additional Episodes.
+    target = base - 2 if recent <= base - 2 else base + max(0, recent - base) // 2
+    rounds = int(space.get("formation_version", 10))
+    return max(3, min(10, rounds + 2, target))
+
+
 def formation_due(
-    space: dict, staged: list[dict], now: datetime, *, formation_count: int, formation_interval: int
+    space: dict,
+    staged: list[dict],
+    now: datetime,
+    *,
+    formation_count: int,
+    formation_interval: int,
+    recent_episodes: int | None = None,
 ) -> bool:
-    """Decide from the Space snapshot, without process-local counters or another DB scan."""
+    """Use Space-wide volume to size the batch and fresh staged work to fill it."""
     if not staged:
         return False
 
     new = int(space.get("staged_since_last_formation") or 0)
-    last = space.get("last_formation_at")
-    # Clearing a Space resets its clock but increments its concurrency version.
-    # A prior run with no version in the snapshot uses the mature policy.
-    rounds = int(space.get("formation_version", formation_count)) if last else 0
-    base = min(formation_count, rounds + 1)
+    recent = formation_count if recent_episodes is None else recent_episodes
+    threshold = _formation_threshold(space, formation_count, recent)
     start = (
-        last
+        space.get("last_formation_at")
         or space.get("first_staged_at")
         or min((ep["staged_at"] for ep in staged if ep.get("staged_at")), key=time_key, default=now)
     )
-    timestamp = now.timestamp()
-    elapsed = max(0, int(timestamp - time_key(start)))
-    # Count fresh S4 arrivals in this batch only. A retry can still have a recent
-    # staged_at. The Space counter above covers the entire backlog, including overflow.
-    recent = sum(
-        1
-        for ep in staged
-        if ep.get("awaiting_formation")
-        and time_key(ep.get("staged_at")) > timestamp - _USAGE_WINDOW
-    )
-    threshold = base
-    if rounds >= formation_count and formation_count > 1 and recent >= base:
-        # Extend the same ramp up to 1.5x (rounded up) for a burst.
-        threshold = min(rounds + 1, FORMATION_BATCH_SIZE, base + (base + 1) // 2)
-    elif recent <= base // 2:
-        threshold = max(1, base - elapsed // _USAGE_WINDOW)
-
+    elapsed = max(0, int(now.timestamp() - time_key(start)))
     reason = (
         "interval" if elapsed >= formation_interval else "count" if new >= threshold else "wait"
     )
@@ -1270,7 +1269,7 @@ def formation_due(
         space.get("id"),
         new,
         recent,
-        base,
+        formation_count,
         threshold,
         elapsed,
         reason,

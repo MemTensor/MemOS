@@ -463,16 +463,63 @@ def test_formation_uses_new_staged_arrivals_across_workers(store, project_db):
     stage(1, 2)
     assert _runtime(store, project_db, hub).form_space("test")["reason"] == "NOT_DUE"
     stage(2, 3)
+    assert runtime.form_space("test")["reason"] == "NOT_DUE"
+    stage(3, 4)
     assert runtime.form_space("test")["ran"]
 
     with store.transaction() as cur:
         cur.execute("UPDATE spaces SET formation_version=10 WHERE id='test'")
-    stage(3, 8)
+    stage(4, 9)
     assert store.read_space("test")["staged_since_last_formation"] == 5
     assert runtime.form_space("test")["reason"] == "NOT_DUE"
-    stage(8, 11)
+    stage(9, 14)
     assert _runtime(store, project_db, hub).form_space("test")["ran"]
     assert store.read_space("test")["staged_since_last_formation"] == 0
+
+
+def test_formation_volume_counts_filed_episodes_once_across_spaces(store, project_db):
+    from memos.project_memory.add_algorithm import formation_due
+
+    runtime = _runtime(store, project_db, _staging_hub())
+    _add(runtime, "alice", "Pool size is 8 connections.", run=False)
+    runtime.acceptance.close_open("test")
+    _drain(runtime)
+    assert runtime.form_space("test")["created_topic_ids"]
+    assert store.staged_count("test") == 0
+    with store.transaction() as cur:
+        cur.execute("SELECT create_time FROM episodes WHERE space_id='test'")
+        start = cur.fetchone()["create_time"]
+        cur.execute("INSERT INTO spaces (id,space_name,project_id) VALUES ('other','O','project')")
+        cur.execute(
+            """INSERT INTO episodes(id,space_id,conversation_key,message_seq_start,
+            message_seq_end,first_chat_time,last_chat_time,create_time)
+            SELECT i::text,'test',i::text,1,1,now(),now(),%s + i * interval '6 minutes'
+            FROM generate_series(1,15) i""",
+            (start,),
+        )
+    assert store.recent_episode_count("other", start) == 0
+    assert store.recent_episode_count("test", start) == 1
+    # A mature Space receives one Episode every six minutes. Scan every minute,
+    # including immediately after Formation. The usage window does not reset.
+    space = {"formation_version": 10, "last_formation_at": start + timedelta(minutes=24)}
+    staged = []
+    triggered = []
+    for minute in range(25, 85):
+        now = start + timedelta(minutes=minute)
+        if minute % 6 == 0:
+            staged.append({"staged_at": now, "awaiting_formation": True})
+        recent = store.recent_episode_count("test", now)
+        assert recent == 5
+        space["staged_since_last_formation"] = len(staged)
+        if formation_due(
+            space, staged, now, recent_episodes=recent, formation_count=5, formation_interval=1800
+        ):
+            triggered.append((minute, len(staged)))
+            space["last_formation_at"] = now
+            space["formation_version"] += 1
+            staged.clear()
+    assert triggered == [(54, 5), (84, 5)]
+    assert store.recent_episode_count("test", start + timedelta(minutes=120)) == 0
 
 
 def test_quiet_space_retries_unclustered_episodes_only_after_the_interval(store, project_db):
