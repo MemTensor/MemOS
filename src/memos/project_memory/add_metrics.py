@@ -21,6 +21,8 @@ from memos.llms.usage import COUNTERS, merge_usage
 from memos.project_dbs import sql
 from memos.project_dbs.item import AddStage, add_outcome
 
+from .add_timing import EpisodeClock, phase_totals
+
 
 if TYPE_CHECKING:
     from datetime import datetime
@@ -51,9 +53,9 @@ def episode_timeline(episode: dict[str, Any], events: list[dict[str, Any]]) -> d
     finished = None
     finished_estimated = False
     outcome = episode.get("outcome")
-    queue_ms = run_ms = retry_wait_ms = metadata_run_ms = 0
+    clock = EpisodeClock(closed)
+    run_ms = metadata_run_ms = 0
     publishes = claims = retries = 0
-    published_at = waiting_since = None
     stages: list[dict[str, Any]] = []
     claimed: dict[str, dict[str, Any]] = {}
     usage: list[list[dict[str, Any]]] = []
@@ -63,24 +65,21 @@ def episode_timeline(episode: dict[str, Any], events: list[dict[str, Any]]) -> d
             opened = at
         elif kind == "closed":
             closed = at
+            clock.enqueue(at, {})
         elif kind == "published":
             publishes += 1
-            if waiting_since is not None:
-                retry_wait_ms += _ms(waiting_since, at) or 0
-                waiting_since = None
-            if published_at is None:
-                published_at = at
+            if clock.published is None:
+                clock.published = at
         elif kind == "claimed":
             claims += 1
-            waited = _ms(published_at, at) or 0
-            queue_ms += waited
-            published_at = None
+            ready = clock.claim(at, detail)
             stage = {
                 "label": detail.get("label"),
                 "stage": event.get("stage"),
                 "attempt": event.get("attempt"),
                 "claimed_at": _iso(at),
-                "queue_ms": waited,
+                "ready_at": _iso(ready),
+                "queue_ms": _ms(ready, at),
                 "run_ms": None,
             }
             stages.append(stage)
@@ -91,12 +90,15 @@ def episode_timeline(episode: dict[str, Any], events: list[dict[str, Any]]) -> d
             usage.append(rows)
             run = int(detail.get("run_ms") or 0)
             run_ms += run
+            clock.done(at, detail)
             stage = claimed.pop(detail.get("token"), None)
             if stage is None:  # No recorded claim (e.g. claimed before event recording).
                 stage = {"label": detail.get("label"), "stage": event.get("stage")}
                 stages.append(stage)
             stage.update(
                 run_ms=run,
+                ended_at=_iso(at),
+                retry_at=detail.get("retry_at"),
                 next_stage=detail.get("next_stage"),
                 outcome=detail.get("outcome"),
                 applied=detail.get("applied"),
@@ -107,12 +109,12 @@ def episode_timeline(episode: dict[str, Any], events: list[dict[str, Any]]) -> d
             # A worker whose lease was taken over did not move the Episode into a retry.
             if detail.get("next_stage") == "retry_wait" and detail.get("applied"):
                 retries += 1
-                waiting_since = at
         elif kind == "metadata_done":
             # Background work can finish on either side of the Entry commit.
             usage.append(detail.get("usage") or [])
             metadata_run_ms += int(detail.get("run_ms") or 0)
         elif kind == "replayed":
+            clock.enqueue(at, {})
             finished = None
             outcome = "pending"
         elif kind == "finished" and episode.get("outcome") != "pending":
@@ -124,6 +126,12 @@ def episode_timeline(episode: dict[str, Any], events: list[dict[str, Any]]) -> d
         finished = episode.get("updated_at")
         finished_estimated = finished is not None
     processing = _ms(closed, finished)
+    intervals = clock.intervals(
+        closed, finished or episode.get("observed_at"), pending=finished is None
+    )
+    totals = phase_totals(intervals)
+    if processing is None:
+        totals["other_ms"] = None
     return {
         "episode_id": episode["id"],
         "space_id": episode.get("space_id"),
@@ -136,13 +144,9 @@ def episode_timeline(episode: dict[str, Any], events: list[dict[str, Any]]) -> d
         "finished_estimated": finished_estimated,
         "buffer_ms": _ms(opened, closed),
         "processing_ms": processing,
-        "queue_ms": queue_ms,
-        "run_ms": run_ms,
+        **totals,
+        "work_ms": run_ms,
         "metadata_run_ms": metadata_run_ms,
-        "retry_wait_ms": retry_wait_ms,
-        "other_ms": max(0, processing - queue_ms - run_ms - retry_wait_ms)
-        if processing is not None
-        else None,
         "publishes": publishes,
         "claims": claims,
         "retries": retries,

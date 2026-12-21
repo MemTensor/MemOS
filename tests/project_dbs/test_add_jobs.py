@@ -85,7 +85,10 @@ def test_claim_takes_the_oldest_and_sets_a_lease(pg_db, space):
     assert (job.episode_id, job.stage) == (older, AddStage.EXTRACT)
     [event] = job.stage_events
     assert event.event == "claimed"
-    assert event.detail == {"label": "extract", "token": job.lease_token}
+    assert event.detail["label"] == "extract" and event.detail["token"] == job.lease_token
+    timing = event.detail["timing"]
+    assert timing["enqueued_at"] and not timing["has_predecessor"]
+    assert timing["predecessor_at"] is timing["lease_expired_at"] is None
     assert job.lease_token and job.lease_until is not None
     assert claim(pg_db, AddStage.EXTRACT).episode_id == newer  # older is leased
     assert claim(pg_db, AddStage.EXTRACT) is None
