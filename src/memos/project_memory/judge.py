@@ -52,17 +52,10 @@ LEGACY_ENV = ("MEMOS_PROJECT_MEMORY_JUDGE_BACKEND",)
 SCOPE_GROUP: dict[str, str] = {
     "episode.switch": "segment",
     "episode.boundary": "segment",
-    "episode.quote.semantic.timeline": "segment",
-    "episode.content.witnessed.timeline": "segment",
     "episode.chatter": "chatter",
     "episode.gate.decision": "gate.decision",
     "episode.gate.timeline": "gate.decision",
-    "episode.quote.semantic.decision": "gate.decision",
-    "episode.content.witnessed.decision": "gate.decision",
     "episode.gate.experience": "gate.experience",
-    "episode.quote.semantic.experience": "gate.experience",
-    "episode.content.witnessed.experience": "gate.experience",
-    "episode.experience.validation": "gate.experience",
     "episode.assign": "topic",
     "dec.select": "merge.decision",
     "dec.relevant": "merge.decision",
@@ -306,13 +299,6 @@ class LLMBackend:
     def answer(
         self, scope: str, state: dict[str, Any], questions: dict[str, Any]
     ) -> dict[str, Answer]:
-        if scope == "dec.select":
-            from .decision_select import expand_selection, selection_prompt
-
-            system, user = selection_prompt(state)
-            return to_answers(
-                expand_selection(self._call(scope, system, user), questions), questions
-            )
         if scope in CHECK_SCOPES and all_decisions():
             system = CHECK
             user = to_json_text({"evidence": state, "questions": questions})
@@ -388,8 +374,8 @@ class JevBackend:
             answers = payload.get("answers", payload)
             if not isinstance(answers, dict):
                 raise ModelError(f"{scope} expects an answer map")
-            if scope == "episode.assign" and answers.keys() != questions.keys():
-                raise ModelError("episode.assign requires exactly the requested Topics")
+            if answers.keys() != questions.keys():
+                raise ModelError(f"{scope} requires exactly the requested answers")
             for key in questions:
                 answer = answers.get(key)
                 choice = answer.get("choice") if isinstance(answer, dict) else answer
@@ -590,13 +576,15 @@ class ModelHub:
             return self._require(self.llm_backend).answer(scope, state, asked)
         backend = self._backend_for(group)
         if backend is None or self._breakers.open(group):
+            if scope == "dec.select":
+                raise ModelError("Decision selection requires inline matching")
             if scope == "episode.assign" and backend is not None:
                 raise JevCircuitOpenError("Topic Jev is cooling down")
             return self._fallback(group, scope, state, asked)
         started = time.monotonic()
         try:
             answers = backend.answer(scope, state, asked)
-            if scope == "episode.assign" and (
+            if scope in {"episode.assign", "dec.select"} and (
                 not isinstance(answers, dict)
                 or answers.keys() != asked.keys()
                 or any(
@@ -606,7 +594,7 @@ class ModelHub:
                     for k, a in answers.items()
                 )
             ):
-                raise ModelError("episode.assign requires one valid choice per Topic")
+                raise ModelError(f"{scope} requires one valid choice per question")
         except ModelError as exc:
             self._breakers.record(group, False)
             logger.info(
@@ -616,7 +604,7 @@ class ModelHub:
                 getattr(backend, "model", "") or "",
                 int((time.monotonic() - started) * 1000),
             )
-            if scope == "episode.assign":
+            if scope in {"episode.assign", "dec.select"}:
                 raise
             logger.warning(
                 "[ProjectMemory] %s 的 Jev 判定失败，按 %s 回退：%s",
