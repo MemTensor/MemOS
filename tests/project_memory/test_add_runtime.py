@@ -2,15 +2,20 @@
 Formation and flush (PostgreSQL; no Redis)."""
 
 import os
+import runpy
 import threading
 import time
 
 from datetime import timedelta
+from io import StringIO
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
+
+from dotenv import dotenv_values
 
 from memos.project_memory.add_queue import QueueSettings
 from memos.project_memory.add_runtime import EpisodeAddRuntime, RuntimeSettings
@@ -422,6 +427,15 @@ def test_flush_resumes_unpublished_plan_then_forms_new_backlog(store, project_db
     published = project_db.list_topics("test", published_only=True).items
     assert sum(len(topic.decisions) for topic in published) == 3
     assert [c.args[0] for c in hub.write.call_args_list].count("episode.formation") == 2
+
+
+def test_generated_env_leaves_formation_defaults_to_runtime():
+    script = Path(__file__).resolve().parents[2] / "docker/project-memory/make_env.py"
+    generator = runpy.run_path(str(script))
+    rendered = generator["render"](dict.fromkeys(generator["FROM_SOURCE"], "example"))
+    settings = dotenv_values(stream=StringIO(rendered), interpolate=False)
+    assert "PROJECT_MEMORY_FORMATION_COUNT" not in settings
+    assert "PROJECT_MEMORY_FORMATION_INTERVAL" not in settings
 
 
 def test_formation_defaults_and_overrides(monkeypatch):
