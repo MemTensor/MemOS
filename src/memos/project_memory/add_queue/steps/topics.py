@@ -7,12 +7,14 @@ import random
 from datetime import timedelta
 from typing import Any
 
+from memos.project_dbs import sql
 from memos.project_dbs.item import AddJob, AddStage
 from memos.project_memory.add_algorithm import organize_episode, recall_candidates
 from memos.project_memory.add_attachment import attach_plan
 from memos.project_memory.add_commit import EpisodeFenceError
-from memos.project_memory.add_index import ranked_topics
+from memos.project_memory.add_index import ranked_topics, summary_key
 from memos.project_memory.add_merge import VersionConflictError, attach_metadata
+from memos.project_memory.add_store import json_value
 from memos.project_memory.judge import JEV_COOLDOWN_SECONDS, JevCircuitOpenError
 
 from .common import AddResult, AddStep, RetryLaterError
@@ -44,7 +46,14 @@ class TopicStep(AddStep):
             # The member moved to other work: the previous Topic is no must-consider candidate
             # and no previous-Episode basis for attaching.
             episode = {**episode, "previous": None}
-        ranked, degraded = ranked_topics(self.store, episode, self.ctx.embedder)
+        computed: list[str] = []
+        ranked, degraded = ranked_topics(
+            self.store,
+            episode,
+            self.ctx.embedder,
+            model_id=self.ctx.embedding_model_id,
+            on_computed=computed.append,
+        )
         try:
             plan = organize_episode(
                 self.ctx.hub,
@@ -64,7 +73,10 @@ class TopicStep(AddStep):
             return AddResult(target=AddStage.DONE)
         if plan["assignments"]:
             plan = attach_metadata(self.ctx.hub, plan)
-        return AddResult(target=AddStage.ORGANIZE_ENTRIES, data={"plan": plan})
+        result = AddResult(target=AddStage.ORGANIZE_ENTRIES, data={"plan": plan})
+        if computed:
+            result.data["projection"] = (episode["episode_summary"], computed[0])
+        return result
 
     def write(self, cur: Any, tx: Any, job: AddJob, result: AddResult) -> None:
         if plan := result.data.get("plan"):
@@ -78,3 +90,17 @@ class TopicStep(AddStep):
                     count_attempt=False,
                     reason=str(exc),
                 ) from exc
+        if projection := result.data.get("projection"):
+            # The worker fenced this write with advance_job. A replan rolls it back too.
+            summary, vector = projection
+            key = summary_key(summary, self.ctx.embedding_model_id, self.ctx.dim)
+            cur.execute(
+                sql.RESTORE_SUMMARY_VECTOR,
+                (
+                    vector,
+                    job.episode_id,
+                    job.space_id,
+                    summary,
+                    json_value({"status": "ready", "key": key}),
+                ),
+            )

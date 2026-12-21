@@ -24,7 +24,7 @@ from memos.project_memory.add_attachments import ensure_attachments
 from memos.project_memory.add_commit import EpisodeFenceError
 from memos.project_memory.add_extraction import extract_episode, jsonable
 from memos.project_memory.add_identity import MessageIndex
-from memos.project_memory.add_index import summary_vector
+from memos.project_memory.add_index import summary_key, summary_vector
 from memos.project_memory.add_layout import vector_values
 from memos.project_memory.add_store import json_value
 from memos.project_memory.entry_budget import remaining
@@ -137,7 +137,10 @@ class ExtractStep(AddStep):
             {
                 "at": self.ctx.clock().isoformat(),
                 "status": result["extract_status"],
-                "embedding": {"status": embedding_status},
+                "embedding": {
+                    "status": embedding_status,
+                    "key": summary_key(summary, self.ctx.embedding_model_id, self.ctx.dim),
+                },
                 "windows_done": result["windows_done"],
                 "carry": result["carry"],
                 # Dropped or rewritten drafts and why, so a review can see what was lost.

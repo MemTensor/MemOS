@@ -12,8 +12,9 @@ from memos.log import get_logger
 from memos.project_dbs import sql
 
 from .add_entry_fields import experience_retired
-from .add_layout import child_key
+from .add_layout import child_key, vector_values
 from .add_limits import LIMITS, cut_at_sentence
+from .entry_checkpoint import digest
 from .index import fuse_rankings
 from .judge import ModelError
 
@@ -27,17 +28,45 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 
+# Bump this when the text sent to the summary embedder changes.
+SUMMARY_PROJECTION_VERSION = 1
+
+
+def summary_key(summary: str | None, model_id: str | None, dimension: int) -> str | None:
+    if not summary or not model_id or not model_id.strip():
+        return None
+    return digest([SUMMARY_PROJECTION_VERSION, summary, model_id, dimension])
+
+
+def _vector_literal(vector: list[float], dimension: int) -> str:
+    values = list(map(float, vector))
+    if len(values) != dimension or not all(map(math.isfinite, values)) or not any(values):
+        raise ValueError("Invalid embedding vector")
+    return "[" + ",".join(map(str, values)) + "]"
+
+
 def _vectors(embedder: Callable, texts: list[str], dimension: int) -> list[str]:
     vectors = embedder(texts)
     if len(vectors) != len(texts):
         raise ValueError("Embedding provider returned the wrong batch size")
-    result = []
-    for vector in vectors:
-        values = list(map(float, vector))
-        if len(values) != dimension or not all(map(math.isfinite, values)) or not any(values):
-            raise ValueError("Embedding provider returned an invalid vector")
-        result.append("[" + ",".join(map(str, values)) + "]")
-    return result
+    return [_vector_literal(vector, dimension) for vector in vectors]
+
+
+def _stored_summary(
+    store: PostgresAddStore, episode: dict, summary: str, model_id: str | None
+) -> str | None:
+    key = summary_key(summary, model_id, store.dim)
+    if not key or not episode.get("id"):
+        return None
+    with store.transaction(readonly=True) as cur:
+        cur.execute(sql.READ_SUMMARY_VECTOR, (episode["id"], episode["space_id"], summary, key))
+        row = cur.fetchone()
+    if not row or not row["vector"]:
+        return None
+    try:
+        return _vector_literal(vector_values(row["vector"]) or [], store.dim)
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 def summary_vector(embedder: Callable | None, summary: str | None, dimension: int) -> str | None:
@@ -66,6 +95,8 @@ def ranked_topics(
     embedder: Callable[[list[str]], list[list[float]]] | None = None,
     *,
     limit: int = 20,
+    model_id: str | None = None,
+    on_computed: Callable[[str], None] | None = None,
 ) -> tuple[list[tuple[float, dict]], bool]:
     """Rank the Space's Topic overviews using PostgreSQL text and vector indexes."""
     summary = str(episode.get("episode_summary") or "")
@@ -75,10 +106,16 @@ def ranked_topics(
     query = " OR ".join(terms)
     vector = None
     if embedder is not None:
-        try:
-            vector = _vectors(embedder, [summary], store.dim)[0]
-        except Exception as exc:
-            logger.warning("Project memory overview embedding unavailable (%s)", type(exc).__name__)
+        vector = _stored_summary(store, episode, summary, model_id)
+        if vector is None:
+            try:
+                vector = summary_vector(embedder, summary, store.dim)
+            except ModelError as exc:
+                logger.warning(
+                    "Project memory overview embedding unavailable (%s)", type(exc).__name__
+                )
+            if vector and on_computed:
+                on_computed(vector)
     space = episode["space_id"]  # the whole Space: Add does not narrow by domain
     # The shared topics.search_tsv is generated with the schema's text search configuration.
     config = getattr(store, "text_search_config", "simple")
