@@ -2249,10 +2249,6 @@ _HELD_JOB = """WHERE episode_id = %s AND stage = %s AND lease_token = %s
     AND lease_until > CASE WHEN stage IN (2,4) THEN clock_timestamp() ELSE now() END"""
 
 
-EXTRACT_HELD = """SELECT 1 FROM add_jobs WHERE episode_id=%s AND stage=2
-    AND lease_token=%s AND lease_until>clock_timestamp()"""
-
-
 SAVE_EXTRACT_CHECKPOINT = """UPDATE add_jobs SET drafts=%s,
     organize_result=coalesce(organize_result,'{}'::jsonb) || jsonb_build_object('extract',%s::jsonb),
     update_time=clock_timestamp()
@@ -2302,7 +2298,7 @@ def fail_job(schema: str) -> str:
                             ELSE failed_stage END,
         error = %s, lease_token = NULL, lease_until = NULL,
         next_retry_time = NULL, update_time = now()
-    {_HELD_JOB}"""
+    {_HELD_JOB} RETURNING stage, next_retry_time"""
 
 
 def retry_job(schema: str) -> str:
@@ -2316,7 +2312,7 @@ def retry_job(schema: str) -> str:
             (organize_result ? 's4_checkpoint' OR organize_result ? 's4_hot') THEN organize_result ELSE %s::jsonb END,
         lease_token = NULL, lease_until = NULL,
         next_retry_time = now() + %s, update_time = now()
-    {_HELD_JOB}"""
+    {_HELD_JOB} RETURNING stage, next_retry_time"""
 
 
 # ---------- Episode closure and splitting ----------

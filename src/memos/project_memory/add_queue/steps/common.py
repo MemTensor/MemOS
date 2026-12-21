@@ -4,10 +4,10 @@ Each step implements `work(job)` (reads and model calls, no business writes) and
 `write(cur, tx, job, result)` (business writes in the stage transaction). `AddStep` wraps them
 into the `run` / `save` contract of `BaseStep`:
 
-- run meters model usage and work time. For S4 the Worker appends failure events
+- run meters model usage and work time. The Worker appends failure events
   in the same transaction as the guarded retry or terminal state change.
 - save runs `write` with a dictionary cursor on the stage transaction (`add_cursor`) inside a
-  savepoint, then records claimed, finished (at DONE) and stage_done events;
+  savepoint, then records stage_done and any finished event;
 - an error that no retry can fix (`TERMINAL_ERRORS`: the Space was cleared or removed, a Draft
   lost its source witness) ends the job at once: stage FAILED (6) with the error, instead of
   three identical failures. In save the business writes are rolled back to the savepoint
@@ -162,14 +162,12 @@ class AddStep(BaseStep):
             except TERMINAL_ERRORS as exc:
                 result = self._terminal(job, exc)
             except Exception as exc:
-                if job.stage == AddStage.ORGANIZE_ENTRIES:
-                    exc.entry_run = {
-                        "run_ms": round((time.perf_counter() - started) * 1000),
-                        "usage": meter.summary(),
-                        "error": type(exc).__name__,
-                    }
-                else:
-                    self._record_failure(job, started, meter.summary(), exc)
+                # Only the fenced Job update can decide whether the run is terminal.
+                exc.entry_run = {
+                    "run_ms": round((time.perf_counter() - started) * 1000),
+                    "usage": meter.summary(),
+                    "error": type(exc).__name__,
+                }
                 raise
         result.run_ms = round((time.perf_counter() - started) * 1000)
         result.usage = meter.summary()
@@ -278,29 +276,3 @@ class AddStep(BaseStep):
             reason=reason,
             finished=done,
         )
-
-    def _record_failure(
-        self, job: AddJob, started: float, usage: list[dict[str, Any]], error: Exception
-    ) -> None:
-        """A failed run in the event log, in a transaction of its own; best effort."""
-        final = last_attempt(job)
-        try:
-            with self.store.transaction() as cur:
-                if job.stage == AddStage.EXTRACT:
-                    cur.execute(sql.lock_add_job(), (job.episode_id,))
-                    cur.execute(sql.EXTRACT_HELD, (job.episode_id, job.lease_token))
-                    if not cur.fetchone():
-                        return
-                self._events(
-                    cur,
-                    job,
-                    next_stage=stage_name(AddStage.FAILED) if final else "retry_wait",
-                    outcome=AddOutcome.FAILED.value if final else None,
-                    run_ms=round((time.perf_counter() - started) * 1000),
-                    usage=usage,
-                    error=type(error).__name__,
-                    finished=final,
-                )
-        except Exception as exc:
-            logger.warning("Project Add could not record the failure of %s (%s)",
-                           job.episode_id, type(exc).__name__)  # fmt: skip

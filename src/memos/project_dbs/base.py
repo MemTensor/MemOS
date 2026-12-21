@@ -590,12 +590,15 @@ class BaseProjectDB(ABC):
         """
 
     @abstractmethod
-    def fail_job(self, job: AddJob, error: dict[str, Any]) -> None:
+    def fail_job(
+        self, job: AddJob, error: dict[str, Any], *, entry_run: dict | None = None
+    ) -> None:
         """Record a failure of the claimed stage; the third one marks the job failed.
 
         Args:
             job: The claimed job.
             error: Error details to store.
+            entry_run: Stage cost and diagnostics to record with the transition.
         """
 
     @abstractmethod
@@ -606,6 +609,7 @@ class BaseProjectDB(ABC):
         error: dict[str, Any] | None,
         *,
         count_attempt: bool = True,
+        entry_run: dict | None = None,
     ) -> None:
         """Release a claimed job and make it claimable again after `delay`.
 
@@ -619,6 +623,7 @@ class BaseProjectDB(ABC):
             delay: Time before the job may be claimed again (add_jobs.next_retry_time).
             error: Error details to store, or None for a deferral that is not a failure.
             count_attempt: Whether this retry counts toward the three attempts.
+            entry_run: Stage cost and diagnostics to record with the transition.
         """
 
     @abstractmethod

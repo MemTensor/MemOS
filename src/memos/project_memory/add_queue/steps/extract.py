@@ -70,7 +70,7 @@ class ExtractStep(AddStep):
             raise RetryLaterError(
                 ATTACHMENT_RETRY_SECONDS,
                 count_attempt=False,
-                reason=f"{pending} attachments still pending",
+                reason="ATTACHMENTS_PENDING",
             )
         episode = self.store.load_episode(job.episode_id)
         if episode is None:
