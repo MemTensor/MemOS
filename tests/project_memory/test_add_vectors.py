@@ -2,9 +2,14 @@
 backfill of pending vectors, and the rows of attachment text parsed later (PostgreSQL)."""
 
 import json
+import time
 
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock
+
+import pytest
 
 from memos.project_memory.add_queue import QueueSettings
 from memos.project_memory.add_runtime import EpisodeAddRuntime, RuntimeSettings
@@ -90,11 +95,85 @@ def test_row_and_turn_vectors_are_written_before_the_add_returns(store, project_
     assert len(_rows(store)) == 8
 
 
-def test_a_failed_batch_falls_back_to_one_call_per_row(store, project_db):
-    embedder = Embedder(batch_fails=True)
-    _runtime(store, project_db, embedder).accept(_request(*TURN))
-    assert [r["embed_status"] for r in _rows(store)] == ["done", "done", "skipped", "done"]
-    assert [len(call) for call in embedder.calls] == [3, 1, 1, 1, 1]
+def test_bad_sample_is_isolated_only_in_backfill(store, project_db):
+    good = Embedder()
+
+    def embed(texts):
+        if any("FAILED" in text and " | tool | " in text for text in texts):
+            raise ValueError("bad sample")
+        return good(texts)
+
+    backend = Mock(side_effect=embed)
+    runtime = _runtime(store, project_db, backend)
+    runtime.accept(_request(*TURN))
+    assert backend.call_count == 2
+    assert runtime.vectors.backfill() == 2
+    assert [r["embed_status"] for r in _rows(store)] == ["done", "failed", "skipped", "done"]
+
+
+@pytest.mark.parametrize("count", [1, 8, 32])
+def test_no_per_turn_reads_or_outage_fanout(store, project_db, count, monkeypatch):
+    backend = Embedder(down=True)
+    runtime = _runtime(store, project_db, backend)
+    read = Mock(wraps=project_db.list_turn_messages)
+    monkeypatch.setattr(project_db, "list_turn_messages", read)
+    runtime.accept(
+        _request(
+            *[
+                {"role": "user", "message_id": str(i), "content": f"question {i}"}
+                for i in range(count)
+            ]
+        )
+    )
+    assert [len(batch) for batch in backend.calls] == [count, count]
+    assert not read.called
+    assert runtime.vectors.backlog()["waiting"] == 2 * count
+    backend.down = False
+    assert runtime.vectors.backfill() == 2 * count
+    assert runtime.vectors.backlog()["waiting"] == 0
+    assert backend.calls[:2] == backend.calls[2:]
+
+
+def test_slow_fast_path_returns_and_timer_does_not_duplicate_work(store, project_db):
+    started, release = Event(), Event()
+    backend = Embedder()
+
+    def embed(texts):
+        started.set()
+        release.wait(4)
+        return backend(texts)
+
+    runtime = _runtime(store, project_db, embed)
+    with ThreadPoolExecutor() as pool:
+        request = pool.submit(runtime.accept, _request(*TURN[:1]))
+        try:
+            assert started.wait(2)
+            assert request.result(timeout=1)["success"]
+            assert runtime.vectors.backfill() == 0
+        finally:
+            release.set()
+    for _ in range(100):
+        if _rows(store)[0]["turn_embedded"]:
+            break
+        time.sleep(0.01)
+    assert _rows(store)[0]["turn_embedded"]
+    assert len(backend.calls) == 2
+
+
+def test_changed_turn_discards_stale_results(store, project_db):
+    backend = Embedder()
+
+    def embed(texts):
+        if not backend.calls:
+            with store.transaction() as cur:
+                cur.execute("UPDATE messages SET content='changed', source_end=7")
+        return backend(texts)
+
+    runtime = _runtime(store, project_db, embed)
+    runtime.accept(_request(*TURN[:1]))
+    assert not _rows(store)[0]["embedded"] and not _rows(store)[0]["turn_embedded"]
+    assert runtime.vectors.backfill() == 2
+    assert all("changed" in batch[0] for batch in backend.calls[-2:])
 
 
 def test_embedding_outage_leaves_rows_pending_for_the_timer(store, project_db):
@@ -168,3 +247,36 @@ def test_turn_summary_uses_english_labels_without_changing_the_fallback():
     messages = [{"role": "user", "content": "请保留原文中的成员：标签"}]
     assert vectors._turn_text(messages) == turn_skeleton(messages)
     assert llm.calls[-1][1]["content"] == "Member: 请保留原文中的成员：标签"
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [TimeoutError(), ConnectionError(), type("RateLimit", (Exception,), {"status_code": 429})()],
+)
+def test_backfill_does_not_split_service_errors(store, project_db, failure):
+    backend = Mock(side_effect=failure)
+    runtime = _runtime(store, project_db, backend)
+    runtime.accept(_request(*TURN))
+    assert runtime.vectors.backfill() == 0
+    assert backend.call_count == 4
+    backend.side_effect = Embedder()
+    assert runtime.vectors.backfill() == 4
+
+
+def test_failed_owner_releases_the_turn_and_rebuilds_long_tools(store, project_db, monkeypatch):
+    backend = Embedder()
+    runtime = _runtime(store, project_db, backend)
+    tool = dict(TURN[1], content="start" + "an output line\n" * 2400 + "end")
+    with monkeypatch.context() as patch:
+        patch.setattr(project_db, "set_turn_vectors", Mock(side_effect=ConnectionError()))
+        runtime.accept(_request(TURN[0], tool, TURN[2]))
+    assert not any(r["embedded"] for r in _rows(store))
+    assert runtime.vectors.backfill() > 1
+    assert backend.calls[:2] == backend.calls[2:]
+    key = project_db.list_pending_turns()
+    assert not key
+    with store.transaction(readonly=True) as cur:
+        cur.execute("SELECT project_id, conversation_key, turn_seq FROM messages LIMIT 1")
+        turn = cur.fetchone()
+    original = project_db.list_turn_messages(**turn)
+    assert backend.calls[1] == [runtime.vectors._turn_text([m.model_dump() for m in original])]

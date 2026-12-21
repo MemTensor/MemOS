@@ -1901,6 +1901,36 @@ def update_episode(schema: str) -> str:
     WHERE id = %s"""
 
 
+# One nonblocking transaction lock per turn for both acceptance and the timer. Read
+# pending state in a *new* statement after acquiring it (READ COMMITTED).
+_VECTOR_KEYS = """unnest(%s::text[], %s::text[], %s::bigint[])
+    AS k(project_id, conversation_key, turn_seq)"""
+CLAIM_VECTOR_TURNS = f"""SELECT k.* FROM {_VECTOR_KEYS}
+    WHERE pg_try_advisory_xact_lock(hashtextextended(
+        jsonb_build_array('source-vector', current_schema(), k.project_id,
+                          k.conversation_key, k.turn_seq)::text, 0))"""
+_VECTOR_ROWS = f"""FROM messages m JOIN {_VECTOR_KEYS}
+    USING (project_id, conversation_key, turn_seq)
+    ORDER BY m.project_id, m.conversation_key, m.turn_seq, m.message_seq, m.chunk_seq"""
+READ_VECTOR_ROWS = f"SELECT {MESSAGE_COLS}, m.xmin::text AS version {_VECTOR_ROWS}"
+LOCK_VECTOR_VERSIONS = f"""SELECT m.project_id, m.conversation_key, m.turn_seq, m.id,
+    m.xmin::text AS version {_VECTOR_ROWS} FOR UPDATE OF m"""
+VECTOR_TIMEOUTS = """SET LOCAL idle_in_transaction_session_timeout = '30s';
+    SET LOCAL lock_timeout = '1s'"""
+_VECTOR_PENDING = """FROM messages WHERE
+    (embed_status IN ('pending','failed') AND embed_attempt < %(max)s)
+    OR (turn_embed_status IN ('pending','failed') AND turn_embed_attempt < %(max)s)"""
+PENDING_VECTOR_KEYS = f"""SELECT project_id, conversation_key, turn_seq {_VECTOR_PENDING}
+    GROUP BY project_id, conversation_key, turn_seq
+    ORDER BY min(update_time), project_id, conversation_key, turn_seq LIMIT %(limit)s"""
+VECTOR_BACKLOG = f"""SELECT count(*) FILTER (WHERE embed_status IN ('pending','failed')
+        AND embed_attempt < %(max)s)
+    + count(DISTINCT (project_id, conversation_key, turn_seq)) FILTER (
+        WHERE turn_embed_status IN ('pending','failed') AND turn_embed_attempt < %(max)s) AS waiting,
+    COALESCE(EXTRACT(EPOCH FROM now() - min(create_time)), 0)::float AS oldest_seconds
+    {_VECTOR_PENDING}"""
+
+
 def pending_message_vectors(schema: str) -> str:
     return f"""SELECT {MESSAGE_COLS} FROM {schema}.messages m
     WHERE m.embed_status IN ('pending', 'failed') AND m.embed_attempt < %s
