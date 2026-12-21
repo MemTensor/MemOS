@@ -270,7 +270,7 @@ def test_jev_configs_let_a_group_override_the_default(monkeypatch):
     _clear_jev_env(monkeypatch)
     monkeypatch.setenv("PROJECT_MEMORY_JEV_URL", "https://default.invalid/judge")
     monkeypatch.setenv("PROJECT_MEMORY_JEV_MODEL", "default-model")
-    monkeypatch.setenv("PROJECT_MEMORY_JEV_GATE_DECISION_MODEL", "gate-model")
+    monkeypatch.setenv("PROJECT_MEMORY_JEV_MERGE_DECISION_MODEL", "gate-model")
     monkeypatch.setenv("PROJECT_MEMORY_JEV_TOPIC_URL", "https://topic.invalid/judge")
 
     configs = jev_configs()
@@ -280,8 +280,8 @@ def test_jev_configs_let_a_group_override_the_default(monkeypatch):
         "model": "default-model",
         "timeout": 30.0,
     }
-    assert configs["gate.decision"]["model"] == "gate-model"
-    assert configs["gate.decision"]["url"] == "https://default.invalid/judge"
+    assert configs["merge.decision"]["model"] == "gate-model"
+    assert configs["merge.decision"]["url"] == "https://default.invalid/judge"
     assert configs["topic"]["url"] == "https://topic.invalid/judge"
     assert configs["topic"]["model"] == "default-model"
 
@@ -338,3 +338,19 @@ def test_topic_jev_http_is_one_strict_batch(monkeypatch, answers, valid):
     post.assert_called_once()
     assert set(post.call_args.kwargs["json"]["questions"]) == {"a", "b"}
     assert len(llm.calls) == int(not valid)
+
+
+def test_only_optional_jev_scopes_remain():
+    from memos.project_memory.config import JEV_GROUPS
+    from memos.project_memory.judge import SCOPE_GROUP
+
+    assert set(SCOPE_GROUP) == {
+        "episode.switch",
+        "episode.boundary",
+        "episode.chatter",
+        "episode.assign",
+        "dec.relevant",
+        "dec.select",
+        "exp.relevant",
+    }
+    assert set(SCOPE_GROUP.values()) == set(JEV_GROUPS) and len(JEV_GROUPS) == 5

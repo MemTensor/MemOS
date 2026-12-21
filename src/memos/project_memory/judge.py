@@ -52,8 +52,6 @@ SCOPE_GROUP: dict[str, str] = {
     "episode.switch": "segment",
     "episode.boundary": "segment",
     "episode.chatter": "chatter",
-    "episode.gate.timeline": "gate.decision",
-    "episode.gate.experience": "gate.experience",
     "episode.assign": "topic",
     "dec.select": "merge.decision",
     "dec.relevant": "merge.decision",
