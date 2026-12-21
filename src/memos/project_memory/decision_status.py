@@ -18,7 +18,7 @@ from .add_store import json_value
 from .config import decision_partial_enabled, decision_selection_enabled, decision_status_top_k
 from .decision_evidence import supporting_quotes
 from .decision_join import apply_joins, joined_replays, validate_joins
-from .decision_prompts import status_prompt
+from .decision_prompts import RESOLUTION_RETRY, SPLIT_RETRY, status_prompt
 from .decision_recall import prepare_vectors, retrieve, retrieve_candidates, status_guard
 from .decision_retained import materialize_retained, validate_partials
 from .decision_select import inline_inputs, inline_instructions, inline_matches, select_decisions
@@ -214,9 +214,12 @@ def _judge(
                     if isinstance(p, dict) and isinstance(p.get("old_id"), str)
                 }
             # Retry only a malformed plan. No update has been published or applied.
-            prompt = prompt.replace(
-                "[user]", f"Correct the previous validation error: {exc}\n[user]"
-            )
+            correction = [f"Correct the previous validation error: {exc}"]
+            if any(row.get("status") == CONFLICT for row in old):
+                correction.append(RESOLUTION_RETRY)
+            if disputed_splits and retained is not None:
+                correction.append(SPLIT_RETRY)
+            prompt = prompt.replace("[user]", "\n".join([*correction, "[user]"]))
             inputs = {"validation_error": str(exc), **inputs}
             if isinstance(result, dict) and isinstance(result.get("actions"), list):
                 inputs["previous_actions"] = result["actions"]
