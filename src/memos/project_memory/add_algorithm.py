@@ -709,8 +709,12 @@ def _choose_topics(
     inputs = _assignment_input(episode, candidates)
     context = _judgement_context(episode, candidates)
     if getattr(hub, "has_topic_jev", False) is True:
-        inputs["rules"] = "\n".join((_space_rules(instructions, context), _ASSIGN_CRITERIA)).strip()
-        return _jev_choose_topics(hub, episode, candidates, inputs)
+        rules = "\n".join((_space_rules(instructions, context), _ASSIGN_CRITERIA)).strip()
+        try:
+            return _jev_choose_topics(hub, episode, candidates, {**inputs, "rules": rules})
+        except ModelError:
+            # A valid rejection is final. Only failed requests use the full assignment prompt.
+            pass
     prompt = _with_space_rules(_ASSIGN, instructions, context)
     output = hub.write("episode.assign", prompt, inputs)
     return _assignment_choices(output, candidates, episode)

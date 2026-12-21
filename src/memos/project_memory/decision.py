@@ -8,7 +8,7 @@
     𝒲  落库前的状态转移：加入、记冲突、改定、进 history     → apply()
 
 决策没有负责人：任何成员的结论都按同样的规则处理。晚于当前结论的不同说法，只有说话人明确
-要求修改这条结论时才改定（模型判断题 explicit_change），其余记为不一致结论；当前结论只有
+要求修改这条结论时才改定（比对结果 explicit_change 且有原话），其余记为不一致结论；当前结论只有
 这一位成员支持时，他后来换的取值按本人修订改定，不记成跟自己的不一致。早于当前结论的
 不同说法只进 history，不改当前结论。
 
@@ -19,7 +19,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -39,8 +38,6 @@ from .types import (
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-
     from .judge import ModelHub
 
 
@@ -73,6 +70,7 @@ def update_inputs(
             "name": d.name,
             "time": d.time,
             "content": d.content,
+            "message": (d.message_text or d.quote or "")[:2000],
             "quote": cut_at_sentence(d.quote, LIMITS.quote)[0],
         }
         for i, d in enumerate(drafts)
@@ -111,13 +109,13 @@ def update_inputs(
 def _require_complete_updates(
     rows: Any, count: int, decisions: list[Decision]
 ) -> list[dict[str, Any]]:
-    if not isinstance(rows, list) or len(rows) != count:
+    if not isinstance(rows, list):
         raise ModelError("Decision update must return one result for each Draft")
     candidates = {decision.id: decision for decision in decisions}
-    by_n: dict[int, dict[str, Any]] = {}
+    by_n: dict[int, dict[str | None, dict[str, Any]]] = {i: {} for i in range(1, count + 1)}
     for row in rows:
         index = row.get("n") if isinstance(row, dict) else None
-        if type(index) is not int or not 1 <= index <= count or index in by_n:
+        if type(index) is not int or not 1 <= index <= count or "decision_id" not in row:
             raise ModelError("Decision update has an invalid or duplicate Draft number")
         target = row.get("decision_id")
         if target is None:
@@ -131,8 +129,13 @@ def _require_complete_updates(
                 not isinstance(same_as, str) or same_as not in candidates[target].items()
             ):
                 raise ModelError("Decision update references an unknown Decision option")
-        by_n[index] = row
-    return [by_n[index] for index in range(1, count + 1)]
+        targets = by_n[index]
+        if target in targets or (targets and (target is None or None in targets)):
+            raise ModelError("Decision update returned duplicate or inconsistent targets")
+        targets[target] = row
+    if not all(by_n.values()):
+        raise ModelError("Decision update missing Draft")
+    return [row for targets in by_n.values() for row in targets.values()]
 
 
 def update(
@@ -144,6 +147,8 @@ def update(
     require_complete: bool = False,
 ) -> list[dict[str, Any]]:
     out = hub.write("dec.update", DECISION_UPDATE, update_inputs(drafts, decisions, topic_name))
+    if not isinstance(out, dict):
+        raise ModelError("Decision update requires an object")
     if require_complete:
         return _require_complete_updates(out.get("results"), len(drafts), decisions)
     rows = [r for r in out.get("results") or [] if isinstance(r, dict)]
@@ -170,14 +175,6 @@ class Plan:
     absorb: str = ""  # rewrite 时新结论已包含某一项不一致结论的立场
 
 
-_EXPLICIT_CHANGE = (
-    "说话人是在明确要求修改或替换已有结论吗？说要改成什么、以某一项为准、推翻原结论、更新这条"
-    "规则，答 yes；只是提出不同意见、疑问、建议、补充，或说出自己的另一种做法而没有要求把原结论"
-    "改掉，答 no。new.quote 可能只截到取值本身；new.message 是这条消息的原文，其中“帮我实现”"
-    "“调整现在的配置”“按这个改”之类的话也说明他在要求改掉原结论。"
-)
-
-
 def _sole_supporter(dec: Decision, user_id: str) -> bool:
     """Whether this member is the only supporter of the current conclusion.
 
@@ -187,53 +184,23 @@ def _sole_supporter(dec: Decision, user_id: str) -> bool:
     return len(dec.user_ids) == 1 and dec.user_ids[0] == user_id
 
 
-def _explicit_change(judge: Callable | None, draft: DecisionDraft, dec: Decision) -> bool:
-    """Whether the later statement asks for the conclusion to be changed.
-
-    Jev answers this one: the state is two short statements and the criterion is explicit.
-    The new side carries the whole message as well as the quote: a member's correction often
-    puts the values on their own lines and the request to change in a separate sentence.
-    Without a judge the answer is no, so the statement is kept as a disagreement instead of
-    overwriting what the team already agreed on.
-    """
-    if judge is None:
-        return False
-    state = {
-        "new": {
-            "name": draft.name,
-            "content": draft.content,
-            "quote": draft.quote,
-            "message": (draft.message_text or "")[:2000],
-        },
-        "existing": {
-            "content": dec.content,
-            "quote": next((source.quote for source in dec.sources if source.quote), ""),
-        },
-    }
-    try:
-        answers = judge(
-            "dec.explicit_change",
-            state,
-            {"change": {"type": "noul", "route": "jev", "instructions": _EXPLICIT_CHANGE}},
-        )
-    except ModelError:
-        return False
-    return getattr((answers or {}).get("change"), "value", None) == "yes"
+def _explicit_change(row: dict[str, Any], draft: DecisionDraft) -> bool:
+    """Only a literal member instruction can authorize changing another member's rule."""
+    quote = row.get("change_quote")
+    return (
+        row.get("explicit_change") is True
+        and isinstance(quote, str)
+        and bool(quote.strip())
+        and quote in (draft.message_text or draft.quote or "")[:2000]
+    )
 
 
 def decide(
     draft: DecisionDraft,
     row: dict[str, Any],
     candidates: dict[str, Decision],
-    *,
-    judge: Callable | None = None,
 ) -> Plan:
-    """Turn the model's comparison into an action.
-
-    The model only says which decision the statement belongs to and whether it names an
-    existing item; the time order, the explicit-change judgment and the same-message guard
-    are the code's.
-    """
+    """Apply timing, quoted change intent, and same-message constraints to one match."""
     plan = Plan(action=OP_ADD, reason=str(row.get("reason") or ""))
     did = row.get("decision_id")
     dec = candidates.get(did) if isinstance(did, str) else None
@@ -266,7 +233,7 @@ def decide(
         return plan
 
     if same_as is not None:
-        if same_as != "current" and _explicit_change(judge, draft, dec):
+        if same_as != "current" and _explicit_change(row, draft):
             # The statement asks to adopt a conflicting conclusion as the current one: promote
             # that item instead of rewriting the text.
             plan.action = OP_REWRITE
@@ -277,7 +244,7 @@ def decide(
         # An earlier statement keeps its place in the record; it never changes the conclusion
         # the team reached later, whatever it asked for.
         plan.action = OP_ARCHIVE
-    elif _explicit_change(judge, draft, dec):
+    elif _explicit_change(row, draft):
         plan.action = OP_REWRITE
     elif _sole_supporter(dec, draft.user_id):
         # Nobody else supports the current conclusion: the same member stating a different

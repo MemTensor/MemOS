@@ -73,7 +73,6 @@ of the prior value for the remaining cases to the subsequent status judgment."""
 
 CHECK_SCOPES = frozenset(
     {
-        "dec.retained",
         "episode.gate.decision",
         "episode.quote.semantic.decision",
         "episode.content.witnessed.decision",
@@ -106,16 +105,6 @@ GATE_QUESTIONS = {
         "declines an unadopted alternative, even if the refusal itself is explicit."
     ),
 }
-
-RETAINED_SCOPE = (
-    "For {key}, do the retained rules together cover exactly the obligations of the "
-    "original decision that remain after all replacements? Each retained item must "
-    "stand alone and preserve the actor, conditions, action, value and unit supported "
-    "by its old_quote. Allow exact unit conversions. Use change_quotes to identify "
-    "excluded cases, including their identifiers. Reject substituted values, overlapping scopes, missing "
-    "obligations or new restrictions. Honor previous exclusions. A separate unchanged "
-    "obligation can still apply to the same actors. Answer unsure if evidence is insufficient."
-)
 
 SAME_QUOTE = (
     "Does the indicated message convey the same claim as quote, including speaker, "
@@ -264,10 +253,14 @@ For an objection to that old decision only, target the replacement or retained
 ref that actually settles it or that it still disputes.
 Suppose two new decisions arrive together. The first says "All reports are due on Monday".
 The second cites the first and says "Finance reports are now due on Friday".
-Both cover Finance. Return the following JSON.
+In the same response, verify that all remainders together cover exactly the unchanged
+obligations, without overlap, missing conditions or invented restrictions. Check each value
+and unit against old_quote. Use change_quotes only for excluded cases. Honor previous exclusions.
+For each split old_id report true in retained_verified only after this check. If uncertain
+return needs_evidence instead. Both decisions above cover Finance. Return the following JSON.
 {"actions":[{"id":"d0","action":"archived","target_id":"d1","reason":"Finance changed."},
 {"id":"d1","action":"active","target_id":null,"reason":"Finance now reports on Friday."}],
-"partial_replacements":[{"old_id":"d0","replaced_by":["d1"],"retained":[
+"retained_verified":{"d0":true},"partial_replacements":[{"old_id":"d0","replaced_by":["d1"],"retained":[
 {"ref":"R1","content":"All non-finance reports are due on Monday.",
 "old_quote":"All reports are due on Monday","change_quotes":[
 {"id":"d1","quote":"Finance reports are now due on Friday"}]}]}]}
