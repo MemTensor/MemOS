@@ -553,6 +553,10 @@ def extract_episode(
         )
         if saved.get("version") and saved["version"] != version:
             saved = {}
+        if saved.get("version") == version and saved.get("final"):
+            # A vector retry already passed the final evidence checks and alias
+            # restoration. Its drafts use original message IDs, not window IDs.
+            return {**saved["final"], "drafts": saved["drafts"]}
 
     drafts: list[dict] = list(saved.get("drafts") or [])
     notes: list[dict] = list(saved.get("draft_notes") or [])
