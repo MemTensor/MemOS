@@ -69,9 +69,24 @@ python3 docker/project-memory/smoke.py \
 | Redis Streams | `MEMSCHEDULER_USE_REDIS_QUEUE=true`。`REDIS_*` 和 `MEMSCHEDULER_REDIS_*` 都指向 `redis:6379`。可通过 `docker compose -f docker/project-memory/docker-compose.yml exec redis redis-cli` 从容器内查看。 |
 | 模型 | `PROJECT_MEMORY_LLM_*`、`PROJECT_MEMORY_JEV_*`（分组 `PROJECT_MEMORY_JEV_<GROUP>_*`，不配 Jev 则判定回退大模型）和 `PROJECT_MEMORY_EMBEDDER_*`。 |
 | Episode | 空闲 900 秒，首轮最长等待 1800 秒，最多 8 轮，体量阈值按 12000 token 估算。 |
-| Formation | 默认新增暂存段达到 10 条或达到 7200 秒阈值时检查。 |
+| Formation | `PROJECT_MEMORY_FORMATION_COUNT=5` 为基础条数，`PROJECT_MEMORY_FORMATION_INTERVAL=1800` 为兜底间隔（秒）。已有部署若显式设置了旧值，需要同步调整并重启服务。 |
 
 本机端口可通过 `MEMOS_LOCAL_HTTP_PORT`、`MEMOS_LOCAL_PEER_HTTP_PORT`、`MEMOS_LOCAL_POSTGRES_PORT`、`MEMOS_LOCAL_NEO4J_HTTP_PORT`、`MEMOS_LOCAL_NEO4J_BOLT_PORT`、`MEMOS_LOCAL_QDRANT_PORT` 配置。若要同时运行两套部署，为第二套指定独立的 Compose 项目名、`MEMOS_LOCAL_CONTAINER_PREFIX` 和本机端口。使用其他环境配置文件时，将 `MEMOS_LOCAL_ENV_FILE` 设为绝对路径，并把同一路径传给 `docker compose --env-file`。
+
+### Formation 何时尝试整理 Topic
+
+后台默认每 60 秒扫描一次。每个记忆集合独立计算，数量和时间满足任一条件就可以尝试。首条 Episode 需要先关段、完成 S4 并进入暂存。整理时仍会核验证据，可以新建 Topic、归入已有 Topic 或继续暂存。
+
+| 默认配置下的情形 | 触发条件 |
+| --- | --- |
+| 新集合 | 首次只需 1 条新增暂存。之后按已提交的 Formation 轮次，基础阈值依次为 2、3、4、5。一次整理后仍未成题也算一轮。 |
+| 集中写入 | 最近 5 分钟内有至少 5 条新暂存且已完成 5 轮时，阈值随总轮次继续升至 6、7、8，最多为基础值的 1.5 倍向上取整。突发结束后重新计算。 |
+| 低用量 | 最近 5 分钟新增数不超过当前基础阈值的一半时，距上次整理每满 5 分钟减 1，最低为 1。例如基础值为 5，过去 15 分钟只新增 2 条，这一轮即可尝试。 |
+| 时间兜底 | 有暂存内容且距上次整理满 30 分钟，即使没有新增也可重试。模型失败时仍遵循退避和重试限制。 |
+
+在 `Formation scan` 日志中，`new` 是该集合待首次整理的新增暂存总数，`recent` 只统计当前批次中最近 5 分钟新进入暂存的 Episode，排除旧项重试。每批最多读取 50 条，触发阈值不限制本次整理的条数。`base` 和 `threshold` 分别是当前基础值和调整后的值，`elapsed_s` 为计时秒数。`reason` 为 `count` 或 `interval` 表示达到触发条件，等待中的 `wait` 只在 DEBUG 记录。手动 flush 跳过阈值检查，提交后同样推进轮次。
+
+### 保留与迁移数据
 
 保留旧版项目记忆数据时，请按迁移流程指定旧库、项目映射与归档位置。直接启动新版会使用新的关系表。停止服务保留 PostgreSQL 和 Redis 等命名卷。
 
