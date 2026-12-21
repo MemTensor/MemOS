@@ -349,102 +349,15 @@ def test_conflict_survives_replace_then_resolves_without_losing_sources(setup):
 
 
 @pytest.mark.parametrize("mode", ["all", "legacy"])
-def test_decision_gate_uses_local_ids_without_renaming_drafts(monkeypatch, mode):
-    from copy import deepcopy
-
-    from memos.project_memory.extract.episode import _gate_decisions
-    from memos.project_memory.judge import to_answers
+def test_decision_extraction_includes_scope_and_authority_checks(monkeypatch, mode):
+    from memos.project_memory.extract import decision
 
     monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", mode)
-    drafts = [
-        {
-            "kind": "decision",
-            "draft_id": "33eea730-9439-5678-a6b8-a99c01f46192",
-            "quote": "改主意了，确定用 B 方案，异步写入",
-            "content": "确定使用 B 方案，并采用异步写入。",
-            "source_refs": [{"message_id": "m1"}],
-        },
-        {"kind": "timeline", "draft_id": "timeline"},
-        {
-            "kind": "decision",
-            "draft_id": "919a9bb0-df0e-40ac-93eb-4b72d2fbcbe4",
-            "quote": "要不要改成 90 秒？",
-            "content": "要不要改成 90 秒？",
-            "source_refs": [{"message_id": "m2"}],
-        },
-        {"kind": "experience", "draft_id": "experience"},
-    ]
-    original = deepcopy(drafts)
-
-    def judge(scope, state, questions):
-        assert scope == "episode.gate.decision"
-        assert [d["id"] for d in state["drafts"]] == ["d0", "d1"]
-        assert all(d["draft_id"] not in str(questions) for d in drafts if d["kind"] == "decision")
-        kinds = ("statement", "preference", "temporary" if mode == "all" else "authorize")
-        assert set(questions) == {f"{kind}:d{i}" for kind in kinds for i in range(2)}
-        yes = {"statement:d0", "authorize:d0", "authorize:d1"}
-        return to_answers({k: "yes" if k in yes else "no" for k in reversed(questions)}, questions)
-
-    hub = Mock()
-    hub.judge.side_effect = judge
-    notes = []
-    kept, dropped = _gate_decisions(hub, drafts, notes)
-    hub.judge.assert_called_once()
-    assert drafts == original
-    assert kept == [original[0], original[1], original[3]]
-    assert dropped == 1
-    assert notes[0]["message_id"] == "m2"
-    assert notes[0]["reason"] == "not_a_decision_statement"
-
-
-def test_a_gate_rejects_temporary_implementation_even_with_explicit_instruction(monkeypatch):
-    from memos.project_memory.extract import decision, gates
-    from memos.project_memory.extract.episode import _gate_decisions
-    from memos.project_memory.judge import to_answers
-
-    text = "Sam (maintainer): Only for this patch, group its tests in a class."
-    drafts = [
-        {
-            "kind": "decision",
-            "draft_id": "one",
-            "content": "Group tests in a class.",
-            "quote": "group its tests in a class",
-            "message_text": text,
-            "source_refs": [{"message_id": "m"}],
-        },
-        {
-            "kind": "decision",
-            "draft_id": "team",
-            "content": "Use test functions.",
-            "quote": "We require test functions.",
-            "source_refs": [{"message_id": "m2"}],
-        },
-    ]
-    hub = Mock()
-
-    def judge(scope, state, questions):
-        assert state["drafts"][0]["source_message"] == text
-        assert "temporary:d0" in questions
-        return to_answers(
-            {
-                "temporary:d0": "yes",
-                "temporary:d1": "no",
-                "statement:d1": "yes",
-                "preference:d1": "no",
-            },
-            questions,
-        )
-
-    hub.judge.side_effect = judge
-    notes = []
-    assert _gate_decisions(hub, drafts, notes) == ([drafts[1]], 1)
-    assert notes[0]["reason"] == "temporary_instruction"
-    hub.judge.assert_called_once()
-    assert "actor" in decision.prompt({})
-    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", "legacy")
-    assert "temporary:one" not in gates.decision_questions(drafts)
-    assert "source_message" not in gates.decision_state(drafts)["drafts"][0]
-    assert decision.prompt({}) == decision._PROMPT.replace("{decision_limit}", "")
+    prompt = decision.prompt({})
+    if mode == "all":
+        assert "temporary instruction" in prompt and "case-sensitive units" in prompt
+    else:
+        assert "成员提问" in prompt and "没有对方案表态" in prompt
 
 
 def test_source_role_and_independent_rules_survive_a_single_utterance():

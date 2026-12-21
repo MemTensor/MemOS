@@ -11,7 +11,6 @@ from memos.project_memory import decision_prompts, decision_status
 from memos.project_memory.extract import (
     decision,
     experience,
-    gates,
     repair,
     summary,
     timeline,
@@ -206,30 +205,6 @@ def test_action_examples_share_one_contract(partial, screened):
     assert examples[1]["actions"] == [{"id": "d1", "action": "join", "target_id": "d0"}]
 
 
-def test_decision_checks_use_english_and_preserve_question_ids():
-    draft = {"draft_id": "x"}
-    questions = gates.decision_questions([draft])
-    assert set(questions) == {"temporary:x", "preference:x", "statement:x"}
-    calls = []
-
-    def judge(scope, state, questions):
-        calls.append((scope, state, questions))
-        return {}
-
-    judge(gates.DECISION_SCOPE, {}, questions)
-    assert len(calls) == 1
-    llm = Mock()
-    llm.generate.return_value = '{"answers":{}}'
-    backend = LLMBackend(llm)
-    for scope, state, q in calls:
-        backend.answer(scope, state, q)
-        system, user = llm.generate.call_args.args[0]
-        check_english(system["content"])
-        check_english(user["content"])
-        assert all(k in user["content"] for k in q)
-        assert "unsure" in system["content"]
-
-
 def test_draft_repair_and_other_lanes_remain_separate(monkeypatch):
     hub = Mock()
     hub.write.return_value = {}
@@ -249,7 +224,7 @@ def test_draft_repair_and_other_lanes_remain_separate(monkeypatch):
     assert llm.generate.call_args.args[0][0]["content"] == split_prompt(JUDGE_LLM)[0]
     monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", "legacy")
     assert [spec.prompt({}) for spec in (experience, timeline, summary)] == other
-    backend.answer(gates.DECISION_SCOPE, {}, {})
+    backend.answer("other.scope", {}, {})
     assert llm.generate.call_args.args[0][0]["content"] == split_prompt(JUDGE_LLM)[0]
     assert decision.prompt({}) == decision._PROMPT.replace("{decision_limit}", "")
     repair.repair_draft(hub, {"kind": "decision"}, "quote_not_found")
@@ -260,6 +235,6 @@ def test_exclusions_and_rejected_alternatives_have_distinct_roles():
     prompt = decision_prompts.EXTRACT
     assert "explicit exclusions" in prompt
     assert "unadopted alternative" in prompt
-    assert "unadopted alternative" in decision_prompts.GATE_QUESTIONS["statement"]
+    assert "unadopted alternative" in decision_prompts.EXTRACT
     assert "unadopted alternative" in decision_prompts.STATUS
-    assert "overrides earlier terms" in decision_prompts.GATE_QUESTIONS["statement"]
+    assert "overrides earlier terms" in decision_prompts.EXTRACT

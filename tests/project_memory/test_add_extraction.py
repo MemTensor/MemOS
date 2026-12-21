@@ -1409,56 +1409,13 @@ def test_a_chatter_window_costs_one_judge_call_and_no_extraction():
     assert result["episode_summary"] == "先按 X 做"
 
 
-def test_a_personal_pick_is_dropped_before_it_becomes_a_decision():
-    member = row("ask", "user", "我想用 CSV 导出。", role_id="alice")
-    output = {
-        "episode_summary": "导出格式",
-        "drafts": [
-            {
-                "kind": "decision",
-                "content": "用 CSV 导出",
-                "message_id": "ask",
-                "quote": "我想用 CSV 导出",
-            }
-        ],
-    }
-
-    def decide(scope, state, questions):
-        if scope != "episode.gate.decision":
-            return {}
-        return {key: Answer(key, "yes") for key in questions if key.startswith("preference:")}
-
-    result = extract_episode(GateJudge(output, decide), {"id": "e"}, [member])
-
-    assert result["drafts"] == []
-    assert [(note["reason"], note["message_id"]) for note in result["draft_notes"]] == [
-        ("preference", "ask")
-    ]
-
-
-def test_a_question_is_not_kept_as_a_settled_statement():
-    member = row("ask", "user", "导出要怎么做呢？", role_id="alice")
-    output = {
-        "episode_summary": "导出",
-        "drafts": [
-            {
-                "kind": "decision",
-                "content": "导出做法待定",
-                "message_id": "ask",
-                "quote": "导出要怎么做呢？",
-            }
-        ],
-    }
-
-    def decide(scope, state, questions):
-        if scope != "episode.gate.decision":
-            return {}
-        return {key: Answer(key, "no") for key in questions if key.startswith("statement:")}
-
-    result = extract_episode(GateJudge(output, decide), {"id": "e"}, [member])
-
-    assert result["drafts"] == []
-    assert [note["reason"] for note in result["draft_notes"]] == ["not_a_decision_statement"]
+@pytest.mark.parametrize("text", ["我想用 CSV 导出。", "导出要怎么做呢？"])
+def test_empty_decision_extraction_is_final(text):
+    hub = GateJudge({"episode_summary": "导出", "drafts": []}, lambda *_: {})
+    result = extract_episode(hub, {"id": "e"}, [row("ask", "user", text)], entry_types=["decision"])
+    assert not result["drafts"]
+    assert len(hub.inputs("episode.extract.decision")) == 1
+    assert all(scope == "episode.chatter" for scope, *_ in hub.asked)
 
 
 @pytest.mark.parametrize("value", ["30 seconds", "30000ms", "3.5%"])
@@ -1496,11 +1453,8 @@ def test_space_decision_keeps_numbers_outside_the_final_quote(monkeypatch, value
     assert draft["content"] == content
     assert draft["quote"] == final["content"]
     assert all(scope != "episode.content.witnessed.decision" for scope, *_ in judge.asked)
-    ((state, gate),) = [
-        (state, q) for scope, state, q in judge.asked if scope == "episode.gate.decision"
-    ]
-    assert state["drafts"][0]["supporting_sources"][0]["quote"] == first["content"]
-    assert {key.split(":")[0] for key in gate} == {"statement", "temporary", "preference"}
+    assert all(scope == "episode.chatter" for scope, *_ in judge.asked)
+    assert draft["supporting_sources"][0]["quote"] == first["content"]
 
 
 @pytest.mark.parametrize("identifier", ["PG17", "src/cache.py"])
@@ -1537,20 +1491,10 @@ def test_a_conclusion_the_member_did_not_authorize_is_dropped(monkeypatch):
         ],
     }
 
-    def decide(scope, state, questions):
-        if scope != "episode.gate.decision":
-            return {}
-        answers = {key: Answer(key, "yes") for key in questions if key.startswith("statement:")}
-        answers.update(
-            {key: Answer(key, "no") for key in questions if key.startswith("authorize:")}
-        )
-        return answers
-
-    result = extract_episode(GateJudge(output, decide), {"id": "e"}, [member])
-
-    assert result["drafts"] == []
-    reasons = [note["reason"] for note in result["draft_notes"]]
-    assert "member_did_not_authorize" in reasons
+    output["drafts"][0]["origin"] = "adopted"
+    result = extract_episode(Writer(output), {"id": "e"}, [member])
+    assert not result["drafts"]
+    assert "adoption_without_proposal" in {n["reason"] for n in result["draft_notes"]}
 
 
 def test_timeline_input_excludes_tool_messages():
