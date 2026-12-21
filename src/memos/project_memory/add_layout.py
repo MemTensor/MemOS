@@ -248,11 +248,17 @@ def load_topics(
             (list(by_id), int(EntryStatus.ACTIVE), int(EntryStatus.ARCHIVED))
             + ((entry_ids,) if entry_ids is not None else ()),
         )
-        entries = entries_from_rows(cur, cur.fetchall(), with_children=True, schema=schema)
+        rows = cur.fetchall()
+        keys = {row[0]: row[-1] for row in rows if row[-1]}
+        entries = entries_from_rows(
+            cur, [row[:-1] for row in rows], with_children=True, schema=schema
+        )
     for entry in entries:
         for topic_id in entry.topic_ids:
             if topic_id in by_id:  # an entry of several Topics is read with each of them
                 by_id[topic_id][TOPIC_FIELDS[entry.entry_type]].append(entry_item(entry))
+                if entry.id in keys:
+                    by_id[topic_id].setdefault("projection_keys", {})[entry.id] = keys[entry.id]
     return [by_id[row["id"]] for row in topics]
 
 
