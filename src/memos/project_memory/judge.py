@@ -572,7 +572,9 @@ class ModelHub:
         """What answers a Jev question Jev cannot: the LLM, or a fixed conservative answer."""
         if _fallback_name(scope) == "unsure":
             return {
-                q: Answer(q, "") if spec.get("type") == "choice" else Answer(q, UNSURE)
+                q: Answer(q, "")
+                if spec.get("type") == "choice"
+                else Answer(q, UNSURE, "jev_unavailable")
                 for q, spec in asked.items()
             }
         return self._require(self.llm_backend).answer(scope, state, asked)
