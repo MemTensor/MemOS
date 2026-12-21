@@ -605,6 +605,15 @@ def _draft(
     # Full-space extraction reviews values in context. Keep the
     # independent path and identifier check, including after citation filtering.
     missing = soft.unsupported_values(content, joined, space_decision=is_decision)
+    if is_decision and len(witness) == 1 and soft.unresolved_condition(source_quote):
+        return drop("unresolved_decision_condition")
+    if is_decision and (value := soft.incomplete_edit(source_quote)):
+        if len(witness) == 1:
+            return drop("incomplete_decision_edit")
+        if missing:
+            if len(witness) != 2 or not soft.inherits_duration(value, witness[1], missing):
+                return drop("unsupported_decision_edit")
+            missing = []
     if missing:
         if kind == "decision" and re.search(
             r"[?？]\s*$|(?:要怎么|如何|怎么办|怎么处理)(?:做|处理)?[呢吗]?[。！]?\s*$", text.strip()
