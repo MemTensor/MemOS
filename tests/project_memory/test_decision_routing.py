@@ -20,6 +20,7 @@ REST = "All APIs except payment APIs use a timeout of 30 seconds."
 def _partial(old, new):
     return {
         "actions": [db.change(old, "archived", new), db.change(new, "active")],
+        "retained_verified": {old: True},
         "partial_replacements": [
             {
                 "old_id": old,
@@ -86,7 +87,7 @@ def test_no_history_still_judges_every_incoming_decision_together():
     scope, _, payload = hub.write.call_args.args
     assert scope == "dec.status" and payload["new_decisions"] == new
     assert payload["existing_decisions"] == []
-    assert [call.args[0] for call in hub.judge.call_args_list] == ["dec.retained"]
+    hub.judge.assert_not_called()
 
 
 def test_selected_history_and_all_new_share_one_status_call():
@@ -160,8 +161,6 @@ def test_real_store_judges_first_add_then_selects_history_and_skips_replay(setup
     hub = Mock()
 
     def screen(scope, state, questions):
-        if scope == "dec.retained":
-            return {"d0": Answer("d0", "yes")}
         assert scope == "dec.select"
         (draft,) = state["incoming"]
         assert draft["candidates"] == ["d0"]
@@ -318,11 +317,6 @@ def test_same_batch_split_persists_both_sides_and_replays(setup, monkeypatch, se
     store, plan = _same_batch_plan(setup, monkeypatch, select, OLD, NEW)
     hub = Mock()
 
-    def review(scope, state, questions):
-        assert scope == "dec.retained"
-        return {"d0": Answer("d0", "yes")}
-
-    hub.judge.side_effect = review
     hub.write.return_value = _partial("d0", "d1")
     changes = prepare_merge(hub, plan, store=store)
     topic_ids = db.commit(store, changes)["topic_ids"]

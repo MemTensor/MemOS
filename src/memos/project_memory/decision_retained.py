@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 
 from typing import Any
 
@@ -14,6 +15,27 @@ from .add_limits import LIMITS, count_units
 from .decision_evidence import supporting_quotes
 from .judge import ModelError
 from .types import time_key
+
+
+# Check explicit measurements independently of identifiers in newly excluded scopes.
+_MEASURE = re.compile(
+    r"(?<![\d.])(\d+(?:\.\d+)?)[ -]*(seconds?|minutes?|hours?|times?|ms|s|MB|GB|%|秒|分钟|小时|次)(?![A-Za-z])"
+)
+_UNITS = {
+    "second": "s",
+    "seconds": "s",
+    "秒": "s",
+    "minutes": "minute",
+    "分钟": "minute",
+    "hours": "hour",
+    "小时": "hour",
+    "次": "times",
+    "time": "times",
+}
+
+
+def _measures(text: str) -> set[tuple[str, str]]:
+    return {(value, _UNITS.get(unit, unit)) for value, unit in _MEASURE.findall(text)}
 
 
 def _text(value: Any) -> bool:
@@ -108,8 +130,12 @@ def validate_partials(raw: Any, old: list[dict], new: list[dict], changes: dict)
             ):
                 raise ModelError("dec.status unsupported or duplicate retained statement")
             _check_quotes(row["change_quotes"], pending, targets)
-            # Values and scope are reviewed together by dec.retained. Explicit
-            # paths and codes may also come from a newly excluded target.
+            # Only compare explicit, like-for-like units. Other conversions and scope
+            # exclusions require the in-request coverage check in dec.status.
+            cited = _measures(quote)
+            for value, unit in _measures(content):
+                if any(u == unit for _, u in cited) and (value, unit) not in cited:
+                    raise ModelError("dec.status verify retained scope and value against old_quote")
             witness = "\n".join(
                 [source["content"], quote, *(q["quote"] for q in row["change_quotes"])]
             )

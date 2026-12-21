@@ -65,7 +65,6 @@ SCOPE_GROUP: dict[str, str] = {
     "episode.experience.validation": "gate.experience",
     "episode.assign": "topic",
     "dec.select": "merge.decision",
-    "dec.retained": "merge.decision",
     "dec.relevant": "merge.decision",
     "exp.relevant": "merge.experience",
 }
