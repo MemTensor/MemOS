@@ -43,6 +43,7 @@ from .entry_budget import guarded
 from .entry_checkpoint import checkpoints
 from .entry_groups import refresh_candidates
 from .entry_hot import acquire, carry_deferred
+from .entry_publish import prepare_entries
 from .formation_run import FormationPlanning, FormationRun
 from .judge import ModelError
 
@@ -498,7 +499,13 @@ class EpisodeAddRuntime:
                     run.release("VERSION_CONFLICT", deferred=True)
                     return {**outcome, "reason": "FORMATION_RUNNING"}
                 with checkpoints(run.state["records"], run.persist):
-                    changeset = guarded(lambda: self._prepare_formation(plan), lambda: None, 120)
+                    changeset = guarded(
+                        lambda: prepare_entries(
+                            self.context, plan, self._prepare_formation, run=run
+                        ),
+                        lambda: None,
+                        120,
+                    )
                 changeset["formation_token"] = run.token
                 changeset["hot_until"] = run.hot_until
                 carry_deferred(changeset, deferred)

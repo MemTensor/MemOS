@@ -32,6 +32,8 @@ def _mark_committed(
     written: dict | None = None,
     failed_entries: set[str] | None = None,
     required: set[str] | None = None,
+    *,
+    only_written: bool = False,
 ) -> dict:
     """Mark every plan draft except the failed ones as committed (S2 only repairs those)."""
     for topic, episode in [
@@ -41,6 +43,8 @@ def _mark_committed(
     ] or ([(None, plan["staging_episode"])] if plan.get("staging_episode") else []):
         for draft in episode.get("drafts") or []:
             did = draft.get("draft_id")
+            if only_written and did not in (written or {}):
+                continue
             item = (written or {}).get(did, {})
             if draft.get("committed") and topic and topic not in item.get("owners", {}):
                 continue

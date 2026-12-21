@@ -285,6 +285,13 @@ def prepare_merge(
         out["lanes"] = {
             kind: "committed" if kind in enabled else "skipped" for kind in ENTRY_TYPE_NAMES
         }
+    enabled = enabled.intersection(
+        draft["kind"]
+        for a in assignments
+        for ep in a["episodes"]
+        for draft in ep["drafts"]
+        if not draft.get("committed")
+    )
     if "decision" in enabled:
         # A decision belongs to the Space, even before a Topic is assigned.
         enabled = enabled - {"decision"}
