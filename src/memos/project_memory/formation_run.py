@@ -100,14 +100,25 @@ class FormationRun:
             if expired:
                 if state["until"] > now:
                     return None, "FORMATION_RUNNING"
-                state.update(failures=state["failures"] + 1, reason="PREPARE_FAILED", token=None)
+                state.update(
+                    failures=state["failures"] + 1,
+                    reason="PREPARE_FAILED",
+                    token=None,
+                    expired=True,
+                )
             # Lease expiry and storage outages say nothing about individual
             # inputs. Preserve their shared recovery checkpoint for manual retry.
-            if state["failures"] >= 2 and state.get("reason") in {
-                "MODEL_CALL_FAILED",
-                "VERSION_CONFLICT",
-                "FORMATION_REJECTED",
-            }:
+            if (
+                state["failures"] >= 2
+                and not state.get("expired")
+                and state.get("reason")
+                in {
+                    "PREPARE_FAILED",
+                    "MODEL_CALL_FAILED",
+                    "VERSION_CONFLICT",
+                    "FORMATION_REJECTED",
+                }
+            ):
                 self.split = self._isolate(cur, plan)
                 if self.split:
                     return None, "FORMATION_SPLIT"
@@ -117,6 +128,7 @@ class FormationRun:
                         self._write(cur)
                     return None, state["reason"]
                 state.update(failures=2)
+            state.pop("expired", None)
             state.update(token=self.token, until=now + MAX_SECONDS + 15)
             self._write(cur)
             return plan, None

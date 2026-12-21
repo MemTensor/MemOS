@@ -447,6 +447,12 @@ class EpisodeAddRuntime:
             if plan["assignments"]:
                 plan = intake.attach(plan)
             success = True
+        except DraftWitnessError:
+            # A missing source belongs to this input. Do not interrupt the
+            # remaining isolated attempts or the next page at the retry limit.
+            if intake.failures < 2:
+                raise
+            return {**outcome, "reason": "FORMATION_REJECTED", "exhausted": True}
         except (ModelError, TimeoutError):
             exhausted = intake.failures + 1 >= 3
             if not exhausted:
