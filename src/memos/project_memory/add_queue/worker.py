@@ -20,7 +20,7 @@ from memos.project_memory.judge import ModelError
 from memos.utils import timed_stage
 
 from .settings import QueueSettings
-from .steps.common import RetryLaterError, stage_error
+from .steps.common import AddResult, RetryLaterError, stage_error
 
 
 if TYPE_CHECKING:
@@ -142,10 +142,20 @@ class Worker:
                     )
                 else:
                     result = self.step.run(job)
-            with self.db.transaction(snapshot=False) as tx:
-                # Advance first: the lease is checked before any business write.
-                self.db.advance_job(tx, job, result.target)
-                self.step.save(tx, job, result)
+            try:
+                with self.db.transaction(snapshot=False) as tx:
+                    # Advance first: the lease is checked before any business write.
+                    self.db.advance_job(tx, job, result.target)
+                    self.step.save(tx, job, result)
+            except Exception as exc:
+                # A failed save rolls back its stage_done as well. Keep the work cost.
+                if isinstance(result, AddResult):
+                    exc.entry_run = {
+                        "run_ms": result.run_ms,
+                        "usage": result.usage,
+                        "error": type(exc).__name__,
+                    }
+                raise
         except LeaseLostError:
             timed_stage.emit_now(
                 "project_add",
@@ -207,9 +217,10 @@ class Worker:
                 elif isinstance(error, ModelError | TimeoutError):
                     reason = "MODEL_CALL_FAILED"
                 detail = stage_error(job, reason, "项目记忆整理失败")
-                self.db.retry_job(job, delay, detail, entry_run=getattr(error, "entry_run", {}))
-            else:
-                self.db.retry_job(job, delay, detail, count_attempt=count_attempt)
+            run = getattr(error, "entry_run", {})
+            if isinstance(error, RetryLaterError) and error.reason == "ATTACHMENTS_PENDING":
+                run = {**run, "reason": error.reason}
+            self.db.retry_job(job, delay, detail, count_attempt=count_attempt, entry_run=run)
         except LeaseLostError:
             timed_stage.emit_now(
                 "project_add",
@@ -234,7 +245,10 @@ class Worker:
 
     def _fail(self, job: AddJob, error: Exception) -> None:
         try:
-            self.db.fail_job(job, {"type": type(error).__name__, "message": str(error)[:2000]})
+            fields = {"entry_run": error.entry_run} if hasattr(error, "entry_run") else {}
+            self.db.fail_job(
+                job, {"type": type(error).__name__, "message": str(error)[:2000]}, **fields
+            )
         except LeaseLostError:
             timed_stage.emit_now(
                 "project_add",

@@ -1158,7 +1158,9 @@ class PostgresProjectDB(BaseProjectDB):
                 (int(target_stage), *values),
             )
 
-    def fail_job(self, job: AddJob, error: dict[str, Any]) -> None:
+    def fail_job(
+        self, job: AddJob, error: dict[str, Any], *, entry_run: dict | None = None
+    ) -> None:
         """Record a failure of the claimed stage; the third one fails the job (stage 6).
 
         The stage that failed goes to failed_stage: a row in stage 6 no longer says how far it
@@ -1167,6 +1169,7 @@ class PostgresProjectDB(BaseProjectDB):
         Args:
             job: The claimed job.
             error: Error details to store.
+            entry_run: Stage cost and diagnostics to record with the transition.
         """
         with self._tx() as cur:
             self._update_held_job(
@@ -1179,6 +1182,7 @@ class PostgresProjectDB(BaseProjectDB):
                     json_value(error),
                 ),
             )
+            self._record_release(cur, job, error, entry_run, count_attempt=True)
 
     def retry_job(
         self,
@@ -1213,25 +1217,37 @@ class PostgresProjectDB(BaseProjectDB):
                     delay,
                 ),
             )
+            self._record_release(cur, job, error, entry_run, count_attempt=count_attempt)
 
-            if entry_run is not None and error:
-                final = job.attempt + 1 >= budget
-                info = {
-                    **entry_run,
-                    "applied": True,
-                    "label": "organize_entries",
-                    "token": job.lease_token,
-                    "reason": error["reason"],
-                    "outcome": "failed" if final else None,
-                    "next_stage": "failed" if final else "retry_wait",
-                }
-                for name, stage in [("stage_done", "organize_entries"), ("finished", "failed")]:
-                    cur.execute(
-                        sql.job_event(self.schema),
-                        (name, stage, job.attempt, json_value(info), job.episode_id),
-                    )
-                    if not final:
-                        break
+    def _record_release(
+        self, cur: Any, job: AddJob, error: dict | None, run: dict | None, *, count_attempt: bool
+    ) -> None:
+        """Use the guarded UPDATE result, including S4's remaining retry budget."""
+        stage, retry_at = cur.fetchone()
+        final = stage == AddStage.FAILED
+        label = job.stage.name.lower()
+        detail = {
+            **(run or {}),
+            "label": label,
+            "token": job.lease_token,
+            "applied": True,
+            "reason": (error or {}).get("reason") or (run or {}).get("reason"),
+            "outcome": "failed" if final else None,
+            "next_stage": "failed" if final else "retry_wait" if count_attempt else "deferred",
+            "retry_at": retry_at.isoformat() if retry_at and not final else None,
+        }
+        if not count_attempt:
+            detail.pop("error", None)
+        cur.execute(
+            sql.job_event(self.schema),
+            ("stage_done", label, job.attempt, json_value(detail), job.episode_id),
+        )
+        if final:
+            outcome = {"outcome": "failed", "reason": detail["reason"]}
+            cur.execute(
+                sql.job_event(self.schema),
+                ("finished", "failed", job.attempt, json_value(outcome), job.episode_id),
+            )
 
     def _close_jobs(self, cur: Any, chosen: str, params: list[Any]) -> list[str]:
         # SKIP LOCKED: an Episode that acceptance is appending to is closed on a later call.

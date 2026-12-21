@@ -115,7 +115,7 @@ def episode_timeline(episode: dict[str, Any], events: list[dict[str, Any]]) -> d
         elif kind == "replayed":
             finished = None
             outcome = "pending"
-        elif kind == "finished":
+        elif kind == "finished" and episode.get("outcome") != "pending":
             finished = at
             outcome = detail.get("outcome") or outcome
     if finished is None and episode.get("outcome") not in (None, "pending"):
