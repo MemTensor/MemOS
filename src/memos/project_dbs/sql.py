@@ -792,6 +792,28 @@ def add_entries(restrict_ids: bool) -> str:
     {entry_filter} ORDER BY {CHRONOLOGICAL_ORDER} COLLATE "C" """
 
 
+# S3 needs all visible parent IDs (explicit references need not be recent),
+# but only the last five progress texts. Reverse the exact Add order, including
+# the source position for equal timestamps. Exclude unfiled rows.
+_RECALL_ROWS = """SELECT id, space_id, topic_ids, entry_type, content, chat_time, extra
+    FROM project_entries WHERE space_id=%s AND cardinality(topic_ids)>0
+    AND parent_decision_id IS NULL AND (status=0 OR (entry_type='experience' AND status=1))
+    AND (entry_type <> 'timeline' OR NULLIF(extra->>'derived_from','') IS NULL)"""
+
+RECALL_SIGNALS = f"""{_add_visibility(_RECALL_ROWS, whole_space=True)}, signals AS (
+    SELECT member, array_agg(e.id) AS entry_ids,
+        (array_agg(e.content ORDER BY e.chat_time DESC, {_timeline_position("e")} DESC NULLS LAST,
+                   e.id COLLATE "C" DESC) FILTER (WHERE e.entry_type='timeline'))[1:5] AS latest
+    FROM selected e CROSS JOIN LATERAL unnest(e.topic_ids) member
+    WHERE e.id NOT IN (SELECT id FROM hidden) GROUP BY member
+)
+SELECT t.id, t.space_id, t.topic_name, t.topic_summary, t.topic_description, t.anchors, t.sources,
+       t.extra->'created_by_episode_id' AS created_by_episode_id,
+       t.extra->'committed_at' AS committed_at, signals.entry_ids, signals.latest
+FROM topics t LEFT JOIN signals ON signals.member=t.id
+WHERE t.space_id=%s ORDER BY {TOPIC_ORDER}"""
+
+
 MARK_TOPICS = """UPDATE topics SET extra = extra || %s::jsonb
                         || CASE WHEN %s THEN
                                jsonb_build_object('committed_at', clock_timestamp())

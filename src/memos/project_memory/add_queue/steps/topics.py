@@ -5,6 +5,7 @@ from __future__ import annotations
 import random
 
 from datetime import timedelta
+from functools import partial
 from typing import Any
 
 from memos.project_dbs import sql
@@ -40,7 +41,6 @@ class TopicStep(AddStep):
         space = self.store.read_space(job.space_id)
         if space is None:
             raise EpisodeFenceError("The Space was removed")
-        topics = self.store.read_topics(job.space_id)
         boundary = episode.get("boundary") or {}
         if boundary and not boundary.get("continues_previous"):
             # The member moved to other work: the previous Topic is no must-consider candidate
@@ -54,11 +54,14 @@ class TopicStep(AddStep):
             model_id=self.ctx.embedding_model_id,
             on_computed=computed.append,
         )
+        candidates = self.store.read_candidates(
+            [episode], partial(recall_candidates, ranked=ranked, degraded=degraded)
+        )
         try:
             plan = organize_episode(
                 self.ctx.hub,
                 episode,
-                recall_candidates(episode, topics, ranked, degraded=degraded),
+                candidates[episode["id"]],
                 space,
             )
         except JevCircuitOpenError as exc:

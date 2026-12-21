@@ -91,3 +91,95 @@ def test_add_visibility_matches_reference_even_outside_selected_topics(store, id
     assert {"repeat", "shared", "absent2", "tie_b", "mirror", "staged"}.isdisjoint(
         r["id"] for r in actual
     )
+
+
+def test_two_stage_recall_keeps_full_evidence_order_and_forced_candidates(store, monkeypatch):
+    from memos.project_memory import add_algorithm as algo
+    from memos.project_memory import add_store
+    from tests.project_memory.test_add_assignment import Writer, episode
+
+    _seed(store, 40, 10)
+    with store.transaction() as cur:
+        cur.execute(
+            """UPDATE topics SET extra='{"created_by_episode_id":"pending"}' WHERE id='topic_4'"""
+        )
+        cur.execute("""UPDATE topics SET sources='[{"conversation_id":"conversation"}]'
+                       WHERE id='topic_22'""")
+        cur.execute("""UPDATE topics SET anchors='[{"binding_id":"b","anchor_id":"item",
+                         "status":"resolved","trust":"verified"}]' WHERE id='topic_38'""")
+        cur.execute(
+            """UPDATE project_entries SET topic_ids='{topic_35,topic_36}' WHERE id='timeline_35_1'"""
+        )
+        cur.execute("""UPDATE project_entries SET chat_time='2026-11-19',
+                         extra=jsonb_build_object('message_seq',split_part(id,'_',3)::int)
+                         WHERE 'topic_3'=ANY(topic_ids)""")
+        cur.execute("""UPDATE project_entries SET content='onlyrecent' WHERE id='timeline_3_10'""")
+        cur.execute("""UPDATE project_entries SET content='onlyold' WHERE id='timeline_3_1'""")
+    eps = [
+        episode(
+            "a",
+            episode_summary="Feature timeline_35_1",
+            anchor_keys=["anchor:b:item"],
+            previous={"result": {"topic_ids": ["topic_39", "topic_4"]}},
+        ),
+        episode("b", episode_summary="onlyrecent onlyold", conversation_id=None),
+    ]
+    full = store.read_topics("space")
+    expected = {ep["id"]: algo.recall_candidates(ep, full) for ep in eps}
+    assert len(expected["a"]) >= 24
+    assert [c["id"] for c in expected["b"]] == ["topic_3"]
+    calls = []
+    original = add_store.load_space_topics
+
+    def capture(cur, space, ids):
+        calls.append(set(ids))
+        return original(cur, space, ids)
+
+    monkeypatch.setattr(add_store, "load_space_topics", capture)
+    actual = store.read_candidates(eps, algo.recall_candidates)
+    assert actual == expected
+    assert calls == [{row["id"] for rows in expected.values() for row in rows}]
+    assert "topic_4" not in calls[0] and len(calls[0]) < 40
+    choice = {
+        "attachments": [
+            {
+                "topic_id": "topic_38",
+                "same_deliverable": True,
+                "relationship": "same_work",
+                "positive_basis": "same_goal",
+                "affects_existing_decisions": True,
+                "independently_deliverable": False,
+            }
+        ]
+    }
+
+    def plan(rows):
+        hub = Writer([choice])
+        plan = algo.organize_episode(hub, eps[0], rows, {"id": "space"})
+        return hub.calls, plan
+
+    assert plan(actual["a"]) == plan(expected["a"])
+    assert plan(actual["a"])[1]["assignments"][0]["topic"]["id"] == "topic_38"
+
+
+def test_recall_batch_reuses_statistics_but_never_a_previous_snapshot(store, monkeypatch):
+    from unittest.mock import Mock
+
+    from memos.project_memory import add_algorithm as algo
+    from tests.project_memory.test_add_assignment import episode
+
+    _seed(store, 25, 6)
+    eps = [episode(str(i), episode_summary="feature") for i in range(6)]
+    overview = Mock(wraps=algo._overview)
+    monkeypatch.setattr(algo, "_overview", overview)
+    before = store.read_candidates(eps, algo.recall_candidates)
+    assert overview.call_count == 25
+    assert all(len(items) == 20 for items in before.values())
+    with store.transaction() as cur:
+        cur.execute(
+            "UPDATE topics SET topic_summary='newterm',version=version+1 WHERE id='topic_9'"
+        )
+    newer = store.read_candidates(
+        [episode("new", episode_summary="newterm")], algo.recall_candidates
+    )
+    assert [r["id"] for r in newer["new"]] == ["topic_9"]
