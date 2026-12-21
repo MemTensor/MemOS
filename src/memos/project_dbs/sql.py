@@ -782,12 +782,30 @@ def _add_visibility(selected: str, *, whole_space: bool = False) -> str:
     )"""
 
 
+SELECTED_TOPIC_IDS = f"SELECT t.id FROM topics t WHERE {SELECTED_TOPICS}"
+
+
+COMMIT_TOPIC_HEADERS = f"""SELECT t.id, t.space_id, t.topic_name, t.topic_summary,
+    t.topic_description, t.version, t.extra, t.embedding IS NOT NULL AS embedding
+    FROM topics t WHERE {SELECTED_TOPICS}"""
+
+
+_ADD_PROJECTION_KEY = """CASE WHEN e.extra ? '_projection_key' AND (e.embedding <#> e.embedding) < 0
+             THEN e.extra->>'_projection_key' END AS projection_key"""
+
+
+COMMIT_ENTRY_CHECKS = f"""{_add_visibility(_ADD_SELECTED)}
+    SELECT e.id, e.topic_ids, e.entry_type, e.status, e.version, {_ADD_PROJECTION_KEY},
+        CASE WHEN e.entry_type='decision' THEN e.content END AS content,
+        CASE WHEN e.entry_type='experience' THEN e.extra#>>'{{card,problem}}' END AS problem,
+        CASE WHEN e.entry_type='experience' THEN e.extra#>>'{{card,apply_steps}}' END AS apply_steps
+    FROM selected e WHERE e.id NOT IN (SELECT id FROM hidden)"""
+
+
 def add_entries(restrict_ids: bool) -> str:
     entry_filter = "AND e.id = ANY(%s)" if restrict_ids else ""
     return f"""{_add_visibility(_ADD_SELECTED)}
-    SELECT {_ENTRY_COLS},
-        CASE WHEN e.extra ? '_projection_key' AND (e.embedding <#> e.embedding) < 0
-             THEN e.extra->>'_projection_key' END AS projection_key
+    SELECT {_ENTRY_COLS}, {_ADD_PROJECTION_KEY}
     FROM selected e WHERE e.id NOT IN (SELECT id FROM hidden)
     {entry_filter} ORDER BY {CHRONOLOGICAL_ORDER} COLLATE "C" """
 
