@@ -101,6 +101,8 @@ class SegmentStep(AddStep):
         episode = self.store.load_episode(job.episode_id)
         if episode is None:
             raise EpisodeFenceError("The Episode no longer exists")
+        # A predecessor may have split after this job opened, before we could claim S1.
+        job.segment_previous_episode_id = episode["previous_episode_id"]
         data = organize_result(job)
         warnings = list(data.get("warnings") or [])
         turns = group_turns(episode["messages"])

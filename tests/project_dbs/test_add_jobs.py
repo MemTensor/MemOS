@@ -123,6 +123,40 @@ def test_extraction_does_not_wait_for_the_previous_episode(pg_db, space):
     assert claimed == {first, second}
 
 
+def test_s1_does_not_restore_a_predecessor_deleted_after_the_read(pg_db, space):
+    first = add_job(pg_db, space, AddStage.EXTRACT)
+    second = add_job(pg_db, space, AddStage.SEGMENT, previous=first)
+    job = claim(pg_db, AddStage.SEGMENT)
+    assert job.previous_episode_id == first
+    job.segment_previous_episode_id = first
+    with pg_db._tx() as cur:
+        cur.execute("DELETE FROM project_memory.episodes WHERE id = %s", (first,))
+    pg_db.advance_job(None, job, AddStage.EXTRACT)
+    with pg_db._tx() as cur:
+        cur.execute(
+            "SELECT previous_episode_id FROM project_memory.add_jobs WHERE episode_id = %s",
+            (second,),
+        )
+        assert cur.fetchone() == (None,)
+
+
+def test_failed_s1_and_later_stages_preserve_the_predecessor(pg_db, space):
+    first = add_job(pg_db, space, AddStage.DONE)
+    second = add_job(pg_db, space, AddStage.SEGMENT, previous=first)
+    third = add_job(pg_db, space, AddStage.EXTRACT, previous=second)
+    for stage in (AddStage.SEGMENT, AddStage.EXTRACT):
+        job = claim(pg_db, stage)
+        job.segment_previous_episode_id = None
+        pg_db.advance_job(None, job, AddStage.DONE)
+    with pg_db._tx() as cur:
+        cur.execute(
+            """SELECT episode_id, previous_episode_id FROM project_memory.add_jobs
+               WHERE episode_id = ANY(%s)""",
+            ([second, third],),
+        )
+        assert dict(cur.fetchall()) == {second: first, third: second}
+
+
 def test_a_deleted_previous_episode_opens_the_gate(pg_db, space):
     first = add_job(pg_db, space, AddStage.EPISODE_OPEN, close_due="2099-01-01T00:00:00Z")
     second = add_job(pg_db, space, AddStage.ORGANIZE_TOPICS, previous=first)
