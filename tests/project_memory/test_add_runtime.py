@@ -1048,15 +1048,17 @@ def test_experience_extra_budget_is_independent(monkeypatch):
     assert runtime.context.experience_extra_budget == 73
 
 
-@pytest.mark.parametrize("during_planning", [False, True])
+@pytest.mark.parametrize("failure", ["merge", "planning", "witness", "prepare"])
 def test_formation_isolates_poison_episode_and_continues_in_same_scan(
-    store, project_db, monkeypatch, during_planning
+    store, project_db, monkeypatch, failure
 ):
     from memos.project_memory import add_runtime
 
     hub = _staging_hub()
     runtime = _settled_runtime(store, project_db, hub, formation_count=1)
     first, bad = [e["id"] for e in store.read_staged("test", background=True)]
+    if failure in {"witness", "prepare"}:
+        first, bad = bad, first
     write = hub.write.side_effect
     merge = add_runtime.prepare_merge
     seen = []
@@ -1064,18 +1066,30 @@ def test_formation_isolates_poison_episode_and_continues_in_same_scan(
     def fail_if_bad(ids):
         seen.append(ids)
         if bad in ids:
+            if failure == "witness":
+                raise add_runtime.DraftWitnessError("missing evidence")
+            if failure == "prepare":
+                raise ValueError("invalid draft")
             raise ModelError("cannot process this input")
 
     def plan(scope, prompt, inputs):
-        if during_planning and scope == "episode.formation":
+        if failure == "planning" and scope == "episode.formation":
             fail_if_bad([e["id"] for e in inputs["episodes"]])
         return write(scope, prompt, inputs)
 
     def prepare(hub, plan, **kwargs):
-        if not during_planning and plan.get("formation"):
+        if failure in {"merge", "prepare"} and plan.get("formation"):
             fail_if_bad([ep["id"] for a in plan["assignments"] for ep in a["episodes"]])
         return merge(hub, plan, **kwargs)
 
+    attach = add_runtime.FormationPlanning.attach
+
+    def check_witness(self, proposal):
+        if failure == "witness":
+            fail_if_bad([ep["id"] for a in proposal["assignments"] for ep in a["episodes"]])
+        return attach(self, proposal)
+
+    monkeypatch.setattr(add_runtime.FormationPlanning, "attach", check_witness)
     hub.write.side_effect = plan
     monkeypatch.setattr(add_runtime, "prepare_merge", prepare)
     for _ in range(2):
