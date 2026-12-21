@@ -463,9 +463,6 @@ def add_status(stage: AddStage | int) -> str:
 
 class AddJob(BaseModel):  # one add_jobs row: the processing state of one Episode, created with it
     episode_id: str  # primary key, references episodes.id (cascade delete)
-    previous_episode_id: str | None = None  # cached link at claim time
-    # S1 reads the current link after any predecessor split. Explicit None means no predecessor.
-    segment_previous_episode_id: str | None = Field(default=None, exclude=True)
     space_id: str  # the tenant is spaces.project_id of this space
     conversation_key: str
     user_id: str  # caller of the first message

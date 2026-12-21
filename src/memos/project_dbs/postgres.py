@@ -1143,8 +1143,12 @@ class PostgresProjectDB(BaseProjectDB):
             exclusive = job.stage in (AddStage.ORGANIZE_TOPICS, AddStage.ORGANIZE_ENTRIES)
             self._lock_space(cur, job.space_id, exclusive=exclusive)
             # Check the lease before any business write and lock the job before its Episode.
-            statement, params = sql.advance_job(self.schema, job, target_stage)
-            self._update_held_job(cur, job, statement, (*params, *values))
+            self._update_held_job(
+                cur,
+                job,
+                sql.advance_job(self.schema, job.stage),
+                (int(target_stage), *values),
+            )
 
     def fail_job(self, job: AddJob, error: dict[str, Any]) -> None:
         """Record a failure of the claimed stage; the third one fails the job (stage 6).

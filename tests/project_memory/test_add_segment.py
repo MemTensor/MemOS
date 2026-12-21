@@ -206,34 +206,6 @@ def test_a_split_inside_a_task_keeps_every_later_task(add_store, project_db, spa
     ]
 
 
-def test_segment_uses_loaded_predecessor_after_split(add_store, project_db, space, monkeypatch):
-    acceptance = AddAcceptance(add_store, db=project_db)
-    _accept(acceptance, "t1", "Export.")
-    _accept(acceptance, "t2", "Docs.")
-    (head,) = acceptance.close_open("s")
-    _accept(acceptance, "t3", "More docs.")
-    (successor,) = acceptance.close_open("s")
-    assert _jobs(add_store)[1]["previous_episode_id"] == head
-
-    statements = []
-    update = project_db._update_held_job
-
-    def capture(cur, job, statement, params):
-        statements.append(statement)
-        return update(cur, job, statement, params)
-
-    monkeypatch.setattr(project_db, "_update_held_job", capture)
-    step = SegmentStep(project_db, StepContext(add_store, _judge({"t1"})))
-    assert drain(project_db, [step]) == 2
-    first, tail, following = _jobs(add_store)
-    assert first["previous_episode_id"] is None
-    assert tail["previous_episode_id"] == head
-    assert following["episode_id"] == successor
-    assert following["previous_episode_id"] == following["ep_prev"] == tail["episode_id"]
-    assert len(statements) == 2
-    assert all("episodes" not in statement for statement in statements)
-
-
 def test_continuation_compares_with_the_previous_episode(add_store, project_db, space):
     calls = []
     acceptance = AddAcceptance(add_store, db=project_db)

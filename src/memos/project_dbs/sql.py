@@ -1922,8 +1922,7 @@ def delete_messages(schema: str) -> str:
 # ---------- Add job claims, leases and retries ----------
 
 
-# Exclude transient step inputs from the stored job columns.
-JOB_FIELDS = tuple(name for name, field in AddJob.model_fields.items() if not field.exclude)
+JOB_FIELDS = tuple(AddJob.model_fields)
 
 
 def task_jobs(schema: str) -> str:
@@ -2011,26 +2010,20 @@ def expire_entry_job(schema: str) -> str:
         WHERE episode_id=%s AND stage=4 AND lease_token=%s"""
 
 
-def advance_job(schema: str, job: AddJob, target: AddStage) -> tuple[str, tuple]:
+def advance_job(schema: str, stage: AddStage) -> str:
+    # A split may have moved our predecessor to its last segment. All new
+    # segments skip S1, so refresh once here, before S3/S4 need the exact tail.
     refresh = ""
-    params: tuple = (int(target),)
-    if job.stage == AddStage.SEGMENT and target == AddStage.EXTRACT:
-        if "segment_previous_episode_id" not in job.model_fields_set:
-            # Direct storage callers may skip SegmentStep and its Episode read.
-            refresh = f"""previous_episode_id = (
-                SELECT e.previous_episode_id FROM {schema}.episodes e WHERE e.id = j.episode_id
-            ), """
-        elif job.segment_previous_episode_id != job.previous_episode_id:
-            # Don't rewrite an unchanged link that may have been cleared during S1.
-            refresh = "previous_episode_id = %s, "
-            params = (job.segment_previous_episode_id, *params)
-    statement = f"""UPDATE {schema}.add_jobs j
+    if stage == AddStage.SEGMENT:
+        refresh = f"""previous_episode_id = (
+            SELECT e.previous_episode_id FROM {schema}.episodes e WHERE e.id = j.episode_id
+        ), """
+    return f"""UPDATE {schema}.add_jobs j
     SET {refresh}stage = %s, user_id = %s, task_ids = %s, drafts = %s,
         organize_result = %s, topic_ids = %s, attempt = 0, error = NULL,
         failed_stage = NULL, lease_token = NULL, lease_until = NULL,
         next_retry_time = NULL, update_time = now()
     {_HELD_JOB}"""
-    return statement, params
 
 
 def fail_job(schema: str) -> str:

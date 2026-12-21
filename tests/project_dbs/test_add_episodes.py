@@ -248,28 +248,6 @@ def test_split_refreshes_successor_gate_before_s3(pg_db, chain, closed_before_sp
     assert pg_db.claim_job(AddStage.ORGANIZE_TOPICS, LEASE).episode_id == successor
 
 
-def test_s1_repairs_a_cleared_cache_when_the_split_tail_survives(pg_db, chain):
-    _, space_id, job, episode, successor = chain
-    tail, current, segments, jobs = _two_way_split(job, episode)
-    _segment_in_one_transaction(pg_db, job, current, segments, jobs)
-    with pg_db._tx() as cur:
-        # The cached link to the old head is cleared, but the Episode still follows the tail.
-        cur.execute("DELETE FROM project_memory.episodes WHERE id = %s", (episode.id,))
-    pg_db.close_open_episodes(space_id)
-    following = pg_db.claim_job(AddStage.SEGMENT, LEASE)
-    (current,) = pg_db.get_episodes([successor])
-    assert current.previous_episode_id == tail
-    assert following.previous_episode_id is None
-    following.segment_previous_episode_id = current.previous_episode_id
-    pg_db.advance_job(None, following, AddStage.EXTRACT)
-    with pg_db._tx() as cur:
-        cur.execute(
-            "SELECT previous_episode_id FROM project_memory.add_jobs WHERE episode_id = %s",
-            (successor,),
-        )
-        assert cur.fetchone() == (tail,)
-
-
 def test_a_lost_lease_rolls_the_split_back(pg_db, chain):
     """advance_job comes first: a lost lease stops the stage before its business writes."""
     _, _, job, episode, _ = chain
