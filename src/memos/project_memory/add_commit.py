@@ -1,7 +1,7 @@
 """PostgreSQL writes of one prepared Episode result and its read projection.
 
-Stage 4 publishes Entry changes and the receipt together for assigned and unfiled
-Episodes, preserving independently written Topic metadata.
+Stage 4 can publish attached entry types independently. The final transaction
+writes the receipt and preserves independently written Topic metadata.
 `commit_changeset` runs in the caller's stage transaction, after the queue's advance_job
 checked the job's lease; stored ownership, the Space clear time and source witnesses fence it.
 Attached plans commit through the writer's entry lanes (design figure 15): no topics.version
@@ -316,6 +316,7 @@ def _write_topics(
         updates=[_update(cursor, committed, edit, lanes=lanes) for edit in updates],
     )
     failures: list[dict] = [
+        *changeset.get("early_failures", ()),
         *changeset.get("model_failures", ()),
         *changeset.get("deferred_failures", ()),
     ]
@@ -379,6 +380,8 @@ def _write_topics(
         if affected:
             refresh_topic_ranks(cursor, sorted(affected), current_schema(cursor))
     blocked = set(changeset.get("pending_overviews", []))
+    if "publishing" in changeset:
+        blocked.update(set(ids) - set(changeset["publishing"]))
     failed_ids = {key for f in failures for key in f["entry_ids"]}
     failed_episodes = {
         item.get("episode_id")
@@ -526,6 +529,10 @@ def _entry_versions(topic: dict) -> dict:
     }
 
 
+class ProjectionConflictError(VersionConflictError):
+    """Another entry publication changed the vector model of this Topic."""
+
+
 def _check_projection_basis(edit: dict, basis: dict, base: dict, *, lanes: bool) -> None:
     # A shared row can change through another Topic without a header version bump.
     if not lanes and _entry_versions(base) != _entry_versions(basis):
@@ -536,7 +543,7 @@ def _check_projection_basis(edit: dict, basis: dict, base: dict, *, lanes: bool)
     # A vector-only repair leaves the business version unchanged. Do not publish
     # an incremental batch under a different model or silently mix two rebuilds.
     if base.get("embedding_model_id") != basis.get("embedding_model_id"):
-        raise VersionConflictError("Entry vector model changed before commit")
+        raise ProjectionConflictError("Entry vector model changed before commit")
     if model != base.get("embedding_model_id") and _entry_versions(base) != _entry_versions(basis):
         raise VersionConflictError("Entry set changed during model switch")
     current = base.get("projection_keys") or {}
