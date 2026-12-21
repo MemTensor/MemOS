@@ -18,13 +18,13 @@ from .add_store import json_value
 from .config import decision_partial_enabled, decision_selection_enabled, decision_status_top_k
 from .decision_evidence import supporting_quotes
 from .decision_join import apply_joins, joined_replays, validate_joins
-from .decision_prompts import RETAINED_SCOPE, status_prompt
+from .decision_prompts import status_prompt
 from .decision_recall import prepare_vectors, retrieve, retrieve_candidates, status_guard
 from .decision_retained import materialize_retained, validate_partials
 from .decision_select import select_decisions
 from .decision_update import attach_sources, validate_updates
 from .entry_recall import _draft_anchor_keys
-from .judge import ModelError, ModelHub, answered_yes, noul
+from .judge import ModelError, ModelHub
 from .types import time_key
 
 
@@ -155,7 +155,14 @@ def _judge(
                 ):
                     raise ModelError("dec.status retry dropped an unverified retained scope")
             if parts and retained is not None:
-                _review_retained(hub, known, parts)
+                verified = result.get("retained_verified")
+                parents = {part["old_id"] for part in parts.values()}
+                if (
+                    not isinstance(verified, dict)
+                    or verified.keys() != parents
+                    or any(v is not True for v in verified.values())
+                ):
+                    raise ModelError("dec.status verify retained scope and coverage")
                 retained.update(parts)
             return changes
         except ModelError as exc:
@@ -177,27 +184,6 @@ def _judge(
             if isinstance(result, dict) and isinstance(result.get("actions"), list):
                 inputs["previous_actions"] = result["actions"]
     raise AssertionError("unreachable")
-
-
-def _review_retained(hub: ModelHub, known: dict, parts: dict) -> None:
-    """Check coverage per parent, including every replacement and surviving clause."""
-    state = {}
-    for part in parts.values():
-        key = part["old_id"]
-        if key not in state:
-            state[key] = {
-                "original": known[key],
-                "replacements": [known[k] for k in part["replaced_by"]],
-                "retained": [],
-            }
-        state[key]["retained"].append(
-            {name: part[name] for name in ("content", "old_quote", "change_quotes")}
-        )
-    questions = {key: noul(RETAINED_SCOPE.format(key=key)) for key in state}
-    answers = hub.judge("dec.retained", state, questions)
-    for key in state:
-        if not answered_yes(answers, key, default=False):
-            raise ModelError(f"dec.status verify retained scope and coverage for {key}")
 
 
 def _shared_sources(new: list[dict]) -> dict:
@@ -240,8 +226,8 @@ def _actions_by_id(result: dict, known: dict, pending: set) -> dict[str, dict]:
     """Reject conflicting choices before interpreting any action or publishing a change."""
     if not isinstance(result, dict) or not isinstance(result.get("actions"), list):
         raise ModelError("dec.status requires one actions array with one action per new ID")
-    if result.keys() - {"actions", "partial_replacements"}:
-        raise ModelError("dec.status use only actions and optional partial_replacements")
+    if result.keys() - {"actions", "partial_replacements", "retained_verified"}:
+        raise ModelError("dec.status use only actions, partial_replacements and retained_verified")
 
     actions = {}
     fields = {
