@@ -1,7 +1,28 @@
 node_modules/
 dist/
+.dist-build-*/
+coverage/
 *.tgz
+*.zip
+*.tar.gz
+*.log
+*.tsbuildinfo
 .data/
 .omx/
+.DS_Store
+.env
+.env.*
+!.env.example
+.npmrc
+*.sqlite*
+*.db
+*.db-wal
+*.db-shm
+*.pem
+*.key
+
+# Local development material
 /origin skill/
 /docs/
+/tests/REDUCTION.md
+/tests/README.md

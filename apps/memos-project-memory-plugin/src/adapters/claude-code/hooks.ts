@@ -1,3 +1,4 @@
+import { appendFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { AgentEvent } from '../types.ts';
@@ -11,4 +12,13 @@ export function claudeNotification(event: AgentEvent, name: string, env: NodeJS.
     transcript_path: expand(textField(raw, 'transcript_path', 'transcriptPath')),
     agent_transcript_path: expand(textField(raw, 'agent_transcript_path')),
   } };
+}
+
+export const claudeToolEvents = ['PreToolUse', 'PostToolUseFailure', 'PostToolBatch', 'SubagentStop'];
+
+export async function exportClaudeSession(nativeSessionId: string, env: NodeJS.ProcessEnv) {
+  if (!env.CLAUDE_ENV_FILE) return;
+  const session = JSON.stringify({ agentType: 'claude-code', nativeSessionId });
+  // Claude sources this for later Bash calls. Never persist a turn credential here.
+  await appendFile(env.CLAUDE_ENV_FILE, "\nexport MEMOS_PM_BIND_SESSION='" + session.replace(/'/g, "'\\''") + "'\n");
 }

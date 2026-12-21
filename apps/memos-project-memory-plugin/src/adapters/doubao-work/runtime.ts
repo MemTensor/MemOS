@@ -21,6 +21,7 @@ export class DoubaoRuntime {
   private sourcesChanged = false;
   private outcomes = new Map<string, 'complete' | 'pending' | 'inactive'>();
   private running?: Promise<void>;
+  private poll?: NodeJS.Timeout;
   private initialize?: (identity: CreationIdentity) => Promise<void>;
   private observingSince = Date.now();
   private observed = new Set<string>();
@@ -50,10 +51,14 @@ export class DoubaoRuntime {
     this.outcomes.clear();
     this.host ??= new DoubaoHost(this.home);
     this.host.watch(this.changed);
+    // On macOS an open Chromium log can grow for minutes without fs.watch
+    // delivering a single event. Use the same serialized, incremental reader.
+    if (process.platform === 'darwin') this.poll ??= setInterval(this.changed, 3000).unref();
     this.changed();
   }
 
   private stop() {
+    clearInterval(this.poll); this.poll = undefined;
     this.host?.close(); this.host = undefined;
     for (const watcher of this.watchers.values()) watcher.close();
     this.watchers.clear();
@@ -76,7 +81,7 @@ export class DoubaoRuntime {
     for (const session of this.store.rows("SELECT id,nativeSessionId,cwd,objectId,titleRevision FROM sessions WHERE agentType='doubao-work'")) {
       const title = this.host.sessionTitle(String(session.nativeSessionId), String(session.cwd));
       if (!title || title.version <= Number(session.titleRevision ?? -1)) continue;
-      const scope = this.store.memory.forSession({agentType:'doubao-work', objectId:String(session.objectId)});
+      const scope = this.store.memory.forSession({agentType:'doubao-work', objectId:String(session.objectId), cwd:String(session.cwd)});
       if (scope?.root === session.cwd) this.store.setSessionTitle(String(session.id), title.name, title.version);
     }
   }
@@ -132,8 +137,9 @@ export class DoubaoRuntime {
       this.sourcesChanged = false;
       await host.refresh();
       if (host !== this.host) continue;
+      const completed = host.completed();
       if (this.initialize && !this.store.config?.value.paused && (!this.store.config || !connectionError(this.store.config.value))) {
-        const candidates = [...host.activeTurns(), ...host.completed().filter(turn => turn.endedAt >= this.observingSince)];
+        const candidates = [...host.activeTurns(), ...completed.filter(turn => turn.endedAt >= this.observingSince)];
         const visible = new Set(candidates.map(turn => JSON.stringify([turn.sessionId, turn.questionId, turn.root])));
         for (const key of this.observed) if (!visible.has(key)) this.observed.delete(key);
         for (const turn of candidates) {
@@ -147,16 +153,18 @@ export class DoubaoRuntime {
       }
       const pending = new Set<string>();
       const retained = new Set<string>();
-      for (const turn of host.completed()) {
+      for (const turn of completed) {
         if (host !== this.host || revision !== this.revision) break;
         const key = JSON.stringify(turn);
         retained.add(key);
         let result = this.outcomes.get(key);
-        if (!result || (result === 'pending' && retryPending)) {
+        // A final journal write can trail the end event without waking the
+        // directory watcher. Bound retries for old, permanently partial journals.
+        if (!result || (result === 'pending' && (retryPending || Date.now() - turn.endedAt < 15_000))) {
           result = await captureDoubaoTurn(this.store, turn, this.home, async () => {
             if (host !== this.host || revision !== this.revision || !await this.installed()) return false;
             await host.refresh();
-            return host === this.host && revision === this.revision && host.completed().some(current =>
+            return host === this.host && revision === this.revision && host.completed(turn.sessionId).some(current =>
               current.sessionId === turn.sessionId && current.answerId === turn.answerId && current.questionId === turn.questionId
               && current.startedAt === turn.startedAt && current.root === turn.root && current.endedAt === turn.endedAt);
           });

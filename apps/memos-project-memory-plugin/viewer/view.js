@@ -8,7 +8,7 @@ export function el(tag, text = '', className = '') {
   return element;
 }
 export function statusLabel(value) {
-  return ({ deferred: t("等待入队"), manual: t("仅手动上传"), skipped: t("已处理"), blocked: t("上传受阻"), accepted: t("已接收"), 'processing-failed': t("云端处理失败"), prepared: t("已准备上下文"), returned: t("已返回检索结果"), pending: t("等待上传"), expired: t("已过期"), waiting_space: t("等待空间"), creating: t("创建空间中"), uncertain: t("创建结果待确认"), uploading: t("上传中"), received: t("已接收"), uploaded: t("已接收"), running: t("云端处理中"), processing: t("云端处理中"), completed: t("已完成"), failed: t("失败"), stopped: t("已停止重试"), installed: t("已安装"), unavailable: t("不可用"), FOUND: t("检索命中"), EMPTY: t("无匹配结果"), UNAVAILABLE: t("记忆暂不可用"), injected: t("已交付上下文"), CONTEXT_MISSING: t("当前轮标识无效") })[value] ?? value ?? '—';
+  return ({ deferred: t("等待入队"), local_only: t("仅本地保留"), skipped: t("已处理"), blocked: t("上传受阻"), accepted: t("已接收"), 'processing-failed': t("云端处理失败"), prepared: t("已准备上下文"), returned: t("已返回检索结果"), pending: t("等待上传"), expired: t("已过期"), waiting_space: t("等待空间"), creating: t("创建空间中"), uploading: t("上传中"), received: t("已接收"), uploaded: t("已接收"), running: t("云端处理中"), processing: t("云端处理中"), completed: t("已完成"), failed: t("失败"), stopped: t("已停止重试"), installed: t("已安装"), unavailable: t("不可用"), FOUND: t("检索命中"), EMPTY: t("无匹配结果"), UNAVAILABLE: t("记忆暂不可用"), injected: t("已交付上下文"), CONTEXT_MISSING: t("当前轮标识无效") })[value] ?? value ?? '—';
 }
 export function filterSessions(sessions, filter, batches) {
   return sessions.filter((session) => {
@@ -75,9 +75,9 @@ export function sessionTitle(session) {
   const id = String(session.nativeSessionId || session.id || '');
   return t("未命名会话 · {0}", (id.startsWith('session-') ? id.slice(8) : id).slice(0, 8));
 }
-export function projectBindingTable(projects, agents, openSpaces, uploadHistory, scanHistory) {
+export function projectBindingTable(projects, agents, openSpaces) {
   const table = el('table', '', 'binding-table'), head = el('thead'), heading = el('tr'), body = el('tbody');
-  for (const title of ['Agent', t("项目名称"), t("已绑定 Space"), t("历史会话上传")]) { const cell = el('th', title); attr(cell, 'scope', 'col'); heading.append(cell); }
+  for (const title of ['Agent', t("项目名称"), t("已绑定 Space")]) { const cell = el('th', title); attr(cell, 'scope', 'col'); heading.append(cell); }
   head.append(heading);
   const names = new Map(agents.map(agent => [agent.agentId, agent.name]));
   for (const project of projects) {
@@ -89,39 +89,7 @@ export function projectBindingTable(projects, agents, openSpaces, uploadHistory,
     const open = el('button', count ? t("{0} 个 Space", count) : t("未绑定 Space"), 'text-button space-list-open');
     open.type = 'button'; attr(open, 'title', t("查看绑定的 Space 名称与 ID")); attr(open, 'data-scope-id', project.id); attr(open, 'aria-label', t("查看 {0} 的 Space 列表", project.name));
     open.addEventListener('click', () => openSpaces(project, open)); spaces.append(open);
-    const history = el('td'), progress = project.history;
-    attr(history, 'data-label', t("历史会话上传"));
-    const automatic = progress?.automatic ?? [];
-    if (automatic.length) {
-      const phases = { scan:t("扫描中"), upload:t("上传中"), done:t("已完成"), failed:t("失败") };
-      history.append(el('strong', t("自动补传")));
-      for (const job of automatic) {
-        const details = [job.spaceId, phases[job.phase] ?? job.phase];
-        if (job.skippedTurns || job.skippedMessages) details.push(t("跳过 {0} 轮、{1} 条消息", job.skippedTurns, job.skippedMessages));
-        if (job.error) details.push(errorText(job.error));
-        history.append(el('div', joinText(details), job.phase === 'failed' ? 'history-upload-error' : 'hint'));
-      }
-    }
-    if (!progress || (!progress.uploadError && ['pending', 'scanning'].includes(progress.status))) {
-      if (!automatic.length) history.append(el('span', '--', 'hint'));
-    } else {
-      const scanFailed = progress.status === 'failed', uploadError = !scanFailed && progress.uploadError;
-      const paused = typeof uploadError === 'string' && uploadError.startsWith('上传已暂停');
-      const complete = progress.status === 'ready' && progress.pending === 0 && progress.recordCount !== 0;
-      const label = scanFailed ? t("重试扫描") : progress.uploading ? t("上传中…") : paused ? t("上传暂停") : uploadError ? progress.canUpload ? t("重试上传") : t("上传历史失败") : complete ? t("已完成") : t("上传历史");
-      const upload = el('button', label, `secondary history-upload${uploadError && !paused ? ' history-upload-failed' : ''}`);
-      upload.type = 'button'; attr(upload, 'title', t("补传已有会话中尚未上传的内容。"));
-      upload.disabled = !scanFailed && (!progress.canUpload || progress.uploading || !count);
-      if (scanFailed && progress.error) attr(upload, 'title', errorText(progress.error));
-      if (!upload.disabled) upload.addEventListener('click', () => (scanFailed ? scanHistory : uploadHistory)?.(project, upload));
-      history.append(upload);
-      if (uploadError && !paused) history.append(el('p', errorText(uploadError), 'history-upload-error'));
-    }
-    if (scanHistory && progress?.status === 'ready' && count && !progress.uploading) {
-      const scan = el('button', t("扫描历史"), 'text-button'); scan.type = 'button';
-      scan.addEventListener('click', () => scanHistory(project, scan)); history.append(scan);
-    }
-    row.append(agent, name, spaces, history); body.append(row);
+    row.append(agent, name, spaces); body.append(row);
   }
   table.append(head, body);
   return table;

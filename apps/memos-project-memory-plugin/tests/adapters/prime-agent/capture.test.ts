@@ -1,10 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PluginService } from '../../helpers/configured-service.ts';
 import { run, type Request } from '../../../src/cli/run.ts';
+import { installAdapter } from '../../../src/adapters/installer.ts';
+import { resolveMcpContext } from '../../../src/mcp/context.ts';
 import { captureUploads } from '../../helpers/capture-uploads.ts';
 
 async function fixture(t: { after(fn: () => Promise<void>): void }) {
@@ -46,15 +48,15 @@ test('Prime native terminal conversation uploads full tool trace once after idle
   await f.service.sync(); assert.equal(f.uploads.length, 1);
   assert.deepEqual(f.uploads[0]?.space_ids, ['space']);
   const messages = f.uploads[0]!.messages;
-  assert.deepEqual(messages.map((m: { role: string }) => m.role), ['user', 'assistant', 'assistant', 'tool', 'assistant']);
-  assert.equal(messages[1]!.content, 'inspect it');
-  assert.deepEqual(messages[2]!.tool_calls, [{ id: 'call', type: 'function', function: { name: 'python_repl', arguments: '{"code":"print(1)"}' } }]);
-  assert.equal(messages[3]!.tool_call_id, 'call');
-  assert.deepEqual(JSON.parse(String(messages[3]!.content)), [{ type: 'text', text: '1' }]);
-  assert.equal(messages[4]!.content, 'done');
-  assert.deepEqual(messages.map(m => m.id), ['entry-1', 'entry-2:part:0', 'entry-2:part:1', 'entry-3', 'entry-4']);
+  assert.deepEqual(messages.map((m: { role: string }) => m.role), ['user', 'assistant', 'tool', 'assistant']);
+  assert.deepEqual(messages[1]!.content, [{ type: 'text', text: 'inspect it' }]);
+  assert.deepEqual(messages[1]!.tool_calls, [{ id: 'call', type: 'function', function: { name: 'python_repl', arguments: '{"code":"print(1)"}' } }]);
+  assert.equal(messages[2]!.tool_call_id, 'call');
+  assert.equal(messages[2]!.content, '1');
+  assert.equal(messages[3]!.content, 'done');
+  assert.deepEqual(messages.map(m => m.id), ['entry-1', 'entry-2', 'entry-3', 'entry-4']);
   const sourceTimes = f.rows.filter(row => row.type === 'message').map(row => row.timestamp);
-  assert.deepEqual(messages.map(m => m.chat_time), [sourceTimes[0], sourceTimes[1], sourceTimes[1], sourceTimes[2], sourceTimes[3]]);
+  assert.deepEqual(messages.map(m => m.chat_time), sourceTimes);
   assert.equal(f.service.store.rows('SELECT * FROM projects').length, 1);
   await f.service.sync(); f.restart(); await f.service.sync(); assert.equal(f.uploads.length, 1);
 });
@@ -136,4 +138,76 @@ test('Prime search never rereads a newer native user to replace its originating 
   const result = await run(['search', 'old question'], request, {RLM_SESSION_ID: native, PRIME_AGENT_SESSION_DIR: dir});
   assert.equal(result.status, 'CONTEXT_MISSING');
   assert.deepEqual(requests.map(call => call.path), ['/api/events', '/api/bind-context']);
+});
+
+test('Prime MCP installation maps kernel values by reference, without persisting session data', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'pm-prime-mcp-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  await installAdapter('prime-agent', { home });
+  const config = JSON.parse(await readFile(join(home, '.prime/agent/settings.json'), 'utf8'));
+  assert.deepEqual(config.mcpServers.memos.env, {
+    RLM_SESSION_ID: { env: 'RLM_SESSION_ID' }, PRIME_AGENT_SESSION_DIR: { env: 'PRIME_AGENT_SESSION_DIR' },
+  });
+});
+
+test('Prime MCP without metadata verifies each native turn before issuing an MCP credential', async t => {
+  const f = await fixture(t);
+  const env = { RLM_SESSION_ID: 'native', PRIME_AGENT_SESSION_DIR: f.root };
+  const request = async (path: string, body: any) => {
+    if (path === '/api/events') return f.service.event(body);
+    assert.equal(path, '/api/mcp-bind-context');
+    return f.service.bindMcpContext(body);
+  };
+  const resolve = () => resolveMcpContext(undefined, 'prime-agent', env, request);
+  const first = f.add({ role: 'user', content: 'first' });
+  await f.save();
+  const one = await resolve();
+  assert.match(one, /^mcp\./);
+  assert.equal(await resolve(), one);
+  assert.equal((await f.service.mcpContext(one))?.nativeTurnId, first.id);
+  f.add({ role: 'assistant', stopReason: 'stop', content: 'done' });
+  await f.save();
+  assert.equal(await resolve(), '');
+  const second = f.add({ role: 'user', content: 'second' });
+  await f.save();
+  const two = await resolve();
+  assert.notEqual(two, one);
+  assert.equal((await f.service.mcpContext(two))?.nativeTurnId, second.id);
+  assert.equal(await f.service.mcpContext(one), undefined);
+  assert.equal(await resolveMcpContext({ nativeSessionId: 'other' }, 'prime-agent', env, request), '');
+  assert.equal(await resolveMcpContext({ nativeTurnId: first.id }, 'prime-agent', env, request), '');
+  assert.equal(await resolveMcpContext({ toolCallId: 'unverified' }, 'prime-agent', env, request), '');
+  assert.equal(await resolveMcpContext({ context: one }, 'prime-agent', env, request), '');
+});
+
+test('Prime MCP rejects incomplete or foreign transcripts and never substitutes a later turn', async t => {
+  const f = await fixture(t), path = join(f.root, 'native.jsonl');
+  const env = { RLM_SESSION_ID: 'native', PRIME_AGENT_SESSION_DIR: f.root };
+  const user = f.add({ role: 'user', content: 'original' });
+  const never = async () => assert.fail('unexpected service call');
+  for (const invalid of ['', '../native', 'absent']) {
+    assert.equal(await resolveMcpContext({}, 'prime-agent', { ...env, RLM_SESSION_ID: invalid }, never), '');
+  }
+  const rows = (header: object, entry: object) => JSON.stringify(header) + '\n' + JSON.stringify(entry) + '\n';
+  for (const text of [rows(f.rows[0]!, user) + '{', rows({ ...f.rows[0], id: 'foreign' }, user),
+    rows(f.rows[0]!, { ...user, timestamp: undefined }), rows(f.rows[0]!, { ...user, parentId: 'missing' })]) {
+    await writeFile(path, text);
+    assert.equal(await resolveMcpContext({}, 'prime-agent', env, never), '');
+  }
+  await f.save();
+  const routes: string[] = [];
+  const result = await resolveMcpContext({}, 'prime-agent', env, async (route, body: any) => {
+    routes.push(route);
+    assert.equal(body.nativeTurnId, user.id);
+    if (route === '/api/events') {
+      const observed = await f.service.event(body);
+      const newer = f.add({ role: 'user', content: 'newer' });
+      await f.save();
+      await f.service.event({ ...body, nativeTurnId: newer.id });
+      return observed;
+    }
+    return f.service.bindMcpContext(body);
+  });
+  assert.deepEqual(routes, ['/api/events', '/api/mcp-bind-context']);
+  assert.equal(result, '');
 });

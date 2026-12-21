@@ -1,19 +1,18 @@
+import { encodeTraceRaw, readTrace } from '../storage/trace-content.ts';
 import { createHash } from 'node:crypto';
 import { filterBindRecords, isTraceControl } from '../adapters/_shared/bind-records.ts';
 import { hasTaskContent } from '../adapters/_shared/message-content.ts';
-import { createReadStream } from 'node:fs';
 import { open, readFile, readdir, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { isDeepStrictEqual } from 'node:util';
-import { createZstdDecompress, zstdDecompressSync } from 'node:zlib';
-import { isoTime, object, readTranscript, sourceRow, textField } from '../adapters/_shared/transcript.ts';
+import { isoTime, object, transcriptLines, transcriptRows, sourceRow, textField } from '../adapters/_shared/transcript.ts';
 import { normalizeTaskTrace } from '../adapters/_shared/task-trace.ts';
 import { stripImages } from '../adapters/_shared/image-content.ts';
 import { readCodexRollout } from '../adapters/codex-cli/rollout.ts';
 import type { CodexSnapshot } from '../adapters/codex-cli/types.ts';
-import { captureRecords } from '../adapters/opencode-v1/extension/capture.ts';
+import { captureRecords, historyMessageTime, historyCompletionTime } from '../adapters/opencode-v1/extension/capture.ts';
 import { orderCursorTraces } from '../adapters/cursor-cli/source.ts';
 import type { TraceInput } from '../adapters/types.ts';
 import type { Store } from '../storage/store.ts';
@@ -29,74 +28,44 @@ import { adapterInstalled } from '../adapters/installer.ts';
 import { profile as doubaoProfile } from '../adapters/doubao-work/profile.ts';
 
 import type { HistoryRecord } from '../storage/deliveries.ts';
-type Source = { path: string; nativeSessionId: string; cwd: string; startedAt?: string; parentNativeSessionId?: string; doubao?: CompletedDoubaoTurn[]; digests?: Map<string,string> };
-type Scan = { status: 'pending' | 'scanning' | 'ready' | 'failed'; recordCount: number; error?: string; warning?: string; cutoff?: string; signature?: string; sources: Source[]; records: HistoryRecord[] };
+import { historyTime as dshTime } from '../adapters/deepseek-harness/history.ts';
+import { historyTime as piTime } from '../adapters/pi/history.ts';
+import { historyTime as claudeTime } from '../adapters/claude-code/history.ts';
+import { historyTime as kimiTime } from '../adapters/kimi-code/history.ts';
+import { historyTime as workbuddyTime } from '../adapters/workbuddy/normalize.ts';
+
+const historyTimes: Record<string, (raw: Record<string, unknown>) => string | undefined> = {
+    'deepseek-harness': dshTime, 'pi': piTime, 'claude-code': claudeTime, 'kimi-code': kimiTime, 'workbuddy': workbuddyTime,
+};
+
+type Source = { path: string; nativeSessionId: string; cwd: string; startedAt?: string; parentNativeSessionId?: string; doubao?: CompletedDoubaoTurn[]; modifiedAt?: number; latestCompletedAt?: string };
 type HistoricalTurn = { key: string; records: TraceInput[]; completedAt: string; missingCompletionTime?: boolean };
 type SessionTurn = HistoricalTurn & { source?: Source; localId?: string };
 export type SelectedHistoryTurn = { sessionId: string; turnKey: string; completedAt: string; digest: string | [nativeSessionId: string, sourceId: string, hash: string][]; localId?: string; sources?: Source[] };
 
-/** Scanning retains only source identities and record IDs; content enters SQLite only on explicit import. */
+/** Select completed history into a frozen manifest, then import only validated automatic selections. */
 export class HistoryService {
     private closed = false;
     close() { this.closed = true; }
-    private scans = new Map<string, Scan>();
-    private running = new Map<string, Promise<void>>();
     private doubao?: DoubaoHost;
     private kimiIndex?: { revision:string; sessions:Map<string,Source> };
     private store: Store;
     private options: CodexCaptureOptions & { home?: string };
     constructor(store: Store, options: CodexCaptureOptions & { home?: string } = {}) { this.store = store; this.options = options; }
-    status(scopeId: string) {
-        const { sources: _sources, records: _records, ...status } = this.scans.get(scopeId) ?? { status: 'pending' as const, recordCount: 0, sources: [], records: [] };
-        return status;
-    }
-    catalog(scopeId: string): HistoryRecord[] { return this.scans.get(scopeId)?.records ?? []; }
-    refresh(scopeId: string): Promise<void> {
-        if (this.closed) return Promise.resolve();
-        const scope = this.store.memory.get(scopeId);
-        if (!scope?.spaceIds.length) return Promise.resolve();
-        const scan = this.scans.get(scopeId), signature = this.signature(scopeId);
-        if (scan && (scan.status !== 'ready' || scan.signature === signature)) return Promise.resolve();
-        const current: Scan = scan ?? { status: 'ready', recordCount: 0, sources: [], records: [],
-            warning: '仅包含插件已采集会话，可手动扫描本地历史' };
-        this.mergeLocalRecords(scope, current);
-        current.signature = signature;
-        this.scans.set(scopeId, current);
-        return Promise.resolve();
-    }
-    private mergeLocalRecords(scope: MemoryScope, scan: Scan) {
-        const local = this.store.rows(`SELECT coalesce(m.originSessionId,s.nativeSessionId) AS nativeSessionId,t.sourceId FROM traces t JOIN sessions s ON s.id=t.sessionId JOIN turns u ON u.id=t.conversationId LEFT JOIN codex_event_meta m ON m.traceId=t.id
-WHERE s.objectId=? AND (s.agentType<>'doubao-work' OR s.cwd=?) AND COALESCE(json_extract(t.raw,'$.type'),'') NOT IN ('memos-bind-operation','memos-skill-read') AND u.completedAt IS NOT NULL AND NOT EXISTS(SELECT 1 FROM codex_rounds r WHERE r.conversationId=u.id AND r.captureStatus!='complete')`, scope.id, scope.root)
-            .map(row => ({ nativeSessionId: String(row.nativeSessionId), sourceId: String(row.sourceId) }));
-        const remaining = scan.records.filter(record => !this.store.isExpiredSource(scope.agentType,record.nativeSessionId,record.sourceId));
-        scan.records = [...new Map([...remaining,...local].map(record => [record.sourceId.startsWith('codex:v2:') ? record.sourceId : JSON.stringify(record), record])).values()];
-        scan.recordCount = scan.records.length;
-    }
-    private signature(scopeId: string) {
-        return JSON.stringify(this.store.row(`SELECT count(DISTINCT u.id) n,count(t.id) traceCount,max(u.completedAt) completed,max(t.id) trace
-FROM sessions s JOIN turns u ON u.sessionId=s.id LEFT JOIN traces t ON t.conversationId=u.id WHERE s.objectId=? AND u.completedAt IS NOT NULL`, scopeId));
-    }
-    scan(scopeId: string): Promise<void> {
-        const running = this.running.get(scopeId);
-        if (running) return running;
-        const work = this.scanSources(scopeId).finally(() => this.running.delete(scopeId));
-        this.running.set(scopeId, work);
-        return work;
-    }
     private active(scopeId: string, expected?: MemoryScope): MemoryScope {
         if (this.closed) throw new Error('历史扫描已停止');
         const scope = this.store.memory.get(scopeId);
         if (!scope?.spaceIds.length) throw new Error('项目尚未绑定 Space');
         if (!this.store.memory.configured(scope.agentType)) throw new Error('Agent 接入已断开');
         if (scope.agentType === 'doubao-work' && (!scope.enabledAt || !this.store.matchesConnection(scope.connectionId))) throw new Error('豆包工作项目绑定已失效');
-        if (expected && (scope.enabledAt !== expected.enabledAt || scope.root !== expected.root)) throw new Error('项目绑定已变化，请重新扫描历史');
+        if (expected && (scope.enabledAt !== expected.enabledAt || scope.root !== expected.root)) throw new Error('项目绑定已变化，历史读取已停止');
         return scope;
     }
     private nativeHistoryAvailable(agentType: string) {
         return ['codex-cli', 'claude-code', 'deepseek-harness', 'pi', 'prime-agent', 'doubao-work', 'opencode-v1', 'opencode-v2', 'kimi-code', 'workbuddy'].includes(agentType);
     }
     /** Read just the native files belonging to one owning session, including Codex subagents. */
-    private async sessionTurns(scope: MemoryScope, sources: Source[], cutoff: string, verifySources: boolean) {
+    private async sessionTurns(scope: MemoryScope, sources: Source[], cutoff: string, verifySources: boolean, selected?: ReadonlySet<string>) {
         const turns = new Map<string, SessionTurn>();
         const snapshots = scope.agentType === 'codex-cli' ? await this.codex({sources, cutoff}, scope) : [];
         if (scope.agentType === 'codex-cli') {
@@ -110,7 +79,7 @@ FROM sessions s JOIN turns u ON u.sessionId=s.id LEFT JOIN traces t ON t.convers
             }
         } else for (const source of sources) {
             if (verifySources && !await this.sameSource(scope, source)) continue;
-            for (const turn of await this.turns(scope, source, cutoff)) turns.set(turn.key, {...turn, source});
+            for await (const turn of this.turns(scope, source, cutoff)) if(!selected || selected.has(turn.key)) turns.set(turn.key, {...turn, source});
         }
         this.active(scope.id, scope);
         return {turns,snapshots};
@@ -154,21 +123,22 @@ FROM sessions s JOIN turns u ON u.sessionId=s.id LEFT JOIN traces t ON t.convers
     private storedTurn(scope: MemoryScope, sessionId: string, id: string): SessionTurn | undefined {
         const row = this.store.row(`SELECT u.nativeKey,u.completedAt,r.captureStatus FROM turns u JOIN sessions s ON s.id=u.sessionId
             LEFT JOIN codex_rounds r ON r.conversationId=u.id WHERE u.id=? AND s.objectId=? AND s.nativeSessionId=?
-            AND (s.agentType<>'doubao-work' OR s.cwd=?) AND u.completedAt IS NOT NULL`, id, scope.id, sessionId, scope.root);
+            AND (s.cwd=? OR s.parentNativeSessionId IS NOT NULL) AND u.completedAt IS NOT NULL`, id, scope.id, sessionId, scope.root);
         if (!row || row.captureStatus && row.captureStatus !== 'complete') return;
         const records = row.captureStatus
             ? this.store.codex.orderedRoundRecords(id).map(record => ({...record,sourceId:'codex:v2:'+record.sourceId}))
             : orderCursorTraces(this.store.rows('SELECT * FROM traces WHERE conversationId=? ORDER BY id',id)
-                .map(record => ({...record, sourceId:String(record.sourceId), raw:JSON.parse(String(record.raw)),message:JSON.parse(String(record.message))})));
+                .map(record => ({...record, sourceId:String(record.sourceId), ...readTrace(record)})));
         return {key:String(row.nativeKey), completedAt:String(row.completedAt), localId:id, records:records as TraceInput[]};
     }
-    private evidence(agentType: string, sessionId: string, turn: SessionTurn, cutoff: string, localManifest = false) {
+    private evidence(agentType: string, sessionId: string, turn: SessionTurn, cutoff: string, includeExpired = false) {
         const records: HistoryRecord[] = [];
         const digest = createHash('sha256'), seen = new Set<string>();
         let invalid = !!turn.missingCompletionTime || !Number.isFinite(Date.parse(turn.completedAt));
         // Without a native file, individual fingerprints let a frozen manifest validate surviving
-        // records after retention removes one message. Only local turns with expirable rows need them.
-        const local = turn.localId && (localManifest || turn.records.some(record => object(record).isLive === 1))
+        // records after retention removes one message, regardless of how it was collected.
+        const expired = new Map<string,TraceInput>();
+        const local = turn.localId
             ? [] as [string, string, string][] : undefined;
         let first: string | undefined;
         for (const record of turn.records) {
@@ -178,65 +148,65 @@ FROM sessions s JOIN turns u ON u.sessionId=s.id LEFT JOIN traces t ON t.convers
             const nativeSessionId = textField(object(record),'originSessionId') ?? sessionId;
             const encoded = JSON.stringify([record.sourceId,message]);
             digest.update(encoded);
-            if (this.store.isExpiredRecord(agentType, nativeSessionId, record)) continue;
+            if (this.store.isExpiredRecord(agentType, nativeSessionId, record)) {
+                if (!includeExpired || turn.localId) continue;
+                expired.set(record.sourceId,record);
+            }
             local?.push([nativeSessionId,record.sourceId,createHash('sha256').update(encoded).digest('hex')]);
             if (typeof message.chat_time !== 'string' || !Number.isFinite(Date.parse(message.chat_time)) || Date.parse(message.chat_time) > Date.parse(cutoff)) invalid = true;
             else first ??= message.chat_time;
             records.push({nativeSessionId,sourceId:record.sourceId});
         }
-        return {records,digest:digest.digest('hex'),local,invalid,first};
+        return {records,digest:digest.digest('hex'),local,invalid,first,expired};
     }
     async selectTurns(scopeId: string, from: string, cutoff: string, limit: number, assertActive?: () => void): Promise<{turns:SelectedHistoryTurn[]; skipped:number}> {
         assertActive?.();
-        const scope = this.active(scopeId), sources = this.nativeHistoryAvailable(scope.agentType) ? await this.sources(scope) : [];
-        assertActive?.();
-        this.active(scopeId,scope);
-        const byId = new Map(sources.map(source => [source.nativeSessionId,source]));
-        const groups = new Map<string,Source[]>();
-        for (const source of sources) {
-            const seen = new Set<string>();
-            let id = source.nativeSessionId;
-            while (byId.get(id)?.parentNativeSessionId && !seen.has(id)) { seen.add(id); id = byId.get(id)!.parentNativeSessionId!; }
-            const group = groups.get(id) ?? []; group.push(source); groups.set(id, group);
-        }
-        const localSessions = this.store.rows(`SELECT s.id,s.nativeSessionId FROM sessions s WHERE s.objectId=?
-            AND (s.agentType<>'doubao-work' OR s.cwd=?) AND EXISTS (SELECT 1 FROM turns t WHERE t.sessionId=s.id AND t.completedAt IS NOT NULL)`,scopeId,scope.root);
-        const local = new Map(localSessions.map(row => [String(row.nativeSessionId),String(row.id)]));
-        for (const id of local.keys()) if (!groups.has(id)) groups.set(id,[]);
-        type Ranked = SelectedHistoryTurn & {order:number; invalid:boolean};
+        const scope = this.active(scopeId), groups = new Map<string,Source[]>();
+        type Ranked = SelectedHistoryTurn & {order:number};
         let selected: Ranked[] = [];
+        let skipped = 0;
         const starts = new Map<string,string>();
         const recent = (a:Ranked,b:Ranked) => Date.parse(b.completedAt)-Date.parse(a.completedAt) || a.sessionId.localeCompare(b.sessionId) || b.order-a.order;
         const take = (item:Ranked) => {
             selected.push(item);
             if (selected.length >= limit*2) selected = selected.sort(recent).slice(0,limit);
         };
-        for (const [sessionId,group] of groups) {
+        for await (const {sessionId, sources: group, localId, latestCompletedAt} of this.sourceGroups(scope, assertActive)) {
+            groups.set(sessionId,group);
+            // A later copy of this session replaces its previous merged selection.
+            selected = selected.filter(item => item.sessionId !== sessionId);
+            const boundary = selected.length >= limit ? selected.sort(recent)[limit - 1]!.completedAt : undefined;
+            if (latestCompletedAt && (Date.parse(latestCompletedAt) < Date.parse(from) || boundary && Date.parse(latestCompletedAt) < Date.parse(boundary))) continue;
             await new Promise<void>(resolve => setImmediate(resolve));
             assertActive?.();
             this.active(scopeId,scope);
-            const {turns} = await this.sessionTurns(scope,group,cutoff,false);
-            const localId = local.get(sessionId), nativeIds = new Set<string>();
-            const native: {item:Ranked;time:string}[] = [], stored: typeof native = [];
+            const turns = new Set<string>();
+            const nativeTurns = scope.agentType==='codex-cli'
+                ? (await this.sessionTurns(scope,group,cutoff,false)).turns.values() : this.groupTurns(scope,group,cutoff,assertActive);
+            const nativeIds = new Set<string>();
+            const native = new Map<string,{item:Ranked;time:string}>(), stored: typeof native = new Map();
             const sourceStart = group.find(source => source.nativeSessionId === sessionId)?.startedAt;
             let start: string | undefined;
             const excluded = new Set(this.store.rows(`SELECT nativeTurnId FROM create_turn_exclusions WHERE agentType=? AND nativeSessionId=?
                 UNION SELECT nativeTurnId FROM create_contexts WHERE agentType=? AND nativeSessionId=? AND state<>'ready'`,
                 scope.agentType,sessionId,scope.agentType,sessionId).map(row=>row.nativeTurnId));
             const consider = (turn:SessionTurn, list:typeof native) => {
-                const evidence = this.evidence(scope.agentType,sessionId,turn,cutoff);
+                const evidence = this.evidence(scope.agentType,sessionId,turn,cutoff,true);
                 if (!evidence.records.length) return;
                 if (excluded.has(turn.key)) return;
+                if (evidence.invalid) { skipped++; return; }
                 const time = evidence.first ?? turn.completedAt;
                 if (!start || time < start) start = time;
                 if (Date.parse(turn.completedAt) < Date.parse(from) || Date.parse(turn.completedAt) > Date.parse(cutoff)) return;
-                list.push({time,item:{sessionId,turnKey:turn.key,completedAt:turn.completedAt,digest:evidence.local ?? evidence.digest,localId:turn.localId,
-                    invalid:evidence.invalid, order:0}});
+                list.set(turn.key,{time,item:{sessionId,turnKey:turn.key,completedAt:turn.completedAt,digest:evidence.local ?? evidence.digest,localId:turn.localId,
+                    order:0}});
             };
             let index = 0;
-            for (const turn of turns.values()) {
+            for await (const turn of nativeTurns) {
+                turns.add(turn.key);
                 if (++index % 64 === 0) { await new Promise<void>(resolve=>setImmediate(resolve)); assertActive?.(); this.active(scopeId,scope); }
                 if (localId) for (const record of turn.records) nativeIds.add(record.sourceId);
+                native.delete(turn.key);
                 consider(turn,native);
             }
             if (localId) {
@@ -257,19 +227,19 @@ FROM sessions s JOIN turns u ON u.sessionId=s.id LEFT JOIN traces t ON t.convers
             }
             starts.set(sessionId,sourceStart ?? start ?? cutoff);
             let a=0, b=0;
-            while (a<native.length || b<stored.length) {
-                const next = b===stored.length || a<native.length && native[a]!.time<=stored[b]!.time ? native[a++]! : stored[b++]!;
+            const nativeItems=[...native.values()],storedItems=[...stored.values()];
+            while (a<nativeItems.length || b<storedItems.length) {
+                const next = b===storedItems.length || a<nativeItems.length && nativeItems[a]!.time<=storedItems[b]!.time ? nativeItems[a++]! : storedItems[b++]!;
                 next.item.order=a+b; take(next.item);
             }
         }
         selected = selected.sort(recent).slice(0,limit).sort((a,b)=>starts.get(a.sessionId)!.localeCompare(starts.get(b.sessionId)!)
             || a.sessionId.localeCompare(b.sessionId) || a.order-b.order);
         const turns: SelectedHistoryTurn[] = [], keys = new Map<string,Set<string>>();
-        for (const item of selected) if (!item.invalid && !item.localId) {
+        for (const item of selected) if (!item.localId) {
             const set = keys.get(item.sessionId) ?? new Set(); set.add(item.turnKey); keys.set(item.sessionId,set);
         }
-        for (const {order:_order,invalid,...item} of selected) {
-            if (invalid) continue;
+        for (const {order:_order,...item} of selected) {
             const sessionKeys = keys.get(item.sessionId);
             if (sessionKeys) {
                 item.sources = groups.get(item.sessionId)!.map(source=>source.doubao
@@ -278,14 +248,14 @@ FROM sessions s JOIN turns u ON u.sessionId=s.id LEFT JOIN traces t ON t.convers
             }
             turns.push(item);
         }
-        return {turns, skipped:selected.length-turns.length};
+        return {turns, skipped};
     }
     async readSelectedSources(scopeId: string, selected: SelectedHistoryTurn[], cutoff: string) {
         const scope = this.active(scopeId);
         const keys = new Set(selected.filter(item=>!item.localId).map(item=>item.turnKey));
         const sources = selected.find(item=>item.sources)?.sources ?? [];
         let native;
-        try { native = await this.sessionTurns(scope,sources,cutoff,true); }
+        try { native = await this.sessionTurns(scope,sources,cutoff,true,keys); }
         catch (error) {
             if (object(error).code !== 'ENOENT') throw error;
             return {turns:new Map<string,SessionTurn>(),snapshots:[]};
@@ -296,7 +266,7 @@ FROM sessions s JOIN turns u ON u.sessionId=s.id LEFT JOIN traces t ON t.convers
         return native;
     }
     async materializeSelected(scopeId: string, selected: SelectedHistoryTurn[], cutoff: string, assertActive?: () => void,
-        readSources?: () => ReturnType<HistoryService['readSelectedSources']>) {
+        readSources?: () => ReturnType<HistoryService['readSelectedSources']>, includeExpired = false) {
         assertActive?.();
         const records: HistoryRecord[] = [];
         if (!selected.length) return {records,skipped:0};
@@ -316,7 +286,7 @@ FROM sessions s JOIN turns u ON u.sessionId=s.id LEFT JOIN traces t ON t.convers
             if (index % 64 === 0) { await new Promise<void>(resolve=>setImmediate(resolve)); assertActive?.(); this.active(scopeId,scope); }
             const turn = item.localId ? this.storedTurn(scope,sessionId,item.localId) : native.turns.get(item.turnKey);
             if (!turn || turn.key!==item.turnKey || turn.completedAt!==item.completedAt || Date.parse(turn.completedAt)>Date.parse(cutoff)) continue;
-            const evidence = this.evidence(scope.agentType,sessionId,turn,cutoff,Array.isArray(item.digest));
+            const evidence = this.evidence(scope.agentType,sessionId,turn,cutoff,includeExpired);
             if (evidence.invalid || !evidence.records.length) continue;
             if (typeof item.digest === 'string') {
                 if (evidence.digest !== item.digest) continue;
@@ -362,9 +332,23 @@ FROM sessions s JOIN turns u ON u.sessionId=s.id LEFT JOIN traces t ON t.convers
                         this.store.db.exec('ROLLBACK'); skipped++; continue;
                     }
                     this.store.db.exec('COMMIT');
-                    evidence.records = evidence.records.filter(record => allowed.has(JSON.stringify(record)));
+                    evidence.records = evidence.records.filter(record => evidence.expired.has(record.sourceId) || allowed.has(JSON.stringify(record)));
                 }
                 catch (error) { this.store.db.exec('ROLLBACK'); throw error; }
+            }
+            // Only a revalidated native turn may supply expired content. Keep it out of traces and checkpoints.
+            if (evidence.expired.size) {
+                const owner = this.store.row(`SELECT u.id FROM turns u JOIN sessions s ON s.id=u.sessionId
+                    WHERE s.objectId=? AND s.nativeSessionId=? AND u.nativeKey=turn_key(?)`,scopeId,sessionId,turn.key);
+                if (!owner) { skipped++; continue; }
+                for (const record of evidence.records) {
+                    const input = evidence.expired.get(record.sourceId);
+                    if (!input) continue;
+                    const replay = stripImages(normalizeTaskTrace(scope.agentType,input));
+                    if (!replay?.message || !hasTaskContent(replay.message)) continue;
+                    const {message:_duplicate,...raw} = object(replay.raw);
+                    record.replay = {...replay,raw,conversationId:String(owner.id)};
+                }
             }
             if (!turn.localId && scope.agentType === 'codex-cli') {
                 const round = this.store.row(`SELECT r.conversationId FROM codex_rounds r JOIN sessions s ON s.id=r.ownerSessionId
@@ -376,76 +360,20 @@ FROM sessions s JOIN turns u ON u.sessionId=s.id LEFT JOIN traces t ON t.convers
                 const ids = new Set(evidence.records.filter(record=>!this.store.isExpiredSource(scope.agentType,record.nativeSessionId,record.sourceId)).map(record=>record.sourceId));
                 if (ordered.invalid || ordered.records.length!==ids.size || ordered.records.some(record=>!ids.has(record.sourceId))
                     || current.records.some(record=>ids.has(record.sourceId) && record.message?.chat_time !== originals.get(record.sourceId))) { skipped++; continue; }
-                for (const record of ordered.records) records.push(record);
+                if (evidence.expired.size) {
+                    const byId = new Map(evidence.records.map(record=>[record.sourceId,record]));
+                    const merged = this.store.codex.orderedRoundRecords(String(round!.conversationId),turn.records
+                        .filter(input=>byId.has(input.sourceId) && input.message)
+                        .map(input=>({...input,rootTurnId:turn.key,message:input.message!})));
+                    for (const row of merged) records.push(byId.get(String(row.sourceId))!);
+                } else for (const record of ordered.records) records.push(record);
             } else for (const record of evidence.records) records.push(record);
         }
-        return {records:records.filter(record=>!this.store.isExpiredSource(scope.agentType,record.nativeSessionId,record.sourceId)),skipped};
-    }
-    private async scanSources(scopeId: string) {
-        const scan: Scan = { status: 'scanning', recordCount: 0, cutoff: new Date().toISOString(), signature: this.signature(scopeId), sources: [], records: [] };
-        this.scans.set(scopeId, scan);
-        try {
-            const scope = this.active(scopeId);
-            const supported = this.nativeHistoryAvailable(scope.agentType);
-            scan.sources = supported ? await this.sources(scope) : [];
-            if (!supported) scan.warning = '仅包含插件已采集会话，该 Agent 未提供本地历史读取接口';
-            else if (!scan.sources.length) scan.warning = '未发现可读取的本地历史文件，仅包含插件已采集会话';
-            if (scope.agentType === 'codex-cli') {
-                const snapshots = await this.codex(scan, scope);
-                scan.records = snapshots.flatMap(snapshot => snapshot.turns.flatMap(turn => turn.records.filter(record => hasTaskContent(stripImages(record.message))).map(record => ({ nativeSessionId: record.originSessionId || snapshot.nativeSessionId, sourceId: `codex:v2:${JSON.stringify([record.originSessionId || snapshot.nativeSessionId, record.sourceId])}` }))));
-            } else {
-                for (const source of scan.sources) {
-                    const turns = await this.turns(scope, source, scan.cutoff!);
-                    if (source.doubao) source.digests = new Map(turns.map(turn => [turn.key, this.doubaoDigest(turn)]));
-                    source.startedAt = turns.flatMap(turn => turn.records.map(record => record.message?.chat_time)).filter((time): time is string => typeof time === 'string').sort()[0];
-                    for (const turn of turns) scan.records.push(...turn.records.filter(record => record.message && hasTaskContent(stripImages(record.message)) && !this.store.isExpiredRecord(scope.agentType,source.nativeSessionId,record)).map(record => ({ nativeSessionId: source.nativeSessionId, sourceId: record.sourceId })));
-                }
-            }
-            await this.validateSources(scope, scan.sources);
-            this.mergeLocalRecords(scope, scan);
-            scan.signature = this.signature(scopeId);
-            scan.status = 'ready';
-        } catch (error) { scan.status = 'failed'; scan.error = error instanceof Error ? error.message : String(error); }
-    }
-    async materialize(scopeId: string, sessions?: Set<string>): Promise<HistoryRecord[]> {
-        this.store.requireCaptureSpace();
-        const scope = this.active(scopeId), scan = this.scans.get(scopeId);
-        if (scan?.status !== 'ready') throw new Error('历史会话尚未扫描完成');
-        await this.validateSources(scope, scan.sources);
-        const selected = sessions ? { ...scan, sources: scan.sources.filter(source => sessions.has(source.nativeSessionId)) } : scan;
-        const allowed = new Set(scan.records.map(record => JSON.stringify(record)));
-        if (scope.agentType === 'codex-cli') {
-            const snapshots = await this.codex(selected, scope);
-            for (const snapshot of snapshots) {
-                this.store.codex.filterExpired(snapshot);
-                snapshot.sourcePath = `history:${snapshot.sourcePath}`;
-                for (const turn of snapshot.turns) turn.records = turn.records.filter(record => isTraceControl(record) || allowed.has(JSON.stringify({ nativeSessionId: record.originSessionId || snapshot.nativeSessionId, sourceId: `codex:v2:${JSON.stringify([record.originSessionId || snapshot.nativeSessionId, record.sourceId])}` })));
-                snapshot.turns = snapshot.turns.filter(turn => turn.records.some(record => !isTraceControl(record)));
-            }
-            await this.validateSources(scope, scan.sources);
-            this.store.requireCaptureSpace();
-            this.store.codex.apply(snapshots, { historical: true, requireBinding: true });
-        } else {
-            for (const source of selected.sources) {
-                const turns = (await this.turns(scope, source, scan.cutoff!)).filter(turn => turn.records.some(record => allowed.has(JSON.stringify({ nativeSessionId: source.nativeSessionId, sourceId: record.sourceId }))));
-                this.active(scopeId, scope);
-                if (this.store.memory.resolve(scope.agentType, source.cwd)?.id !== scopeId) throw new Error('历史会话项目归属已变化，请重新扫描');
-                if (!turns.length) continue;
-                if (source.doubao) {
-                    await this.validateSources(scope, [source]);
-                    this.store.db.exec('BEGIN');
-                    try {
-                        this.importTurns(scope, source, turns, allowed);
-                        this.store.db.exec('COMMIT');
-                    } catch (error) { this.store.db.exec('ROLLBACK'); throw error; }
-                } else this.importTurns(scope, source, turns, allowed);
-            }
-        }
-        return scan.records.filter(record => (!sessions || sessions.has(record.nativeSessionId)) && allowed.has(JSON.stringify(record)) && !this.store.isExpiredSource(scope.agentType,record.nativeSessionId,record.sourceId));
+        return {records:records.filter(record=>record.replay || !this.store.isExpiredSource(scope.agentType,record.nativeSessionId,record.sourceId)),skipped};
     }
     private importTurns(scope: MemoryScope, source: Source, turns: HistoricalTurn[], allowed: Set<string>) {
         const session = this.store.registerSession({ agentType: scope.agentType, nativeSessionId: source.nativeSessionId, cwd: source.cwd });
-        if (source.doubao && (session.cwd !== scope.root || session.objectId !== scope.id)) throw new Error('豆包工作会话已关联其他项目，请重新扫描');
+        if (source.doubao && (session.cwd !== scope.root || session.objectId !== scope.id)) throw new Error('豆包工作会话已关联其他项目，历史读取已停止');
         let consistent = true;
         for (const item of turns) {
             this.store.requireCaptureSpace();
@@ -473,15 +401,12 @@ FROM sessions s JOIN turns u ON u.sessionId=s.id LEFT JOIN traces t ON t.convers
                 }
                 if (existing[index] && record.message.chat_time !== JSON.parse(String(existing[index]!.message)).chat_time) consistent = false;
                 this.store.db.prepare('INSERT OR IGNORE INTO traces(sessionId,conversationId,sourceId,raw,message,createdAt) VALUES(?,?,?,?,?,?)')
-                    .run(session.id, String(turn.id), this.store.sourceKey(record.sourceId), JSON.stringify(record.raw), JSON.stringify(record.message), new Date().toISOString());
+                    .run(session.id, String(turn.id), this.store.sourceKey(record.sourceId), encodeTraceRaw(record.raw, record.message), JSON.stringify(record.message), new Date().toISOString());
             }
             this.store.db.prepare('UPDATE turns SET completedAt=COALESCE(completedAt,?) WHERE id=?').run(item.completedAt, String(turn.id));
         }
         if (scope.agentType === 'workbuddy') this.store.refreshUnsentBatches(session.id);
         return consistent;
-    }
-    private doubaoDigest(turn: HistoricalTurn) {
-        return createHash('sha256').update(JSON.stringify(turn)).digest('hex');
     }
     private checkStoredDoubao(sessionId: string, turn: HistoricalTurn) {
         const stored = this.store.rows('SELECT t.sourceId,t.message FROM traces t JOIN turns u ON u.id=t.conversationId WHERE t.sessionId=? AND u.nativeKey=turn_key(?)', sessionId, turn.key);
@@ -491,45 +416,54 @@ FROM sessions s JOIN turns u ON u.sessionId=s.id LEFT JOIN traces t ON t.convers
         }));
         if (stored.some(row => rows.get(String(row.sourceId)) !== row.message)
             || turn.records.some(record => this.store.row('SELECT 1 FROM traces t LEFT JOIN turns u ON u.id=t.conversationId WHERE t.sessionId=? AND t.sourceId=source_key(?) AND u.nativeKey IS NOT turn_key(?)', sessionId, record.sourceId, turn.key)))
-            throw new Error('豆包工作历史轨迹与已有本地记录冲突，请重新扫描');
+            throw new Error('豆包工作历史轨迹与已有本地记录冲突');
     }
-    async *materializeSessions(scopeId: string) {
-        const scan = this.scans.get(scopeId);
-        if (scan?.status !== 'ready') throw new Error('历史会话尚未扫描完成');
-        const sources = new Map(scan.sources.map(source => [source.nativeSessionId, source]));
-        const groups = new Map<string, Set<string>>();
-        for (const id of new Set([...scan.records.map(record => record.nativeSessionId), ...sources.keys()])) {
-            let root = id;
-            const seen = new Set<string>();
-            while (sources.get(root)?.parentNativeSessionId && !seen.has(root)) { seen.add(root); root = sources.get(root)!.parentNativeSessionId!; }
-            const group = groups.get(root) ?? new Set<string>(); group.add(id); groups.set(root, group);
+    private async *sourceGroups(scope: MemoryScope, assertActive?: () => void) {
+        const rows = this.store.rows(`SELECT s.id,s.nativeSessionId,t.completedAt AS latestCompletedAt FROM sessions s
+            JOIN turns t ON t.sessionId=s.id WHERE s.objectId=? AND (s.cwd=? OR s.parentNativeSessionId IS NOT NULL)
+            AND t.completedAt IS NOT NULL ORDER BY julianday(t.completedAt) DESC`,scope.id,scope.root);
+        const local = new Map<string,typeof rows[number]>();
+        for(const row of rows)if(!local.has(String(row.nativeSessionId)))local.set(String(row.nativeSessionId),row);
+        const localRows=[...local.values()];
+        const groups = new Map<string,Source[]>();
+        const describe = (sessionId: string, sources: Source[]) => {
+            const row=local.get(sessionId), bounds=sources.map(source=>source.latestCompletedAt);
+            if(row)bounds.push(String(row.latestCompletedAt));
+            const latestCompletedAt=bounds.length && bounds.every(time=>typeof time==='string' && Number.isFinite(Date.parse(time)))
+                ? (bounds as string[]).sort((a,b)=>Date.parse(a)-Date.parse(b)).at(-1) : undefined;
+            return {sessionId,sources,localId:row?String(row.id):undefined,latestCompletedAt};
+        };
+        if(this.nativeHistoryAvailable(scope.agentType)) {
+            const iterator=this.sources(scope)[Symbol.asyncIterator]();
+            try {
+                while(true) {
+                    assertActive?.(); this.active(scope.id,scope);
+                    const next=await iterator.next(); if(next.done)break;
+                    const source=next.value, group=groups.get(source.nativeSessionId)??[];
+                    if(group.some(prior=>prior.path===source.path))continue;
+                    group.push(source);groups.set(source.nativeSessionId,group);
+                    if(scope.agentType!=='codex-cli')yield describe(source.nativeSessionId,group);
+                }
+            } finally {await iterator.return?.(undefined);}
         }
-        const times = new Map<string, string>();
-        for (const [root, ids] of groups) {
-            const values = [...ids].flatMap(id => {
-                const source = sources.get(id);
-                const local = this.store.rows("SELECT json_extract(t.message,'$.chat_time') AS time FROM traces t JOIN sessions s ON s.id=t.sessionId WHERE s.nativeSessionId=? AND s.objectId=?", id, scopeId);
-                return [source?.startedAt, ...local.map(row => row.time)].filter((time): time is string => typeof time === 'string');
-            });
-            times.set(root, values.sort()[0] ?? '');
+        if(scope.agentType==='codex-cli') {
+            const byId=new Map([...groups.values()].flat().map(source=>[source.nativeSessionId,source]));
+            const owners=new Map<string,Source[]>();
+            for(const source of byId.values()) {
+                const seen=new Set<string>();let id=source.nativeSessionId;
+                while(byId.get(id)?.parentNativeSessionId&&!seen.has(id)){seen.add(id);id=byId.get(id)!.parentNativeSessionId!;}
+                const group=owners.get(id)??[];group.push(source);owners.set(id,group);
+            }
+            groups.clear();
+            for(const [id,group] of [...owners].sort((a,b)=>Math.max(...b[1].map(s=>s.modifiedAt??0))-Math.max(...a[1].map(s=>s.modifiedAt??0)))) {
+                groups.set(id,group);yield describe(id,group);
+            }
         }
-        for (const [root, ids] of [...groups].sort(([a], [b]) => times.get(a)!.localeCompare(times.get(b)!) || a.localeCompare(b))) {
-            this.active(scopeId);
-            yield await this.materialize(scopeId, ids);
+        for(const row of localRows) {
+            const id=String(row.nativeSessionId);if(!groups.has(id))yield describe(id,[]);
         }
     }
-    private async validateSources(scope: MemoryScope, sources: Source[]) {
-        this.active(scope.id, scope);
-        if (sources.length || scope.agentType === 'doubao-work') {
-            const current = await this.sources(scope);
-            for (const source of sources) if (!current.some(candidate => candidate.path === source.path && candidate.cwd === source.cwd && candidate.nativeSessionId === source.nativeSessionId
-                && (!source.doubao || source.doubao.every(turn => candidate.doubao?.some(now => now.questionId === turn.questionId
-                    && now.answerId === turn.answerId && now.startedAt === turn.startedAt && now.endedAt === turn.endedAt)))))
-                throw new Error('历史会话项目归属或源身份已变化，请重新扫描');
-        }
-        this.active(scope.id, scope);
-    }
-    private async sources(scope: MemoryScope): Promise<Source[]> {
+    private async *sources(scope: MemoryScope): AsyncGenerator<Source> {
         if (scope.agentType === 'doubao-work') {
             if (!await adapterInstalled(doubaoProfile, {home: this.options.home})) throw new Error('豆包工作接入尚未安装');
             this.active(scope.id, scope);
@@ -548,9 +482,15 @@ FROM sessions s JOIN turns u ON u.sessionId=s.id LEFT JOIN traces t ON t.convers
                 }
                 source.doubao!.push(turn);
             }
-            return [...sessions.values()];
+            yield* [...sessions.values()].map(source=>({...source,modifiedAt:Math.max(...source.doubao!.map(turn=>turn.endedAt)),
+                latestCompletedAt:new Date(Math.max(...source.doubao!.map(turn=>turn.endedAt))).toISOString()}))
+                .sort((a,b)=>b.modifiedAt-a.modifiedAt); return;
         }
-        if (scope.agentType === 'prime-agent') return (await primeSources(this.options.home)).filter(source => source.cwd === scope.root);
+        if (scope.agentType === 'prime-agent') {
+            const sources=(await primeSources(this.options.home)).filter(source=>source.cwd===scope.root);
+            yield* await this.byModification(sources);
+            return;
+        }
         const home = this.options.home ?? homedir();
         const base = (variable: string, fallback: string) => this.options.home ? join(home, fallback) : process.env[variable] || join(home, fallback);
         if (scope.agentType === 'codex-cli') {
@@ -562,7 +502,10 @@ FROM sessions s JOIN turns u ON u.sessionId=s.id LEFT JOIN traces t ON t.convers
             const selected = new Set(headers.filter(header => header.sourceKind === 'user' && this.store.memory.resolve(scope.agentType, header.cwd)?.id === scope.id).map(header => header.id));
             let prior = -1;
             while (prior !== selected.size) { prior = selected.size; for (const header of headers) if (header.sourceKind === 'subagent' && header.parent && selected.has(header.parent)) selected.add(header.id); }
-            return headers.filter(header => selected.has(header.id)).map(header => ({ path: header.path, nativeSessionId: header.id, cwd: header.cwd, parentNativeSessionId: header.parent }));
+            yield* await this.byModification(headers.filter(header=>selected.has(header.id)).map(header=>({
+                path:header.path,nativeSessionId:header.id,cwd:header.cwd,parentNativeSessionId:header.parent,
+            })));
+            return;
         }
         if (scope.agentType.startsWith('opencode-')) {
             const data = this.options.home ? join(home, '.local/share') : process.env.XDG_DATA_HOME || join(home, '.local/share');
@@ -570,11 +513,16 @@ FROM sessions s JOIN turns u ON u.sessionId=s.id LEFT JOIN traces t ON t.convers
             let db: DatabaseSync; try { db = new DatabaseSync(path, { readOnly: true }); } catch (error) { if (object(error).code === 'ERR_SQLITE_ERROR' && String(error).includes('unable to open')) return []; throw error; }
             try {
                 const table = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='session_v2'").get() ? 'session_v2' : 'session';
-                return db.prepare(`SELECT id,directory FROM ${table}`).all().filter(row => this.store.memory.resolve(scope.agentType, String(row.directory))?.id === scope.id).map(row => ({ path, nativeSessionId: String(row.id), cwd: String(row.directory) }));
+                for(const row of db.prepare(`SELECT id,directory FROM ${table}`).all())
+                    if(this.store.memory.resolve(scope.agentType,String(row.directory))?.id===scope.id)yield {path,nativeSessionId:String(row.id),cwd:String(row.directory)};
+                return;
             } finally { db.close(); }
         }
-        if (scope.agentType === 'kimi-code') return [...(await this.kimiSources()).values()]
-            .filter(source=>this.store.memory.resolve(scope.agentType,source.cwd)?.id === scope.id);
+        if (scope.agentType === 'kimi-code') {
+            const sources=[...(await this.kimiSources()).values()].filter(source=>this.store.memory.resolve(scope.agentType,source.cwd)?.id===scope.id);
+            yield* await this.byModification(sources);
+            return;
+        }
         const root = scope.agentType === 'deepseek-harness'  ? join(base('DSH_HOME', '.dsh'), 'sessions')
             : scope.agentType === 'pi' ? join(base('PI_CODING_AGENT_DIR', '.pi/agent'), 'sessions')
             : scope.agentType === 'claude-code' ? join(base('CLAUDE_CONFIG_DIR', '.claude'), 'projects')
@@ -586,12 +534,11 @@ FROM sessions s JOIN turns u ON u.sessionId=s.id LEFT JOIN traces t ON t.convers
             paths.sort((a, b) => Number(/\.v(\d+)/.exec(b)?.[1] ?? 0) - Number(/\.v(\d+)/.exec(a)?.[1] ?? 0) || Number(b.endsWith('.zstd')) - Number(a.endsWith('.zstd')));
             paths = [...new Map(paths.reverse().map(path => [dirname(path), path])).values()];
         }
-        const result: Source[] = [];
-        for (const path of paths) {
+        for (const {path,modifiedAt} of await this.byModification(paths.map(path=>({path})))) {
             if (path.endsWith('.meta.json')) {
                 const metadata = object(JSON.parse(await readFile(path, 'utf8'))), cwd = textField(metadata, 'cwd');
                 const nativeSessionId = textField(metadata, 'sessionId', 'session_id', 'id') ?? basename(path, '.meta.json');
-                if (cwd && this.store.memory.resolve(scope.agentType, cwd)?.id === scope.id) result.push({ path: path.replace(/\.meta\.json$/, '.jsonl'), nativeSessionId, cwd: resolve(cwd) });
+                if (cwd && this.store.memory.resolve(scope.agentType, cwd)?.id === scope.id) yield {path:path.replace(/\.meta\.json$/,'.jsonl'),nativeSessionId,cwd:resolve(cwd),modifiedAt};
                 continue;
             }
             const lines = (await this.header(path)).split('\n');
@@ -601,11 +548,11 @@ FROM sessions s JOIN turns u ON u.sessionId=s.id LEFT JOIN traces t ON t.convers
                 const cwd = textField(row, 'cwd');
                 if (!cwd) continue;
                 const nativeSessionId = textField(row, 'sessionId', 'session_id', 'id');
-                if (nativeSessionId && this.store.memory.resolve(scope.agentType, cwd)?.id === scope.id) result.push({ path, nativeSessionId, cwd: resolve(cwd), startedAt:isoTime(row.timestamp ?? row.createdAt) });
+                if (nativeSessionId && this.store.memory.resolve(scope.agentType, cwd)?.id === scope.id) yield {path,nativeSessionId,cwd:resolve(cwd),startedAt:isoTime(row.timestamp??row.createdAt),modifiedAt};
                 break;
             }
         }
-        return [...new Map(result.map(source => [source.path, source])).values()];
+
     }
     /** The Kimi index is authoritative for cwd. Share a verified revision across sessions and invalidate on replacement. */
     private async kimiSources() {
@@ -634,13 +581,13 @@ FROM sessions s JOIN turns u ON u.sessionId=s.id LEFT JOIN traces t ON t.convers
             return sessions;
         } finally { await file.close(); }
     }
-    private async codex(scan: Pick<Scan, 'sources' | 'cutoff'>, scope: MemoryScope): Promise<CodexSnapshot[]> {
+    private async codex(scan: { sources: Source[]; cutoff: string }, scope: MemoryScope): Promise<CodexSnapshot[]> {
         const snapshots: CodexSnapshot[] = [];
         for (const source of scan.sources) {
             this.active(scope.id, scope);
             const { snapshot } = await readCodexRollout(source.path);
             source.startedAt = snapshot.startedAt ?? snapshot.turns.map(turn => turn.startedAt).filter((time): time is string => typeof time === 'string').sort()[0];
-            if (snapshot.parentNativeSessionId !== source.parentNativeSessionId || snapshot.nativeSessionId !== source.nativeSessionId || snapshot.cwd !== source.cwd) throw new Error('历史会话源身份已变化，请重新扫描');
+            if (snapshot.parentNativeSessionId !== source.parentNativeSessionId || snapshot.nativeSessionId !== source.nativeSessionId || snapshot.cwd !== source.cwd) throw new Error('历史会话源身份已变化，历史读取已停止');
             for (const turn of snapshot.turns) turn.records = filterBindRecords(turn.records);
             snapshots.push(snapshot);
         }
@@ -670,25 +617,22 @@ FROM sessions s JOIN turns u ON u.sessionId=s.id LEFT JOIN traces t ON t.convers
         }
         return snapshots.map(snapshot => ({ ...snapshot, turns: snapshot.turns.filter(turn => complete.has(turn)) })).filter(snapshot => snapshot.turns.length);
     }
-    private async turns(scope: MemoryScope, source: Source, cutoff: string): Promise<HistoricalTurn[]> {
-        const turns = (await this.sourceTurns(scope, source, cutoff)).map(turn => ({ ...turn, records: filterBindRecords(turn.records.map(record => ({ ...record, nativeTurnId: record.nativeTurnId ?? turn.key }))) }));
-        if (source.digests) {
-            if (source.digests.size !== turns.length || turns.some(turn => source.digests!.get(turn.key) !== this.doubaoDigest(turn)))
-                throw new Error('豆包工作历史轨迹已变化，请重新扫描');
-        }
-        return turns;
+    private async *groupTurns(scope: MemoryScope, sources: Source[], cutoff: string, assertActive?: () => void) {
+        for(const source of sources)yield* this.turns(scope,source,cutoff,assertActive);
     }
-    private async sourceTurns(scope: MemoryScope, source: Source, cutoff: string): Promise<HistoricalTurn[]> {
+    private async *turns(scope: MemoryScope, source: Source, cutoff: string, assertActive?: () => void): AsyncGenerator<HistoricalTurn> {
+        for await(const turn of this.sourceTurns(scope,source,cutoff,assertActive))yield {...turn,records:filterBindRecords(turn.records.map(record=>({...record,nativeTurnId:record.nativeTurnId??turn.key})))};
+    }
+    private async *sourceTurns(scope: MemoryScope, source: Source, cutoff: string, assertActive?: () => void): AsyncGenerator<HistoricalTurn> {
         this.active(scope.id, scope);
         if (source.doubao) {
-            const turns: HistoricalTurn[] = [];
             for (const turn of source.doubao) {
-                if (turn.endedAt > Date.parse(cutoff) || source.digests && !source.digests.has(turn.questionId)) continue;
+                if (turn.endedAt > Date.parse(cutoff)) continue;
                 this.active(scope.id, scope);
                 const records = await readDoubaoTurn(turn, this.options.home);
-                if (records?.length) turns.push({key:turn.questionId, records, completedAt:new Date(turn.endedAt).toISOString()});
+                if (records?.length) yield {key:turn.questionId,records,completedAt:new Date(turn.endedAt).toISOString()};
             }
-            return turns;
+            return;
         }
         if (scope.agentType === 'prime-agent') {
             const before = await stat(source.path);
@@ -697,48 +641,54 @@ FROM sessions s JOIN turns u ON u.sessionId=s.id LEFT JOIN traces t ON t.convers
             if (snapshot.partial || !primeIdle(snapshot, await primeStatus(this.options.home))) return [];
             const after = await stat(source.path);
             if (before.dev !== after.dev || before.ino !== after.ino || before.size !== after.size || before.mtimeMs !== after.mtimeMs)
-                throw new Error('Prime 历史会话读取期间发生变化，请重新扫描');
-            return snapshot.turns.filter((turn): turn is HistoricalTurn => !!turn.completedAt && turn.completedAt <= cutoff
+                throw new Error('Prime 历史会话读取期间发生变化，历史读取已停止');
+            yield* snapshot.turns.filter((turn): turn is HistoricalTurn => !!turn.completedAt && turn.completedAt <= cutoff
                 && turn.records.every(record => typeof record.message?.chat_time === 'string' && record.message.chat_time <= cutoff));
+            return;
         }
-        if (scope.agentType.startsWith('opencode-')) return this.openCodeTurns(scope, source, cutoff);
-        const rows = ['claude-code', 'kimi-code', 'workbuddy'].includes(scope.agentType) ? await readTranscript(source.path, `${scope.agentType}:${source.nativeSessionId}`)
-            : (await this.content(source.path)).split('\n').filter(Boolean).flatMap((line, index) => {
-                try { const raw = sourceRow(object(JSON.parse(line))); return [{ raw, sourceId: scope.agentType === 'pi' ? `entry:${raw.id}` : `event:${raw.seq ?? index}` }]; }
-                catch { return []; }
-            });
-        const turns: HistoricalTurn[] = [];
+        if (scope.agentType.startsWith('opencode-')) {yield* this.openCodeTurns(scope,source,cutoff);return;}
+        const rows = ['claude-code','kimi-code','workbuddy'].includes(scope.agentType)
+            ? transcriptRows(transcriptLines(source.path),`${scope.agentType}:${source.nativeSessionId}`)
+            : this.nativeRows(scope.agentType,source.path);
         let records: TraceInput[] = [], key = '', completedAt: string | undefined, missingCompletionTime = false;
-        const finish = () => { if (records.length && completedAt) turns.push({ key, records, completedAt, ...(missingCompletionTime ? {missingCompletionTime} : {}) }); missingCompletionTime = false; records = []; key = ''; completedAt = undefined; };
-        for (const input of rows) {
-            const raw = object(input.raw), record = normalizeTaskTrace(scope.agentType, input);
-            const time = typeof record?.message?.chat_time === 'string' ? record.message.chat_time : isoTime(raw.timestamp ?? object(raw.data).timestamp);
+        const finish = (): HistoricalTurn | undefined => {
+            const turn = records.length && completedAt ? {key,records,completedAt,...(missingCompletionTime?{missingCompletionTime}:{})} : undefined;
+            missingCompletionTime=false;records=[];key='';completedAt=undefined;return turn;
+        };
+        let rowCount=0;
+        for await (const input of rows) {
+            if(++rowCount%64===0) {await new Promise<void>(resolve=>setImmediate(resolve));assertActive?.();this.active(scope.id,scope);}
+            const raw=object(input.raw),record=normalizeTaskTrace(scope.agentType,input);
+            const time=historyTimes[scope.agentType]?.(raw);
+            if(record?.message) {
+                const {chat_time:_inferred,...body}=record.message;
+                record.message={...body,...(time?{chat_time:time}:{})};
+                record.raw={...object(record.raw),message:record.message};
+            }
             if (time && time > cutoff) continue;
-            if (record?.message?.role === 'user') { finish(); key = record.nativeTurnId ?? textField(object(raw.data), 'id') ?? textField(raw, 'uuid', 'id') ?? record.sourceId; }
+            if (record?.message?.role === 'user') { const turn=finish();if(turn)yield turn; key = record.nativeTurnId ?? textField(object(raw.data), 'id') ?? textField(raw, 'uuid', 'id') ?? record.sourceId; }
             if (record && key) { records.push(record); completedAt = undefined; }
             if (['function_call', 'function_call_result', 'tool.call.started', 'tool.result'].includes(String(raw.type))) completedAt = undefined;
             const stop = object(raw.message).stop_reason ?? object(raw.message).stopReason;
             if (['turn/end', 'turn.end', 'turn.completed', 'turn.finished'].includes(String(raw.type)) || ['end_turn', 'stop', 'error', 'aborted'].includes(String(stop)) || scope.agentType === 'workbuddy' && record?.message?.role === 'assistant' && raw.status === 'completed') { completedAt = time ?? cutoff; missingCompletionTime = !time; }
         }
-        finish();
-        return turns.map(turn => ({ ...turn, records: turn.records.map(record => ({ ...record, nativeTurnId: record.nativeTurnId ?? turn.key })) }));
+        const turn=finish();if(turn)yield turn;
     }
-    private openCodeTurns(scope: MemoryScope, source: Source, cutoff: string): HistoricalTurn[] {
+    private *openCodeTurns(scope: MemoryScope, source: Source, cutoff: string): Generator<HistoricalTurn> {
         const db = new DatabaseSync(source.path, { readOnly: true });
         try {
             const tables = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(row => String(row.name)));
             const table = tables.has('message') ? 'message' : tables.has('message_v2') ? 'message_v2' : tables.has('session_message') ? 'session_message' : undefined;
             if (!table) throw new Error('OpenCode 本地数据库尚无可读取的消息表');
-            const turns: HistoricalTurn[] = [];
             let records: TraceInput[] = [], key = '', completedAt: string | undefined;
-            const finish = () => { if (key && records.length && completedAt) turns.push({ key, records, completedAt }); records = []; completedAt = undefined; };
-            for (const row of db.prepare(`SELECT * FROM ${table} WHERE session_id=? ORDER BY time_created,id`).all(source.nativeSessionId)) {
+            const finish = () => {const turn=key&&records.length&&completedAt?{key,records,completedAt}:undefined;records=[];completedAt=undefined;return turn;};
+            for (const row of db.prepare(`SELECT * FROM ${table} WHERE session_id=? ORDER BY time_created,id`).iterate(source.nativeSessionId)) {
                 const info: Record<string, unknown> = { ...object(JSON.parse(String(row.data))), id: String(row.id), sessionID: source.nativeSessionId };
                 const role = textField(info, 'role') ?? String(row.type ?? '');
                 if (!['user', 'assistant'].includes(role)) continue;
-                const time = isoTime(object(info.time).created ?? row.time_created);
+                const time = historyMessageTime(info) ?? isoTime(row.time_created);
                 if (time && time > cutoff) continue;
-                if (role === 'user') { finish(); key = String(row.id); }
+                if (role === 'user') {const turn=finish();if(turn)yield turn;key=String(row.id);}
                 if (!key) continue;
                 const partTable = tables.has('part') ? 'part' : tables.has('part_v2') ? 'part_v2' : undefined;
                 const parts = partTable ? db.prepare(`SELECT * FROM ${partTable} WHERE message_id=? ORDER BY time_created,id`).all(row.id!).map(part => ({ ...object(JSON.parse(String(part.data))), id: String(part.id), messageID: String(row.id), sessionID: source.nativeSessionId })) : info.content ?? info.parts ?? info.text ?? '';
@@ -752,32 +702,40 @@ FROM sessions s JOIN turns u ON u.sessionId=s.id LEFT JOIN traces t ON t.convers
                 else records.push(...captureRecords({...sourceRow(info),role,chat_time:time},
                     typeof parts === 'string' || Array.isArray(parts) ? parts : [],key));
                 completedAt = undefined;
-                const completion = isoTime(object(info.time).completed);
+                const completion = historyCompletionTime(info);
                 if (role === 'assistant' && completion && completion <= cutoff && info.finish !== 'tool-calls') completedAt = completion;
             }
-            finish(); return turns;
+            const turn=finish();if(turn)yield turn;
         } finally { db.close(); }
     }
-    private async header(path: string): Promise<string> {
-        const file = createReadStream(path, { highWaterMark: 16384 });
-        const stream = path.endsWith('.zstd') ? file.pipe(createZstdDecompress()) : file;
-        file.on('error', error => stream.destroy(error));
-        let buffer = '', header = '';
-        try {
-            for await (const bytes of stream) {
-                buffer += Buffer.from(bytes).toString('utf8');
-                let end: number;
-                while ((end = buffer.indexOf('\n')) >= 0) {
-                    const line = buffer.slice(0, end); buffer = buffer.slice(end + 1); header += line + '\n';
-                    try { if (textField(object(JSON.parse(line)), 'cwd')) return header; } catch { /* Header may precede a concurrently appended row. */ }
-                    if (header.length > 65536) return header;
-                }
-                if (buffer.length > 4 * 1024 * 1024) throw new Error('历史会话头部过大');
-            }
-            return header;
-        } finally { file.destroy(); stream.destroy(); }
+    private async *nativeRows(agentType: string, path: string): AsyncGenerator<TraceInput> {
+        let index=0;
+        for await(const line of transcriptLines(path)) {
+            if(!line)continue;
+            const ordinal=index++;
+            try {
+                const raw=sourceRow(object(JSON.parse(line)));
+                yield {raw,sourceId:agentType==='pi'?`entry:${raw.id}`:`event:${raw.seq??ordinal}`};
+            } catch { /* An incomplete source row cannot become a task message. */ }
+        }
     }
-    private async content(path: string) { const bytes = await readFile(path); return (path.endsWith('.zstd') ? zstdDecompressSync(bytes) : bytes).toString('utf8'); }
+    private async header(path: string): Promise<string> {
+        let header='';
+        for await(const line of transcriptLines(path)) {
+            header+=line+'\n';
+            try {if(textField(object(JSON.parse(line)),'cwd'))return header;} catch {}
+            if(header.length>65536)return header;
+        }
+        return header;
+    }
+    private async byModification<T extends {path:string}>(sources: T[]) {
+        const files: (T & {modifiedAt:number})[] = [];
+        for(const source of sources) {
+            try {files.push({...source,modifiedAt:(await stat(source.path)).mtimeMs});}
+            catch(error){if(object(error).code!=='ENOENT')throw error;}
+        }
+        return files.sort((a,b)=>b.modifiedAt-a.modifiedAt||a.path.localeCompare(b.path));
+    }
     private async files(root: string, depth: number): Promise<string[]> {
         let entries; try { entries = await readdir(root, { withFileTypes: true }); } catch (error) { if (object(error).code === 'ENOENT') return []; throw error; }
         const result: string[] = [];

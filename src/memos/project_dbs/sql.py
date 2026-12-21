@@ -468,13 +468,14 @@ VALUES (%s, %s, %s, %s, %s, (
        AND j.stage <> {int(AddStage.EPISODE_OPEN)}
        AND e.message_seq_end < %s AND %s
      ORDER BY e.message_seq_end DESC LIMIT 1
-), %s, %s, %s)"""
+), %s, %s, %s)
+RETURNING previous_episode_id"""
 
 
-OPEN_JOB = f"""INSERT INTO add_jobs (episode_id, space_id, conversation_key, user_id, task_ids,
+OPEN_JOB = f"""INSERT INTO add_jobs (episode_id, previous_episode_id, space_id, conversation_key, user_id, task_ids,
                       stage, accept_time, close_due_time, organize_result,
                       update_time)
-VALUES (%s, %s, %s, %s, %s, {int(AddStage.EPISODE_OPEN)}, %s, %s, %s, %s)"""
+VALUES (%s, %s, %s, %s, %s, %s, {int(AddStage.EPISODE_OPEN)}, %s, %s, %s, %s)"""
 
 
 EXTEND_EPISODE = """UPDATE episodes SET message_seq_end = %s,
@@ -985,31 +986,6 @@ DROP_UNFILED_ENTRIES = f"""DELETE FROM project_entries e {_UNFILED_ENTRIES}
   AND e.extra->>'decision_mode' IS DISTINCT FROM 'all'"""
 
 
-LOCK_STAGED_DECISIONS = """SELECT id, content, extra, version,
-       extra->'sources'->0->>'episode_id' AS episode_id
-FROM project_entries
-WHERE space_id = %s AND entry_type = 'decision' AND status = 0 AND topic_ids = '{}'
-  AND extra->>'decision_mode' IS DISTINCT FROM 'all'
-  AND extra->'sources'->0->>'episode_id' = ANY(%s)
-ORDER BY id FOR UPDATE"""
-
-
-ALIAS_UNCHANGED_DECISION = """UPDATE project_entries SET
-    extra = jsonb_set(extra, '{merged_decision_ids}',
-        COALESCE(extra->'merged_decision_ids', '[]'::jsonb) || %s::jsonb),
-    version = version + 1, update_time = clock_timestamp()
-WHERE id = %s AND space_id = %s AND entry_type = 'decision'
-  AND status = 0 AND cardinality(topic_ids) > 0"""
-
-
-BIND_STAGED_DECISIONS = """WITH filed AS (
-    UPDATE project_entries e SET topic_ids = ARRAY[d.topic_id]
-    FROM unnest(%s::text[], %s::text[]) AS d(id, topic_id)
-    WHERE e.id = d.id AND e.space_id = %s RETURNING e.id
-)
-DELETE FROM project_entries WHERE parent_decision_id IN (SELECT id FROM filed)"""
-
-
 _DROP_DRAFTS = ", drafts = '[]'::JSONB"
 
 
@@ -1180,11 +1156,6 @@ def recalled_topics(schema: str) -> str:
     WHERE id = ANY(%s::text[])"""
 
 
-def retry_decisions(schema: str) -> str:
-    return f"""SELECT id, topic_ids FROM {schema}.project_entries
-    WHERE space_id=%s AND entry_type='decision' AND status=0 AND id=ANY(%s::text[])"""
-
-
 def retry_experiences(schema: str) -> str:
     return f"""SELECT id, topic_ids FROM {schema}.project_entries
     WHERE space_id = %s AND entry_type = 'experience'
@@ -1203,10 +1174,12 @@ FROM project_entries WHERE space_id=%s AND entry_type='decision'
 
 EXISTING_ENTRY_IDS = "SELECT id FROM project_entries WHERE space_id=%s AND id=ANY(%s::text[])"
 
-# Joined statement IDs have no entry of their own. Resolve them even after a replacement.
-JOINED_DECISION_IDS = """SELECT id, extra->'joined_drafts' AS joined
+# Include rows staged under the former per-Topic ID scheme during a rolling upgrade.
+REPLAYED_DECISION_IDS = """SELECT id, extra->'joined_drafts' AS joined,
+    extra->'sources'->0->>'episode_id' AS episode_id
 FROM project_entries WHERE space_id=%s AND entry_type='decision'
-AND extra->'joined_drafts' ?| %s::text[]"""
+AND (extra->'joined_drafts' ?| %s::text[] OR id=ANY(%s::text[]))"""
+
 
 APPEND_DECISION_CONFIRMATIONS = """UPDATE project_entries SET
 user_ids=%s, topic_ids=%s, extra=extra || %s::jsonb, version=version+1,
@@ -2233,9 +2206,7 @@ def claim_job(schema: str, stage: AddStage, *, limit_inflight: bool) -> str:
                 '{counter}',COALESCE((j.organize_result->>'{counter}')::int,0)+1)
             END,"""
     if stage != AddStage.EXTRACT:
-        # The previous Episode is the one episodes.previous_episode_id names.
-        gate = f"""JOIN {schema}.episodes e ON e.id = j.episode_id
-            LEFT JOIN {schema}.add_jobs p ON p.episode_id = e.previous_episode_id
+        gate = f"""LEFT JOIN {schema}.add_jobs p ON p.episode_id = j.previous_episode_id
             WHERE (p.episode_id IS NULL
                    OR (p.stage <> {int(AddStage.FAILED)} AND p.stage > {int(stage)})
                    OR (p.stage = {int(AddStage.FAILED)}
@@ -2309,9 +2280,16 @@ def expire_job(schema: str, stage: AddStage) -> str:
         WHERE episode_id=%s AND stage={int(stage)} AND lease_token=%s"""
 
 
-def advance_job(schema: str) -> str:
-    return f"""UPDATE {schema}.add_jobs
-    SET stage = %s, user_id = %s, task_ids = %s, drafts = %s,
+def advance_job(schema: str, stage: AddStage) -> str:
+    # A split may have moved our predecessor to its last segment. All new
+    # segments skip S1, so refresh once here, before S3/S4 need the exact tail.
+    refresh = ""
+    if stage == AddStage.SEGMENT:
+        refresh = f"""previous_episode_id = (
+            SELECT e.previous_episode_id FROM {schema}.episodes e WHERE e.id = j.episode_id
+        ), """
+    return f"""UPDATE {schema}.add_jobs j
+    SET {refresh}stage = %s, user_id = %s, task_ids = %s, drafts = %s,
         organize_result = %s, topic_ids = %s, attempt = 0, error = NULL,
         failed_stage = NULL, lease_token = NULL, lease_until = NULL,
         next_retry_time = NULL, update_time = now()
@@ -2394,7 +2372,7 @@ def insert_episodes(schema: str) -> str:
 def insert_split_jobs(schema: str) -> str:
     return f"""INSERT INTO {schema}.add_jobs (stage, user_id, task_ids,
             drafts, organize_result, topic_ids, episode_id, space_id,
-            conversation_key, accept_time, stage_events)
+            conversation_key, accept_time, stage_events, previous_episode_id)
         VALUES %s"""
 
 

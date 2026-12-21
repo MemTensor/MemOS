@@ -125,16 +125,16 @@ def test_a_group_marked_unsure_falls_back_without_the_llm():
 def test_group_backends_are_selected_by_scope():
     segment = FakeJev({"a": YES})
     merge = FakeJev({"a": NO})
-    hub = ModelHub(llm=_judge_llm(["a"]), jev={"segment": segment, "merge.decision": merge})
+    hub = ModelHub(llm=_judge_llm(["a"]), jev={"segment": segment, "merge.experience": merge})
     assert hub.judge("episode.switch", {}, {"a": {"type": "noul"}})["a"].value == YES
-    assert hub.judge("dec.relevant", {}, {"a": {"type": "noul"}})["a"].value == NO
+    assert hub.judge("exp.relevant", {}, {"a": {"type": "noul"}})["a"].value == NO
     assert segment.calls[0][0] == "episode.switch"
-    assert merge.calls[0][0] == "dec.relevant"
+    assert merge.calls[0][0] == "exp.relevant"
 
 
 @pytest.mark.parametrize(
     "scope",
-    ["dec.relevant", "exp.relevant", "episode.switch", "episode.boundary", "episode.chatter"],
+    ["exp.relevant", "episode.switch", "episode.boundary", "episode.chatter"],
 )
 def test_unconfigured_prefilter_skips_llm(scope):
     llm = _judge_llm(["a"])
@@ -200,7 +200,7 @@ def test_jev_backend_maps_probabilities_and_choices(monkeypatch):
         "怪": {"type": "choice", "criteria": {"a": {}, "b": {}}},
         "坏": {"type": "choice", "criteria": {"a": {}, "b": {}}},
     }
-    out = backend.answer("dec.relevant", {"s": 1}, questions)
+    out = backend.answer("exp.relevant", {"s": 1}, questions)
     assert {k: v.value for k, v in out.items()} == {
         "高": YES,
         "低": NO,
@@ -216,7 +216,7 @@ def test_jev_backend_maps_probabilities_and_choices(monkeypatch):
     assert out["怪"].confidence is None
     [(url, body, headers, timeout)] = recorded
     assert url == "https://jev.invalid/judge"
-    assert body["model"] == "jev-1" and body["scope"] == "dec.relevant"
+    assert body["model"] == "jev-1" and body["scope"] == "exp.relevant"
     assert body["questions"] == questions
     assert headers["Authorization"] == "Bearer k"
     assert timeout == 3.0
@@ -354,7 +354,6 @@ def test_only_optional_jev_scopes_remain():
         "episode.boundary",
         "episode.chatter",
         "episode.assign",
-        "dec.relevant",
         "dec.select",
         "exp.relevant",
     }

@@ -330,26 +330,6 @@ class Topic:
 
 
 @dataclass
-class DecisionDraft:
-    """第一次调用（判定 + 抽取）的一条输出，9 个字段 + 代码从消息元数据补的说话人与时间。"""
-
-    message_id: str
-    quote: str
-    content: str | None
-    category: str = ""
-    change_reason: str | None = None
-    sure: bool = True
-    listed: list[str] = field(default_factory=list)
-    # 代码补
-    user_id: str = ""
-    name: str = ""
-    time: str = ""
-    submitter_ids: list[str] = field(default_factory=list)
-    episode_id: str | None = None
-    message_text: str | None = None  # 引用所在消息的全文：判断是否明确要求修改时读它
-
-
-@dataclass
 class ConflictItem:
     seq: int  # label c{seq} in the decision prompts; storage refers to the item by `id`
     content: str

@@ -1,3 +1,4 @@
+import { readTrace } from '../../storage/trace-content.ts';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { cursorToolEvidence, readKey } from './tool-evidence.ts';
@@ -286,10 +287,10 @@ export class CursorCapture {
         this.store.db.prepare('DELETE FROM traces WHERE id=?').run(Number(hook.id));
       }
       if (turn.user?.chat_time) {
-        this.store.db.prepare(`UPDATE traces SET message=json_set(message,'$.chat_time',?),raw=json_set(raw,'$.message.chat_time',?)
+        this.store.db.prepare(`UPDATE traces SET message=json_set(message,'$.chat_time',?)
           WHERE sessionId=? AND conversationId=? AND batchId IS NULL AND json_extract(message,'$.role')='user'
           AND json_extract(message,'$.chat_time') IS NULL`)
-          .run(turn.user.chat_time, turn.user.chat_time, receipt.sessionId, receipt.conversationId);
+          .run(turn.user.chat_time, receipt.sessionId, receipt.conversationId);
       }
       this.store.capture(receipt.sessionId, records, replacements);
       for (const record of records) this.store.db.prepare("UPDATE traces SET raw=json_set(raw,'$.sourceOrdinal',?,'$.sourcePart',?) WHERE sessionId=? AND conversationId=? AND sourceId=source_key(?)")
@@ -310,7 +311,7 @@ export class CursorCapture {
     const endAt = file.data.lastIndexOf(10);
     if (endAt < boundary.readOffset) return waiting('Cursor 等待原生消息完整落盘');
     const existing = this.store.rows("SELECT sourceId,message,raw FROM traces WHERE sessionId=? AND conversationId=? ORDER BY id", receipt.sessionId, receipt.conversationId)
-      .map(item => ({ sourceId: String(item.sourceId), raw: object(JSON.parse(String(item.raw))), message: JSON.parse(String(item.message)) as Message }));
+      .map(item => ({ sourceId: String(item.sourceId), ...readTrace(item) }));
     const expected = existing.find(record => record.message.role === 'user')?.message;
 
     const completeLines = file.data.subarray(boundary.readOffset, endAt + 1);

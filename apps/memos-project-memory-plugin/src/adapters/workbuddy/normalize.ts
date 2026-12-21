@@ -1,5 +1,5 @@
 import type { Message, TraceInput } from '../types.ts';
-import { asMessage, object, textField } from '../_shared/transcript.ts';
+import { asMessage, isoTime, object, textField } from '../_shared/transcript.ts';
 
 /** WorkBuddy stores execution events outside ordinary role-bearing messages. */
 export function normalizeWorkBuddyRecord(record: TraceInput): TraceInput {
@@ -33,6 +33,10 @@ export function normalizeWorkBuddyRecord(record: TraceInput): TraceInput {
         let content = message.content;
         if (message.role !== 'tool') {
             let unwrapped = false;
+            if (unwrap && Array.isArray(content)) {
+                const split = splitUserContent(content);
+                if (split) { content = split; unwrapped = true; }
+            }
             const clean = (text: string) => {
                 if (!unwrap || unwrapped) return text;
                 const body = userText(text);
@@ -54,7 +58,9 @@ export function normalizeWorkBuddyRecord(record: TraceInput): TraceInput {
         if (sessionId && nativeTurnId) {
             const prefix = `workbuddy:${sessionId}:${nativeTurnId}`;
             const hook = String(raw.hook_event_name ?? '').toLowerCase();
-            if (message.role === 'user' && (object(raw.providerData).startsNewUserRequest === true || hook === 'userpromptsubmit')) sourceId = `${prefix}:user`;
+            if (message.role === 'user' && (hook === 'userpromptsubmit' || object(raw.providerData).startsNewUserRequest === true
+                || raw.type === 'message' && raw.role === 'user' && object(raw.providerData).startsNewUserRequest !== false
+                  && textField(object(raw.providerData), 'conversationRequestId') === nativeTurnId)) sourceId = `${prefix}:user`;
             else if (message.role === 'tool' && typeof message.tool_call_id === 'string') sourceId = `${prefix}:result:${message.tool_call_id}`;
             else if (raw.type === 'function_call' && typeof raw.callId === 'string') sourceId = `${prefix}:call:${raw.callId}`;
             else if (message.role === 'assistant' && ['stop', 'sessionend'].includes(hook)) sourceId = `${prefix}:answer`;
@@ -62,6 +68,26 @@ export function normalizeWorkBuddyRecord(record: TraceInput): TraceInput {
         }
     }
     return { ...record, sourceId, message, nativeTurnId };
+}
+
+/** WorkBuddy may put each reminder and the query in separate input_text blocks. */
+function splitUserContent(blocks: unknown[]): unknown[] | undefined {
+    let index = 0;
+    for (const value of blocks) {
+        const block = object(value);
+        if (block.type !== 'input_text' || typeof block.text !== 'string') return;
+        const text = block.text.trim();
+        if (/^<system-reminder data-role="(?:user-context|current-context|additional-data)">/.test(text)
+            && text.indexOf('</system-reminder>') === text.length - '</system-reminder>'.length) {
+            index++;
+            continue;
+        }
+        if (index && text.startsWith('<user_query>') && text.endsWith('</user_query>')) {
+            const body = text.slice('<user_query>'.length, -'</user_query>'.length);
+            return [{ ...block, text: body }, ...blocks.slice(index + 1)];
+        }
+        return;
+    }
 }
 
 /** Only the complete native prefix is a host envelope; the user query is opaque. */
@@ -87,4 +113,9 @@ function reasoningContent(value: unknown): { type: string; text: string }[] {
         const text = block.thinking ?? block.text;
         return typeof text === 'string' && text.trim() ? [{ type: 'reasoning', text }] : [];
     });
+}
+
+/** Native WorkBuddy records carry the message timestamp outside provider bookkeeping. */
+export function historyTime(raw: Record<string, unknown>): string | undefined {
+    return isoTime(object(raw.message).chat_time) ?? isoTime(object(raw.message).timestamp) ?? isoTime(raw.timestamp);
 }

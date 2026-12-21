@@ -14,15 +14,13 @@ export interface Config {
     authMode: 'none' | 'token' | 'bearer';
     paused: boolean;
     uploadMaxTokens: number;
-    historyUploadConfirmCount: number;
     historyLookback: HistoryLookback;
     historyTurnLimit: number;
 }
-const defaultDomain = 'https://test-memos-playgroud.memtensor.cn/api';
+const defaultDomain = 'https://memos.example.invalid/api';
 const defaultPrefix = '/openmem/v1';
 const defaultBaseUrl = defaultDomain + defaultPrefix;
-export const defaultUploadMaxTokens = 19000;
-export const defaultHistoryUploadConfirmCount = 100;
+export const defaultUploadMaxTokens = 17500;
 // Up to 92 days can fit into three calendar months. Binding time determines the exact cap.
 const historyLimits = { days: 92, months: 3, turns: 50_000 } as const;
 
@@ -62,7 +60,7 @@ function serviceUrl(input: string): string {
         throw new Error('Service URL must use HTTP or HTTPS without embedded credentials, query, or fragment');
     return url.href.replace(/\/+$/, '');
 }
-function unifiedUrl(domain: string, prefix: string): string {
+export function unifiedUrl(domain: string, prefix: string): string {
     const base = serviceUrl(domain);
     if (typeof prefix !== 'string' || prefix && (!prefix.startsWith('/') || prefix.startsWith('//') || /[?#\\]/.test(prefix)))
         throw new Error('MEMOS_API_PREFIX must be a path prefix starting with /');
@@ -85,9 +83,9 @@ export class Configuration {
         this.env = options.env ?? process.env;
         mkdirSync(directory, { recursive: true, mode: 0o700 });
         this.path = join(directory, 'config.json');
-        const saved: SavedConfig & { personalBaseUrl?: string; apiMode?: unknown; cloudProjectId?: unknown; uploadMaxBytes?: unknown } = existsSync(this.path) ? JSON.parse(readFileSync(this.path, 'utf8')) : { userId: 'memos-cli', installationId: randomUUID(), baseUrl: defaultBaseUrl, apiKey: '', paused: false };
+        const saved: SavedConfig & { personalBaseUrl?: string; apiMode?: unknown; cloudProjectId?: unknown; uploadMaxBytes?: unknown; historyUploadConfirmCount?: unknown } = existsSync(this.path) ? JSON.parse(readFileSync(this.path, 'utf8')) : { userId: 'memos-cli', installationId: randomUUID(), baseUrl: defaultBaseUrl, apiKey: '', paused: false };
         const hadSplitAddress = Object.hasOwn(saved, 'personalBaseUrl');
-        if (hadSplitAddress || ['https://test-memos-opensource.memtensor.cn/product', 'https://memos.memtensor.cn/api/openmem/v1'].includes(saved.baseUrl?.replace(/\/+$/, ''))) {
+        if (hadSplitAddress) {
             saved.baseUrl = defaultBaseUrl;
         }
         delete saved.personalBaseUrl;
@@ -95,6 +93,7 @@ export class Configuration {
         delete saved.cloudProjectId;
         // An old byte limit is not a token budget. Use the current environment's default.
         delete saved.uploadMaxBytes;
+        delete saved.historyUploadConfirmCount;
         this.value = saved;
         // Import once. A later explicit key clear must not silently restore an old credential.
         const migrateCloudCli = !this.value.cloudCliImported && !hadSplitAddress;
@@ -106,7 +105,6 @@ export class Configuration {
         this.value.cloudCliImported = true;
         this.value.personalDefaults = { ...legacy.defaults, ...this.value.personalDefaults };
         this.value.uploadMaxTokens ??= defaultUploadMaxTokens;
-        this.value.historyUploadConfirmCount ??= defaultHistoryUploadConfirmCount;
         if (!validLookback(this.value.historyLookback)) this.value.historyLookback = { count: 7, unit: 'days' };
         if (!validTurnLimit(this.value.historyTurnLimit)) this.value.historyTurnLimit = 1_000;
         // Older installations stored only the switch. The start of an existing pause is unknown.
@@ -176,14 +174,11 @@ export class Configuration {
         authMode?: Config['authMode'];
         paused?: boolean;
         uploadMaxTokens?: number;
-        historyUploadConfirmCount?: number;
         historyLookback?: HistoryLookback;
         historyTurnLimit?: number;
     }) {
         if (Object.hasOwn(input, 'uploadMaxBytes')) throw new Error('Upload capacity now uses token counts; use uploadMaxTokens');
         if (Object.hasOwn(input, 'apiMode') || Object.hasOwn(input, 'cloudProjectId')) throw new Error('Algorithm protocol and cloud project ID settings are no longer supported; use the engineering API URL');
-        if (input.historyUploadConfirmCount !== undefined && (!Number.isSafeInteger(input.historyUploadConfirmCount) || input.historyUploadConfirmCount <= 0))
-            throw new Error('History upload confirmation count must be a positive integer');
         if (input.uploadMaxTokens !== undefined && (!Number.isSafeInteger(input.uploadMaxTokens) || input.uploadMaxTokens <= 0))
             throw new Error('The upload token limit must be a positive integer');
         if (input.historyLookback !== undefined && !validLookback(input.historyLookback))
@@ -211,7 +206,6 @@ export class Configuration {
             else next.uploadPauses = [...pauses.slice(0, -1), { start: pauses.at(-1)?.start ?? 0, end: time }];
         }
         if (input.uploadMaxTokens !== undefined) next.uploadMaxTokens = input.uploadMaxTokens;
-        if (input.historyUploadConfirmCount !== undefined) next.historyUploadConfirmCount = input.historyUploadConfirmCount;
         if (input.historyLookback !== undefined) next.historyLookback = { count: input.historyLookback.count, unit: input.historyLookback.unit };
         if (input.historyTurnLimit !== undefined) next.historyTurnLimit = input.historyTurnLimit;
         const effective = this.effective(next);

@@ -83,7 +83,7 @@ test('combined Chinese and English retrieval content keeps its original labels, 
  const content=responseData('search/memory',{
   memory_detail_list:[{content:'中文偏好，keep original',memory_id:'personal-id'}],project_detail_list:groups,
  });
- assert.equal(content.content,'个人记忆\n- [personal memory_id="personal-id"] 中文偏好，keep original\n\n项目记忆\n- [decisions id="project-id"] 项目原文 unchanged\n  来源 conversation_id="source-id"');
+ assert.equal(content.content,'个人记忆\nMemories (1)\n- [personal memory_id="personal-id"] 中文偏好，keep original\n\n项目记忆\nDecisions (1)\n- [decisions id="project-id"] 项目原文 unchanged\n  来源 conversation_id="source-id"');
 });
 
 test('HTTP validation errors return English without changing business status or identity handling',async t=>{

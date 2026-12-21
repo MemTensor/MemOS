@@ -23,6 +23,11 @@ import { profile as p21 } from './deepseek-harness/profile.ts';
 import { profile as doubaoWork } from './doubao-work/profile.ts';
 import { profile as qwenwork } from './qwenwork-cn/profile.ts';
 export const profiles = [p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13, p14, p15, p16, p17, p18, p19, p20, p21, doubaoWork, qwenwork];
+export const defaultAdapterIds = [
+ 'codex-cli', 'deepseek-harness', 'claude-code', 'cursor-cli', 'copilot-cli',
+ 'grok-build', 'workbuddy', 'opencode-v1', 'opencode-v2', 'pi', 'prime-agent',
+ 'doubao-work', 'qwenwork-cn',
+];
 export function getProfile(id: string) {
  const profile=profiles.find(item=>item.id===id);
  if (!profile) throw new Error(`Unknown adapter: ${id}`);

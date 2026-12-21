@@ -6,21 +6,28 @@ import { primePaths, readPrimeSession } from './sessions.ts';
 
 type Request = (path: string, body?: unknown) => Promise<any>;
 
-/** Called from Prime's Python/shell tool, which inherits its durable RLM_SESSION_ID. */
-export async function searchPrimeMemory(query: string, env: NodeJS.ProcessEnv = process.env, request: Request = serviceRequest) {
-  if (!query.trim()) throw new Error('Query must not be empty');
+// Pin the native entry once. The service validates this same session, project and turn.
+export async function activePrimeTurn(env: NodeJS.ProcessEnv) {
   const id = env.RLM_SESSION_ID;
   if (!id || !/^[\w-]+$/.test(id)) throw new Error('Current native Prime session identity is missing; execute from a Prime Agent tool');
   const source = await readPrimeSession(join(primePaths(undefined, env).sessions, id + '.jsonl'));
   const turn = source.turns.find(turn => turn.key === source.currentTurn);
-  if (!turn || turn.completedAt) throw new Error('The current Prime session has no active user turn');
-  const context: EventResult = await request('/api/events', { agentType: 'prime-agent', nativeSessionId: id,
-    cwd: source.cwd, event: 'turn-start', nativeTurnId: turn.key, raw: { primeNative: true } });
+  if (source.partial || !turn?.key.trim() || turn.completedAt || !turn.records[0]?.message?.chat_time)
+    throw new Error('The current Prime session has no active user turn');
+  return { agentType: 'prime-agent', nativeSessionId: id, cwd: source.cwd,
+    event: 'turn-start', nativeTurnId: turn.key, raw: { primeNative: true } } as const;
+}
+
+/** Called from Prime's Python/shell tool, which inherits its durable RLM_SESSION_ID. */
+export async function searchPrimeMemory(query: string, env: NodeJS.ProcessEnv = process.env, request: Request = serviceRequest) {
+  if (!query.trim()) throw new Error('Query must not be empty');
+  const event = await activePrimeTurn(env);
+  const context: EventResult = await request('/api/events', event);
   if (!context.sessionId || !context.conversationId)
     return { ok: false, status: 'UNAVAILABLE', data: null, error: { message: 'Project memory is not active for the current Prime Agent session' } };
   // Native capture has already observed this exact user. Do not reread the
   // source and accidentally substitute a later input while resolving its token.
-  const { context: token } = await request('/api/bind-context', { agentType: 'prime-agent', nativeSessionId: id, nativeTurnId: turn.key });
+  const { context: token } = await request('/api/bind-context', { agentType: event.agentType, nativeSessionId: event.nativeSessionId, nativeTurnId: event.nativeTurnId });
   if (typeof token !== 'string' || !token) return { ok: false, status: 'CONTEXT_MISSING', data: null, error: { message: 'Prime user-turn context is unavailable' } };
   const result = await request('/api/search', { context: token, query });
   return { ...result, overview: context.overview };

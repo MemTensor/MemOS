@@ -4,13 +4,16 @@ import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store, PluginService } from '../helpers/configured-service.ts';
+import { independentCalls } from '../../src/cloud/upload-capacity.ts';
+import { AutomaticHistory } from '../../src/server/automatic-history.ts';
+import { HistoryService } from '../../src/server/history.ts';
 import { Deliveries } from '../../src/storage/deliveries.ts';
 
 // trace-retention
 {
   const local = (year: number, month: number, date: number, hour = 10) => new Date(year, month - 1, date, hour);
 
-  test('expiry uses the strict, clamped calendar anniversary; mixed provenance, receipts and surviving rows stay intact', t => {
+  test('seven days from first insertion for every provenance, independent of chat time and rereads', t => {
       const dir = mkdtempSync(join(tmpdir(), 'pm-retention-')), path = join(dir, 'memory.sqlite');
       let store = new Store(path);
       t.after(() => { store.close(); rmSync(dir, {recursive:true,force:true}); });
@@ -28,20 +31,36 @@ import { Deliveries } from '../../src/storage/deliveries.ts';
       t.mock.timers.setTime(local(2024, 2, 1).getTime());
       assert.equal(capture('later'), 1);
       const deliveries = new Deliveries(store);
-      t.mock.timers.setTime(local(2024, 4, 30).getTime());
+      assert.equal(store.expireLiveTraces(deliveries), 1);
+      assert.equal(capture('history'), 0);
+      t.mock.timers.setTime(local(2024, 2, 7).getTime()-1);
       assert.equal(store.expireLiveTraces(deliveries), 0);
       t.mock.timers.tick(1);
       assert.equal(store.expireLiveTraces(deliveries), 1);
-      assert.deepEqual(store.sessionDetail(session.id,1,10,'turn').traces.map(row=>row.sourceId), ['history','later']);
+      assert.deepEqual(store.sessionDetail(session.id,1,10,'turn').traces.map(row=>row.sourceId), ['later']);
       assert.equal(capture('expired'), 0);
       assert.equal(store.expireLiveTraces(deliveries), 0);
       store.close(); store = new Store(path);
       assert.equal(capture('expired'), 0, 'a replay after restart cannot recreate it');
       assert.equal(store.isExpiredSource('pi','other','expired'), false);
-      assert.equal(store.row('SELECT isLive FROM traces WHERE sourceId=?','history')?.isLive, 0);
+      assert.equal(store.isExpiredSource('pi','s','history'), true);
       assert.deepEqual(store.binding(scopeId)?.spaceIds, ['space']);
       assert.deepEqual(store.rows('PRAGMA foreign_key_check'), []);
       assert.equal(readdirSync(dir).some(name=>name.includes('.before-')), false);
+  });
+
+  test('legacy orphan rows and recalls age independently of the three-month download digest', t => {
+      const store = new Store(':memory:'), deliveries = new Deliveries(store);
+      t.after(()=>store.close());
+      const old = new Date(Date.now()-8*86400000).toISOString();
+      store.db.prepare("INSERT INTO traces(sourceId,raw,message,createdAt) VALUES('orphan','{}','{}',?)").run(old);
+      store.db.prepare("INSERT INTO recalls(id,kind,content,status,createdAt) VALUES('old','auto','body','ok',?),('new','auto','fresh','ok',?)")
+          .run(old,new Date().toISOString());
+      store.db.prepare("INSERT INTO history_downloads VALUES('pi','s','digest',1,?)").run(old);
+      assert.equal(store.expireLiveTraces(deliveries),1);
+      assert.deepEqual(store.rows('SELECT id FROM recalls').map(row=>row.id),['new']);
+      assert.equal(store.row('SELECT COUNT(*) n FROM history_downloads')?.n,1);
+      assert.equal(store.row('SELECT COUNT(*) n FROM expired_trace_sources')?.n,0);
   });
 
   test('a failed delete rolls back the replay marker, queue changes and trace together', t => {
@@ -89,6 +108,120 @@ import { Deliveries } from '../../src/storage/deliveries.ts';
       return {store,deliveries,scopeId,append,batch,finish};
   }
 
+  test('expired replay keeps fragment receipts per target and removes temporary bodies on unbind or timeout', t => {
+      const {store,deliveries,scopeId,append,finish,batch} = fixture(t);
+      Object.defineProperty(store,'uploadMaxTokens',{value:800});
+      const text = '甲乙'.repeat(900), record = append('long',true,text);
+      finish();
+      const saved = store.row('SELECT conversationId,message FROM traces')!;
+      const replay = {...record,replay:{sourceId:record.sourceId,conversationId:String(saved.conversationId),raw:{},message:JSON.parse(String(saved.message))}};
+      const queue = (space:string) => [...deliveries.sessionHistoryBatches(scopeId,space,'session',[replay],true)].filter(id=>typeof id==='string');
+      const original = queue('A');
+      assert.ok(original.length>2);
+      const prefix = batch(original[0]!)[0]!.content;
+      deliveries.update(deliveries.nextPending()!,{status:'accepted',taskId:'first'});
+      assert.equal(store.expireLiveTraces(deliveries),1);
+      const rest = queue('A');
+      assert.equal(rest.flatMap(id=>batch(id)).map(message=>message.content).join(''),text.slice(prefix.length));
+      assert.deepEqual(queue('A'),[]);
+      store.bind(scopeId,'B','http://fixture');
+      const other = queue('B');
+      assert.equal(other.flatMap(id=>batch(id)).map(message=>message.content).join(''),text);
+      store.unbind(scopeId,'B');
+      assert.ok(other.every(id=>!batch(id).length));
+      for (const id of rest) {
+          const target = store.row('SELECT * FROM batch_deliveries WHERE batchId=?',id)!;
+          deliveries.update(target,{status:'sending',attempts:1});
+          deliveries.update(target,{status:'blocked'});
+      }
+      t.mock.timers.tick(7*86400000);
+      store.expireLiveTraces(deliveries);
+      assert.ok(rest.every(id=>!batch(id).length));
+      assert.deepEqual(queue('A'),[],'unknown receipts are still protected after scrubbing');
+      assert.equal(store.row('SELECT COUNT(*) n FROM traces')?.n,0);
+  });
+
+  test('an accepted subset of independent calls still covers exactly those calls after deletion', t => {
+      const {store,deliveries,scopeId,append,finish,batch} = fixture(t);
+      const record = append('calls',true);
+      const message = {role:'assistant',content:'intro',chat_time:'2026-12-07T00:00:00.000Z',
+          tool_calls:['a','b'].map(id=>({id,function:{name:'run',arguments:'{}'}}))};
+      store.db.prepare('UPDATE traces SET message=?').run(JSON.stringify(message));
+      finish();
+      const replay = {...record,replay:{sourceId:record.sourceId,conversationId:String(store.row('SELECT conversationId FROM traces')!.conversationId),raw:{},message}};
+      const queue = () => [...deliveries.sessionHistoryBatches(scopeId,'A','session',[replay],true)].filter(id=>typeof id==='string');
+      const [id] = queue(), pieces = independentCalls(store.batch(id!)!.messages[0]!);
+      store.db.prepare('UPDATE batches SET messages=? WHERE id=?').run(JSON.stringify(pieces.slice(0,2)),id!);
+      deliveries.update(deliveries.nextPending()!,{status:'accepted',taskId:'partial'});
+      store.expireLiveTraces(deliveries);
+      assert.deepEqual(queue().flatMap(batch),pieces.slice(2));
+  });
+
+  test('cleanup releases failed replay metadata but preserves polling, frozen jobs and uncertain receipts', t => {
+      const {store,deliveries,scopeId,append,finish} = fixture(t);
+      const source = append('old',true);
+      finish();
+      const saved = store.row('SELECT conversationId,message FROM traces')!;
+      const replay = {...source,replay:{sourceId:source.sourceId,conversationId:String(saved.conversationId),raw:{},message:JSON.parse(String(saved.message))}};
+      store.expireLiveTraces(deliveries);
+      const queue = (space:string) => {
+          store.bind(scopeId,space,'http://fixture');
+          const [id] = [...deliveries.sessionHistoryBatches(scopeId,space,'session',[replay],true)].filter(id=>typeof id==='string');
+          return store.row('SELECT * FROM batch_deliveries WHERE batchId=?',id!)!;
+      };
+      const failed=queue('A'), accepted=queue('B'), uncertain=queue('C'), polling=queue('D');
+      deliveries.update(failed,{status:'failed',attempts:1});
+      deliveries.update(accepted,{status:'completed',taskId:'ok'});
+      deliveries.update(polling,{status:'accepted',taskId:'poll'});
+      deliveries.update(uncertain,{status:'sending',attempts:1});
+      deliveries.update(uncertain,{status:'blocked'});
+      const receipts = (id:unknown) => store.row('SELECT COUNT(*) n FROM history_receipts WHERE batchId=?',String(id))!.n;
+      store.pruneMetadata();
+      assert.equal(receipts(failed.batchId),0);
+      assert.equal(receipts(accepted.batchId),1);
+      const history=new HistoryService(store), automatic=new AutomaticHistory(store,history,deliveries,{});
+      store.db.prepare(`INSERT INTO auto_history_jobs(scopeId,spaceId,cutoff,windowStart,turnLimit,phase)
+          SELECT objectId,spaceId,boundAt,?,100,'upload' FROM bindings WHERE objectId=? AND spaceId='B'`).run('2026-12-01',scopeId);
+      store.db.prepare(`INSERT INTO auto_history_jobs(scopeId,spaceId,cutoff,windowStart,turnLimit,phase,batchId)
+          SELECT objectId,spaceId,boundAt,?,100,'failed',? FROM bindings WHERE objectId=? AND spaceId='A'`).run('2026-12-01',String(failed.batchId),scopeId);
+      store.db.exec("INSERT INTO auto_history_sessions SELECT id,1,'[]' FROM auto_history_jobs");
+      t.mock.timers.tick(100*86400000);
+      store.pruneMetadata();
+      assert.equal(store.row('SELECT COUNT(*) n FROM auto_history_sessions')!.n,1);
+      assert.equal(store.batch(String(failed.batchId)),undefined);
+      assert.equal(receipts(accepted.batchId),1);
+      store.db.exec("UPDATE auto_history_jobs SET phase='done'");
+      store.pruneMetadata();
+      assert.equal(receipts(accepted.batchId),0);
+      assert.equal(store.batch(String(accepted.batchId)),undefined);
+      assert.equal(receipts(uncertain.batchId),1);
+      assert.equal(receipts(polling.batchId),1);
+      deliveries.update(polling,{status:'completed'});
+      store.pruneMetadata();
+      assert.equal(receipts(polling.batchId),0);
+      automatic.close(); history.close();
+      assert.equal(store.isExpiredSource('pi','session','old'),true);
+      assert.deepEqual(store.rows('PRAGMA foreign_key_check'),[]);
+  });
+
+  test('early trimming skips protected uploads and does not delete arrivals after its starting snapshot', t=>{
+      const {store,deliveries,append,finish,scopeId} = fixture(t);
+      const saved=append('awaiting'); finish(); deliveries.queueLive();
+      const [id]=[...deliveries.sessionHistoryBatches(scopeId,'A','session',[saved])].filter(id=>typeof id==='string');
+      const maxId=Number(store.row('SELECT MAX(id) n FROM traces')!.n);
+      append('arrived');
+      const trim=()=>store.expireLiveTraces(deliveries,{maxId,limit:100,bytes:1000000});
+      assert.equal(trim(),0);
+      const target=store.row('SELECT * FROM batch_deliveries WHERE batchId=?',id!)!;
+      deliveries.update(target,{status:'sending',attempts:1});
+      assert.equal(trim(),0);
+      deliveries.update(target,{status:'blocked'});
+      assert.equal(trim(),0);
+      deliveries.update(target,{status:'accepted',taskId:'ok'});
+      assert.equal(trim(),1);
+      assert.deepEqual(store.rows('SELECT sourceId FROM traces').map(row=>row.sourceId),['arrived']);
+  });
+
   test('mixed live snapshots scrub expired content before fan-out and keep frozen receipts per Space', t => {
       const {store,deliveries,scopeId,append,batch,finish} = fixture(t);
       store.setSpaceDomains('http://fixture','B',['编程']);
@@ -113,7 +246,17 @@ import { Deliveries } from '../../src/storage/deliveries.ts';
       assert.equal(deliveries.accepted()[0]?.taskId,'cloud-task');
       assert.equal(deliveries.ready(b)?.messages,JSON.stringify(surviving));
       deliveries.update(b,{status:'completed',attempts:1});
-      assert.equal(deliveries.historyPending(scopeId,[first,last]),0);
+      for (const space of ['A', 'B']) assert.deepEqual([...deliveries.sessionHistoryBatches(scopeId,space,'session',[first,last])],[]);
+      const old = {nativeSessionId:'session',sourceId:'expire-after-fan-out',replay:{
+          conversationId:String(store.row("SELECT id FROM turns WHERE nativeKey='turn'")!.id),
+          sourceId:'expire-after-fan-out',raw:{},message:{role:'user',content:'expire-after-fan-out',chat_time:'2026-12-07T00:00:00.000Z'}}};
+      for (const space of ['A','B']) {
+          store.unbind(scopeId,space);
+          store.bind(scopeId,space,'http://fixture');
+          const sent = [...deliveries.sessionHistoryBatches(scopeId,space,'session',[first,old,last],true)]
+              .filter(id=>typeof id==='string').flatMap(batch).map(m=>m.content);
+          assert.deepEqual(sent,space==='A' ? [] : ['expire-after-fan-out']);
+      }
       assert.deepEqual(store.rows('PRAGMA foreign_key_check'),[]);
   });
 
@@ -130,11 +273,10 @@ import { Deliveries } from '../../src/storage/deliveries.ts';
       assert.deepEqual(batch(id).map(message => message.content),['surviving']);
       assert.equal(deliveries.isPending(delivery),false);
       assert.equal(store.row('SELECT acceptanceUnknown FROM batch_deliveries WHERE batchId=?',id)?.acceptanceUnknown,1);
-      assert.throws(steps,/结果未确认/);
+      assert.throws(steps,/结果待核对/);
       deliveries.update(delivery,{status:'accepted',taskId:'late-receipt'});
       assert.deepEqual(steps(),[]);
       assert.equal(deliveries.accepted()[0]?.taskId,'late-receipt');
-      assert.equal(deliveries.historyPending(scopeId,[expired,kept]),0);
   });
 
   test('confirmed rejection of a mixed batch can only requeue surviving messages in a new batch', t => {
@@ -211,3 +353,35 @@ import { Deliveries } from '../../src/storage/deliveries.ts';
       assert.equal(service.store.row('SELECT count(*) AS n FROM auto_history_jobs')!.n, 0);
   });
 }
+
+test('capacity pruning stops at reusable headroom and protects referenced aliases and replay markers',async t=>{
+    const dir=mkdtempSync(join(tmpdir(),'pm-auto-trim-'));
+    const service=new PluginService(dir,{home:dir,codexRoots:[]});
+    t.after(async()=>{await service.stop();rmSync(dir,{recursive:true,force:true});});
+    const {store}=service, gib=1024**3;
+    store.bindProject('test',dir,'A','http://fixture','pi');
+    const s=store.registerSession({agentType:'pi',nativeSessionId:'pressure',cwd:dir});
+    const insert=store.db.prepare('INSERT INTO traces(sessionId,conversationId,sourceId,raw,message,createdAt) VALUES(?,?,?,?,?,?)');
+    const turn=store.startTurn(s.id,'turn',false);
+    const key=(i:number)=>'long-source-'.repeat(10)+i;
+    const time=new Date(Date.now()-3600000).toISOString();
+    for (let i=0;i<202;i++) insert.run(s.id,turn.id,store.sourceKey(key(i)),'{}',JSON.stringify({role:'user',content:'body',chat_time:time}),time);
+    store.db.prepare('UPDATE turns SET completedAt=? WHERE id=?').run(time,turn.id);
+    const count=()=>Number(store.row('SELECT COUNT(*) n FROM traces')!.n);
+    let threshold=false;
+    t.mock.method(store,'captureCapacity',()=>({status:'ok',bytes:2*gib,availableBytes:4*gib,
+        usedBytes:threshold ? Math.round(gib*count()/101) : 2*gib-1}));
+    const prune=()=> (service as any).pruneTraces();
+    await prune();
+    assert.equal(count(),202);
+    threshold=true;
+    await prune();
+    assert.equal(count(),101);
+    assert.ok(store.isExpiredSource('pi','pressure',key(100)));
+    assert.equal(store.isExpiredSource('pi','pressure',key(101)),false);
+    assert.equal(store.row("SELECT COUNT(*) n FROM internal_id_values WHERE kind='source'")!.n,101);
+    assert.equal(store.row('SELECT sourceId FROM traces ORDER BY id LIMIT 1')!.sourceId,key(101));
+    await prune();
+    assert.equal(count(),101);
+    assert.deepEqual(store.rows('PRAGMA foreign_key_check'),[]);
+});

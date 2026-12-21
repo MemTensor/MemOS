@@ -42,7 +42,7 @@ import { once } from 'node:events';
       writeFileSync(join(home, '.memos', 'config.yaml'), `platform:\n  api_key: 'legacy-key'\n  base_url: https://legacy.example/api/openmem/v1\ndefaults:\n  user_id: old-user\n  conversation_id: saved-conversation\n  agent_id: null\n  app_id: "app\\nvalue"\n  multi_view_enabled: true\n`);
       const config = new Configuration(directory, { env: {}, home });
       assert.equal(config.value.apiKey, 'legacy-key');
-      assert.equal(config.value.baseUrl, 'https://test-memos-playgroud.memtensor.cn/api/openmem/v1');
+      assert.equal(config.value.baseUrl, 'https://memos.example.invalid/api/openmem/v1');
       assert.equal(config.value.userId, 'memos-cli');
       assert.equal(config.value.personalDefaults?.conversation_id, 'saved-conversation');
       assert.equal(config.value.personalDefaults?.multi_view_enabled, true);
@@ -90,10 +90,10 @@ import { once } from 'node:events';
       const directory = mkdtempSync(join(tmpdir(), 'pm-unified-upgrade-'));
       t.after(() => rmSync(directory, { recursive: true, force: true }));
       writeFileSync(join(directory, 'config.json'), JSON.stringify({ userId: 'memos-cli', installationId: 'fixture',
-          baseUrl: 'https://test-memos-opensource.memtensor.cn/product', personalBaseUrl: 'https://memos.memtensor.cn/api/openmem/v1',
+          baseUrl: 'https://legacy-project.example.invalid/product', personalBaseUrl: 'https://legacy-personal.example.invalid/api/openmem/v1',
           apiMode: 'algorithm', authMode: 'token', apiKey: 'retained-key', paused: true }));
       const config = new Configuration(directory, { home: directory, env: {} });
-      assert.equal(config.value.baseUrl, 'https://test-memos-playgroud.memtensor.cn/api/openmem/v1');
+      assert.equal(config.value.baseUrl, 'https://memos.example.invalid/api/openmem/v1');
       assert.equal(Object.hasOwn(config.value, 'apiMode'), false);
       assert.equal(config.value.apiKey, 'retained-key');
       assert.equal(config.value.paused, true);

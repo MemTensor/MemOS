@@ -22,7 +22,6 @@ setup = db.setup
 @pytest.fixture(autouse=True)
 def enable(monkeypatch):
     # These tests exercise the full-history contract unless a case opts into filtering.
-    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", "all")
     monkeypatch.setenv("PROJECT_MEMORY_DECISION_SELECT", "false")
     monkeypatch.setenv("PROJECT_MEMORY_DECISION_PARTIAL", "false")
     monkeypatch.setenv("PROJECT_MEMORY_DECISION_STATUS_TOP_K", "0")
@@ -176,9 +175,9 @@ def test_staged_conflict_resolution_and_retrieval(setup, monkeypatch, select):
         )
     finally:
         reader.close()
-    decisions = result["project_mem"]["decisions"]
-    assert [r["status"] for r in decisions] == [1, 1, 0]
-    assert [r["id"] for r in decisions] == [r["id"] for r in rows]
+    (current,) = result["project_mem"]["decisions"]
+    assert current["status"] == 0 and current["id"] == rows[2]["id"]
+    assert [r["id"] for r in current["history"]] == [r["id"] for r in rows[:2]]
 
 
 def test_concurrent_snapshot_must_retry(setup):
@@ -212,8 +211,12 @@ def test_compact_retrieval_survives_http_schema():
     a = hit("a", "2026-01-02T10:00:00+08:00")
     b = hit("b", "2026-01-02T03:00:00+00:00")
     conflict = hit("c", "2026-01-02T04:00:00+00:00")
+    old = hit("old", "2026-01-01T10:00:00+08:00")
+    old.update(content="60 seconds", reason="updated", change_sources=[])
+    a["content"] = "90 seconds"
+    a["history"] = [old]
     a["conflicts"] = [conflict]
-    items = chronological_decisions([b, a, a])
+    items = chronological_decisions([{**old, "status": 1}, b, a, a])
     data = {
         "topics": [],
         "decisions": items,
@@ -227,6 +230,11 @@ def test_compact_retrieval_survives_http_schema():
     )
     rows = response.model_dump()["data"]["project_mem"]["decisions"]
     assert [r["id"] for r in rows] == ["a", "b", "c"]
+    assert rows[0]["content"].endswith("| active] 90 seconds")
+    (prior,) = rows[0]["history"]
+    assert prior["content"].endswith("| archived] 60 seconds")
+    assert prior["reason"] == "updated"
+    assert "history" not in rows[1] and "history" not in rows[2]
     assert "| alice | conflict]" in rows[2]["content"]
     assert "2026-01-02T10:00:00+08:00" in rows[0]["content"]
 
@@ -348,16 +356,11 @@ def test_conflict_survives_replace_then_resolves_without_losing_sources(setup):
     assert [r["extra"]["sources"][0]["quote"] for r in rows] == [r["content"] for r in rows]
 
 
-@pytest.mark.parametrize("mode", ["all", "legacy"])
-def test_decision_extraction_includes_scope_and_authority_checks(monkeypatch, mode):
+def test_decision_extraction_includes_scope_and_authority_checks():
     from memos.project_memory.extract import decision
 
-    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", mode)
     prompt = decision.prompt({})
-    if mode == "all":
-        assert "temporary instruction" in prompt and "case-sensitive units" in prompt
-    else:
-        assert "成员提问" in prompt and "没有对方案表态" in prompt
+    assert "temporary instruction" in prompt and "case-sensitive units" in prompt
 
 
 def test_source_role_and_independent_rules_survive_a_single_utterance():
@@ -462,7 +465,8 @@ def test_scope_evidence_and_author_survive_storage_and_recall(setup):
         )
     finally:
         reader.close()
-    history, current = result["project_mem"]["decisions"]
+    (current,) = result["project_mem"]["decisions"]
+    (history,) = current["history"]
     assert "| archived]" in history["content"] and "| active]" in current["content"]
     assert subject in current["content"] and statement in current["content"]
 
@@ -552,7 +556,8 @@ def test_recalled_statements_display_their_own_speakers():
         ],
     )
     hit = _search_entry(current, SimpleNamespace(space_id="x"), 1)
-    old, new = chronological_decisions([hit])
+    (new,) = chronological_decisions([hit])
+    (old,) = new["history"]
     assert "| Jo (editor) | archived]" in old["content"]
     assert "| Sam (reviewer) | active]" in new["content"]
     assert old["user_ids"] == ["j"] and new["user_ids"] == ["s"]
@@ -577,10 +582,6 @@ def test_unfiled_decisions_can_fill_the_requested_recall_limit(setup, monkeypatc
         assert count(3) == 3
         search.assert_called_once()
         assert count(8) == 8
-        monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", "legacy")
-        search.reset_mock()
-        assert count(8) == 6
-        search.assert_called_once()
     finally:
         reader.close()
 
@@ -638,12 +639,6 @@ def test_only_unfiled_decisions_can_exceed_the_topic_cap(setup, monkeypatch, sem
     assert [len(h.entries) for h in hits if h.group == "topics"] == [6]
     assert search.call_count == 2
     assert search.call_args.kwargs["entry_types"] == ["decision"]
-
-    # In legacy mode, the matching rule replaces a report in that same Space.
-    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", "legacy")
-    hits = recall()
-    assert sum(h.group == "timelines" for h in hits) == 5
-    assert sum(h.group == "decisions" for h in hits) == 1
 
 
 def test_new_objection_invalidates_stale_parent_edit(setup):
@@ -1003,8 +998,6 @@ def test_full_mixed_topic_reranks_without_adding_slots(setup, monkeypatch):
     monkeypatch.setattr(project, "search_entries_by_fulltext", timeout)
     assert "rule" not in selected()
     monkeypatch.setattr(project, "search_entries_by_fulltext", original)
-    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", "legacy")
-    # Legacy uses the same active-rule reservation, without the all-mode MMR pass.
     assert "rule" in selected()
 
 

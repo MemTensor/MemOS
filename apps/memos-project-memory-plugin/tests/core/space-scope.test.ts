@@ -5,7 +5,7 @@ import { once } from 'node:events';
 import { mkdtempSync, rmSync, mkdirSync, symlinkSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { PluginService, configureAgent } from '../helpers/configured-service.ts';
+import { accountSpaces, PluginService, configureAgent } from '../helpers/configured-service.ts';
 import { createLocalServer } from '../../src/server/http.ts';
 
 // dialog-bind
@@ -14,7 +14,7 @@ import { createLocalServer } from '../../src/server/http.ts';
     const directory = mkdtempSync(join(tmpdir(), 'pm-dialog-bind-'));
     const service = new PluginService(directory, { home: directory, codexRoots: [] });
     t.mock.method(service['automaticSpace'], 'ensure', async () => {});
-    service.configure({ apiKey: 'fixture-key' });
+    service.configure({ apiKey: 'fixture-key' }); accountSpaces(service, 'existing','extra');
     const calls: string[] = [];
     service.cloud.call = async endpoint => {
       calls.push(endpoint);
@@ -90,13 +90,16 @@ import { createLocalServer } from '../../src/server/http.ts';
     return {service,post,identity,context,bind,cloudCalls:()=>cloudCalls};
   }
 
-  test('dialog unbind covers all Agents in the directory, uses longest matching directory and protects nested roots',async t=>{
+  test('dialog unbind covers all Agents in the exact directory and protects parent and nested roots',async t=>{
     const {service,post,identity,bind,cloudCalls}=await fixture(t);
     const parent=bind('/work',identity.agentType,'same','父项目');
     const child=bind(identity.cwd,identity.agentType,'same','当前项目');
     const otherAgent=bind(identity.cwd,'claude-code','same','另一个 Agent');
     const nested=await service.createContext({...identity,nativeSessionId:'nested',cwd:identity.cwd+'/src'});
-    assert.equal((await post({context:nested.createContext,spaceId:'same'})).status,'UNBOUND');
+    assert.equal((await post({context:nested.createContext,spaceId:'same'})).status,'NOT_BOUND');
+    assert.deepEqual(service.store.spaces(child.scopeId),[{spaceId:'same',name:'当前项目'}]);
+    const current=await service.createContext({...identity,nativeSessionId:'current'});
+    assert.equal((await post({context:current.createContext,spaceId:'same'})).status,'UNBOUND');
     assert.deepEqual(service.store.spaces(child.scopeId),[]);
     assert.deepEqual(service.store.spaces(parent.scopeId),[{spaceId:'same',name:'父项目'}]);
     assert.deepEqual(service.store.spaces(otherAgent.scopeId),[]);
@@ -141,6 +144,79 @@ import { createLocalServer } from '../../src/server/http.ts';
       };
       return { service, source, context, bind, request, calls, url: `http://127.0.0.1:${address.port}`, home, cloudCalls: () => cloudCalls };
   }
+
+  test('account discovery supplies verified access and the name for Cursor binding and local project listing', async t => {
+      const f = await fixture(t, 'cursor-cli');
+      const headers = { 'x-memos-context': f.context };
+      const spaceId = 'space-from-account';
+      const data = { code: 0, data: { list: [{ space_id: spaceId, space_name: 'testpm' }], total: 1 } };
+      let requests = 0;
+      f.service.personal.execute = async command => {
+          requests++;
+          assert.equal(command, 'space list');
+          return { ok: true, status: 'SUCCESS', data, error: null };
+      };
+      const account = await f.request<any>('/api/spaces/list', { scope: 'account' }, headers);
+      assert.deepEqual(account.data, data);
+      const bind = () => f.request<any>('/api/bind-project', { context: f.context, spaceId });
+      const result = await bind();
+      assert.equal(result.status, 'BOUND');
+      assert.equal(result.data.spaceName, 'testpm');
+      assert.equal((await bind()).data.spaceName, 'testpm');
+      const local = await f.request<any>('/api/spaces/list', { scope: 'project' }, headers);
+      assert.deepEqual(local.data.spaces.find((row: any) => row.spaceId === spaceId), { spaceId, name: 'testpm' });
+      assert.equal(requests, 1);
+  });
+
+  test('Viewer account list fills old bindings across Agents, refreshes renames and preserves binding boundaries', async t => {
+      const f = await fixture(t);
+      f.bind('/another', 'cursor-cli', 'shared');
+      const before = () => f.service.store.rows("SELECT objectId,spaceId,boundAt,status FROM bindings WHERE spaceId='shared' ORDER BY objectId");
+      const original = before();
+      const names = () => f.service.store.rows("SELECT DISTINCT name FROM bindings WHERE spaceId='shared'").map(row => row.name);
+      const list = [{ space_id: 'shared', space_name: 'testpm' }, { space_id: 'other-agent', space_name: 'Other' }];
+      f.service.personal.execute = async () => ({ ok: true, status: 'SUCCESS', data: { code: 0, data: list }, error: null });
+      const response = await fetch(f.url + '/api/memories/spaces');
+      assert.deepEqual(await response.json(), { list });
+      assert.deepEqual(names(), ['testpm']);
+      list[0]!.space_name = 'renamed';
+      await f.service.listSpaces({ scope: 'account' });
+      assert.deepEqual(names(), ['renamed']);
+      list[0]!.space_name = '  ';
+      await f.service.listSpaces({ scope: 'account' });
+      assert.deepEqual(names(), ['renamed']);
+      assert.deepEqual(before(), original);
+      assert.equal(f.service.store.row("SELECT name FROM bindings WHERE spaceId='other-agent'")?.name, 'Other');
+  });
+
+  test('Space names stay with their cloud connection and late responses are discarded', async t => {
+      const f = await fixture(t);
+      const result = { ok: true, status: 'SUCCESS', data: { code: 0, data: { list: [{ space_id: 'shared', space_name: 'First' }] } }, error: null };
+      f.service.personal.execute = async () => result;
+      await f.service.listSpaces({ scope: 'account' });
+      f.service.personal.execute = async () => {
+          f.service.configure({ apiKey: 'second-key' });
+          return result;
+      };
+      assert.equal((await f.service.listSpaces({ scope: 'account' })).status, 'UNAVAILABLE');
+      const other = f.bind('/second', 'cursor-cli', 'shared');
+      assert.deepEqual(f.service.store.spaces(other.scopeId), [{ spaceId: 'shared', name: '' }]);
+      result.data.data.list[0]!.space_name = 'Second';
+      f.service.personal.execute = async () => result;
+      await f.service.listSpaces({ scope: 'account' });
+      assert.deepEqual(f.service.store.spaces(other.scopeId), [{ spaceId: 'shared', name: 'Second' }]);
+      assert.equal(f.service.store.row("SELECT name FROM bindings WHERE spaceId='shared' AND objectId<>?", other.scopeId)?.name, 'First');
+  });
+
+  test('a failed name refresh rolls back without hiding a successful cloud list', async t => {
+      const f = await fixture(t);
+      const data = { code: 0, data: { list: [{ space_id: 'shared', space_name: 'New' }] } };
+      f.service.personal.execute = async () => ({ ok: true, status: 'SUCCESS', data, error: null });
+      f.service.store.db.exec("CREATE TRIGGER blocked_refresh BEFORE UPDATE OF name ON bindings BEGIN SELECT RAISE(ABORT,'fixture name refresh'); END");
+      assert.deepEqual((await f.service.listSpaces({ scope: 'account' })).data, data);
+      assert.equal(f.service.store.row("SELECT 1 FROM space_names WHERE spaceId='shared'"), undefined);
+      assert.equal(f.service.store.row("SELECT COUNT(*) AS n FROM bindings WHERE spaceId='shared' AND name='New'")?.n, 0);
+  });
 
   test('server validates scope and host context without falling back to cloud', async t => {
       const f = await fixture(t);

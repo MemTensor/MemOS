@@ -1,7 +1,7 @@
 import type { Message, TraceInput } from '../../types.ts';
 import { Bridge, sendEvent, type Data, type Send } from './bridge.ts';
 import type { CreateIdentity } from '../../_shared/create-context.ts';
-import { isoTime, messagePart } from '../../_shared/transcript.ts';
+import { isoTime, messagePart, object } from '../../_shared/transcript.ts';
 
 /** OpenCode-only decoration; other hosts retain the shared Bridge semantics. */
 export function captureBridge(agent: string, cwd: string, send: Send = sendEvent) {
@@ -44,16 +44,20 @@ export function captureRecords(info: Data, parts: string | Data[], nativeTurnId:
     if (content.trim()) add(`message:${info.id}`, { role: 'user', content }, time);
     return records;
   }
-  for (const [index, part] of blocks.entries()) {
+  // V2 stores private reasoning inline. Live events only number the visible parts.
+  const visible = Array.isArray(info.content) ? blocks.filter(part => part.type !== 'reasoning') : blocks;
+  for (const [index, part] of visible.entries()) {
     if (part.synthetic || part.ignored) continue;
     if (part.type === 'text' && typeof part.text === 'string' && part.text.trim()) {
       add(`message:${info.id}:text:${part.id ?? index}`, messagePart({ role: 'assistant', content: part.text }, `text:${part.id ?? index}`, { role: 'assistant', content: '', id: info.id }), time);
     } else if (part.type === 'tool' && part.state) {
       const state = part.state;
       if (state.status === 'pending') continue;
-      call(part.callID, part.tool, state.input, state.time?.start);
-      if (state.status === 'completed') result(part.callID, state.output, false, state.time?.end);
-      if (state.status === 'error') result(part.callID, state.error, true, state.time?.end);
+      const id = part.callID ?? part.id;
+      call(id, part.tool ?? part.name, state.input, state.time?.start ?? part.time?.ran);
+      const end = state.time?.end ?? part.time?.completed;
+      if (state.status === 'completed') result(id, state.output ?? state.content, false, end);
+      if (state.status === 'error' || state.status === 'failed') result(id, state.error ?? state.content, true, end);
     } else if (part.type === 'tool-call') {
       call(part.toolCallId, part.toolName, part.input, part.time?.start ?? part.timestamp ?? time);
     } else if (part.type === 'tool-result') {
@@ -62,4 +66,13 @@ export function captureRecords(info: Data, parts: string | Data[], nativeTurnId:
   }
   for (const item of info.tool_calls ?? []) call(item.id, item.function?.name, item.function?.arguments, time);
   return records;
+}
+
+
+/** Both OpenCode database formats keep creation and completion as separate clocks. */
+export function historyMessageTime(info: Record<string, unknown>): string | undefined {
+  return isoTime(object(info.time).created);
+}
+export function historyCompletionTime(info: Record<string, unknown>): string | undefined {
+  return isoTime(object(info.time).completed);
 }

@@ -4,7 +4,7 @@ import piExtension from '../../src/adapters/pi/extension/index.ts';
 import type { AgentEvent, EventResult } from '../../src/adapters/types.ts';
 import type { Send } from '../../src/adapters/opencode-v1/extension/bridge.ts';
 
-test('Pi consumes steer/followUp users as distinct turns and keeps old tool snapshots immutable',async()=>{
+test('Pi consumes steer/followUp users as distinct turns and denies late tools from a previous turn',async()=>{
  const events:AgentEvent[]=[],callbacks=new Map<string,Function>(),entries:any[]=[],spawns:any[]=[];let bash:any;
  const send=Object.assign(async(event:AgentEvent)=>{events.push(event);return {sessionId:'local',conversationId:event.turnKey??null,context:'',overview:'',retrieval:{status:'FOUND',content:`MEMORY:${event.turnKey}`}}as EventResult;},
   {activation:async()=>true,createContext:async(identity:any)=>({createContext:identity.event==='turn-start'?`token:${identity.turnKey}`:''})})as Send;
@@ -17,7 +17,6 @@ test('Pi consumes steer/followUp users as distinct turns and keeps old tool snap
  entries.push(user('first',1000),assistant('first-answer','old-call'));
  await callbacks.get('context')?.({messages:entries.map(entry=>entry.message)},ctx);
  await callbacks.get('tool_call')!({toolName:'bash',toolCallId:'old-call'},ctx);
- const old=events.find(event=>event.event==='turn-start')!.turnKey;
  // Arrival order differs from delivery order. Identity follows real user entries,
  // never text equality, a single pending input slot, or their enqueue timestamps.
  await callbacks.get('input')!({source:'interactive',text:'same question',streamingBehavior:'followUp'},ctx);
@@ -28,7 +27,7 @@ test('Pi consumes steer/followUp users as distinct turns and keeps old tool snap
  await callbacks.get('tool_call')!({toolName:'bash',toolCallId:'new-call'},ctx);
  await bash.execute('old-call',{command:'memos search q'},undefined,undefined,ctx);
  await bash.execute('new-call',{command:'memos search q'},undefined,undefined,ctx);
- assert.equal(spawns[0].env.MEMOS_PM_BIND_CONTEXT,`token:${old}`);
+ assert.equal(spawns[0].env.MEMOS_PM_BIND_CONTEXT,'');
  assert.equal(spawns[1].env.MEMOS_PM_BIND_CONTEXT,'token:steered');
  assert.ok(JSON.stringify(steered).includes('MEMORY:steered'));
  entries.push(user('followed-up',2000));await callbacks.get('context')?.({messages:entries.map(entry=>entry.message)},ctx);

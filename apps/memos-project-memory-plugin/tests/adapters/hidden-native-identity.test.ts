@@ -42,24 +42,23 @@ test('OpenCode snapshots original tool parent, never replacing a delayed call wi
  await hooks['tool.execute.before']({sessionID:'s',callID:'call1',tool:'bash'},{args:{command:'memos search q'}});
  await hooks['chat.message']({sessionID:'s'},{message:user('u2'),parts:[{type:'text',text:'same question'}]});
  const out={env:{} as Record<string,string|undefined>};await hooks['shell.env']({sessionID:'s',callID:'call1',cwd:'/fixture'},out);
- assert.equal(out.env.MEMOS_PM_BIND_CONTEXT,'token:s:u1');
+ assert.equal(out.env.MEMOS_PM_BIND_CONTEXT,'');
  const missing={env:{MEMOS_PM_BIND_CONTEXT:'inherited'} as Record<string,string|undefined>};await hooks['shell.env']({sessionID:'s',cwd:'/fixture'},missing);assert.equal(missing.env.MEMOS_PM_BIND_CONTEXT,'');
  await hooks['tool.execute.before']({sessionID:'s',callID:'unknown',tool:'bash'},{args:{command:'memos search q'}});
  const late={env:{} as Record<string,string|undefined>};await hooks['shell.env']({sessionID:'s',callID:'unknown',cwd:'/fixture'},late);assert.equal(late.env.MEMOS_PM_BIND_CONTEXT,'');
 });
 
-test('Pi freezes per-call env without changing command or process env',async()=>{
+test('Pi rejects stale call identity without changing the command or process environment',async()=>{
  const t=transport(),callbacks=new Map<string,Function>();let registered:any;const spawned:any[]=[];
  const factory=(cwd:string,options:any={})=>({name:'bash',label:'bash',description:'bash',parameters:{},execute:async(_id:string,params:any)=>{const spawn=options.spawnHook?.({command:params.command,cwd,env:{PATH:'/bin',MEMOS_PM_SESSION_ID:'stale',CODEX_THREAD_ID:'foreign'}});spawned.push(spawn);return {content:[{type:'text',text:'ok'}]};}});
  await piExtension({on(name,fn){callbacks.set(name,fn);},registerTool(tool:any){registered=tool;}},t.send,factory);
  const entries:any[]=[];const ctx={cwd:'/fixture',sessionManager:{getSessionId:()=> 's',getEntries:()=>entries,getBranch:()=>entries}};
  await callbacks.get('input')!({source:'interactive',text:'same'},ctx);await callbacks.get('before_agent_start')!({},ctx);
- const first=t.events.find(e=>e.event==='turn-start')!.turnKey!;
  entries.push({id:'native-user1',type:'message',message:{role:'user',content:'same'}},{id:'native-assistant1',type:'message',message:{role:'assistant',content:[{type:'toolCall',id:'old',name:'bash'}]}});
  await callbacks.get('tool_call')!({toolName:'bash',toolCallId:'old'},ctx);
  await callbacks.get('input')!({source:'interactive',text:'same'},ctx);await callbacks.get('before_agent_start')!({},ctx);
  const envBefore={...process.env};await registered.execute('old',{command:'memos search q'},undefined,undefined,ctx);
- assert.equal(spawned[0].command,'memos search q');assert.equal(spawned[0].env.MEMOS_PM_BIND_CONTEXT,`token:s:${first}`);assert.equal(spawned[0].env.PATH,'/bin');assert.equal(spawned[0].env.MEMOS_PM_SESSION_ID,undefined);assert.equal(spawned[0].env.CODEX_THREAD_ID,undefined);assert.ok(Object.keys(process.env).length===Object.keys(envBefore).length&&Object.entries(envBefore).every(([key,value])=>process.env[key]===value),'global environment changed');
+ assert.equal(spawned[0].command,'memos search q');assert.equal(spawned[0].env.MEMOS_PM_BIND_CONTEXT,'');assert.equal(spawned[0].env.PATH,'/bin');assert.equal(spawned[0].env.MEMOS_PM_SESSION_ID,undefined);assert.equal(spawned[0].env.CODEX_THREAD_ID,undefined);assert.ok(Object.keys(process.env).length===Object.keys(envBefore).length&&Object.entries(envBefore).every(([key,value])=>process.env[key]===value),'global environment changed');
  await registered.execute('uncorrelated',{command:'pwd'},undefined,undefined,ctx);
  assert.equal(spawned[1].command,'pwd');assert.equal(spawned[1].env.MEMOS_PM_BIND_CONTEXT,'');
  entries.push({id:'native-user2',type:'message',message:{role:'user',content:'same'}},{id:'native-assistant2',type:'message',message:{role:'assistant',content:[{type:'toolCall',id:'cancelled',name:'bash'}]}});
@@ -116,17 +115,18 @@ test('OpenCode scopes equal native call IDs to independent sessions sharing a di
 });
 
 test('native tool results retain business provenance but remove legacy current-route fields',async()=>{
- const request:Request=async<T>(path:string,body:any)=>path==='/api/bind-context'?{context:body.context} as T:{ok:true,status:'FOUND',data:{content:'memory',sessionId:'hidden-session',conversationId:'hidden-turn',createContext:'hidden-token',conversation_id:'source-conversation'},identifiers:'hidden-identifiers',error:null} as T;
+ const request:Request=async<T>(path:string,body:any)=>path==='/api/bind-context'?{context:body.context} as T:{ok:true,status:'FOUND',data:{content:'memory',sessionId:'hidden-session',conversationId:'hidden-turn',createContext:'hidden-token',mcpContext:'hidden-mcp-token',conversation_id:'source-conversation'},identifiers:'hidden-identifiers',error:null} as T;
  const result=await nativeMemos(['messages','--conversation-id','source-conversation'],'fixed-token',request);
  assert.equal((result.data as any).conversation_id,'source-conversation');assert.doesNotMatch(JSON.stringify(result),/hidden-/);
 });
 
 test('Cline session disposal closes and uploads the final user turn without a following prompt',async t=>{
  const {mkdtemp,rm}=await import('node:fs/promises'),{join}=await import('node:path');
- const {PluginService}=await import('../helpers/configured-service.ts');
+ const {PluginService,accountSpaces}=await import('../helpers/configured-service.ts');
  const directory=await mkdtemp('/tmp/memos-cline-dispose-');const service=new PluginService(join(directory,'data'),{home:join(directory,'home'),codexRoots:[]});
  t.after(async()=>{await service.stop();await rm(directory,{recursive:true,force:true});});
  service.configure({apiKey:'fixture-only',paused:false});service.store.setSpaceDomains(service.config.value.baseUrl,'fixture-space',['编程']);
+ accountSpaces(service, 'fixture-space');
  service.store.bindProject('fixture',directory,'fixture-space',service.config.value.baseUrl,'cline-cli');
  const uploads:any[]=[];
  service.cloud.call=async<T>(endpoint:string,input:any):Promise<T>=>{
