@@ -391,3 +391,13 @@ def test_repair_can_confirm_a_change_without_rejudging():
             return {"draft": {"content": "服务运行已恢复。", "verified_change": True}}
 
     assert repair_draft(Repair(), draft, "retry")["content"] == "服务运行已恢复。"
+
+
+def test_repair_cannot_certify_a_value_absent_from_the_quote():
+    draft = dict(_output("服务已恢复。", "Service restored.")["drafts"][0], draft_id="d")
+
+    class Repair:
+        def write(self, scope, prompt, inputs):
+            return {"draft": {"content": "服务已恢复，运行了 20 分钟。", "verified_change": True}}
+
+    assert repair_draft(Repair(), draft, "retry") == draft
