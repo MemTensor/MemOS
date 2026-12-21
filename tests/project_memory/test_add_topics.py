@@ -312,3 +312,44 @@ def test_summary_reuse_preserves_ranking_and_assignment(add_store, project_db, s
     assert drain(project_db, steps[2:]) == 1
     assert embed.call_count == 2
     assert add_store.load_episode(eid)["topic_ids"] == ["topic_pool"]
+
+
+def test_recover_embedding_after_lexical_only_assignment(add_store, project_db, space):
+    from unittest.mock import Mock
+
+    from memos.project_memory.add_queue import QueueSettings
+    from memos.project_memory.add_runtime import EpisodeAddRuntime
+
+    def unavailable_summary(texts):
+        if any(t.startswith("connection pool sizing ") for t in texts):
+            raise ConnectionError()
+        return [[0, 1, 0] for _ in texts]
+
+    embed = Mock(side_effect=unavailable_summary)
+    runtime = EpisodeAddRuntime(
+        add_store,
+        hub_for(),
+        project_db,
+        embedder=embed,
+        embedding_model_id="m",
+        queue_settings=QueueSettings(worker=False),
+    )
+    eid = _add(runtime.acceptance, "t1", "Pool size is 8.")
+    drain(project_db, runtime.steps)
+    original = add_store.load_episode(eid)
+    assert original["stage"] == 5 and "EVIDENCE_EMBEDDING_UNAVAILABLE" in original["warnings"]
+    embed.reset_mock()
+    assert not runtime.recovery.backfill_summary("another", eid)
+    assert not embed.called
+    assert not runtime.recovery.backfill_summary(space, eid)
+    embed.side_effect = None
+    embed.return_value = [[1, 0, 0]]
+    assert runtime.recovery.backfill_summary(space, eid)
+    assert not runtime.recovery.backfill_summary(space, eid)
+    assert embed.call_count == 2
+    with add_store.transaction(readonly=True) as cur:
+        cur.execute("SELECT embedding::text FROM episodes")
+        assert cur.fetchone()["embedding"] == "[1,0,0]"
+    recovered = add_store.load_episode(eid)
+    for field in ("warnings", "stage", "topic_ids", "drafts", "outcome", "commit_key"):
+        assert recovered[field] == original[field]

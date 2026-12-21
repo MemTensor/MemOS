@@ -6,11 +6,15 @@ from typing import TYPE_CHECKING, Any
 
 from memos.log import get_logger
 from memos.project_dbs import sql
-from memos.project_memory.add_store import read_space, record_event, stage_name
+from memos.project_memory.add_index import summary_key, summary_vector
+from memos.project_memory.add_store import json_value, read_space, record_event, stage_name
 from memos.project_memory.entry_checkpoint import digest
+from memos.project_memory.judge import ModelError
 
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from memos.project_memory.add_store import PostgresAddStore
 
 
@@ -83,8 +87,53 @@ def _inspect(cur: Any, space_id: str, episode_id: str) -> dict | None:
 class AddRecovery:
     """Internal operations only. Never release a successor by skipping its predecessor."""
 
-    def __init__(self, store: PostgresAddStore) -> None:
+    def __init__(
+        self,
+        store: PostgresAddStore,
+        *,
+        embedder: Callable[[list[str]], list[list[float]]] | None = None,
+        model_id: str | None = None,
+    ) -> None:
         self.store = store
+        self.embedder = embedder
+        self.model_id = model_id
+
+    def backfill_summary(self, space_id: str, episode_id: str) -> bool:
+        """Repair a completed Episode without replaying extraction, assignment or entries."""
+        if self.embedder is None:
+            return False
+        with self.store.transaction(readonly=True) as cur:
+            cur.execute(sql.MISSING_SUMMARY_VECTOR, (space_id, episode_id))
+            row = cur.fetchone()
+        if not row:
+            return False
+        summary = row["episode_summary"]
+        key = summary_key(summary, self.model_id, self.store.dim)
+        if row["key"] and row["key"] != key:
+            return False
+        try:
+            vector = summary_vector(self.embedder, summary, self.store.dim)
+        except ModelError:
+            return False
+        if not vector:
+            return False
+        with self.store.transaction() as cur:
+            if not read_space(cur, space_id, lock=True):
+                return False
+            cur.execute(sql.LOCK_MISSING_SUMMARY_VECTOR, (space_id, episode_id))
+            if cur.fetchone() != row:
+                return False
+            cur.execute(
+                sql.RESTORE_SUMMARY_VECTOR,
+                (
+                    vector,
+                    episode_id,
+                    space_id,
+                    summary,
+                    json_value({"status": "ready", "key": key}),
+                ),
+            )
+            return cur.rowcount == 1
 
     def blocked(self) -> list[dict]:
         with self.store.transaction(readonly=True) as cur:

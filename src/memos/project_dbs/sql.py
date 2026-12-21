@@ -753,6 +753,15 @@ ORDER BY ts_rank(t.search_tsv, websearch_to_tsquery(%s::regconfig, %s)) DESC, t.
 LIMIT %s"""
 
 
+MISSING_SUMMARY_VECTOR = """SELECT e.episode_summary,
+    j.organize_result #>> '{extract,embedding,key}' AS key
+FROM episodes e JOIN add_jobs j ON j.episode_id=e.id JOIN spaces s ON s.id=e.space_id
+WHERE e.space_id=%s AND e.id=%s AND j.stage=5 AND e.embedding IS NULL
+    AND (s.clear_time IS NULL OR s.clear_time < j.accept_time)
+    AND j.organize_result #>> '{extract,embedding,status}'='failed'"""
+LOCK_MISSING_SUMMARY_VECTOR = MISSING_SUMMARY_VECTOR + " FOR UPDATE OF j, e"
+
+
 READ_SUMMARY_VECTOR = """SELECT e.embedding::text AS vector FROM episodes e
 JOIN add_jobs j ON j.episode_id = e.id
 WHERE e.id = %s AND e.space_id = %s AND e.episode_summary = %s
