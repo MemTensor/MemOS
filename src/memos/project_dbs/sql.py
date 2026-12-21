@@ -753,6 +753,20 @@ ORDER BY ts_rank(t.search_tsv, websearch_to_tsquery(%s::regconfig, %s)) DESC, t.
 LIMIT %s"""
 
 
+READ_SUMMARY_VECTOR = """SELECT e.embedding::text AS vector FROM episodes e
+JOIN add_jobs j ON j.episode_id = e.id
+WHERE e.id = %s AND e.space_id = %s AND e.episode_summary = %s
+  AND j.organize_result #>> '{extract,embedding,status}' = 'ready'
+  AND j.organize_result #>> '{extract,embedding,key}' = %s"""
+
+# The caller already holds the job. Only publish metadata for the exact text updated.
+RESTORE_SUMMARY_VECTOR = """WITH restored AS (
+    UPDATE episodes SET embedding = %s::vector
+    WHERE id = %s AND space_id = %s AND episode_summary = %s RETURNING id)
+UPDATE add_jobs j SET organize_result = jsonb_set(j.organize_result, '{extract,embedding}', %s::jsonb)
+FROM restored WHERE j.episode_id = restored.id"""
+
+
 RANK_TOPICS_VECTOR = """SELECT t.id FROM topics t
 WHERE t.space_id = %s AND t.embedding IS NOT NULL
 ORDER BY t.embedding <=> %s::vector, t.id LIMIT %s"""
