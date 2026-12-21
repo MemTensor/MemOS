@@ -134,7 +134,8 @@ def test_truncation_preserves_original_and_revalidates_anchor_source():
     assert result["input_truncations"]
     assert messages[1]["tool_calls"][0]["function"]["arguments"] == args
     observed = collect_anchors(messages)
-    source = next(anchor for anchor in observed if anchor["change_kind"] == "modified")
+    source = next(anchor for anchor in observed if anchor["path"] == "src/cache.py")
+    assert source["operation_status"] == "unknown" and source["strength"] == "weak"
     assert source["status"] == "unresolved"
     (ref,) = source["source_refs"]
     assert args[ref["start"] : ref["end"]] == "src/cache.py"

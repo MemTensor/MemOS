@@ -497,9 +497,6 @@ class RecallIndex:
             tid: _terms("\n".join(t["recent_progress"] if "recent_progress" in t else _progress(t)))
             for tid, t in self.by_id.items()
         }
-        self.strong = {
-            tid: strong_anchor_keys(t.get("anchors") or []) for tid, t in self.by_id.items()
-        }
 
 
 def recall_candidates(
@@ -545,10 +542,7 @@ def recall_candidates(
         )
         for tid, t in by_id.items()
     }
-    shared_strong = {
-        tid: sorted(set(keys) & (ep_strong_keys | signals.strong[tid]))
-        for tid, keys in shared.items()
-    }
+    shared_strong = {tid: sorted(set(keys) & ep_strong_keys) for tid, keys in shared.items()}
     inherited = (
         {
             tid
