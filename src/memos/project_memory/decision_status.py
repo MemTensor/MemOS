@@ -155,7 +155,11 @@ def _judge(
         }
         inputs["history_matches"] = {key: v for key, v in fixed.items() if v}
         pairs = _history_pairs(inputs["history_matches"], old)
-    prompt = status_prompt(screened=history_matches is not None, partial=retained is not None)
+    prompt = status_prompt(
+        screened=history_matches is not None,
+        partial=retained is not None,
+        inline="history_candidates" in inputs,
+    )
     if "history_candidates" in inputs:
         prompt = prompt.replace("[user]", inline_instructions() + "[user]")
     disputed_splits: set[str] = set()
