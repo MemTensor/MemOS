@@ -8,6 +8,7 @@ from collections import Counter
 from itertools import zip_longest
 from typing import TYPE_CHECKING, Any
 
+from memos.log import get_logger
 from memos.project_dbs.evidence import source_records
 
 from .add_evidence import strong_anchor_keys, unwitnessed_tokens
@@ -27,7 +28,10 @@ if TYPE_CHECKING:
     from .judge import ModelHub
 
 
+logger = get_logger(__name__)
+
 FORMATION_BATCH_SIZE = 50
+_USAGE_WINDOW = 5 * 60
 
 
 # Sibling work in one module shares vocabulary, so recall alone cannot separate it.
@@ -1225,16 +1229,53 @@ def organize_episode(
 def formation_due(
     space: dict, staged: list[dict], now: datetime, *, formation_count: int, formation_interval: int
 ) -> bool:
-    """Whether a quiet Space's staged Episodes have waited long enough for Formation."""
+    """Decide from the Space snapshot, without process-local counters or another DB scan."""
     if not staged:
         return False
-    if int(space.get("staged_since_last_formation") or 0) >= formation_count:
-        return True
-    oldest = space.get("first_staged_at") or min(
-        (ep["staged_at"] for ep in staged if ep.get("staged_at")), key=time_key, default=now
+
+    new = int(space.get("staged_since_last_formation") or 0)
+    last = space.get("last_formation_at")
+    # Clearing a Space resets its clock but increments its concurrency version.
+    # A prior run with no version in the snapshot uses the mature policy.
+    rounds = int(space.get("formation_version", formation_count)) if last else 0
+    base = min(formation_count, rounds + 1)
+    start = (
+        last
+        or space.get("first_staged_at")
+        or min((ep["staged_at"] for ep in staged if ep.get("staged_at")), key=time_key, default=now)
     )
-    last = space.get("last_formation_at") or oldest
-    return now.timestamp() - time_key(last) >= formation_interval
+    timestamp = now.timestamp()
+    elapsed = max(0, int(timestamp - time_key(start)))
+    # Count fresh S4 arrivals in this batch only. A retry can still have a recent
+    # staged_at. The Space counter above covers the entire backlog, including overflow.
+    recent = sum(
+        1
+        for ep in staged
+        if ep.get("awaiting_formation")
+        and time_key(ep.get("staged_at")) > timestamp - _USAGE_WINDOW
+    )
+    threshold = base
+    if rounds >= formation_count and formation_count > 1 and recent >= base:
+        # Extend the same ramp up to 1.5x (rounded up) for a burst.
+        threshold = min(rounds + 1, FORMATION_BATCH_SIZE, base + (base + 1) // 2)
+    elif recent <= base // 2:
+        threshold = max(1, base - elapsed // _USAGE_WINDOW)
+
+    reason = (
+        "interval" if elapsed >= formation_interval else "count" if new >= threshold else "wait"
+    )
+    log = logger.debug if reason == "wait" else logger.info
+    log(
+        "Formation scan space_id=%s new=%d recent=%d base=%d threshold=%d elapsed_s=%d reason=%s",
+        space.get("id"),
+        new,
+        recent,
+        base,
+        threshold,
+        elapsed,
+        reason,
+    )
+    return reason != "wait"
 
 
 def organize_staged(
