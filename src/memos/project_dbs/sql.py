@@ -1110,7 +1110,7 @@ def task_episodes(
         params.extend([task_id, user_id])
     return (
         f"""SELECT j.episode_id AS id, j.space_id, j.stage, j.topic_ids, j.drafts, j.task_ids,
-           j.update_time AS updated_at, e.create_time AS opened_at,
+           j.update_time AS updated_at, e.create_time AS opened_at, statement_timestamp() AS observed_at,
            j.organize_result->'close'->>'reason' AS close_reason,
            (j.organize_result->'close'->>'at')::timestamptz AS closed_at,
            (j.organize_result->'task_owners'->%s->>'accepted_at')::timestamptz
@@ -2186,6 +2186,25 @@ def task_jobs(schema: str) -> str:
     WHERE task_ids @> ARRAY[%s]::text[] ORDER BY accept_time, episode_id"""
 
 
+def _predecessor_release(stage: AddStage) -> str:
+    """Only inspect the winning job's predecessor. Later claims change its update_time."""
+    if stage == AddStage.EXTRACT:
+        return "NULL"
+    # A skipped Episode can pass the S3 gate directly from extraction. Only a
+    # finished predecessor (including a failed S4) releases the S4 gate.
+    passed = {
+        AddStage.SEGMENT: """v->>'event'='stage_done' AND v->>'stage'='segment'
+            AND v#>>'{detail,next_stage}'='extract'""",
+        AddStage.ORGANIZE_TOPICS: """v->>'event'='stage_done'
+            AND v->>'stage' IN ('extract','organize_topics')
+            AND v#>>'{detail,next_stage}' IN ('organize_entries','done')""",
+        AddStage.ORGANIZE_ENTRIES: "v->>'event'='finished'",
+    }[stage]
+    return f"""(SELECT v->>'at'
+        FROM jsonb_array_elements(claimable.prior_events) WITH ORDINALITY AS prior(v,n)
+        WHERE {passed} ORDER BY n DESC LIMIT 1)"""
+
+
 def claim_job(schema: str, stage: AddStage, *, limit_inflight: bool) -> str:
     # The stage is a literal, not a parameter, so the plan uses the partial claim index.
     # A previous Episode that failed keeps its failed stage in failed_stage (stage 6 says
@@ -2226,8 +2245,9 @@ def claim_job(schema: str, stage: AddStage, *, limit_inflight: bool) -> str:
                 ),
                 """
         busy_filter = "AND j.user_id NOT IN (SELECT user_id FROM busy)"
+    prior = "p.stage_events" if gate else "NULL::jsonb"
     return f"""WITH {busy_cte}claimable AS (
-        SELECT j.episode_id FROM {schema}.add_jobs j
+        SELECT j.episode_id, {prior} AS prior_events FROM {schema}.add_jobs j
         {gate or "WHERE"} j.stage = {int(stage)}
           AND (j.lease_until IS NULL OR j.lease_until < now())
           AND (j.next_retry_time IS NULL OR j.next_retry_time <= now())
@@ -2240,7 +2260,10 @@ def claim_job(schema: str, stage: AddStage, *, limit_inflight: bool) -> str:
             'event', 'claimed', 'at', clock_timestamp(),
             'stage', %(label)s::text, 'attempt', j.attempt,
             'detail', jsonb_build_object('label', %(label)s::text,
-                                         'token', %(token)s::text))
+                 'token', %(token)s::text, 'timing', jsonb_build_object(
+                     'enqueued_at', j.update_time, 'lease_expired_at', j.lease_until,
+                     'has_predecessor', claimable.prior_events IS NOT NULL,
+                     'predecessor_at', {_predecessor_release(stage)})))
     FROM claimable WHERE j.episode_id = claimable.episode_id
     RETURNING {", ".join(f"j.{name}" for name in JOB_FIELDS)}"""
 
