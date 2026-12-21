@@ -10,6 +10,7 @@ from time import monotonic
 from typing import TYPE_CHECKING
 
 from memos.log import get_logger
+from memos.project_dbs.item import EntryStatus
 from memos.project_memory.index import Vector, reciprocal_rank, terms
 from memos.project_memory.store import Hit, PendingEmbedding, RetrievalUnavailableError, Scope
 from memos.project_memory.types import time_key
@@ -79,34 +80,35 @@ def mix(lanes: list[list[Hit]], limit: int) -> tuple[list[Hit], bool]:
 
 
 def chronological_decisions(hits: list[dict]) -> list[dict]:
-    """Rank families first, then present their actual statements once in event order.
+    """Keep archived statements under their current Decision, never as ranked hits."""
 
-    The shared HTTP response model retains content, but strips extra fields.
-    Include the label in the projection only. Stored text and embeddings stay unchanged.
-    """
+    def statement(card: dict, status: EntryStatus) -> dict:
+        # The shared HTTP model keeps content but strips the status and speaker fields.
+        who = card.get("speaker") or ", ".join(card["user_ids"])
+        label = status.name.lower()
+        return {
+            **card,
+            "status": int(status),
+            "content": f"[{card['chat_time']} | {who} | {label}] {card['content']}",
+        }
+
+    def event_order(card):
+        return time_key(card["chat_time"]), card["id"]
+
     rows = {}
     for hit in hits:
+        if hit.get("status") == EntryStatus.ARCHIVED or hit["id"] in rows:
+            continue
         root = {k: v for k, v in hit.items() if k not in ("history", "conflicts")}
-        for status, cards in (
-            (0, [root]),
-            (1, hit.get("history", [])),
-            (2, hit.get("conflicts", [])),
-        ):
-            for card in cards:
-                key = card["id"]
-                if key in rows:
-                    continue
-                when = card["chat_time"]
-                who = card.get("speaker") or ", ".join(card["user_ids"])
-                label = ("active", "archived", "conflict")[status]
-                rows[key] = {
-                    **root,
-                    **card,
-                    "status": status,
-                    "content": f"[{when} | {who} | {label}] {card['content']}",
-                    "relativity": root["relativity"] * (0.5 if status == 1 else 1.0),
-                }
-    return sorted(rows.values(), key=lambda r: (time_key(r["chat_time"]), r["id"]))
+        current = statement(root, EntryStatus.ACTIVE)
+        if hit.get("history"):
+            history = {card["id"]: statement(card, EntryStatus.ARCHIVED) for card in hit["history"]}
+            current["history"] = sorted(history.values(), key=event_order)
+        rows[hit["id"]] = current
+        for card in hit.get("conflicts", []):
+            if card["id"] not in rows:
+                rows[card["id"]] = {**root, **statement(card, EntryStatus.CONFLICT)}
+    return sorted(rows.values(), key=event_order)
 
 
 def _discount_echoes(project, selected, limit, threshold, query):

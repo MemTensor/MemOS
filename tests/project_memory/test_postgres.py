@@ -222,8 +222,11 @@ def test_project_search_contract(client, service):
     # The generic response model keeps labels in content but drops Decision-specific metadata.
     expected = response.json()
     for row in expected["data"]["project_mem"]["decisions"]:
-        for field in ("status", "chat_time", "change_sources", "reason"):
+        for field in ("status", "chat_time"):
             row.pop(field, None)
+        for prior in row.get("history", []):
+            for field in ("id", "status", "chat_time"):
+                prior.pop(field, None)
     assert projected == expected
     data = response.json()["data"]
     assert set(data) == {"project_mem"}
@@ -258,11 +261,12 @@ def test_project_search_contract(client, service):
         "2021-05-03T00:00:00+00:00"
     )
     assert topic["sources"] == [{"conversation_id": "builder", "user_ids": ["author"]}]
-    decision, archived = project["decisions"]
+    (decision,) = project["decisions"]
+    (archived,) = decision["history"]
     assert (decision["id"], decision["topic_ids"]) == ("decision-1", ["topic_db"])
     assert decision["content"].endswith(" | active] release now")
     assert archived["id"] == "old" and archived["content"].endswith(" | archived] xyzzy")
-    assert archived["relativity"] == decision["relativity"] / 2
+    assert "relativity" not in archived
     assert decision["sources"] == [
         {"conversation_id": "builder", "message_id": "a", "user_ids": []}
     ]
@@ -277,9 +281,9 @@ def test_project_search_contract(client, service):
         "relativity",
         "status",
         "chat_time",
+        "history",
     }
     assert (decision["status"], archived["status"]) == (0, 1)
-    assert set(archived) == set(decision) | {"reason", "change_sources"}
     assert archived["reason"] is None
     assert datetime.fromisoformat(decision["create_time"]) == datetime.fromisoformat(
         "2021-05-02T00:00:00+00:00"
@@ -396,7 +400,8 @@ def test_decision_history_and_progress_keep_per_message_members(client, service)
         """)
     topic = get(client, "topic_db").json()["data"]
     ranked = search(client, "release", relativity=0).json()["data"]["project_mem"]
-    latest, archived = ranked["decisions"]
+    (latest,) = ranked["decisions"]
+    (archived,) = latest["history"]
     assert latest["id"] == "decision-1" and archived["id"] == "old"
     for decision in (
         topic["decisions"][0],
@@ -405,7 +410,7 @@ def test_decision_history_and_progress_keep_per_message_members(client, service)
     ):
         assert "source" not in decision
         assert [s["user_ids"] for s in decision["sources"]] == [["alice", "bob"], ["carol"]]
-        prior = archived if decision is latest else decision["history"][0]
+        (prior,) = decision["history"]
         assert "change_source" not in prior
         assert prior["sources"][0]["user_ids"] == ["carol"]
         assert prior["change_sources"][0]["user_ids"] == ["alice", "bob"]
@@ -657,7 +662,8 @@ def test_read_and_list_contract(client, service):
         )
     project = search(client).json()["data"]["project_mem"]
     (topic,) = project["topics"]
-    decision, archived = project["decisions"]
+    (decision,) = project["decisions"]
+    (archived,) = decision["history"]
     assert (decision["id"], topic["id"]) == ("decision-1", "topic_db")
     assert decision["topic_ids"] == [topic["id"]]
     (timeline,) = project["timelines"]
@@ -1056,8 +1062,10 @@ def test_project_search_does_not_filter_entries_by_parent_topic(client, service,
     assert response.status_code == 200, response.text
     result = response.json()["data"]["project_mem"]
     assert result["topics"] == []
-    assert [row["id"] for row in result["decisions"]] == ["decision-1", "old"]
-    assert result["decisions"][1]["create_time"].startswith("2019-")
+    (current,) = result["decisions"]
+    (prior,) = current["history"]
+    assert current["id"] == "decision-1" and prior["id"] == "old"
+    assert prior["create_time"].startswith("2019-")
     assert [row["id"] for row in result["experiences"]] == ["exp-1"]
     assert [row["id"] for row in result["timelines"]] == ["event-1"]
 
