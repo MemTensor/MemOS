@@ -15,7 +15,6 @@ from memos.project_memory.add_commit import EpisodeFenceError
 from memos.project_memory.add_index import ranked_topics, summary_key
 from memos.project_memory.add_merge import VersionConflictError, attach_metadata
 from memos.project_memory.add_store import json_value
-from memos.project_memory.judge import JEV_COOLDOWN_SECONDS, JevCircuitOpenError
 
 from .common import AddResult, AddStep, RetryLaterError
 
@@ -54,17 +53,12 @@ class TopicStep(AddStep):
             model_id=self.ctx.embedding_model_id,
             on_computed=computed.append,
         )
-        try:
-            plan = organize_episode(
-                self.ctx.hub,
-                episode,
-                recall_candidates(episode, topics, ranked, degraded=degraded),
-                space,
-            )
-        except JevCircuitOpenError as exc:
-            raise RetryLaterError(
-                timedelta(seconds=JEV_COOLDOWN_SECONDS), count_attempt=False, reason=str(exc)
-            ) from exc
+        plan = organize_episode(
+            self.ctx.hub,
+            episode,
+            recall_candidates(episode, topics, ranked, degraded=degraded),
+            space,
+        )
         current_space = self.store.read_space(job.space_id)
         if current_space is None:
             raise EpisodeFenceError("The Space was removed")
