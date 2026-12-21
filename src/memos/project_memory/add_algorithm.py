@@ -1194,25 +1194,13 @@ def organize_episode(
     return jsonable(plan)
 
 
-def _pending_formation_count(space: dict, staged: list[dict]) -> int:
-    """Include S4 completions missed by a concurrent Formation's snapshot."""
-    count = int(space.get("staged_since_last_formation") or 0)
-    last = space.get("last_formation_at")
-    if not last:
-        return count
-    # The store already counted rows newer than the Space clock, including legacy jobs.
-    return count + sum(
-        1 for ep in staged if ep.get("awaiting_formation") and ep["updated_at"] <= last
-    )
-
-
 def formation_due(
     space: dict, staged: list[dict], now: datetime, *, formation_count: int, formation_interval: int
 ) -> bool:
     """Whether a quiet Space's staged Episodes have waited long enough for Formation."""
     if not staged:
         return False
-    if _pending_formation_count(space, staged) >= formation_count:
+    if int(space.get("staged_since_last_formation") or 0) >= formation_count:
         return True
     oldest = space.get("first_staged_at") or min(
         (ep["staged_at"] for ep in staged if ep.get("staged_at")), key=time_key, default=now
@@ -1244,7 +1232,7 @@ def organize_staged(
         "warnings": [],
     }
     if staged:
-        count = _pending_formation_count(space, staged)
+        count = int(space.get("staged_since_last_formation") or 0)
         if candidates is None:
             index = RecallIndex(space["id"], topics or [])
             candidates = {ep["id"]: recall_candidates(ep, index) for ep in staged}
@@ -1294,7 +1282,7 @@ def _form(
         status = "active"
         if target:
             status = "moved"
-        elif attempts >= 3 or aged:
+        elif count_attempt and (attempts >= 3 or aged):
             kept = enabled_entry_types() & {"decision", "experience"}
             has_entry = any(d["kind"] in kept for d in ep["drafts"])
             status = "long_unassigned" if has_entry else "archived"

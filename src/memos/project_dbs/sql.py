@@ -266,7 +266,8 @@ def read_space(lock: bool) -> str:
            (SELECT COUNT(*) FROM add_jobs j
              WHERE j.space_id = s.id AND {staged_jobs("j")}
                AND (s.last_formation_time IS NULL
-                    OR j.update_time > s.last_formation_time))
+                    OR j.update_time > s.last_formation_time
+                    OR j.organize_result->'staged'->>'awaiting_formation'='true'))
            AS staged_since_last_formation,
            clock_timestamp() AS commit_clock
     FROM spaces s WHERE s.id = %s {"FOR UPDATE OF s" if lock else ""}"""
@@ -290,7 +291,7 @@ WHERE j.space_id = %s AND {staged_jobs("j")}
 ORDER BY e.last_chat_time DESC, e.id"""
 
 
-READ_STAGED = f"""SELECT {EPISODE_COLUMNS},
+_STAGED_ROWS = f"""SELECT {EPISODE_COLUMNS},
        (SELECT COUNT(DISTINCT m.message_seq) FROM messages m
          WHERE m.project_id = sp.project_id
            AND m.conversation_key = e.conversation_key
@@ -313,7 +314,20 @@ FROM {EPISODE_FROM}
   LEFT JOIN add_jobs pj ON pj.episode_id = p.id
 WHERE j.space_id = %s AND {staged_jobs("j")}
   AND (%s::text[] IS NULL OR e.id = ANY(%s::text[]))
-ORDER BY e.last_chat_time DESC, e.id LIMIT %s"""
+"""
+READ_STAGED = _STAGED_ROWS + "ORDER BY e.last_chat_time DESC, e.id LIMIT %s"
+
+# Interleave first attempts and retries, borrowing unused slots from either queue.
+# A flush is not an attempt and must not reset the wait of an older retry.
+_RETRY = "COALESCE((j.organize_result->'staged'->>'attempts')::int, 0) > 0"
+READ_FORMATION_BATCH = (
+    _STAGED_ROWS
+    + f"""
+ORDER BY row_number() OVER (PARTITION BY {_RETRY}
+    ORDER BY COALESCE((j.organize_result->'staged'->>'last_attempt_at')::timestamptz,
+                      (j.organize_result->'staged'->>'at')::timestamptz, j.accept_time), e.id),
+    ({_RETRY}) LIMIT %s"""
+)
 
 
 def load_episode(lock: bool) -> str:

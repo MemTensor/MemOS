@@ -1274,3 +1274,52 @@ def test_reused_message_ids_reach_both_tasks_and_timeline_entries(store, project
     refs = [row["source_refs"][0] for row in topic["timeline"]]
     assert [(ref["message_id"], ref["message_seq"]) for ref in refs] == [("same", 1), ("same", 2)]
     assert [row["sources"][0]["message_id"] for row in topic["timeline"]] == ["same", "same"]
+
+
+@pytest.mark.parametrize("size", [49, 50, 51, 52, 100, 101])
+def test_background_alternates_fresh_and_retry_without_using_chat_time(store, size):
+    with store.transaction() as cur:
+        cur.execute(
+            """INSERT INTO episodes(id,space_id,conversation_key,message_seq_start,
+            message_seq_end,first_chat_time,last_chat_time)
+            SELECT i::text,'test',i::text,1,1,now(),now()+i*interval '1 day' FROM generate_series(1,%s)i""",
+            (size,),
+        )
+        cur.execute("""INSERT INTO add_jobs(episode_id,space_id,conversation_key,user_id,task_ids,
+            stage,accept_time,drafts,organize_result)
+            SELECT id,'test',id,'user','{t}',5,now(),'[{}]',jsonb_build_object('staged',
+            jsonb_build_object('at',now()+id::int*interval '1 second','attempts',0,
+            'awaiting_formation',true)) FROM episodes""")
+    seen = set()
+    for _ in range(4):
+        page = store.read_staged("test", limit=50, background=True)
+        ids = [e["id"] for e in page]
+        assert len(set(ids)) == min(50, size)
+        if not seen:
+            assert ids == [str(i) for i in range(1, min(50, size) + 1)]
+        else:
+            assert len(seen.intersection(ids)) >= 25
+        seen.update(ids)
+        with store.transaction() as cur:
+            cur.execute(
+                """UPDATE add_jobs SET organize_result=jsonb_build_object('staged',
+                jsonb_build_object('attempts',1,'last_attempt_at',clock_timestamp()))
+                WHERE episode_id=ANY(%s)""",
+                (ids,),
+            )
+        if len(seen) == size:
+            break
+    assert len(seen) == size
+    assert store.staged_episode_ids("test")[0] == str(size)
+
+
+@pytest.mark.parametrize("age", [7 * 86400 - 1, 7 * 86400, 8 * 86400])
+def test_flush_preserves_expired_unassigned_drafts_until_background(store, project_db, age):
+    runtime = _settled_runtime(store, project_db, _staging_hub(cluster=False), formation_interval=1)
+    before = store.read_staged("test")
+    later = max(ep["staged_at"] for ep in before) + timedelta(seconds=age)
+    runtime.now = lambda: later
+    assert runtime.flush("test")["staged_remaining"] == 2
+    assert all(ep["drafts"] and ep["staged_attempts"] == 0 for ep in store.read_staged("test"))
+    assert runtime.form_space("test")["ran"]
+    assert store.staged_count("test") == (2 if age < 7 * 86400 else 0)

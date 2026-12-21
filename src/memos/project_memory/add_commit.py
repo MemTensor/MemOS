@@ -820,6 +820,11 @@ def _write_staged_updates(
             "attempts": update["attempts"],
             "moved_to": target,
         }
+        previous = (episode.get("organize_result") or {}).get("staged") or {}
+        if update["attempts"] > int(previous.get("attempts") or 0):
+            staged["last_attempt_at"] = now.isoformat()
+        elif previous.get("last_attempt_at"):
+            staged["last_attempt_at"] = previous["last_attempt_at"]
         # A moved Episode stays staged until the carrier's S4 commits its entries and writes
         # the receipt; only then does its Topic become part of the Episode.
         end = AddOutcome.STAGED if update["status"] in ("active", "moved") else AddOutcome.SKIPPED

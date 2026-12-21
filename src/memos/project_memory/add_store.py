@@ -409,12 +409,19 @@ class PostgresAddStore:
             return [row["id"] for row in cursor.fetchall()]
 
     def read_staged(
-        self, space_id: str, limit: int = 50, *, episode_ids: list[str] | None = None
+        self,
+        space_id: str,
+        limit: int = 50,
+        *,
+        episode_ids: list[str] | None = None,
+        background: bool = False,
     ) -> list[dict[str, Any]]:
-        """Staged Episodes, latest conversation time first, with their Turn count and where
-        their predecessor went."""
+        """Rotate background work by wait time. Keep flush pages in conversation order."""
         with self.transaction(readonly=True) as cursor:
-            cursor.execute(sql.READ_STAGED, (space_id, episode_ids, episode_ids, limit))
+            cursor.execute(
+                sql.READ_FORMATION_BATCH if background else sql.READ_STAGED,
+                (space_id, episode_ids, episode_ids, limit),
+            )
             rows = cursor.fetchall()
         staged = []
         for row in rows:
