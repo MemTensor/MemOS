@@ -7,7 +7,12 @@ from unittest.mock import Mock
 import pytest
 
 from memos.project_memory import decision_recall
-from memos.project_memory.decision_select import SelectionPendingError, select_decisions
+from memos.project_memory.decision_select import (
+    SelectionPendingError,
+    inline_inputs,
+    inline_matches,
+    select_decisions,
+)
 from memos.project_memory.judge import Answer, ModelError, ModelHub
 
 
@@ -82,27 +87,52 @@ def test_shared_historical_targets_are_included_once_with_their_objections():
             "d8": "none",
         }
     )
-    selected, matches = select_decisions(hub, old, new)
-    assert selected == old[:3]
+    selected, pending = select_decisions(hub, old, new)
+    assert selected == old
+    inputs = inline_inputs(selected, pending)
+    matches = inline_matches(inputs, json.loads(engine.generate.return_value)["answers"])
     assert set(matches) == {"d4", "d5", "d7"}
     assert matches["d4"] == matches["d5"]
     (target,) = matches["d4"]
     assert target["relation"] == "possible_partial_replace"
     assert target["clause"] == "d0.c2" and target["clause_text"] == "Timeout is 30 s."
     assert matches["d7"][0]["id"] == "d2"
-    engine.generate.assert_called_once()
-    system, user = engine.generate.call_args.args[0]
-    assert system["content"].isascii()
-    assert "independent" not in system["content"] and '"link"' not in system["content"]
-    assert "支付接口" in user["content"] and "Unrelated message" not in user["content"]
-    assert "criteria" not in user["content"] and user["content"].count("d0.c2") == 1
+    engine.generate.assert_not_called()
+    assert set(inputs["history_clauses"]) == {"d0", "d2", "d3"}
+
+
+def _combined(old, new, choices, candidates=None):
+    hub, engine = model({})
+    selected, pending = select_decisions(hub, old, new, candidates)
+    engine.generate.assert_not_called()
+    return inline_matches(inline_inputs(selected, pending), choices)
+
+
+def test_selection_shows_speakers_only_for_eligible_parents():
+    old = [
+        {**history("d0"), "author_name": "Ann"},
+        {**history("d1"), "author_name": "Cara"},
+    ]
+    new = {"id": "d2", "author_name": "Ben", "content": "Timeout is 60 s."}
+    hub = Mock()
+    hub.judge.return_value = {
+        "d2": Answer("d2", "matched"),
+        "d2:d0": Answer("d2:d0", "conflict:d0.c2"),
+    }
+    _, matches = select_decisions(hub, old, [new], {"d2": ["d0"]})
+    _, payload, _ = hub.judge.call_args.args
+    assert payload["history_authors"] == {"d0": "Ann"}
+    assert payload["incoming"][0]["author_name"] == "Ben"
+    assert matches["d2"][0]["relation"] == "possible_conflict"
 
 
 def test_selection_rejects_incoming_pairs():
-    hub, engine = model({"d1": "none", "d2": "none", "d1:d2": "partial:d2.c1"})
     with pytest.raises(ModelError):
-        select_decisions(hub, [history("d0")], [incoming("d1"), incoming("d2")])
-    assert engine.generate.call_count == 2
+        _combined(
+            [history("d0")],
+            [incoming("d1"), incoming("d2")],
+            {"d1": "none", "d2": "none", "d1:d2": "partial:d2.c1"},
+        )
 
 
 @pytest.mark.parametrize(
@@ -119,9 +149,8 @@ def test_selection_rejects_incoming_pairs():
     ],
 )
 def test_missing_invalid_or_cross_candidate_choices_fail_closed(choices):
-    hub, _ = model(choices)
     with pytest.raises(ModelError):
-        select_decisions(hub, [history("d0"), history("d1")], [incoming("d2")], {"d2": ["d0"]})
+        _combined([history("d0"), history("d1")], [incoming("d2")], choices, {"d2": ["d0"]})
 
 
 def test_omitted_candidate_mapping_is_not_empty_recall():
@@ -135,57 +164,35 @@ def test_three_targets_plus_context_allowed_four_or_incomplete_pending():
     keys = ["d0", "d1", "d2", "d3"]
     old = [history(k) for k in keys] + [history("d4", "d0")]
     choices = {"d5": "matched", **{f"d5:{k}": f"update:{k}.c1" for k in keys[:3]}}
-    hub, _ = model(choices)
-    selected, _ = select_decisions(hub, old, [incoming("d5")])
-    assert [r["id"] for r in selected] == ["d0", "d1", "d2", "d4"]
+    assert len(_combined(old, [incoming("d5")], choices)["d5"]) == 3
     for answer in [
         dict(choices, **{"d5:d3": "update:d3.c1"}),
         {"d5": "incomplete"},
         {"d5": "overflow"},
     ]:
-        hub, _ = model(answer)
         with pytest.raises(SelectionPendingError):
-            select_decisions(hub, old, [incoming("d5")])
+            _combined(old, [incoming("d5")], answer)
 
 
 def test_jev_uses_choice_questions_and_requires_complete_answers():
     jev = Mock()
     hub = ModelHub(jev={"merge.decision": jev})
     jev.answer.return_value = {"d1": Answer("d1", "none")}
-    with pytest.raises(ModelError):
-        select_decisions(hub, [history("d0")], [incoming("d1")])
+    _, pending = select_decisions(hub, [history("d0")], [incoming("d1")])
+    assert pending["d1"] == [{"id": "d0", "pending": True}]
+    jev.answer.assert_called_once()
     scope, _, questions = jev.answer.call_args.args
     assert scope == "dec.select" and "partial:d0.c2" in questions["d1:d0"]["criteria"]
     jev.answer.return_value["d1:d0"] = Answer("d1:d0", "none")
     assert select_decisions(hub, [history("d0")], [incoming("d1")]) == ([], {})
 
 
-def test_missing_answer_retries_once():
-    hub, engine = model({})
-    engine.generate.side_effect = ['{"answers":{}}', '{"answers":{"d0":"none"}}']
-    assert select_decisions(hub, [history("d1")], [incoming("d0")]) == ([], {})
-    assert engine.generate.call_count == 2
-
-
-def test_overflow_rechecks_only_affected_history_and_preserves_other_matches():
-    hub, engine = model({})
-    engine.generate.side_effect = [
-        '{"answers":{"d2":"overflow","d3":"matched","d3:d1":"replace:d1.c1"}}',
-        '{"answers":{"d2":"matched","d2:d0":"partial:d0.c2"}}',
-    ]
-    selected, matches = select_decisions(
-        hub,
-        [history("d0"), history("d1")],
-        [incoming("d2"), incoming("d3")],
-        {"d2": ["d0"], "d3": ["d1"]},
-    )
-    assert [r["id"] for r in selected] == ["d0", "d1"]
-    assert matches["d2"][0]["id"] == "d0"
-    assert matches["d3"][0]["id"] == "d1"
-    assert engine.generate.call_count == 2
-    retry = json.loads(engine.generate.call_args.args[0][1]["content"])
-    assert set(retry["history"]) == {"d0"}
-    assert [r["id"] for r in retry["incoming"]] == ["d2"]
+def test_overflow_defers_to_status_without_retry():
+    backend = Mock()
+    backend.answer.return_value = {"d1": Answer("d1", "overflow"), "d1:d0": Answer("d1:d0", "none")}
+    _, pending = select_decisions(ModelHub(jev=backend), [history("d0")], [incoming("d1")])
+    backend.answer.assert_called_once()
+    assert pending["d1"][0]["pending"]
 
 
 @pytest.mark.parametrize(
@@ -202,8 +209,8 @@ def test_truncated_or_duplicate_selections_cannot_certify_empty_history(broken):
     hub, engine = model({})
     engine.generate.return_value = broken
     with pytest.raises(ModelError):
-        select_decisions(hub, [history("d1")], [incoming("d0")])
-    assert engine.generate.call_count == 2
+        parsed = hub.write("dec.status", "test")
+        _combined([history("d1")], [incoming("d0")], parsed)
 
 
 def test_status_always_rejects_duplicate_action_fields(monkeypatch):
@@ -230,5 +237,7 @@ def test_malformed_jev_selection_uses_model_fallback(monkeypatch, bad_choice):
     post.return_value.json.return_value = {"answers": {"d0": {"choice": bad_choice}}}
     monkeypatch.setattr("memos.project_memory.judge.requests.post", post)
     hub = ModelHub(engine, jev={"merge.decision": jev})
-    assert select_decisions(hub, [history("d1")], [incoming("d0")]) == ([], {})
-    engine.generate.assert_called_once()
+    selected, pending = select_decisions(hub, [history("d1")], [incoming("d0")])
+    assert selected == [history("d1")] and pending["d0"][0]["pending"]
+    post.assert_called_once()
+    engine.generate.assert_not_called()

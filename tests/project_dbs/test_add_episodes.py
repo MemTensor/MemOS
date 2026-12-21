@@ -211,6 +211,43 @@ def test_split_episode_writes_the_segments_and_relinks_the_successor(pg_db, chai
     assert [m.message_seq for m in pg_db.list_episode_messages(n2)] == [5, 6]
 
 
+@pytest.mark.parametrize("closed_before_split", [False, True])
+def test_split_refreshes_successor_gate_before_s3(pg_db, chain, closed_before_split):
+    _, space_id, job, episode, successor = chain
+    if closed_before_split:
+        assert pg_db.close_open_episodes(space_id) == [successor]
+    tail, current, segments, jobs = _two_way_split(job, episode)
+    _segment_in_one_transaction(pg_db, job, current, segments, jobs)
+    if not closed_before_split:
+        assert pg_db.close_open_episodes(space_id) == [successor]
+
+    following = pg_db.claim_job(AddStage.SEGMENT, LEASE)
+    assert following.episode_id == successor
+    pg_db.advance_job(None, following, AddStage.EXTRACT)
+    with pg_db._tx() as cur:
+        cur.execute(
+            """SELECT episode_id, previous_episode_id FROM project_memory.add_jobs
+               WHERE episode_id = ANY(%s)""",
+            ([tail, successor],),
+        )
+        assert dict(cur.fetchall()) == {tail: episode.id, successor: tail}
+        # The original has finished, but its last segment is still in S2.
+        cur.execute(
+            "UPDATE project_memory.add_jobs SET stage = 5 WHERE episode_id = %s", (episode.id,)
+        )
+        cur.execute(
+            "UPDATE project_memory.add_jobs SET stage = 3 WHERE episode_id = %s", (successor,)
+        )
+    assert pg_db.claim_job(AddStage.ORGANIZE_TOPICS, LEASE) is None
+    last = pg_db.claim_job(AddStage.EXTRACT, LEASE)
+    assert last.episode_id == tail
+    pg_db.advance_job(None, last, AddStage.ORGANIZE_TOPICS)
+    last = pg_db.claim_job(AddStage.ORGANIZE_TOPICS, LEASE)
+    assert last.episode_id == tail
+    pg_db.advance_job(None, last, AddStage.ORGANIZE_ENTRIES)
+    assert pg_db.claim_job(AddStage.ORGANIZE_TOPICS, LEASE).episode_id == successor
+
+
 def test_a_lost_lease_rolls_the_split_back(pg_db, chain):
     """advance_job comes first: a lost lease stops the stage before its business writes."""
     _, _, job, episode, _ = chain
@@ -249,9 +286,8 @@ def _two_way_split(job, episode):
 
 
 def test_split_relinks_the_successor_without_its_job_row(pg_db, chain):
-    """The split relinks the successor's Episode only (its job's claim gates read
-    episodes.previous_episode_id), so a transaction holding the successor's job row, as
-    acceptance does before it updates the Episode, never makes the split wait on it."""
+    """The successor refreshes its own job when it leaves S1. Splitting never
+    waits on the job row that acceptance holds while appending messages."""
     _, _, job, episode, successor = chain
     n1, current, segments, jobs = _two_way_split(job, episode)
     conn = pg_db.pool.getconn()

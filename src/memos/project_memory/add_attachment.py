@@ -119,6 +119,7 @@ def refresh_topic_plan(store: PostgresAddStore, plan: dict, *, embedder: Any | N
         # Embedding is a model call: do it before the read transaction is opened.
         vectors = dict(zip(queries, embedder(list(queries.values())), strict=False))
     with store.transaction(readonly=True) as cur:
+        cur.execute(sql.REPEATABLE_READ)
         fresh = _snapshots(cur, out["space_id"], ids)
         if fresh.keys() != set(ids):
             raise EpisodeFenceError("An attached Topic no longer exists in this Space")
@@ -238,8 +239,8 @@ def _attach_topics(cur: Any, plan: dict, episodes: dict) -> tuple[dict, list[str
                     topic_create(
                         {
                             "topic_name": topic["topic_name"],
-                            "create_time": min(starts),
-                            "update_time": max(ends),
+                            "first_chat_time": min(starts),
+                            "last_chat_time": max(ends),
                         }
                     ),
                 )
@@ -249,10 +250,9 @@ def _attach_topics(cur: Any, plan: dict, episodes: dict) -> tuple[dict, list[str
 
     # Only the target's presence is checked, not topics.version: other Episodes' S4 commits
     # (entries, sources, a rewritten summary) do not invalidate an assignment.
-    fresh = _snapshots(cur, space, list(ids))
-    for assignment in plan["assignments"]:
-        basis = assignment["topic"]
-        if basis["id"] in ids and basis["id"] not in fresh:
+    if ids:
+        cur.execute(sql.SELECTED_TOPIC_IDS, (space, list(ids)))
+        if {row["id"] for row in cur.fetchall()} != set(ids):
             raise VersionConflictError("Attachment target no longer in scope")
     if creates:
         change = TopicChangeSet(

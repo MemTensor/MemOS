@@ -47,9 +47,9 @@ def add_job(pg_db, space_id, stage, *, previous=None, conversation="c", accept="
         )
         cur.execute(
             f"""INSERT INTO project_memory.add_jobs (episode_id, space_id, conversation_key,
-                   user_id, task_ids, stage, accept_time, close_due_time)
-                VALUES (%s, %s, %s, 'u', '{{t}}', %s, {accept}, %s)""",
-            (episode_id, space_id, conversation, int(stage), close_due),
+                   user_id, task_ids, stage, accept_time, close_due_time, previous_episode_id)
+                VALUES (%s, %s, %s, 'u', '{{t}}', %s, {accept}, %s, %s)""",
+            (episode_id, space_id, conversation, int(stage), close_due, previous),
         )
     return episode_id
 
@@ -85,7 +85,10 @@ def test_claim_takes_the_oldest_and_sets_a_lease(pg_db, space):
     assert (job.episode_id, job.stage) == (older, AddStage.EXTRACT)
     [event] = job.stage_events
     assert event.event == "claimed"
-    assert event.detail == {"label": "extract", "token": job.lease_token}
+    assert event.detail["label"] == "extract" and event.detail["token"] == job.lease_token
+    timing = event.detail["timing"]
+    assert timing["enqueued_at"] and not timing["has_predecessor"]
+    assert timing["predecessor_at"] is timing["lease_expired_at"] is None
     assert job.lease_token and job.lease_until is not None
     assert claim(pg_db, AddStage.EXTRACT).episode_id == newer  # older is leased
     assert claim(pg_db, AddStage.EXTRACT) is None
@@ -129,6 +132,11 @@ def test_a_deleted_previous_episode_opens_the_gate(pg_db, space):
     assert claim(pg_db, AddStage.ORGANIZE_TOPICS) is None
     with pg_db._tx() as cur:
         cur.execute("DELETE FROM project_memory.episodes WHERE id = %s", (first,))
+        cur.execute(
+            "SELECT previous_episode_id FROM project_memory.add_jobs WHERE episode_id = %s",
+            (second,),
+        )
+        assert cur.fetchone() == (None,)
     assert claim(pg_db, AddStage.ORGANIZE_TOPICS).episode_id == second
 
 
@@ -649,6 +657,29 @@ def test_s4_rechecks_expiry_after_a_row_lock_wait(pg_db, space, operation):
         "retry": lambda: pg_db.retry_job(job, timedelta(), {"reason": "VERSION_CONFLICT"}),
         "fail": lambda: pg_db.fail_job(job, {"reason": "MODEL_CALL_FAILED"}),
     }[operation]
+    _assert_fenced_after_wait(pg_db, eid, job, action)
+
+
+@pytest.mark.parametrize("operation", ["renew", "advance", "retry", "fail", "checkpoint"])
+def test_s2_rechecks_expiry_after_a_row_lock_wait(pg_db, space, operation):
+    from memos.project_memory.add_queue.steps import ExtractStep, StepContext
+    from memos.project_memory.add_store import PostgresAddStore
+
+    store = PostgresAddStore({"embedding_dimension": 8}, pool=pg_db.pool)
+    step = ExtractStep(pg_db, StepContext(store, None))
+    eid = add_job(pg_db, space, AddStage.EXTRACT)
+    job = claim(pg_db, AddStage.EXTRACT, timedelta(seconds=0.6))
+    action = {
+        "checkpoint": lambda: step._checkpoint(job, {"windows_done": 1}, []),
+        "renew": lambda: pg_db.renew_extract_job(job, LEASE),
+        "advance": lambda: pg_db.advance_job(None, job, AddStage.ORGANIZE_TOPICS),
+        "retry": lambda: pg_db.retry_job(job, timedelta(), {"type": "ModelError"}),
+        "fail": lambda: pg_db.fail_job(job, {"type": "TimeoutError"}),
+    }[operation]
+    _assert_fenced_after_wait(pg_db, eid, job, action)
+
+
+def _assert_fenced_after_wait(pg_db, eid, job, action):
     with ThreadPoolExecutor(max_workers=1) as executor:
         with pg_db._tx() as cur:
             cur.execute(
@@ -677,4 +708,4 @@ def test_s4_rechecks_expiry_after_a_row_lock_wait(pg_db, space, operation):
     assert job_row(pg_db, eid)[2:6] == (0, job.lease_token, True, None)
     next_job = claim(pg_db, job.stage)
     assert next_job.lease_token != job.lease_token
-    assert next_job.organize_result.s4_expirations == 1
+    assert getattr(next_job.organize_result, f"s{int(job.stage)}_expirations") == 1

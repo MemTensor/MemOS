@@ -16,7 +16,6 @@ from memos.project_memory.add_queue.steps import entries as entries_module
 from memos.project_memory.judge import Answer
 from tests.project_memory import test_add_store, test_add_topics
 from tests.project_memory.helpers import (
-    decision_gate,
     drain,
     extract_reply,
     model_hub,
@@ -135,23 +134,11 @@ def _lane_hub():
         raise AssertionError(f"Unexpected model operation {scope}")
 
     hub.write.side_effect = write
-    # Continuation is answered "yes": every Episode here follows the one before it. The
-    # decision gate keeps these statements (none is a personal preference), the staged seed is
-    # new work Formation forms, the timeline/experience the lanes record are real changes
-    # backed by this Episode, and a recalled entry is about the same matter; every other
-    # question stays "no".
-    keep = {
-        "episode.boundary",
-        "episode.gate.timeline",
-        "episode.gate.experience",
-        "exp.relevant",
-        "exp.gate",
+    # Each Episode continues the previous one, and a recalled card is relevant.
+    keep = {"episode.boundary", "exp.relevant"}
+    hub.judge.side_effect = lambda scope, state, questions: {
+        q: Answer(q, "yes" if scope in keep else "no") for q in questions
     }
-    hub.judge.side_effect = lambda scope, state, questions: (
-        decision_gate(questions)
-        if scope == "episode.gate.decision"
-        else {q: Answer(q, "yes" if scope in keep else "no") for q in questions}
-    )
     return hub
 
 

@@ -830,7 +830,7 @@ def attach_metadata(hub: ModelHub, plan: dict, limits: LengthSettings = LIMITS) 
         if warning and warning not in warnings:
             warnings.append(warning)
     if candidates:
-        for did, targets in choose_routes(candidates, scores).items():
+        for did, targets in choose_routes(candidates, scores, warnings=warnings).items():
             field = (
                 "timeline_routes" if candidates[did][0]["kind"] == "timeline" else "entry_routes"
             )

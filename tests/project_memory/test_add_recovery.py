@@ -1,0 +1,147 @@
+"""Real queue gates, failed predecessor decisions and guarded operator replay."""
+
+from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
+from types import SimpleNamespace
+
+import pytest
+
+from memos.project_dbs.item import AddStage
+from memos.project_memory.add_queue import Worker
+from tests.project_memory import test_add_runtime as pipeline
+
+
+store = pipeline.store
+add_store = pipeline.add_store
+LEASE = timedelta(minutes=1)
+
+
+def _submit(runtime, task, conversation="chat"):
+    runtime.accept(
+        SimpleNamespace(
+            task_id=task,
+            user_id="member",
+            session_id=conversation,
+            space_ids=["test"],
+            messages=[{"role": "user", "message_id": task, "content": f"Use {task} connections."}],
+        )
+    )
+    (eid,) = runtime.acceptance.close_open("test", conversation)
+    return eid
+
+
+def _failed(runtime, stage, reason="MODEL_CALL_FAILED"):
+    eid = _submit(runtime, "eight")
+    for step in runtime.steps[: stage - 1]:
+        Worker(runtime.db, step, 1, LEASE).run_job(runtime.db.claim_job(step.stage, LEASE))
+    for _ in range(3):
+        job = runtime.db.claim_job(AddStage(stage), LEASE)
+        assert job.episode_id == eid
+        runtime.db.fail_job(job, {"reason": reason})
+    return eid
+
+
+@pytest.mark.parametrize("stage", [1, 2, 3, 4])
+def test_replay_releases_waiting_conversation_in_order(store, project_db, stage):
+    runtime = pipeline._runtime(store, project_db, pipeline._staging_hub())
+    first = _failed(runtime, stage)
+    second = _submit(runtime, "nine")
+    _submit(runtime, "ten", "independent")
+    pipeline._drain(runtime)
+    assert pipeline._drain(runtime) == 0
+    assert runtime.status("ten", "member")["status"] == "completed"
+    assert runtime.status("nine", "member")["status"] == ("completed" if stage == 4 else "running")
+    recovery = runtime.recovery
+    if stage == 4:
+        assert not recovery.blocked()
+    else:
+        (block,) = recovery.blocked()
+        assert block["failed_stage"] == stage and block["blocker_id"] == first
+        assert block["affected_tasks"] == 1 and block["blocked_since"]
+        assert recovery.inspect("test", second)["state"] == "blocked"
+        assert recovery.inspect("test", second)["blocker_id"] == first
+    failed = recovery.inspect("test", first)
+    assert failed["reason"] == "MODEL_CALL_FAILED"
+    version = failed["version"]
+    with ThreadPoolExecutor(2) as pool:
+        assert sorted(pool.map(lambda _: recovery.replay("test", first, version), range(2))) == [
+            False,
+            True,
+        ]
+    assert store.load_episode(first)["stage"] == stage
+    _submit(runtime, "eleven")
+    pipeline._drain(runtime)
+    assert not recovery.blocked()
+    assert not recovery.replay("test", first, version)
+    for task in ("eight", "nine", "ten", "eleven"):
+        assert runtime.status(task, "member")["status"] == "completed"
+    (job,) = project_db.get_task_jobs("eight")
+    assert sum(e.event == "replayed" for e in job.stage_events) == 1
+    assert len(store.read_staged("test")) == 4
+
+
+def test_replay_requires_unchanged_input_and_no_receipt(store, project_db):
+    runtime = pipeline._runtime(store, project_db, pipeline._staging_hub())
+    first = _failed(runtime, 1)
+    _submit(runtime, "nine")
+    _submit(runtime, "ten")
+    recovery = runtime.recovery
+    assert recovery.blocked()[0]["affected_tasks"] == 2
+    version = recovery.inspect("test", first)["version"]
+    assert not recovery.replay("other", first, version)
+    with store.transaction() as cur:
+        cur.execute("UPDATE messages SET content='Changed' WHERE message_id='eight'")
+    assert not recovery.replay("test", first, version)
+    with store.transaction() as cur:
+        cur.execute(
+            """UPDATE add_jobs SET organize_result=organize_result ||
+                     '{"receipt":{"commit_key":"old"}}' WHERE episode_id=%s""",
+            (first,),
+        )
+    assert not recovery.inspect("test", first)["version"]
+    assert store.load_episode(first)["stage"] == 6
+
+
+@pytest.mark.parametrize("reason", ["SPACE_CLEARED", "INVALID_EVIDENCE", "UNKNOWN"])
+def test_operator_cannot_bypass_terminal_failures(store, project_db, reason):
+    runtime = pipeline._runtime(store, project_db, pipeline._staging_hub())
+    first = _failed(runtime, 1, reason)
+    assert not runtime.recovery.inspect("test", first)["version"]
+    assert not runtime.recovery.replay("test", first, "")
+    assert store.load_episode(first)["stage"] == 6
+
+
+def test_inspection_distinguishes_lease_and_retry_waits(store, project_db):
+    runtime = pipeline._runtime(store, project_db, pipeline._staging_hub())
+    eid = _submit(runtime, "eight")
+
+    def state():
+        return runtime.recovery.inspect("test", eid)["state"]
+
+    assert state() == "ready"
+    job = project_db.claim_job(AddStage.SEGMENT, LEASE)
+    assert state() == "running"
+    project_db.retry_job(job, LEASE, None, count_attempt=False)
+    assert state() == "retry_wait"
+    with store.transaction() as cur:
+        cur.execute(
+            "UPDATE add_jobs SET next_retry_time=NULL, lease_until=now()-interval '1 second'"
+        )
+    assert state() == "lease_expired"
+
+
+def test_new_failure_requires_fresh_inspection_and_clear_forbids_replay(store, project_db):
+    runtime = pipeline._runtime(store, project_db, pipeline._staging_hub())
+    first = _failed(runtime, 1)
+    recovery = runtime.recovery
+    version = recovery.inspect("test", first)["version"]
+    assert recovery.replay("test", first, version)
+    for _ in range(3):
+        project_db.fail_job(project_db.claim_job(AddStage.SEGMENT, LEASE), {"type": "ModelError"})
+    assert not recovery.replay("test", first, version)
+    current = recovery.inspect("test", first)["version"]
+    assert current
+    with store.transaction() as cur:
+        cur.execute("UPDATE spaces SET clear_time=clock_timestamp() WHERE id='test'")
+    assert not recovery.replay("test", first, current)
+    assert not recovery.inspect("test", first)["version"]

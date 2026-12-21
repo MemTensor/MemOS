@@ -28,12 +28,14 @@ def _row(mid, role, content="", calls=None):
 
 def _edit(path):
     arguments = json.dumps({"file_path": path, "new_string": "POOL = 8"})
-    return {"function": {"name": "Edit", "arguments": arguments}}
+    return {"id": path, "function": {"name": "Edit", "arguments": arguments}}
 
 
 MESSAGES = [
     _row("ask", "user", "Keep the pool at 8 in src/pool.py."),
     _row("edit", "assistant", "Set POOL = 8.", [_edit("src/pool.py"), _edit("src/db.py")]),
+    {**_row("pool-ok", "tool", "success"), "tool_call_id": "src/pool.py"},
+    {**_row("db-ok", "tool", "success"), "tool_call_id": "src/db.py"},
 ]
 
 

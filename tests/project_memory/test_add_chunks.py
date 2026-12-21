@@ -404,3 +404,112 @@ def test_invalid_or_unsupported_python_keeps_line_fallback(source, monkeypatch):
     assert field(rows) == body
     monkeypatch.setenv("PROJECT_MEMORY_PYTHON_CAST", "0")
     assert [r.content for r in rows] == [r.content for r in run([msg(1, "user", body)], settings)]
+
+
+def assert_protected(language, declarations, *, outer="", close="", marker="```"):
+    source = "\n".join([outer, *declarations, close]).replace("\n", "\r\n")
+    body = f"说明\r\n{marker}{language}\r\n{source}\r\n{marker}\r\n结束"
+    budget = max(len("".join(fn.split())) for fn in declarations) + 3
+    settings = ChunkSettings(code_chars=budget)
+    rows = run([msg(1, "assistant", body)], settings)
+    assert field(rows) == body == "".join(r.content for r in rows)
+    assert all(body[r.source_start : r.source_end] == r.content for r in rows)
+    assert all(r.chunk_kind == "code" and len("".join(r.content.split())) <= budget for r in rows)
+    for fn in declarations:
+        assert any(fn.replace("\n", "\r\n") in r.content for r in rows)
+
+
+@pytest.mark.parametrize(
+    ("language", "declaration"),
+    [
+        ("js", 'function fN(x) {\n  const s = "结果 }"; // {\n  return x + s;\n}'),
+        ("js", "function halfN(x) {\n  return x / 2;\n}"),
+        ("JavaScript", "const fN = x => {\n  return x + 123;\n};"),
+        ("TS", "export const fN = (x: number): number => {\n  return x + 1;\n};"),
+        (
+            "typescript",
+            "export async function fN(\n  x: number\n): Promise<number> {\n  return x;\n}",
+        ),
+        ("c", "static int fN(int x)\n{\n  /* }\n  { */ return x + 1;\n}"),
+        ("go", "func (s *Server) F_N() string {\n  return `结果 }`\n}"),
+        ("golang", "func fN(x int) int {\n  return x + 1\n}"),
+        ("js", "class C_N {\n  method() {\n    return 123;\n  }\n}"),
+    ],
+)
+def test_fenced_declarations_stay_whole(language, declaration):
+    assert_protected(language, [declaration.replace("N", str(i)) for i in range(6)])
+
+
+@pytest.mark.parametrize(
+    ("outer", "head"), [("class C {", "async m"), ("function f() {", "function h")]
+)
+def test_oversized_declarations_keep_inner_functions(outer, head):
+    methods = [f"  {head}{i}() {{\n    return 123;\n  }}" for i in range(6)]
+    assert_protected("ts", methods, outer=outer, close="}", marker="~~~")
+
+
+@pytest.mark.parametrize(
+    ("language", "tail"),
+    [
+        ("js", "const t = `value ${x}`;"),
+        ("js", "const pattern = /[}{]/;"),
+        ("typescript", "/* unclosed"),
+        ("go", "func broken() {"),
+        ("c", "#define SUM(x) \\\n  (x + 1)"),
+        ("c", 'char *s = "unterminated;'),
+        pytest.param("js", "x" * 512_000, id="over-scan-limit"),
+        ("java", ""),
+    ],
+)
+def test_declaration_fallback_matches_plain_lines(language, tail):
+    head = {"go": "func f() int", "c": "int f()"}.get(language, "function f()")
+    body = f"~~~{language}\n" + (head + " {\n  return 123;\n}\n") * 6 + tail + "\n~~~"
+    settings = ChunkSettings(code_chars=34)
+    rows = run([msg(1, "user", body)], settings)
+    unknown = body.replace(language, "x" * len(language), 1)
+    baseline = run([msg(1, "user", unknown)], settings)
+    assert [r.source_end for r in rows] == [r.source_end for r in baseline]
+    assert field(rows) == body
+
+
+def test_mixed_fences_and_unclosed_tail():
+    js = "function calculate() {\n  return 12345;\n}"
+    go = "func calculate() int {\n  return 12345\n}"
+    body = "~~~js\n" + (js + "\n") * 3 + "~~~\n讨论\n```go\n" + (go + "\n") * 3 + "```"
+    settings = ChunkSettings(code_chars=60)
+    rows = run([msg(1, "user", body)], settings)
+    assert field(rows) == body
+    assert sum(r.content.count(js) for r in rows) == 3
+    assert sum(r.content.count(go) for r in rows) == 3
+    unclosed = body[:-3]
+    baseline = run([msg(1, "user", unclosed.replace("```go", "```xx"))], settings)
+    actual = run([msg(1, "user", unclosed)], settings)
+    assert [r.source_end for r in actual] == [r.source_end for r in baseline]
+
+
+@pytest.mark.parametrize(
+    ("language", "head"),
+    [("bash", "function deployN {"), ("sh", "deployN() \n{"), ("Shell", "deployN () {")],
+)
+def test_shell_functions_stay_whole(language, head):
+    functions = [
+        head.replace("N", str(i)) + '\n  echo "结果 }" # {\n  echo ${HOME}\n} # done'
+        for i in range(6)
+    ]
+    assert_protected(language, functions)
+
+
+@pytest.mark.parametrize("outer", ["", "deploy() {"])
+def test_shell_continuations_stay_whole_even_inside_large_functions(outer):
+    commands = [f"  echo step{i} \\\n    --name 'release' \\\n    --verbose" for i in range(6)]
+    assert_protected("bash", commands, outer=outer, close="}" if outer else "")
+
+
+@pytest.mark.parametrize("tail", ["cat <<EOF\n}\nEOF", 'echo "unfinished', "fn() {", "echo x \\"])
+def test_uncertain_shell_uses_original_line_fallback(tail):
+    body = "~~~bash\n" + "foo() {\n  echo ok\n}\n" * 6 + tail + "\n~~~"
+    settings = ChunkSettings(code_chars=24)
+    rows = run([msg(1, "user", body)], settings)
+    baseline = run([msg(1, "user", body.replace("bash", "xxxx"))], settings)
+    assert [r.source_end for r in rows] == [r.source_end for r in baseline]
+    assert field(rows) == body
