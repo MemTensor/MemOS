@@ -428,6 +428,7 @@ class EpisodeAddRuntime:
             self.embedder,
             self.store.dim,
             model_id=self.embedding_model_id,
+            cache=self.context.projection_cache,
         )
         refresh_candidates(self.store, changeset)
         return changeset

@@ -30,6 +30,7 @@ from memos.log import get_logger
 from memos.project_dbs import sql
 from memos.project_dbs.item import AddOutcome, AddStage, JsonPart, add_outcome
 from memos.project_memory.add_commit import DraftWitnessError, EpisodeFenceError
+from memos.project_memory.add_index import ProjectionCache
 from memos.project_memory.add_queue.base_step import BaseStep, StepResult
 from memos.project_memory.add_store import add_cursor, json_value, record_event, stage_name
 
@@ -79,6 +80,9 @@ class StepContext:
     # Parses attachments still pending when S2 starts (add_attachments.ensure_attachments).
     attachments: AttachmentParser | None = None
     experience_extra_budget: int = 2_048
+    projection_cache: ProjectionCache = field(
+        default_factory=ProjectionCache, compare=False, repr=False
+    )
 
     @property
     def dim(self) -> int:

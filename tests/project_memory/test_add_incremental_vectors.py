@@ -124,3 +124,57 @@ def test_concurrent_repair_cannot_replace_new_text_vector(store):
         db.commit(store, "new", change)
     assert _rows(store)["concurrent"]["vector"] == "[0,0,1]"
     assert "progress new" not in _rows(store)
+
+
+def test_interrupted_rebuild_resumes_only_matching_inputs(store, monkeypatch):
+    change = _proposal(store, "retry", _seed(store, 3))
+    cache = add_index.ProjectionCache()
+    monkeypatch.setattr(add_index, "PROJECTION_BATCH_SIZE", 2)
+    interrupted = Mock(side_effect=[[[1, 0, 0]] * 2, ConnectionError()])
+    failed = index_changeset(change, interrupted, 3, model_id="next", cache=cache)
+    assert failed["warnings"] == ["EMBEDDING_UNAVAILABLE"]
+    assert not failed["topics"][0]["item_embeddings"]
+    assert "embedding" not in failed["topics"][0]
+
+    texts = interrupted.call_args_list[0].args[0]
+    assert texts[0].startswith("Release")
+    change["topics"][0]["topic"]["topic_description"] = "new description"
+    embed = _backend((0, 1, 0))
+    retried = index_changeset(change, embed, 3, model_id="next", cache=cache)
+    sent = [text for call in embed.call_args_list for text in call.args[0]]
+    assert len(sent) == 4 and texts[1] not in sent
+    assert any(text.endswith("new description") for text in sent)
+    db.commit(store, "retry", retried)
+    assert _rows(store)[texts[1]]["vector"] == "[1,0,0]"
+    for field in ("space_id", "episode_id"):
+        other = {**change, field: "other"}
+        embed.reset_mock()
+        index_changeset(other, embed, 3, model_id="next", cache=cache)
+        assert sum(len(call.args[0]) for call in embed.call_args_list) == 5
+    for model in (None, "different"):
+        embed.reset_mock()
+        index_changeset(change, embed, 3, model_id=model, cache=cache)
+        assert sum(len(call.args[0]) for call in embed.call_args_list) == 5
+
+
+def test_source_only_update_preserves_vector_and_archive_clears_it(store):
+    from tests.project_memory.test_add_layout import TOPIC
+
+    change = _proposal(store, "first", _seed(store))
+    change["topics"][0]["topic"]["experiences"] = deepcopy(TOPIC["experiences"])
+    db.commit(store, "first", index_changeset(change, _backend(), 3, model_id="model"))
+    basis = store.read_topics("space")[0]
+    (item,) = basis["experiences"]
+    text = add_index.topic_item_content("experience", item)
+    embed = _backend((0, 1, 0))
+    change = _proposal(store, "more", basis)
+    change["topics"][0]["topic"]["experiences"][0]["user_ids"].append("bob")
+    db.commit(store, "more", index_changeset(change, embed, 3, model_id="model"))
+    embed.assert_called_once_with(["progress more"])
+    assert _rows(store)[text]["vector"] == "[1,0,0]"
+    basis = store.read_topics("space")[0]
+    assert "bob" in basis["experiences"][0]["user_ids"]
+    change = _proposal(store, "archive", basis)
+    change["topics"][0]["topic"]["experiences"][0]["archived"] = True
+    db.commit(store, "archive", index_changeset(change, embed, 3, model_id="model"))
+    assert _rows(store)[text]["vector"] is None
