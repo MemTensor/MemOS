@@ -606,7 +606,11 @@ _ENTRY_NAMES = (
 
 
 _TOPIC_COLS = ", ".join(f"t.{name}" for name in _TOPIC_NAMES)
-_ENTRY_COLS = ", ".join(f"e.{name}" for name in _ENTRY_NAMES)
+# Projection stamps are private to the Add index, not entry attributes.
+_ENTRY_COLS = ", ".join(
+    "e.extra - '_projection_key' AS extra" if name == "extra" else f"e.{name}"
+    for name in _ENTRY_NAMES
+)
 
 
 _RANGE_OPS = (("eq", "="), ("gt", ">"), ("gte", ">="), ("lt", "<"), ("lte", "<="))
@@ -691,7 +695,8 @@ SELECTED_TOPICS = SPACE_TOPICS + " AND t.id = ANY(%s::text[])"
 
 
 def add_topics(where: str) -> str:
-    return f"""SELECT {_TOPIC_COLS}, t.extra, t.embedding::text AS embedding, t.commit_time
+    return f"""SELECT {_TOPIC_COLS}, t.extra, t.embedding::text AS embedding, t.commit_time,
+        CASE WHEN (t.embedding <#> t.embedding) < 0 THEN t.extra->>'topic_projection_key' END AS projection_key
     FROM topics t JOIN spaces s ON s.id = t.space_id
     WHERE {where} ORDER BY {TOPIC_ORDER}"""
 
@@ -732,7 +737,10 @@ def _visible_progress(schema: str, alias: str = "e") -> str:
 
 def add_entries(restrict_ids: bool) -> str:
     entry_filter = "AND e.id = ANY(%s)" if restrict_ids else ""
-    return f"""SELECT {_ENTRY_COLS} FROM project_entries e
+    return f"""SELECT {_ENTRY_COLS},
+        CASE WHEN e.extra ? '_projection_key' AND (e.embedding <#> e.embedding) < 0
+             THEN e.extra->>'_projection_key' END AS projection_key
+    FROM project_entries e
     WHERE e.topic_ids && %s AND e.parent_decision_id IS NULL
       AND (e.status = %s OR (e.entry_type = 'experience' AND e.status = %s))
       AND {_visible_progress("")}
@@ -819,17 +827,21 @@ WHERE episode_id = %s"""
 # ---------- Entry commits and Episode receipts ----------
 
 
-SET_ENTRY_VECTORS = """UPDATE project_entries AS e SET embedding = v.value::vector
-FROM jsonb_each_text(%s::jsonb) v
-WHERE %s = ANY(e.topic_ids) AND e.id = v.key AND e.parent_decision_id IS NULL
-  AND e.status = 0"""
+# Repair projections omitted by the business diff. Never rewrite content, ownership,
+# timestamps or business versions, and never publish an old projection over a newer row.
+SET_ENTRY_VECTORS = """UPDATE project_entries AS e
+SET embedding = v.vector::vector, extra = e.extra || jsonb_build_object('_projection_key', v.key)
+FROM jsonb_to_recordset(%s::jsonb) AS v(id text, version bigint, content text, key text, vector text)
+WHERE e.space_id=%s AND %s = ANY(e.topic_ids) AND e.id=v.id AND e.parent_decision_id IS NULL
+  AND e.status=0 AND e.version=v.version AND e.content=v.content"""
 
 
 SET_VECTOR_MODEL = """UPDATE topics SET extra = extra || jsonb_build_object('topic_embedding_model_id', %s::text)
 WHERE id = %s"""
 
 
-RETAINED_VECTORS = """SELECT id, content, embedding::text AS vector FROM project_entries
+RETAINED_VECTORS = """SELECT id, content, embedding::text AS vector,
+    extra->>'_projection_key' AS projection_key FROM project_entries
 WHERE %s = ANY(topic_ids) AND id = ANY(%s) AND embedding IS NOT NULL"""
 
 

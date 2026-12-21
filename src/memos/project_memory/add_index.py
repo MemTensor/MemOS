@@ -131,6 +131,16 @@ def ranked_topics(
     return [(score, {"id": tid}) for tid, score in ranked], vector is None
 
 
+# The header and entry projections are independent of the Episode summary format.
+PROJECTION_VERSION = 1
+
+
+def projection_key(text: str, model_id: str | None, dimension: int) -> str | None:
+    if not model_id or not model_id.strip():
+        return None
+    return digest([PROJECTION_VERSION, model_id, dimension, text])
+
+
 def index_changeset(
     changeset: dict,
     embedder: Callable[[list[str]], list[list[float]]] | None,
@@ -158,14 +168,26 @@ def index_changeset(
                 destinations.append((row, "embedding"))
     for edit in out["topics"]:
         topic = edit["topic"]
+        basis = edit.get("basis") or {}
+        if (
+            not basis.get("id")
+            or basis["id"] != topic.get("id")
+            or basis.get("space_id") != out.get("space_id")
+        ):
+            basis = {}
+        keys = basis.get("projection_keys") or {}
         edit.update(embedding_model_id=model_id, item_embeddings={})
         edit.pop("embedding", None)
         if not edit.get("topicless") and not edit.get("overview_done"):
             # No Topic row is written for unfiled entries: only their own vectors matter.
-            texts.append(
-                "\n".join(topic[k] for k in ("topic_name", "topic_summary", "topic_description"))
+            header = "\n".join(
+                topic[k] for k in ("topic_name", "topic_summary", "topic_description")
             )
-            destinations.append((edit, "embedding"))
+            key = projection_key(header, model_id, dimension)
+            if not key or key != basis.get("projection_key"):
+                edit["projection_key"] = key
+                texts.append(header)
+                destinations.append((edit, "embedding"))
         for kind, field in (
             ("decision", "decisions"),
             ("experience", "experiences"),
@@ -179,8 +201,10 @@ def index_changeset(
                     kind == "experience" and experience_retired(item)
                 )
                 if text and not retired:
-                    texts.append(text)
-                    destinations.append((edit["item_embeddings"], item["id"]))
+                    key = projection_key(text, model_id, dimension)
+                    if not key or keys.get(item["id"]) != key:
+                        texts.append(text)
+                        destinations.append((edit["item_embeddings"], item["id"]))
                 if kind != "decision" or retired:
                     continue
                 # Decision child rows are searchable too: new history rows and every conflict
@@ -200,11 +224,12 @@ def index_changeset(
     if not texts:
         return out
     try:
-        vectors = _vectors(embedder, texts, dimension)
+        unique = list(dict.fromkeys(texts))
+        vectors = dict(zip(unique, _vectors(embedder, unique, dimension), strict=True))
     except Exception as exc:
         logger.warning("Project memory projection embedding unavailable (%s)", type(exc).__name__)
         out["warnings"] = list(dict.fromkeys([*out["warnings"], "EMBEDDING_UNAVAILABLE"]))
         return out
-    for (destination, key), vector in zip(destinations, vectors, strict=True):
-        destination[key] = vector
+    for (destination, key), text in zip(destinations, texts, strict=True):
+        destination[key] = vectors[text]
     return out
