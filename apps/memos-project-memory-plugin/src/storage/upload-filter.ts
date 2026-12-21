@@ -5,6 +5,7 @@ import { uploadMessages } from '../adapters/_shared/message-content.ts';
 import type { Message } from '../adapters/types.ts';
 import { object } from '../adapters/_shared/transcript.ts';
 import { normalizeTaskTrace } from '../adapters/_shared/task-trace.ts';
+import { toolResultText } from './tool-result.ts';
 import { DshToolCalls } from '../adapters/deepseek-harness/tool-calls.ts';
 
 type Trace = { sourceId?: unknown; message?: unknown; raw?: unknown; originSessionId?: unknown; nativeSessionId?: unknown; sessionId?: unknown; nativeTurnId?: unknown; conversationId?: unknown };
@@ -101,7 +102,7 @@ export function filterUploadTraces<T extends Trace>(rows: T[], agentType = ''): 
         message: replacements.get(index) ?? messages[index]!,
     }))).map(record => {
         const normalized = normalizeTaskTrace(agentType, record);
-        return normalized ? { ...record, ...normalized, raw: record.raw } : record;
+        return normalized ?? record;
     });
     return rows.flatMap((row, index) => {
         const message = filtered[index]!.message!;
@@ -118,7 +119,19 @@ export function filterUploadTraces<T extends Trace>(rows: T[], agentType = ''): 
         const normalized = changed ? { ...message, content, ...(toolCalls ? { tool_calls: toolCalls } : {}) } : message;
         const id = normalized.id === undefined ? sourceMessageId(row) : undefined;
         const identified = id ? { ...normalized, id } : normalized;
-        const projected = uploadMessages(identified).map(message => ({ ...row, message }));
+        const projected = uploadMessages(identified).map(message => {
+            // Native text blocks have already been handled by uploadMessages. Their
+            // text may itself be an example of an MCP response, not another wrapper.
+            if (message.role !== 'tool' || Array.isArray(identified.content)) return { ...row, message };
+            // A replay may select only the result. Derive its layout from this
+            // record alone, independently of which calls appear in this batch.
+            const name = typeof identified.name === 'string' ? identified.name : '';
+            const text = toolResultText(agentType, object(filtered[index]!.raw), name, message);
+            // Keep the exact old projection on the local row only, never on the wire.
+            return text?.trim() && text !== message.content
+                ? { ...row, previousToolMessage: message, message: { ...message, content: text } }
+                : { ...row, message };
+        });
         return dshCalls ? dshCalls.filter(projected) : projected;
     });
 }
