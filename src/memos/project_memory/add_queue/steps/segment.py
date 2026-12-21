@@ -193,6 +193,12 @@ class SegmentStep(AddStep):
         episodes: list[Episode] = []
         jobs: list[AddJob] = []
         moved_turns: list[list[str]] = []
+        # Older open jobs recorded the first message ID as their turn event ID.
+        legacy = {
+            (event.detail.get("task_id"), event.detail.get("turn_id"))
+            for event in job.stage_events
+            if event.event == "turn" and "message_id" not in event.detail
+        }
         previous_id = current.id
         for index, (start, end) in enumerate(zip(starts, ends, strict=True)):
             times = [m["chat_time"] for m in messages if start <= m["message_seq"] <= end]
@@ -250,8 +256,14 @@ class SegmentStep(AddStep):
                     update_time=now,
                 )
             )
+            heads = [turn[0] for turn in segments[index]]
             moved_turns.append(
-                [m["message_id"] for m in messages if start <= m["message_seq"] <= end]
+                [
+                    m["message_id"]
+                    if (m["origin_task_id"], m["message_id"]) in legacy
+                    else m["turn_id"]
+                    for m in heads
+                ]
             )
             previous_id = episode_id
         return {
