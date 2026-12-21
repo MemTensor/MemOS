@@ -132,6 +132,14 @@ class Worker:
                         min(120.0, self.lease.total_seconds() / 5),
                     )
                     job.organize_result, job.topic_ids = pending.organize_result, pending.topic_ids
+                elif job.stage == AddStage.EXTRACT:
+                    # Model retries retain in-memory partial progress. A deadline or lost
+                    # heartbeat leaves only the last fenced window in storage.
+                    result = guarded(
+                        lambda: self.step.run(job),
+                        lambda: self.db.renew_extract_job(job, self.lease),
+                        min(120.0, self.lease.total_seconds() / 5),
+                    )
                 else:
                     result = self.step.run(job)
             with self.db.transaction(snapshot=False) as tx:
