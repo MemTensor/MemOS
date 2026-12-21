@@ -279,23 +279,31 @@ class _Rows:
         **extra: Any,
     ) -> None:
         for start, end, kind, parts, status in _cover(windows, len(text)):
-            content = text[start:end]
             prefix = " | ".join(part for part in (self.time, self.base["role"], *parts) if part)
-            self.rows.append(
-                Message(
-                    id=new_row_id(),
-                    **self.base,
-                    chunk_kind=kind,
-                    prefix=prefix,
-                    source_path=path,
-                    source_start=start,
-                    source_end=end,
-                    content=content,
-                    token_count=self.count(content) if content else 0,
-                    embed_status=status,
-                    **extra,
+            # Apply the hard limit after _cover restores whitespace. Code declarations
+            # and atomic attachment blocks can exceed every earlier split boundary.
+            width = max(1, end - start)
+            if status == "pending":
+                prefix = prefix[: EMBED_CHARS // 4]
+                width = EMBED_CHARS - len(prefix) - 1
+            for left in range(start, max(start + 1, end), width):
+                right = min(left + width, end)
+                content = text[left:right]
+                self.rows.append(
+                    Message(
+                        id=new_row_id(),
+                        **self.base,
+                        chunk_kind=kind,
+                        prefix=prefix,
+                        source_path=path,
+                        source_start=left,
+                        source_end=right,
+                        content=content,
+                        token_count=self.count(content) if content else 0,
+                        embed_status=status,
+                        **extra,
+                    )
                 )
-            )
 
     def attachment(
         self,
