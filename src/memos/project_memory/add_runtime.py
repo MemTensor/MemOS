@@ -362,7 +362,9 @@ class EpisodeAddRuntime:
         self, space_id: str, resumed: set[str], *, force: bool
     ) -> Iterator[list[dict]]:
         if not force:
-            if staged := self.store.read_staged(space_id, limit=FORMATION_BATCH_SIZE):
+            if staged := self.store.read_staged(
+                space_id, limit=FORMATION_BATCH_SIZE, background=True
+            ):
                 yield staged
             return
         # Snapshot IDs once. Moving a page changes offsets, and unclustered
