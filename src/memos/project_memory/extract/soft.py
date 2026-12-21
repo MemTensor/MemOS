@@ -43,16 +43,14 @@ def _literal(token: str) -> str:
 
 
 def unsupported_values(content: str, evidence: str, *, space_decision: bool) -> list[str]:
-    """Check complete numeric literals where both sides supply explicit values."""
+    """Require evidence for each numeric literal, allowing known equivalent forms."""
     missing = unwitnessed_tokens(content, evidence, check_numbers=not space_decision)
     if space_decision:
         # Common fractional durations are equivalent to their literal restatement.
         evidence = re.sub(r"(?i)half(?: a| an)?[ -](minute|hour|second)\b", r"0.5 \1", evidence)
         evidence = re.sub(r"半(分钟|小时|秒)", r"0.5 \1", evidence)
         supported = {_literal(v) for v in _LITERAL.findall(evidence)}
-        # Spelled-out quantities are checked by the extraction prompt.
-        if supported:
-            missing.update(v for v in _LITERAL.findall(content) if _literal(v) not in supported)
+        missing.update(v for v in _LITERAL.findall(content) if _literal(v) not in supported)
     return sorted(missing)
 
 

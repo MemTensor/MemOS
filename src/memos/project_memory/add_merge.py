@@ -152,14 +152,6 @@ _KEY = re.compile(
 )
 
 
-# Keys a decision revision replaces; any other stored key (Add extras) is kept.
-
-
-# A revision needs both decisions to rule on the same object. Sibling rules of one Topic (the
-# morning and the night shift, chilled and frozen goods) look like different values of one rule
-# to dec.update; one yes/no judge question keeps them as separate decisions.
-
-
 def _apply_drafts(
     hub: ModelHub,
     topic: dict,

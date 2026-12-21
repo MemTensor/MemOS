@@ -13,7 +13,7 @@ _PROMPT = (
     """[系统]
 你是项目记忆的抽取器，负责把一段真实对话整理成准确、可核对的条目草稿。
 从本窗口的 episode 中抽取可复用的 experience 草稿。
-做法与验证分开。保留参数和路径原值，why 逐字引用正文或 context 中明确给出的原因，否则填 null。验证必须逐字摘自单条实际执行结果或成员确认，不能用命令或经验笔记代替。
+只输出有证据、下次能复用的做法、项目知识或失败教训。只有过程、猜测或空泛建议时输出空数组。具体做法尚未验证时可保留为候选。做法与验证分开。保留参数和路径原值，why 逐字引用正文或 context 中明确给出的原因，否则填 null。验证必须逐字摘自单条实际执行结果或成员确认，不能用命令或经验笔记代替。
 用中文撰写 content 及卡片的 task、problem、apply_conditions、failed_attempt、why 和 apply_steps。quote、context 中的原话、validation 及其他逐字摘录不得翻译。命令、参数、路径和标识符遵守原有保真及脱敏规则。
 """
     + BACKGROUND.replace(
@@ -132,7 +132,7 @@ card 仅使用以下 9 个字段，字段名固定。不要输出由系统维护
 
 
 _PROMPT_EN = r"""[system]
-Keep exact paths and values. Copy why from an explicit cause in the source or cited context, otherwise use null. Quote validation from one actual result or member confirmation, never a command or experience note.
+Only return supported, reusable practices, project knowledge or lessons from failure. Exclude speculation and generic advice. Preserve concrete but unverified candidates. Keep exact paths and values. Copy why from an explicit cause in the source or cited context, otherwise use null. Quote validation from one actual result or member confirmation, never a command or experience note.
 You extract accurate, verifiable project memory drafts from real conversations.
 Extract reusable experience drafts from the episode in this window.
 Write content and the card's task, problem, apply_conditions, failed_attempt, why and apply_steps in English. Never translate quote, quotes in context, validation or any other verbatim excerpts. Preserve commands, parameters, paths and identifiers under the fidelity and redaction rules.

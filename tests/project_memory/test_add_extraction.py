@@ -1313,7 +1313,7 @@ def test_chatter_cannot_hide_a_readable_attachment(body):
         assert inputs["episode"][0]["attachments"] == [
             {"source_path": "/attachments/1/text", "name": "spec.md", "text": text}
         ]
-    assert [scope for scope, *_ in hub.asked] == ["episode.gate.timeline"]
+    assert not hub.asked
     (verified,) = result["drafts"]
     (ref,) = verified["source_refs"]
     assert ref["source_path"] == "/attachments/1/text"
@@ -1522,27 +1522,10 @@ def test_timeline_input_excludes_tool_messages():
 def test_a_read_only_observation_is_not_a_timeline():
     member = row("ask", "user", "看看现在的实现。", role_id="alice")
     reply = row("say", "assistant", "已有代码有一套失败重试机制。")
-    output = {
-        "episode_summary": "阅读实现",
-        "drafts": [
-            {
-                "kind": "timeline",
-                "content": "已有代码有一套失败重试机制",
-                "message_id": "say",
-                "quote": "已有代码有一套失败重试机制。",
-            }
-        ],
-    }
-
-    def decide(scope, state, questions):
-        if scope != "episode.gate.timeline":
-            return {}
-        return {key: Answer(key, "no") for key in questions}
-
-    result = extract_episode(GateJudge(output, decide), {"id": "e"}, [member, reply])
-
-    assert result["drafts"] == []
-    assert [note["reason"] for note in result["draft_notes"]] == ["not_a_state_change"]
+    hub = GateJudge({"episode_summary": "阅读实现", "drafts": []}, lambda *_: {})
+    result = extract_episode(hub, {"id": "e"}, [member, reply], entry_types=["timeline"])
+    assert not result["drafts"] and len(hub.inputs("episode.extract.timeline")) == 1
+    assert all(scope == "episode.chatter" for scope, *_ in hub.asked)
 
 
 def _experience_output():
@@ -1573,37 +1556,16 @@ def _experience_rows():
     ]
 
 
-def test_an_experience_without_reusable_support_is_dropped():
-    def decide(scope, state, questions):
-        if scope != "episode.gate.experience":
-            return {}
-        return {key: Answer(key, "no") for key in questions}
-
-    result = extract_episode(
-        GateJudge(_experience_output(), decide), {"id": "e"}, _experience_rows()
-    )
-
-    assert result["drafts"] == []
-    assert [note["reason"] for note in result["draft_notes"]] == ["gate_rejected"]
-    assert [list(questions) for scope, _, questions in result and []] or True
-
-
-def test_an_unsure_experience_gate_keeps_the_card():
-    def decide(scope, state, questions):
-        if scope != "episode.gate.experience":
-            return {}
-        return {key: Answer(key, "unsure") for key in questions}
-
-    result = extract_episode(
-        GateJudge(_experience_output(), decide), {"id": "e"}, _experience_rows()
-    )
-
-    assert [draft["content"] for draft in result["drafts"]] == ["导出超时先查连接池上限"]
-    assert all(note["reason"] != "gate_rejected" for note in result["draft_notes"])
+def test_candidate_experience_is_extracted_once_without_gate():
+    hub = GateJudge(_experience_output(), lambda *_: {})
+    result = extract_episode(hub, {"id": "e"}, _experience_rows(), entry_types=["experience"])
+    assert [d["content"] for d in result["drafts"]] == ["导出超时先查连接池上限"]
+    assert not result["drafts"][0]["card"]["validation_witnessed"]
+    assert len(hub.inputs("episode.extract.experience")) == 1 and not hub.asked
 
 
 def test_timeline_prompt_separates_milestones_and_requires_reported_evidence():
-    from memos.project_memory.extract import gates, timeline
+    from memos.project_memory.extract import timeline
 
     prompt = timeline.prompt({"timeline_limit": "73"})
     assert "timeline is 73 units" in prompt
@@ -1611,8 +1573,20 @@ def test_timeline_prompt_separates_milestones_and_requires_reported_evidence():
     assert "a later merge counts separately" in prompt
     assert "Tool names cannot prove completion" in prompt
     assert "primary source of validation" not in prompt
-    question = gates.timeline_questions([{"draft_id": "t1"}])["state_change:t1"]["question"]
-    assert "`t1`" in question and "overstates a partial result" in question
+    assert "Never expand a partial pause" in prompt
+
+
+def test_short_confirmation_with_prior_proposal_is_not_chatter():
+    hub = GateJudge(
+        {"drafts": [], "episode_summary": "ok"}, lambda *_: {"chatter": Answer("chatter", "yes")}
+    )
+    extract_episode(
+        hub,
+        {"id": "e"},
+        [row("yes", "user", "同意。")],
+        previous_messages=[row("proposal", "assistant", "建议改为 60 秒。")],
+    )
+    assert not hub.asked and hub.inputs("episode.extract.decision")
 
 
 @pytest.mark.parametrize("supported", [True, False])
@@ -1691,20 +1665,18 @@ def test_shortened_experience_quotes_restore_only_the_main_quote():
     )
 
 
-def test_gate_includes_original_source_when_why_is_absent():
+def test_extraction_keeps_long_source_without_chatter_or_review():
     output = _experience_output()
     output["drafts"][0]["context"] = [{"message_id": "ask", "quote": "先查连接池"}]
     messages = _experience_rows()
     messages[1]["content"] += "x" * 900
     hub = GateJudge(output, lambda *_: {})
     extract_episode(hub, {"id": "e"}, messages, entry_types={"experience"})
-    (gate,) = [(s, q) for scope, s, q in hub.asked if scope == "episode.gate.experience"]
-    (item,) = gate[0]["drafts"]
-    assert item["message"] == messages[1]["content"][:800]
-    assert item["context"] == ["先查连接池"]
-    assert item["quote"] == output["drafts"][0]["quote"]
-    assert len(gate[1]) == 1
-    assert "尚未验证" in next(iter(gate[1].values()))["question"]
+    assert not hub.asked
+    assert (
+        hub.inputs("episode.extract.experience")[0]["episode"][1]["content"]
+        == messages[1]["content"]
+    )
 
 
 @pytest.mark.parametrize("role", ["tool", "assistant", "user"])
@@ -1868,24 +1840,18 @@ def test_experience_budget_preserves_longer_base_and_does_not_restore_removed_ro
     assert [r["id"] for r in hub.inputs("episode.extract.experience")[0]["episode"]] == ["4"]
 
 
-def test_experience_budget_chatter_sees_only_base():
-    def chatter(scope, state, questions):
-        assert scope == "episode.chatter"
-        assert state["messages"][0]["content"].startswith("a")
-        assert len(state["messages"][0]["content"]) < 512
-        return {"chatter": Answer("chatter", "yes")}
-
-    hub = GateJudge({"drafts": []}, chatter)
-    states = []
+def test_clipped_tool_activity_bypasses_chatter():
+    hub = GateJudge(
+        {"episode_summary": "tool output", "drafts": []},
+        lambda *_: {"chatter": Answer("chatter", "yes")},
+    )
     extract_episode(
         hub,
-        {},
+        {"id": "e"},
         [_tool_explanation("a", "a" * 1000), row("b", "user", "b" * 500)],
         input_budget=250,
-        on_window=states.append,
     )
-    assert not hub.calls and len(hub.asked) == 1
-    assert not states[-1]["experience_truncations"]
+    assert not hub.asked and hub.inputs("episode.extract.experience")
 
 
 @pytest.mark.parametrize("length", [200, 1500])

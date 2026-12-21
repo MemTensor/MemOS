@@ -1,17 +1,7 @@
-"""判定与生成的统一接口：`judge()` / `write()`，后端可换。
+"""生成与判定入口。
 
-口径（T1 §2.2）：业务代码只调这两个函数——
-- `judge(scope, state, questions)`：答一批是非题（noul）或选择题（choice）；是非题统一换成三档「是 / 拿不准 / 否」；
-- `write(scope, prompt, inputs)`：按提示词生成一个 JSON。
-
-一个部署有一个大模型与一到多个 Jev：
-- 大模型：`PROJECT_MEMORY_LLM_*`，负责全部生成，以及没有 Jev 分组或 Jev 故障时的判定回退；
-- Jev：按用途分组（`PROJECT_MEMORY_JEV_<GROUP>_*`，缺项逐项回退 `PROJECT_MEMORY_JEV_*`），只答判定题。
-
-判定归属由 `SCOPE_GROUP` 决定：scope 在表里就用对应的 Jev 分组，不在表里就走大模型并告警一次，
-所以新判定题不会悄悄开始用 Jev。分组可以声明 `unsure` 回退（`GROUP_FALLBACK`）：这类题只为省
-调用，Jev 不可用时不再花一次大模型。Topic 归属只在没有配置 Jev 时调用大模型，
-已配置的 Jev 失败后由任务重试。`write()` 只做生成，固定走大模型。
+write 用业务提示词生成结果。judge 仅接受已登记的 Jev 判断，分组缺失或失败时，
+预筛返回不确定，Topic 归属和历史筛选由调用方并入业务生成请求。
 """
 
 from __future__ import annotations
@@ -46,14 +36,10 @@ ROUTE_JEV, ROUTE_LLM = "jev", "llm"
 # Settings this module replaces; a deployment still carrying them is told once at startup.
 LEGACY_ENV = ("MEMOS_PROJECT_MEMORY_JUDGE_BACKEND",)
 
-# Which Jev group answers a scope. A scope absent here is answered by the LLM on purpose: a new
-# question starts using Jev only when it is added to this table.
 SCOPE_GROUP: dict[str, str] = {
     "episode.switch": "segment",
     "episode.boundary": "segment",
     "episode.chatter": "chatter",
-    "episode.gate.timeline": "gate.decision",
-    "episode.gate.experience": "gate.experience",
     "episode.assign": "topic",
     "dec.select": "merge.decision",
     "dec.relevant": "merge.decision",
@@ -70,9 +56,6 @@ PREFILTERS = {
 # Consecutive Jev failures that open a group, and how long it stays open.
 JEV_FAILURES_BEFORE_OPEN = 3
 JEV_COOLDOWN_SECONDS = 60.0
-
-_UNMAPPED_WARNED: set[str] = set()
-_UNMAPPED_WARNED_LOCK = Lock()
 
 
 @dataclass
@@ -101,10 +84,6 @@ def answered_yes(answers: Mapping[str, Answer], key: str, *, default: bool) -> b
 
 class ModelError(RuntimeError):
     """模型调用失败或输出解析不了。调度层据此把任务记为失败、可重试。"""
-
-
-class JevCircuitOpenError(ModelError):
-    """A configured Topic judge is cooling down. Requeue without spending an attempt."""
 
 
 class Backend(Protocol):
@@ -462,30 +441,18 @@ class _Breakers:
             )
 
 
-def _warn_unmapped(scope: str) -> None:
-    with _UNMAPPED_WARNED_LOCK:
-        if scope in _UNMAPPED_WARNED:
-            return
-        _UNMAPPED_WARNED.add(scope)
-    logger.warning("[ProjectMemory] %s 没有 Jev 分组，判定走大模型", scope)
-
-
-def _fallback_name(scope: str) -> str:
-    return "unsure" if scope in PREFILTERS else "llm"
-
-
 def _warn_legacy(*prefixes: str) -> None:
     for prefix in prefixes:
         if any(key.startswith(prefix) for key in os.environ):
             logger.warning(
                 "[ProjectMemory] %s 已不再使用：判定只走 PROJECT_MEMORY_JEV_*，"
-                "生成和 Jev 降级都用 PROJECT_MEMORY_LLM_*",
+                "生成使用 PROJECT_MEMORY_LLM_*",
                 prefix,
             )
 
 
 class ModelHub:
-    """模型的唯一入口：生成走大模型，判定按 scope 的 Jev 分组分给 Jev 或大模型。
+    """生成走大模型，判定按 scope 选择 Jev 分组。
 
     - `llm`：大模型（`BaseLLM.generate(messages)`）；
     - `jev`：一个后端（所有分组共用），或 `{group: backend}`；不传时按 `jev_configs()` 构建，
@@ -540,18 +507,11 @@ class ModelHub:
     def has_topic_jev(self) -> bool:
         return self._backend_for("topic") is not None
 
-    def _fallback(
-        self, group: str | None, scope: str, state: dict[str, Any], asked: dict[str, Any]
-    ) -> dict[str, Answer]:
-        """What answers a Jev question Jev cannot: the LLM, or a fixed conservative answer."""
-        if _fallback_name(scope) == "unsure":
-            return {
-                q: Answer(q, "")
-                if spec.get("type") == "choice"
-                else Answer(q, UNSURE, "jev_unavailable")
-                for q, spec in asked.items()
-            }
-        return self._require(self.llm_backend).answer(scope, state, asked)
+    @staticmethod
+    def _fallback(scope: str, asked: dict[str, Any]) -> dict[str, Answer]:
+        if scope not in PREFILTERS:
+            raise ModelError(f"{scope} requires the business prompt without Jev")
+        return {key: Answer(key, UNSURE, "jev_unavailable") for key in asked}
 
     def judge(
         self, scope: str, state: dict[str, Any], questions: dict[str, Any]
@@ -565,29 +525,25 @@ class ModelHub:
         }
         group = SCOPE_GROUP.get(scope)
         if group is None:
-            _warn_unmapped(scope)
-            return self._require(self.llm_backend).answer(scope, state, asked)
+            raise ModelError(f"Unregistered Jev scope: {scope}")
         backend = self._backend_for(group)
         if backend is None or self._breakers.open(group):
-            if scope == "dec.select":
-                raise ModelError("Decision selection requires inline matching")
-            if scope == "episode.assign" and backend is not None:
-                raise JevCircuitOpenError("Topic Jev is cooling down")
-            return self._fallback(group, scope, state, asked)
+            return self._fallback(scope, asked)
         started = time.monotonic()
         try:
             answers = backend.answer(scope, state, asked)
-            if scope in {"episode.assign", "dec.select"} and (
+            if (
                 not isinstance(answers, dict)
                 or answers.keys() != asked.keys()
                 or any(
                     not isinstance(a, Answer)
                     or not isinstance(a.value, str)
-                    or a.value not in asked[k]["criteria"]
+                    or a.value
+                    not in ((YES, NO, UNSURE) if scope in PREFILTERS else asked[k]["criteria"])
                     for k, a in answers.items()
                 )
             ):
-                raise ModelError(f"{scope} requires one valid choice per question")
+                raise ModelError(f"{scope} requires one valid answer per question")
         except ModelError as exc:
             self._breakers.record(group, False)
             logger.info(
@@ -597,15 +553,12 @@ class ModelHub:
                 getattr(backend, "model", "") or "",
                 int((time.monotonic() - started) * 1000),
             )
-            if scope in {"episode.assign", "dec.select"}:
+            if scope not in PREFILTERS:
                 raise
             logger.warning(
-                "[ProjectMemory] %s 的 Jev 判定失败，按 %s 回退：%s",
-                scope,
-                _fallback_name(scope),
-                type(exc).__name__ if remaining() is not None else exc,
+                "[ProjectMemory] %s 的 Jev 预筛失败，按不确定处理 %s", scope, type(exc).__name__
             )
-            return self._fallback(group, scope, state, asked)
+            return self._fallback(scope, asked)
         self._breakers.record(group, True)
         logger.info(
             "[ProjectMemory] jev group=%s scope=%s model=%s ok=true ms=%d",

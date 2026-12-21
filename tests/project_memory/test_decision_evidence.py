@@ -170,6 +170,8 @@ def test_statement_sees_only_verified_member_citations(case):
         ("123456789012345678901234567891", "123456789012345678901234567892"),
         ("30 seconds", "30 minutes"),
         ("30 seconds", "90 seconds"),
+        ("the default timeout", "90 seconds"),
+        ("半分钟", "90 seconds"),
         ("1/10 and 2/90", "1/90"),
         ("1:10 and 2:90", "1:90"),
         ("10.0.0.1 and 10.0.1.9", "10.0.0.9"),
