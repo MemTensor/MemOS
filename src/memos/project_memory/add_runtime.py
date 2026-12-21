@@ -146,7 +146,7 @@ class EpisodeAddRuntime:
             EntryStep(db, self.context),
         ]
         self.queue = AddQueue(db, self.steps, queue_settings)
-        self.recovery = AddRecovery(store)
+        self.recovery = AddRecovery(store, embedder=self.embedder, model_id=embedding_model_id)
         self._stopped = threading.Event()
         self._thread: threading.Thread | None = None
         self._formation_thread: threading.Thread | None = None
