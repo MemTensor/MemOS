@@ -492,6 +492,57 @@ def test_formation_prompt_separates_deliverables_in_one_module():
     assert "different deliverables and acceptance criteria" in _FORMATION
 
 
+@pytest.mark.parametrize(
+    "version,recent,expected",
+    [
+        (0, 20, 1),
+        (1, 5, 3),
+        (2, 5, 4),
+        (3, 5, 5),
+        (20, 0, 3),
+        (20, 1, 3),
+        (20, 3, 3),
+        (20, 4, 5),
+        (20, 5, 5),
+        (20, 6, 5),
+        (20, 7, 6),
+        (20, 9, 7),
+        (20, 11, 8),
+        (20, 13, 9),
+        (20, 15, 10),
+        (20, 100, 10),
+    ],
+)
+@pytest.mark.parametrize("seconds", [1, 1799])
+def test_formation_uses_space_volume_without_lowering_the_baseline_over_time(
+    version, recent, expected, seconds
+):
+    from memos.project_memory.add_algorithm import formation_due
+
+    space = {
+        "formation_version": version,
+        "last_formation_at": NOW - timedelta(seconds=seconds) if version else None,
+    }
+    for n in (expected - 1, expected):
+        staged = [episode(str(i), staged_at=NOW, awaiting_formation=True) for i in range(n)]
+        space["staged_since_last_formation"] = n
+        assert formation_due(
+            space, staged, NOW, recent_episodes=recent, formation_count=5, formation_interval=1800
+        ) == (n == expected)
+
+
+def test_formation_first_after_clear_and_interval_override_volume():
+    from memos.project_memory.add_algorithm import formation_due
+
+    space = {"formation_version": 30, "last_formation_at": None, "staged_since_last_formation": 1}
+    staged = [episode("first", staged_at=NOW)]
+    settings = {"formation_count": 5, "formation_interval": 1800, "recent_episodes": 20}
+    assert formation_due(space, staged, NOW, **settings)
+    space.update(staged_since_last_formation=0, last_formation_at=NOW)
+    assert not formation_due(space, staged, NOW + timedelta(seconds=1799), **settings)
+    assert formation_due(space, staged, NOW + timedelta(seconds=1800), **settings)
+
+
 def test_formation_due_covers_a_quiet_space_after_the_interval():
     from memos.project_memory.add_algorithm import formation_due
 
