@@ -265,7 +265,11 @@ WHERE j.episode_id = %s AND (%s::text IS NULL OR EXISTS (
 # available for operator flush, but cannot occupy a slot in another automatic batch.
 _AUTO_FORMATION = """NOT (COALESCE(j.organize_result, '{}'::jsonb) ? 'formation_plan')
     AND j.organize_result->'staged'->>'status' IS DISTINCT FROM 'moved'
-    AND COALESCE((j.organize_result->'formation_planning'->>'failures')::int,0) < 3"""
+    AND COALESCE((j.organize_result->'formation_planning'->>'failures')::int, 0)
+        + CASE WHEN j.organize_result->'formation_planning'->>'token' IS NOT NULL
+               AND (j.organize_result->'formation_planning'->>'until')::float8
+                   <= extract(epoch FROM statement_timestamp())
+               THEN 1 ELSE 0 END < 3"""
 
 
 def read_space(lock: bool) -> str:
