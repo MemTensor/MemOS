@@ -148,3 +148,58 @@ def test_s1_wait_ends_when_predecessor_passes_s1_not_at_last_update(add_store, p
     assert second.stage_events[-1].detail["timing"]["predecessor_at"] == release
     metrics = client.status("b", "member")["memory_views"]["project"]["metrics"]
     assert metrics["episodes"][0]["predecessor_wait_ms"] >= 45
+
+
+def test_task_reports_wall_union_and_cumulative_work_across_overlapping_episodes(add_store):
+    from memos.project_memory.add_metrics import task_metrics
+    from memos.project_memory.add_store import json_value
+
+    with add_store.transaction() as cur:
+        cur.execute("INSERT INTO spaces(id,project_id,space_name) VALUES ('s','p','S')")
+        # a: queue [0,1), run [1,4). b: queue [2,3), run [3,6).
+        # c: queue [7,8), run [8,9). No Episode is active in [6,7).
+        for eid, start, stop in [("a", 0, 4), ("b", 2, 6), ("c", 7, 9)]:
+            events = [
+                _event("closed", start),
+                _claim(start + 1, eid),
+                _done(stop, eid, 1000 * (stop - start - 1)),
+                _event("finished", stop, outcome="skipped"),
+            ]
+            for event in events:
+                event["at"] = event["at"].isoformat()
+            cur.execute(
+                """INSERT INTO episodes(id,space_id,conversation_key,message_seq_start,
+                message_seq_end,first_chat_time,last_chat_time) VALUES (%s,'s',%s,1,1,now(),now())""",
+                (eid, eid),
+            )
+            cur.execute(
+                """INSERT INTO add_jobs(episode_id,space_id,conversation_key,user_id,
+                task_ids,stage,accept_time,stage_events) VALUES (%s,'s',%s,'u','{t}',5,%s,%s)""",
+                (eid, eid, T0, json_value(events)),
+            )
+        metrics = task_metrics(cur, "p", "t", None)
+    assert metrics["processing_ms"] == 2000  # existing last-close to completion
+    assert metrics["wall_ms"] == 8000
+    assert metrics["work_ms"] == 7000
+    assert metrics["run_ms"] == 6000
+    assert metrics["queue_ms"] == 2000
+    assert metrics["unknown_ms"] == metrics["other_ms"] == 0
+
+
+def test_expired_lease_does_not_mask_a_new_owners_save_time():
+    result = _timeline(
+        _claim(1, "a"), _claim(4, "b", lease_expired_at=_at(3)), _done(5, "b", 500), end=5.1
+    )
+    assert result["unknown_ms"] == 2000
+    assert result["other_ms"] == 600
+
+
+def test_task_does_not_collect_newer_events_after_reading_the_job_state(add_store):
+    from unittest.mock import Mock
+
+    from memos.project_memory.add_metrics import task_metrics
+
+    with add_store.transaction(readonly=True) as cur:
+        reads = Mock(wraps=cur)
+        assert task_metrics(reads, "p", "missing", None)["episodes"] == []
+        assert reads.execute.call_count == 1

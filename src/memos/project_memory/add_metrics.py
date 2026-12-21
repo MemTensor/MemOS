@@ -7,8 +7,9 @@ stage and its tokens are split among the Tasks of the Episode in proportion to t
 of their Turns, with largest-remainder rounding so the Task shares add up exactly to the Episode's
 total. Call counts are not split: each Task reports the calls of the Episodes it shares.
 
-Event times come from the API worker clock, except an Episode finished by a commit, which uses the
-database clock; components are clamped at zero so a small skew between them cannot go negative.
+Claims and releases use database timestamps. Worker durations use the monotonic clock.
+The Task's wall_ms covers the union of closed Episode intervals, while work_ms sums all runs.
+processing_ms retains its original meaning from the last closure to final completion.
 Episodes finished before event recording fall back to the row's update time (`finished_estimated`).
 """
 
@@ -21,11 +22,14 @@ from memos.llms.usage import COUNTERS, merge_usage
 from memos.project_dbs import sql
 from memos.project_dbs.item import AddStage, add_outcome
 
+from .add_layout import aware_time
 from .add_timing import EpisodeClock, phase_totals
 
 
 if TYPE_CHECKING:
     from datetime import datetime
+
+    from .add_timing import Span
 
 
 ATTRIBUTION = "turn_characters"
@@ -42,7 +46,9 @@ def _iso(value: datetime | None) -> str | None:
     return value.isoformat() if value is not None else None
 
 
-def episode_timeline(episode: dict[str, Any], events: list[dict[str, Any]]) -> dict[str, Any]:
+def episode_timeline(
+    episode: dict[str, Any], events: list[dict[str, Any]], *, task_spans: list[Span] | None = None
+) -> dict[str, Any]:
     """Phases of one Episode: buffering, then queueing, running and retry waits per stage.
 
     A stage end is matched to its claim by lease token: the next stage can be claimed before the
@@ -129,6 +135,8 @@ def episode_timeline(episode: dict[str, Any], events: list[dict[str, Any]]) -> d
     intervals = clock.intervals(
         closed, finished or episode.get("observed_at"), pending=finished is None
     )
+    if task_spans is not None:
+        task_spans.extend(intervals)
     totals = phase_totals(intervals)
     if processing is None:
         totals["other_ms"] = None
@@ -255,23 +263,25 @@ def task_metrics(
             if episode["extracted"]
             else "closed"
         )
-    episode_ids = [episode["id"] for episode in episodes]
-    cursor.execute(sql.TASK_EVENTS, (episode_ids,))
-    events: dict[str, list[dict]] = defaultdict(list)
+    # The job and its events must describe the same committed transition. A
+    # second SELECT under READ COMMITTED could observe a retry or replay in between.
     sizes: dict[tuple[str, str], int] = {}
     members: list[dict[str, Any]] = []
-    for row in cursor.fetchall():
-        events[row["episode_id"]].append(row)
-        if row["event"] == "turn":
-            detail = row["detail"]
-            sizes[(row["episode_id"], detail.get("turn_id"))] = int(detail.get("chars") or 0)
-            members.append(
-                {
-                    "episode_id": row["episode_id"],
-                    "task_id": detail.get("task_id"),
-                    "turn_id": detail.get("turn_id"),
-                }
-            )
+    for episode in episodes:
+        events = episode["stage_events"]
+        for row in events:
+            row["at"] = aware_time(row["at"])
+            if row["event"] == "turn":
+                detail = row["detail"]
+                sizes[(episode["id"], detail.get("turn_id"))] = int(detail.get("chars") or 0)
+                members.append(
+                    {
+                        "episode_id": episode["id"],
+                        "task_id": detail.get("task_id"),
+                        "turn_id": detail.get("turn_id"),
+                    }
+                )
+        events.sort(key=lambda event: event["at"])
     counted = {member["episode_id"] for member in members}
     for episode in episodes:
         if episode["id"] not in counted:
@@ -289,10 +299,11 @@ def task_metrics(
         (row["accepted_at"] for row in own if row["accepted_at"] is not None), default=None
     )
     timelines = []
+    task_spans: list[Span] = []
     task_usage = []
     complete = True
     for episode in episodes:
-        timeline = episode_timeline(episode, events[episode["id"]])
+        timeline = episode_timeline(episode, episode["stage_events"], task_spans=task_spans)
         episode_weights = weights[episode["id"]]
         share = episode_weights.get(task_id, 0) / max(1, sum(episode_weights.values()))
         timeline.update(
@@ -318,6 +329,8 @@ def task_metrics(
     all_finished = bool(finished) and all(finished)
     closed_at = max(closed) if all_closed else None
     completed_at = max(finished) if all_finished else None
+    wall = phase_totals(task_spans)
+    measured = all_closed and all_finished
     return {
         "accepted_at": _iso(accepted),
         "closed_at": _iso(closed_at),
@@ -325,6 +338,9 @@ def task_metrics(
         "close_wait_ms": _ms(accepted, closed_at),
         "processing_ms": _ms(closed_at, completed_at),
         "latency_ms": _ms(accepted, completed_at),
+        "wall_ms": sum(wall.values()) if measured else None,
+        "work_ms": sum(timeline["work_ms"] for timeline in timelines),
+        **{name: value if measured else None for name, value in wall.items()},
         "usage": _usage_summary(
             merge_usage(*task_usage),
             complete and all_finished,
