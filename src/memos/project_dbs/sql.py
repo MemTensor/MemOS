@@ -827,6 +827,22 @@ WHERE episode_id = %s"""
 # ---------- Entry commits and Episode receipts ----------
 
 
+# A removal from one S4 snapshot only unlinks that Topic if the entry is
+# still in another Topic. Keep child memberships in step with their parent.
+DETACH_SHARED_ENTRIES = """WITH detached AS (
+    UPDATE project_entries SET topic_ids=array_remove(topic_ids, %(topic)s),
+        version=version+1, update_time=clock_timestamp()
+    WHERE space_id=%(space)s AND id=ANY(%(ids)s) AND status=0
+      AND %(topic)s=ANY(topic_ids) AND cardinality(topic_ids)>1
+    RETURNING id, topic_ids
+), children AS (
+    UPDATE project_entries c SET topic_ids=d.topic_ids, version=c.version+1,
+        update_time=clock_timestamp()
+    FROM detached d WHERE c.parent_decision_id=d.id AND c.space_id=%(space)s
+)
+SELECT id FROM detached"""
+
+
 # Repair projections omitted by the business diff. Never rewrite content, ownership,
 # timestamps or business versions, and never publish an old projection over a newer row.
 SET_ENTRY_VECTORS = """UPDATE project_entries AS e
