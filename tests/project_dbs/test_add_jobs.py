@@ -47,9 +47,9 @@ def add_job(pg_db, space_id, stage, *, previous=None, conversation="c", accept="
         )
         cur.execute(
             f"""INSERT INTO project_memory.add_jobs (episode_id, space_id, conversation_key,
-                   user_id, task_ids, stage, accept_time, close_due_time)
-                VALUES (%s, %s, %s, 'u', '{{t}}', %s, {accept}, %s)""",
-            (episode_id, space_id, conversation, int(stage), close_due),
+                   user_id, task_ids, stage, accept_time, close_due_time, previous_episode_id)
+                VALUES (%s, %s, %s, 'u', '{{t}}', %s, {accept}, %s, %s)""",
+            (episode_id, space_id, conversation, int(stage), close_due, previous),
         )
     return episode_id
 
@@ -129,6 +129,11 @@ def test_a_deleted_previous_episode_opens_the_gate(pg_db, space):
     assert claim(pg_db, AddStage.ORGANIZE_TOPICS) is None
     with pg_db._tx() as cur:
         cur.execute("DELETE FROM project_memory.episodes WHERE id = %s", (first,))
+        cur.execute(
+            "SELECT previous_episode_id FROM project_memory.add_jobs WHERE episode_id = %s",
+            (second,),
+        )
+        assert cur.fetchone() == (None,)
     assert claim(pg_db, AddStage.ORGANIZE_TOPICS).episode_id == second
 
 

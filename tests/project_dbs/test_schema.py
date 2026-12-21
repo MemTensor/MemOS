@@ -259,7 +259,7 @@ def test_add_jobs_layout(cur):
         """SELECT column_name, data_type, column_default FROM information_schema.columns
            WHERE table_schema = %s AND table_name = 'add_jobs'
              AND column_name IN ('stage', 'attempt', 'failed_stage', 'domain_ids', 'lease_token',
-                                 'stage_events')
+                                 'stage_events', 'previous_episode_id')
            ORDER BY column_name""",
         (S,),
     )
@@ -267,6 +267,7 @@ def test_add_jobs_layout(cur):
         ("attempt", "integer"),
         ("failed_stage", "smallint"),
         ("lease_token", "text"),
+        ("previous_episode_id", "text"),
         ("stage", "smallint"),
         ("stage_events", "jsonb"),
     ]
@@ -289,7 +290,7 @@ def test_add_jobs_layout(cur):
     assert {r[0] for r in cur.fetchall()} == {
         "add_jobs_pkey", "uq_add_jobs_open", "idx_add_jobs_tasks", "idx_add_jobs_close_due",
         "idx_add_jobs_retry", "idx_add_jobs_staged", "idx_add_jobs_ready",
-        "idx_add_jobs_inflight",
+        "idx_add_jobs_inflight", "idx_add_jobs_previous",
     }  # fmt: skip
     # Deleting an Episode removes its job and unlinks the Episodes that followed it.
     cur.execute(
@@ -300,13 +301,13 @@ def test_add_jobs_layout(cur):
     cur.execute(
         f"""UPDATE {S}.episodes SET previous_episode_id = 'e1' WHERE id = 'e2';
             INSERT INTO {S}.add_jobs (episode_id, space_id, conversation_key, user_id, task_ids,
-                stage, accept_time)
-            VALUES ('e1', 'sp', 'c', 'u', '{{t}}', 5, now()),
-                   ('e2', 'sp', 'c', 'u', '{{t}}', 0, now())"""
+                stage, accept_time, previous_episode_id)
+            VALUES ('e1', 'sp', 'c', 'u', '{{t}}', 5, now(), NULL),
+                   ('e2', 'sp', 'c', 'u', '{{t}}', 0, now(), 'e1')"""
     )
     cur.execute(f"DELETE FROM {S}.episodes WHERE id = 'e1'")
     cur.execute(
-        f"""SELECT j.episode_id, e.previous_episode_id, j.stage
+        f"""SELECT j.episode_id, e.previous_episode_id, j.previous_episode_id, j.stage
             FROM {S}.add_jobs j JOIN {S}.episodes e ON e.id = j.episode_id"""
     )
-    assert cur.fetchall() == [("e2", None, 0)]
+    assert cur.fetchall() == [("e2", None, None, 0)]

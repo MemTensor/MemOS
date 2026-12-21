@@ -1146,7 +1146,7 @@ class PostgresProjectDB(BaseProjectDB):
             self._update_held_job(
                 cur,
                 job,
-                sql.advance_job(self.schema),
+                sql.advance_job(self.schema, job.stage),
                 (int(target_stage), *values),
             )
 
@@ -1309,14 +1309,14 @@ class PostgresProjectDB(BaseProjectDB):
                             j.conversation_key,
                             j.accept_time,
                             json_value([event.model_dump(mode="json") for event in j.stage_events]),
+                            e.previous_episode_id,
                         )
-                        for *values, j in rows
+                        for (*values, j), e in zip(rows, new_episodes, strict=True)
                     ],  # fmt: skip
                     page_size=len(rows),
                 )
-                # 4. Episodes that followed the current one now follow the last new Episode
-                # (their jobs' claim gates read episodes.previous_episode_id). The new Episodes
-                # are excluded: the first one points at the current Episode on purpose.
+                # 4. Relink only existing successors. Do not wait on their job rows:
+                # each successor refreshes its own gate when it advances out of S1.
                 cur.execute(
                     sql.relink_episodes(self.schema), (new_ids[-1], current_episode.id, new_ids)
                 )

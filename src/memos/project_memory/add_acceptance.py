@@ -382,6 +382,7 @@ class AddAcceptance:
                 ctx.now,
             ),
         )
+        previous_episode_id = cursor.fetchone()["previous_episode_id"]
         organize = {
             "task_ranges": {ctx.task_id: [turn.start, turn.end]},
             "task_owners": {
@@ -393,6 +394,7 @@ class AddAcceptance:
             sql.OPEN_JOB,
             (
                 episode_id,
+                previous_episode_id,
                 space["id"],
                 ctx.conversation_key,
                 ctx.user_id,
