@@ -1,6 +1,7 @@
 import { mkdirSync, writeFileSync, readFileSync, existsSync, unlinkSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
 import { defaultDataDir } from '../config/config.ts';
+import { checkResetLock, lockOwnerAlive } from './service-state.ts';
 import { PluginService } from '../server/service.ts';
 import { createLocalServer } from '../server/http.ts';
 const directory = defaultDataDir();
@@ -19,6 +20,7 @@ function checkRepairLock() {
     unlinkSync(repairLock);
 }
 checkRepairLock();
+checkResetLock(directory);
 const lock = join(directory, 'service.lock'), endpoint = join(directory, 'service.json');
 const cleanup = () => {
     try { if (JSON.parse(readFileSync(endpoint, 'utf8')).pid === process.pid) unlinkSync(endpoint); } catch { }
@@ -26,14 +28,8 @@ const cleanup = () => {
 };
 if (existsSync(lock)) {
     const pid = Number(readFileSync(lock, 'utf8'));
-    let alive = false;
-    try {
-        process.kill(pid, 0);
-        alive = true;
-    }
-    catch { }
-    if (alive)
-        process.exit(0);
+    // An empty service lock may still be in the process of being written.
+    if (pid === 0 || (Number.isSafeInteger(pid) && pid > 0 && pid <= 0x7fffffff && lockOwnerAlive(pid))) process.exit(0);
     unlinkSync(lock);
 }
 try {
@@ -45,6 +41,7 @@ catch {
 process.on('exit', cleanup);
 // Pair with the repair command's check after acquiring repair.lock.
 checkRepairLock();
+checkResetLock(directory);
 let state = process.env.MEMOS_PM_MANAGED_START === '1' && process.send ? 'starting' : 'ready';
 const service = new PluginService(directory), server = createLocalServer(service, () => state);
 server.listen(Number(process.env.MEMOS_PM_PORT ?? 0), '127.0.0.1', () => {
@@ -76,15 +73,26 @@ const close = () => {
     if (closing) return;
     closing = true;
     state = 'draining';
-    // Give in-flight uploads time to persist their cloud receipts before aborting.
-    const deadline = setTimeout(() => {
+    // Keep both timers live while native readers exit. process.exit() itself can
+    // block in Worker::JoinThread after firing the exit handlers and dropping the lock.
+    const abort = setTimeout(() => {
+        process.stderr.write('MemOS shutdown: still draining after 30s, aborting requests\n');
         service.cloud.close(); service.personal.close(); server.closeAllConnections();
-        setTimeout(() => { cleanup(); process.exit(1); }, 5000).unref();
     }, 30000);
-    deadline.unref();
+    const deadline = setTimeout(() => {
+        process.stderr.write('MemOS shutdown deadline exceeded after 35s, terminating this runtime\n');
+        // Leave ownership records intact. A subsequent start verifies that the owner died.
+        process.kill(process.pid, 'SIGKILL');
+    }, 35000);
     const drained = new Promise<void>(resolve => server.close(() => resolve()));
     server.closeIdleConnections();
-    void service.stop(drained, true).finally(() => { clearTimeout(deadline); cleanup(); process.exit(0); });
+    void service.stop(drained, true).then(() => {
+        clearTimeout(abort); clearTimeout(deadline);
+        process.exit(0);
+    }, error => {
+        process.stderr.write(`MemOS shutdown failed: ${String(error)}\n`);
+        process.exitCode = 1;
+    });
 };
 server.on('error', close);
 process.on('SIGTERM', close);
