@@ -1303,6 +1303,82 @@ class GateJudge(Writer):
         return self.decide(scope, state, questions)
 
 
+@pytest.mark.parametrize("body", ["Hi", "你好！", "", "Review this"])
+def test_chatter_cannot_hide_a_readable_attachment(body):
+    fact = "CSV export shipped."
+    text = "# Release notes\n" + fact
+    member = _with_attachment(text)
+    member["content"] = body
+    member["attachments"].insert(0, {"status": "failed", "text": "unreadable"})
+    draft = {
+        "kind": "timeline",
+        "message_id": "ask",
+        "quote": fact,
+        "content": fact,
+        "source_path": "/attachments/1/text",
+    }
+    hub = GateJudge(
+        {"drafts": [draft], "episode_summary": fact},
+        lambda scope, state, questions: {key: Answer(key, "yes") for key in questions},
+    )
+    result = extract_episode(hub, {"id": "ep"}, [member])
+    assert len(hub.calls) == 4
+    for _, inputs in hub.calls:
+        assert inputs["episode"][0]["attachments"] == [
+            {"source_path": "/attachments/1/text", "name": "spec.md", "text": text}
+        ]
+    assert [scope for scope, *_ in hub.asked] == ["episode.gate.timeline"]
+    (verified,) = result["drafts"]
+    (ref,) = verified["source_refs"]
+    assert ref["source_path"] == "/attachments/1/text"
+    assert text[ref["start"] : ref["end"]] == fact
+
+
+@pytest.mark.parametrize(
+    "attachments",
+    [[], [{"status": "failed", "text": "error"}], [{"status": "done", "text": "  \n"}]],
+)
+def test_greetings_without_readable_evidence_are_free(attachments):
+    hub = GateJudge({}, lambda *args: {})
+    messages = [row("u", "user", "Hi", attachments=attachments), row("a", "assistant", "你好！")]
+    result = extract_episode(hub, {"id": "ep"}, messages)
+    assert result["windows_done"] == 0
+    assert not hub.calls and not hub.asked
+
+
+@pytest.mark.parametrize("with_result", [False, True])
+def test_greetings_do_not_hide_tool_activity(with_result):
+    messages = [row("u", "user", "Hi"), _tool_explanation("a", "收到")]
+    if with_result:
+        messages.append(row("t", "tool", "Export finished."))
+    hub = GateJudge(
+        {"episode_summary": "", "drafts": []}, lambda *args: {"chatter": Answer("chatter", "yes")}
+    )
+    extract_episode(hub, {"id": "ep"}, messages)
+    (summary,) = hub.inputs("episode.summary")
+    assert summary["episode"][1]["tools"] == ["check"]
+    assert "private-arg" not in str(hub.calls)
+    if with_result:
+        assert summary["episode"][2]["content"] == "Export finished."
+
+
+def test_attachment_protects_only_its_own_window_from_chatter():
+    member = _with_attachment("Release notes. " * 60)
+    member["content"] = "Hi"
+    other = row("bye", "user", "Thanks!", turn_id="next")
+    hub = GateJudge(
+        {"episode_summary": "", "drafts": []},
+        lambda *args: {"chatter": Answer("chatter", "yes")},
+    )
+    result = extract_episode(hub, {"id": "ep"}, [member, other], input_budget=350)
+    assert result["windows_done"] == 2
+    assert [state["messages"] for _, state, _ in hub.asked] == [
+        [{"role": "user", "content": "Thanks!"}]
+    ]
+    (summary,) = hub.inputs("episode.summary")
+    assert summary["episode"][0]["attachments"][0]["text"].startswith("Release notes.")
+
+
 def test_a_chatter_window_costs_one_judge_call_and_no_extraction():
     body = "x" * 200
     messages = [

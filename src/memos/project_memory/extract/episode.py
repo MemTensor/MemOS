@@ -403,6 +403,18 @@ def _gate_experiences(
     return kept, len(drafts) - len(kept)
 
 
+def _has_extra_evidence(rows: list[dict]) -> bool:
+    """The chatter judge sees only message bodies, not parsed files or tool calls."""
+    if any(row.get("attachments") for row in rows):
+        return True
+    # A tool result is evidence even when the accompanying dialogue is just "Hi".
+    return any(row.get("tools") or row["role"] == "tool" for row in rows) and all(
+        not row["content"] or _GREETING.fullmatch(row["content"])
+        for row in rows
+        if row["role"] != "tool"
+    )
+
+
 def extract_episode(
     hub: ModelHub,
     episode: dict,
@@ -453,7 +465,12 @@ def extract_episode(
         "windows_done": 0,
         "carry": None,
     }
-    if not messages or all(_GREETING.fullmatch(m.get("content") or "") for m in messages):
+    # Use the same filtered attachments and tool names that extraction actually receives.
+    agent_notes = experience_notes(messages) if "experience" in enabled else []
+    current = _input_rows(messages, anchors, agent_notes)
+    if all(_GREETING.fullmatch(row["content"]) for row in current) and not _has_extra_evidence(
+        current
+    ):
         return index_map.restore(result)
 
     # Previous is linked by upload sequence. A completely newer Episode cannot
@@ -468,10 +485,7 @@ def extract_episode(
         previous_messages = []
         previous = {}
 
-    # The Agent's notes are a separate input only while experience is extracted at all.
-    agent_notes = experience_notes(messages) if "experience" in enabled else []
     prior = _input_rows(previous_messages, [])
-    current = _input_rows(messages, anchors, agent_notes)
     experience_lang = episode_language(current) if experience.KIND in enabled else "en"
     windows = _windows(current, messages, input_budget)
     choices, aliases = (
@@ -595,6 +609,8 @@ def extract_episode(
             summary_done = bool(held.get("summary_done"))
 
             window_prior = prior if index == 1 else []
+            # Check before clipping: the independent reading windows can still use the file.
+            check_chatter = not held and not _has_extra_evidence(window)
             originals: dict[str, dict[str, str]] = {}
             removed = _bounded_input(
                 window_prior,
@@ -618,7 +634,7 @@ def extract_episode(
 
             # One existing chatter verdict per full window. A reading task may span
             # several such windows, or share its end window with another reading task.
-            if not held and gates.chatter(getattr(hub, "judge", None), window):
+            if check_chatter and gates.chatter(getattr(hub, "judge", None), window):
                 quiet.add(index)
             jobs = []
             if index not in quiet:

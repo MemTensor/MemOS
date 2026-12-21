@@ -818,7 +818,8 @@ def test_attachments_parse_in_the_background_after_acceptance(store, project_db)
     assert _image_status(store) == "done"
 
 
-def test_extraction_first_parses_attachments_still_pending(store, project_db):
+@pytest.mark.parametrize("body", ["Is this latency fine?", "Hi"])
+def test_extraction_first_parses_attachments_still_pending(store, project_db, body):
     hub = model_hub()
     hub.judge.side_effect = lambda scope, state, questions: {
         key: Answer(key, "yes" if scope == "episode.gate.timeline" else "no") for key in questions
@@ -853,7 +854,9 @@ def test_extraction_first_parses_attachments_still_pending(store, project_db):
         image_parser=lambda url, context: "Reviewed a p95 latency chart.",
     )  # fmt: skip
     runtime.attachments.submit = lambda *args: None  # the background parse never ran
-    runtime.accept(_image_request())
+    request = _image_request()
+    request.messages[0]["content"][0]["text"] = body
+    runtime.accept(request)
     assert _image_status(store) == "pending"
     _drain(runtime)
     assert _image_status(store) == "done"
@@ -870,6 +873,75 @@ def test_extraction_first_parses_attachments_still_pending(store, project_db):
         cur.execute("SELECT drafts FROM add_jobs")
         (draft,) = cur.fetchone()["drafts"]
     assert draft["source_refs"][0]["source_path"] == "/attachments/0/text"
+
+
+def test_greeting_with_inline_release_notes_reaches_timeline(store, project_db):
+    hub = _staging_hub()
+    base = hub.write.side_effect
+    facts = ["CSV export shipped.", "PDF export shipped."]
+    prefix = "# Release notes\n"
+
+    def write(scope, prompt, inputs):
+        if scope == "episode.summary":
+            return {"episode_summary": "CSV and PDF exports shipped."}
+        if not scope.startswith("episode.extract."):
+            return base(scope, prompt, inputs)
+        drafts = []
+        for message in inputs["episode"]:
+            (attachment,) = message["attachments"]
+            fact = attachment["text"].splitlines()[-1]
+            drafts.append(
+                {
+                    "kind": "timeline",
+                    "message_id": message["id"],
+                    "quote": fact,
+                    "content": fact,
+                    "source_path": attachment["source_path"],
+                }
+            )
+        return extract_reply(scope, {"drafts": drafts})
+
+    hub.write.side_effect = write
+    hub.judge.side_effect = lambda scope, state, questions: {
+        key: Answer(key, "yes" if scope in {"episode.chatter", "episode.gate.timeline"} else "no")
+        for key in questions
+    }
+    runtime = _runtime(store, project_db, hub, formation_count=1)
+    task = runtime.accept(
+        SimpleNamespace(
+            user_id="member",
+            session_id="releases",
+            space_ids=["test"],
+            messages=[
+                {
+                    "message_id": str(i),
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Hi"},
+                        {
+                            "type": "file",
+                            "file": {"filename": "release.md", "file_data": prefix + fact},
+                        },
+                    ],
+                }
+                for i, fact in enumerate(facts)
+            ],
+        )
+    )
+    runtime.acceptance.close_open("test")
+    _drain(runtime)
+    assert runtime.status(task["task_id"], "member")["status"] == "completed"
+    runtime.form_due_spaces()
+    (topic,) = store.read_topics("test")
+    assert [entry["content"] for entry in topic["timeline"]] == facts
+    for i, entry in enumerate(topic["timeline"]):
+        (ref,) = entry["source_refs"]
+        assert ref == {
+            "source_path": "/attachments/0/text",
+            "message_id": str(i),
+            "start": len(prefix),
+            "end": len(prefix + facts[i]),
+        }
 
 
 def test_personal_only_content_skips_the_project_path(store):
