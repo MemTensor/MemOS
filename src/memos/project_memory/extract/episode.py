@@ -26,7 +26,8 @@ from memos.project_memory.add_evidence import (
 from memos.project_memory.add_identity import MessageIndex
 from memos.project_memory.add_limits import LIMITS, cut_at_sentence
 from memos.project_memory.config import all_decisions, enabled_entry_types
-from memos.project_memory.judge import ModelError
+from memos.project_memory.entry_checkpoint import digest
+from memos.project_memory.judge import ModelError, ModelHub
 from memos.project_memory.types import time_key
 
 from . import decision, experience, gates, reading, summary, timeline, timeline_checks
@@ -52,8 +53,6 @@ logger = get_logger(__name__)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
-
-    from memos.project_memory.judge import ModelHub
 
 
 # The order entry types are asked for, and the order of the introspection prompt.
@@ -509,6 +508,52 @@ def extract_episode(
         + [item["text"] for row in sources for item in _attachment_inputs(row)]
     )
 
+    kinds = [kind for kind in _KIND_ORDER if kind in enabled]
+    # A pre-upgrade checkpoint must finish on its original shared boundaries.
+    legacy = "reading" not in saved and bool(saved.get("windows_done") or saved.get("window"))
+    schedule = (
+        {}
+        if legacy
+        else reading.schedule(kinds, windows, messages, previous_messages, input_budget)
+    )
+    version = None
+    if on_window or saved.get("version"):
+        # Hash the actual source rows and uncut window membership, never credentials or
+        # transient job state. Bump the format when the checkpoint semantics change.
+        models = {}
+        if isinstance(hub, ModelHub):
+            llm = getattr(hub.llm_backend, "llm", None)
+            models["writer"] = getattr(getattr(llm, "config", None), "model_name_or_path", None)
+            models["judges"] = {k: getattr(v, "model", None) for k, v in hub.jev_backends.items()}
+            models["judge"] = getattr(hub.jev_backend, "model", None)
+        version = digest(
+            [
+                1,
+                episode.get("id"),
+                episode.get("previous_episode_id"),
+                episode.get("space_id"),
+                sources,
+                previous_summary,
+                anchors,
+                index_map.aliases,
+                input_budget,
+                experience_extra_budget,
+                kinds,
+                all_decisions(),
+                LIMITS,
+                extraction_prompt(kinds),
+                models,
+                [[row["id"] for row in window] for window in windows],
+                [
+                    (end, task.key, [row["id"] for row in task.window.rows])
+                    for end, tasks in schedule.items()
+                    for task in tasks
+                ],
+            ]
+        )
+        if saved.get("version") and saved["version"] != version:
+            saved = {}
+
     drafts: list[dict] = list(saved.get("drafts") or [])
     notes: list[dict] = list(saved.get("draft_notes") or [])
     dropped = int(saved.get("dropped_drafts") or 0)
@@ -518,14 +563,6 @@ def extract_episode(
     experience_cuts = dict(saved.get("experience_truncations") or {})
     done = int(saved.get("windows_done") or 0)
     partial = saved.get("window") or {}
-    kinds = [kind for kind in _KIND_ORDER if kind in enabled]
-    # A pre-upgrade checkpoint must finish on its original shared boundaries.
-    legacy = "reading" not in saved and bool(done or partial)
-    schedule = (
-        {}
-        if legacy
-        else reading.schedule(kinds, windows, messages, previous_messages, input_budget)
-    )
     progress = saved.get("reading") or {}
     quiet = set(progress.get("quiet", []))
     clipped = {k: list(v) for k, v in progress.get("clipped", {}).items()}
@@ -542,6 +579,7 @@ def extract_episode(
 
     def state() -> dict[str, Any]:
         return {
+            "version": version,
             **(
                 {}
                 if legacy

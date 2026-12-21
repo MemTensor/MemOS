@@ -573,6 +573,10 @@ class BaseProjectDB(ABC):
             The job with its new lease_token and lease_until, or None if there is none.
         """
 
+    def renew_extract_job(self, job: AddJob, lease: timedelta) -> None:
+        """Extend an active extraction lease. Backends without Add workers need not implement it."""
+        raise NotImplementedError
+
     @abstractmethod
     def advance_job(self, cur: Any | None, job: AddJob, target_stage: AddStage) -> None:
         """Advance a claimed job and write its fields; attempt, error and lease are cleared.

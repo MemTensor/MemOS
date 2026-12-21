@@ -282,6 +282,11 @@ class AddStep(BaseStep):
         final = last_attempt(job)
         try:
             with self.store.transaction() as cur:
+                if job.stage == AddStage.EXTRACT:
+                    cur.execute(sql.lock_add_job(), (job.episode_id,))
+                    cur.execute(sql.EXTRACT_HELD, (job.episode_id, job.lease_token))
+                    if not cur.fetchone():
+                        return
                 self._events(
                     cur,
                     job,

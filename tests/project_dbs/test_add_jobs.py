@@ -649,6 +649,29 @@ def test_s4_rechecks_expiry_after_a_row_lock_wait(pg_db, space, operation):
         "retry": lambda: pg_db.retry_job(job, timedelta(), {"reason": "VERSION_CONFLICT"}),
         "fail": lambda: pg_db.fail_job(job, {"reason": "MODEL_CALL_FAILED"}),
     }[operation]
+    _assert_fenced_after_wait(pg_db, eid, job, action)
+
+
+@pytest.mark.parametrize("operation", ["renew", "advance", "retry", "fail", "checkpoint"])
+def test_s2_rechecks_expiry_after_a_row_lock_wait(pg_db, space, operation):
+    from memos.project_memory.add_queue.steps import ExtractStep, StepContext
+    from memos.project_memory.add_store import PostgresAddStore
+
+    store = PostgresAddStore({"embedding_dimension": 8}, pool=pg_db.pool)
+    step = ExtractStep(pg_db, StepContext(store, None))
+    eid = add_job(pg_db, space, AddStage.EXTRACT)
+    job = claim(pg_db, AddStage.EXTRACT, timedelta(seconds=0.6))
+    action = {
+        "checkpoint": lambda: step._checkpoint(job, {"windows_done": 1}, []),
+        "renew": lambda: pg_db.renew_extract_job(job, LEASE),
+        "advance": lambda: pg_db.advance_job(None, job, AddStage.ORGANIZE_TOPICS),
+        "retry": lambda: pg_db.retry_job(job, timedelta(), {"type": "ModelError"}),
+        "fail": lambda: pg_db.fail_job(job, {"type": "TimeoutError"}),
+    }[operation]
+    _assert_fenced_after_wait(pg_db, eid, job, action)
+
+
+def _assert_fenced_after_wait(pg_db, eid, job, action):
     with ThreadPoolExecutor(max_workers=1) as executor:
         with pg_db._tx() as cur:
             cur.execute(
@@ -677,4 +700,4 @@ def test_s4_rechecks_expiry_after_a_row_lock_wait(pg_db, space, operation):
     assert job_row(pg_db, eid)[2:6] == (0, job.lease_token, True, None)
     next_job = claim(pg_db, job.stage)
     assert next_job.lease_token != job.lease_token
-    assert next_job.organize_result.s4_expirations == 1
+    assert getattr(next_job.organize_result, f"s{int(job.stage)}_expirations") == 1

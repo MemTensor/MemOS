@@ -1105,12 +1105,13 @@ class PostgresProjectDB(BaseProjectDB):
                 return None
             job = self._job(row)
             if (
-                stage == AddStage.ORGANIZE_ENTRIES
+                stage in (AddStage.EXTRACT, AddStage.ORGANIZE_ENTRIES)
                 and job.organize_result
-                and getattr(job.organize_result, "s4_expirations", 0) >= MAX_JOB_ATTEMPTS
+                and getattr(job.organize_result, f"s{int(stage)}_expirations", 0)
+                >= MAX_JOB_ATTEMPTS
             ):
                 # Same row lock and transaction as the claim. No new worker is dispatched.
-                cur.execute(sql.expire_entry_job(self.schema), (job.episode_id, token))
+                cur.execute(sql.expire_job(self.schema, stage), (job.episode_id, token))
                 return None
             return job
 
@@ -1118,18 +1119,25 @@ class PostgresProjectDB(BaseProjectDB):
         """All state changes require an unexpired lease on this exact job and stage."""
         # A row lock alone does not change its tuple version. PostgreSQL may have
         # evaluated the UPDATE predicate before waiting, while the lease was live.
-        if job.stage == AddStage.ORGANIZE_ENTRIES:
+        if job.stage in (AddStage.EXTRACT, AddStage.ORGANIZE_ENTRIES):
             cur.execute(sql.lock_add_job(self.schema), (job.episode_id,))
         cur.execute(statement, (*params, job.episode_id, int(job.stage), job.lease_token))
         if cur.rowcount == 0:
             raise LeaseLostError(f"Job {job.episode_id} is no longer held in stage {job.stage}")
+
+    def renew_extract_job(self, job: AddJob, lease: timedelta) -> None:
+        """Renew only the live S2 owner, after locking and rechecking the database clock."""
+        if job.stage != AddStage.EXTRACT or lease <= timedelta(0):
+            raise ValueError("An extraction renewal requires S2 and a positive lease")
+        with self._tx() as cur:
+            self._update_held_job(cur, job, sql.renew_job(self.schema), (lease,))
 
     def renew_entry_job(self, job: AddJob, lease: timedelta) -> None:
         """A stale token can neither resurrect an expired lease nor extend its successor."""
         if job.stage != AddStage.ORGANIZE_ENTRIES or lease <= timedelta(0):
             raise ValueError("An entry renewal requires S4 and a positive lease")
         with self._tx() as cur:
-            self._update_held_job(cur, job, sql.renew_entry_job(self.schema), (lease,))
+            self._update_held_job(cur, job, sql.renew_job(self.schema), (lease,))
 
     def advance_job(self, cur: Any | None, job: AddJob, target_stage: AddStage) -> None:
         if AddStage(target_stage) <= job.stage:

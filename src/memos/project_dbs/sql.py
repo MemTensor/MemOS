@@ -2029,10 +2029,17 @@ def claim_job(schema: str, stage: AddStage, *, limit_inflight: bool) -> str:
     # holds at once, so a bulk import cannot occupy every thread.
     gate = ""
     expiration = ""
-    if stage == AddStage.ORGANIZE_ENTRIES:
-        expiration = """organize_result = CASE WHEN j.lease_until IS NULL THEN j.organize_result
-            ELSE COALESCE(j.organize_result,'{}'::jsonb) || jsonb_build_object(
-                's4_expirations',COALESCE((j.organize_result->>'s4_expirations')::int,0)+1)
+    if stage in (AddStage.EXTRACT, AddStage.ORGANIZE_ENTRIES):
+        counter = f"s{int(stage)}_expirations"
+        # Count only consecutive lost S2 leases. A normal release breaks that streak.
+        fresh = (
+            "j.organize_result - 's2_expirations'"
+            if stage == AddStage.EXTRACT
+            else "j.organize_result"
+        )
+        expiration = f"""organize_result = CASE WHEN j.lease_until IS NULL THEN {fresh}
+            ELSE COALESCE(j.organize_result,'{{}}'::jsonb) || jsonb_build_object(
+                '{counter}',COALESCE((j.organize_result->>'{counter}')::int,0)+1)
             END,"""
     if stage != AddStage.EXTRACT:
         # The previous Episode is the one episodes.previous_episode_id names.
@@ -2073,10 +2080,20 @@ def claim_job(schema: str, stage: AddStage, *, limit_inflight: bool) -> str:
 
 
 _HELD_JOB = """WHERE episode_id = %s AND stage = %s AND lease_token = %s
-    AND lease_until > CASE WHEN stage=4 THEN clock_timestamp() ELSE now() END"""
+    AND lease_until > CASE WHEN stage IN (2,4) THEN clock_timestamp() ELSE now() END"""
 
 
-def renew_entry_job(schema: str) -> str:
+EXTRACT_HELD = """SELECT 1 FROM add_jobs WHERE episode_id=%s AND stage=2
+    AND lease_token=%s AND lease_until>clock_timestamp()"""
+
+
+SAVE_EXTRACT_CHECKPOINT = """UPDATE add_jobs SET drafts=%s,
+    organize_result=coalesce(organize_result,'{}'::jsonb) || jsonb_build_object('extract',%s::jsonb),
+    update_time=clock_timestamp()
+    WHERE episode_id=%s AND stage=2 AND lease_token=%s AND lease_until>clock_timestamp()"""
+
+
+def renew_job(schema: str) -> str:
     return f"""UPDATE {schema}.add_jobs SET lease_until=clock_timestamp()+%s
         WHERE episode_id=%s AND stage=%s AND lease_token=%s AND lease_until>clock_timestamp()"""
 
@@ -2087,15 +2104,18 @@ def job_event(schema: str) -> str:
          WHERE episode_id=%s"""
 
 
-def expire_entry_job(schema: str) -> str:
+def expire_job(schema: str, stage: AddStage) -> str:
+    extracting = stage == AddStage.EXTRACT
+    reason = "LEASE_EXPIRED" if extracting else "PREPARE_FAILED"
+    message = "项目记忆抽取租约连续过期" if extracting else "项目记忆整理失败"
     return f"""UPDATE {schema}.add_jobs
-        SET stage=6, failed_stage=4, lease_token=NULL, lease_until=NULL, next_retry_time=NULL,
-            error=jsonb_build_object('code',50001,'reason','PREPARE_FAILED','message','项目记忆整理失败',
-               'origin',jsonb_build_object('stage','organize_entries','episode_id',episode_id)),
+        SET stage=6, failed_stage={int(stage)}, lease_token=NULL, lease_until=NULL, next_retry_time=NULL,
+            error=jsonb_build_object('code',50001,'reason','{reason}','message','{message}',
+               'origin',jsonb_build_object('stage','{stage.name.lower()}','episode_id',episode_id)),
             stage_events=(stage_events - -1) || jsonb_build_object('event','finished',
                'stage','failed','at',clock_timestamp(),'attempt',attempt,
                'detail',jsonb_build_object('outcome','failed','reason','LEASE_EXPIRED'))
-        WHERE episode_id=%s AND stage=4 AND lease_token=%s"""
+        WHERE episode_id=%s AND stage={int(stage)} AND lease_token=%s"""
 
 
 def advance_job(schema: str) -> str:
