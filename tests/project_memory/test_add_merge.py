@@ -108,9 +108,6 @@ def test_existing_decision_rewrite_retains_history_and_does_not_mutate_snapshot(
     assert writer.calls == [
         "dec.relevant",
         "dec.update",
-        "dec.explicit_change",
-        "dec.same_object",
-        "dec.gate",
     ]
     assert proposed["timeline"] == []
 
@@ -460,7 +457,7 @@ def test_explicit_new_decision_is_allowed_when_existing_decisions_are_unrelated(
 def statement(topic, content, hour, action, author="alice", same_as=None):
     """One user statement merged into `topic` (None: a new Topic).
 
-    `action` picks the model row and the judge's answer: add / reaffirm / join / revise
+    `action` picks the model row: add / reaffirm / join / revise
     (explicit change) / conflict (different view) / resolve (adopt a conflicting item)."""
     draft = {
         "kind": "decision",
@@ -486,12 +483,9 @@ def statement(topic, content, hour, action, author="alice", same_as=None):
             # The statement takes a conflicting conclusion as the conclusion to follow.
             item = next(i for i, c in enumerate(existing["conflicts"], 1))
             row["same_as"] = f"c{item}"
-            writer = JudgingWriter({"dec.update": {"results": [row]}})
-        else:
-            writer = JudgingWriter(
-                {"dec.update": {"results": [row]}},
-                change="yes" if action == "revise" else "no",
-            )
+        if action in ("resolve", "revise"):
+            row.update(explicit_change=True, change_quote=content)
+        writer = JudgingWriter({"dec.update": {"results": [row]}})
     change = prepare_merge(writer, plan_for(draft, topic))
     return change["topics"][0]["topic"]
 
@@ -693,22 +687,12 @@ def test_witnessed_validation_lets_an_experience_be_verified(witnessed, status):
 class JudgingWriter(Writer):
     """Writes dec.update; the judge answers the code's questions (yes by default)."""
 
-    def __init__(self, output=None, *, same="yes", change="yes"):
-        super().__init__(output)
-        self.same = same
-        self.change = change
-        self.questions = []
-
     def judge(self, scope, state, questions):
         self.calls.append(scope)
-        self.questions.append((state, questions))
-        value = {"dec.same_object": self.same, "dec.explicit_change": self.change}.get(scope, "yes")
-        if isinstance(value, Exception):
-            raise value
-        return {key: SimpleNamespace(value=value) for key in questions}
+        return {key: SimpleNamespace(value="yes") for key in questions}
 
 
-def _shift_conflict(same):
+def _shift_conflict():
     """v3 fleet: 赵工's morning-shift rule exists; 孙工 states the night-shift departure time."""
     stored = {
         "id": "morning",
@@ -729,26 +713,18 @@ def _shift_conflict(same):
         }
     )
     data["assignments"][0]["topic"]["decisions"] = [stored]
-    writer = JudgingWriter(
-        {"dec.update": {"results": [{"n": 1, "decision_id": "morning"}]}},
-        same=same,
-        change="yes",
-    )
+    writer = JudgingWriter({"dec.update": {"results": [{"n": 1, "decision_id": None}]}})
     return writer, prepare_merge(writer, data)["topics"][0]["topic"]["decisions"]
 
 
 def test_a_rule_on_another_object_is_a_new_decision_not_a_revision():
-    writer, decisions = _shift_conflict("no")
-    assert writer.calls == ["dec.relevant", "dec.update", "dec.explicit_change", "dec.same_object"]
+    writer, decisions = _shift_conflict()
+    assert writer.calls == ["dec.relevant", "dec.update"]
     assert [d["content"] for d in decisions] == [
         "早班 6 点发车，晚到 10 分钟这班就取消。",
         "夜班 22 点发车。",
     ]
     assert all(not d["conflicts"] for d in decisions)
-    state, questions = next(q for q in writer.questions if "same" in q[1])
-    assert state["new"]["content"] == "夜班 22 点发车。"
-    assert state["existing"]["content"].startswith("早班 6 点发车")
-    assert "早班和夜班" in questions["same"]["instructions"]
 
 
 def test_a_later_statement_without_an_explicit_change_is_recorded_as_a_conflict():
@@ -765,7 +741,7 @@ def test_a_later_statement_without_an_explicit_change_is_recorded_as_a_conflict(
             "conflicts": [],
         }
     ]
-    writer = JudgingWriter({"dec.update": {"results": stored}}, same="unused", change="no")
+    writer = JudgingWriter({"dec.update": {"results": stored}})
 
     decisions = prepare_merge(writer, data)["topics"][0]["topic"]["decisions"]
 
@@ -774,7 +750,7 @@ def test_a_later_statement_without_an_explicit_change_is_recorded_as_a_conflict(
     (conflict,) = decision["conflicts"]
     assert (conflict["content"], conflict["user_ids"]) == ("夜班 22 点发车。", ["sun"])
     assert decision["user_ids"] == ["zhao"] and decision["history"] == []
-    assert writer.calls == ["dec.relevant", "dec.update", "dec.explicit_change"]
+    assert writer.calls == ["dec.relevant", "dec.update"]
 
 
 def test_decision_update_says_different_objects_are_different_matters():
@@ -1044,7 +1020,7 @@ def test_an_irrelevant_decision_is_not_compared_or_updated():
     assert [row["id"] for row in update["decisions"]] == ["related"]
 
 
-def test_a_merge_gate_no_adds_the_statement_instead():
+def test_merge_preserves_history_without_rejudging():
     initial = {
         "id": "same-decision",
         "content": "池大小设为 8",
@@ -1059,15 +1035,10 @@ def test_a_merge_gate_no_adds_the_statement_instead():
     writer = JudgingWriter(
         {"dec.update": {"results": [{"n": 1, "decision_id": "same-decision", "same_as": None}]}}
     )
-    writer.judge = lambda scope, state, questions: {
-        key: SimpleNamespace(value="no" if scope == "dec.gate" else "yes") for key in questions
-    }
-
     change = prepare_merge(writer, data)
-
-    decisions = change["topics"][0]["topic"]["decisions"]
-    assert [row["content"] for row in decisions] == ["池大小设为 8", "池大小设为 16"]
-    assert any(warning.startswith("GATE_REJECTED:") for warning in change["warnings"])
+    (row,) = change["topics"][0]["topic"]["decisions"]
+    assert row["content"] == "池大小设为 16" and row["history"][0]["content"] == "池大小设为 8"
+    assert writer.calls == ["dec.relevant", "dec.update"]
 
 
 def _card_row(cid, intent, apply_steps):
@@ -1172,7 +1143,7 @@ def _two_rules():
 
 
 class TwoTargetWriter(Writer):
-    """Names one rule on the whole shortlist, then the other when asked about it alone."""
+    """Names both rules in a single result."""
 
     def judge(self, scope, state, questions):
         return {key: SimpleNamespace(value="yes") for key in questions}
@@ -1182,11 +1153,8 @@ class TwoTargetWriter(Writer):
         if scope != "dec.update":
             return {}
         ids = [decision["id"] for decision in inputs["decisions"]]
-        if ids == ["pool-rule", "timeout-rule"]:
-            return {"results": [{"n": 1, "decision_id": "pool-rule", "same_as": None}]}
-        if ids == ["timeout-rule"]:
-            return {"results": [{"n": 1, "decision_id": "timeout-rule", "same_as": None}]}
-        return {"results": [{"n": 1, "decision_id": None, "same_as": None}]}
+        assert ids == ["pool-rule", "timeout-rule"]
+        return {"results": [{"n": 1, "decision_id": key} for key in ids]}
 
 
 def test_one_draft_updates_every_rule_it_corrects():
@@ -1201,8 +1169,7 @@ def test_one_draft_updates_every_rule_it_corrects():
         "pool-rule": "池大小设为 16，超时设为 60 秒",
         "timeout-rule": "池大小设为 16，超时设为 60 秒",
     }
-    # One call for the shortlist, one more for the rule the first call did not name.
-    assert writer.calls.count("dec.update") == 2
+    assert writer.calls.count("dec.update") == 1
 
 
 class TwoCardWriter(Writer):
@@ -1240,14 +1207,10 @@ def test_one_lesson_confirms_every_card_it_supports():
     assert writer.calls.count("exp.merge") == 1
 
 
-def test_one_draft_rejected_by_two_merge_checks_is_added_once():
+def test_one_draft_matching_neither_target_is_added_once():
     plan = plan_for({"kind": "decision", "content": "池大小设为 16，超时设为 60 秒"})
     plan["assignments"][0]["topic"]["decisions"] = _two_rules()
-    writer = TwoTargetWriter()
-    writer.judge = lambda scope, state, questions: {
-        key: SimpleNamespace(value="no" if scope == "dec.gate" else "yes") for key in questions
-    }
-
+    writer = JudgingWriter({"dec.update": {"results": [{"n": 1, "decision_id": None}]}})
     change = prepare_merge(writer, plan)
     topic = change["topics"][0]["topic"]
     assert [row["content"] for row in topic["decisions"]] == [
@@ -1257,3 +1220,18 @@ def test_one_draft_rejected_by_two_merge_checks_is_added_once():
     ]
     assert topic["timeline"] == []
     assert len(change["draft_entries"]["draft"]["entries"]) == 1
+
+
+@pytest.mark.parametrize("second", ["pool-rule", None, "unknown"])
+def test_reject_inconsistent_multi_target_matches(second):
+    data = plan_for({"kind": "decision", "content": "修改池大小"})
+    data["assignments"][0]["topic"]["decisions"] = _two_rules()
+    writer = JudgingWriter(
+        {
+            "dec.update": {
+                "results": [{"n": 1, "decision_id": "pool-rule"}, {"n": 1, "decision_id": second}]
+            }
+        }
+    )
+    with pytest.raises(ModelError):
+        prepare_merge(writer, data)
