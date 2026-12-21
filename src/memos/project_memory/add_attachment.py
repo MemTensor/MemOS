@@ -238,8 +238,8 @@ def _attach_topics(cur: Any, plan: dict, episodes: dict) -> tuple[dict, list[str
                     topic_create(
                         {
                             "topic_name": topic["topic_name"],
-                            "create_time": min(starts),
-                            "update_time": max(ends),
+                            "first_chat_time": min(starts),
+                            "last_chat_time": max(ends),
                         }
                     ),
                 )
