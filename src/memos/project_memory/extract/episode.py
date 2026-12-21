@@ -224,14 +224,10 @@ def _kind_task(
     verify: dict[str, Any],
     experience_lang: str,
 ) -> tuple[list[dict], list[dict], int]:
-    """One kind of a window, with its own follow-up check: decision and timeline drafts pass
-    their gate, and both read only what members and the Agent said."""
+    """Read only member and Agent statements for Decision and Timeline."""
     drafts, notes, dropped = _kind(
         hub, kind, _for_kind(model_inputs, kind), verify, experience_lang
     )
-    if kind == "decision":
-        drafts, rejected = _gate_decisions(hub, drafts, notes)
-        dropped += rejected
     return drafts, notes, dropped
 
 
@@ -263,40 +259,6 @@ def _ordered(drafts: list[dict], positions: dict[tuple[str, str], int]) -> list[
         return _KIND_POSITION[kind], positions.get((kind, draft["source_refs"][0]["message_id"]), 0)
 
     return sorted(drafts, key=order)
-
-
-def _gate_decisions(hub: ModelHub, drafts: list[dict], notes: list[dict]) -> tuple[list[dict], int]:
-    """Apply the configured admission questions to the window's Decision drafts in one call."""
-    judge = getattr(hub, "judge", None)
-    # Keep UUIDs on the original drafts. Only the judge sees short, call-local IDs.
-    by_position = {}
-    for pos, draft in enumerate(drafts):
-        if draft["kind"] == "decision":
-            by_position[pos] = {**draft, "draft_id": f"d{len(by_position)}"}
-    if judge is None or not by_position:
-        return drafts, 0
-    decisions = list(by_position.values())
-    answers = judge(
-        gates.DECISION_SCOPE,
-        gates.decision_state(decisions),
-        gates.decision_questions(decisions),
-    )
-    kept = []
-    for pos, draft in enumerate(drafts):
-        reason = gates.drop_decision(answers, by_position[pos]) if pos in by_position else None
-        if reason:
-            notes.append(
-                {
-                    "kind": draft["kind"],
-                    "reason": reason,
-                    "message_id": draft["source_refs"][0]["message_id"],
-                    "quote": draft.get("quote"),
-                    "content": draft.get("content"),
-                }
-            )
-            continue
-        kept.append(draft)
-    return kept, len(drafts) - len(kept)
 
 
 def _distinct_progress(drafts: list[dict], notes: list[dict]) -> list[dict]:

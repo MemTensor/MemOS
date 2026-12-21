@@ -572,7 +572,9 @@ def _draft(
             if source and source not in member_sources:
                 member_sources.append(source)
         contextual_text.append(quote)
-        if assistant_precedes(earlier, row, in_history=True):
+        if assistant_precedes(earlier, row, in_history=True) and not any(
+            p["ref"] == context for p in proposals
+        ):
             proposals.append({"ref": context, "quote": quote, "kind": "assistant_proposal"})
     agent_citations = []
     excluded_citation = False
@@ -610,6 +612,11 @@ def _draft(
     # independent path and identifier check, including after citation filtering.
     missing = soft.unsupported_values(content, joined, space_decision=space_decision)
     if missing:
+        if kind == "decision" and re.search(
+            r"[?？]\s*$|(?:要怎么|如何|怎么办|怎么处理)(?:做|处理)?[呢吗]?[。！]?\s*$", text.strip()
+        ):
+            # An unsupported claim cannot fall back to the question that prompted it.
+            return drop("not_a_decision_statement")
         if kind == "timeline":
             return drop("timeline_unwitnessed_value")
         if origin == "adopted":
