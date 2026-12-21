@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import contextvars
+import re
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import TYPE_CHECKING, Any
@@ -200,7 +201,7 @@ def _kind(
             raw = decision.expand_rules(raw)
         drafts, notes = _verify_drafts(raw, kinds=frozenset({kind}), **verify)
         if kind == timeline.KIND:
-            drafts = _gate_timelines(hub, drafts, notes, samples)
+            drafts = _validate_timelines(drafts, notes)
         # Another type's draft is not this call's to repair: it neither counts as a drop here
         # nor is it fed back.
         foreign = sum(
@@ -287,31 +288,11 @@ def _distinct_progress(drafts: list[dict], notes: list[dict]) -> list[dict]:
     return kept
 
 
-def _gate_timelines(
-    hub: ModelHub, drafts: list[dict], notes: list[dict], samples: dict[str, str]
-) -> list[dict]:
-    """Validate the final text before leaving the Timeline retry loop."""
-    reasons = {d["draft_id"]: timeline_checks.invalid_content(d) for d in drafts}
-    candidates = [d for d in drafts if not reasons[d["draft_id"]]]
-    judge = getattr(hub, "judge", None)
-    if judge is not None and candidates:
-        answers = judge(
-            gates.TIMELINE_SCOPE,
-            gates.timeline_state(
-                candidates,
-                {
-                    d["draft_id"]: samples.get(d["source_refs"][0]["message_id"], "")
-                    for d in candidates
-                },
-            ),
-            gates.timeline_questions(candidates),
-        )
-        for draft in candidates:
-            if gates.drop_timeline(answers, draft):
-                reasons[draft["draft_id"]] = "not_a_state_change"
+def _validate_timelines(drafts: list[dict], notes: list[dict]) -> list[dict]:
+    """Check objective evidence inside the existing extraction retry loop."""
     kept = []
     for draft in drafts:
-        reason = reasons[draft["draft_id"]]
+        reason = timeline_checks.invalid_content(draft)
         if reason:
             notes.append(
                 {
@@ -327,52 +308,25 @@ def _gate_timelines(
     return kept
 
 
-def _gate_experiences(
-    hub: ModelHub, drafts: list[dict], notes: list[dict], sources: list[dict]
-) -> tuple[list[dict], int]:
-    """Drop experience cards with no reusable practice or no support in this Episode.
-
-    Asked once for the whole Episode, after the validation check, so the card carries what the
-    execution results showed. An explicit no drops the card; `unsure` keeps it as a candidate."""
-    judge = getattr(hub, "judge", None)
-    experiences = [draft for draft in drafts if draft["kind"] == "experience"]
-    if judge is None or not experiences:
-        return drafts, 0
-    answers = judge(
-        gates.EXPERIENCE_SCOPE,
-        gates.experience_state(experiences, sources),
-        gates.experience_questions(experiences),
-    )
-    kept = []
-    for draft in drafts:
-        if draft["kind"] == "experience" and not gates.keeps_experience(answers, draft):
-            notes.append(
-                {
-                    "kind": draft["kind"],
-                    "reason": "gate_rejected",
-                    "message_id": draft["source_refs"][0]["message_id"],
-                    "quote": draft.get("quote"),
-                    "content": draft.get("content"),
-                }
-            )
-            continue
-        if draft["kind"] == "experience" and draft["card"].get("why"):
-            answer = answers.get(f"why:{draft['draft_id']}")
-            if answer is None or not answer.is_yes:
-                draft["card"]["why"] = None
-        kept.append(draft)
-    return kept, len(drafts) - len(kept)
+_CONFIRMATION = re.compile(
+    r"(?:同意|收到|可以|确认|好[的]?|按这个[办做]?|就这样|yes|ok(?:ay)?|agreed|approved|go ahead)[!！。.?？\s]*",
+    re.I,
+)
 
 
-def _has_extra_evidence(rows: list[dict]) -> bool:
-    """The chatter judge sees only message bodies, not parsed files or tool calls."""
-    if any(row.get("attachments") for row in rows):
-        return True
-    # A tool result is evidence even when the accompanying dialogue is just "Hi".
-    return any(row.get("tools") or row["role"] == "tool" for row in rows) and all(
-        not row["content"] or _GREETING.fullmatch(row["content"])
+def _has_extra_evidence(rows: list[dict], *, has_context: bool = False) -> bool:
+    """Never discard a window on the basis of a partial view."""
+    return any(
+        row.get("attachments")
+        or row.get("tools")
+        or row["role"] == "tool"
+        or (
+            has_context
+            and row["role"] in ("user", "member")
+            and _CONFIRMATION.fullmatch((row.get("content") or "").strip())
+        )
+        or len(row.get("content") or "") > gates.CHATTER_LIMIT
         for row in rows
-        if row["role"] != "tool"
     )
 
 
@@ -430,7 +384,7 @@ def extract_episode(
     agent_notes = experience_notes(messages) if "experience" in enabled else []
     current = _input_rows(messages, anchors, agent_notes)
     if all(_GREETING.fullmatch(row["content"]) for row in current) and not _has_extra_evidence(
-        current
+        current, has_context=bool(previous_messages or episode.get("previous"))
     ):
         return index_map.restore(result)
 
@@ -613,7 +567,9 @@ def extract_episode(
 
             window_prior = prior if index == 1 else []
             # Check before clipping: the independent reading windows can still use the file.
-            check_chatter = not held and not _has_extra_evidence(window)
+            check_chatter = not held and not _has_extra_evidence(
+                window, has_context=bool(index > 1 or window_prior or previous_summary)
+            )
             originals: dict[str, dict[str, str]] = {}
             removed = _bounded_input(
                 window_prior,
@@ -637,7 +593,7 @@ def extract_episode(
 
             # One existing chatter verdict per full window. A reading task may span
             # several such windows, or share its end window with another reading task.
-            if check_chatter and gates.chatter(getattr(hub, "judge", None), window):
+            if check_chatter and not removed and gates.chatter(getattr(hub, "judge", None), window):
                 quiet.add(index)
             jobs = []
             if index not in quiet:
@@ -799,8 +755,6 @@ def extract_episode(
             dropped + len(drafts),
         )
     _witness_validations(drafts, messages, truncated=experience_cuts)
-    drafts, gated = _gate_experiences(hub, drafts, notes, sources)
-    dropped += gated
     distinct = _distinct_progress(drafts, notes)
     dropped += len(drafts) - len(distinct)
     drafts = distinct
