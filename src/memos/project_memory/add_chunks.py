@@ -7,8 +7,8 @@
   matching an error pattern are embedded (the others are `skipped`: full text only). The call's
   arguments are a row of their own, full text only.
 - code: a diff is split per `diff --git` file and then per `@@` section, other code per fenced
-  block. Large Python fences keep fitting statements intact. Adjacent small pieces merge up
-  to `code_chars` non-whitespace characters.
+  block. Large fences preserve fitting Python statements or recognized declarations.
+  Adjacent small pieces merge up to `code_chars` non-whitespace characters.
 - attachment: parsed Markdown split by heading hierarchy, sections merged to
   `section_min_tokens`..`section_max_tokens`, code blocks and tables kept whole; one row per
   image description.
@@ -27,6 +27,7 @@ import re
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from itertools import pairwise
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
@@ -160,6 +161,52 @@ def _greedy(units: list[_Unit], budget: int) -> list[_Unit]:
         else:
             windows.append((s, e, size))
     return windows
+
+
+def _code_fence(
+    text: str, start: int, end: int, pattern: re.Pattern[str]
+) -> tuple[str, str, list[int]] | None:
+    """Extract a complete tagged fence and map source lines to absolute offsets."""
+    if end - start > 512_000:
+        return None
+    header = text.find("\n", start, end)
+    footer = text.rfind("\n", start, end)
+    if header < 0 or footer <= header:
+        return None
+    marker = pattern.fullmatch(text, start, header)
+    if not marker or text[footer + 1 : end].strip() != marker[1]:
+        return None
+    source = text[header + 1 : footer + 1]
+    if "\r" in source.replace("\r\n", ""):
+        return None
+    lines = [start, header + 1]
+    lines.extend(header + 1 + m.end() for m in re.finditer("\n", source))
+    lines.append(end)
+    return marker[2].lower(), source, lines
+
+
+def _pack_code_lines(
+    text: str, lines: list[int], spans: Iterable[tuple[int, int]], budget: int
+) -> list[_Unit]:
+    """Pack outermost fitting line ranges, keeping oversized parents' children eligible.
+
+    Ranges are half-open, starting at source line 1. Line 0 holds the opening fence.
+    Prefix sums keep nested range checks constant-time.
+    """
+    sizes = [0]
+    for a, b in pairwise(lines):
+        sizes.append(sizes[-1] + _non_space(text[a:b]))
+    stops = {}
+    for a, b in spans:
+        if sizes[b] - sizes[a] <= budget:
+            stops[a] = max(b, stops.get(a, 0))
+    units = []
+    i = 0
+    while i < len(lines) - 1:
+        j = stops.get(i, i + 1)
+        units.append((lines[i], lines[j], sizes[j] - sizes[i]))
+        i = j
+    return _greedy(units, budget)
 
 
 def _units(text: str, spans: list[tuple[int, int]], budget: int, count: Count) -> list[_Unit]:
