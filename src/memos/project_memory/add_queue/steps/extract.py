@@ -5,6 +5,9 @@ member adopted from an earlier Agent proposal) and returns verified Drafts, the 
 resource anchors and notes on dropped drafts. S2 is not gated on the previous Episode: its
 summary is passed to the model when it is already extracted.
 
+Every completed window is saved under the live S2 lease. Partial kinds stay in memory
+until the normal retry path saves them. The stage transaction alone publishes the final result.
+
 A summary-vector failure is retried by the stage; on the last try the summary is kept without
 a vector and EVIDENCE_EMBEDDING_UNAVAILABLE is noted.
 """
@@ -14,12 +17,17 @@ from __future__ import annotations
 from datetime import timedelta
 from typing import Any
 
+from memos.project_dbs import sql
+from memos.project_dbs.exceptions import LeaseLostError
 from memos.project_dbs.item import AddJob, AddStage, JsonPart
 from memos.project_memory.add_attachments import ensure_attachments
 from memos.project_memory.add_commit import EpisodeFenceError
 from memos.project_memory.add_extraction import extract_episode, jsonable
-from memos.project_memory.add_index import summary_vector
+from memos.project_memory.add_identity import MessageIndex
+from memos.project_memory.add_index import summary_key, summary_vector
 from memos.project_memory.add_layout import vector_values
+from memos.project_memory.add_store import json_value
+from memos.project_memory.entry_budget import remaining
 from memos.project_memory.extract.repair import repair_draft
 from memos.project_memory.extract.timeline_checks import language_samples, latest_user_sample
 from memos.project_memory.judge import ModelError
@@ -62,7 +70,7 @@ class ExtractStep(AddStep):
             raise RetryLaterError(
                 ATTACHMENT_RETRY_SECONDS,
                 count_attempt=False,
-                reason=f"{pending} attachments still pending",
+                reason="ATTACHMENTS_PENDING",
             )
         episode = self.store.load_episode(job.episode_id)
         if episode is None:
@@ -70,26 +78,23 @@ class ExtractStep(AddStep):
         previous = episode.get("previous") or {}
         # An interrupted run resumes at the first window its checkpoint has not completed;
         # the drafts it kept are the ones already verified.
-        checkpoint = {
-            **(data.get("extract") or {}),
-            "drafts": [part.model_dump(mode="json") for part in job.drafts],
-        }
+        saved = data.get("extract") or {}
+        checkpoint = None
+        if saved.get("version"):
+            checkpoint = {**saved, "drafts": [part.model_dump(mode="json") for part in job.drafts]}
 
         def persist(state: dict[str, Any]) -> None:
-            job.drafts = [JsonPart.model_validate(draft) for draft in state["drafts"]]
-            data["extract"] = {
-                "at": self.ctx.clock().isoformat(),
-                "status": "drafted" if state["drafts"] else "skipped",
-                **{k: state[k] for k in ("reading", "window") if k in state},
-                "windows_done": state["windows_done"],
-                "carry": state["carry"],
-                "episode_summary": state["episode_summary"],
-                "draft_notes": state["draft_notes"],
-                "input_truncations": state["input_truncations"],
-                "experience_truncations": state["experience_truncations"],
-                "dropped_drafts": state["dropped_drafts"],
-            }
+            drafts = state["drafts"]
+            job.drafts = [JsonPart.model_validate(draft) for draft in drafts]
+            progress = {k: v for k, v in state.items() if k != "drafts"}
+            complete = state["windows_done"] == state["window"]["index"]
+            if complete:
+                # The completed window is already folded into drafts, summary and carry.
+                progress.pop("window")
+            data["extract"] = progress
             set_organize_result(job, jsonable(data))
+            if complete:
+                self._checkpoint(job, progress, drafts)
 
         result = extract_episode(
             self.ctx.hub,
@@ -103,22 +108,23 @@ class ExtractStep(AddStep):
         )
         warnings = list(data.get("warnings") or [])
         summary = result["episode_summary"] or None
+        job.drafts = [JsonPart.model_validate(draft) for draft in jsonable(result["drafts"])]
         try:
             vector = summary_vector(self.ctx.embedder, summary, self.ctx.dim)
+            embedding_status = "ready" if vector else "skipped"
         except ModelError:
+            embedding_status = "failed"
             if not last_attempt(job):
-                # The summary could not be stored with its vector: discard the window
-                # checkpoint (and its drafts) so the retry extracts the Episode again
-                # instead of completing on results it could not publish.
-                job.drafts = []
-                if isinstance(data.get("extract"), dict):
-                    data["extract"] = {
-                        "at": self.ctx.clock().isoformat(),
-                        "status": "skipped",
-                        "windows_done": 0,
-                        "carry": None,
-                        "episode_summary": "",
-                    }
+                # retry_job saves the verified drafts and the final result together
+                # under this lease. Keep the input guard, not the pre-gate drafts.
+                progress = data["extract"]
+                data["extract"] = {
+                    key: progress[key]
+                    for key in ("version", "reading", "windows_done")
+                    if key in progress
+                }
+                data["extract"]["final"] = {k: v for k, v in result.items() if k != "drafts"}
+                data["extract"]["embedding"] = {"status": "failed"}
                 set_organize_result(job, jsonable(data))
                 raise
             # On the last try the Episode keeps its summary without a vector.
@@ -131,6 +137,10 @@ class ExtractStep(AddStep):
             {
                 "at": self.ctx.clock().isoformat(),
                 "status": result["extract_status"],
+                "embedding": {
+                    "status": embedding_status,
+                    "key": summary_key(summary, self.ctx.embedding_model_id, self.ctx.dim),
+                },
                 "windows_done": result["windows_done"],
                 "carry": result["carry"],
                 # Dropped or rewritten drafts and why, so a review can see what was lost.
@@ -144,9 +154,25 @@ class ExtractStep(AddStep):
             data["extract"]["user_language_sample"] = sample
         data["warnings"] = [*warnings, *(f"DRAFT_{note['reason'].upper()}" for note in notes)]
         set_organize_result(job, jsonable(data))
-        job.drafts = [JsonPart.model_validate(draft) for draft in jsonable(result["drafts"])]
         target = AddStage.ORGANIZE_TOPICS if job.drafts else AddStage.DONE
         return AddResult(target=target, data={"summary": summary, "embedding": vector})
+
+    def _checkpoint(self, job: AddJob, progress: dict, drafts: list[dict]) -> None:
+        """Once per complete window, without advancing S2 or publishing a summary."""
+        with self.store.transaction() as cur:
+            cur.execute(sql.lock_add_job(), (job.episode_id,))
+            remaining()
+            cur.execute(
+                sql.SAVE_EXTRACT_CHECKPOINT,
+                (
+                    json_value(drafts),
+                    json_value(jsonable(progress)),
+                    job.episode_id,
+                    job.lease_token,
+                ),
+            )
+            if not cur.rowcount:
+                raise LeaseLostError("Extraction checkpoint lost ownership")
 
     def _repair(self, job: AddJob, data: dict[str, Any]) -> AddResult:
         """Fix the drafts S4 reported as failed and keep the rest marked committed.
@@ -176,8 +202,18 @@ class ExtractStep(AddStep):
                         # An earlier Turn may have a different request from the last one.
                         if samples is None:
                             source = self.store.load_episode(episode["id"])
-                            samples = language_samples(source["messages"]) if source else {}
-                        sample = samples.get(draft["source_refs"][0]["message_id"], "")
+                            index = MessageIndex(source["messages"] if source else [])
+                            by_alias = language_samples(index.current)
+                            samples = {}
+                            for mid, rows in index.by_id.items():
+                                for row in rows:
+                                    sample_text = by_alias.get(row["message_id"], "")
+                                    samples[mid, row.get("message_seq")] = sample_text
+                                    if len(rows) == 1:
+                                        samples[mid, None] = sample_text
+                        ref = draft["source_refs"][0]
+                        seq = ref.get("message_seq", draft.get("message_seq"))
+                        sample = samples.get((ref["message_id"], seq), "")
                     repaired[draft_id] = repair_draft(
                         self.ctx.hub, draft, reason, user_language_sample=sample
                     )

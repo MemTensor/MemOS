@@ -182,22 +182,6 @@ def extract_reply(scope, reply):
     return {"drafts": [d for d in reply.get("drafts") or [] if d.get("kind") == kind]}
 
 
-def decision_gate(questions, *, statement="yes", preference="no"):
-    """Answer one `episode.gate.decision` call: three questions per decision draft.
-
-    Check the statement, personal preference and temporary instruction."""
-    from memos.project_memory.judge import Answer
-
-    def pick(key):
-        if key.startswith("preference:"):
-            return preference
-        if key.startswith("temporary:"):
-            return "no"
-        return statement
-
-    return {key: Answer(key, pick(key)) for key in questions}
-
-
 def status_reply(inputs, action="active"):
     """Model double for independent Decisions or confirmations of an existing Decision."""
     old = inputs["existing_decisions"]

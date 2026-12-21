@@ -968,37 +968,35 @@ def test_jev_rejection_or_unsupported_basis_never_triggers_llm(value):
     assert len(jev.calls) == 1 and not llm.calls
 
 
-def test_jev_low_confidence_stages_and_malformed_answers_fail_without_fallback():
+def test_jev_low_confidence_stages_and_malformed_answers_use_assignment_once():
     from unittest.mock import Mock
 
     from memos.project_memory.judge import ModelHub
     from tests.project_memory.test_model_hub import FakeLLM
 
-    jev, llm = Mock(), FakeLLM({})
+    jev, llm = Mock(), FakeLLM({"attachments": []})
     hub = ModelHub(llm, jev)
     args = (hub, episode("e"), [topic("t", "project", deliverable="deployment")], {})
     jev.answer.return_value = {"t": Answer("t", "same_goal", confidence=0.2)}
     assert not _assigned_plan(*args)["assignments"]
     for result in ({}, {"t": Answer("t", "bogus")}):
         jev.answer.return_value = result
-        with pytest.raises(ModelError):
-            _assigned_plan(*args)
-    assert jev.answer.call_count == 3 and not llm.calls
+        assert not _assigned_plan(*args)["assignments"]
+    assert jev.answer.call_count == 3 and len(llm.calls) == 2
 
 
-def test_assignment_timeout_and_open_circuit_do_not_call_llm():
-    from memos.project_memory.judge import JEV_FAILURES_BEFORE_OPEN, JevCircuitOpenError, ModelHub
+def test_assignment_timeout_and_open_circuit_use_full_assignment():
+    from memos.project_memory.judge import JEV_FAILURES_BEFORE_OPEN, ModelHub
     from tests.project_memory.test_model_hub import FakeJev, FakeLLM
 
-    llm, jev = FakeLLM({}), FakeJev(error=ModelError("timeout"))
+    llm, jev = FakeLLM({"attachments": []}), FakeJev(error=ModelError("timeout"))
     hub = ModelHub(llm, jev)
     args = (hub, episode("e"), [topic("t", "project")], {})
-    for _ in range(JEV_FAILURES_BEFORE_OPEN):
-        with pytest.raises(ModelError, match="timeout"):
-            _assigned_plan(*args)
-    with pytest.raises(JevCircuitOpenError):
-        _assigned_plan(*args)
-    assert len(jev.calls) == JEV_FAILURES_BEFORE_OPEN and not llm.calls
+    for _ in range(JEV_FAILURES_BEFORE_OPEN + 1):
+        assert not _assigned_plan(*args)["assignments"]
+    assert len(jev.calls) == JEV_FAILURES_BEFORE_OPEN
+    assert len(llm.calls) == JEV_FAILURES_BEFORE_OPEN + 1
+    assert all("attachments" in str(call) for call in llm.calls)
 
 
 def test_assignment_without_topic_backend_calls_full_llm_once_even_on_failure():
@@ -1093,3 +1091,20 @@ def test_one_formation_groups_shared_release_rule_and_handles_existing_and_stage
     }
     wait = plan["staged_updates"][-1]
     assert wait["status"] == "active" and wait["reason"] == "FORMATION_INSUFFICIENT_EVIDENCE"
+
+
+def test_evidence_budget_is_stable_and_covers_distinct_work():
+    from itertools import permutations
+
+    from memos.project_memory.add_algorithm import _evidence
+
+    drafts = [
+        {"kind": "timeline", "quote": "支付接口" + stage}
+        for stage in ["开发", "测试", "部署", "验收"]
+    ]
+    drafts.append({"kind": "decision", "quote": "搜索模块决定采用 HNSW 索引"})
+    expected = _evidence({"drafts": drafts})
+    assert len(expected) == 4 and drafts[-1] in expected
+    for order in permutations(drafts):
+        assert _evidence({"drafts": order}) == expected
+    assert _evidence({"drafts": [drafts[0]] * 5}) == [drafts[0]]

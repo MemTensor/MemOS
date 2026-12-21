@@ -4,11 +4,8 @@ One Add request is one Turn: the Episode's non-system messages grouped by `messa
 (the request that first accepted them), in message_seq order. For each Turn the rule skeleton
 (`add_turns.turn_skeleton`) and, best effort, its vector are written to `turns`.
 
-M02 then asks, per Turn after the first, whether it switches to another piece of work
-(`judge_switch`; doubt or an outage keeps the Turns together), and whether the first Turn
-continues the previous Episode's work (`judge_continuation`, against the previous Episode's
-summary or, before it is extracted, its last Turn). A failed continuation judgment is retried by
-the stage; on the last try continuity is assumed and BOUNDARY_MODEL_UNAVAILABLE is noted.
+One Jev batch checks work switches and continuation. If unavailable, keep the rule
+boundaries and the previous Episode as a candidate.
 
 At every switch the Episode is split (`split_episode`): it keeps the first segment and each
 later one becomes an Episode of its own with its job at stage 2, with the Tasks, owners and
@@ -27,9 +24,7 @@ from memos.project_dbs import sql
 from memos.project_dbs.item import AddJob, AddStage
 from memos.project_memory.add_boundary import (
     Switch,
-    judge_continuation,
-    judge_switch,
-    unjudged,
+    judge_segment,
 )
 from memos.project_memory.add_commit import EpisodeFenceError
 from memos.project_memory.add_layout import aware_time
@@ -39,12 +34,10 @@ from memos.project_memory.add_turns import (
     group_turns,
     last_turn_skeleton,
 )
-from memos.project_memory.judge import ModelError
 
 from .common import (
     AddResult,
     AddStep,
-    last_attempt,
     organize_result,
     set_organize_result,
 )
@@ -106,9 +99,9 @@ class SegmentStep(AddStep):
         turns = group_turns(episode["messages"])
         texts = [turn_text(turn) for turn in turns]
         segmentation = dict(data.get("segmentation") or {})
-        switch, segmentation = self._switches(turns, texts, segmentation)
+        switch, boundary = self._boundaries(turns, texts, segmentation, episode, warnings)
         data["segmentation"] = segmentation
-        data["boundary"] = self._continuation(job, episode, texts, warnings)
+        data["boundary"] = boundary
         if warnings:
             data["warnings"] = list(dict.fromkeys(warnings))
         segments = _segments(turns, switch.starts)
@@ -119,29 +112,19 @@ class SegmentStep(AddStep):
         set_organize_result(job, data)
         return result
 
-    def _switches(
-        self, turns: list[list[dict]], texts: list[dict[str, str]], segmentation: dict
-    ) -> tuple[Any, dict]:
-        """Judge only the Turns the checkpoint has not judged yet; keep the progress."""
+    def _boundaries(
+        self,
+        turns: list[list[dict]],
+        texts: list[dict],
+        segmentation: dict,
+        episode: dict,
+        warnings: list[str],
+    ) -> tuple[Switch, dict]:
         judged = {int(turn) for turn in segmentation.get("judged_turns") or []}
         first = next(
             (i for i, turn in enumerate(turns) if turn[0]["turn_seq"] not in judged),
             len(turns),
         )
-        if first >= len(turns):
-            return Switch(), segmentation
-        before = texts[first - 1] if first else None
-        switch = judge_switch(self.ctx.hub, texts[first:], before)
-        starts = tuple(first + start for start in switch.starts)
-        segmentation = {
-            **segmentation,
-            "judged_turns": sorted(judged | {turn[0]["turn_seq"] for turn in turns[first:]}),
-        }
-        return Switch(starts=starts, judged=switch.judged), segmentation
-
-    def _continuation(
-        self, job: AddJob, episode: dict, texts: list[dict[str, str]], warnings: list[str]
-    ) -> dict[str, Any]:
         previous = episode.get("previous")
         prior = None
         if previous:
@@ -151,20 +134,18 @@ class SegmentStep(AddStep):
                 or last_turn_skeleton(previous.get("content"), previous["messages"]),
                 "topic_name": previous.get("topic_name"),
             }
-        try:
-            if self.ctx.hub is None:
-                raise ModelError("No judge model is configured")
-            judged = judge_continuation(self.ctx.hub, texts, prior)
-        except ModelError:
-            if not last_attempt(job):
-                raise
-            judged = unjudged(prior)
+        switch, boundary = judge_segment(self.ctx.hub, texts, first, prior)
+        if first < len(turns):
+            segmentation["judged_turns"] = sorted(
+                judged | {turn[0]["turn_seq"] for turn in turns[first:]}
+            )
+        if prior and not boundary.judged:
             warnings.append("BOUNDARY_MODEL_UNAVAILABLE")
-        return {
-            "starts": list(judged.starts),
-            "continues_previous": judged.continues_previous,
-            "judged": judged.judged,
-            "reasons": list(judged.reasons),
+        return switch, {
+            "starts": list(boundary.starts),
+            "continues_previous": boundary.continues_previous,
+            "judged": boundary.judged,
+            "reasons": list(boundary.reasons),
         }
 
     def _split(
@@ -193,6 +174,12 @@ class SegmentStep(AddStep):
         episodes: list[Episode] = []
         jobs: list[AddJob] = []
         moved_turns: list[list[str]] = []
+        # Older open jobs recorded the first message ID as their turn event ID.
+        legacy = {
+            (event.detail.get("task_id"), event.detail.get("turn_id"))
+            for event in job.stage_events
+            if event.event == "turn" and "message_id" not in event.detail
+        }
         previous_id = current.id
         for index, (start, end) in enumerate(zip(starts, ends, strict=True)):
             times = [m["chat_time"] for m in messages if start <= m["message_seq"] <= end]
@@ -250,8 +237,14 @@ class SegmentStep(AddStep):
                     update_time=now,
                 )
             )
+            heads = [turn[0] for turn in segments[index]]
             moved_turns.append(
-                [m["message_id"] for m in messages if start <= m["message_seq"] <= end]
+                [
+                    m["message_id"]
+                    if (m["origin_task_id"], m["message_id"]) in legacy
+                    else m["turn_id"]
+                    for m in heads
+                ]
             )
             previous_id = episode_id
         return {

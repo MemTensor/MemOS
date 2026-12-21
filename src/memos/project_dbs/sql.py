@@ -266,7 +266,8 @@ def read_space(lock: bool) -> str:
            (SELECT COUNT(*) FROM add_jobs j
              WHERE j.space_id = s.id AND {staged_jobs("j")}
                AND (s.last_formation_time IS NULL
-                    OR j.update_time > s.last_formation_time))
+                    OR j.update_time > s.last_formation_time
+                    OR j.organize_result->'staged'->>'awaiting_formation'='true'))
            AS staged_since_last_formation,
            clock_timestamp() AS commit_clock
     FROM spaces s WHERE s.id = %s {"FOR UPDATE OF s" if lock else ""}"""
@@ -290,7 +291,7 @@ WHERE j.space_id = %s AND {staged_jobs("j")}
 ORDER BY e.last_chat_time DESC, e.id"""
 
 
-READ_STAGED = f"""SELECT {EPISODE_COLUMNS},
+_STAGED_ROWS = f"""SELECT {EPISODE_COLUMNS},
        (SELECT COUNT(DISTINCT m.message_seq) FROM messages m
          WHERE m.project_id = sp.project_id
            AND m.conversation_key = e.conversation_key
@@ -313,7 +314,20 @@ FROM {EPISODE_FROM}
   LEFT JOIN add_jobs pj ON pj.episode_id = p.id
 WHERE j.space_id = %s AND {staged_jobs("j")}
   AND (%s::text[] IS NULL OR e.id = ANY(%s::text[]))
-ORDER BY e.last_chat_time DESC, e.id LIMIT %s"""
+"""
+READ_STAGED = _STAGED_ROWS + "ORDER BY e.last_chat_time DESC, e.id LIMIT %s"
+
+# Interleave first attempts and retries, borrowing unused slots from either queue.
+# A flush is not an attempt and must not reset the wait of an older retry.
+_RETRY = "COALESCE((j.organize_result->'staged'->>'attempts')::int, 0) > 0"
+READ_FORMATION_BATCH = (
+    _STAGED_ROWS
+    + f"""
+ORDER BY row_number() OVER (PARTITION BY {_RETRY}
+    ORDER BY COALESCE((j.organize_result->'staged'->>'last_attempt_at')::timestamptz,
+                      (j.organize_result->'staged'->>'at')::timestamptz, j.accept_time), e.id),
+    ({_RETRY}) LIMIT %s"""
+)
 
 
 def load_episode(lock: bool) -> str:
@@ -607,7 +621,11 @@ _ENTRY_NAMES = (
 
 
 _TOPIC_COLS = ", ".join(f"t.{name}" for name in _TOPIC_NAMES)
-_ENTRY_COLS = ", ".join(f"e.{name}" for name in _ENTRY_NAMES)
+# Projection stamps are private to the Add index, not entry attributes.
+_ENTRY_COLS = ", ".join(
+    "e.extra - '_projection_key' AS extra" if name == "extra" else f"e.{name}"
+    for name in _ENTRY_NAMES
+)
 
 
 _RANGE_OPS = (("eq", "="), ("gt", ">"), ("gte", ">="), ("lt", "<"), ("lte", "<="))
@@ -692,12 +710,17 @@ SELECTED_TOPICS = SPACE_TOPICS + " AND t.id = ANY(%s::text[])"
 
 
 def add_topics(where: str) -> str:
-    return f"""SELECT {_TOPIC_COLS}, t.extra, t.embedding::text AS embedding, t.commit_time
+    return f"""SELECT {_TOPIC_COLS}, t.extra, t.embedding::text AS embedding, t.commit_time,
+        CASE WHEN (t.embedding <#> t.embedding) < 0 THEN t.extra->>'topic_projection_key' END AS projection_key
     FROM topics t JOIN spaces s ON s.id = t.space_id
     WHERE {where} ORDER BY {TOPIC_ORDER}"""
 
 
 CURRENT_SCHEMA = "SELECT current_schema()"
+
+
+def _progress_statement(row: str) -> str:
+    return f"rtrim(regexp_replace({row}.content, '[[:space:]]+', '', 'g'), '。.!！')"
 
 
 def _visible_progress(schema: str, alias: str = "e") -> str:
@@ -707,9 +730,6 @@ def _visible_progress(schema: str, alias: str = "e") -> str:
     retaining the old text fallback when neither row has source coordinates.
     """
     table = f"{schema}.project_entries" if schema else "project_entries"
-
-    def statement(row: str) -> str:
-        return f"rtrim(regexp_replace({row}.content, '[[:space:]]+', '', 'g'), '。.!！')"
 
     # Keep NOT EXISTS outside the OR so Postgres can use a hash anti-join on
     # (space, statement) instead of rescanning the Topic for each Timeline row.
@@ -727,17 +747,104 @@ def _visible_progress(schema: str, alias: str = "e") -> str:
                   AND NULLIF(prior.extra->>'episode_id', '') = {alias}.extra->>'episode_id'
                   AND (prior.extra->'source_refs') IS NOT DISTINCT FROM ({alias}.extra->'source_refs')
                   AND (prior.chat_time, prior.id) < ({alias}.chat_time, {alias}.id)))
-              AND {statement("prior")} = {statement(alias)}
+              AND {_progress_statement("prior")} = {_progress_statement(alias)}
         )"""
+
+
+# Add reads only filed rows. An entry shared with a non-selected Topic may be
+# covered there too, so include those peers before filtering individual entry IDs.
+# A duplicate in ANY membership hides the row in every membership.
+_ADD_SELECTED = """SELECT e.* FROM project_entries e
+    WHERE e.topic_ids && %s AND e.parent_decision_id IS NULL
+      AND (e.status = %s OR (e.entry_type = 'experience' AND e.status = %s))
+      AND (e.entry_type <> 'timeline' OR NULLIF(e.extra->>'derived_from', '') IS NULL)"""
+
+
+def _add_visibility(selected: str, *, whole_space: bool = False) -> str:
+    peers = (
+        ""
+        if whole_space
+        else """
+        UNION ALL
+        SELECT id, space_id, topic_ids, entry_type, content, chat_time, extra
+        FROM project_entries
+        WHERE status=0 AND (entry_type='decision' OR
+            (entry_type='timeline' AND NULLIF(extra->>'derived_from','') IS NULL))
+          AND topic_ids && ARRAY(SELECT DISTINCT unnest(topic_ids) FROM selected
+                                 WHERE cardinality(topic_ids)>1 AND entry_type='timeline')
+          AND id NOT IN (SELECT id FROM selected)"""
+    )
+    # Preserve the original (chat_time, id) tie-break and JSONB source identity.
+    # dense_rank also tolerates a repeated membership in a legacy topic_ids array.
+    return f"""WITH selected AS MATERIALIZED ({selected}), peers AS (
+        SELECT id, space_id, topic_ids, entry_type, content, chat_time, extra
+        FROM selected WHERE entry_type IN ('timeline','decision'){peers}
+    ), progress AS (
+        SELECT id, space_id, unnest(topic_ids) AS member, entry_type, chat_time,
+            {_progress_statement("p")} AS statement, extra->>'episode_id' AS episode,
+            extra->'source_refs' AS refs FROM peers p
+    ), ranked AS (
+        SELECT id, entry_type, episode,
+            bool_or(entry_type='decision') OVER (
+                PARTITION BY space_id, member, statement) AS mirror,
+            dense_rank() OVER (
+                PARTITION BY space_id, member, statement, episode, refs
+                ORDER BY chat_time, id) AS occurrence
+        FROM progress
+    ), hidden AS (
+        SELECT id FROM ranked WHERE entry_type='timeline'
+          AND (mirror OR (NULLIF(episode,'') IS NOT NULL AND occurrence>1))
+    )"""
+
+
+SELECTED_TOPIC_IDS = f"SELECT t.id FROM topics t WHERE {SELECTED_TOPICS}"
+
+
+COMMIT_TOPIC_HEADERS = f"""SELECT t.id, t.space_id, t.topic_name, t.topic_summary,
+    t.topic_description, t.version, t.extra, t.embedding IS NOT NULL AS embedding
+    FROM topics t WHERE {SELECTED_TOPICS}"""
+
+
+_ADD_PROJECTION_KEY = """CASE WHEN e.extra ? '_projection_key' AND (e.embedding <#> e.embedding) < 0
+             THEN e.extra->>'_projection_key' END AS projection_key"""
+
+
+COMMIT_ENTRY_CHECKS = f"""{_add_visibility(_ADD_SELECTED)}
+    SELECT e.id, e.topic_ids, e.entry_type, e.status, e.version, {_ADD_PROJECTION_KEY},
+        CASE WHEN e.entry_type='decision' THEN e.content END AS content,
+        CASE WHEN e.entry_type='experience' THEN e.extra#>>'{{card,problem}}' END AS problem,
+        CASE WHEN e.entry_type='experience' THEN e.extra#>>'{{card,apply_steps}}' END AS apply_steps
+    FROM selected e WHERE e.id NOT IN (SELECT id FROM hidden)"""
 
 
 def add_entries(restrict_ids: bool) -> str:
     entry_filter = "AND e.id = ANY(%s)" if restrict_ids else ""
-    return f"""SELECT {_ENTRY_COLS} FROM project_entries e
-    WHERE e.topic_ids && %s AND e.parent_decision_id IS NULL
-      AND (e.status = %s OR (e.entry_type = 'experience' AND e.status = %s))
-      AND {_visible_progress("")}
+    return f"""{_add_visibility(_ADD_SELECTED)}
+    SELECT {_ENTRY_COLS}, {_ADD_PROJECTION_KEY}
+    FROM selected e WHERE e.id NOT IN (SELECT id FROM hidden)
     {entry_filter} ORDER BY {CHRONOLOGICAL_ORDER} COLLATE "C" """
+
+
+# S3 needs all visible parent IDs (explicit references need not be recent),
+# but only the last five progress texts. Reverse the exact Add order, including
+# the source position for equal timestamps. Exclude unfiled rows.
+_RECALL_ROWS = """SELECT id, space_id, topic_ids, entry_type, content, chat_time, extra
+    FROM project_entries WHERE space_id=%s AND cardinality(topic_ids)>0
+    AND parent_decision_id IS NULL AND (status=0 OR (entry_type='experience' AND status=1))
+    AND (entry_type <> 'timeline' OR NULLIF(extra->>'derived_from','') IS NULL)"""
+
+RECALL_SIGNALS = f"""{_add_visibility(_RECALL_ROWS, whole_space=True)}, signals AS (
+    SELECT member, array_agg(e.id) AS entry_ids,
+        (array_agg(e.content ORDER BY e.chat_time DESC, {_timeline_position("e")} DESC NULLS LAST,
+                   e.id COLLATE "C" DESC) FILTER (WHERE e.entry_type='timeline'))[1:5] AS latest
+    FROM selected e CROSS JOIN LATERAL unnest(e.topic_ids) member
+    WHERE e.id NOT IN (SELECT id FROM hidden) GROUP BY member
+)
+SELECT t.id, t.space_id, t.topic_name, t.topic_summary, t.topic_description, t.anchors, t.sources,
+       t.extra->'created_by_episode_id' AS created_by_episode_id,
+       t.extra->'committed_at' AS committed_at, signals.entry_ids, signals.latest
+FROM topics t LEFT JOIN signals ON signals.member=t.id
+WHERE t.space_id=%s ORDER BY {TOPIC_ORDER}"""
 
 
 MARK_TOPICS = """UPDATE topics SET extra = extra || %s::jsonb
@@ -752,6 +859,29 @@ WHERE t.space_id = %s
   AND t.search_tsv @@ websearch_to_tsquery(%s::regconfig, %s)
 ORDER BY ts_rank(t.search_tsv, websearch_to_tsquery(%s::regconfig, %s)) DESC, t.id
 LIMIT %s"""
+
+
+MISSING_SUMMARY_VECTOR = """SELECT e.episode_summary,
+    j.organize_result #>> '{extract,embedding,key}' AS key
+FROM episodes e JOIN add_jobs j ON j.episode_id=e.id JOIN spaces s ON s.id=e.space_id
+WHERE e.space_id=%s AND e.id=%s AND j.stage=5 AND e.embedding IS NULL
+    AND (s.clear_time IS NULL OR s.clear_time < j.accept_time)
+    AND j.organize_result #>> '{extract,embedding,status}'='failed'"""
+LOCK_MISSING_SUMMARY_VECTOR = MISSING_SUMMARY_VECTOR + " FOR UPDATE OF j, e"
+
+
+READ_SUMMARY_VECTOR = """SELECT e.embedding::text AS vector FROM episodes e
+JOIN add_jobs j ON j.episode_id = e.id
+WHERE e.id = %s AND e.space_id = %s AND e.episode_summary = %s
+  AND j.organize_result #>> '{extract,embedding,status}' = 'ready'
+  AND j.organize_result #>> '{extract,embedding,key}' = %s"""
+
+# The caller already holds the job. Only publish metadata for the exact text updated.
+RESTORE_SUMMARY_VECTOR = """WITH restored AS (
+    UPDATE episodes SET embedding = %s::vector
+    WHERE id = %s AND space_id = %s AND episode_summary = %s RETURNING id)
+UPDATE add_jobs j SET organize_result = jsonb_set(j.organize_result, '{extract,embedding}', %s::jsonb)
+FROM restored WHERE j.episode_id = restored.id"""
 
 
 RANK_TOPICS_VECTOR = """SELECT t.id FROM topics t
@@ -797,17 +927,37 @@ WHERE episode_id = %s"""
 # ---------- Entry commits and Episode receipts ----------
 
 
-SET_ENTRY_VECTORS = """UPDATE project_entries AS e SET embedding = v.value::vector
-FROM jsonb_each_text(%s::jsonb) v
-WHERE %s = ANY(e.topic_ids) AND e.id = v.key AND e.parent_decision_id IS NULL
-  AND e.status = 0"""
+# A removal from one S4 snapshot only unlinks that Topic if the entry is
+# still in another Topic. Keep child memberships in step with their parent.
+DETACH_SHARED_ENTRIES = """WITH detached AS (
+    UPDATE project_entries SET topic_ids=array_remove(topic_ids, %(topic)s),
+        version=version+1, update_time=clock_timestamp()
+    WHERE space_id=%(space)s AND id=ANY(%(ids)s) AND status=0
+      AND %(topic)s=ANY(topic_ids) AND cardinality(topic_ids)>1
+    RETURNING id, topic_ids
+), children AS (
+    UPDATE project_entries c SET topic_ids=d.topic_ids, version=c.version+1,
+        update_time=clock_timestamp()
+    FROM detached d WHERE c.parent_decision_id=d.id AND c.space_id=%(space)s
+)
+SELECT id FROM detached"""
+
+
+# Repair projections omitted by the business diff. Never rewrite content, ownership,
+# timestamps or business versions, and never publish an old projection over a newer row.
+SET_ENTRY_VECTORS = """UPDATE project_entries AS e
+SET embedding = v.vector::vector, extra = e.extra || jsonb_build_object('_projection_key', v.key)
+FROM jsonb_to_recordset(%s::jsonb) AS v(id text, version bigint, content text, key text, vector text)
+WHERE e.space_id=%s AND %s = ANY(e.topic_ids) AND e.id=v.id AND e.parent_decision_id IS NULL
+  AND e.status=0 AND e.version=v.version AND e.content=v.content"""
 
 
 SET_VECTOR_MODEL = """UPDATE topics SET extra = extra || jsonb_build_object('topic_embedding_model_id', %s::text)
 WHERE id = %s"""
 
 
-RETAINED_VECTORS = """SELECT id, content, embedding::text AS vector FROM project_entries
+RETAINED_VECTORS = """SELECT id, content, embedding::text AS vector,
+    extra->>'_projection_key' AS projection_key FROM project_entries
 WHERE %s = ANY(topic_ids) AND id = ANY(%s) AND embedding IS NOT NULL"""
 
 
@@ -951,6 +1101,7 @@ def task_episodes(
     return (
         f"""SELECT j.episode_id AS id, j.space_id, j.stage, j.topic_ids, j.drafts, j.task_ids,
            j.update_time AS updated_at, e.create_time AS opened_at,
+           statement_timestamp() AS observed_at, j.stage_events,
            j.organize_result->'close'->>'reason' AS close_reason,
            (j.organize_result->'close'->>'at')::timestamptz AS closed_at,
            (j.organize_result->'task_owners'->%s->>'accepted_at')::timestamptz
@@ -962,15 +1113,6 @@ def task_episodes(
     ORDER BY e.create_time, j.episode_id""",
         [task_id, *params],
     )
-
-
-TASK_EVENTS = """SELECT j.episode_id, events.value->>'event' AS event,
-       (events.value->>'at')::timestamptz AS at, events.value->>'stage' AS stage,
-       (events.value->>'attempt')::int AS attempt, events.value->'detail' AS detail
-FROM add_jobs j
-CROSS JOIN LATERAL jsonb_array_elements(j.stage_events) WITH ORDINALITY AS events
-WHERE j.episode_id = ANY(%s::text[])
-ORDER BY j.episode_id, at, events.ordinality"""
 
 
 # ---------- Entry recall for merging ----------
@@ -1874,6 +2016,36 @@ def update_episode(schema: str) -> str:
     WHERE id = %s"""
 
 
+# One nonblocking transaction lock per turn for both acceptance and the timer. Read
+# pending state in a *new* statement after acquiring it (READ COMMITTED).
+_VECTOR_KEYS = """unnest(%s::text[], %s::text[], %s::bigint[])
+    AS k(project_id, conversation_key, turn_seq)"""
+CLAIM_VECTOR_TURNS = f"""SELECT k.* FROM {_VECTOR_KEYS}
+    WHERE pg_try_advisory_xact_lock(hashtextextended(
+        jsonb_build_array('source-vector', current_schema(), k.project_id,
+                          k.conversation_key, k.turn_seq)::text, 0))"""
+_VECTOR_ROWS = f"""FROM messages m JOIN {_VECTOR_KEYS}
+    USING (project_id, conversation_key, turn_seq)
+    ORDER BY m.project_id, m.conversation_key, m.turn_seq, m.message_seq, m.chunk_seq"""
+READ_VECTOR_ROWS = f"SELECT {MESSAGE_COLS}, m.xmin::text AS version {_VECTOR_ROWS}"
+LOCK_VECTOR_VERSIONS = f"""SELECT m.project_id, m.conversation_key, m.turn_seq, m.id,
+    m.xmin::text AS version {_VECTOR_ROWS} FOR UPDATE OF m"""
+VECTOR_TIMEOUTS = """SET LOCAL idle_in_transaction_session_timeout = '30s';
+    SET LOCAL lock_timeout = '1s'"""
+_VECTOR_PENDING = """FROM messages WHERE
+    (embed_status IN ('pending','failed') AND embed_attempt < %(max)s)
+    OR (turn_embed_status IN ('pending','failed') AND turn_embed_attempt < %(max)s)"""
+PENDING_VECTOR_KEYS = f"""SELECT project_id, conversation_key, turn_seq {_VECTOR_PENDING}
+    GROUP BY project_id, conversation_key, turn_seq
+    ORDER BY min(update_time), project_id, conversation_key, turn_seq LIMIT %(limit)s"""
+VECTOR_BACKLOG = f"""SELECT count(*) FILTER (WHERE embed_status IN ('pending','failed')
+        AND embed_attempt < %(max)s)
+    + count(DISTINCT (project_id, conversation_key, turn_seq)) FILTER (
+        WHERE turn_embed_status IN ('pending','failed') AND turn_embed_attempt < %(max)s) AS waiting,
+    COALESCE(EXTRACT(EPOCH FROM now() - min(create_time)), 0)::float AS oldest_seconds
+    {_VECTOR_PENDING}"""
+
+
 def pending_message_vectors(schema: str) -> str:
     return f"""SELECT {MESSAGE_COLS} FROM {schema}.messages m
     WHERE m.embed_status IN ('pending', 'failed') AND m.embed_attempt < %s
@@ -1922,6 +2094,65 @@ def delete_messages(schema: str) -> str:
 # ---------- Add job claims, leases and retries ----------
 
 
+# Follow only edges blocked by the claim gate. A failed S4 and an independent S2
+# never participate. Start from active jobs, not the complete history of failures.
+ADD_BLOCKERS = """
+WITH RECURSIVE waiting AS (
+    SELECT j.space_id, j.conversation_key, j.episode_id, j.stage, j.task_ids,
+           j.update_time, p.episode_id AS prior, p.stage AS prior_stage,
+           p.failed_stage, p.update_time AS failed_at,
+           COALESCE(p.error->>'reason', p.error->>'type') AS reason
+    FROM add_jobs j JOIN episodes e ON e.id = j.episode_id
+    JOIN add_jobs p ON p.episode_id = e.previous_episode_id AND p.space_id=j.space_id
+        AND p.conversation_key=j.conversation_key
+    WHERE j.stage IN (1,3,4) AND (j.lease_until IS NULL OR j.lease_until <= now())
+      AND (j.next_retry_time IS NULL OR j.next_retry_time <= now())
+      AND (p.stage <= j.stage OR (p.stage=6 AND COALESCE(p.failed_stage,0)<=least(j.stage,3)))
+), blocked AS (
+    SELECT episode_id, prior AS blocker_id, failed_stage, reason,
+           greatest(update_time, failed_at) AS since
+    FROM waiting WHERE prior_stage=6
+    UNION ALL
+    SELECT w.episode_id, b.blocker_id, b.failed_stage, b.reason, greatest(w.update_time,b.since)
+    FROM waiting w JOIN blocked b ON w.prior=b.episode_id
+)
+SELECT w.space_id, w.conversation_key, b.blocker_id, b.failed_stage, b.reason,
+       min(b.since) AS blocked_since, count(DISTINCT task) AS affected_tasks,
+       greatest(0,extract(epoch FROM now()-min(b.since)))::bigint AS wait_seconds,
+       array_agg(DISTINCT b.episode_id) AS waiting_ids
+FROM blocked b JOIN waiting w USING (episode_id)
+CROSS JOIN LATERAL unnest(w.task_ids) AS task
+GROUP BY w.space_id,w.conversation_key,b.blocker_id,b.failed_stage,b.reason
+ORDER BY blocked_since, b.blocker_id"""
+
+
+ADD_JOB_DIAGNOSIS = """
+SELECT j.episode_id, j.stage, j.failed_stage, j.update_time, j.attempt, j.error,
+       e.previous_episode_id, j.lease_until, j.next_retry_time,
+       CASE WHEN j.stage=0 THEN 'open' WHEN j.stage=5 THEN 'completed'
+            WHEN j.stage=6 THEN 'failed'
+            WHEN j.lease_until > now() THEN 'running'
+            WHEN j.next_retry_time > now() THEN 'retry_wait'
+            WHEN j.stage<>2 AND (p.stage<=j.stage OR
+                (p.stage=6 AND COALESCE(p.failed_stage,0)<=least(j.stage,3))) THEN 'waiting'
+            WHEN j.lease_until IS NOT NULL THEN 'lease_expired'
+            ELSE 'ready' END AS state
+FROM add_jobs j JOIN episodes e ON e.id=j.episode_id
+LEFT JOIN add_jobs p ON p.episode_id=e.previous_episode_id
+WHERE j.space_id=%s AND e.space_id=j.space_id AND e.conversation_key=j.conversation_key
+  AND j.episode_id=%s"""
+
+
+REPLAY_ADD_JOB = """
+UPDATE add_jobs SET stage=failed_stage, failed_stage=NULL, attempt=0, error=NULL,
+    next_retry_time=NULL, update_time=clock_timestamp(),
+    organize_result=organize_result - 's2_expirations' - 's4_expirations'
+WHERE space_id=%s AND episode_id=%s AND stage=6 AND failed_stage BETWEEN 1 AND 4
+  AND lease_token IS NULL AND lease_until IS NULL AND topic_ids='{}'
+  AND NOT (coalesce(organize_result,'{}') ?| array['receipt','lanes'])
+"""
+
+
 JOB_FIELDS = tuple(AddJob.model_fields)
 
 
@@ -1934,6 +2165,25 @@ def task_jobs(schema: str) -> str:
     WHERE task_ids @> ARRAY[%s]::text[] ORDER BY accept_time, episode_id"""
 
 
+def _predecessor_release(stage: AddStage) -> str:
+    """Only inspect the winning job's predecessor. Later claims change its update_time."""
+    if stage == AddStage.EXTRACT:
+        return "NULL"
+    # A skipped Episode can pass the S3 gate directly from extraction. Only a
+    # finished predecessor (including a failed S4) releases the S4 gate.
+    passed = {
+        AddStage.SEGMENT: """v->>'event'='stage_done' AND v->>'stage'='segment'
+            AND v#>>'{detail,next_stage}'='extract'""",
+        AddStage.ORGANIZE_TOPICS: """v->>'event'='stage_done'
+            AND v->>'stage' IN ('extract','organize_topics')
+            AND v#>>'{detail,next_stage}' IN ('organize_entries','done')""",
+        AddStage.ORGANIZE_ENTRIES: "v->>'event'='finished'",
+    }[stage]
+    return f"""(SELECT v->>'at'
+        FROM jsonb_array_elements(claimable.prior_events) WITH ORDINALITY AS prior(v,n)
+        WHERE {passed} ORDER BY n DESC LIMIT 1)"""
+
+
 def claim_job(schema: str, stage: AddStage, *, limit_inflight: bool) -> str:
     # The stage is a literal, not a parameter, so the plan uses the partial claim index.
     # A previous Episode that failed keeps its failed stage in failed_stage (stage 6 says
@@ -1943,10 +2193,17 @@ def claim_job(schema: str, stage: AddStage, *, limit_inflight: bool) -> str:
     # holds at once, so a bulk import cannot occupy every thread.
     gate = ""
     expiration = ""
-    if stage == AddStage.ORGANIZE_ENTRIES:
-        expiration = """organize_result = CASE WHEN j.lease_until IS NULL THEN j.organize_result
-            ELSE COALESCE(j.organize_result,'{}'::jsonb) || jsonb_build_object(
-                's4_expirations',COALESCE((j.organize_result->>'s4_expirations')::int,0)+1)
+    if stage in (AddStage.EXTRACT, AddStage.ORGANIZE_ENTRIES):
+        counter = f"s{int(stage)}_expirations"
+        # Count only consecutive lost S2 leases. A normal release breaks that streak.
+        fresh = (
+            "j.organize_result - 's2_expirations'"
+            if stage == AddStage.EXTRACT
+            else "j.organize_result"
+        )
+        expiration = f"""organize_result = CASE WHEN j.lease_until IS NULL THEN {fresh}
+            ELSE COALESCE(j.organize_result,'{{}}'::jsonb) || jsonb_build_object(
+                '{counter}',COALESCE((j.organize_result->>'{counter}')::int,0)+1)
             END,"""
     if stage != AddStage.EXTRACT:
         gate = f"""LEFT JOIN {schema}.add_jobs p ON p.episode_id = j.previous_episode_id
@@ -1965,8 +2222,9 @@ def claim_job(schema: str, stage: AddStage, *, limit_inflight: bool) -> str:
                 ),
                 """
         busy_filter = "AND j.user_id NOT IN (SELECT user_id FROM busy)"
+    prior = "p.stage_events" if gate else "NULL::jsonb"
     return f"""WITH {busy_cte}claimable AS (
-        SELECT j.episode_id FROM {schema}.add_jobs j
+        SELECT j.episode_id, {prior} AS prior_events FROM {schema}.add_jobs j
         {gate or "WHERE"} j.stage = {int(stage)}
           AND (j.lease_until IS NULL OR j.lease_until < now())
           AND (j.next_retry_time IS NULL OR j.next_retry_time <= now())
@@ -1979,16 +2237,25 @@ def claim_job(schema: str, stage: AddStage, *, limit_inflight: bool) -> str:
             'event', 'claimed', 'at', clock_timestamp(),
             'stage', %(label)s::text, 'attempt', j.attempt,
             'detail', jsonb_build_object('label', %(label)s::text,
-                                         'token', %(token)s::text))
+                 'token', %(token)s::text, 'timing', jsonb_build_object(
+                     'enqueued_at', j.update_time, 'lease_expired_at', j.lease_until,
+                     'has_predecessor', claimable.prior_events IS NOT NULL,
+                     'predecessor_at', {_predecessor_release(stage)})))
     FROM claimable WHERE j.episode_id = claimable.episode_id
     RETURNING {", ".join(f"j.{name}" for name in JOB_FIELDS)}"""
 
 
 _HELD_JOB = """WHERE episode_id = %s AND stage = %s AND lease_token = %s
-    AND lease_until > CASE WHEN stage=4 THEN clock_timestamp() ELSE now() END"""
+    AND lease_until > CASE WHEN stage IN (2,4) THEN clock_timestamp() ELSE now() END"""
 
 
-def renew_entry_job(schema: str) -> str:
+SAVE_EXTRACT_CHECKPOINT = """UPDATE add_jobs SET drafts=%s,
+    organize_result=coalesce(organize_result,'{}'::jsonb) || jsonb_build_object('extract',%s::jsonb),
+    update_time=clock_timestamp()
+    WHERE episode_id=%s AND stage=2 AND lease_token=%s AND lease_until>clock_timestamp()"""
+
+
+def renew_job(schema: str) -> str:
     return f"""UPDATE {schema}.add_jobs SET lease_until=clock_timestamp()+%s
         WHERE episode_id=%s AND stage=%s AND lease_token=%s AND lease_until>clock_timestamp()"""
 
@@ -1999,15 +2266,18 @@ def job_event(schema: str) -> str:
          WHERE episode_id=%s"""
 
 
-def expire_entry_job(schema: str) -> str:
+def expire_job(schema: str, stage: AddStage) -> str:
+    extracting = stage == AddStage.EXTRACT
+    reason = "LEASE_EXPIRED" if extracting else "PREPARE_FAILED"
+    message = "项目记忆抽取租约连续过期" if extracting else "项目记忆整理失败"
     return f"""UPDATE {schema}.add_jobs
-        SET stage=6, failed_stage=4, lease_token=NULL, lease_until=NULL, next_retry_time=NULL,
-            error=jsonb_build_object('code',50001,'reason','PREPARE_FAILED','message','项目记忆整理失败',
-               'origin',jsonb_build_object('stage','organize_entries','episode_id',episode_id)),
+        SET stage=6, failed_stage={int(stage)}, lease_token=NULL, lease_until=NULL, next_retry_time=NULL,
+            error=jsonb_build_object('code',50001,'reason','{reason}','message','{message}',
+               'origin',jsonb_build_object('stage','{stage.name.lower()}','episode_id',episode_id)),
             stage_events=(stage_events - -1) || jsonb_build_object('event','finished',
                'stage','failed','at',clock_timestamp(),'attempt',attempt,
                'detail',jsonb_build_object('outcome','failed','reason','LEASE_EXPIRED'))
-        WHERE episode_id=%s AND stage=4 AND lease_token=%s"""
+        WHERE episode_id=%s AND stage={int(stage)} AND lease_token=%s"""
 
 
 def advance_job(schema: str, stage: AddStage) -> str:
@@ -2035,7 +2305,7 @@ def fail_job(schema: str) -> str:
                             ELSE failed_stage END,
         error = %s, lease_token = NULL, lease_until = NULL,
         next_retry_time = NULL, update_time = now()
-    {_HELD_JOB}"""
+    {_HELD_JOB} RETURNING stage, next_retry_time"""
 
 
 def retry_job(schema: str) -> str:
@@ -2049,7 +2319,7 @@ def retry_job(schema: str) -> str:
             (organize_result ? 's4_checkpoint' OR organize_result ? 's4_hot') THEN organize_result ELSE %s::jsonb END,
         lease_token = NULL, lease_until = NULL,
         next_retry_time = now() + %s, update_time = now()
-    {_HELD_JOB}"""
+    {_HELD_JOB} RETURNING stage, next_retry_time"""
 
 
 # ---------- Episode closure and splitting ----------

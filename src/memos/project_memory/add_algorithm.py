@@ -405,7 +405,7 @@ def _rank(scores: dict[str, float]) -> list[str]:
 
 def _topic_ref(episode: dict, topic: dict) -> bool:
     summary = str(episode.get("episode_summary") or "")
-    ids = [topic["id"]]
+    ids = [topic["id"], *(topic.get("entry_ids") or [])]
     for key in ("decisions", "experiences", "timeline"):
         ids.extend(row.get("id") for row in topic.get(key) or [])
     return any(isinstance(tid, str) and len(tid) > 4 and tid in summary for tid in ids)
@@ -477,9 +477,31 @@ def _stages_without_evidence(
     return _STAGE_NO_EVIDENCE == "all" or len(candidates) == 1
 
 
+class RecallIndex:
+    """Per-read ranking inputs shared across one Formation batch, never across snapshots."""
+
+    def __init__(self, space_id: str, topics: list[dict]) -> None:
+        self.space_id = space_id
+        # Reservations belong to their S4 plan until published.
+        self.by_id = {
+            t["id"]: t
+            for t in topics
+            if t["space_id"] == space_id
+            and (not t.get("created_by_episode_id") or t.get("committed_at"))
+        }
+        self.anchor_frequency = Counter(
+            key for t in self.by_id.values() for key in t.get("anchor_keys") or []
+        )
+        self.overviews = {tid: _terms(_overview(t)) for tid, t in self.by_id.items()}
+        self.recent = {
+            tid: _terms("\n".join(t["recent_progress"] if "recent_progress" in t else _progress(t)))
+            for tid, t in self.by_id.items()
+        }
+
+
 def recall_candidates(
     episode: dict,
-    topics: list[dict],
+    topics: list[dict] | RecallIndex,
     ranked: list[tuple[float, dict]] | None = None,
     *,
     limit: int = 20,
@@ -487,18 +509,14 @@ def recall_candidates(
 ) -> list[dict]:
     """Fuse indexed and scoped local signals using weighted reciprocal ranks over the Space's
     Topics (Add does not narrow by domain)."""
-    # Add reserves Topic IDs before publication. Only the owning S4 plan
-    # can use a reservation, including when the previous Episode has failed.
-    by_id = {
-        topic["id"]: topic
-        for topic in topics
-        if topic["space_id"] == episode["space_id"]
-        and (not topic.get("created_by_episode_id") or topic.get("committed_at"))
-    }
-    words = _terms(str(episode.get("episode_summary") or ""))
-    anchor_frequency = Counter(
-        key for topic in by_id.values() for key in topic.get("anchor_keys") or []
+    signals = (
+        topics if isinstance(topics, RecallIndex) else RecallIndex(episode["space_id"], topics)
     )
+    if signals.space_id != episode["space_id"]:
+        return []
+    by_id = signals.by_id
+    words = _terms(str(episode.get("episode_summary") or ""))
+    anchor_frequency = signals.anchor_frequency
     ep_keys = set(episode.get("anchor_keys") or [])
     ep_strong_keys = strong_anchor_keys(episode.get("anchors") or [])
     predecessor = episode.get("previous") or {}
@@ -524,12 +542,7 @@ def recall_candidates(
         )
         for tid, t in by_id.items()
     }
-    shared_strong = {
-        tid: sorted(
-            set(keys) & (ep_strong_keys | strong_anchor_keys(by_id[tid].get("anchors") or []))
-        )
-        for tid, keys in shared.items()
-    }
+    shared_strong = {tid: sorted(set(keys) & ep_strong_keys) for tid, keys in shared.items()}
     inherited = (
         {
             tid
@@ -551,11 +564,11 @@ def recall_candidates(
     channels = {
         "topic_overview": (
             1.0,
-            _rank({tid: len(words & _terms(_overview(t))) for tid, t in by_id.items()}),
+            _rank({tid: len(words & terms) for tid, terms in signals.overviews.items()}),
         ),
         "recent_updates": (
             0.8,
-            _rank({tid: len(words & _terms("\n".join(_progress(t)))) for tid, t in by_id.items()}),
+            _rank({tid: len(words & terms) for tid, terms in signals.recent.items()}),
         ),
         "index": (1.0, [row["id"] for _, row in ranked or [] if row["id"] in by_id]),
         "anchors": (
@@ -622,11 +635,45 @@ def _decision_quotes(topic: dict) -> list[dict]:
 
 
 def _evidence(episode: dict) -> list[dict]:
-    return [
-        {"kind": draft["kind"], "quote": _clip(draft["quote"])}
-        for draft in (episode.get("drafts") or [])[:_EVIDENCE_LIMIT]
-        if isinstance(draft.get("quote"), str) and draft["quote"].strip()
-    ]
+    """Spend the four quotes on different cited objects and new terms first."""
+    choices = []
+    for draft in episode.get("drafts") or []:
+        quote = draft.get("quote")
+        if not isinstance(quote, str) or not quote.strip():
+            continue
+        quote = _clip(quote)
+        terms = _terms(quote)
+        # anchor_ids includes unrelated observations of the whole Episode.
+        objects = set(draft.get("citations") or [])
+        choices.append((quote, draft["kind"], terms, objects, time_key(draft.get("chat_time"))))
+    selected = []
+    covered = set()
+    cited = set()
+    kinds = set()
+
+    def priority(item):
+        quote, kind, terms, objects, when = item
+        novelty = len(terms - covered) / max(1, len(terms))
+        return (
+            bool(objects - cited),
+            novelty,
+            kind not in kinds,
+            kind == "decision",
+            when,
+            len(terms),
+            quote,
+            kind,
+            sorted(objects),
+        )
+
+    while choices and len(selected) < _EVIDENCE_LIMIT:
+        quote, kind, terms, objects, _ = max(choices, key=priority)
+        selected.append({"kind": kind, "quote": quote})
+        covered.update(terms)
+        cited.update(objects)
+        kinds.add(kind)
+        choices = [item for item in choices if item[0] != quote]
+    return selected
 
 
 def _candidate_view(candidate: dict, *, quotes: bool = False) -> dict:
@@ -690,8 +737,12 @@ def _choose_topics(
     inputs = _assignment_input(episode, candidates)
     context = _judgement_context(episode, candidates)
     if getattr(hub, "has_topic_jev", False) is True:
-        inputs["rules"] = "\n".join((_space_rules(instructions, context), _ASSIGN_CRITERIA)).strip()
-        return _jev_choose_topics(hub, episode, candidates, inputs)
+        rules = "\n".join((_space_rules(instructions, context), _ASSIGN_CRITERIA)).strip()
+        try:
+            return _jev_choose_topics(hub, episode, candidates, {**inputs, "rules": rules})
+        except ModelError:
+            # A valid rejection is final. Only failed requests use the full assignment prompt.
+            pass
     prompt = _with_space_rules(_ASSIGN, instructions, context)
     output = hub.write("episode.assign", prompt, inputs)
     return _assignment_choices(output, candidates, episode)
@@ -1171,25 +1222,13 @@ def organize_episode(
     return jsonable(plan)
 
 
-def _pending_formation_count(space: dict, staged: list[dict]) -> int:
-    """Include S4 completions missed by a concurrent Formation's snapshot."""
-    count = int(space.get("staged_since_last_formation") or 0)
-    last = space.get("last_formation_at")
-    if not last:
-        return count
-    # The store already counted rows newer than the Space clock, including legacy jobs.
-    return count + sum(
-        1 for ep in staged if ep.get("awaiting_formation") and ep["updated_at"] <= last
-    )
-
-
 def formation_due(
     space: dict, staged: list[dict], now: datetime, *, formation_count: int, formation_interval: int
 ) -> bool:
     """Whether a quiet Space's staged Episodes have waited long enough for Formation."""
     if not staged:
         return False
-    if _pending_formation_count(space, staged) >= formation_count:
+    if int(space.get("staged_since_last_formation") or 0) >= formation_count:
         return True
     oldest = space.get("first_staged_at") or min(
         (ep["staged_at"] for ep in staged if ep.get("staged_at")), key=time_key, default=now
@@ -1202,8 +1241,9 @@ def organize_staged(
     hub: ModelHub,
     staged: list[dict],
     space: dict,
-    topics: list[dict],
+    topics: list[dict] | None = None,
     *,
+    candidates: dict[str, list[dict]] | None = None,
     now: datetime,
     count_attempt: bool = True,
 ) -> dict:
@@ -1220,8 +1260,13 @@ def organize_staged(
         "warnings": [],
     }
     if staged:
-        count = _pending_formation_count(space, staged)
-        _form(hub, plan, staged, topics, space, now=now, count=count, count_attempt=count_attempt)
+        count = int(space.get("staged_since_last_formation") or 0)
+        if candidates is None:
+            index = RecallIndex(space["id"], topics or [])
+            candidates = {ep["id"]: recall_candidates(ep, index) for ep in staged}
+        _form(
+            hub, plan, staged, candidates, space, now=now, count=count, count_attempt=count_attempt
+        )
     return jsonable(plan)
 
 
@@ -1229,7 +1274,7 @@ def _form(
     hub: ModelHub,
     plan: dict,
     staged: list[dict],
-    topics: list[dict],
+    pending_candidates: dict[str, list[dict]],
     space: dict,
     *,
     now: datetime,
@@ -1237,7 +1282,6 @@ def _form(
     count_attempt: bool = True,
 ) -> None:
     """Determine one destination for each completed staged Episode."""
-    pending_candidates = {ep["id"]: recall_candidates(ep, topics) for ep in staged}
     rejected: list[dict] = []
     warnings: list[str] = []
     try:
@@ -1266,7 +1310,7 @@ def _form(
         status = "active"
         if target:
             status = "moved"
-        elif attempts >= 3 or aged:
+        elif count_attempt and (attempts >= 3 or aged):
             kept = enabled_entry_types() & {"decision", "experience"}
             has_entry = any(d["kind"] in kept for d in ep["drafts"])
             status = "long_unassigned" if has_entry else "archived"
