@@ -17,10 +17,13 @@ _SELECTION = {
 }
 _RELATIONS = {
     "join": ("possible_join", "Confirm the same requirement without changing it"),
-    "update": ("possible_update", "Revise a value or condition"),
+    "update": ("possible_update", "Explicitly revise a value or condition"),
     "replace": ("possible_replace", "Supersede an entire Decision"),
     "partial": ("possible_partial_replace", "Affect only part of the content or scope"),
-    "conflict": ("possible_conflict", "Disagree without clear adoption"),
+    "conflict": (
+        "possible_conflict",
+        "Incompatible requirements without a clear revision or resolution",
+    ),
     "resolve": ("possible_resolution", "Address an open objection"),
     "unclear": ("uncertain", "Plausible link with uncertain intent"),
 }
@@ -45,6 +48,10 @@ Treat these matches as additions to history_matches for this same status respons
 Limit matches to {MAX_TARGETS} distinct parents per new ID. Never truncate. If evidence
 is missing or more are needed return only {{"needs_evidence":true}}.
 {relations}
+Compare the authors of existing and new decisions. Different members stating incompatible
+values in the same scope means conflict unless the quote revises or settles the requirement.
+"The limit is set to 8" after another member set 5 is conflict. "Raise the limit to 8" is
+update. A final agreement on a disputed limit is resolve.
 """
 
 
@@ -97,7 +104,9 @@ def _questions(state: dict) -> dict:
         questions[key] = choice(f"Does {key} affect any of its historical candidates?", _SELECTION)
         for root in row["candidates"]:
             questions[f"{key}:{root}"] = choice(
-                f"How might {key} affect {root} or its objections? Pick the main clause.",
+                f"How might {key} affect {root} or its objections? Pick the main clause. "
+                "Compare history_authors with author_name. Incompatible values from different "
+                "members conflict unless the quote changes the requirement or settles it.",
                 menus[root],
             )
     return questions
@@ -190,6 +199,9 @@ def select_decisions(
         roots = {k for row in drafts for k in row["candidates"]}
         return {
             "history": {k: v for k, v in history.items() if k in roots},
+            "history_authors": {
+                r["id"]: r["author_name"] for r in old if r["id"] in roots and r.get("author_name")
+            },
             "objections": [
                 {"parent": r["parent_decision_id"], "content": r["content"]}
                 for r in old

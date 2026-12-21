@@ -171,9 +171,19 @@ def test_partial_update_keeps_the_original_decision_language():
     assert "in the source language" in prompt
 
 
+def _status_examples(prompt: str) -> list[dict]:
+    return [
+        json.JSONDecoder().raw_decode(prompt[m.start() :])[0]
+        for m in re.finditer(r'\{"actions":', prompt)
+    ]
+
+
 def test_status_example_is_valid_and_carries_only_the_missing_condition():
-    prompt = decision_status.PROMPT
-    example, _ = json.JSONDecoder().raw_decode(prompt[prompt.index('{"actions":') :])
+    example = next(
+        item
+        for item in _status_examples(decision_status.PROMPT)
+        if any("inherit_from" in action for action in item["actions"])
+    )
     archived, active = example["actions"]
     hub = Mock()
     hub.write.return_value = example
@@ -198,17 +208,25 @@ def test_status_example_is_valid_and_carries_only_the_missing_condition():
 @pytest.mark.parametrize("screened", [False, True])
 def test_action_examples_share_one_contract(partial, screened):
     prompt = decision_prompts.status_prompt(partial=partial, screened=screened)
-    examples = [
-        json.JSONDecoder().raw_decode(prompt[m.start() :])[0]
-        for m in re.finditer(r'\{"actions":', prompt)
-    ]
-    assert len(examples) == (3 if partial else 2)
+    examples = _status_examples(prompt)
+    assert len(examples) == (4 if partial else 3)
     for example in examples:
         assert ("partial_replacements" in example) == partial
         actions = example["actions"]
         assert len({item["id"] for item in actions}) == len(actions)
         assert all(item["action"] in {"active", "archived", "conflict", "join"} for item in actions)
-    assert examples[1]["actions"] == [{"id": "d1", "action": "join", "target_id": "d0"}]
+    assert any(
+        item["actions"] == [{"id": "d1", "action": "join", "target_id": "d0"}] for item in examples
+    )
+    conflict = next(item for item in examples if item["actions"][0]["action"] == "conflict")
+    hub = Mock()
+    hub.write.return_value = conflict
+    old = {"id": "d0", "content": "Limit is 5", "author_name": "Ann", "status": 0}
+    new = {"id": "d1", "content": "Limit is 8", "author_name": "Ben"}
+    changes = decision_status.judge_batch(hub, [old], [new])
+    assert set(changes) == {"d1"}
+    assert changes["d1"]["status"] == decision_status.CONFLICT
+    assert changes["d1"]["target_id"] == "d0"
 
 
 def test_draft_repair_and_other_lanes_remain_separate(monkeypatch):

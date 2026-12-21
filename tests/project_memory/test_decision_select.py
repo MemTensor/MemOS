@@ -108,6 +108,24 @@ def _combined(old, new, choices, candidates=None):
     return inline_matches(inline_inputs(selected, pending), choices)
 
 
+def test_selection_shows_speakers_only_for_eligible_parents():
+    old = [
+        {**history("d0"), "author_name": "Ann"},
+        {**history("d1"), "author_name": "Cara"},
+    ]
+    new = {"id": "d2", "author_name": "Ben", "content": "Timeout is 60 s."}
+    hub = Mock()
+    hub.judge.return_value = {
+        "d2": Answer("d2", "matched"),
+        "d2:d0": Answer("d2:d0", "conflict:d0.c2"),
+    }
+    _, matches = select_decisions(hub, old, [new], {"d2": ["d0"]})
+    _, payload, _ = hub.judge.call_args.args
+    assert payload["history_authors"] == {"d0": "Ann"}
+    assert payload["incoming"][0]["author_name"] == "Ben"
+    assert matches["d2"][0]["relation"] == "possible_conflict"
+
+
 def test_selection_rejects_incoming_pairs():
     with pytest.raises(ModelError):
         _combined(
