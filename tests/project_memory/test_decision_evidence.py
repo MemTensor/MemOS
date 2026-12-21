@@ -533,6 +533,7 @@ def test_commit_and_later_partial_replacement_keep_both_sources(setup):
     hub = Mock()
     hub.write.return_value = {
         "actions": [db.change("d0", "archived", "d1"), db.change("d1", "active")],
+        "retained_verified": {"d0": True},
         "partial_replacements": [
             {
                 "old_id": "d0",

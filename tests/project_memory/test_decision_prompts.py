@@ -13,7 +13,6 @@ from memos.project_memory.extract import (
     experience,
     gates,
     repair,
-    soft,
     summary,
     timeline,
 )
@@ -218,11 +217,7 @@ def test_decision_checks_use_english_and_preserve_question_ids():
         return {}
 
     judge(gates.DECISION_SCOPE, {}, questions)
-    soft.quote_meaning(
-        judge, {"message_id": "m", "content": "Use the new form."}, "Use the form", kind="decision"
-    )
-    soft.content_witnessed(judge, "Use PG17", "Use PG16", ["PG17"], "decision")
-    assert len(calls) == 3
+    assert len(calls) == 1
     llm = Mock()
     llm.generate.return_value = '{"answers":{}}'
     backend = LLMBackend(llm)
