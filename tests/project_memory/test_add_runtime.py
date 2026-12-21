@@ -1149,3 +1149,56 @@ def test_formation_expirations_preserve_checkpoint_and_online_receipt(
     assert runtime.flush("test")["formation"]["ran"]
     assert store.staged_count("test") == 0
     assert [c.args[0] for c in hub.write.call_args_list].count("episode.formation") == 1
+
+
+def test_reused_message_ids_reach_both_tasks_and_timeline_entries(store, project_db):
+    hub = _staging_hub()
+    base = hub.write.side_effect
+
+    def write(scope, prompt, inputs):
+        if scope == "episode.summary":
+            return {"episode_summary": "CSV and PDF exports shipped."}
+        if scope.startswith("episode.extract."):
+            return extract_reply(
+                scope,
+                {
+                    "drafts": [
+                        {
+                            "kind": "timeline",
+                            "message_id": row["id"],
+                            "quote": row["content"],
+                            "content": row["content"],
+                        }
+                        for row in inputs["episode"]
+                    ]
+                },
+            )
+        return base(scope, prompt, inputs)
+
+    hub.write.side_effect = write
+    hub.judge.side_effect = lambda scope, state, questions: {
+        key: Answer(key, "yes" if scope == "episode.gate.timeline" else "no") for key in questions
+    }
+    runtime = _runtime(store, project_db, hub, formation_count=1)
+    texts = ["CSV export shipped.", "PDF export shipped."]
+    tasks = [
+        runtime.accept(
+            SimpleNamespace(
+                user_id="member",
+                session_id="exports",
+                space_ids=["test"],
+                messages=[{"message_id": "same", "role": "user", "content": text}],
+            )
+        )["task_id"]
+        for text in texts
+    ]
+    (eid,) = runtime.acceptance.close_open("test")
+    _drain(runtime)
+    assert [runtime.status(task, "member")["status"] for task in tasks] == ["completed"] * 2
+    assert [d["origin_task_id"] for d in store.load_episode(eid)["drafts"]] == tasks
+    runtime.form_due_spaces()
+    (topic,) = store.read_topics("test")
+    assert [row["content"] for row in topic["timeline"]] == texts
+    refs = [row["source_refs"][0] for row in topic["timeline"]]
+    assert [(ref["message_id"], ref["message_seq"]) for ref in refs] == [("same", 1), ("same", 2)]
+    assert [row["sources"][0]["message_id"] for row in topic["timeline"]] == ["same", "same"]

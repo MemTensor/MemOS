@@ -18,6 +18,7 @@ from memos.project_dbs.item import AddJob, AddStage, JsonPart
 from memos.project_memory.add_attachments import ensure_attachments
 from memos.project_memory.add_commit import EpisodeFenceError
 from memos.project_memory.add_extraction import extract_episode, jsonable
+from memos.project_memory.add_identity import MessageIndex
 from memos.project_memory.add_index import summary_vector
 from memos.project_memory.add_layout import vector_values
 from memos.project_memory.extract.repair import repair_draft
@@ -176,8 +177,18 @@ class ExtractStep(AddStep):
                         # An earlier Turn may have a different request from the last one.
                         if samples is None:
                             source = self.store.load_episode(episode["id"])
-                            samples = language_samples(source["messages"]) if source else {}
-                        sample = samples.get(draft["source_refs"][0]["message_id"], "")
+                            index = MessageIndex(source["messages"] if source else [])
+                            by_alias = language_samples(index.current)
+                            samples = {}
+                            for mid, rows in index.by_id.items():
+                                for row in rows:
+                                    sample_text = by_alias.get(row["message_id"], "")
+                                    samples[mid, row.get("message_seq")] = sample_text
+                                    if len(rows) == 1:
+                                        samples[mid, None] = sample_text
+                        ref = draft["source_refs"][0]
+                        seq = ref.get("message_seq", draft.get("message_seq"))
+                        sample = samples.get((ref["message_id"], seq), "")
                     repaired[draft_id] = repair_draft(
                         self.ctx.hub, draft, reason, user_language_sample=sample
                     )

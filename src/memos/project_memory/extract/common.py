@@ -27,6 +27,7 @@ from memos.project_memory.add_evidence import (
     text_at,
     unwitnessed_tokens,
 )
+from memos.project_memory.add_identity import MessageIndex
 from memos.project_memory.add_limits import LIMITS, cut_at_sentence
 from memos.project_memory.config import all_decisions
 from memos.project_memory.decision_evidence import assistant_precedes, member_support, speaker_role
@@ -859,6 +860,9 @@ def _verify_drafts(
     truncations: dict[str, list[str]] | None = None,
     window_ids: set[str] | None = None,
 ) -> tuple[list[dict], list[dict]]:
+    # Direct validation of pre-alias drafts must not pick the last occurrence by default.
+    legacy = MessageIndex(messages, previous_messages)
+    messages, previous_messages = legacy.current, legacy.previous
     by_id = {str(row["message_id"]): row for row in messages}
     witnesses = message_witnesses(messages)
     history = {str(row["message_id"]): row for row in previous_messages}
@@ -880,6 +884,21 @@ def _verify_drafts(
             _note(notes, item, "kind_mismatch")
             continue
         mid = item["message_id"]
+        if legacy.aliases and mid not in legacy.by_id:
+            _note(notes, item, "message_not_in_episode")
+            continue
+        if len(legacy.by_id.get(mid, [])) > 1:
+            matches = [
+                r["message_id"]
+                for r in legacy.by_id[mid]
+                if r["message_id"] in by_id
+                and resolve_quote(r, item.get("quote"), item.get("source_path"))
+            ]
+            if len(matches) != 1:
+                _note(notes, item, "ambiguous_message_id" if matches else "quote_not_found")
+                continue
+            mid = matches[0]
+            item = {**item, "message_id": mid}
         row = by_id.get(mid)
         if row is None:
             _note(notes, item, "message_not_in_episode")
@@ -920,7 +939,7 @@ def _verify_drafts(
         )
         if draft:
             valid[draft["draft_id"]] = draft
-    return list(valid.values()), notes
+    return legacy.restore(list(valid.values())), legacy.restore(notes)
 
 
 def _turn_order(messages: list[dict]) -> tuple[float, int]:

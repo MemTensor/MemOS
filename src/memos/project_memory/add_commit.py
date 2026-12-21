@@ -40,6 +40,7 @@ from memos.project_dbs.postgres_writer import (
 )
 
 from .add_evidence import message_witnesses, text_at
+from .add_identity import MessageIndex
 from .add_layout import aware_time, current_schema, load_space_topics, mark_topics, vector_values
 from .add_layout import topic_create as build_create
 from .add_layout import topic_update as build_update
@@ -82,7 +83,24 @@ _MEMBER_ROLES = {"user", "member"}
 _AGENT_ROLES = {"assistant", "agent"}
 
 
-def _has_adoption_witness(draft: dict, authorization: dict, rows: dict[str, dict]) -> bool:
+def _witness(
+    rows: MessageIndex, ref: dict, quote: str, episode_id: str | None = None
+) -> dict | None:
+    candidates = [
+        row
+        for row in rows.by_id.get(ref.get("message_id"), [])
+        if (episode_id is None or row["witness_episode_id"] == episode_id)
+        and ("message_seq" not in ref or row.get("message_seq") == ref["message_seq"])
+    ]
+    if len(candidates) > 1:
+        # Old references lack a sequence. Never guess when the same span matches twice.
+        candidates = [row for row in candidates if _quote_matches(row, ref, quote)]
+        if len(candidates) > 1:
+            raise DraftWitnessError("Draft source is ambiguous without a message sequence")
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def _has_adoption_witness(draft: dict, authorization: dict, rows: MessageIndex) -> bool:
     cited = [c for c in draft.get("agent_citations") or [] if isinstance(c, dict)]
     found = False
     for evidence in draft.get("evidence") or []:
@@ -97,7 +115,7 @@ def _has_adoption_witness(draft: dict, authorization: dict, rows: dict[str, dict
                 return False
         else:
             continue
-        proposal = rows.get(ref.get("message_id"))
+        proposal = _witness(rows, ref, evidence.get("quote"))
         if (
             proposal is None
             or not assistant_precedes(proposal, authorization)
@@ -108,9 +126,9 @@ def _has_adoption_witness(draft: dict, authorization: dict, rows: dict[str, dict
     return found
 
 
-def _witness_rows(cursor: Any, episode: dict) -> dict[str, dict]:
+def _witness_rows(cursor: Any, episode: dict) -> MessageIndex:
     """Load messages and their owners for both primary and supporting quotes."""
-    episodes = [episode]
+    previous_rows = []
     previous = episode.get("previous_episode_id")
     needs_prior = any(
         d.get("origin") == "adopted"
@@ -123,27 +141,32 @@ def _witness_rows(cursor: Any, episode: dict) -> dict[str, dict]:
             or prior["conversation_key"] != episode["conversation_key"]
         ):
             raise DraftWitnessError("Decision context belongs to another Space or conversation")
-        episodes.insert(0, prior)
-    rows = {}
-    for item in episodes:
-        for message in item["messages"]:
-            rows[message["message_id"]] = {**message, "witness_episode_id": item["id"]}
-    return rows
+        previous_rows = [{**m, "witness_episode_id": previous} for m in prior["messages"]]
+    current = [{**m, "witness_episode_id": episode["id"]} for m in episode["messages"]]
+    return MessageIndex(current, previous_rows)
 
 
 def _assert_witnesses(cursor: Any, episode: dict) -> None:
     rows = _witness_rows(cursor, episode)
-    witnesses = message_witnesses(episode["messages"])
+    witnesses = message_witnesses(rows.current)
     for draft in episode["drafts"]:
         owner = draft.get("origin_task_id")
         refs = draft.get("source_refs") or []
         if not owner or not refs or draft.get("episode_id") != episode["id"]:
             raise DraftWitnessError("Draft missing its Episode and source witnesses")
+        primary = []
         for ref in refs:
-            row = rows.get(ref["message_id"])
-            if row is None or row["witness_episode_id"] != episode["id"] or row["role"] == "system":
+            # Timeline also stored the sequence on the draft before refs carried it.
+            seq = draft.get("message_seq")
+            if seq is not None:
+                if ref.get("message_seq", seq) != seq:
+                    raise DraftWitnessError("Draft and source disagree on message sequence")
+                ref = {**ref, "message_seq": seq}
+            row = _witness(rows, ref, draft["quote"], episode["id"])
+            if row is None or row["role"] == "system":
                 raise DraftWitnessError("Draft source must be a non-system message in its Episode")
-            member = witnesses.get(ref["message_id"])
+            primary.append(row)
+            member = witnesses.get(row["message_id"])
             if member is None or ((member.get("origin_task_id") or member.get("task_id")) != owner):
                 raise DraftWitnessError("Draft Task does not match its member witness")
             if not _quote_matches(row, ref, draft["quote"]):
@@ -157,13 +180,13 @@ def _assert_witnesses(cursor: Any, episode: dict) -> None:
                     )
                 for source in draft.get("supporting_sources", []):
                     context = source.get("ref") or {}
-                    earlier = rows.get(context.get("message_id"))
+                    earlier = _witness(rows, context, source.get("quote"), source["episode_id"])
                     if (
                         not earlier
                         or context not in draft.get("context_refs", [])
                         or source
                         != member_support(
-                            earlier,
+                            {**earlier, "message_id": context["message_id"]},
                             row,
                             context,
                             earlier["witness_episode_id"],
@@ -183,14 +206,13 @@ def _assert_witnesses(cursor: Any, episode: dict) -> None:
         # the committed trajectory like the member's own quote.
         for citation in draft.get("agent_citations") or []:
             ref = citation.get("ref") or {}
-            row = rows.get(ref.get("message_id"))
+            row = _witness(rows, ref, citation.get("quote"), episode["id"])
             if (
                 row is None
-                or row["witness_episode_id"] != episode["id"]
                 or row["role"] not in _AGENT_ROLES
                 or (
                     (draft.get("origin") == "adopted" or all_decisions())
-                    and not all(assistant_precedes(row, rows[r["message_id"]]) for r in refs)
+                    and not all(assistant_precedes(row, r) for r in primary)
                 )
                 or not _quote_matches(row, ref, citation.get("quote") or "")
             ):
