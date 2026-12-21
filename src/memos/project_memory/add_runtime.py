@@ -65,8 +65,12 @@ def _formation_result(results: list[dict]) -> dict[str, Any]:
     if len(results) == 1:
         return results[0]
     completed = [r for r in results if r["ran"]]
+    if not completed:
+        return results[-1]
+    # A quarantined member does not invalidate committed siblings.
+    last = next((r for r in reversed(results) if not r.get("exhausted")), completed[-1])
     return {
-        **results[-1],
+        **last,
         "formation_version": completed[-1]["formation_version"],
         "staged": sum(r["staged"] for r in completed),
         "topic_ids": sorted({tid for r in completed for tid in r["topic_ids"]}),
@@ -333,11 +337,11 @@ class EpisodeAddRuntime:
             for plan in pending_formation_plans(self.store, space_id):
                 result = self._complete_formation(plan, force=force)
                 results.append(result)
-                if not result["ran"]:
+                if not result["ran"] and not result.get("exhausted"):
                     return _formation_result(results)
                 resumed.update(u["episode_id"] for u in plan["staged_updates"])
-            if results and not force:
-                return results[-1]
+            if not force and any(r["ran"] for r in results):
+                return _formation_result(results)
 
             space = self.store.read_space(space_id)
             if space:
@@ -345,6 +349,8 @@ class EpisodeAddRuntime:
                     result = self._form_batch(space, page, force=force)
                     results.append(result)
                     if not result["ran"]:
+                        if result.get("exhausted"):
+                            continue
                         break
                     # Keep the original version fence, advanced by our own commits only.
                     space = {**space, "formation_version": result["formation_version"]}
@@ -373,25 +379,51 @@ class EpisodeAddRuntime:
         for start in range(0, len(ids), FORMATION_BATCH_SIZE):
             page = ids[start : start + FORMATION_BATCH_SIZE]
             staged = self.store.read_staged(space_id, limit=len(page), episode_ids=page)
-            if staged:
-                yield staged
+            # A manual retry is allowed, but never mix an exhausted input
+            # back into an otherwise healthy page.
+            held = [
+                ep
+                for ep in staged
+                if ep["organize_result"].get("formation_planning", {}).get("failures", 0) >= 3
+            ]
+            if ready := [ep for ep in staged if ep not in held]:
+                yield ready
+            for ep in held:
+                yield [ep]
 
-    def _form_batch(self, space: dict, staged: list[dict], *, force: bool) -> dict[str, Any]:
+    def _form_batch(
+        self, space: dict, staged: list[dict], *, force: bool, isolated: bool = False
+    ) -> dict[str, Any]:
         space_id = space["id"]
         outcome = {"space_id": space_id, "ran": False}
         now = self.now()
-        if not force and not formation_due(
-            space,
-            staged,
-            now,
-            recent_episodes=self.store.recent_episode_count(space_id, now),
-            formation_count=self.settings.formation_count,
-            formation_interval=self.settings.formation_interval,
+        if (
+            not force
+            and not isolated
+            and not formation_due(
+                space,
+                staged,
+                now,
+                recent_episodes=self.store.recent_episode_count(space_id, now),
+                formation_count=self.settings.formation_count,
+                formation_interval=self.settings.formation_interval,
+            )
         ):
             return {**outcome, "reason": "NOT_DUE"}
         intake = FormationPlanning(self.store, space_id, staged, space["formation_version"])
-        if reason := intake.claim(force):
+        if reason := intake.claim(force, prior=2 if isolated else 0):
             return {**outcome, "reason": reason}
+        if intake.failures >= 2 and len(staged) > 1:
+            intake.finish(True)
+            results = []
+            for episode in staged:
+                result = self._form_batch(space, [episode], force=force, isolated=True)
+                results.append(result)
+                if result["ran"]:
+                    space = {**space, "formation_version": result["formation_version"]}
+                elif not result.get("exhausted"):
+                    break
+            return _formation_result(results)
 
         def prepare():
             proposal = organize_staged(
@@ -415,9 +447,11 @@ class EpisodeAddRuntime:
                 plan = intake.attach(plan)
             success = True
         except (ModelError, TimeoutError):
-            self._back_off(space_id)
+            exhausted = intake.failures + 1 >= 3
+            if not exhausted:
+                self._back_off(space_id)
             logger.warning("Formation planning failed attempt=%d", intake.failures + 1)
-            return {**outcome, "reason": "FORMATION_MODEL_UNAVAILABLE"}
+            return {**outcome, "reason": "FORMATION_MODEL_UNAVAILABLE", "exhausted": exhausted}
         finally:
             intake.finish(success)
         return self._complete_formation(plan, force=force)
@@ -443,8 +477,12 @@ class EpisodeAddRuntime:
         else:
             run = FormationRun(self.store, plan)
             plan, reason = run.claim(force)
+            if run.split:
+                return _formation_result(
+                    [self._complete_formation(p, force=force) for p in run.split]
+                )
             if reason:
-                return {**outcome, "reason": reason}
+                return {**outcome, "reason": reason, "exhausted": run.state.get("failures", 0) >= 3}
             terminal = deferred_only = False
             deferred = []
             try:
@@ -495,7 +533,7 @@ class EpisodeAddRuntime:
                 logger.warning(
                     "Formation failed reason=%s attempt=%d", reason, run.state["failures"]
                 )
-                return {**outcome, "reason": reason}
+                return {**outcome, "reason": reason, "exhausted": run.state["failures"] >= 3}
         return {
             **outcome,
             "ran": True,
