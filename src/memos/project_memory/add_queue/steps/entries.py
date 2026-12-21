@@ -2,8 +2,8 @@
 
 S3 stores either existing Topic assignments with generated metadata or an unfiled
 Episode in organize_result.topic_plan. S4 refreshes entries, recalls related entries
-across the Space, prepares merges and indexes, then writes the entries and receipt
-in one transaction. Only after S4 finishes can background Formation read a staged
+across the Space and publishes each ready type to attached Topics. The final
+transaction writes the receipt. Only after S4 finishes can background Formation read a staged
 Episode. A job may therefore complete with an empty list of Topic ids.
 
 The commit goes through the writer's entry lanes: other Episodes committing to the same Topic
@@ -32,6 +32,7 @@ from memos.project_memory.entry_checkpoint import online
 from memos.project_memory.entry_hot import acquire, carry_deferred, counts, registration
 from memos.project_memory.entry_progress import _failed_drafts
 from memos.project_memory.entry_progress import _mark_committed as _mark_committed
+from memos.project_memory.entry_publish import prepare_entries
 
 from .common import AddResult, AddStep, RetryLaterError, organize_result, stage_error
 from .topics import commit_key
@@ -74,11 +75,12 @@ class EntryStep(AddStep):
                 reason="VERSION_CONFLICT",
             )
         with online(self.store, job, plan):
-            result = self._prepare(job, plan)
-            carry_deferred(result.data["changeset"], deferred)
-            return result
+            changeset = prepare_entries(self.ctx, plan, self._prepare, job=job)
+            carry_deferred(changeset, deferred)
+            job.topic_ids = list(changeset["linked_topic_ids"])
+            return AddResult(target=AddStage.DONE, data={"changeset": changeset})
 
-    def _prepare(self, job: AddJob, plan: dict) -> AddResult:
+    def _prepare(self, plan: dict) -> dict:
         plan = refresh_topic_plan(self.store, plan, embedder=self.ctx.embedder)
         if plan["assignments"]:
             plan = attach_metadata(self.ctx.hub, plan)
@@ -92,8 +94,7 @@ class EntryStep(AddStep):
         from memos.project_memory.entry_groups import refresh_candidates
 
         refresh_candidates(self.store, changeset)
-        job.topic_ids = list(changeset["linked_topic_ids"])
-        return AddResult(target=AddStage.DONE, data={"changeset": changeset})
+        return changeset
 
     def write(self, cur: Any, tx: Any, job: AddJob, result: AddResult) -> None:
         receipt = commit_changeset(
