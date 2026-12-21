@@ -17,6 +17,26 @@ _LITERAL = re.compile(
 _DURATION = re.compile(
     r"(\d+(?:\.\d+)?)[ -]*(milliseconds?|ms|seconds?|s|minutes?|hours?|毫秒|秒|分钟|小时)"
 )
+# Only a whole, unnamed scalar edit requires a separate source. Named edits
+# and quotes that include the antecedent stay on the ordinary evidence path.
+_REFERENCE_EDIT = re.compile(
+    r"(?:(?:把|将)?(?:那个|这个|该|此|这项|那项)(?:上限|下限|阈值|限制|数值|值|threshold|limit)?"
+    r"(?:改为|改成|调整为|调整到|设为|设成|调到|提高到|降低到)|"
+    r"(?:set|change|raise|lower|increase|reduce|adjust)"
+    r"(?:it|(?:this|that|the)(?:limit|threshold|cap|maximum|minimum))to)",
+    re.I,
+)
+_TIMEOUT_SETTING = re.compile(
+    r"(?:超时(?:时间|时长)?(?:上限|下限)?(?:改为|改成|设为|设置为|定为|调整为|为|[=:：])?|"
+    r"\btime[- ]?out(?:\s+(?:limit|value))?(?:\s+(?:to|is|of))?\s*[=:]?)\s*$",
+    re.I,
+)
+_UNRESOLVED_CONDITION = re.compile(
+    r"(?:前面|之前|此前|先前|上文|上述|刚才)(?:已|所)?(?:约定|商定|讨论|提到|说好|确定|提及)?的?"
+    r"(?:前提条件|条件|前提)(?:满足|成立|达成|时|后|下|才能|方可|[。，]|$)|"
+    r"\b(?:previously|earlier) (?:agreed|discussed|mentioned) (?:prerequisites?|conditions?)\b",
+    re.I,
+)
 _SCALE = {
     "millisecond": 1,
     "ms": 1,
@@ -40,6 +60,41 @@ def _literal(token: str) -> str:
     if re.fullmatch(r"\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?", token):
         return "-".join(str(int(v)) for v in re.findall(r"\d+", token))
     return token.replace(" ", "")
+
+
+def unresolved_condition(quote: str) -> bool:
+    """An absent prerequisite cannot be inferred from a reference to a prior agreement."""
+    # A longer quote may itself spell out the prerequisite in another clause.
+    if re.search(r"[，,；;:：。.!！?？]", quote.strip().rstrip("。.!！")):
+        return False
+    return bool(_UNRESOLVED_CONDITION.search(quote))
+
+
+def incomplete_edit(quote: str) -> str | None:
+    """Identify a bare reference or a timeout assignment without a unit."""
+    text = quote.strip(" 。.!！").strip()
+    values = list(_LITERAL.finditer(text))
+    if len(values) != 1 or values[0].end() != len(text):
+        return None
+    prefix = text[: values[0].start()]
+    value = values[0].group()
+    if _REFERENCE_EDIT.fullmatch("".join(prefix.split())):
+        return value
+    if re.fullmatch(r"\d+(?:\.\d+)?", value) and _TIMEOUT_SETTING.search(prefix):
+        return value
+    return None
+
+
+def inherits_duration(value: str, previous: str, missing: list[str]) -> bool:
+    """Allow only the exact new number with the single cited duration's unit."""
+    prior = _LITERAL.findall(previous)
+    if len(prior) != 1 or len(missing) != 1:
+        return False
+    old = _DURATION.fullmatch(prior[0])
+    new = _DURATION.fullmatch(missing[0])
+    return bool(
+        old and new and value == new[1] and _literal(value + old[2]) == _literal(missing[0])
+    )
 
 
 def unsupported_values(content: str, evidence: str, *, space_decision: bool) -> list[str]:
