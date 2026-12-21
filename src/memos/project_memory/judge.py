@@ -34,8 +34,7 @@ import requests
 from memos.context.context import model_log_context
 from memos.llms.usage import CHAT, expect_usage
 
-from .config import all_decisions, jev_configs
-from .decision_prompts import CHECK, CHECK_SCOPES
+from .config import jev_configs
 from .entry_budget import remaining
 from .prompts import JUDGE_LLM
 
@@ -53,7 +52,6 @@ SCOPE_GROUP: dict[str, str] = {
     "episode.switch": "segment",
     "episode.boundary": "segment",
     "episode.chatter": "chatter",
-    "episode.gate.decision": "gate.decision",
     "episode.gate.timeline": "gate.decision",
     "episode.gate.experience": "gate.experience",
     "episode.assign": "topic",
@@ -299,16 +297,11 @@ class LLMBackend:
     def answer(
         self, scope: str, state: dict[str, Any], questions: dict[str, Any]
     ) -> dict[str, Answer]:
-        if scope in CHECK_SCOPES and all_decisions():
-            system = CHECK
-            user = to_json_text({"evidence": state, "questions": questions})
-        else:
-            system, user = split_prompt(
-                fill(
-                    JUDGE_LLM,
-                    {"{state}": to_json_text(state), "{questions}": to_json_text(questions)},
-                )
+        system, user = split_prompt(
+            fill(
+                JUDGE_LLM, {"{state}": to_json_text(state), "{questions}": to_json_text(questions)}
             )
+        )
         return to_answers(self._call(scope, system, user), questions)
 
     def generate(

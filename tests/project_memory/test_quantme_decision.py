@@ -14,7 +14,6 @@ from memos.project_memory.add_commit import (
     _assert_witnesses,
 )
 from memos.project_memory.add_extraction import extract_episode
-from memos.project_memory.judge import Answer
 from memos.project_memory.merge_decision import _prepare_decision
 from tests.project_memory.test_add_extraction import Writer, row
 from tests.project_memory.test_add_merge import JudgingWriter, plan_for
@@ -91,22 +90,6 @@ def test_an_agent_citation_that_does_not_resolve_rejects_the_whole_draft():
     assert any(note["reason"] == "agent_citation_not_found" for note in result["draft_notes"])
 
 
-class _QuestionJudge(Writer):
-    """The extraction writer, with a judge that says the member's citation is a question and
-    doubts the content's values."""
-
-    def judge(self, scope, _state, questions):
-        # The decision gate's `statement` question is answered "no": the member's words ask a
-        # question instead of settling one. The content-witness check also answers "no".
-        if scope == "episode.gate.decision":
-            return {
-                key: Answer(question=key, value="no" if key.startswith("statement:") else "")
-                for key in questions
-            }
-        answer = "no" if scope == "episode.content.witnessed" else ""
-        return {key: Answer(question=key, value=answer) for key in questions}
-
-
 def test_a_member_question_with_the_agents_path_is_not_a_decision():
     """The historical shape: the question as the member's quote, the reply's path as content."""
     ask, proposal, _ = _quantme_messages()
@@ -118,7 +101,7 @@ def test_a_member_question_with_the_agents_path_is_not_a_decision():
         "category": "共同约定",
     }
     result = extract_episode(
-        _QuestionJudge({"episode_summary": "", "drafts": [draft]}),
+        Writer({"episode_summary": "", "drafts": [draft]}),
         {"id": "episode"},
         [ask, proposal],
         entry_types=["decision"],
@@ -180,7 +163,6 @@ def test_a_sole_supporter_changing_the_value_rewrites_instead_of_conflicting():
     data["assignments"][0]["topic"]["decisions"] = [_stored_work_decision()]
     writer = JudgingWriter(
         {"dec.update": {"results": [{"n": 1, "decision_id": "output-dir", "same_as": None}]}},
-        change="no",  # the quote alone carries only the new path
     )
 
     change = _prepare_decision(writer, data["assignments"][0]["topic"],
@@ -192,9 +174,7 @@ def test_a_sole_supporter_changing_the_value_rewrites_instead_of_conflicting():
     assert "QuantMe-multica" in decision["content"]
     assert decision["conflicts"] == []
     assert any("QuantMe-work" in item["content"] for item in decision["history"])
-    # The explicit-change question read the whole message, not only the quote.
-    state = next(state for state, _ in writer.questions if "message" in state.get("new", {}))
-    assert "调整现在的配置" in state["new"]["message"]
+    assert writer.calls == ["dec.relevant", "dec.update"]
 
 
 def test_the_explicit_change_question_sees_the_request_outside_the_quote():
@@ -215,9 +195,14 @@ def test_the_explicit_change_question_sees_the_request_outside_the_quote():
     data["assignments"][0]["topic"]["decisions"] = [stored]
     writer = JudgingWriter(
         {"dec.update": {"results": [{"n": 1, "decision_id": "output-dir", "same_as": None}]}},
-        change="yes",
     )
 
+    from unittest.mock import Mock
+
+    writer.output["dec.update"]["results"][0].update(
+        explicit_change=True, change_quote="调整现在的配置"
+    )
+    writer.write = Mock(wraps=writer.write)
     _prepare_decision(
         writer,
         data["assignments"][0]["topic"],
@@ -226,6 +211,7 @@ def test_the_explicit_change_question_sees_the_request_outside_the_quote():
     )
 
     decision = data["assignments"][0]["topic"]["decisions"][0]
+    assert "调整现在的配置" in writer.write.call_args.args[2]["new"][0]["message"]
     assert "QuantMe-multica" in decision["content"]
     assert any("QuantMe-work" in item["content"] for item in decision["history"])
 
@@ -307,7 +293,6 @@ def test_the_correction_end_to_end_replaces_the_agents_wrong_path():
     }
     writer = JudgingWriter(
         {"dec.update": {"results": [{"n": 1, "decision_id": "output-dir", "same_as": None}]}},
-        change="no",
     )
 
     _prepare_decision(
