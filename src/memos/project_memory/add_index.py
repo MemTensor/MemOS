@@ -5,7 +5,10 @@ from __future__ import annotations
 import math
 import re
 
+from collections import OrderedDict
 from copy import deepcopy
+from threading import Lock
+from time import monotonic
 from typing import TYPE_CHECKING
 
 from memos.log import get_logger
@@ -14,6 +17,7 @@ from memos.project_dbs import sql
 from .add_entry_fields import experience_retired
 from .add_layout import child_key, vector_values
 from .add_limits import LIMITS, cut_at_sentence
+from .entry_budget import remaining
 from .entry_checkpoint import digest
 from .index import fuse_rankings
 from .judge import ModelError
@@ -141,12 +145,73 @@ def projection_key(text: str, model_id: str | None, dimension: int) -> str | Non
     return digest([PROJECTION_VERSION, model_id, dimension, text])
 
 
+PROJECTION_BATCH_SIZE = 128
+
+
+class ProjectionCache:
+    """Short-lived retry data for one runtime. Store no plaintext or vectors in add_jobs."""
+
+    def __init__(self) -> None:
+        self._lock = Lock()
+        self._rows: OrderedDict[tuple, tuple[float, str]] = OrderedDict()
+        self._size = 0
+
+    def get(self, key: tuple) -> str | None:
+        with self._lock:
+            saved = self._rows.get(key)
+            if saved and saved[0] > monotonic():
+                return saved[1]
+        return None
+
+    def put(self, key: tuple, vector: str) -> None:
+        with self._lock:
+            if previous := self._rows.pop(key, None):
+                self._size -= len(previous[1])
+            self._rows[key] = (monotonic() + 1200, vector)
+            self._size += len(vector)
+            # Vector literals are ASCII. Bound both payload bytes and key overhead.
+            while self._size > 32 * 1024 * 1024 or len(self._rows) > 2048:
+                self._size -= len(self._rows.popitem(last=False)[1][1])
+
+
+def _project(
+    changeset: dict,
+    embedder: Callable,
+    texts: list[str],
+    dimension: int,
+    model_id: str | None,
+    cache: ProjectionCache | None,
+) -> dict[str, str]:
+    owner = changeset.get("episode_id") or (changeset.get("attachment") or {}).get("key")
+    space = changeset.get("space_id")
+    keys = {}
+    ready = {}
+    pending = []
+    for text in dict.fromkeys(texts):
+        if cache and space and owner and (key := projection_key(text, model_id, dimension)):
+            keys[text] = (space, owner, key)
+            if vector := cache.get(keys[text]):
+                ready[text] = vector
+                continue
+        pending.append(text)
+    for start in range(0, len(pending), PROJECTION_BATCH_SIZE):
+        remaining()
+        batch = pending[start : start + PROJECTION_BATCH_SIZE]
+        vectors = _vectors(embedder, batch, dimension)
+        for text, vector in zip(batch, vectors, strict=True):
+            ready[text] = vector
+            if cache and text in keys:
+                cache.put(keys[text], vector)
+    return ready
+
+
 def index_changeset(
     changeset: dict,
     embedder: Callable[[list[str]], list[list[float]]] | None,
     dimension: int,
     *,
     model_id: str | None = None,
+    cache: ProjectionCache | None = None,
 ) -> dict:
     """Prepare projection vectors outside the database transaction."""
     if embedder is None or not changeset["topics"]:
@@ -224,9 +289,9 @@ def index_changeset(
     if not texts:
         return out
     try:
-        unique = list(dict.fromkeys(texts))
-        vectors = dict(zip(unique, _vectors(embedder, unique, dimension), strict=True))
+        vectors = _project(out, embedder, texts, dimension, model_id, cache)
     except Exception as exc:
+        remaining()  # let cancellation and deadline failures reach the Worker
         logger.warning("Project memory projection embedding unavailable (%s)", type(exc).__name__)
         out["warnings"] = list(dict.fromkeys([*out["warnings"], "EMBEDDING_UNAVAILABLE"]))
         return out
