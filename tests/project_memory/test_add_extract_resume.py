@@ -237,3 +237,35 @@ def test_only_complete_windows_are_persisted_and_recovery_publishes_once(
     (job,) = project_db.get_task_jobs("task")
     assert job.stage == AddStage.DONE
     assert sum(event.event == "finished" for event in job.stage_events) == 1
+
+
+@pytest.mark.parametrize("change", ["none", "content", "budget"])
+def test_vector_retry_after_worker_replacement_revalidates_final_drafts(
+    add_store, project_db, space, change
+):
+    from dataclasses import replace
+    from unittest.mock import Mock
+
+    eid = _prepare(add_store, project_db)
+    first = _step(add_store, project_db)
+    first.ctx = replace(first.ctx, embedder=Mock(side_effect=ConnectionError()))
+    Worker(project_db, first, 1, LEASE).run_job(project_db.claim_job(STAGE, LEASE))
+    (waiting,) = project_db.get_task_jobs("task")
+    assert waiting.stage == STAGE and waiting.attempt == 1
+    assert waiting.organize_result.extract["embedding"]["status"] == "failed"
+    (verified,) = waiting.drafts
+    assert verified.source_refs
+    assert not add_store.load_episode(eid)["episode_summary"]
+
+    if change == "content":
+        with add_store.transaction() as cur:
+            cur.execute("UPDATE messages SET content=replace(content,'Export','Import')")
+    replacement = _step(add_store, project_db, budget=300 if change == "budget" else 230)
+    replacement.ctx = replace(replacement.ctx, embedder=Mock(return_value=[[0, 1, 0]]))
+    assert drain(project_db, [replacement]) == 1
+    assert replacement.ctx.hub.write.call_count == (0 if change == "none" else 4)
+    (draft,) = add_store.load_episode(eid)["drafts"]
+    if change == "none":
+        assert draft == verified.model_dump(mode="json")
+        assert not replacement.ctx.hub.judge.called
+    assert draft["quote"] == ("Import 0 shipped." if change == "content" else "Export 0 shipped.")

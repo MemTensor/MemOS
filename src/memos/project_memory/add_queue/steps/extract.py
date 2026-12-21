@@ -108,22 +108,23 @@ class ExtractStep(AddStep):
         )
         warnings = list(data.get("warnings") or [])
         summary = result["episode_summary"] or None
+        job.drafts = [JsonPart.model_validate(draft) for draft in jsonable(result["drafts"])]
         try:
             vector = summary_vector(self.ctx.embedder, summary, self.ctx.dim)
+            embedding_status = "ready" if vector else "skipped"
         except ModelError:
+            embedding_status = "failed"
             if not last_attempt(job):
-                # The summary could not be stored with its vector: discard the window
-                # checkpoint (and its drafts) so the retry extracts the Episode again
-                # instead of completing on results it could not publish.
-                job.drafts = []
-                if isinstance(data.get("extract"), dict):
-                    data["extract"] = {
-                        "at": self.ctx.clock().isoformat(),
-                        "status": "skipped",
-                        "windows_done": 0,
-                        "carry": None,
-                        "episode_summary": "",
-                    }
+                # retry_job saves the verified drafts and the final result together
+                # under this lease. Keep the input guard, not the pre-gate drafts.
+                progress = data["extract"]
+                data["extract"] = {
+                    key: progress[key]
+                    for key in ("version", "reading", "windows_done")
+                    if key in progress
+                }
+                data["extract"]["final"] = {k: v for k, v in result.items() if k != "drafts"}
+                data["extract"]["embedding"] = {"status": "failed"}
                 set_organize_result(job, jsonable(data))
                 raise
             # On the last try the Episode keeps its summary without a vector.
@@ -136,6 +137,7 @@ class ExtractStep(AddStep):
             {
                 "at": self.ctx.clock().isoformat(),
                 "status": result["extract_status"],
+                "embedding": {"status": embedding_status},
                 "windows_done": result["windows_done"],
                 "carry": result["carry"],
                 # Dropped or rewritten drafts and why, so a review can see what was lost.
@@ -149,7 +151,6 @@ class ExtractStep(AddStep):
             data["extract"]["user_language_sample"] = sample
         data["warnings"] = [*warnings, *(f"DRAFT_{note['reason'].upper()}" for note in notes)]
         set_organize_result(job, jsonable(data))
-        job.drafts = [JsonPart.model_validate(draft) for draft in jsonable(result["drafts"])]
         target = AddStage.ORGANIZE_TOPICS if job.drafts else AddStage.DONE
         return AddResult(target=target, data={"summary": summary, "embedding": vector})
 
