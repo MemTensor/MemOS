@@ -32,10 +32,15 @@ def validate_joins(
             if pairs is not None and frozenset((key, target)) not in pairs:
                 raise ModelError("dec.status unselected join")
             active = target not in changes and known[target]["status"] == EntryStatus.ACTIVE
+        if not active:
+            raise ModelError("dec.status join requires a final active decision")
+        # Concurrent sessions can persist the later confirmation first. Only a
+        # scope change or the choice of a new root within this batch needs ordering.
         root = known[target]
-        if not active or time_key(root.get("effective_time") or root.get("chat_time")) > time_key(
-            known[key].get("chat_time")
-        ):
+        boundary = root.get("effective_time")
+        if not boundary and target in pending:
+            boundary = root.get("chat_time")
+        if boundary and time_key(boundary) > time_key(known[key].get("chat_time")):
             raise ModelError(
                 "dec.status join requires an earlier or concurrent final active decision"
             )

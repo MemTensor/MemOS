@@ -40,7 +40,17 @@ from memos.project_dbs.postgres_writer import (
 )
 
 from .add_evidence import message_witnesses, text_at
-from .add_layout import aware_time, current_schema, load_space_topics, mark_topics, vector_values
+from .add_identity import MessageIndex
+from .add_index import projection_key, topic_item_content
+from .add_layout import (
+    ENTRY_FIELDS,
+    aware_time,
+    current_schema,
+    load_commit_topics,
+    load_space_topics,
+    mark_topics,
+    vector_values,
+)
 from .add_layout import topic_create as build_create
 from .add_layout import topic_update as build_update
 from .add_merge import VersionConflictError, metadata_basis
@@ -81,7 +91,24 @@ _MEMBER_ROLES = {"user", "member"}
 _AGENT_ROLES = {"assistant", "agent"}
 
 
-def _has_adoption_witness(draft: dict, authorization: dict, rows: dict[str, dict]) -> bool:
+def _witness(
+    rows: MessageIndex, ref: dict, quote: str, episode_id: str | None = None
+) -> dict | None:
+    candidates = [
+        row
+        for row in rows.by_id.get(ref.get("message_id"), [])
+        if (episode_id is None or row["witness_episode_id"] == episode_id)
+        and ("message_seq" not in ref or row.get("message_seq") == ref["message_seq"])
+    ]
+    if len(candidates) > 1:
+        # Old references lack a sequence. Never guess when the same span matches twice.
+        candidates = [row for row in candidates if _quote_matches(row, ref, quote)]
+        if len(candidates) > 1:
+            raise DraftWitnessError("Draft source is ambiguous without a message sequence")
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def _has_adoption_witness(draft: dict, authorization: dict, rows: MessageIndex) -> bool:
     cited = [c for c in draft.get("agent_citations") or [] if isinstance(c, dict)]
     found = False
     for evidence in draft.get("evidence") or []:
@@ -96,7 +123,7 @@ def _has_adoption_witness(draft: dict, authorization: dict, rows: dict[str, dict
                 return False
         else:
             continue
-        proposal = rows.get(ref.get("message_id"))
+        proposal = _witness(rows, ref, evidence.get("quote"))
         if (
             proposal is None
             or not assistant_precedes(proposal, authorization)
@@ -107,9 +134,9 @@ def _has_adoption_witness(draft: dict, authorization: dict, rows: dict[str, dict
     return found
 
 
-def _witness_rows(cursor: Any, episode: dict) -> dict[str, dict]:
+def _witness_rows(cursor: Any, episode: dict) -> MessageIndex:
     """Load messages and their owners for both primary and supporting quotes."""
-    episodes = [episode]
+    previous_rows = []
     previous = episode.get("previous_episode_id")
     needs_prior = any(
         d.get("origin") == "adopted"
@@ -122,27 +149,32 @@ def _witness_rows(cursor: Any, episode: dict) -> dict[str, dict]:
             or prior["conversation_key"] != episode["conversation_key"]
         ):
             raise DraftWitnessError("Decision context belongs to another Space or conversation")
-        episodes.insert(0, prior)
-    rows = {}
-    for item in episodes:
-        for message in item["messages"]:
-            rows[message["message_id"]] = {**message, "witness_episode_id": item["id"]}
-    return rows
+        previous_rows = [{**m, "witness_episode_id": previous} for m in prior["messages"]]
+    current = [{**m, "witness_episode_id": episode["id"]} for m in episode["messages"]]
+    return MessageIndex(current, previous_rows)
 
 
 def _assert_witnesses(cursor: Any, episode: dict) -> None:
     rows = _witness_rows(cursor, episode)
-    witnesses = message_witnesses(episode["messages"])
+    witnesses = message_witnesses(rows.current)
     for draft in episode["drafts"]:
         owner = draft.get("origin_task_id")
         refs = draft.get("source_refs") or []
         if not owner or not refs or draft.get("episode_id") != episode["id"]:
             raise DraftWitnessError("Draft missing its Episode and source witnesses")
+        primary = []
         for ref in refs:
-            row = rows.get(ref["message_id"])
-            if row is None or row["witness_episode_id"] != episode["id"] or row["role"] == "system":
+            # Timeline also stored the sequence on the draft before refs carried it.
+            seq = draft.get("message_seq")
+            if seq is not None:
+                if ref.get("message_seq", seq) != seq:
+                    raise DraftWitnessError("Draft and source disagree on message sequence")
+                ref = {**ref, "message_seq": seq}
+            row = _witness(rows, ref, draft["quote"], episode["id"])
+            if row is None or row["role"] == "system":
                 raise DraftWitnessError("Draft source must be a non-system message in its Episode")
-            member = witnesses.get(ref["message_id"])
+            primary.append(row)
+            member = witnesses.get(row["message_id"])
             if member is None or ((member.get("origin_task_id") or member.get("task_id")) != owner):
                 raise DraftWitnessError("Draft Task does not match its member witness")
             if not _quote_matches(row, ref, draft["quote"]):
@@ -156,13 +188,13 @@ def _assert_witnesses(cursor: Any, episode: dict) -> None:
                     )
                 for source in draft.get("supporting_sources", []):
                     context = source.get("ref") or {}
-                    earlier = rows.get(context.get("message_id"))
+                    earlier = _witness(rows, context, source.get("quote"), source["episode_id"])
                     if (
                         not earlier
                         or context not in draft.get("context_refs", [])
                         or source
                         != member_support(
-                            earlier,
+                            {**earlier, "message_id": context["message_id"]},
                             row,
                             context,
                             earlier["witness_episode_id"],
@@ -182,12 +214,11 @@ def _assert_witnesses(cursor: Any, episode: dict) -> None:
         # the committed trajectory like the member's own quote.
         for citation in draft.get("agent_citations") or []:
             ref = citation.get("ref") or {}
-            row = rows.get(ref.get("message_id"))
+            row = _witness(rows, ref, citation.get("quote"), episode["id"])
             if (
                 row is None
-                or row["witness_episode_id"] != episode["id"]
                 or row["role"] not in _AGENT_ROLES
-                or not all(assistant_precedes(row, rows[r["message_id"]]) for r in refs)
+                or not all(assistant_precedes(row, r) for r in primary)
                 or not _quote_matches(row, ref, citation.get("quote") or "")
             ):
                 raise DraftWitnessError("Agent citation must quote an Agent message in its Episode")
@@ -213,18 +244,19 @@ def _write_topics(
     unfiled = [edit for edit in edits if edit.get("topicless")]
     edits = [edit for edit in edits if not edit.get("topicless")]
     updates = [edit for edit in edits if edit["expected_version"] is not None]
+    creates = [edit for edit in edits if edit["expected_version"] is None]
+    lanes = bool(changeset.get("attachment") or unfiled)
     committed = {}
     if updates:
-        rows = load_space_topics(
-            cursor,
-            space,
-            [edit["topic"]["id"] for edit in updates],
+        # Only attached plans with a complete merge basis can use a narrow recheck.
+        # Legacy plans diff against the current rows and still need all their fields.
+        load = (
+            load_commit_topics
+            if lanes and all(e.get("basis") for e in updates)
+            else load_space_topics
         )
+        rows = load(cursor, space, [edit["topic"]["id"] for edit in updates])
         committed = {row["id"]: row for row in rows}
-    creates = [edit for edit in edits if edit["expected_version"] is None]
-    # Attached plans commit their entries by lanes, without the Topic version fence, and the
-    # summary and description S3 put in the plan.
-    lanes = bool(changeset.get("attachment") or unfiled)
     if lanes:
         for edit in updates:
             tid = edit["topic"]["id"]
@@ -289,6 +321,24 @@ def _write_topics(
     ]
     if lanes:
         failures.extend(fence_lanes(cursor, changeset, updates, change_set.updates, committed))
+    for edit, create in zip(creates, change_set.creates, strict=True):
+        _stamp_entries(create.entries, edit.get("embedding_model_id"))
+    failed = {eid for failure in failures for eid in failure["entry_ids"]}
+    for edit, update in zip(updates, change_set.updates, strict=True):
+        if update.delete_entry_ids:
+            # The storage delete removes the whole row. Unlink shared entries only
+            # after the lane fence, in the same transaction as the remaining writes.
+            cursor.execute(
+                sql.DETACH_SHARED_ENTRIES,
+                {"space": space, "topic": update.topic_id, "ids": update.delete_entry_ids},
+            )
+            detached = {row["id"] for row in cursor.fetchall()}
+            update.delete_entry_ids = [
+                eid for eid in update.delete_entry_ids if eid not in detached
+            ]
+        _stamp_entries(update.upsert_entries, edit.get("embedding_model_id"))
+        _retain_vectors(cursor, update)
+        _repair_vectors(cursor, edit, update, committed[update.topic_id], failed)
     try:
         results = write_change_set(
             cursor,
@@ -315,6 +365,7 @@ def _write_topics(
         for field in ("experiences", "decisions"):
             topic[field] = [r for r in topic.get(field, []) if r["id"] not in blocked_rows]
         create = build_create(topic, vectors=edit.get("item_embeddings"))
+        _stamp_entries(create.entries, edit.get("embedding_model_id"))
         write_unfiled_entries(cursor, space, create.entries, schema=current_schema(cursor))
     if batch := changeset.get("decision_batch"):
         # The ordinary writer ranked its Topics before the Space-wide changes.
@@ -348,6 +399,8 @@ def _write_topics(
         vector = edit.get("embedding")
         model = edit.get("embedding_model_id") if vector is not None else None
         marks = {"last_commit_key": key, "embedding_model_id": model}
+        if vector is not None:
+            marks["topic_projection_key"] = edit.get("projection_key") or ""
         if edit["expected_version"] is None:
             marks["created_by_episode_id"] = edit["episode_ids"][0]
             marks["deliverable"] = edit["topic"].get("deliverable")
@@ -378,6 +431,51 @@ def _write_topics(
     )
 
 
+def _stamp_entries(entries: list, model: str | None) -> None:
+    """Stamp actual writes after the business diff, including storage-generated IDs."""
+    for entry in entries:
+        if not entry.embedding or not model:
+            continue
+        text = (
+            experience_content(entry.extra.card)
+            if entry.entry_type == "experience"
+            else entry.content
+        )
+        key = projection_key(text, model, len(entry.embedding))
+        entry.extra = entry.extra.model_copy(update={"_projection_key": key})
+
+
+def _repair_vectors(cursor: Any, edit: dict, update: TopicUpdate, base: dict, failed: set) -> None:
+    """Backfill unchanged rows omitted from the writer, fenced by the original version."""
+    vectors = edit.get("item_embeddings")
+    model = edit.get("embedding_model_id")
+    if not vectors or not model:
+        return
+    basis = edit.get("basis") or base
+    skip = failed.union(e.id for e in update.upsert_entries)
+    repairs = []
+    for kind, field in ENTRY_FIELDS:
+        for item in basis.get(field) or []:
+            eid = item["id"]
+            if eid in skip or eid not in vectors:
+                continue
+            text = topic_item_content(kind, item)
+            vector = vectors[eid]
+            repairs.append(
+                {
+                    "id": eid,
+                    "version": item["row_version"],
+                    "content": text,
+                    "key": projection_key(text, model, len(vector_values(vector))),
+                    "vector": vector,
+                }
+            )
+    if repairs:
+        cursor.execute(sql.SET_ENTRY_VECTORS, (json_value(repairs), base["space_id"], base["id"]))
+        if cursor.rowcount != len(repairs):
+            raise VersionConflictError("Entry changed before vector repair")
+
+
 def _entry_vector_model(cursor: Any, edit: dict, base: dict) -> str | None:
     """Switch an Entry model only with its vectors, keeping the old overview model independent."""
     model = edit.get("embedding_model_id")
@@ -385,9 +483,6 @@ def _entry_vector_model(cursor: Any, edit: dict, base: dict) -> str | None:
     vectors = edit.get("item_embeddings")
     if not vectors or not model or model == previous:
         return previous
-    # Unchanged Entries have storage ids and are omitted from the writer's upserts. Their
-    # replacement vectors were computed in the same batch as new and changed Entries.
-    cursor.execute(sql.SET_ENTRY_VECTORS, (json_value(vectors), base["id"]))
     if base.get("embedding") and "topic_embedding_model_id" not in base["extra"]:
         # The root vector's model is unknown; record it so it never inherits the newly
         # selected Entry model in the search projection.
@@ -396,10 +491,10 @@ def _entry_vector_model(cursor: Any, edit: dict, base: dict) -> str | None:
 
 
 def _retain_vectors(cursor: Any, update: TopicUpdate) -> None:
-    """Reuse stored vectors for provenance-only upserts when embedding is unavailable."""
+    """Whole-row upserts must keep a matching vector even in a mixed batch."""
     targets = {}
     for entry in update.upsert_entries:
-        if entry.id and entry.embedding is None:
+        if entry.id and entry.embedding is None and entry.status == 0:
             content = (
                 experience_content(entry.extra.card)
                 if entry.entry_type == "experience"
@@ -417,6 +512,37 @@ def _retain_vectors(cursor: Any, update: TopicUpdate) -> None:
         entry, content = targets[row["id"]]
         if row["content"] == content:
             entry.embedding = vector_values(row["vector"])
+            if row["projection_key"] and hasattr(entry, "extra"):
+                entry.extra = entry.extra.model_copy(
+                    update={"_projection_key": row["projection_key"]}
+                )
+
+
+def _entry_versions(topic: dict) -> dict:
+    return {
+        row["id"]: row.get("row_version")
+        for _, field in ENTRY_FIELDS
+        for row in topic.get(field) or []
+    }
+
+
+def _check_projection_basis(edit: dict, basis: dict, base: dict, *, lanes: bool) -> None:
+    # A shared row can change through another Topic without a header version bump.
+    if not lanes and _entry_versions(base) != _entry_versions(basis):
+        raise VersionConflictError("Entry snapshot changed before commit")
+    model = edit.get("embedding_model_id")
+    if not model or not edit.get("item_embeddings"):
+        return
+    # A vector-only repair leaves the business version unchanged. Do not publish
+    # an incremental batch under a different model or silently mix two rebuilds.
+    if base.get("embedding_model_id") != basis.get("embedding_model_id"):
+        raise VersionConflictError("Entry vector model changed before commit")
+    if model != base.get("embedding_model_id") and _entry_versions(base) != _entry_versions(basis):
+        raise VersionConflictError("Entry set changed during model switch")
+    current = base.get("projection_keys") or {}
+    for eid, key in (basis.get("projection_keys") or {}).items():
+        if eid in current and current[eid] != key and eid not in edit["item_embeddings"]:
+            raise VersionConflictError("Reused projection changed before commit")
 
 
 def _update(cursor: Any, committed: dict, edit: dict, *, lanes: bool = False) -> TopicUpdate:
@@ -426,6 +552,8 @@ def _update(cursor: Any, committed: dict, edit: dict, *, lanes: bool = False) ->
         raise VersionConflictError("The target Topic no longer exists")
     if not lanes and base["version"] != edit["expected_version"]:
         raise VersionConflictError("A target Topic changed while preparing this Episode")
+    if basis := edit.get("basis"):
+        _check_projection_basis(edit, basis, base, lanes=lanes)
     # Both Add paths hold the Space lock. A changed overview must be regenerated
     # outside the transaction; unrelated entry writes do not invalidate this proposal.
     if not lanes and "metadata_basis" in edit and edit["metadata_basis"] != metadata_basis(base):
@@ -445,8 +573,6 @@ def _update(cursor: Any, committed: dict, edit: dict, *, lanes: bool = False) ->
     )
     if lanes and edit.get("overview_done"):
         update.topic_summary = update.topic_description = update.embedding = None
-    if lanes and not vectors:
-        _retain_vectors(cursor, update)
     return update
 
 
@@ -595,6 +721,11 @@ def _write_staged_updates(
             "attempts": update["attempts"],
             "moved_to": target,
         }
+        previous = (episode.get("organize_result") or {}).get("staged") or {}
+        if update["attempts"] > int(previous.get("attempts") or 0):
+            staged["last_attempt_at"] = now.isoformat()
+        elif previous.get("last_attempt_at"):
+            staged["last_attempt_at"] = previous["last_attempt_at"]
         # A moved Episode stays staged until the carrier's S4 commits its entries and writes
         # the receipt; only then does its Topic become part of the Episode.
         end = AddOutcome.STAGED if update["status"] in ("active", "moved") else AddOutcome.SKIPPED

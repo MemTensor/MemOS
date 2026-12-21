@@ -81,6 +81,7 @@ kind is timeline (verifiable progress). Include kind, message_id, content and qu
 _PROMPT = (
     """[system]
 Extract accurate, verifiable project memory drafts only from the current Episode window.
+Quote the actual outcome verbatim from a single source field. Preserve values, units, paths and identifiers.
 Return one JSON object containing a drafts array.
 Content limit for timeline is {timeline_limit} units (one Chinese character or English word each).
 Shorten longer entries while preserving the object, action and necessary scope.

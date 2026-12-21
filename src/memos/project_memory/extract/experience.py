@@ -90,7 +90,7 @@ card 仅使用以下 9 个字段，字段名固定。不要输出由系统维护
   只写确实影响结果的版本、环境、配置或前提。若两次结果不同，只在原文支持时写明各自成立的条件；不能确定差异原因时保留已知范围。仅条件不同不改变卡片身份；没有可核实条件就写 null。
   区分必要条件、可选条件和默认行为。某项要求只在特定条件下生效时，保留这一限制。
 - failed_attempt（可选，字符串或 null）：记录实际尝试和观察到的失败表现。保留当时的条件，即使后续已纠正也要记录。没有失败尝试就写 null。
-- why（可选，字符串或 null）：简要解释为什么采用或避开某个做法，只归纳原文明确说明的原因或取舍。先核对 quote。若原因在引文之外，核对同一消息的原文，或用 context 引用更早的相关消息。
+- why（可选，字符串或 null）：简要解释为什么采用或避开某个做法，逐字引用原文明确说明的原因或取舍，缺少原文时填 null。先核对 quote。若原因在引文之外，核对同一消息的原文，或用 context 引用更早的相关消息。
   不得从先后顺序、失败现象或一次成功倒推原因。若没有依据，或只会重复 problem、failed_attempt，填 null。
 - apply_steps（必填）：可复用的做法，用「1. …\n2. …」编号，一步一句，最多 8 步；
   对项目知识，写清下次从哪里入手、能确认什么、据此如何操作或判断。保留有复用价值的仓库相对路径和标识符。一步足够时只写一步，不重演探索过程。
@@ -149,6 +149,7 @@ card 仅使用以下 9 个字段，字段名固定。不要输出由系统维护
 
 
 _PROMPT_EN = r"""[system]
+Only return supported, reusable practices, project knowledge or lessons from failure. Exclude speculation and generic advice. Preserve concrete but unverified candidates. Keep exact paths and values. Copy why from an explicit cause in the source or cited context, otherwise use null. Quote validation from one actual result or member confirmation, never a command or experience note.
 You extract accurate, verifiable project memory drafts from real conversations.
 Extract experience drafts worth retaining long term from the episode in this window.
 ## Requirements for every experience
@@ -243,7 +244,7 @@ Use only the nine fixed field names below. Omit system-managed fields such as co
   Include only factors that affect the result. If two outcomes differ, specify their respective conditions only when supported. If the cause of the difference is unclear, preserve the known scope. Different conditions alone do not change card identity. Use null without verifiable conditions.
   Distinguish requirements, options and defaults. Preserve restrictions on when a requirement applies.
 - failed_attempt (optional string or null): record actual attempts, their conditions and observed failures, even if corrected later. Use null if none failed.
-- why (optional string or null): briefly explain why to use or avoid a method. Summarize only explicitly stated causes or trade-offs. Check quote first. For a reason outside it, check the same message or cite a relevant earlier message in context.
+- why (optional string or null): briefly explain why to use or avoid a method. Quote an explicit cause or trade-off verbatim, or use null. Check quote first. For a reason outside it, check the same message or cite a relevant earlier message in context.
   Never deduce a cause from sequence, symptoms or a single success. Use null if unsupported or redundant with problem or failed_attempt.
 - apply_steps (required): the reusable method, numbered "1. …\n2. …", one sentence per step, at most 8 steps.
   For project knowledge, state where to start next time, what can be established there and how to act or decide accordingly. Keep reusable repository-relative paths and identifiers. Use one step if sufficient and omit the exploration history.

@@ -18,7 +18,8 @@ add_store = test_add_store.add_store
 def _jobs(store):
     with store.transaction(readonly=True) as cursor:
         cursor.execute(
-            """SELECT j.episode_id, j.stage, e.previous_episode_id, j.close_due_time
+            """SELECT j.episode_id, j.stage, e.previous_episode_id, j.close_due_time,
+                      j.previous_episode_id AS job_previous
                FROM add_jobs j JOIN episodes e ON e.id = j.episode_id
                ORDER BY e.message_seq_start, j.space_id"""
         )
@@ -92,7 +93,7 @@ def test_multispace_acceptance_dedup_status_and_reopen(add_store, project_db):
         "task-a", "replay"]  # fmt: skip
     assert (reopened["message_seq_start"], reopened["previous"]["message_seq_end"]) == (3, 2)
     (job,) = [row for row in _jobs(add_store) if row["episode_id"] == episode_id]
-    assert job["previous_episode_id"] == reopened["previous"]["id"]
+    assert job["job_previous"] == job["previous_episode_id"] == reopened["previous"]["id"]
 
 
 def test_status_counts_stored_messages_not_sequence_holes(add_store, project_db):
@@ -157,6 +158,7 @@ def test_acceptance_writes_the_queue_layout_without_a_model(add_store, project_d
     assert accept.accept(first).closed_episode_ids == []
     (job,) = _jobs(add_store)
     assert (job["stage"], job["previous_episode_id"]) == (0, None)
+    assert job["job_previous"] is None
     assert job["close_due_time"] is not None
     (closed,) = accept.accept(_request("t2", "m2", spaces=["bare"])).closed_episode_ids
     (job,) = _jobs(add_store)
@@ -419,8 +421,8 @@ def test_keeps_system_source_without_turn_or_anchor_authority(add_store):
     # A system message stores no row and opens no turn, but takes a message_seq.
     assert [row["role"] for row in episode["messages"]] == ["user"]
     assert [row["message_seq"] for row in episode["messages"]] == [2]
-    assert [row["turn_id"] for row in episode["messages"]] == ["message-a"]
-    assert episode["turns"][0]["turn_id"] == "message-a"
+    assert [row["message_id"] for row in episode["messages"]] == ["message-a"]
+    assert episode["messages"][0]["turn_id"] == episode["turns"][0]["turn_id"] == "turn:1"
     assert "role_id" not in episode["messages"][0]
     # Anchors come from extraction, which never reads the system context.
     writer = SimpleNamespace(write=lambda *_args: {"episode_summary": "", "drafts": []})

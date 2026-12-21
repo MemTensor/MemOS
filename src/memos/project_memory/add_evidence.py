@@ -17,6 +17,7 @@ import re
 
 from typing import Any
 
+from .tool_observations import operation_paths, operation_status, paired_results
 from .types import stable_uuid, time_key
 
 
@@ -534,6 +535,7 @@ def anchor_path(text: str, start: int, value: str, *, urls: list[tuple[int, int]
 def collect_anchors(messages: list[dict], bindings: list[dict] | None = None) -> list[dict]:
     """Record observations with exact source pointers and trusted explicit bindings."""
     observations: list[dict] = []
+    results = paired_results(messages)
     refs = _observed_refs(messages)
     for position, row in enumerate(messages):
         found = len(observations)
@@ -579,13 +581,19 @@ def collect_anchors(messages: list[dict], bindings: list[dict] | None = None) ->
             pointer = f"/tool_calls/{index}/function/arguments"
             parsed = _arguments(arguments)
             hints = {"line_hint": _line_hint(parsed), "snippet_sha256": _snippet_sha256(parsed)}
+            reply = results.get((position, index))
+            status = operation_status(reply)
+            hints["operation_status"] = status
+            if reply:
+                hints["result_message_id"] = reply["message_id"]
             arg_urls = _spans(_URL, arguments)
+            action = _tool_action(name) if status == "success" else "mention"
             for match in _TOOL_PATH.finditer(arguments):
                 path = anchor_path(arguments, match.start(1), match[1], urls=arg_urls)
                 if path is None:
                     continue
                 kind = "test" if path.startswith(("test/", "tests/")) else "file"
-                observation = _observation(row, pointer, match, 1, kind, _tool_action(name))
+                observation = _observation(row, pointer, match, 1, kind, action)
                 observation["path"] = path
                 observations.append({**observation, **hints})
             # A path a shell command names is observed evidence too (git diff -- src/cache.py).
@@ -595,16 +603,35 @@ def collect_anchors(messages: list[dict], bindings: list[dict] | None = None) ->
                 if key in _COMMAND_ARGS and isinstance(value, str)
             ]
             seen = {match[1] for match in _TOOL_PATH.finditer(arguments)}
+            for value, intent in operation_paths(name, parsed).items():
+                if not value or value in seen:
+                    continue
+                match = re.search(re.escape(value), arguments)
+                if match is None:
+                    continue
+                path = anchor_path(arguments, match.start(), value, urls=arg_urls)
+                if not path:
+                    continue
+                seen.add(value)
+                kind = "test" if path.startswith(("test/", "tests/")) else "file"
+                observation = _observation(
+                    row, pointer, match, 0, kind, intent if status == "success" else "mention"
+                )
+                observations.append({**observation, **hints})
             for match in _FILE.finditer(arguments):
                 text = match[0]
-                if text in seen or not any(text in command for command in commands):
+                if (
+                    text in seen
+                    or any(path.endswith(("/" + text, " " + text)) for path in seen)
+                    or not any(text in command for command in commands)
+                ):
                     continue
                 seen.add(text)
                 path = anchor_path(arguments, match.start(), text, urls=arg_urls)
                 if path is None:
                     continue
                 kind = "test" if path.startswith(("test/", "tests/")) else "file"
-                observation = _observation(row, pointer, match, 0, kind, _tool_action(name))
+                observation = _observation(row, pointer, match, 0, kind, action)
                 observation["path"] = path
                 observations.append({**observation, **hints})
         for observation in observations[found:]:
@@ -653,10 +680,13 @@ def strong_anchor_keys(anchors: list[dict]) -> set[str]:
             [
                 anchor
                 for anchor in anchors
-                if anchor.get("strength") == "strong"
-                or anchor.get("change_kind")
-                in ("viewed", "created", "modified", "renamed", "deleted", "moved")
-                or (anchor.get("status") == "resolved" and anchor.get("trust") == "verified")
+                if anchor.get("operation_status") not in ("unknown", "failed")
+                and (
+                    anchor.get("strength") == "strong"
+                    or anchor.get("change_kind")
+                    in ("viewed", "created", "modified", "renamed", "deleted", "moved")
+                    or (anchor.get("status") == "resolved" and anchor.get("trust") == "verified")
+                )
             ]
         )
     )
