@@ -704,6 +704,10 @@ def add_topics(where: str) -> str:
 CURRENT_SCHEMA = "SELECT current_schema()"
 
 
+def _progress_statement(row: str) -> str:
+    return f"rtrim(regexp_replace({row}.content, '[[:space:]]+', '', 'g'), '。.!！')"
+
+
 def _visible_progress(schema: str, alias: str = "e") -> str:
     """Exclude legacy Decision mirrors before counting, ranking or loading Topic facts.
 
@@ -711,9 +715,6 @@ def _visible_progress(schema: str, alias: str = "e") -> str:
     retaining the old text fallback when neither row has source coordinates.
     """
     table = f"{schema}.project_entries" if schema else "project_entries"
-
-    def statement(row: str) -> str:
-        return f"rtrim(regexp_replace({row}.content, '[[:space:]]+', '', 'g'), '。.!！')"
 
     # Keep NOT EXISTS outside the OR so Postgres can use a hash anti-join on
     # (space, statement) instead of rescanning the Topic for each Timeline row.
@@ -731,19 +732,63 @@ def _visible_progress(schema: str, alias: str = "e") -> str:
                   AND NULLIF(prior.extra->>'episode_id', '') = {alias}.extra->>'episode_id'
                   AND (prior.extra->'source_refs') IS NOT DISTINCT FROM ({alias}.extra->'source_refs')
                   AND (prior.chat_time, prior.id) < ({alias}.chat_time, {alias}.id)))
-              AND {statement("prior")} = {statement(alias)}
+              AND {_progress_statement("prior")} = {_progress_statement(alias)}
         )"""
+
+
+# Add reads only filed rows. An entry shared with a non-selected Topic may be
+# covered there too, so include those peers before filtering individual entry IDs.
+# A duplicate in ANY membership hides the row in every membership.
+_ADD_SELECTED = """SELECT e.* FROM project_entries e
+    WHERE e.topic_ids && %s AND e.parent_decision_id IS NULL
+      AND (e.status = %s OR (e.entry_type = 'experience' AND e.status = %s))
+      AND (e.entry_type <> 'timeline' OR NULLIF(e.extra->>'derived_from', '') IS NULL)"""
+
+
+def _add_visibility(selected: str, *, whole_space: bool = False) -> str:
+    peers = (
+        ""
+        if whole_space
+        else """
+        UNION ALL
+        SELECT id, space_id, topic_ids, entry_type, content, chat_time, extra
+        FROM project_entries
+        WHERE status=0 AND (entry_type='decision' OR
+            (entry_type='timeline' AND NULLIF(extra->>'derived_from','') IS NULL))
+          AND topic_ids && ARRAY(SELECT DISTINCT unnest(topic_ids) FROM selected
+                                 WHERE cardinality(topic_ids)>1 AND entry_type='timeline')
+          AND id NOT IN (SELECT id FROM selected)"""
+    )
+    # Preserve the original (chat_time, id) tie-break and JSONB source identity.
+    # dense_rank also tolerates a repeated membership in a legacy topic_ids array.
+    return f"""WITH selected AS MATERIALIZED ({selected}), peers AS (
+        SELECT id, space_id, topic_ids, entry_type, content, chat_time, extra
+        FROM selected WHERE entry_type IN ('timeline','decision'){peers}
+    ), progress AS (
+        SELECT id, space_id, unnest(topic_ids) AS member, entry_type, chat_time,
+            {_progress_statement("p")} AS statement, extra->>'episode_id' AS episode,
+            extra->'source_refs' AS refs FROM peers p
+    ), ranked AS (
+        SELECT id, entry_type, episode,
+            bool_or(entry_type='decision') OVER (
+                PARTITION BY space_id, member, statement) AS mirror,
+            dense_rank() OVER (
+                PARTITION BY space_id, member, statement, episode, refs
+                ORDER BY chat_time, id) AS occurrence
+        FROM progress
+    ), hidden AS (
+        SELECT id FROM ranked WHERE entry_type='timeline'
+          AND (mirror OR (NULLIF(episode,'') IS NOT NULL AND occurrence>1))
+    )"""
 
 
 def add_entries(restrict_ids: bool) -> str:
     entry_filter = "AND e.id = ANY(%s)" if restrict_ids else ""
-    return f"""SELECT {_ENTRY_COLS},
+    return f"""{_add_visibility(_ADD_SELECTED)}
+    SELECT {_ENTRY_COLS},
         CASE WHEN e.extra ? '_projection_key' AND (e.embedding <#> e.embedding) < 0
              THEN e.extra->>'_projection_key' END AS projection_key
-    FROM project_entries e
-    WHERE e.topic_ids && %s AND e.parent_decision_id IS NULL
-      AND (e.status = %s OR (e.entry_type = 'experience' AND e.status = %s))
-      AND {_visible_progress("")}
+    FROM selected e WHERE e.id NOT IN (SELECT id FROM hidden)
     {entry_filter} ORDER BY {CHRONOLOGICAL_ORDER} COLLATE "C" """
 
 
