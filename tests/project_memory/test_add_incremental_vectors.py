@@ -199,3 +199,38 @@ def test_removing_one_topic_preserves_other_searchable_memberships(store):
     assert result == {basis["id"]: ["progress remove"], "other": ["history 0"]}
     assert _rows(store)["history 0"]["vector"] == "[1,0,0]"
     assert "history 1" not in _rows(store)
+
+
+def _attached(store, basis):
+    from memos.project_memory.add_attachment import refresh_topic_plan
+    from memos.project_memory.add_extraction import jsonable
+    from memos.project_memory.add_merge import prepare_merge
+    from tests.project_memory.test_add_attachment import attach, make_plan
+
+    plan = make_plan(store, "attached")
+    plan["assignments"][0]["topic"] = jsonable(basis)
+    attached = attach(store, plan, "attached")
+    with store.transaction() as cur:
+        cur.execute("UPDATE add_jobs SET stage=4 WHERE episode_id='attached'")
+    return prepare_merge(None, refresh_topic_plan(store, attached))
+
+
+@pytest.mark.parametrize("race", [False, True])
+def test_attached_append_rechecks_reused_model_at_commit(store, race):
+    basis = _seed(store, 3)
+    change = _attached(store, basis)
+    embed = _backend()
+    edit = index_changeset(change, embed, 3, model_id="model")
+    embed.assert_called_once_with(["池大小设为 16"])
+    if race:
+        with store.transaction() as cur:
+            cur.execute("""UPDATE topics SET extra=extra || '{"embedding_model_id":"other"}'""")
+            cur.execute("""UPDATE project_entries SET embedding='[0,1,0]',
+                           extra=extra || '{"_projection_key":"different"}'""")
+        with pytest.raises(VersionConflictError):
+            db.commit(store, "attached", edit)
+        assert _rows(store)["history 0"]["vector"] == "[0,1,0]"
+        assert "池大小设为 16" not in _rows(store)
+    else:
+        db.commit(store, "attached", edit)
+        assert _rows(store)["池大小设为 16"]["vector"] == "[1,0,0]"

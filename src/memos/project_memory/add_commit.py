@@ -610,6 +610,33 @@ def _retain_vectors(cursor: Any, update: TopicUpdate) -> None:
                 )
 
 
+def _entry_versions(topic: dict) -> dict:
+    return {
+        row["id"]: row.get("row_version")
+        for _, field in ENTRY_FIELDS
+        for row in topic.get(field) or []
+    }
+
+
+def _check_projection_basis(edit: dict, basis: dict, base: dict, *, lanes: bool) -> None:
+    # A shared row can change through another Topic without a header version bump.
+    if not lanes and _entry_versions(base) != _entry_versions(basis):
+        raise VersionConflictError("Entry snapshot changed before commit")
+    model = edit.get("embedding_model_id")
+    if not model or not edit.get("item_embeddings"):
+        return
+    # A vector-only repair leaves the business version unchanged. Do not publish
+    # an incremental batch under a different model or silently mix two rebuilds.
+    if base.get("embedding_model_id") != basis.get("embedding_model_id"):
+        raise VersionConflictError("Entry vector model changed before commit")
+    if model != base.get("embedding_model_id") and _entry_versions(base) != _entry_versions(basis):
+        raise VersionConflictError("Entry set changed during model switch")
+    current = base.get("projection_keys") or {}
+    for eid, key in (basis.get("projection_keys") or {}).items():
+        if eid in current and current[eid] != key and eid not in edit["item_embeddings"]:
+            raise VersionConflictError("Reused projection changed before commit")
+
+
 def _update(cursor: Any, committed: dict, edit: dict, *, lanes: bool = False) -> TopicUpdate:
     proposed = edit["topic"]
     base = committed.get(proposed["id"])
@@ -617,18 +644,8 @@ def _update(cursor: Any, committed: dict, edit: dict, *, lanes: bool = False) ->
         raise VersionConflictError("The target Topic no longer exists")
     if not lanes and base["version"] != edit["expected_version"]:
         raise VersionConflictError("A target Topic changed while preparing this Episode")
-    if not lanes and (basis := edit.get("basis")):
-        # A shared entry can change via a different Topic without bumping this
-        # Topic's version. Never diff a stale proposal against that newer row.
-        def versions(topic: dict) -> dict:
-            return {
-                row["id"]: row.get("row_version")
-                for _, field in ENTRY_FIELDS
-                for row in topic.get(field) or []
-            }
-
-        if versions(base) != versions(basis):
-            raise VersionConflictError("Entry snapshot changed before commit")
+    if basis := edit.get("basis"):
+        _check_projection_basis(edit, basis, base, lanes=lanes)
     # Both Add paths hold the Space lock. A changed overview must be regenerated
     # outside the transaction; unrelated entry writes do not invalidate this proposal.
     if not lanes and "metadata_basis" in edit and edit["metadata_basis"] != metadata_basis(base):
