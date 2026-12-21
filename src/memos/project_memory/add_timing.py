@@ -99,6 +99,9 @@ class EpisodeClock:
             expired = aware_time(timing.get("lease_expired_at"))
             if expired is not None:
                 # The old worker never reported an end. Its work is unknown.
+                for lost in list(self.running):
+                    if lost != token:
+                        self.spans.append((self.running.pop(lost), expired, "unknown_ms"))
                 start = expired
             elif not self.release:
                 # Split-off Episodes start at S2, possibly well after the original close.

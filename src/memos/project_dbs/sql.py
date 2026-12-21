@@ -1110,7 +1110,8 @@ def task_episodes(
         params.extend([task_id, user_id])
     return (
         f"""SELECT j.episode_id AS id, j.space_id, j.stage, j.topic_ids, j.drafts, j.task_ids,
-           j.update_time AS updated_at, e.create_time AS opened_at, statement_timestamp() AS observed_at,
+           j.update_time AS updated_at, e.create_time AS opened_at,
+           statement_timestamp() AS observed_at, j.stage_events,
            j.organize_result->'close'->>'reason' AS close_reason,
            (j.organize_result->'close'->>'at')::timestamptz AS closed_at,
            (j.organize_result->'task_owners'->%s->>'accepted_at')::timestamptz
@@ -1122,15 +1123,6 @@ def task_episodes(
     ORDER BY e.create_time, j.episode_id""",
         [task_id, *params],
     )
-
-
-TASK_EVENTS = """SELECT j.episode_id, events.value->>'event' AS event,
-       (events.value->>'at')::timestamptz AS at, events.value->>'stage' AS stage,
-       (events.value->>'attempt')::int AS attempt, events.value->'detail' AS detail
-FROM add_jobs j
-CROSS JOIN LATERAL jsonb_array_elements(j.stage_events) WITH ORDINALITY AS events
-WHERE j.episode_id = ANY(%s::text[])
-ORDER BY j.episode_id, at, events.ordinality"""
 
 
 # ---------- Entry recall for merging ----------
