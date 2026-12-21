@@ -12,6 +12,7 @@ from memos.project_dbs.message_rows import ROW_COLUMNS, rebuild_messages
 from memos.project_memory.add_acceptance import AddAcceptance
 from memos.project_memory.add_queue.steps import SegmentStep, StepContext
 from memos.project_memory.add_turns import turn_skeleton
+from memos.project_memory.extract.reading import reading_turns
 from memos.project_memory.judge import Answer, ModelError
 from tests.project_memory import test_add_store
 from tests.project_memory.helpers import drain, model_hub
@@ -105,6 +106,31 @@ def _turns(store):
     return turns
 
 
+def test_reused_message_ids_keep_separate_turns(add_store, project_db, space):
+    acceptance = AddAcceptance(add_store, db=project_db)
+    _accept(acceptance, "first", "Export", tag="same")
+    _accept(acceptance, "second", "Login migration", tag="same")
+    (eid,) = acceptance.close_open(space)
+    episode = add_store.load_episode(eid)
+    assert [t["task_id"] for t in episode["turns"]] == ["first", "second"]
+    assert [len(t) for t in reading_turns(episode["messages"])] == [2, 2]
+    metrics = acceptance.status("first", "user-first")["memory_views"]["project"]["metrics"]
+    assert metrics["episodes"][0]["share"] == round(15 / (15 + 33), 6)
+
+
+def test_split_moves_only_the_matching_turn_when_message_ids_repeat(add_store, project_db, space):
+    acceptance = AddAcceptance(add_store, db=project_db)
+    _accept(acceptance, "first", "Export", tag="same")
+    _accept(acceptance, "second", "Login migration", tag="same")
+    acceptance.close_open(space)
+    step = SegmentStep(project_db, StepContext(add_store, _judge({"t1"}), embedder=_embedder))
+    assert drain(project_db, [step]) == 1
+    assert [
+        [e["detail"]["task_id"] for e in job["stage_events"] if e["event"] == "turn"]
+        for job in _jobs(add_store)
+    ] == [["first"], ["second"]]
+
+
 def test_each_user_message_opens_a_turn_and_a_switch_splits(add_store, project_db, space):
     calls = []
     acceptance = AddAcceptance(add_store, db=project_db)
@@ -159,8 +185,9 @@ def test_each_user_message_opens_a_turn_and_a_switch_splits(add_store, project_d
     by_episode = {}
     for row in events:
         by_episode.setdefault(row["episode_id"], []).append(row)
-    assert [r["detail"]["turn_id"] for r in by_episode[second["episode_id"]]
-            if r["event"] == "turn"] == ["t2:0", "t3:0"]  # fmt: skip
+    assert [(r["detail"]["turn_id"], r["detail"]["message_id"])
+            for r in by_episode[second["episode_id"]] if r["event"] == "turn"
+            ] == [("turn:3", "t2:0"), ("turn:4", "t3:0")]  # fmt: skip
     assert [r["event"] for r in by_episode[episode_id] if r["event"] != "turn"] == [
         "opened", "closed", "claimed", "stage_done"
     ]  # fmt: skip

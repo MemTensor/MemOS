@@ -40,7 +40,7 @@ from .add_ingestion import AddRequestError as AddRequestError
 from .add_ingestion import normalize_turns, turn_source
 from .add_metrics import task_metrics
 from .add_rows import message_rows, produces_rows
-from .add_store import json_value, record_event, stage_name
+from .add_store import json_value, record_event, stage_name, turn_id
 
 
 if TYPE_CHECKING:
@@ -447,7 +447,8 @@ class AddAcceptance:
             stage=stage_name(OPEN),
             detail={
                 "task_id": ctx.task_id,
-                "turn_id": turn.source["message_id"],
+                "turn_id": turn_id(turn.turn_seq),
+                "message_id": turn.source["message_id"],
                 "chars": turn.chars,
             },
         )

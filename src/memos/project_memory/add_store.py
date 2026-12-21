@@ -39,7 +39,6 @@ transient hand-off of the current stage (e.g. the Formation plan of a quiet Spac
 from __future__ import annotations
 
 from contextlib import contextmanager
-from itertools import pairwise
 from typing import TYPE_CHECKING, Any
 
 from memos.project_dbs import sql
@@ -170,40 +169,32 @@ def task_at(task_ranges: dict[str, list[int]], seq: int) -> str | None:
     return None
 
 
-def turn_starts(messages: list[dict[str, Any]]) -> list[int]:
-    """Start a new turn where messages.turn_seq changes."""
-    return [
-        index
-        for index, message in enumerate(messages)
-        if index == 0 or message["turn_seq"] != messages[index - 1]["turn_seq"]
-    ]
+def turn_id(turn_seq: int) -> str:
+    """Conversation-local Turn identity, independent of client message IDs."""
+    return f"turn:{turn_seq}"
 
 
 def annotate_messages(episode: dict[str, Any], messages: list[dict[str, Any]]) -> list[dict]:
     """Messages in message_seq order with their Turn, owning Task and the Task's caller."""
     out = [dict(message) for message in messages]
-    bounds = [*turn_starts(out), len(out)]
     ranges = episode.get("task_ranges") or {}
     owners = episode.get("task_owners") or {}
     tasks = episode.get("task_ids") or []
     sole_task = tasks[0] if len(tasks) == 1 else None
-    for begin, end in pairwise(bounds):
-        group = out[begin:end]
-        source = group[0]
-        for message in group:
-            task = task_at(ranges, message["message_seq"]) or message.get("task_id") or sole_task
-            owner = owners.get(task) or {}
-            caller = owner.get("user_id") or (
-                episode.get("user_id") if sole_task and task == sole_task else None
-            )
-            message.update(
-                turn_id=source["message_id"],
-                origin_task_id=task,
-                origin_user_id=caller,
-                submitter_ids=owner.get("member_ids") or as_list(caller),
-                accepted_at=message["accept_time"],
-                conversation_id=conversation_id_of(message["conversation_key"]),
-            )
+    for message in out:
+        task = task_at(ranges, message["message_seq"]) or message.get("task_id") or sole_task
+        owner = owners.get(task) or {}
+        caller = owner.get("user_id") or (
+            episode.get("user_id") if sole_task and task == sole_task else None
+        )
+        message.update(
+            turn_id=turn_id(message["turn_seq"]),
+            origin_task_id=task,
+            origin_user_id=caller,
+            submitter_ids=owner.get("member_ids") or as_list(caller),
+            accepted_at=message["accept_time"],
+            conversation_id=conversation_id_of(message["conversation_key"]),
+        )
     return out
 
 
@@ -225,8 +216,6 @@ def episode_turns(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
             }
         turn["message_count"] += 1
         turn["seq_end"] = message["message_seq"]
-        if message["message_id"] == message["turn_id"]:
-            turn.update(task_id=message["origin_task_id"], chat_time=message["chat_time"])
     return list(turns.values())
 
 
