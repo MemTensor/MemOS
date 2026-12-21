@@ -1,7 +1,7 @@
 """decision 抽取：提示词与输出字段。
 
 原版使用这里的 `RULE` 和 `FIELDS`。按空间维护状态时使用 `decision_prompts.EXTRACT`。
-抽好后的准入（个人偏好、提问/征询）在 `extract/gates.py`，由 Jev 统一判断。
+抽取时一并排除个人偏好和提问，生成后由代码核对引文和来源。
 """
 
 from __future__ import annotations

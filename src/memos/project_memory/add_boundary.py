@@ -5,15 +5,15 @@ Two decisions live here:
 - **Closure** (`CloseRules`). Acceptance (M01) stores the messages; every reason an Episode
   closes comes from M02: idle or maximum wait, Turn count, input volume and a Turn that does not
   continue the range.
-- **A work switch** (`judge_switch`). S1 (segment) asks one yes/no question per Turn of a closed
+- **A work switch** (`judge_segment`). S1 (segment) asks one yes/no question per Turn of a closed
   Episode (one Add request is one Turn), comparing it with the Turn before it. A switch splits
   the Episode before that Turn, so an Episode never holds two pieces of work.
 
 S1 asks one further question, `continues`: does the Episode's first Turn continue the previous
 Episode's work? It compares with the previous Episode's summary when that is extracted, else
 with its last Turn. `unsure` never splits and counts as continuing, so doubt keeps the
-conservative default. Answers are a few tokens without free-text reasons, so a cheaper judge
-model or a Jev backend can serve them.
+conservative default. Both questions share a single Jev request. Without Jev the same
+default applies and no model is called.
 """
 
 from __future__ import annotations
