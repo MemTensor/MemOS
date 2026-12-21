@@ -1,6 +1,8 @@
+import { createHmac, timingSafeEqual } from 'node:crypto';
 import { setImmediate as yieldToIO } from 'node:timers/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { realpathSync } from 'node:fs';
+import { Worker } from 'node:worker_threads';
 import { qwenworkRecords } from '../adapters/qwenwork-cn/capture.ts';
 import { isoTime, object } from '../adapters/_shared/transcript.ts';
 import { ClaudeCapture } from '../adapters/claude-code/capture.ts';
@@ -11,22 +13,27 @@ import { PrimeCapture } from '../adapters/prime-agent/capture.ts';
 import { workbuddyConfigDir } from '../adapters/workbuddy/paths.ts';
 import { profile as workbuddyProfile } from '../adapters/workbuddy/profile.ts';
 import { readSessionTitles } from '../adapters/session-titles.ts';
-import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { Configuration, connectionError, connectionIdentity } from '../config/config.ts';
+import { trimTarget, trimThreshold } from '../storage/capture-capacity.ts';
 import { Store, type Session } from '../storage/store.ts';
-import { CloudClient, type CloudContext } from '../cloud/client.ts';
+import { CloudClient, uploadLimitError, type CloudContext } from '../cloud/client.ts';
 import { PersonalCloud } from '../cloud/personal.ts';
+import { failure, ReadFailure, isCloudStatus, operationFailure, type CloudStatus, type ErrorDetail } from '../cloud/errors.ts';
+import { bindingSnapshot } from './memory-access.ts';
 import { contextScope, personalMemory } from './personal.ts';
+import { deliverRecall, pruneRecallFiles, recallText } from '../recall/delivery.ts';
 import { topicContent, overviewText } from '../recall/format.ts';
 import type { AgentEvent, EventResult, RetrievalStatus } from '../adapters/types.ts';
 import { CodexCapture, type CodexCaptureOptions } from './codex-capture.ts';
-import { CodexShellCalls } from './codex-shell-calls.ts';
+import { ShellCalls, mcpCallSignature } from './shell-calls.ts';
 import { AutomaticHistory } from './automatic-history.ts';
+import { SpaceAccess } from './space-access.ts';
 import { AutomaticSpace } from './automatic-space.ts';
 import { addMemory } from './add.ts';
 export type { AddResult } from './add.ts';
 import { HistoryService } from './history.ts';
-import { Deliveries, retryDelay } from '../storage/deliveries.ts';
+import { Deliveries, retryDelay, type UploadTarget } from '../storage/deliveries.ts';
 import { migrateUserId } from '../storage/user-id-migration.ts';
 import { discoverProjects, type Project } from '../adapters/projects.ts';
 import { adapterInstalled, installAdapter, listInstalledAgents, uninstallAdapter } from '../adapters/installer.ts';
@@ -34,15 +41,16 @@ import { profiles } from '../adapters/registry.ts';
 import { codexAuthorization } from '../adapters/codex-cli/authorization.ts';
 import type { CreationContext, CreationIdentity } from '../storage/create-contexts.ts';
 import { throwIfExpired, withDeadline, type RequestBudget } from '../adapters/_shared/deadline.ts';
-export type SearchStatus = RetrievalStatus;
+export type SearchStatus = RetrievalStatus | CloudStatus | 'NOT_BOUND';
 export interface SearchResult {
     ok: boolean;
     status: SearchStatus;
     data: { content: string } | null;
-    error: {
-        message: string;
-    } | null;
+    error: ErrorDetail | null;
 }
+const unknownSpaceCreation = 'Space creation is unconfirmed. Check your account for duplicates. You can retry or bind an existing Space.';
+const creatingSpace = 'Space creation is in progress. Try again shortly.';
+
 export interface CreateResult {
     ok: boolean;
     status: 'CREATED' | 'INVALID_INPUT' | 'CONTEXT_MISSING' | 'UNAVAILABLE' | 'CREATE_UNCERTAIN' | 'BINDING_FAILED';
@@ -58,7 +66,7 @@ export interface BindResult {
 export interface SpacesResult {
     ok: boolean;
     status: 'FOUND' | 'EMPTY' | 'INVALID_INPUT' | 'CONTEXT_MISSING' | 'UNAVAILABLE';
-    data: { agentType: string; root: string; spaces: { spaceId: string; name: string }[] } | null;
+    data: { agentType: string; root: string; spaces: { spaceId: string; name: string }[]; notice?: string } | null;
     error: { message: string } | null;
 }
 export interface UnbindResult {
@@ -73,6 +81,7 @@ interface TurnRetrieval {
     scope: string;
     pending?: Promise<void>;
     result?: NonNullable<EventResult['retrieval']>;
+    recallFile?: string;
 }
 export class PluginService {
     store: Store;
@@ -83,22 +92,29 @@ export class PluginService {
     private capturing: Promise<void> | null = null;
     private lastStorageStatus: ReturnType<Store['captureCapacity']>['status'] = 'ok';
     private uploading: Promise<void> | null = null;
-    private sendingTo?: {scopeId:string; spaceId:string};
+    private sendingTo?: UploadTarget;
+    private uploadThrottle?: { until: number; failures: number };
     private timer?: NodeJS.Timeout;
     private pruning?: Promise<void>;
     private captureTimer?: NodeJS.Timeout;
+    private nextTitleRefresh = 0;
     private fallbackTimer?: NodeJS.Timeout;
     private scheduledAt = Infinity;
     private background = false;
     private rerun = false;
     private stopping: Promise<void> | null = null;
     private overviewLoads = new Map<string, Promise<void>>();
+    private readonly recallDirectory: string;
     private turnRetrievals = new Map<string, TurnRetrieval>();
     private retrievalWork = new Set<Promise<void>>();
     private retrievalConnectionRevision = 0;
     private closed = false;
+    private viewerReader?: Worker;
+    private sessionRead?: Promise<ReturnType<Store['orderedSessions']>>;
     readonly codex: CodexCapture;
-    readonly codexShell = new CodexShellCalls(input => this.bindContext(input));
+    readonly keyedMcpCalls = new ShellCalls(input => this.bindMcpContext(input), mcpCallSignature);
+    readonly grokMcpCalls = new ShellCalls(input => this.bindMcpContext(input), mcpCallSignature);
+    readonly shellCalls = new ShellCalls(input => this.bindContext(input));
     readonly claude: ClaudeCapture;
     readonly cursor: CursorCapture;
     readonly copilot: CopilotCapture;
@@ -106,19 +122,20 @@ export class PluginService {
     readonly doubao: DoubaoRuntime;
     readonly history: HistoryService;
     readonly deliveries: Deliveries;
+    readonly spaceAccess: SpaceAccess;
     private readonly automatic: AutomaticHistory;
     private readonly automaticSpace: AutomaticSpace;
     private preparing: Promise<void> | null = null;
     private liveQueued = true;
-    private historyUploads = new Map<string, { steps: AsyncGenerator<string | number>; error?: string; batchId?: string; waitingBytes?: number }>();
     private projectCache = new Map<string, Project[]>();
     private projectLoads = new Map<string, Promise<Project[]>>();
     private home?: string;
     private creations = new Map<string, Promise<CreateResult>>();
     constructor(dataDir: string, options: CodexCaptureOptions & { home?: string } = {}) {
         this.home = options.home;
+        this.recallDirectory = resolve(dataDir, 'recall-files');
         this.config = new Configuration(dataDir, { home: options.home }); this.store = new Store(join(dataDir, 'memory.sqlite'), this.config, options.home); this.cloud = new CloudClient(this.config, failure => this.store.cloudDiagnostics.record(failure));
-        this.personal = new PersonalCloud(this.config);
+        this.personal = new PersonalCloud(this.config, failure => this.store.cloudDiagnostics.record(failure), this.cloud);
         this.claude = new ClaudeCapture(this.store);
         this.cursor = new CursorCapture(this.store, options.home);
         this.copilot = new CopilotCapture(this.store);
@@ -127,7 +144,17 @@ export class PluginService {
         this.codex = new CodexCapture(this.store, options); this.history = new HistoryService(this.store, options); this.deliveries = new Deliveries(this.store);
         migrateUserId(this.store, this.config);
         this.automatic = new AutomaticHistory(this.store, this.history, this.deliveries, options);
-        this.automaticSpace = new AutomaticSpace(this.store, this.cloud, this.automatic, options.home);
+        this.spaceAccess = new SpaceAccess(this.store, () => this.personal.execute('space list', {}), scopes => {
+            for (const [sessionId] of this.turnRetrievals) {
+                const session = this.store.session(sessionId);
+                if (!session || scopes.has(session.objectId)) this.turnRetrievals.delete(sessionId);
+            }
+            this.automatic.bindingChanged();
+            this.wake();
+            if ([...scopes].some(id => this.store.memory.get(id)?.agentType === 'doubao-work'))
+                void this.doubao.configure().catch(error => this.diagnostic(error));
+        });
+        this.automaticSpace = new AutomaticSpace(this.store, this.cloud, this.automatic, this.spaceAccess, options.home);
         this.store.onUploadQueued = () => { this.liveQueued = true; this.wake(); };
         void this.doubao.configure();
     }
@@ -144,23 +171,36 @@ export class PluginService {
             batchId: String(delivery.batchId), spaceId: String(delivery.spaceId), ...(delivery.taskId ? { taskId: String(delivery.taskId) } : {}) });
     }
     close() { void this.stop(); }
-    stop(drained?: Promise<unknown>): Promise<void> {
+    stop(drained?: Promise<unknown>, graceful = false): Promise<void> {
         if (this.stopping) return this.stopping;
         this.closed = true;
-        this.codexShell.clear();
+        const checking = this.spaceAccess.inFlight;
+        this.spaceAccess.close();
+        this.shellCalls.clear();
+        this.grokMcpCalls.clear();
+        this.keyedMcpCalls.clear();
         this.turnRetrievals.clear();
         clearTimeout(this.timer); clearInterval(this.captureTimer); clearInterval(this.fallbackTimer);
-        this.cloud.close();
-        this.personal.close();
-        this.automatic.close(); this.doubao.close(); this.history.close(); this.claude.close(); this.cursor.close(); this.copilot.close(); this.prime.close(); this.codex.close();
-        const work = [drained, this.syncing, this.capturing, this.uploading, this.preparing, this.pruning, ...this.overviewLoads.values(), ...this.retrievalWork, ...this.automaticSpace.close()].filter(Boolean);
-        if (!work.length) { this.store.close(); return this.stopping = Promise.resolve(); }
-        return this.stopping = Promise.allSettled(work).then(() => { this.store.close(); });
+        const viewerReader = this.viewerReader;
+        const viewerStopped = graceful ? undefined : viewerReader?.terminate();
+        this.viewerReader = undefined;
+        const release = () => {
+            this.cloud.close(); this.personal.close();
+            this.automatic.close(); this.doubao.close(); this.history.close(); this.claude.close(); this.cursor.close(); this.copilot.close(); this.prime.close(); this.codex.close();
+        };
+        if (!graceful) release();
+        const work = [drained, checking, viewerStopped, this.sessionRead, this.syncing, this.capturing, this.uploading, this.preparing, this.pruning, ...this.overviewLoads.values(), ...this.retrievalWork, ...this.automaticSpace.close()].filter(Boolean);
+        if (!work.length && !viewerReader) { release(); this.store.close(); return this.stopping = Promise.resolve(); }
+        return this.stopping = Promise.allSettled(work).then(async () => {
+            if (graceful) await viewerReader?.terminate();
+            release(); this.store.close();
+        });
     }
     start() {
         if (this.background || this.closed) return;
         this.refreshAgentConfiguration();
         this.background = true;
+        if (!connectionError(this.config.value)) void this.spaceAccess.refresh();
         // Native transcripts can finish after their hook returns.
         this.captureTimer = setInterval(() => { void this.capture().catch(error => this.diagnostic(error)); }, 1000);
         const maintain = () => {
@@ -179,7 +219,10 @@ export class PluginService {
     }
     private schedule(at?: number) {
         if (!this.background || this.closed) return;
-        at ??= this.deliveries.nextRun(this.uploading ? [] : ['pending']);
+        if (at === undefined) {
+            at = this.deliveries.nextRun(this.uploading ? [] : ['pending']);
+            if (at !== undefined && this.uploadThrottle) at = Math.max(at, this.uploadThrottle.until);
+        }
         if (at === undefined || at >= this.scheduledAt) return;
         clearTimeout(this.timer); this.scheduledAt = at;
         this.timer = setTimeout(() => {
@@ -202,6 +245,8 @@ export class PluginService {
         if (this.capturing) return this.capturing;
         this.refreshAgentConfiguration();
         const storage = this.store.captureCapacity();
+        if (storage.usedBytes >= trimThreshold && !this.pruning && Date.now() >= this.nextTrimCheck)
+            void this.pruneTraces().catch(error=>this.diagnostic(error));
         if (storage.status !== this.lastStorageStatus) {
             process.stderr.write(`[memos-project-memory] capture storage ${storage.status}: database+WAL=${storage.bytes}, available=${storage.availableBytes} bytes\n`);
             if (this.lastStorageStatus === 'stopped' && storage.status !== 'stopped') void this.doubao.configure();
@@ -213,21 +258,24 @@ export class PluginService {
                 if (this.closed) return;
                 await capture.flush();
             }
-            if (!this.closed) await this.captureCodex();
+            if (this.closed) return;
+            const refreshTitles = Date.now() >= this.nextTitleRefresh;
+            await this.captureCodex(false, refreshTitles);
+            if (refreshTitles) this.nextTitleRefresh = Date.now() + 30_000;
         })().finally(() => { this.capturing = null; });
         return this.capturing;
     }
-    async captureCodex(forceDiscovery = false) {
+    async captureCodex(forceDiscovery = false, refreshTitles = true) {
         if (this.closed) return;
         this.refreshAgentConfiguration();
         await this.codex.flush(forceDiscovery);
-        if (!this.closed) await this.refreshSessionTitles();
+        if (!this.closed && refreshTitles) await this.refreshSessionTitles();
     }
     async refreshSessionTitles() {
         this.doubao.refreshSessionTitles();
         for (const agentType of ['codex-cli', 'deepseek-harness', 'workbuddy']) {
             const sessions = this.store.rows('SELECT id,nativeSessionId,cwd,objectId FROM sessions WHERE agentType=?', agentType)
-                .filter(row => this.store.memory.forSession({agentType, objectId: String(row.objectId)}))
+                .filter(row => this.store.memory.forSession({agentType, objectId: String(row.objectId), cwd: String(row.cwd)}))
                 .map(row => ({id: String(row.id), nativeSessionId: String(row.nativeSessionId), cwd: String(row.cwd), objectId: String(row.objectId)}));
             if (!sessions.length) continue;
             let directory = agentType === 'codex-cli' && this.codex.roots[0] ? dirname(this.codex.roots[0]) : undefined;
@@ -235,11 +283,11 @@ export class PluginService {
                 if (!await adapterInstalled(workbuddyProfile, {home:this.home})) continue;
                 directory = await workbuddyConfigDir(this.home);
             }
-            const titles = await readSessionTitles(agentType, directory, sessions);
+            const titles = agentType === 'codex-cli' ? await this.codex.titles() : await readSessionTitles(agentType, directory, sessions);
             if (this.closed) return;
             for (const session of sessions) {
-                const title = titles.get(session.nativeSessionId);
-                if (title && this.store.memory.forSession({agentType, objectId:session.objectId}))
+                const title = titles?.get(session.nativeSessionId);
+                if (title && this.store.memory.forSession({agentType, objectId:session.objectId, cwd:session.cwd}))
                     this.store.setSessionTitle(session.id, title.title, title.titleRevision);
             }
         }
@@ -248,6 +296,9 @@ export class PluginService {
         const previous = connectionIdentity(this.config.value);
         const result = this.config.update(value);
         if (connectionIdentity(this.config.value) !== previous) {
+            this.uploadThrottle = undefined;
+            this.spaceAccess.reset();
+            if (this.background && !connectionError(this.config.value)) void this.spaceAccess.refresh();
             this.retrievalConnectionRevision++;
             this.turnRetrievals.clear();
             const time = new Date().toISOString();
@@ -265,6 +316,7 @@ export class PluginService {
     }
     async activation(input: { agentType: string; cwd: string; nativeSessionId?: string; parentNativeSessionId?: string }) {
         if (!input.agentType || !isAbsolute(input.cwd)) return false;
+        if (input.nativeSessionId && this.store.revokedSession(input.agentType, input.nativeSessionId)) return false;
         if (input.agentType === 'codex-cli') return this.codex.activation(input);
         const known = input.nativeSessionId && this.store.row('SELECT id FROM sessions WHERE agentType=? AND nativeSessionId=?', input.agentType, input.nativeSessionId);
         if (known) return !!this.store.memory.forSession(this.store.session(String(known.id))!);
@@ -277,8 +329,38 @@ export class PluginService {
         const ids = new Set(sessions.map(session => session.id));
         return { ...state, deliveryCapacity: this.deliveries.queueUsage(), captureCapacity: this.store.captureCapacity(), sessions, batches: state.batches.filter(batch => ids.has(batch.sessionId)), recalls: state.recalls.filter(recall => ids.has(recall.sessionId)), bindings: this.bindingState() };
     }
-    sessionIndex() {
-        const all = this.store.orderedSessions();
+    private readSessions(): Promise<ReturnType<Store['orderedSessions']>> {
+        if (this.closed) return Promise.reject(new Error('Service is closed'));
+        if (this.sessionRead) return this.sessionRead;
+        const path = this.store.db.location();
+        if (!path) return Promise.resolve(this.store.orderedSessions());
+        if (!this.viewerReader) {
+            const reader = new Worker(new URL('./viewer-reader.ts', import.meta.url), { workerData: { path, home: this.home } });
+            this.viewerReader = reader;
+            const reset = () => { if (this.viewerReader === reader) this.viewerReader = undefined; };
+            // Also handle idle failures, when there is no request-specific listener.
+            reader.on('error', reset);
+            reader.on('exit', reset);
+        }
+        const reader = this.viewerReader;
+        this.sessionRead = new Promise<ReturnType<Store['orderedSessions']>>((resolve, reject) => {
+            const finish = (error?: Error, sessions?: ReturnType<Store['orderedSessions']>) => {
+                reader.off('message', onMessage); reader.off('error', onError); reader.off('exit', onExit);
+                reader.unref();
+                if (error) reject(error); else resolve(sessions!);
+            };
+            const onMessage = (message: { sessions?: ReturnType<Store['orderedSessions']>; error?: string }) =>
+                finish(message.error ? new Error(message.error) : undefined, message.sessions);
+            const onError = (error: Error) => finish(error);
+            const onExit = (code: number) => finish(new Error(`Viewer reader exited (${code})`));
+            reader.once('message', onMessage); reader.once('error', onError); reader.once('exit', onExit);
+            reader.ref();
+            try { reader.postMessage(null); } catch (error) { finish(error instanceof Error ? error : new Error(String(error))); }
+        }).finally(() => { this.sessionRead = undefined; });
+        return this.sessionRead;
+    }
+    async sessionIndex() {
+        const all = await this.readSessions();
         const projects = this.store.rows('SELECT id,name,root FROM projects').map(project => {
             const first = all.find(session => session.projectId === project.id);
             return { ...project, firstActivityAt: first?.sourceStartedAt ?? first?.createdAt ?? null };
@@ -294,8 +376,8 @@ export class PluginService {
         }));
         return { projects, bindings, sessions };
     }
-    viewerOverview() {
-        const index = this.sessionIndex();
+    async viewerOverview() {
+        const index = await this.sessionIndex();
         const visible = JSON.stringify(index.sessions.map(session => session.id));
         const needsAttention = "(status IN ('failed','blocked','processing-failed','expired') OR processingStatus='failed')";
         const where = 'FROM batches WHERE sessionId IN (SELECT value FROM json_each(?))';
@@ -313,29 +395,18 @@ export class PluginService {
             captureCapacity: this.store.captureCapacity(), cloudDiagnosticCount: this.store.row('SELECT count(*) n FROM cloud_diagnostics')!.n };
     }
     bindingState() {
-        return this.store.memory.all().map(scope => {
+        const creating = new Set(this.store.rows("SELECT objectId FROM bindings WHERE spaceId IS NULL AND status='creating'").map(row => row.objectId));
+        return this.store.memory.all().filter(scope => !scope.spaceIds.length || this.store.matchesConnection(scope.connectionId)).map(scope => {
             const configured = this.store.memory.configured(scope.agentType);
-            if (scope.spaceIds.length) void this.history.refresh(scope.id).catch(() => {});
-            const pending = this.deliveries.historyPending(scope.id, this.history.catalog(scope.id));
-            const queued = this.deliveries.historyRunning(scope.id);
-            const job = this.historyUploads.get(scope.id);
-            const automatic = this.automatic.status(scope.id);
-            const busy = !!job && !job.error || queued || automatic.some(task => task.phase === 'scan' || task.phase === 'upload');
-            const unavailable = !configured ? 'Agent 接入已断开' : pending || busy
-                ? this.config.value.paused ? '上传已暂停，请在概览或设置中恢复上传'
-                    : connectionError(this.config.value) ? connectionError(this.config.value)
-                    : scope.connectionId !== connectionIdentity(this.config.value) ? '绑定空间的云连接与当前配置不一致' : undefined
-                : undefined;
-            const uploading = !unavailable && busy;
-            const uploadError = unavailable || job?.error || (!uploading ? this.deliveries.historyError(scope.id) : undefined);
-            const scan = this.history.status(scope.id);
-            return { ...scope, configured, active: configured && !!scope.enabledAt && scope.spaceIds.length > 0 && scope.connectionId === connectionIdentity(this.config.value), history: { ...scan, automatic, pending, uploadError, historyUploadConfirmCount: this.config.value.historyUploadConfirmCount,
-                uploading, canUpload: !!scope.spaceIds.length && scan.status === 'ready' && pending > 0 && !busy && !unavailable } };
+            const bindingStatus = scope.spaceIds.length ? 'bound'
+                : creating.has(scope.id) || this.automaticSpace.isManualCreation(scope.agentType, scope.root) ? 'creating' : 'unbound';
+            return { ...scope, bindingStatus, configured, active: configured && !!scope.enabledAt && scope.spaceIds.length > 0
+                && scope.connectionId === connectionIdentity(this.config.value) };
         });
     }
-    sessionPage(projectId: string | null, page: number, size: number) {
+    async sessionPage(projectId: string | null, page: number, size: number) {
         if (projectId && !this.store.row('SELECT id FROM projects WHERE id=?', projectId)) return undefined;
-        const sessions = this.store.orderedSessions().filter(session =>
+        const sessions = (await this.readSessions()).filter(session =>
             (projectId ? session.projectId === projectId : !session.projectId) && this.visibleSession(String(session.id)));
         return { projectId, sessions: sessions.slice((page - 1) * size, page * size), total: sessions.length, page, size };
     }
@@ -355,35 +426,6 @@ export class PluginService {
             || !!this.store.row('SELECT 1 FROM capture_windows WHERE scopeId=? LIMIT 1', session.objectId)
             || !!this.store.row('SELECT 1 FROM batches WHERE sessionId=? AND uploaded=1 LIMIT 1', id));
     }
-    async uploadHistory(scopeId: string) {
-        this.store.requireCaptureSpace();
-        const running = this.historyUploads.get(scopeId);
-        if (running && !running.error) return this.sync();
-        const scope = this.store.memory.get(scopeId);
-        if (!scope?.spaceIds.length) throw new Error('The current Agent and project are not bound to a Space');
-        if (scope.connectionId !== connectionIdentity(this.config.value)) throw new Error('The Space cloud connection does not match the current configuration');
-        if (this.automatic.status(scopeId).some(task => task.phase === 'scan' || task.phase === 'upload')) throw new Error('History for the current binding is uploading automatically');
-        if (this.history.status(scopeId).status !== 'ready') throw new Error('Wait for the history scan to finish');
-        const targets = new Map(scope.spaceIds.map(id => [id, this.store.row('SELECT boundAt FROM bindings WHERE objectId=? AND spaceId=? AND baseUrl=?', scopeId, id, scope.baseUrl)?.boundAt]));
-        const steps = this.historyUploadSteps(scopeId, targets);
-        const job: {steps: AsyncGenerator<string | number>; error?: string; batchId?: string; waitingBytes?: number} = {steps};
-        this.historyUploads.set(scopeId, job);
-        await this.sync();
-        if (job.error) throw new Error(job.error);
-    }
-    private async *historyUploadSteps(scopeId: string, targets: Map<string, unknown>) {
-        const baseUrl = this.store.memory.get(scopeId)!.baseUrl;
-        const sessions = this.history.materializeSessions(scopeId);
-        try {
-            while (true) {
-                const current = [...targets].filter(([id, boundAt]) => typeof boundAt === 'string' && this.store.row('SELECT boundAt FROM bindings WHERE objectId=? AND spaceId=? AND baseUrl=?', scopeId, id, baseUrl)?.boundAt === boundAt).map(([id]) => id);
-                if (!current.length) return;
-                const next = await sessions.next();
-                if (next.done) return;
-                yield* this.deliveries.historyBatches(scopeId, current, next.value);
-            }
-        } finally { await sessions.return(undefined); }
-    }
     private refreshAgentConfiguration() {
         const time = new Date().toISOString();
         for (const scope of this.store.memory.all()) {
@@ -396,11 +438,6 @@ export class PluginService {
                     this.deliveries.update(delivery, { status: 'cancelled', error: 'Agent 接入已断开' });
                 }
                 this.store.db.prepare("UPDATE auto_history_jobs SET phase='cancelled',error='Agent 接入已断开' WHERE scopeId=? AND phase IN ('scan','upload')").run(scope.id);
-                const upload = this.historyUploads.get(scope.id);
-                if (upload) {
-                    this.historyUploads.delete(scope.id);
-                    void upload.steps.return(undefined).catch(error => this.diagnostic(error));
-                }
             } else if (!open && scope.spaceIds.length && this.store.matchesConnection(scope.connectionId)) {
                 this.store.memory.activate(scope.id, time);
                 this.store.db.prepare('UPDATE bindings SET captureStartsAt=? WHERE objectId=?').run(time, scope.id);
@@ -447,14 +484,14 @@ export class PluginService {
         }
         const projects = new Map<string, { name: string; root: string; id?: string; spaceIds?: string[]; bindingStatus?: string }>();
         const scopes = new Map(this.store.memory.all().filter(scope => scope.agentType === agentType).map(scope => [scope.projectId, scope]));
-        const registered = this.store.rows('SELECT * FROM projects ORDER BY length(root) DESC,createdAt,rowid');
+        const registered = this.store.rows('SELECT * FROM projects ORDER BY createdAt,rowid');
         for (const candidate of candidates) {
-            const directory = resolve(candidate.root);
-            const project = registered.find(project => directory === project.root || !['prime-agent','doubao-work'].includes(agentType) && directory.startsWith(String(project.root).endsWith(sep) ? String(project.root) : String(project.root) + sep));
-            const root = project ? String(project.root) : directory;
+            const root = resolve(candidate.root);
+            const project = registered.find(project => root === project.root);
             const scope = project && scopes.get(String(project.id));
             const binding = scope ? this.store.binding(scope.id) : undefined;
-            projects.set(root, { name: project && agentType !== 'doubao-work' ? String(project.name) : candidate.name, root, ...(project ? { id: String(project.id) } : {}), ...(binding ? { spaceIds: binding.spaceIds, bindingStatus: binding.status } : {}) });
+            const foreign = binding?.spaceIds.length && !this.store.matchesConnection(binding.connectionId);
+            projects.set(root, { name: project && agentType !== 'doubao-work' ? String(project.name) : candidate.name, root, ...(project ? { id: String(project.id) } : {}), ...(foreign ? { bindingStatus: 'other-connection' } : binding ? { spaceIds: binding.spaceIds, bindingStatus: binding.status } : {}) });
         }
         return [...projects.values()].sort((a, b) => a.root.localeCompare(b.root));
     }
@@ -474,14 +511,15 @@ export class PluginService {
         const baseUrl = this.config.value.baseUrl, connectionId = connectionIdentity(this.config.value), revision = this.config.revision;
         const known = this.store.memory.all().find(scope => scope.root === resolve(root) && scope.agentType === agentType);
         const binding = known && this.store.binding(known.id);
-        if (binding && binding.connectionId !== connectionId && (binding.spaceIds.length || ['creating', 'uncertain'].includes(binding.status)))
+        if (binding && binding.connectionId !== connectionId && binding.status !== 'unbound')
             throw new Error('A binding cannot switch cloud connections');
-        if (binding && ['creating', 'uncertain'].includes(binding.status))
-            throw new Error('Space creation is awaiting confirmation');
+        if (binding?.status === 'creating' || this.automaticSpace.isManualCreation(agentType, root))
+            throw Object.assign(new Error(creatingSpace), { uncertain: false });
         if (binding && binding.spaceIds.length >= 20 && (creating || !binding.spaceIds.includes(value.trim())))
             throw new Error('A project cannot bind more than 20 Spaces');
         let spaceId: string | undefined;
         let spaceName = '';
+        const finishCreation = creating ? this.automaticSpace.startManualCreation(agentType, root) : undefined;
         try {
             if (creating) {
                 const context = this.cloudContext(undefined, { agentType, projectName: input.name?.trim() || basename(root), ...(known ? { scopeId: known.id, projectId: known.projectId } : {}) });
@@ -490,8 +528,10 @@ export class PluginService {
                 if (!spaceId) throw new Error('Creation response lacks a valid Space ID; check the cloud outcome before creating again');
                 if (this.config.revision !== revision) throw new Error('The cloud connection changed; rebind the project');
                 spaceName = space.space_name || value.trim();
+                this.spaceAccess.created(spaceId, spaceName);
             } else {
                 spaceId = value.trim();
+                await this.spaceAccess.require(spaceId);
             }
             if (contextToken && !await this.projectContext(contextToken))
                 throw new Error('The current user turn ended or project identity changed');
@@ -501,40 +541,65 @@ export class PluginService {
             const target = spaceId;
             const project = this.automatic.bind(known?.id, target, () => this.store.bindProject(
                 discoveredName || input.name?.trim() || basename(root) || root, root, target, baseUrl, agentType, spaceName, !!contextToken));
+            if (!creating) spaceName = this.store.spaces(project.scopeId).find(space => space.spaceId === target)?.name ?? '';
             this.wake();
             if (agentType === 'doubao-work') await this.doubao.configure();
             if (creating) await this.refreshOverview(project.scopeId, spaceId);
-            const overview = contextToken && !await this.projectContext(contextToken) ? null : this.cachedOverview(project.scopeId);
+            const host = contextToken ? await this.projectContext(contextToken) : undefined;
+            const overview = contextToken && (!host || this.store.revokedSession(host.agentType, host.nativeSessionId))
+                ? null : this.cachedOverview(project.scopeId);
             return { ...project, spaceId, spaceName, overview };
         } catch (error) {
             if (creating && spaceId)
                 throw Object.assign(new Error(`Space was created but binding failed: ${this.error(error)}`), { spaceId });
-            if (creating)
-                throw new Error(`Space creation failed or is unconfirmed; check before creating again: ${this.error(error)}`);
+            if (creating) {
+                if (object(error).uncertain === false)
+                    throw Object.assign(new Error(`Space creation failed. Try again later or bind an existing Space. ${this.error(error)}`), { uncertain: false });
+                throw new Error(`${unknownSpaceCreation} ${this.error(error)}`);
+            }
             throw error;
+        } finally {
+            finishCreation?.();
         }
     }
     async createContext(request: CreationIdentity & RequestBudget) {
         const { deadlineAt, signal, ...identity } = request;
         let input: CreationIdentity = identity;
         throwIfExpired(deadlineAt);
-        if (this.closed) return { createContext: '' };
-        if (input.agentType === 'doubao-work') return { createContext: '' };
+        const empty = { createContext: '', mcpContext: '' };
+        if (this.closed || input.agentType === 'doubao-work') return empty;
         if (input.agentType === 'codex-cli') {
             const cwd = typeof input.nativeSessionId === 'string' && await this.codex.sessionDirectory(input.nativeSessionId);
-            if (!cwd || this.closed) return { createContext: '' };
+            if (!cwd || this.closed) return empty;
             const startedAt = !this.store.memory.resolve(input.agentType, cwd, false) && ['session-start', 'turn-start'].includes(input.event)
                 ? await this.codex.initializationStart(input.nativeSessionId, input.nativeTurnId) : undefined;
             input = { ...input, cwd, ...(startedAt ? { createdAt: startedAt } : {}) };
         }
-        if (this.closed) return { createContext: '' };
+        if (this.closed) return empty;
         const context = this.store.creation.observe(input);
+        // A late Stop must not revoke a newer turn. Follow the accepted lifecycle in storage.
+        if (['turn-start', 'turn-end', 'session-end'].includes(input.event))
+            for (const calls of [this.shellCalls, this.grokMcpCalls, this.keyedMcpCalls]) calls.reconcile(input.agentType, input.nativeSessionId, () => this.store.row(
+                'SELECT nativeTurnId FROM create_contexts WHERE agentType=? AND nativeSessionId=? AND current=1 AND endedAt IS NULL',
+                input.agentType, input.nativeSessionId)?.nativeTurnId);
         await this.initializeNativeSpace(input, { deadlineAt, signal });
         throwIfExpired(deadlineAt);
-        return context;
+        if (this.closed || !context.createContext || !(input.nativeTurnId ?? input.turnKey)
+            || !['turn-start','trace-available'].includes(input.event)) return empty;
+        const mcpContext = this.mcpToken(context.createContext);
+        return mcpContext ? { ...context, mcpContext } : empty;
     }
+    private readonly observedSessions = new Set<string>();
     private async initializeNativeSpace(identity: CreationIdentity, budget: RequestBudget = {}) {
         if (this.closed) return;
+        const key = JSON.stringify([identity.agentType, identity.nativeSessionId]);
+        if (identity.event === 'session-end') this.observedSessions.delete(key);
+        if (identity.event === 'session-start' || (identity.event === 'turn-start' && !this.observedSessions.has(key))) {
+            this.observedSessions.add(key);
+            // Some native hosts only report their first turn. The Server's
+            // initial check already covers sessions restored after a restart.
+            if (this.background || identity.event === 'session-start') void this.spaceAccess.check();
+        }
         await this.automaticSpace.ensure(identity, budget);
         this.wake();
     }
@@ -558,13 +623,13 @@ export class PluginService {
             if (!result.data) return result;
             const scope = this.store.memory.get(result.data.scopeId);
             const bound = scope?.connectionId === connectionIdentity(this.config.value) && scope.spaceIds.includes(result.data.spaceId);
-            return { ...result, data: { ...result.data, overview: bound ? this.cachedOverview(result.data.scopeId) : null } };
+            return { ...result, data: { ...result.data, overview: bound && !this.store.revokedSession(context.agentType, context.nativeSessionId)
+                ? this.cachedOverview(result.data.scopeId) : null } };
         }
         const running = this.creations.get(context.token);
         if (running) return running;
-        if (context.state !== 'ready') return fail('CREATE_UNCERTAIN', 'Creation outcome is unconfirmed this turn; check the cloud result; no automatic retry will occur');
+        if (context.state !== 'ready') return fail('CREATE_UNCERTAIN', unknownSpaceCreation);
         if (connectionError(this.config.value)) return fail('UNAVAILABLE', connectionError(this.config.value)!);
-        if (!this.cloud.freeRequests) return fail('UNAVAILABLE', 'Cloud service is busy; retry later');
         this.store.db.prepare("UPDATE create_contexts SET state='creating',request=? WHERE token=? AND state='ready'").run(request, context.token);
         const work = (async (): Promise<CreateResult> => {
             let result: CreateResult;
@@ -575,7 +640,7 @@ export class PluginService {
                 if (project.overview !== null) this.store.markHostContextDelivered(context.agentType, context.nativeSessionId);
             } catch (error) {
                 const spaceId = error instanceof Error && 'spaceId' in error && typeof error.spaceId === 'string' ? error.spaceId : undefined;
-                result = fail(spaceId ? 'BINDING_FAILED' : 'CREATE_UNCERTAIN', this.error(error), spaceId);
+                result = fail(spaceId ? 'BINDING_FAILED' : object(error).uncertain === false ? 'UNAVAILABLE' : 'CREATE_UNCERTAIN', this.error(error), spaceId);
             }
             // Replays read the overview from the current bindings.
             const receipt = result.data ? { ...result, data: { ...result.data, overview: null } } : result;
@@ -585,7 +650,40 @@ export class PluginService {
         this.creations.set(context.token, work);
         try { return await work; } finally { this.creations.delete(context.token); }
     }
-    async bindContext(input: { agentType?: unknown; nativeSessionId?: unknown; nativeTurnId?: unknown; context?: unknown; answerId?: unknown }) {
+    // The row locator is not a credential. Authenticate it against the private turn token and installation key.
+    private mcpToken(token: string) {
+        const row = token && this.store.row('SELECT rowid AS id FROM create_contexts WHERE token=? AND current=1 AND endedAt IS NULL', token);
+        if (!row) return '';
+        const prefix = 'mcp.' + row.id + '.';
+        return prefix + createHmac('sha256', this.config.value.installationId).update(prefix + token).digest('hex');
+    }
+    private mcpOwner(context: unknown) {
+        if (typeof context !== 'string') return;
+        const match = /^mcp\.([1-9][0-9]{0,18})\.[0-9a-f]{64}$/.exec(context);
+        if (!match) return;
+        const row = this.store.row('SELECT token FROM create_contexts WHERE rowid=? AND current=1 AND endedAt IS NULL', match[1]!);
+        if (!row) return;
+        const token = String(row.token), expected = this.mcpToken(token);
+        if (expected.length === context.length && timingSafeEqual(Buffer.from(expected), Buffer.from(context))) return token;
+    }
+    async mcpContext(context: unknown) {
+        const token = this.mcpOwner(context);
+        return token ? this.projectContext(token) : undefined;
+    }
+    async bindMcpContext(input: Parameters<PluginService['bindContext']>[0]) {
+        if (!input || typeof input !== 'object' || Array.isArray(input) || input.agentType === 'doubao-work') return { context: '' };
+        const verified = await this.bindContext('context' in input ? { ...input, context: this.mcpOwner(input.context) } : input);
+        if (!verified.context && typeof input.context === 'string' && input.context)
+            return { context: '', code: this.contextFailure(input.context, 'mcp') };
+        return { context: this.mcpToken(verified.context) };
+    }
+    contextFailure(context: unknown, channel: 'cli' | 'mcp') {
+        if (typeof context !== 'string' || !context) return 'CONTEXT_MISSING';
+        if (channel === 'mcp' ? !context.startsWith('mcp.') || this.mcpOwner(context)
+            : context.startsWith('mcp.') || this.store.creation.get(context)) return 'CONTEXT_MISMATCH';
+        return 'CONTEXT_EXPIRED';
+    }
+    async bindContext(input: { agentType?: unknown; nativeSessionId?: unknown; nativeTurnId?: unknown; context?: unknown; answerId?: unknown }): Promise<{context: string; code?: string}> {
         const missing = { context: '' };
         if (!input || typeof input !== 'object' || Array.isArray(input)
             || Object.keys(input).some(key => !['agentType', 'nativeSessionId', 'nativeTurnId', 'context', 'answerId'].includes(key))) return missing;
@@ -596,7 +694,7 @@ export class PluginService {
             if (!identity || input.agentType !== undefined && input.agentType !== identity.agentType
                 || input.nativeSessionId !== undefined && input.nativeSessionId !== identity.nativeSessionId
                 || input.nativeTurnId !== undefined && input.nativeTurnId !== identity.nativeTurnId
-                || 'answerId' in input && (identity.agentType !== 'doubao-work' || input.answerId !== identity.nativeAnswerId)) return missing;
+                || 'answerId' in input && (identity.agentType !== 'doubao-work' || input.answerId !== identity.nativeAnswerId)) return { ...missing, code: this.contextFailure(input.context, 'cli') };
             return { context: identity.token };
         }
         if (typeof input.agentType !== 'string' || typeof input.nativeSessionId !== 'string') return missing;
@@ -651,9 +749,8 @@ export class PluginService {
         if (await this.doubao.verifies(identity)) return this.store.creation.get(token);
     }
     private dialogProject(context: CreationContext) {
-        const project = this.store.row('SELECT p.root,p.name FROM sessions s JOIN tasks t ON t.id=s.taskId JOIN projects p ON p.id=t.projectId WHERE s.agentType=? AND s.nativeSessionId=?', context.agentType, context.nativeSessionId)
-            ?? this.store.projectForDirectory(context.cwd, context.agentType);
-        const root = String(project?.root ?? context.cwd);
+        const root = resolve(context.cwd);
+        const project = this.store.projectForDirectory(root);
         return { root, name: String(project?.name ?? basename(root)) };
     }
     async bindDialog(input: { context?: unknown; spaceId?: unknown }): Promise<BindResult> {
@@ -667,11 +764,15 @@ export class PluginService {
         const { root, name } = this.dialogProject(context);
         const scope = this.store.memory.all().find(item => item.root === resolve(root) && item.agentType === context.agentType);
         const binding = scope && this.store.binding(scope.id);
-        if (binding && binding.connectionId !== connectionIdentity(this.config.value) && (binding.spaceIds.length || ['creating', 'uncertain'].includes(binding.status)))
+        if (binding && binding.connectionId !== connectionIdentity(this.config.value) && binding.status !== 'unbound')
             return fail('UNAVAILABLE', 'A binding cannot switch cloud connections');
         if (scope && binding?.spaceIds.includes(spaceId)) {
+            try { await this.spaceAccess.require(spaceId); }
+            catch (error) { return fail('UNAVAILABLE', this.error(error)); }
+            if (!await this.projectContext(input.context) || !this.store.binding(scope.id)?.spaceIds.includes(spaceId))
+                return fail('CONTEXT_MISSING', 'Project binding or session changed');
             const space = this.store.spaces(scope.id).find(item => item.spaceId === spaceId);
-            const overview = this.cachedOverview(scope.id);
+            const overview = this.store.revokedSession(context.agentType, context.nativeSessionId) ? null : this.cachedOverview(scope.id);
             if (overview !== null) this.store.markHostContextDelivered(context.agentType, context.nativeSessionId);
             return { ok: true, status: 'ALREADY_BOUND', data: { spaceId, spaceName: space?.name ?? '', root,
                 agentType: context.agentType, projectId: scope.projectId, scopeId: scope.id, uploadStartsNextTurn: true, overview }, error: null };
@@ -693,7 +794,8 @@ export class PluginService {
             return { ...result, scope: 'account' };
         }
         const result = await this.projectSpacesDialog({ context: hostContext });
-        return { ...result, scope: 'project', data: result.data ? { root: result.data.root, spaces: result.data.spaces } : null };
+        return { ...result, scope: 'project', data: result.data ? { root: result.data.root, spaces: result.data.spaces,
+            ...(result.data.notice ? { notice: result.data.notice } : {}) } : null };
     }
     async projectSpacesDialog(input: { context?: unknown }): Promise<SpacesResult> {
         const fail = (status: SpacesResult['status'], message: string): SpacesResult => ({ ok: false, status, data: null, error: { message } });
@@ -702,18 +804,21 @@ export class PluginService {
         const context = await this.projectContext(input.context);
         if (!context) return fail('CONTEXT_MISSING', 'Valid current-session identity is missing');
         const { agentType, root, spaces } = this.localProjectSpaces(context);
-        return { ok: true, status: spaces.length ? 'FOUND' : 'EMPTY', data: { agentType, root, spaces }, error: null };
+        const pending = this.store.row(`SELECT b.status FROM bindings b JOIN project_agents a ON a.id=b.objectId
+            JOIN projects p ON p.id=a.projectId WHERE p.root=? AND a.agentType=? AND b.spaceId IS NULL`, root, agentType);
+        const notice = pending?.status === 'creating' || this.automaticSpace.isManualCreation(agentType, root) ? creatingSpace : undefined;
+        return { ok: true, status: spaces.length ? 'FOUND' : 'EMPTY', data: { agentType, root, spaces, ...(notice ? { notice } : {}) }, error: null };
     }
     private localProjectSpaces(context: CreationContext) {
         const project = this.dialogProject(context);
         let root = resolve(project.root);
         if (!this.store.row('SELECT id FROM projects WHERE root=?', root)) {
             try { root = realpathSync(root); } catch { /* Keep the host's absolute path when the directory is unavailable. */ }
-            root = String(this.store.projectForDirectory(root, context.agentType)?.root ?? root);
         }
         const bindings = this.store.rows(`SELECT a.id AS scopeId,b.spaceId,b.name,b.status FROM bindings b
             JOIN project_agents a ON a.id=b.objectId JOIN projects p ON p.id=a.projectId
-            WHERE p.root=? AND b.spaceId IS NOT NULL ORDER BY b.rowid`, root);
+            WHERE p.root=? AND b.spaceId IS NOT NULL AND (? IS NULL OR b.connectionId=?) ORDER BY b.rowid`,
+            root, connectionError(this.config.value) ? null : this.store.connectionId(), this.store.connectionId());
         const unique = new Map<string, { spaceId: string; name: string }>();
         for (const binding of bindings) {
             const spaceId = String(binding.spaceId), name = String(binding.name);
@@ -754,7 +859,9 @@ export class PluginService {
         }
     }
     projectSpaces(objectId: string) {
-        if (!this.store.memory.get(objectId)) throw new Error('Binding target not found');
+        const scope = this.store.memory.get(objectId);
+        if (!scope) throw new Error('Binding target not found');
+        if (!this.store.matchesConnection(scope.connectionId)) return [];
         return this.store.spaces(objectId);
     }
     async event(event: AgentEvent): Promise<EventResult> {
@@ -768,9 +875,10 @@ export class PluginService {
         }
         if (!await this.activation(event)) return { sessionId: '', conversationId: null, context: '', overview: '' };
         if (event.event === 'session-start') return this.sessionStarted(event, deadlineAt);
-        this.store.requireCaptureSpace();
+        const nativePrime = event.agentType === 'prime-agent' && object(event.raw).primeNative === true;
+        if (!nativePrime) this.store.requireCaptureSpace();
         if (event.agentType === 'copilot-cli' && ['agentStop', 'sessionEnd'].includes(String(object(event.raw).hook_event_name))) this.copilot.enqueue(event);
-        if (event.agentType === 'prime-agent' && object(event.raw).primeNative === true || event.agentType === 'cursor-cli' || event.agentType === 'codex-cli' || event.agentType === 'claude-code' && object(event.raw).hook_event_name) {
+        if (nativePrime || event.agentType === 'cursor-cli' || event.agentType === 'codex-cli' || event.agentType === 'claude-code' && object(event.raw).hook_event_name) {
             const context = event.agentType === 'codex-cli'
                 ? await this.codex.context(event, deadlineAt)
                 : await (event.agentType === 'prime-agent' ? this.prime : event.agentType === 'cursor-cli' ? this.cursor : this.claude).context(event);
@@ -832,7 +940,7 @@ export class PluginService {
         const session = this.store.session(sessionId)!;
         if (session.currentTurnId !== conversationId) return;
         const scope = this.store.memory.forSession(session);
-        if (!scope) return;
+        if (!scope || scope.spaceIds.some(id => this.spaceAccess.blocked(id))) return;
         const bindings = this.store.rows('SELECT connectionId,spaceId,boundAt FROM bindings WHERE objectId=? ORDER BY rowid', session.objectId);
         return JSON.stringify([this.retrievalConnectionRevision, connectionIdentity(this.config.value), scope.id, scope.enabledAt, bindings]);
     }
@@ -863,54 +971,72 @@ export class PluginService {
                 return base;
             }
             if (!entry || entry.query !== userInput) {
-                // Retain at most one current turn per session and bound the total cache.
-                if (this.retrievalWork.size >= 200) {
-                    this.turnRetrievals.delete(sessionId);
-                    return { ...base, retrieval: { status: 'UNAVAILABLE', content: '' } };
-                }
-                if (!entry && this.turnRetrievals.size >= 200) {
-                    const idle = [...this.turnRetrievals].find(([, candidate]) => !candidate.pending);
-                    if (idle) this.turnRetrievals.delete(idle[0]);
-                    else return { ...base, retrieval: { status: 'UNAVAILABLE', content: '' } };
-                }
                 entry = { conversationId, query: userInput, scope };
                 this.turnRetrievals.set(sessionId, entry);
                 const current = entry;
                 const work = (async () => {
                     try {
                         const search = await this.search({ sessionId, conversationId, query: current.query, deadlineAt });
-                        current.result = deadlineAt !== undefined && Date.now() >= deadlineAt
-                            ? { status: 'UNAVAILABLE', content: '' }
-                            : { status: search.status, content: search.ok ? search.data?.content ?? '' : '' };
+                        if ((deadlineAt !== undefined && Date.now() >= deadlineAt) || this.turnRetrievals.get(sessionId) !== current
+                            || this.retrievalScope(sessionId, conversationId) !== scope) {
+                            current.result = { status: 'UNAVAILABLE', content: '' };
+                            return;
+                        }
+                        const delivery = await deliverRecall(this.recallDirectory, search.ok ? search.data?.content ?? '' : '');
+                        current.recallFile = delivery.file;
+                        current.result = {
+                            status: isCloudStatus(search.status) || search.status === 'NOT_BOUND' ? 'UNAVAILABLE' : search.status,
+                            content: delivery.content,
+                            ...(search.error ? { error: search.error } : {}),
+                        };
                     } catch {
                         current.result = { status: 'UNAVAILABLE', content: '' };
                     }
                 })();
                 entry.pending = work;
                 this.retrievalWork.add(work);
-                void work.finally(() => { current.pending = undefined; this.retrievalWork.delete(work); });
+                void work.finally(() => this.retrievalWork.delete(work));
             }
         }
         if (!entry) return { ...base, retrievalMissing: true };
-        await entry.pending;
+        if (entry.pending) {
+            await entry.pending;
+            entry.pending = undefined;
+            // Evict only completed turns, never the one we are about to deliver.
+            if (this.turnRetrievals.size > 200 && this.turnRetrievals.get(sessionId) === entry) {
+                let oldest: string | undefined, completed = 0;
+                for (const [id, value] of this.turnRetrievals) {
+                    if (value.pending) continue;
+                    if (value !== entry) oldest ??= id;
+                    if (++completed > 200 && oldest !== undefined) {
+                        this.turnRetrievals.delete(oldest);
+                        break;
+                    }
+                }
+            }
+        }
         if (deadlineAt !== undefined && Date.now() >= deadlineAt)
             return { ...base, retrieval: { status: 'UNAVAILABLE', content: '' } };
         if (this.turnRetrievals.get(sessionId) !== entry || this.retrievalScope(sessionId, conversationId) !== entry.scope) {
             if (this.turnRetrievals.get(sessionId) === entry) this.turnRetrievals.delete(sessionId);
             return { ...base, context: '', retrieval: { status: 'CONTEXT_MISSING', content: '' } };
         }
-        return { ...base, retrieval: entry.result, context: entry.result?.content ?? '' };
+        const context = recallText(entry.result?.content ?? '', entry.recallFile);
+        return { ...base, retrieval: entry.result && { ...entry.result, content: context }, context };
     }
     overview(session: Session): string {
         return this.store.memory.forSession(session) ? this.cachedOverview(session.objectId) ?? '' : '';
     }
     private cachedOverview(scopeId: string): string | null {
         if (this.closed) return null;
+        if (this.spaceAccess.inFlight || this.store.binding(scopeId)?.spaceIds.some(id =>
+            this.spaceAccess.blocked(id) || (this.background && !this.spaceAccess.allowed(id)))) return null;
         const content = this.store.projectOverviewContent(scopeId);
         return content === null ? null : overviewText(content);
     }
     private async refreshOverview(scopeId: string, spaceId: string, budget: RequestBudget = {}): Promise<void> {
-        if (this.closed) return;
+        if (this.spaceAccess.inFlight && !await this.spaceAccess.settle()) return;
+        if (this.closed || this.spaceAccess.blocked(spaceId)) return;
         const scope = this.store.memory.get(scopeId);
         if (!scope || !this.store.matchesConnection(scope.connectionId)) return;
         const binding = this.store.row('SELECT boundAt FROM bindings WHERE objectId=? AND connectionId=? AND spaceId=?', scopeId, scope.connectionId, spaceId);
@@ -929,22 +1055,18 @@ export class PluginService {
             this.store.diagnostic('概览刷新繁忙；使用本地缓存');
             return;
         }
-        const revision = this.config.revision;
+        const revision = this.config.revision, permission = this.spaceAccess.revision;
         const work = withDeadline(budget.deadlineAt, async () => {
-            if (this.cloud.freeRequests <= 1) {
-                // The same startup budget covers waiting for an interactive cloud slot.
-                while (!this.closed && this.cloud.freeRequests <= 1)
-                    await withDeadline(budget.deadlineAt, () => this.cloud.nextRelease());
-                if (this.closed || this.config.revision !== revision) return;
-                const current = this.store.row('SELECT boundAt FROM bindings WHERE objectId=? AND connectionId=? AND spaceId=?', scopeId, scope.connectionId, spaceId);
-                if (current?.boundAt !== binding.boundAt) return;
-            }
+            if (this.spaceAccess.inFlight) await this.spaceAccess.settle();
+            if (this.closed || this.config.revision !== revision || this.spaceAccess.invalidated(permission, [spaceId])) return;
             throwIfExpired(budget.deadlineAt);
             budget.signal?.throwIfAborted();
             const data = await this.cloud.call<{ topic_detail_list: Record<string, unknown>[] }>('get/memory', { space_id: spaceId, page: 1, size: 10 }, this.cloudContext(undefined, { scopeId, spaceId }), budget);
             throwIfExpired(budget.deadlineAt);
             budget.signal?.throwIfAborted();
-            if (this.closed || this.config.revision !== revision) return;
+            if (this.spaceAccess.inFlight) await this.spaceAccess.settle();
+            if (this.closed || this.config.revision !== revision || this.spaceAccess.invalidated(permission, [spaceId])) return;
+            throwIfExpired(budget.deadlineAt);
             if (!Array.isArray(data.topic_detail_list)) throw new Error('云端概览缺少主题列表');
             this.store.saveProjectOverview(scopeId, scope.connectionId, spaceId, String(binding.boundAt), topicContent(data.topic_detail_list));
         }).catch(error => {
@@ -956,6 +1078,10 @@ export class PluginService {
     }
     private async sessionStarted(event: AgentEvent, deadlineAt?: number): Promise<EventResult> {
         const empty: EventResult = { sessionId: '', conversationId: null, context: '', overview: '' };
+        const budget = { deadlineAt: Math.min(deadlineAt ?? Infinity, Date.now() + 2000) };
+        try {
+            if (!await withDeadline(budget.deadlineAt, () => this.spaceAccess.check()) || this.closed) return empty;
+        } catch { return empty; }
         const known = this.store.row('SELECT id,cwd,objectId FROM sessions WHERE agentType=? AND nativeSessionId=?', event.agentType, event.nativeSessionId);
         const parent = event.parentNativeSessionId && this.store.row('SELECT objectId FROM sessions WHERE agentType=? AND nativeSessionId=?', event.agentType, event.parentNativeSessionId);
         const cwd = known ? String(known.cwd) : event.agentType === 'codex-cli' ? await this.codex.sessionDirectory(event.nativeSessionId) : event.cwd;
@@ -966,7 +1092,6 @@ export class PluginService {
         if (profile && cwd) this.store.creation.observe({ agentType: event.agentType, nativeSessionId: event.nativeSessionId, cwd, event: 'session-start', parentNativeSessionId: event.parentNativeSessionId });
         this.store.db.prepare('UPDATE create_hosts SET overviewDelivered=0 WHERE agentType=? AND nativeSessionId=?').run(event.agentType, event.nativeSessionId);
         this.store.db.prepare('UPDATE sessions SET overviewDelivered=0 WHERE agentType=? AND nativeSessionId=?').run(event.agentType, event.nativeSessionId);
-        const budget = { deadlineAt: Math.min(deadlineAt ?? Infinity, Date.now() + 2000) };
         await Promise.all(scope.spaceIds.map(spaceId => this.refreshOverview(scope.id, spaceId, budget)));
         if (this.closed || !this.store.matchesConnection(scope.connectionId) || this.store.memory.get(scope.id)?.enabledAt !== scope.enabledAt) return empty;
         const session = known ? this.store.session(String(known.id)) : undefined;
@@ -984,12 +1109,18 @@ export class PluginService {
         const scope = this.store.memory.get(objectId);
         if (!scope) throw new Error('Select an Agent and project binding');
         spaceId = spaceId.trim();
+        const revision = this.config.revision;
+        await this.spaceAccess.require(spaceId);
+        if (this.config.revision !== revision) throw new Error('The cloud connection changed; rebind the project');
         const result = this.automatic.bind(objectId, spaceId, () => this.store.bind(objectId, spaceId, this.config.value.baseUrl));
         this.wake();
         if (scope.agentType === 'doubao-work') await this.doubao.configure();
         return { ...result, overview: this.cachedOverview(objectId) };
     }
     unbind(scopeId: string, spaceId: string) {
+        const binding = this.store.binding(scopeId);
+        if (binding && !connectionError(this.config.value) && !this.store.matchesConnection(binding.connectionId))
+            throw new Error('Switch back to the original cloud connection to manage this binding');
         const result = this.store.unbind(scopeId, spaceId);
         this.automatic.bindingChanged();
         this.wake();
@@ -1020,12 +1151,15 @@ export class PluginService {
         const { query } = input;
         if (typeof query !== 'string' || !query.trim())
             return fail('INVALID_QUERY', 'Query must not be empty');
+        if (this.spaceAccess.inFlight && !await this.spaceAccess.settle())
+            return fail('UNAVAILABLE', 'Cloud connection changed during the request');
         if (input.context !== undefined && input.sessionId === undefined && input.conversationId === undefined) {
             const identity = await this.projectContext(input.context);
             if (!identity) return fail('CONTEXT_MISSING', 'The current host identity has expired');
             if (!contextScope(this, identity)?.spaceIds.length) {
                 const result = await personalMemory(this, { command: 'search', input: { ...input.options, query }, context: input.context });
-                if (!result.ok) return fail(result.status === 'CONTEXT_MISSING' ? 'CONTEXT_MISSING' : 'UNAVAILABLE', result.error?.message ?? 'Personal memory is unavailable');
+                if (!result.ok) return { ok:false, data:null, error:result.error,
+                    status:result.status === 'CONTEXT_MISSING' || isCloudStatus(result.status) ? result.status : 'UNAVAILABLE' };
                 const content = String(object(result.data).content ?? '');
                 return { ok: true, status: content ? 'FOUND' : 'EMPTY', data: { content }, error: null };
             }
@@ -1038,28 +1172,31 @@ export class PluginService {
         const session = this.store.session(turn.sessionId)!;
         const scope = this.store.memory.forSession(session);
         if (!scope) return fail('UNAVAILABLE', 'Memory is not enabled for the current Agent and project');
-        const binding = this.store.binding(session.objectId);
-        const revision = this.retrievalConnectionRevision;
+        const assertBindings = bindingSnapshot(this, scope);
         try {
-            if (!binding?.spaceIds.length || binding.connectionId !== connectionIdentity(this.config.value))
-                throw new Error('No usable Space bindings or the connection changed');
             throwIfExpired(input.deadlineAt);
-            const { content } = await this.cloud.call<{ content: string }>('search/memory', { user_id: this.config.value.userId, query, space_ids: binding.spaceIds, include_memory_view: ['detail_factual', 'preference', 'tool_memory', 'skill', 'profile', 'event', 'project'] }, this.cloudContext(session, { conversationId: turn.conversationId }), { deadlineAt: input.deadlineAt });
+            if (this.spaceAccess.inFlight) await this.spaceAccess.settle();
+            assertBindings();
+            const beforeSend = async () => {
+                if (this.spaceAccess.inFlight) await this.spaceAccess.settle();
+                const current = await this.searchTurn(input);
+                if (current?.sessionId !== turn.sessionId || current.conversationId !== turn.conversationId
+                    || !this.store.validContext(turn.sessionId, turn.conversationId))
+                    throw new ReadFailure(failure('CONTEXT_MISSING', 'The current host identity has expired'));
+                assertBindings();
+            };
+            const { content } = await this.cloud.call<{ content: string }>('search/memory', { user_id: this.config.value.userId, query, space_ids: scope.spaceIds, include_memory_view: ['detail_factual', 'preference', 'tool_memory', 'skill', 'profile', 'event', 'project'] }, this.cloudContext(session, { conversationId: turn.conversationId }), { deadlineAt: input.deadlineAt, beforeSend });
+            if (this.spaceAccess.inFlight) await this.spaceAccess.settle();
             throwIfExpired(input.deadlineAt);
-            if (input.context !== undefined && !await this.projectContext(input.context)) return fail('CONTEXT_MISSING', 'The current user turn changed');
-            if (this.retrievalConnectionRevision !== revision) return fail('UNAVAILABLE', 'Cloud connection configuration changed during retrieval');
-            const current = this.store.binding(session.objectId);
-            if (this.store.memory.forSession(session)?.enabledAt !== scope.enabledAt) return fail('UNAVAILABLE', 'Current Agent and project bindings changed');
-            if (current?.connectionId !== binding.connectionId || JSON.stringify(current.spaceIds) !== JSON.stringify(binding.spaceIds))
-                throw new Error('Space bindings changed during retrieval');
+            assertBindings();
             this.store.recall(session.id, turn.conversationId, 'search', query, content, 'returned');
             return { ok: true, status: content ? 'FOUND' : 'EMPTY', data: { content }, error: null };
         }
         catch (error) {
-            if (this.store.memory.forSession(session)?.enabledAt !== scope.enabledAt) return fail('UNAVAILABLE', 'Memory is not enabled for the current Agent and project');
             this.store.diagnostic(this.error(error));
             this.store.recall(session.id, turn.conversationId, 'search', query, '', 'failed');
-            return fail('UNAVAILABLE', 'Project memory is unavailable');
+            const result = operationFailure(error, this.error(error));
+            return { ...result, status:result.status === 'NOT_BOUND' || result.status === 'CONTEXT_MISSING' || isCloudStatus(result.status) ? result.status : 'UNAVAILABLE' };
         }
     }
     sync(): Promise<void> {
@@ -1071,16 +1208,39 @@ export class PluginService {
         });
         return this.syncing;
     }
+    private nextRecallCleanup = 0;
+    private nextTrimCheck = 0;
     private pruneTraces() {
         return this.pruning ??= this.pruneTraceBatches().finally(() => { this.pruning = undefined; });
     }
     private async pruneTraceBatches() {
+        this.automatic.expireSessions();
+        const pressure = this.store.captureCapacity().usedBytes >= trimThreshold;
+        const maxId = pressure ? Number(this.store.row('SELECT max(id) AS id FROM traces')?.id ?? 0) : 0;
         while (!this.closed && this.store.expireLiveTraces(this.deliveries)) await yieldToIO();
+        if (this.closed) return;
+        this.store.pruneMetadata();
+        if (Date.now() >= this.nextRecallCleanup) {
+            this.nextRecallCleanup = Date.now() + 60 * 60 * 1000;
+            await pruneRecallFiles(this.recallDirectory);
+        }
+        if (!pressure || this.closed) return;
+        this.nextTrimCheck = Date.now() + 60000;
+        let average = 0;
+        while (!this.closed && maxId) {
+            const before = this.store.captureCapacity().usedBytes;
+            if (before <= trimTarget) break;
+            const limit = average > 0 ? Math.min(100,Math.max(1,Math.floor((before-trimTarget)/average))) : 100;
+            const removed = this.store.expireLiveTraces(this.deliveries,{maxId,limit,bytes:before-trimTarget});
+            if (!removed) break;
+            await yieldToIO();
+            if (!this.closed) average = (before-this.store.captureCapacity().usedBytes)/removed;
+        }
     }
     private async runSync() {
         await this.pruneTraces();
         await this.capture();
-        // Explicit sync remains useful for CLI/tests, but cannot drain forever.
+        // Internal synchronization is bounded so capture and upload cannot drain forever.
         for (let pass = 0; pass < 20 && !this.closed; pass++) {
             await this.upload();
             if (this.closed) return;
@@ -1089,34 +1249,15 @@ export class PluginService {
         }
     }
     private historyReady() {
-        return !this.closed && !this.preparing && !this.config.value.paused && !connectionError(this.config.value)
-            && (!!this.automatic.next(this.sendingTo) || [...this.historyUploads].some(([id, job]) => !job.error
-                && this.store.memory.get(id)?.connectionId === connectionIdentity(this.config.value)
-                && this.deliveries.canQueue(1,job.waitingBytes) && !this.deliveries.historyRunning(id)));
+        return !this.closed && !this.preparing && !this.spaceAccess.inFlight && !this.config.value.paused && !connectionError(this.config.value)
+            && !!this.automatic.next(this.sendingTo);
     }
     private prepareHistory(): Promise<void> {
         if (this.preparing) return this.preparing;
         const job = this.automatic.next(this.sendingTo);
-        const step = job ? this.automatic.advance(job) : this.advanceHistory();
-        this.preparing = step.finally(() => { this.preparing = null; });
+        if (!job) return Promise.resolve();
+        this.preparing = this.automatic.advance(job).finally(() => { this.preparing = null; });
         return this.preparing;
-    }
-    private async advanceHistory() {
-        for (const [scopeId, job] of this.historyUploads) {
-            if (this.closed) return;
-            const scope = this.store.memory.get(scopeId);
-            if (!scope?.spaceIds.length) { await job.steps.return(undefined); this.historyUploads.delete(scopeId); continue; }
-            if (scope.connectionId !== connectionIdentity(this.config.value) || job.error) continue;
-            const failure = job.batchId ? this.deliveries.historyError(scopeId, job.batchId) : undefined;
-            if (failure) { job.error = failure; await job.steps.return(undefined); continue; }
-            if (!this.deliveries.canQueue(1,job.waitingBytes) || this.deliveries.historyRunning(scopeId)) continue;
-            try {
-                const next = await job.steps.next();
-                if (next.done) this.historyUploads.delete(scopeId);
-                else if (typeof next.value === 'number') job.waitingBytes = next.value;
-                else { job.batchId = next.value; job.waitingBytes = undefined; }
-            } catch (error) { job.error = this.error(error); }
-        }
     }
     private upload(): Promise<void> {
         if (this.uploading) return this.uploading;
@@ -1130,43 +1271,58 @@ export class PluginService {
         this.deliveries.expire();
         if (this.config.value.paused || connectionError(this.config.value)) return;
         this.liveQueued = true;
+        // Claim only the next batch. After each receipt recheck access and prefer
+        // newly queued live turns to unsent history, including during a rebind.
         for (let sent = 0; sent < 20; sent++) {
-            if (this.closed || this.config.value.paused || connectionError(this.config.value)) return;
+            if (this.spaceAccess.inFlight && !await this.spaceAccess.settle()) break;
+            if (this.closed || this.config.value.paused || connectionError(this.config.value)) break;
             if (this.liveQueued) {
                 this.liveQueued = false;
                 this.deliveries.queueLive();
             }
+            if (this.uploadThrottle && Date.now() < this.uploadThrottle.until) break;
             const queued = this.deliveries.nextPending();
-            if (!queued) return;
-            if (!this.cloud.freeRequests) {
-                await this.cloud.nextRelease();
-                continue;
-            }
+            if (!queued) break;
             const delivery = this.deliveries.ready(queued);
             if (!delivery) continue;
             const scope = this.store.memory.get(String(delivery.objectId));
             if (!scope?.spaceIds.includes(String(delivery.spaceId)) || scope.connectionId !== delivery.connectionId || scope.connectionId !== connectionIdentity(this.config.value)) continue;
-            const attempts = Number(delivery.attempts) + 1;
-            const userId = delivery.userId ?? this.config.value.userId;
-            this.deliveries.update(delivery, { status: 'sending', attempts, userId });
-            this.sendingTo = {scopeId:scope.id,spaceId:String(delivery.spaceId)};
-            try {
-                const data = await this.cloud.call<{ success: boolean; task_id?: string; status?: string }>('add/message', {
-                    ...this.deliveries.request(String(delivery.sessionId), String(delivery.spaceId), JSON.parse(String(delivery.messages))), user_id: userId,
-                }, this.deliveryContext(delivery));
-                if (data.success !== true || typeof data.task_id !== 'string' || !data.task_id.trim()) throw Object.assign(new Error('上传缺少接收确认或task_id'), { uncertain: true });
-                this.deliveries.update(delivery, { status: 'accepted', taskId: data.task_id, processingStatus: null, nextRunAt: 0, error: null });
-            } catch (error) {
-                const failure = error as { uncertain?: boolean; retryAfterMs?: number; httpStatus?: number; businessCode?: string | number };
-                if (!this.deliveries.isPending(delivery)) {
-                    if (failure.uncertain === false) this.deliveries.recordLateRejection(delivery);
-                    continue;
-                }
-                if (failure.uncertain === false && String(failure.businessCode) === '40305'
-                    && this.deliveries.splitRejected(delivery, failure.retryAfterMs)) continue;
-                const delay = retryDelay(attempts, failure.retryAfterMs);
-                this.deliveries.update(delivery, { status: failure.uncertain ? 'blocked' : 'pending', nextRunAt: Date.now() + delay, error: this.error(error) });
-            } finally { this.sendingTo = undefined; }
+            this.sendingTo = { scopeId: scope.id, spaceId: String(delivery.spaceId) };
+            try { await this.sendDelivery(delivery); }
+            finally { this.sendingTo = undefined; }
+            await yieldToIO();
+        }
+    }
+    private async sendDelivery(delivery: Record<string, any>) {
+        const attempts = Number(delivery.attempts) + 1;
+        const userId = delivery.userId ?? this.config.value.userId;
+        this.deliveries.update(delivery, { status: 'sending', attempts, userId });
+        try {
+            const data = await this.cloud.call<{ success: boolean; task_id?: string; status?: string }>('add/message',
+                this.deliveries.request(String(delivery.sessionId), String(delivery.spaceId), JSON.parse(String(delivery.messages)), userId),
+                this.deliveryContext(delivery));
+            if (data.success !== true || typeof data.task_id !== 'string' || !data.task_id.trim()) throw Object.assign(new Error('上传缺少接收确认或task_id'), { uncertain: true });
+            this.uploadThrottle = undefined;
+            this.deliveries.update(delivery, { status: 'accepted', taskId: data.task_id, processingStatus: null, nextRunAt: 0, error: null });
+        } catch (error) {
+            const failure = error as { uncertain?: boolean; retryAfterMs?: number; httpStatus?: number; businessCode?: string | number };
+            // A rate-limited response can follow acceptance. Hold this batch for
+            // review and back off the next unsent batch, never replay this one.
+            if (String(failure.businessCode) === '40309' && delivery.connectionId === this.store.connectionId()) {
+                const failures = (this.uploadThrottle?.failures ?? 0) + 1;
+                this.uploadThrottle = { failures, until: Date.now() + retryDelay(failures, failure.retryAfterMs) };
+            }
+            const limitError = uploadLimitError(failure.businessCode);
+            if (!this.deliveries.isPending(delivery)) {
+                if (!limitError && failure.uncertain === false) this.deliveries.recordLateRejection(delivery);
+                return;
+            }
+            if (limitError) {
+                this.deliveries.update(delivery, { status: 'blocked', nextRunAt: 0, error: limitError });
+                return;
+            }
+            const delay = retryDelay(attempts, failure.retryAfterMs);
+            this.deliveries.update(delivery, { status: failure.uncertain ? 'blocked' : 'pending', nextRunAt: Date.now() + delay, error: this.error(error) });
         }
     }
 

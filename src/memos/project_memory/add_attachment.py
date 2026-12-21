@@ -26,7 +26,7 @@ from .add_extraction import jsonable
 from .add_layout import current_schema, load_space_topics, mark_topics, topic_create
 from .add_merge import VersionConflictError
 from .add_store import PostgresAddStore, json_value, load_episode, read_space
-from .config import all_decisions, experience_topic_mode
+from .config import experience_topic_mode
 from .entry_recall import recall_entries
 from .entry_routing import routed_assignments
 
@@ -102,8 +102,7 @@ def _snapshots(cur: Any, space: str, ids: list[str]) -> dict:
 def refresh_topic_plan(store: PostgresAddStore, plan: dict, *, embedder: Any | None = None) -> dict:
     """Reload the Entry baseline while keeping every Episode's durable Topic assignment.
 
-    Also recalls, for each decision or experience draft, the entries of the whole Space that
-    may be the same rule or lesson (`entry_recall`): the plan carries them as
+    Also recalls, for each experience draft, potentially related lessons in the Space (`entry_recall`): the plan carries them as
     `assignment["recall"]` (draft id -> entry ids) and the Topics they live in as
     `recall_topics`, so S4 can revise an entry that belongs to another Topic.
     """
@@ -132,10 +131,6 @@ def refresh_topic_plan(store: PostgresAddStore, plan: dict, *, embedder: Any | N
     return out
 
 
-def _needs_recall(kind: str | None) -> bool:
-    return kind == "experience" or (kind == "decision" and not all_decisions())
-
-
 def _recall_queries(plan: dict) -> dict[str, str]:
     """The text one recall query sends per draft: its content and quote, spaces collapsed."""
     queries = {}
@@ -144,7 +139,7 @@ def _recall_queries(plan: dict) -> dict[str, str]:
             for draft in episode.get("drafts") or []:
                 if draft.get("committed") or draft.get("retry_entry_ids"):
                     continue
-                if _needs_recall(draft.get("kind")):
+                if draft.get("kind") == "experience":
                     text = " ".join(
                         part for part in (draft.get("content"), draft.get("quote")) if part
                     )
@@ -173,63 +168,42 @@ def _attach_recall(
     processed = set()
     for assignment in plan["assignments"]:
         assignment.pop("recall", None)
-        topic_id = assignment["topic"]["id"]
         recalled: dict[str, list[str]] = {}
         for episode in assignment["episodes"]:
-            # Decision recall uses this draft's assigned Topics, plus Space-wide hits.
-            scope = (
-                list(dict.fromkeys([topic_id, *(episode.get("topic_ids") or [])]))
-                if topic_id
-                else []
-            )
             for draft in episode.get("drafts") or []:
-                if not _needs_recall(draft.get("kind")):
+                if draft.get("kind") != "experience":
                     continue
                 did = draft["draft_id"]
                 if draft.get("committed") or did in processed:
                     continue
-                if draft["kind"] == "decision" and draft.get("retry_entry_ids"):
-                    cur.execute(sql.retry_decisions(schema), (space, draft["retry_entry_ids"]))
-                    rows = cur.fetchall()
-                elif draft["kind"] == "experience":
-                    processed.add(did)
-                    if retry_ids := draft.get("retry_entry_ids"):
-                        # A changed rank must not orphan a failed cross-Topic update.
-                        cur.execute(
-                            sql.retry_experiences(schema),
-                            (space, retry_ids),
-                        )
-                        rows = cur.fetchall()
-                    else:
-                        groups = (
-                            ["assigned", "other"]
-                            if assigned[did] and plan["experience_mode"] == "recall"
-                            else ["other"]
-                        )
-                        rows = [
-                            row
-                            for group in groups
-                            for row in recall_entries(
-                                cur,
-                                schema=schema,
-                                space_id=space,
-                                draft=draft,
-                                topic_ids=assigned[did],
-                                episode=episode,
-                                query_vector=vectors.get(did),
-                                experience_scope=group,
-                            )
-                        ]
-                else:
-                    rows = recall_entries(
-                        cur,
-                        schema=schema,
-                        space_id=space,
-                        draft=draft,
-                        topic_ids=plan.get("entry_routes", {}).get(did, scope),
-                        episode=episode,
-                        query_vector=vectors.get(did),
+                processed.add(did)
+                if retry_ids := draft.get("retry_entry_ids"):
+                    # A changed rank must not orphan a failed cross-Topic update.
+                    cur.execute(
+                        sql.retry_experiences(schema),
+                        (space, retry_ids),
                     )
+                    rows = cur.fetchall()
+                else:
+                    groups = (
+                        ["assigned", "other"]
+                        if assigned[did] and plan["experience_mode"] == "recall"
+                        else ["other"]
+                    )
+                    rows = [
+                        row
+                        for group in groups
+                        for row in recall_entries(
+                            cur,
+                            schema=schema,
+                            space_id=space,
+                            draft=draft,
+                            topic_ids=assigned[did],
+                            episode=episode,
+                            query_vector=vectors.get(did),
+                            experience_scope=group,
+                        )
+                    ]
                 recalled[draft["draft_id"]] = [row["id"] for row in rows]
                 homes.update(topic for row in rows for topic in row["topic_ids"])
         if recalled:
@@ -265,8 +239,8 @@ def _attach_topics(cur: Any, plan: dict, episodes: dict) -> tuple[dict, list[str
                     topic_create(
                         {
                             "topic_name": topic["topic_name"],
-                            "create_time": min(starts),
-                            "update_time": max(ends),
+                            "first_chat_time": min(starts),
+                            "last_chat_time": max(ends),
                         }
                     ),
                 )

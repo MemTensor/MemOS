@@ -24,7 +24,6 @@ CONTEXT = {"message_id": "m1", "quote": DEFAULT}
 
 @pytest.fixture(autouse=True)
 def enable(monkeypatch):
-    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", "all")
     monkeypatch.setenv("PROJECT_MEMORY_DECISION_STATUS_TOP_K", "0")
     monkeypatch.setenv("PROJECT_MEMORY_DECISION_SELECT", "false")
     monkeypatch.setenv("PROJECT_MEMORY_DECISION_PARTIAL", "true")

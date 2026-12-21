@@ -22,10 +22,10 @@ memos list
 memos list --topic-id '<Topic ID from results>' --type decision
 ```
 
-- `search` requires a query. Bound projects search personal memory and project memory from all bound Spaces in one cloud request. Unbound projects and independent terminals search personal memory only. Extended project search filters are not implemented; do not invent filter or Space arguments.
+- `search` requires a query. Bound projects search personal memory and project memory from all bound Spaces in one cloud request. Ordinary unbound projects and independent terminals search personal memory only. Sessions that lost their final Space through revocation must stop retrieval, even after a new binding or connection change. Extended project search filters are not implemented; do not invent filter or Space arguments.
 - Topic-entry `list` requires both `--topic-id` and `--type` (`decision`, `experience`, `timeline`). The server verifies the Topic belongs to the bindings captured when the request was accepted; missing or unrelated Topics fail without changing scope.
-- Without topic arguments, bound projects list topics across all currently bound Spaces, ordered by Space ID and paginated as one list. Each topic retains its `space_id`. The CLI does not scan other account Spaces or accept a Space selector. Unbound projects and independent terminals retain personal-memory lists.
-- An accepted project list finishes against its initial binding snapshot even if the host identity expires or bindings change during the read. Each new request validates the current identity and bindings.
+- Without topic arguments, bound projects list topics across all currently bound Spaces, ordered by Space ID and paginated as one list. Each topic retains its `space_id`. The CLI does not scan other account Spaces or accept a Space selector. Ordinary unbound projects and independent terminals retain personal-memory lists.
+- Project lists use a binding snapshot. A change to the relevant binding or cloud connection invalidates pending results. Never retry a failed project read as a personal query.
 - Project pagination defaults to `page=1`, `size=10`, maximum `size=50`. Use `--page` and `--size` for both topics and entries. Personal-only preference/tool-memory flags are rejected for project lists; personal pagination retains its existing cloud defaults.
 - Use `--format json` when passing returned IDs onward. A page is not a full inventory; follow `total`, `current`, `size`, and `pages`. Project errors and expired contexts do not fall back to personal memory.
 

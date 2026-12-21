@@ -1,9 +1,10 @@
+import { encodeTraceRaw, readTrace } from './trace-content.ts';
 import { filterBindRecords, isTraceControl } from '../adapters/_shared/bind-records.ts';
 import { hasTaskContent } from '../adapters/_shared/message-content.ts';
 import { normalizeTaskTrace } from '../adapters/_shared/task-trace.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { chmodSync } from 'node:fs';
-import { basename, isAbsolute, join, resolve, sep } from 'node:path';
+import { basename, isAbsolute, resolve } from 'node:path';
 import { codexReaderVersion, type CodexReaderState, type CodexSnapshot, type CodexTurn, type CodexSourceKind } from '../adapters/codex-cli/types.ts';
 import type { Message } from '../adapters/types.ts';
 import type { Store, Session } from './store.ts';
@@ -130,10 +131,11 @@ AND NOT EXISTS (SELECT 1 FROM codex_rounds r WHERE r.conversationId=batches.conv
                 (SELECT es.sourcePath FROM codex_event_sources es JOIN (${events}) m ON m.sourceId=es.sourceId))`, selected, selected);
             for (const source of sources) {
                 let scrubbed: string | null = null;
-                const cached = this.store.row('SELECT state FROM codex_sources WHERE path=?', String(source.path));
+                const cached = this.store.row('SELECT state,updatedAt FROM codex_sources WHERE path=?', String(source.path));
                 try { scrubbed = this.checkpoint(JSON.parse(String(cached?.state)) as CodexReaderState); }
                 catch (error) { if (!(error instanceof SyntaxError || error instanceof TypeError)) throw error; }
-                this.store.db.prepare('UPDATE codex_sources SET state=? WHERE path=?').run(scrubbed, String(source.path));
+                const updatedAt = new Date(Math.max(Date.now(), Date.parse(String(cached?.updatedAt)) + 1)).toISOString();
+                this.store.db.prepare('UPDATE codex_sources SET state=?,updatedAt=? WHERE path=?').run(scrubbed, updatedAt, String(source.path));
             }
         }
         this.store.db.prepare(`UPDATE codex_execution_sources SET gaps=json_insert(gaps,'$[#]','expired_user')
@@ -143,12 +145,20 @@ AND NOT EXISTS (SELECT 1 FROM codex_rounds r WHERE r.conversationId=batches.conv
         this.store.db.prepare(`DELETE FROM codex_event_sources WHERE sourceId IN (SELECT sourceId FROM (${events}))`).run(selected);
         this.store.db.prepare('DELETE FROM codex_event_meta WHERE traceId IN (SELECT value FROM json_each(?))').run(selected);
     }
-    apply(snapshots: CodexSnapshot[], options: { prepareUploads?: boolean; requireBinding?: boolean; historical?: boolean; liveScopes?: ReadonlyMap<string, string> } = {}) {
+    apply(snapshots: CodexSnapshot[], options: { prepareUploads?: boolean; requireBinding?: boolean; historical?: boolean; rootIds?: string[]; liveScopes?: ReadonlyMap<string, string> } = {}) {
         return this.transaction(() => {
+            const affected = new Set(options.rootIds ?? snapshots.flatMap(snapshot => snapshot.turns.map(turn => turn.rootTurnId)));
             for (const snapshot of snapshots) {
                 if (!snapshot.sourcePath || !snapshot.nativeSessionId) continue;
+                if (!options.rootIds) for (const row of this.store.rows('SELECT rootTurnId FROM codex_execution_sources WHERE sourcePath=?', snapshot.sourcePath)) affected.add(String(row.rootTurnId));
                 this.filterExpired(snapshot);
+                if (options.rootIds) {
+                    const roots = JSON.stringify(options.rootIds);
+                    this.store.db.prepare('DELETE FROM codex_execution_sources WHERE sourcePath=? AND rootTurnId IN (SELECT value FROM json_each(?))').run(snapshot.sourcePath, roots);
+                    this.store.db.prepare('DELETE FROM codex_event_sources WHERE sourcePath=? AND sourceId IN (SELECT sourceId FROM codex_event_meta WHERE rootTurnId IN (SELECT value FROM json_each(?)))').run(snapshot.sourcePath, roots);
+                }
                 if (!hasCodexActivity(snapshot)) {
+                    if (options.rootIds) continue;
                     const prior = this.store.row('SELECT gaps FROM codex_source_meta WHERE sourcePath=?', snapshot.sourcePath);
                     if (prior && (this.store.row('SELECT 1 FROM codex_execution_sources WHERE sourcePath=? LIMIT 1', snapshot.sourcePath)
                         || this.store.row('SELECT 1 FROM codex_event_sources WHERE sourcePath=? LIMIT 1', snapshot.sourcePath))) {
@@ -156,9 +166,11 @@ AND NOT EXISTS (SELECT 1 FROM codex_rounds r WHERE r.conversationId=batches.conv
                     }
                     continue;
                 }
+                if (!options.rootIds) {
+                    this.store.db.prepare('DELETE FROM codex_execution_sources WHERE sourcePath=?').run(snapshot.sourcePath);
+                    this.store.db.prepare('DELETE FROM codex_event_sources WHERE sourcePath=?').run(snapshot.sourcePath);
+                }
                 this.store.db.prepare(`INSERT INTO codex_source_meta VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(sourcePath) DO UPDATE SET nativeSessionId=excluded.nativeSessionId,cwd=excluded.cwd,parentNativeSessionId=excluded.parentNativeSessionId,agentPath=excluded.agentPath,sourceKind=excluded.sourceKind,startedAt=excluded.startedAt,gaps=excluded.gaps`).run(snapshot.sourcePath, snapshot.nativeSessionId, snapshot.cwd, snapshot.parentNativeSessionId ?? null, snapshot.agentPath ?? null, snapshot.sourceKind, snapshot.startedAt ?? null, JSON.stringify(snapshot.gaps));
-                this.store.db.prepare('DELETE FROM codex_execution_sources WHERE sourcePath=?').run(snapshot.sourcePath);
-                this.store.db.prepare('DELETE FROM codex_event_sources WHERE sourcePath=?').run(snapshot.sourcePath);
                 if (!['user', 'subagent'].includes(snapshot.sourceKind)) continue;
                 const scopeId = options.liveScopes?.get(snapshot.sourcePath);
                 for (const turn of snapshot.turns) {
@@ -173,22 +185,23 @@ AND NOT EXISTS (SELECT 1 FROM codex_rounds r WHERE r.conversationId=batches.conv
                         let meta = this.store.row('SELECT traceId FROM codex_event_meta WHERE sourceId=source_key(?)', sourceId);
                         if (!meta) {
                             const isLive = scopeId && this.store.memory.allows(scopeId, record.message.chat_time);
-                            const inserted = this.store.db.prepare('INSERT INTO traces(sessionId,conversationId,sourceId,raw,message,createdAt,isLive) VALUES(NULL,NULL,?,?,?,?,?)').run(this.store.sourceKey(`codex:v2:${sourceId}`), JSON.stringify(normalized.raw), JSON.stringify(normalized.message), now(), isLive ? 1 : 0);
+                            const inserted = this.store.db.prepare('INSERT INTO traces(sessionId,conversationId,sourceId,raw,message,createdAt,isLive) VALUES(NULL,NULL,?,?,?,?,?)').run(this.store.sourceKey(`codex:v2:${sourceId}`), encodeTraceRaw(normalized.raw, normalized.message), JSON.stringify(normalized.message), now(), isLive ? 1 : 0);
                             meta = { traceId: Number(inserted.lastInsertRowid) };
                         } else if ((isTraceControl(record) || hasTaskContent(record.message))
                             && (!(isTraceControl(record) || Array.isArray((record.raw as Record<string, unknown>).bindCallIds)) || !this.bindingAuditFrozen(Number(meta.traceId)))) {
-                            this.store.db.prepare('UPDATE traces SET raw=?,message=? WHERE id=?').run(JSON.stringify(normalized.raw), JSON.stringify(normalized.message), Number(meta.traceId));
+                            const raw = encodeTraceRaw(normalized.raw, normalized.message), message = JSON.stringify(normalized.message);
+                            this.store.db.prepare('UPDATE traces SET raw=?,message=? WHERE id=? AND (raw<>? OR message<>?)').run(raw, message, Number(meta.traceId), raw, message);
                         }
                         this.store.db.prepare(`INSERT INTO codex_event_meta(sourceId,traceId,originSessionId,nativeTurnId,rootTurnId,sourceOrdinal,agentPath) VALUES(?,?,?,?,?,?,?) ON CONFLICT(sourceId) DO UPDATE SET originSessionId=excluded.originSessionId,nativeTurnId=excluded.nativeTurnId,rootTurnId=excluded.rootTurnId,sourceOrdinal=excluded.sourceOrdinal,agentPath=excluded.agentPath`).run(this.store.sourceKey(sourceId), Number(meta.traceId), record.originSessionId || snapshot.nativeSessionId, record.nativeTurnId ?? turn.nativeTurnId, turn.rootTurnId, record.sourceOrdinal, record.agentPath ?? snapshot.agentPath ?? null);
                         this.store.db.prepare('INSERT OR REPLACE INTO codex_event_sources(sourcePath,sourceId,messageHash) VALUES(?,?,?)').run(snapshot.sourcePath, this.store.sourceKey(sourceId), hash(record.message));
                     }
                 }
             }
-            const roots = options.historical ? [...new Set(snapshots.flatMap(snapshot=>snapshot.turns.map(turn=>turn.rootTurnId)))] : undefined;
-            this.reconcile(options.requireBinding,roots);
-            if (!options.historical) this.pruneEmptySessions();
-            if (options.prepareUploads) this.prepareUploads(options.requireBinding);
-            return { rounds: Number(this.store.row('SELECT count(*) AS n FROM codex_rounds')?.n ?? 0) };
+            const roots = [...affected];
+            if (roots.length) this.reconcile(options.requireBinding, roots, !!options.historical);
+            if (!options.historical) this.pruneEmptySessions(snapshots.map(snapshot => snapshot.nativeSessionId));
+            if (options.prepareUploads) this.prepareUploads(options.requireBinding, roots);
+            return { rounds: Number(this.store.row('SELECT count(*) AS n FROM codex_rounds')?.n ?? 0), rootIds: roots };
         });
     }
     private bindingAuditFrozen(traceId: number): boolean {
@@ -197,11 +210,11 @@ AND NOT EXISTS (SELECT 1 FROM codex_rounds r WHERE r.conversationId=batches.conv
             && !!this.store.row('SELECT 1 FROM batch_traces bt JOIN batches b ON b.id=bt.batchId WHERE bt.traceId=? AND (b.attempts>0 OR b.uploaded=1)', traceId);
     }
     /** Remove only proven initialization-only sources, never unresolved or audit-bearing work. */
-    pruneEmptySessions() {
+    pruneEmptySessions(nativeIds?: string[]) {
         return this.transaction(() => {
             const tables = new Set(this.store.rows("SELECT name FROM sqlite_master WHERE type='table'").map(row => String(row.name)));
             let removed = 0;
-            for (const source of this.metadata().values()) {
+            for (const source of this.metadata(nativeIds).values()) {
                 if (source.sourceKind !== 'user' || source.gaps.length || source.parentNativeSessionId) continue;
                 const nativeId = source.nativeSessionId;
                 if (this.store.row('SELECT 1 FROM codex_execution_sources WHERE nativeSessionId=? LIMIT 1', nativeId)
@@ -247,10 +260,20 @@ AND NOT EXISTS (SELECT 1 FROM codex_rounds r WHERE r.conversationId=batches.conv
             return removed;
         });
     }
-    private reconcile(requireBinding = false, rootIds?: string[]): void {
+    private reconcile(requireBinding = false, rootIds?: string[], historical = false): void {
+        if (rootIds) {
+            // Include both roots of conflicting mirrors without falling back to every execution.
+            const related = new Set(rootIds);
+            for (;;) {
+                const rows = this.store.rows(`SELECT DISTINCT rootTurnId FROM codex_execution_sources WHERE (nativeSessionId,nativeTurnId) IN
+                    (SELECT nativeSessionId,nativeTurnId FROM codex_execution_sources WHERE rootTurnId IN (SELECT value FROM json_each(?)))`, JSON.stringify([...related]));
+                const before = related.size;
+                for (const row of rows) related.add(String(row.rootTurnId));
+                if (related.size === before) break;
+            }
+            rootIds.splice(0, rootIds.length, ...related);
+        }
         const executions = this.executions(rootIds);
-        // Immutable history sources each cover one root. Fall back if another source disputes attribution.
-        if (rootIds && executions.some(execution=>execution.gaps.includes('root_identity_conflict'))) return this.reconcile(requireBinding);
         const nativeIds = rootIds ? [...new Set(executions.map(item=>item.nativeSessionId))] : undefined;
         const metadata = this.metadata(nativeIds);
         const roots = rootIds ? [JSON.stringify(rootIds)] : [];
@@ -273,7 +296,7 @@ AND NOT EXISTS (SELECT 1 FROM codex_rounds r WHERE r.conversationId=batches.conv
             if (session && frozen.has(session.id)) { local.set(source.nativeSessionId, session); continue; }
             const task = session && this.store.row('SELECT t.projectId,p.root FROM tasks t LEFT JOIN projects p ON p.id=t.projectId WHERE t.id=?', session.taskId);
             const conflict = source.gaps.includes('source_directory_conflict') ? '多个原始轨迹的目录不一致'
-                : task?.projectId && !(cwd + sep).startsWith(join(resolve(String(task.root)), sep)) ? '原始目录与已登记项目不一致' : undefined;
+                : task?.projectId && cwd !== resolve(String(task.root)) ? '原始目录与已登记项目不一致' : undefined;
             if (conflict) {
                 const message = `Codex 会话目录冲突，保留原归属: ${source.nativeSessionId} (${conflict})`;
                 if (!this.store.row('SELECT id FROM diagnostics WHERE message=?', message)) this.store.diagnostic(message);
@@ -365,22 +388,23 @@ AND NOT EXISTS (SELECT 1 FROM codex_rounds r WHERE r.conversationId=batches.conv
             this.store.db.prepare('UPDATE turns SET createdAt=COALESCE(?,createdAt),completedAt=? WHERE id=?').run(startedAt ?? null, captureStatus === 'complete' ? completedAt ?? now() : null, conversationId);
         }
         // Historical imports may overlap a live conversation. They never advance its current turn.
-        if (rootIds) return;
-        this.store.db.prepare(`DELETE FROM codex_context_reservations WHERE EXISTS(SELECT 1 FROM codex_execution_map m WHERE m.nativeSessionId=codex_context_reservations.nativeSessionId AND m.nativeTurnId=codex_context_reservations.nativeTurnId AND m.ownerSessionId NOT IN (${placeholders}))`).run(...frozenIds);
+        if (historical) return;
+        const nativeFilter = rootIds ? ' AND nativeSessionId IN (SELECT value FROM json_each(?))' : '';
+        this.store.db.prepare(`DELETE FROM codex_context_reservations WHERE EXISTS(SELECT 1 FROM codex_execution_map m WHERE m.nativeSessionId=codex_context_reservations.nativeSessionId AND m.nativeTurnId=codex_context_reservations.nativeTurnId AND m.ownerSessionId NOT IN (${placeholders}))${nativeFilter}`).run(...frozenIds, ...(rootIds ? [JSON.stringify([...metadata.keys()])] : []));
         // The source parser, not a historical hook arrival, selects the most recent active context.
         for (const [nativeId, session] of local) {
             if (frozen.has(session.id)) continue;
-            const latest = executions.filter(execution => execution.nativeSessionId === nativeId && execution.conversationId).sort((a, b) => String(a.startedAt ?? '').localeCompare(String(b.startedAt ?? ''))).at(-1);
+            const latest = this.store.row('SELECT conversationId FROM codex_execution_map WHERE nativeSessionId=? ORDER BY startedAt DESC,rowid DESC LIMIT 1', nativeId);
             const reservation = this.store.row('SELECT conversationId FROM codex_context_reservations WHERE nativeSessionId=? ORDER BY createdAt DESC,rowid DESC LIMIT 1', nativeId);
-            if (reservation || latest) this.store.db.prepare('UPDATE sessions SET currentTurnId=? WHERE id=?').run(reservation ? String(reservation.conversationId) : latest!.conversationId!, session.id);
+            if (reservation || latest) this.store.db.prepare('UPDATE sessions SET currentTurnId=? WHERE id=?').run(reservation ? String(reservation.conversationId) : String(latest!.conversationId), session.id);
         }
-        this.store.db.prepare(`UPDATE batches SET status='blocked',error='旧版 Codex 轨迹需原始记录回放修复' WHERE uploaded=0 AND status='pending' AND sessionId IN(SELECT id FROM sessions WHERE agentType='codex-cli') AND sessionId NOT IN (${placeholders}) AND NOT EXISTS(SELECT 1 FROM codex_rounds r WHERE r.conversationId=batches.conversationId)`).run(...frozenIds);
+        if (!rootIds) this.store.db.prepare(`UPDATE batches SET status='blocked',error='旧版 Codex 轨迹需原始记录回放修复' WHERE uploaded=0 AND status='pending' AND sessionId IN(SELECT id FROM sessions WHERE agentType='codex-cli') AND sessionId NOT IN (${placeholders}) AND NOT EXISTS(SELECT 1 FROM codex_rounds r WHERE r.conversationId=batches.conversationId)`).run(...frozenIds);
     }
     private callRecord(records: TraceRow[], execution: Execution, callId: string) {
         return records.find(row => row.originSessionId === execution.nativeSessionId && row.nativeTurnId === execution.nativeTurnId && ((row.message as { tool_calls?: { id?: string }[] }).tool_calls ?? []).some(call => call.id === callId));
     }
     roundRecords(conversationId: string): TraceRow[] {
-        return this.store.rows(`SELECT t.*,m.sourceId AS canonicalSourceId,m.originSessionId,m.nativeTurnId,m.rootTurnId,m.sourceOrdinal,m.agentPath FROM traces t JOIN codex_event_meta m ON m.traceId=t.id LEFT JOIN internal_id_values identity ON identity.kind='source' AND identity.key=m.sourceId WHERE t.conversationId=? AND EXISTS(SELECT 1 FROM codex_event_sources s WHERE s.sourceId=m.sourceId) ORDER BY json_extract(t.message,'$.chat_time') ASC NULLS LAST,m.originSessionId,m.sourceOrdinal,coalesce(identity.originalValue,m.sourceId)`, conversationId).map(row => ({ ...row, sourceId: row.canonicalSourceId, raw: JSON.parse(String(row.raw)), message: JSON.parse(String(row.message)) }));
+        return this.store.rows(`SELECT t.*,m.sourceId AS canonicalSourceId,m.originSessionId,m.nativeTurnId,m.rootTurnId,m.sourceOrdinal,m.agentPath FROM traces t JOIN codex_event_meta m ON m.traceId=t.id LEFT JOIN internal_id_values identity ON identity.kind='source' AND identity.key=m.sourceId WHERE t.conversationId=? AND EXISTS(SELECT 1 FROM codex_event_sources s WHERE s.sourceId=m.sourceId) ORDER BY json_extract(t.message,'$.chat_time') ASC NULLS LAST,m.originSessionId,m.sourceOrdinal,coalesce(identity.originalValue,m.sourceId)`, conversationId).map(row => ({ ...row, sourceId: row.canonicalSourceId, ...readTrace(row) }));
     }
     private dependencyEdges(records: TraceRow[], executions: Execution[]): [string, string][] {
         const edges: [string, string][] = [];
@@ -396,19 +420,22 @@ AND NOT EXISTS (SELECT 1 FROM codex_rounds r WHERE r.conversationId=batches.conv
         }
         return edges;
     }
-    orderedRoundRecords(conversationId: string): TraceRow[] {
-        const records = this.roundRecords(conversationId);
+    orderedRoundRecords(conversationId: string, native?: TraceRow[]): TraceRow[] {
+        const records = native ? native.sort((a,b) => String(a.message.chat_time).localeCompare(String(b.message.chat_time))
+            || String(a.originSessionId).localeCompare(String(b.originSessionId)) || Number(a.sourceOrdinal)-Number(b.sourceOrdinal)
+            || String(a.sourceId).localeCompare(String(b.sourceId))) : this.roundRecords(conversationId);
         const rootIds = [...new Set(records.map(record=>String(record.rootTurnId)))];
         return orderTraceRecords(records, this.dependencyEdges(records, this.executions(rootIds))).records;
     }
-    prepareUploads(requireBinding = false) {
+    prepareUploads(requireBinding = false, rootIds?: string[]) {
         this.transaction(() => {
-            const batches = new Map(this.store.batches().map(batch => [batch.conversationId, batch]));
-            for (const round of this.store.rows('SELECT * FROM codex_rounds ORDER BY startedAt,ownerSessionId,conversationId')) {
+            const rounds = rootIds ? this.store.rows('SELECT * FROM codex_rounds WHERE rootTurnId IN (SELECT value FROM json_each(?)) ORDER BY startedAt,ownerSessionId,conversationId', JSON.stringify(rootIds))
+                : this.store.rows('SELECT * FROM codex_rounds ORDER BY startedAt,ownerSessionId,conversationId');
+            for (const round of rounds) {
                 const owner = this.store.session(String(round.ownerSessionId));
                 const scope = owner && this.store.memory.get(owner.objectId);
                 if (scope ? !scope.spaceIds.length : requireBinding) continue;
-                const id = String(round.conversationId), existing = batches.get(id);
+                const id = String(round.conversationId), existing = this.store.batchForTurn(id);
                 if (this.store.creation?.turnExcluded(String(round.ownerSessionId), id)) continue;
                 if (existing?.attempts || existing?.uploaded) {
                     if (!round.snapshotHash) {
@@ -422,7 +449,7 @@ AND NOT EXISTS (SELECT 1 FROM codex_rounds r WHERE r.conversationId=batches.conv
                     if (existing) this.store.updateBatch(existing.id, { status: 'blocked', error: 'Codex 整轮轨迹尚未收齐' });
                     continue;
                 }
-                if (existing && round.snapshotHash === round.eventSetHash && (['pending', 'deferred', 'manual', 'cancelled'].includes(existing.status) || existing.error === '整轮轨迹超出保守上传容量；完整内容已保留')) continue;
+                if (existing && round.snapshotHash === round.eventSetHash && (['pending', 'deferred', 'local_only', 'cancelled'].includes(existing.status) || existing.error === '整轮轨迹超出保守上传容量；完整内容已保留')) continue;
                 const messages = this.store.uploadTraces(String(round.ownerSessionId), this.orderedRoundRecords(id)).map(row => row.message), payload = JSON.stringify(messages);
                 if (!messages.length) continue;
                 const batchId = existing?.id ?? randomUUID(), session = this.store.session(String(round.ownerSessionId))!;
@@ -460,24 +487,43 @@ AND NOT EXISTS (SELECT 1 FROM codex_rounds r WHERE r.conversationId=batches.conv
     }
     hasSession(id: string) { return !!this.store.row("SELECT m.nativeSessionId FROM codex_source_meta m JOIN sessions s ON s.nativeSessionId=m.nativeSessionId AND s.agentType='codex-cli' WHERE s.id=? LIMIT 1", id); }
     decorateSessions(sessions: Row[]): Row[] {
-        const meta = this.metadata();
-        return sessions.filter(session => session.agentType !== 'codex-cli' || meta.get(String(session.nativeSessionId))?.sourceKind === 'user').map(session => {
-            const projectId = this.store.row('SELECT projectId FROM tasks WHERE id=?', String(session.taskId))?.projectId ?? null;
+        const meta = this.metadata(sessions.filter(session => session.agentType === 'codex-cli').map(session => String(session.nativeSessionId)));
+        const visible = sessions.filter(session => session.agentType !== 'codex-cli' || meta.get(String(session.nativeSessionId))?.sourceKind === 'user');
+        const projects = new Map(this.store.rows('SELECT id,projectId FROM tasks WHERE id IN (SELECT value FROM json_each(?))',
+            JSON.stringify(visible.map(session => session.taskId))).map(task => [String(task.id), task.projectId]));
+        // Lists need eligible round counts and clocks, not the detail view's event ordering.
+        const stats = new Map(this.store.rows(`SELECT r.ownerSessionId,count(*) AS turnCount,
+            min(nullif(r.startedAt,'')) AS startedAt,max(nullif(r.startedAt,'')) AS lastStartedAt,max(nullif(r.completedAt,'')) AS completedAt
+            FROM codex_rounds r WHERE r.ownerSessionId IN (SELECT value FROM json_each(?))
+            AND EXISTS(SELECT 1 FROM traces t JOIN codex_event_meta m ON m.traceId=t.id JOIN codex_event_sources es ON es.sourceId=m.sourceId
+                WHERE t.conversationId=r.conversationId AND NOT(json_extract(t.message,'$.role')='system'
+                    AND coalesce(json_extract(t.raw,'$.type'),'') IN ('memos-bind-operation','memos-skill-read')))
+            GROUP BY r.ownerSessionId`, JSON.stringify(visible.filter(session => session.agentType === 'codex-cli').map(session => session.id)))
+            .map(summary => [String(summary.ownerSessionId), summary]));
+        return visible.map(session => {
+            const projectId = projects.get(String(session.taskId)) ?? null;
             const source = meta.get(String(session.nativeSessionId));
             if (session.agentType !== 'codex-cli' || !source) return { ...session, projectId };
-            const rounds = this.rounds(String(session.id));
-            return { ...session, projectId, sourceKind: source.sourceKind, sourceStartedAt: minimum([source.startedAt, ...rounds.map(round => round.startedAt as string)]), lastActivityAt: maximum(rounds.flatMap(round => [round.completedAt as string, round.startedAt as string])), turnCount: rounds.length };
+            const summary = stats.get(String(session.id));
+            return { ...session, projectId, sourceKind: source.sourceKind,
+                sourceStartedAt: minimum([source.startedAt, summary?.startedAt as string | null]),
+                lastActivityAt: maximum([summary?.lastStartedAt as string | null, summary?.completedAt as string | null]),
+                turnCount: Number(summary?.turnCount ?? 0) };
         });
     }
     rounds(sessionId: string): Row[] {
         return this.store.rows(`SELECT r.* FROM codex_rounds r WHERE ownerSessionId=? AND EXISTS(SELECT 1 FROM traces t JOIN codex_event_meta m ON m.traceId=t.id JOIN codex_event_sources es ON es.sourceId=m.sourceId WHERE t.conversationId=r.conversationId AND NOT(json_extract(t.message,'$.role')='system' AND coalesce(json_extract(t.raw,'$.type'),'') IN ('memos-bind-operation','memos-skill-read'))) ORDER BY r.startedAt,(SELECT MIN(m.sourceOrdinal) FROM traces t JOIN codex_event_meta m ON m.traceId=t.id JOIN sessions s ON s.id=r.ownerSessionId WHERE t.conversationId=r.conversationId AND m.originSessionId=s.nativeSessionId AND json_extract(t.message,'$.role')='user'),r.rootTurnId`, sessionId);
     }
-    detail(id: string, page: number, size: number, unit: 'trace' | 'turn') {
+    roundPage(id: string, page: number, size: number, unit: 'trace' | 'turn') {
         const all = this.rounds(id), selected = unit === 'turn' ? all.slice((page - 1) * size, page * size) : all;
         const groups = selected.map(round => ({ ...round, captureStatus: String(round.captureStatus), executionStatus: String(round.executionStatus), id: String(round.conversationId), roundNumber: all.findIndex(item => item.conversationId === round.conversationId) + 1, gaps: JSON.parse(String(round.gaps)), uploadOutOfDate: !!round.snapshotHash && round.snapshotHash !== round.eventSetHash, traces: this.orderedRoundRecords(String(round.conversationId)).filter(row => !isTraceControl({ sourceId: String(row.sourceId), raw: row.raw, message: row.message as Message })) }));
+        const session = this.decorateSessions([this.store.session(id)! as unknown as Row])[0] ?? this.store.session(id)!;
+        return { session, groups, turns: all, total: all.length };
+    }
+    detail(id: string, page: number, size: number, unit: 'trace' | 'turn') {
+        const { session, groups, turns: all } = this.roundPage(id, page, size, unit);
         const completeTraces = groups.flatMap(group => group.traces);
         const traces = unit === 'turn' ? completeTraces : completeTraces.slice((page - 1) * size, page * size);
-        const session = this.decorateSessions([this.store.session(id)! as unknown as Row])[0] ?? this.store.session(id);
         return { session, turns: all, traces, groups: unit === 'turn' ? groups : undefined, recalls: this.store.rows('SELECT * FROM recalls WHERE sessionId=? ORDER BY createdAt', id).map(row => ({ ...row, data: JSON.parse(String(row.data)) })), batches: this.store.sessionBatches(id), total: unit === 'turn' ? all.length : completeTraces.length, page, size };
     }
 }

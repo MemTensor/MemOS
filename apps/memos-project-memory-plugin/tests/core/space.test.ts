@@ -12,7 +12,7 @@ import { installAdapter } from '../../src/adapters/installer.ts';
 import { DoubaoHost } from '../../src/adapters/doubao-work/host.ts';
 import { ack, metadata, lifecycle, logName } from '../helpers/doubao-log.ts';
 import { mkdtempSync, rmSync } from 'node:fs';
-import { PluginService as ConfiguredPluginService, configureAgent } from '../helpers/configured-service.ts';
+import { accountSpaces, PluginService as ConfiguredPluginService, configureAgent } from '../helpers/configured-service.ts';
 import { createServer, type Server } from 'node:http';
 
 // automatic-space
@@ -27,7 +27,7 @@ import { createServer, type Server } from 'node:http';
     const uploads: { session: string; messages: any[]; spaces: string[] }[] = [];
     let create = async () => ({ space_id: 'automatic-space' });
     function configure() {
-      service.configure({ apiKey: 'fixture-key', historyLookback: { count: 1, unit: 'days' }, historyTurnLimit: 2 });
+      service.configure({ apiKey: 'fixture-key', historyLookback: { count: 1, unit: 'days' }, historyTurnLimit: 2 }); accountSpaces(service, 'existing', 'other-space', 'automatic-space');
       service.cloud.call = async (endpoint, input: any) => {
         if (endpoint === 'create/space') { creations++; assert.deepEqual(input, { space_name: 'project' }); return await create() as any; }
         if (endpoint === 'get/memory') return { topic_detail_list: [] } as any;
@@ -103,15 +103,127 @@ import { createServer, type Server } from 'node:http';
     assert.equal(f.service.store.rows('SELECT * FROM auto_history_jobs').length, 1);
   });
 
-  test('unknown cloud outcomes are not retried by the next session or a restart', async t => {
+  test('Viewer can recover a creation interrupted before a receipt even without another Agent session', async t => {
+    const f = await fixture(t);
+    const agentType = 'cursor-cli', root = f.root;
+    const other = f.service.store.bindProject('project', root, 'other-space', f.service.config.value.baseUrl, 'grok-build');
+    const scope = f.service.store.memory.ensure(other.id, agentType);
+    f.service.store.setCreating(scope, f.service.config.value.baseUrl);
+    await f.reopen();
+    assert.equal(f.service.store.binding(scope)?.status, 'unbound');
+    const bound = await f.service.bindProject({ agentType, root, spaceId: 'existing' });
+    assert.equal(bound.scopeId, scope);
+    assert.deepEqual(f.service.store.binding(scope)?.spaceIds, ['existing']);
+    assert.deepEqual(f.service.store.binding(other.scopeId)?.spaceIds, ['other-space']);
+    assert.equal(f.creations, 0);
+  });
+
+  test('manual binding waits for in-flight automatic creation and recovers an unknown outcome after restart', async t => {
     const f = await fixture(t);
     await f.session('one', f.root, f.turn('one', f.time(-1000), false));
-    f.setCreate(async () => { throw Object.assign(new Error('fixture lost receipt'), { uncertain: true }); });
+    const project = { agentType: 'codex-cli', root: f.root };
+    let release!: () => void, started!: () => void;
+    const entered = new Promise<void>(resolve => { started = resolve; });
+    const waiting = new Promise<void>(resolve => { release = resolve; });
+    f.setCreate(async () => { started(); await waiting; throw Object.assign(new Error('lost receipt'), { uncertain: true }); });
+    const first = f.service.createContext(f.identity('one', 'one'));
+    await entered;
+    try {
+      await assert.rejects(f.service.bindProject({ ...project, spaceId: 'existing' }), /creation is in progress/);
+    } finally { release(); await first; }
+    await f.reopen();
+    const { createContext: context } = await f.service.createContext(f.identity('one', 'one'));
+    const state = f.service.bindingState().find(scope => scope.agentType === 'codex-cli');
+    assert.equal(state?.bindingStatus, 'unbound');
+    const list = await f.service.listSpaces({ scope: 'project' }, context);
+    assert.equal((list.data as any).notice, undefined);
+    const scope = f.service.store.memory.all().find(item => item.agentType === project.agentType)!;
+    f.service.store.db.exec("CREATE TRIGGER reject_history BEFORE INSERT ON auto_history_jobs BEGIN SELECT RAISE(ABORT,'fixture rollback'); END");
+    const failed = await f.service.bindDialog({ context, spaceId: 'existing' });
+    assert.match(failed.error!.message, /fixture rollback/);
+    assert.equal(f.service.store.binding(scope.id)?.status, 'unbound');
+    f.service.store.db.exec('DROP TRIGGER reject_history');
+    const bound = await f.service.bindDialog({ context, spaceId: 'existing' });
+    assert.equal(bound.status, 'BOUND', JSON.stringify(bound));
+    assert.equal((await f.service.bindDialog({ context, spaceId: 'existing' })).status, 'ALREADY_BOUND');
+    assert.equal(f.service.store.binding(scope.id)?.status, 'bound');
+    assert.throws(() => f.service.store.bind(scope.id, 'foreign', 'https://foreign.invalid'), /switch cloud connections/);
+    assert.deepEqual(f.service.store.binding(scope.id)?.spaceIds, ['existing']);
+    assert.equal(f.service.store.rows('SELECT * FROM bindings WHERE objectId=? AND spaceId IS NULL', scope.id).length, 0);
+    assert.equal(f.service.store.rows('SELECT * FROM auto_history_jobs WHERE scopeId=?', scope.id).length, 1);
+    const resolved = await f.service.listSpaces({ scope: 'project' }, context);
+    assert.equal((resolved.data as any).notice, undefined);
+    assert.equal(f.creations, 1);
+  });
+
+  for (const uncertain of [true, false]) test(`automatic creation retries only in a new session after ${uncertain ? 'a lost receipt' : 'a rejection'}`, async t => {
+    const f = await fixture(t);
+    await f.session('one', f.root, f.turn('one', f.time(-1000), false));
+    await f.session('two', f.root, f.turn('two', f.time(-500), false));
+    f.setCreate(async () => { throw Object.assign(new Error('fixture failure'), { uncertain }); });
+    await f.service.createContext(f.identity('one', 'one'));
+    assert.equal(f.service.bindingState()[0]?.bindingStatus, 'unbound');
+    f.setCreate(async () => ({ space_id: 'retry' }));
+    await f.service.createContext(f.identity('one', 'next'));
+    await f.reopen();
     await f.service.createContext(f.identity('one', 'one'));
     assert.equal(f.creations, 1);
-    await f.reopen(); await f.service.createContext(f.identity('one', 'one'));
+    await f.service.createContext(f.identity('two', 'two'));
+    assert.equal(f.creations, 2);
+    assert.deepEqual(f.service.bindingState()[0]?.spaceIds, ['retry']);
+    assert.equal(f.service.store.rows('SELECT * FROM auto_space_attempts').length, 0);
+    assert.equal(f.service.bindingState()[0]?.bindingStatus, 'bound');
+  });
+
+  test('an unknown automatic outcome allows explicit creation in the same session', async t => {
+    const f = await fixture(t);
+    await f.session('one', f.root, f.turn('one', f.time(-1000), false));
+    f.setCreate(async () => { throw new Error('timeout'); });
+    const { createContext: context } = await f.service.createContext(f.identity('one', 'one'));
+    f.setCreate(async () => ({ space_id: 'manual' }));
+    const retry = await f.service.create({ context });
+    assert.equal(retry.status, 'CREATED', JSON.stringify(retry));
+    assert.deepEqual(f.service.bindingState()[0]?.spaceIds, ['manual']);
+    assert.equal(f.creations, 2);
+  });
+
+  test('an explicit retry excludes simultaneous automatic and manual requests, then releases on failure', async t => {
+    const f = await fixture(t);
+    const project = { agentType: 'codex-cli', root: f.root };
+    await f.session('one', f.root, f.turn('one', f.time(-1000), false));
+    await f.session('two', f.root, f.turn('two', f.time(-500), false));
+    f.setCreate(async () => { throw new Error('timeout'); });
+    await f.service.createContext(f.identity('one', 'one'));
+    let release!: () => void;
+    const waiting = new Promise<void>(resolve => { release = resolve; });
+    f.setCreate(async () => { await waiting; throw new Error('timeout'); });
+    const retry = f.service.bindProject({ ...project, spaceName: 'project' });
+    try {
+      assert.equal(f.service.bindingState()[0]?.bindingStatus, 'creating');
+      await assert.rejects(f.service.bindProject({ ...project, spaceId: 'other' }), /creation is in progress/);
+      await f.service.createContext(f.identity('two', 'two'));
+      assert.equal(f.creations, 2);
+    } finally {
+      release();
+      await assert.rejects(retry, /can retry or bind an existing Space/);
+    }
+    assert.equal(f.service.bindingState()[0]?.bindingStatus, 'unbound');
+    await f.service.bindProject({ ...project, spaceId: 'existing' });
+    assert.equal(f.service.store.rows('SELECT * FROM auto_space_attempts').length, 0);
+  });
+
+  test('legacy uncertain placeholders become unbound on restart and allow automatic creation', async t => {
+    const f = await fixture(t);
+    const project = f.service.store.createProject('project', f.root);
+    const scope = f.service.store.memory.ensure(project.id, 'codex-cli');
+    f.service.store.setCreating(scope, f.service.config.value.baseUrl);
+    f.service.store.db.prepare("UPDATE bindings SET status='uncertain' WHERE objectId=?").run(scope);
+    await f.reopen();
+    assert.equal(f.service.store.binding(scope)?.status, 'unbound');
+    await f.session('one', f.root, f.turn('one', f.time(-1000), false));
+    await f.service.createContext(f.identity('one', 'one'));
+    assert.deepEqual(f.service.store.binding(scope)?.spaceIds, ['automatic-space']);
     assert.equal(f.creations, 1);
-    assert.equal(f.service.store.rows("SELECT * FROM bindings WHERE status='uncertain'").length, 1);
   });
 }
 
@@ -243,7 +355,7 @@ import { createServer, type Server } from 'node:http';
       const creating = path.endsWith('/create/space');
       res.setHeader('Content-Type', 'application/json');
       res.end(JSON.stringify({ code: 0,
-        data: creating ? { space_id: 'created-space' } : { topic_detail_list: [] } }));
+        data: path.endsWith('/list/space') ? [{ space_id: 'existing' }] : creating ? { space_id: 'created-space' } : { topic_detail_list: [] } }));
     });
     const cloudUrl = await listen(cloud);
     const service = new ConfiguredPluginService(directory, { home: directory, codexRoots: [] });
@@ -266,6 +378,17 @@ import { createServer, type Server } from 'node:http';
   }
 
   const projectRoot = '/work/项目 folder';
+
+  test('explicit cloud rejection reports a retryable failure and leaves manual binding available', async t => {
+    const f = await fixture(t);
+    const { createContext: context } = await f.service.createContext({ agentType: 'qwen-code', nativeSessionId: 'native',
+      cwd: projectRoot, event: 'turn-start', turnKey: 'first' });
+    f.service.cloud.call = async () => { throw Object.assign(new Error('request rejected'), { uncertain: false }); };
+    const failed = await f.post('/api/create', { context });
+    assert.equal(failed.status, 'UNAVAILABLE');
+    assert.match(failed.error.message, /creation failed.*Try again later/);
+    assert.equal((await f.post('/api/bind-project', { context, spaceId: 'existing' })).status, 'BOUND');
+  });
 
   test('legacy creation receipts with a domain are replayed without another cloud creation', async t => {
     const f = await fixture(t);

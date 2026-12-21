@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { PluginService, Store } from '../helpers/configured-service.ts';
+import { accountSpaces, PluginService, Store } from '../helpers/configured-service.ts';
 import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import { Deliveries } from '../../src/storage/deliveries.ts';
 import { Configuration } from '../../src/config/config.ts';
@@ -35,6 +35,42 @@ import { Configuration } from '../../src/config/config.ts';
       return { service, project, uploads, record };
   }
 
+  test('a rollback holds B without starving A or consuming retries and a fresh grant resumes B', async t => {
+      const { service, project, uploads, record } = setup(t);
+      service.store.bind(project.scopeId, 'B', service.config.value.baseUrl);
+      t.mock.timers.enable({ apis: ['Date'], now: Date.now() + 100 });
+      await record('held', new Date().toISOString());
+      service.deliveries.queueLive();
+      service.store.db.exec("CREATE TRIGGER fail_delete BEFORE DELETE ON bindings BEGIN SELECT RAISE(ABORT,'fixture'); END");
+      accountSpaces(service, 'A');
+      assert.equal((await service.spaceAccess.refresh()).ok, false);
+      await service.sync();
+      assert.deepEqual(uploads.map(upload => upload.space_ids), [['A']]);
+      assert.equal(service.store.row("SELECT attempts FROM batch_deliveries WHERE spaceId='B'")?.attempts, 0);
+      assert.equal(service.deliveries.nextPending(), undefined);
+      assert.ok((service.deliveries.nextRun() ?? Infinity) > Date.now());
+      service.store.db.exec('DROP TRIGGER fail_delete');
+      accountSpaces(service, 'A','B');
+      assert.equal((await service.spaceAccess.refresh()).ok, true);
+      await service.sync();
+      assert.deepEqual(uploads.map(upload => upload.space_ids), [['A'], ['B']]);
+  });
+
+  test('cloud revocation cancels a queued delivery to B while the same round still reaches A', async t => {
+      const { service, project, uploads, record } = setup(t);
+      service.store.bind(project.scopeId, 'B', service.config.value.baseUrl);
+      t.mock.timers.enable({ apis: ['Date'], now: Date.now() + 100 });
+      await record('queued-before-revoke', new Date().toISOString());
+      service.deliveries.queueLive();
+      assert.deepEqual(service.deliveries.pending().map(row => row.spaceId).sort(), ['A', 'B']);
+      accountSpaces(service, 'A');
+      assert.ok((await service.spaceAccess.refresh()).ok);
+      assert.equal(service.store.row("SELECT status FROM batch_deliveries WHERE spaceId='B'")?.status, 'cancelled');
+      await service.sync();
+      assert.deepEqual(uploads.map(upload => upload.space_ids), [['A']]);
+      assert.equal(service.store.row("SELECT status FROM batch_deliveries WHERE spaceId='A'")?.status, 'accepted');
+  });
+
   test('failed history target retries without resending successful Space or silently expanding to a new Space', async t => {
       t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
       const { service, project, uploads, record } = setup(t);
@@ -47,18 +83,16 @@ import { Configuration } from '../../src/config/config.ts';
           if (path === 'add/message' && input.space_ids[0] === 'B') { failed++; throw new Error('offline'); }
           return call(path, input);
       };
-      service.deliveries.queueHistory(project.scopeId, ['A', 'B'], [item]);
+      for (const space of ['A', 'B']) [...service.deliveries.sessionHistoryBatches(project.scopeId, space, 'session', [item])];
       await service.sync(); assert.equal(failed, 1);
-      assert.equal(service.deliveries.historyPending(project.scopeId, [item]), 1);
-      assert.equal(service.deliveries.historyRunning(project.scopeId), true);
-      assert.equal(service.deliveries.historyError(project.scopeId), undefined);
+      assert.equal(service.store.row("SELECT COUNT(*) n FROM batch_deliveries WHERE spaceId='A' AND status='accepted'")?.n, 1);
       const queued = service.store.row("SELECT * FROM batch_deliveries WHERE spaceId='B'")!;
       assert.equal(queued.status, 'pending');
       assert.match(String(queued.error), /offline/);
       assert.ok(Number(queued.nextRunAt) > Date.now());
       await service.sync(); assert.equal(failed, 1);
       // A duplicate enqueue preserves the existing attempt and its retry deadline.
-      service.deliveries.queueHistory(project.scopeId, ['A', 'B'], [item]);
+      for (const space of ['A', 'B']) [...service.deliveries.sessionHistoryBatches(project.scopeId, space, 'session', [item])];
       assert.deepEqual(service.store.rows("SELECT * FROM batch_deliveries WHERE spaceId='B'"), [queued]);
       service.cloud.call = call;
       service.store.bind(project.scopeId, 'C', service.config.value.baseUrl);
@@ -67,8 +101,8 @@ import { Configuration } from '../../src/config/config.ts';
       t.mock.timers.tick(1);
       await service.sync();
       assert.deepEqual(uploads.map(upload => upload.space_ids), [['A'], ['B']]);
-      assert.equal(service.deliveries.historyPending(project.scopeId, [item]), 1);
-      assert.equal(service.deliveries.historyError(project.scopeId), undefined);
+      assert.equal(service.store.row("SELECT COUNT(*) n FROM batch_deliveries WHERE spaceId='B' AND status='accepted'")?.n, 1);
+      assert.equal(service.store.row("SELECT COUNT(*) n FROM batch_deliveries WHERE spaceId='C'")?.n, 0);
   });
 
   test('live claims recheck the whole turn when late evidence overlaps a pause, even across multiple pauses', async t => {
@@ -92,7 +126,8 @@ import { Configuration } from '../../src/config/config.ts';
       assert.equal(service.deliveries.ready(queued), undefined);
       await service.sync();
       assert.equal(uploads.length, 0);
-      assert.equal(service.deliveries.historyPending(project.scopeId, [item, { ...item, sourceId: 'late' }]), 2);
+      assert.equal(service.store.row('SELECT COUNT(*) n FROM traces')?.n, 2);
+      assert.equal(service.store.row("SELECT status FROM batch_deliveries WHERE batchId=?", queued.batchId)?.status, 'cancelled');
   });
 }
 
@@ -133,7 +168,7 @@ import { Configuration } from '../../src/config/config.ts';
       assert.deepEqual(f.calls, ['add/message']);
       assert.deepEqual(f.service.deliveries.queueUsage(), { targets: 0, bytes: 0 });
       assert.equal(f.service.deliveries.nextRun(), undefined);
-      assert.equal(f.service.deliveries.historyRunning(f.project.scopeId), false);
+      assert.equal(f.service.deliveries.nextPending(), undefined);
       await f.service.sync();
       f.reopen(); await f.service.sync();
       assert.deepEqual(f.calls, ['add/message']);
@@ -181,12 +216,12 @@ import { Configuration } from '../../src/config/config.ts';
           if (endpoint === 'get/status') { polls.push(input.task_id); return status(input.task_id); }
           throw new Error('unexpected '+endpoint);
       };
-      service.cloud.call = cloud;
+      service.cloud.call = cloud; accountSpaces(service, 'one');
       return { get service() { return service; }, root, uploads, polls,
           pauseAfterNextUpload() { pauseNext = true; },
           setStatus(next: typeof status) { status = next; },
           bind: () => service.bindProject({ root, agentType: 'codex-cli', spaceId: 'one' }),
-          async reopen() { await service.stop(); service = new PluginService(data, { home, codexRoots: [roots] }); service.cloud.call = cloud; },
+          async reopen() { await service.stop(); service = new PluginService(data, { home, codexRoots: [roots] }); service.cloud.call = cloud; accountSpaces(service, 'one'); },
           live(agentType = 'codex-cli') {
               const session = service.store.registerSession({ agentType, nativeSessionId: 'live', cwd: root });
               service.store.startTurn(session.id, 'live-turn');
@@ -195,6 +230,24 @@ import { Configuration } from '../../src/config/config.ts';
           },
       };
   }
+
+  test('an uncertain history batch does not block the next session after restart', async t => {
+      const f=await fixture(t);
+      await f.bind();
+      f.service.cloud.call=async () => {
+          f.service.configure({paused:true});
+          throw Object.assign(new Error('limit'),{businessCode:40305});
+      };
+      await f.service.sync();
+      assert.equal(f.service.store.row('SELECT status FROM batch_deliveries')?.status,'blocked');
+      f.service.store.db.exec("UPDATE auto_history_jobs SET phase='failed',error='legacy failure'");
+      await f.reopen();
+      f.service.configure({paused:false});
+      await f.service.sync();
+      assert.equal(f.uploads.length,1);
+      assert.equal(f.service.store.row('SELECT phase FROM auto_history_jobs')?.phase,'done');
+      assert.equal(f.service.store.row("SELECT COUNT(*) n FROM batch_deliveries WHERE status='blocked'")?.n,1);
+  });
 
   test('settling a known receipt needs no queue capacity but cannot clear an uncertain acceptance', async t => {
       const f=await fixture(t);await f.bind();f.pauseAfterNextUpload();await f.service.sync();
@@ -261,7 +314,7 @@ SELECT 'reconstructed',sessionId,objectId,NULL,messages,'pending',createdAt FROM
       assert.equal(f.deliveries.pending().length, 0);
   });
 
-  test('restart blocks interrupted sends without replaying them or resetting their retention deadline', t => {
+  test('restart holds interrupted sends for review past the ordinary retry deadline', t => {
       const f = setup(t); f.record('interrupted'); f.deliveries.queueLive();
       const task = f.deliveries.pending()[0]!;
       f.deliveries.update(task, { status: 'sending', attempts: 1 });
@@ -269,7 +322,7 @@ SELECT 'reconstructed',sessionId,objectId,NULL,messages,'pending',createdAt FROM
       t.mock.timers.tick(5000); f.reopen();
       const recovered = f.store.row('SELECT * FROM batch_deliveries')!;
       assert.equal(recovered.status, 'blocked');
-      assert.match(String(recovered.error), /上传结果不确定/);
+      assert.match(String(recovered.error), /上传结果待核对/);
       assert.equal(recovered.attempts, 1);
       assert.equal(recovered.enqueuedAt, task.enqueuedAt);
       assert.equal(f.store.row('SELECT status FROM batches')!.status, 'blocked');
@@ -278,7 +331,8 @@ SELECT 'reconstructed',sessionId,objectId,NULL,messages,'pending',createdAt FROM
       assert.equal(f.deliveries.pending().length, 0);
       assert.equal(f.store.rows('SELECT * FROM batch_deliveries').length, 1);
       t.mock.timers.tick(week - 5000); f.deliveries.expire();
-      assert.equal(f.store.row('SELECT status FROM batch_deliveries')!.status, 'expired');
+      assert.equal(f.store.row('SELECT status FROM batch_deliveries')!.status, 'blocked');
+      assert.equal(f.deliveries.nextRun(), undefined);
   });
 }
 
@@ -292,13 +346,180 @@ SELECT 'reconstructed',sessionId,objectId,NULL,messages,'pending',createdAt FROM
       service.store.setSpaceDomains(service.config.value.baseUrl, 'A', ['编程']);
       service.store.bindProject('Project', '/project', 'A', service.config.value.baseUrl, 'qwen-code');
       service.cloud.call = async () => ({ success: true, task_id: 'task', status: 'completed', memory_views: { project: { } } }) as any;
-      const record = async (id: string) => {
-          const event = { agentType: 'qwen-code', nativeSessionId: id, cwd: '/project', turnKey: id };
-          await service.event({ ...event, event: 'turn-start', records: [{ sourceId: id, raw: { role: 'user', content: id, timestamp: new Date().toISOString() } }] });
+      const record = async (id: string, nativeSessionId = id, content = id) => {
+          const event = { agentType: 'qwen-code', nativeSessionId, cwd: '/project', turnKey: id };
+          await service.event({ ...event, event: 'turn-start', records: [{ sourceId: id, raw: { role: 'user', content, timestamp: new Date().toISOString() } }] });
           await service.event({ ...event, event: 'turn-end' });
       };
       return { service, record, dir };
   }
+
+  test('a single uploader serves five sessions while each session sends its fragments in order', async t => {
+      const {service, record} = await setup(t);
+      const text = '正文'.repeat(260);
+      for (let i = 0; i < 5; i++) await record('same-source', 'session-' + i, text);
+      service.deliveries.queueLive();
+      // Lowering the limit forces ready() to pick a replacement before sending.
+      service.configure({uploadMaxTokens: 220});
+      const calls = new Map<string, string[]>();
+      const active = new Set<string>();
+      const overlaps: string[] = [];
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      let index = 0;
+      service.cloud.call = async (_endpoint, body: any) => {
+          const session = body.conversation_id;
+          if (active.has(session)) overlaps.push(session);
+          active.add(session);
+          if (!calls.has(session)) calls.set(session, []);
+          calls.get(session)!.push(body.messages.map((m: any) => m.content).join(''));
+          await gate;
+          active.delete(session);
+          return {success: true, task_id: 'receipt-' + ++index} as any;
+      };
+      const flushing = service.sync();
+      try {
+          await t.waitFor(() => assert.equal(active.size, 1), {timeout: 3000});
+          await settle();
+          assert.equal(active.size, 1);
+          assert.equal(service.store.row("SELECT count(*) n FROM batch_deliveries WHERE status='sending'")!.n, 1);
+      } finally {
+          release();
+          await flushing;
+      }
+      await service.sync();
+      assert.deepEqual(overlaps, []);
+      assert.equal(calls.size, 5);
+      for (const pieces of calls.values()) {
+          assert.ok(pieces.length > 1);
+          assert.equal(pieces.join(''), text);
+      }
+      assert.equal(service.store.row("SELECT count(DISTINCT taskId) n FROM batch_deliveries WHERE status='accepted' AND attempts=1")!.n, index);
+  });
+
+  test('a new live turn is selected before unsent history', async t => {
+      const {service, record} = await setup(t);
+      const scope = service.store.memory.resolve('qwen-code', '/project')!;
+      t.mock.timers.enable({apis: ['Date'], now: Date.now() + 100});
+      await record('old');
+      service.unbind(scope.id, 'A');
+      t.mock.timers.tick(10);
+      service.store.bind(scope.id, 'A', service.config.value.baseUrl);
+      const history = () => [...service.deliveries.sessionHistoryBatches(scope.id, 'A', 'old', [{nativeSessionId: 'old', sourceId: 'old'}])];
+      assert.equal(history().length, 1);
+      assert.equal(service.deliveries.nextPending()?.kind, 'history');
+      t.mock.timers.tick(10);
+      await record('new');
+      const sent: string[] = [];
+      service.cloud.call = async (_endpoint, body: any) => {
+          sent.push(body.messages[0].content);
+          return {success: true, task_id: 'task-' + sent.length} as any;
+      };
+      await service.sync();
+      assert.deepEqual(sent, ['new', 'old']);
+      assert.deepEqual(history(), []);
+  });
+
+  for (const accepted of [true,false]) test('a rebind waits for the old ' + (accepted ? 'receipt' : 'rejection'), async t => {
+      const {service, record} = await setup(t);
+      const scope = service.store.memory.resolve('qwen-code', '/project')!;
+      t.mock.timers.enable({apis: ['Date'], now: Date.now() + 100});
+      await record('old');
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      const sent: string[] = [];
+      service.cloud.call = async (_endpoint, body: any) => {
+          const id = body.messages[0].content;
+          sent.push(id);
+          if (id === 'old') {
+              await gate;
+              if (!accepted) throw Object.assign(new Error('rejected'), {uncertain: false});
+          }
+          return {success: true, task_id: 'task-' + id} as any;
+      };
+      const flushing = service.sync();
+      try {
+          await t.waitFor(() => assert.deepEqual(sent, ['old']));
+          service.unbind(scope.id, 'A');
+          t.mock.timers.tick(10);
+          service.store.bind(scope.id, 'A', service.config.value.baseUrl);
+          t.mock.timers.tick(10);
+          await record('new');
+          service.deliveries.queueLive();
+          assert.deepEqual(sent, ['old']);
+          assert.equal(service.store.row("SELECT count(*) n FROM batch_deliveries WHERE status='pending' AND attempts=0")!.n, 1);
+      } finally {
+          release();
+          await flushing;
+      }
+      await service.sync();
+      assert.deepEqual(sent, ['old','new']);
+      assert.equal(service.store.row("SELECT count(*) n FROM batch_deliveries WHERE status='cancelled' AND acceptanceUnknown=0")!.n, accepted ? 0 : 1);
+      assert.equal(service.store.row("SELECT count(*) n FROM batch_deliveries WHERE status='accepted' AND attempts=1")!.n, accepted ? 2 : 1);
+  });
+
+  test('token rate limits hold later batches without resending an uncertain write', async t => {
+      const {service, record} = await setup(t);
+      t.mock.timers.enable({apis: ['Date'], now: Date.now() + 100});
+      await record('first');
+      await record('second');
+      const calls: string[] = [];
+      service.cloud.call = async (_endpoint, body: any) => {
+          calls.push(body.messages[0].content);
+          if (calls.length === 1) throw Object.assign(Error('busy'), {businessCode:40309,retryAfterMs:12000});
+          return {success:true,task_id:'receipt'} as any;
+      };
+      await service.sync();
+      t.mock.timers.tick(11999);
+      await service.sync();
+      assert.deepEqual(calls,['first']);
+      assert.equal(service.store.row("SELECT count(*) n FROM batch_deliveries WHERE status='blocked' AND acceptanceUnknown=1")!.n,1);
+      t.mock.timers.tick(1);
+      await service.sync();
+      assert.deepEqual(calls,['first','second']);
+  });
+
+  test('one sender drains later destinations across the 20 batch work limit', async t => {
+      const {service,record} = await setup(t);
+      for (let i=0;i<21;i++) await record('queued-'+i,'one');
+      service.deliveries.queueLive();
+      const scope = service.store.memory.resolve('qwen-code','/project')!;
+      service.store.bind(scope.id,'B',service.config.value.baseUrl);
+      t.mock.timers.enable({apis:['Date'],now:Date.now()+100});
+      await record('latest','one');
+      let calls=0;
+      service.cloud.call=async()=>({success:true,task_id:'receipt-'+ ++calls}) as any;
+      await service.sync();
+      assert.equal(calls,20);
+      await service.sync();
+      assert.equal(calls,23);
+      assert.equal(service.store.row("SELECT count(*) n FROM batch_deliveries WHERE status='accepted' AND spaceId='B'")!.n,1);
+  });
+
+  test('shutdown drains the in-flight upload and leaves the other destinations unclaimed', async t => {
+      const {service, record} = await setup(t);
+      const scope = service.store.memory.resolve('qwen-code', '/project')!;
+      for (const id of ['B','C','D','E']) service.store.bind(scope.id, id, service.config.value.baseUrl);
+      t.mock.timers.enable({apis: ['Date'], now: Date.now() + 100});
+      await record('turn');
+      const releases: (() => void)[] = [];
+      service.cloud.call = async (_endpoint, body: any) => {
+          await new Promise<void>(resolve => releases.push(resolve));
+          return {success: true, task_id: 'receipt-' + body.space_ids[0]} as any;
+      };
+      const flushing = service.sync();
+      try {
+          await t.waitFor(() => assert.equal(releases.length, 1));
+          const stopped = service.stop();
+          assert.equal(service.store.row("SELECT count(*) n FROM batch_deliveries WHERE status='pending' AND attempts=0")!.n, 4);
+          releases[0]!();
+          await stopped;
+          assert.equal(releases.length, 1);
+      } finally {
+          releases.forEach(release => release());
+          await flushing;
+      }
+  });
 
   test('retries grow beyond two attempts without blocking another task or ignoring Retry-After', async t => {
       const { service, record } = await setup(t);
@@ -331,7 +552,7 @@ SELECT 'reconstructed',sessionId,objectId,NULL,messages,'pending',createdAt FROM
 
   test('shutdown waits for in-flight work before closing SQLite and does not dispatch another task', async t => {
       const { service, record } = await setup(t);
-      await record('A'); await record('B');
+      await record('A', 'one'); await record('B', 'one');
       let finish: ((value: any) => void) | undefined;
       let calls = 0;
       service.cloud.call = async () => { calls++; return new Promise(resolve => { finish = resolve; }); };

@@ -22,7 +22,7 @@ from memos.project_memory.judge import (
     to_json_text,
 )
 from tests.project_memory import test_add_store
-from tests.project_memory.helpers import decision_gate, drain, extract_reply
+from tests.project_memory.helpers import decision_gate, drain, extract_reply, status_reply
 from tests.project_memory.test_add_topics import _add
 
 
@@ -113,13 +113,8 @@ def _reply(scope, inputs, *, with_experience=False, attach_topic=None):
         }
     if scope == "episode.metadata":
         return {"summary": "Connection pool", "description": "Connection pool sizing"}
-    if scope == "dec.update":
-        return {
-            "results": [
-                {"n": row["n"], "decision_id": None, "same_as": None, "action": "add"}
-                for row in inputs["new"]
-            ]
-        }
+    if scope == "dec.status":
+        return status_reply(inputs)
     if scope == "exp.merge":
         return [{"action": "add", "target_id": None, "card": None, "reason": "new"}]
     raise AssertionError(f"Unexpected model operation {scope}")
@@ -168,9 +163,6 @@ class RecordingHub:
             "episode.boundary",
             "episode.gate.timeline",
             "episode.gate.experience",
-            "dec.relevant",
-            "dec.gate",
-            "dec.same_object",
             "exp.relevant",
             "exp.gate",
         }
@@ -251,7 +243,7 @@ def test_e2e_formation_prompt_injection(add_store, project_db):
             "episode.extract.timeline",
             "episode.formation",
             "episode.metadata",
-            "dec.update",
+            "dec.status",
         ],
     )
 
@@ -281,6 +273,6 @@ def test_e2e_assignment_and_experience_merge_prompt_injection(add_store, project
             "episode.assign",
             "episode.extract.experience",
             "exp.merge",
-            "dec.update",
+            "dec.status",
         ],
     )

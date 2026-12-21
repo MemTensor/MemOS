@@ -103,11 +103,12 @@ export class PrimeCapture {
         if (this.closed) return;
         if (before !== after || this.store.memory.resolve('prime-agent', source.cwd)?.enabledAt !== scope.enabledAt) continue;
         if (turns.length) {
+          const activeTurn = turns.find(turn => turn.key === snapshot.currentTurn);
+          if (activeTurn) this.observeTurn(source, activeTurn);
           this.store.db.exec('BEGIN');
           try {
             const session = this.store.registerSession({ agentType: 'prime-agent', ...source, title: snapshot.title });
             for (const turn of turns) {
-              if (turn.key === snapshot.currentTurn) this.observeTurn(source, turn);
               const known = this.store.row('SELECT completedAt FROM turns WHERE sessionId=? AND nativeKey=turn_key(?)', session.id, turn.key);
               if (known?.completedAt) continue;
               this.store.startTurn(session.id, turn.key, false);
@@ -149,7 +150,8 @@ export class PrimeCapture {
     const session = this.store.registerSession({ agentType: 'prime-agent', ...source });
     const current = this.store.startTurn(session.id, turn.key);
     this.store.db.prepare('UPDATE sessions SET currentTurnId=? WHERE id=?').run(current.id, session.id);
-    this.store.capture(session.id, turn.records);
+    try { this.store.capture(session.id, turn.records); }
+    catch { this.store.diagnostic('CAPTURE_UNAVAILABLE prime-agent ' + session.id); }
     return { sessionId: session.id, conversationId: current.id };
   }
 }

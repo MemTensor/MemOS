@@ -373,11 +373,7 @@ def test_commit_checks_the_original_assistant_proposal(
 
 
 @pytest.mark.parametrize("proposal_id", ["earlier-proposal", "later-proposal"])
-@pytest.mark.parametrize("mode", ["legacy", "all"])
-def test_commit_checks_adoption_in_conversation_order_across_episodes(
-    store, proposal_id, mode, monkeypatch
-):
-    monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", mode)
+def test_commit_checks_adoption_in_conversation_order_across_episodes(store, proposal_id):
     now = datetime(2026, 11, 19, tzinfo=timezone.utc)
     acceptance = AddAcceptance(store, CloseRules(max_turns=1), clock=lambda: now)
     proposal = "建议把池大小设为 16。"
@@ -461,7 +457,7 @@ def test_commit_checks_adoption_in_conversation_order_across_episodes(
             "topic_description": "",
         },
         store=store,
-        hub=SimpleNamespace(write=approve) if mode == "all" else None,
+        hub=SimpleNamespace(write=approve),
     )
     if proposal_id == "earlier-proposal":
         (topic_id,) = commit(store, current_id, prepared)["topic_ids"]

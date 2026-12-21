@@ -30,14 +30,16 @@ test('Codex authorization checks every managed definition and does not accept un
   assert.equal((await codexAuthorization.check({ home })).status, 'active');
   for (const trust of ['untrusted', 'modified']) {
     result = await inventory(home, trust);
-    assert.equal((await codexAuthorization.check({ home })).status, 'pending');
+    const checked = await codexAuthorization.check({ home });
+    assert.equal(checked.status, 'pending');
+    assert.ok(checked.issues?.some(issue => issue.eventName === 'PreToolUse' && issue.reason === 'untrusted'));
   }
   result = await inventory(home);
   result.data[0]!.hooks[0]!.enabled = false;
-  assert.equal((await codexAuthorization.check({ home })).status, 'pending');
+  assert.deepEqual((await codexAuthorization.check({ home })).issues, [{eventName: result.data[0]!.hooks[0]!.eventName, reason: 'disabled'}]);
   result = await inventory(home);
   result.data[0]!.hooks[0]!.command = 'unrelated trusted command';
-  assert.equal((await codexAuthorization.check({ home })).status, 'pending');
+  assert.deepEqual((await codexAuthorization.check({ home })).issues, [{eventName: result.data[0]!.hooks[0]!.eventName, reason: 'missing'}]);
   result = await inventory(home);
   result.data[0]!.hooks[0]!.sourcePath = join(home, 'another/hooks.json');
   assert.equal((await codexAuthorization.check({ home })).status, 'pending');

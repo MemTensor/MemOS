@@ -7,7 +7,7 @@ import { object } from '../_shared/transcript.ts';
 export interface DoubaoTurn { sessionId: string; questionId: string; answerId: string; root: string; startedAt: number }
 export type CompletedDoubaoTurn = DoubaoTurn & { endedAt: number };
 interface Answer {
-  questionIds: Set<string>; starts: Set<number>; began: boolean; ended: boolean; endedAt?: number; failed: boolean;
+  questionIds: Set<string>; starts: Set<number>; sent: Set<number>; began: boolean; ended: boolean; endedAt?: number; failed: boolean;
 }
 interface Conversation {
   title?: { name: string; version: number };
@@ -24,10 +24,14 @@ function jsonObject(value: unknown): Record<string, unknown> {
 
 function singleton<T>(items: Set<T>): T | undefined { return items.size === 1 ? items.values().next().value : undefined; }
 
+// Newer desktop builds omit running_messages. The send time belongs to the
+// question, not the task heading in assignment.md. Never combine these clocks.
+function startTimes(a: Answer) { return a.starts.size ? a.starts : a.sent; }
+
 function answer(conv: Conversation, id: string): Answer {
   let value = conv.answers.get(id);
   if (!value) {
-    value = { questionIds: new Set(), starts: new Set(), began: false, ended: false, failed: false };
+    value = { questionIds: new Set(), starts: new Set(), sent: new Set(), began: false, ended: false, failed: false };
     conv.answers.set(id, value);
   }
   return value;
@@ -103,6 +107,9 @@ class Index {
     if (msg === 'on_message_session_end') a.ended = true;
     if (!nativeId(m.send_message_id)) return; // Parallel view notifications omit question identity.
     a.questionIds.add(m.send_message_id);
+    const sent = m.query_send_timestamp;
+    if (typeof sent === 'number' && Number.isSafeInteger(sent) && sent > 0 && Number.isFinite(new Date(sent).getTime()))
+      a.sent.add(sent);
     if (msg === 'on_message_receiving_start') { a.began = true; return; }
     if (m.session_success !== '1' || m.receive_success !== '1' || m.cancel_source !== '' || m.receive_err || m.session_err
       || (m.agent_error && m.agent_error !== '0')) { a.failed = true; return; }
@@ -117,7 +124,7 @@ class Index {
   resolve(sid: string, aid: string, live: boolean): DoubaoTurn | undefined {
     const conv = this.conversations.get(sid), a = conv?.answers.get(aid);
     if (!conv || !a?.began || (live ? a.ended : !a.endedAt || a.failed)) return;
-    const root = singleton(conv.roots), startedAt = singleton(a.starts), questionId = singleton(a.questionIds);
+    const root = singleton(conv.roots), startedAt = singleton(startTimes(a)), questionId = singleton(a.questionIds);
     if (!root || !startedAt || !questionId || !live && a.endedAt! < startedAt) return;
     const order = conv.ack.get(questionId);
     const index = order && singleton(order);
@@ -127,9 +134,9 @@ class Index {
     }
     for (const [other, evidence] of conv.answers) {
       if (other === aid) continue;
-      if (evidence.questionIds.has(questionId) || evidence.starts.has(startedAt)) return;
-      if (live && [...evidence.starts].some(n => n > startedAt)) return;
-      if (live && evidence.began && !evidence.ended && !evidence.starts.size) {
+      if (evidence.questionIds.has(questionId) || startTimes(evidence).has(startedAt)) return;
+      if (live && [...startTimes(evidence)].some(n => n > startedAt)) return;
+      if (live && evidence.began && !evidence.ended && !startTimes(evidence).size) {
         const q = singleton(evidence.questionIds), order = q && conv.ack.get(q);
         if (!order || singleton(order) === undefined) return;
       }

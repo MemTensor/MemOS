@@ -24,7 +24,13 @@ export async function withDeadline<T>(deadlineAt: number | undefined, operation:
   throwIfExpired(deadlineAt);
   if (deadlineAt === undefined) return operation();
   return budgets.run({ ...currentBudget(), deadlineAt }, () => new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new DOMException('Project memory context preparation timed out', 'TimeoutError')), Math.max(1, deadlineAt - Date.now()));
+    // A timer may fire a millisecond before the wall clock used by the late-output guard.
+    const expire = () => {
+      const remaining = deadlineAt - Date.now();
+      if (remaining > 0) timer = setTimeout(expire, Math.ceil(remaining));
+      else reject(new DOMException('Project memory context preparation timed out', 'TimeoutError'));
+    };
+    let timer = setTimeout(expire, Math.max(1, deadlineAt - Date.now()));
     Promise.resolve().then(operation).then(
       value => { clearTimeout(timer); try { throwIfExpired(deadlineAt); resolve(value); } catch (error) { reject(error); } },
       error => { clearTimeout(timer); reject(error); },

@@ -62,6 +62,7 @@ from memos.api.product_models import (
     MemoryResponse,
     ProjectEntryListRequest,
     ProjectListRequest,
+    ProjectSearchErrorResponse,
     ProjectSearchResponse,
     RecoverMemoryByRecordIdRequest,
     RecoverMemoryByRecordIdResponse,
@@ -135,7 +136,14 @@ def _memory_mode(req: APIADDRequest | APISearchRequest) -> str:
     "/search",
     summary="Search memories",
     response_model=SearchResponse,
-    responses={200: {"model": ProjectSearchResponse | SearchResponse}},
+    response_model_exclude_none=True,
+    responses={
+        200: {"model": ProjectSearchResponse | SearchResponse},
+        500: {
+            "model": ProjectSearchErrorResponse,
+            "description": "Project retrieval timed out or was unavailable.",
+        },
+    },
 )
 async def search_memories(search_req: APISearchRequest, request: Request) -> SearchResponse | dict:
     """Search the requested memory views and return project hits grouped by category."""

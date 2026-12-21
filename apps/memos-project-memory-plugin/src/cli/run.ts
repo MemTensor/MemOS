@@ -1,5 +1,6 @@
-import { maxBodyBytes, serviceRequest } from '../adapters/_shared/client.ts';
-import { projectContext, searchCurrentTurn } from './context.ts';
+import type { ErrorDetail } from '../cloud/errors.ts';
+import { PayloadTooLarge, maxBodyBytes, serviceRequest } from '../adapters/_shared/client.ts';
+import { contextFailure, projectContext, searchCurrentTurn } from './context.ts';
 import { readAddArgs, readCorrectArgs } from './add-input.ts';
 import { runPersonal, hasHostIdentity, outputOptions, help, readSearchArgs } from './personal.ts';
 import type { PersonalResult } from '../cloud/personal.ts';
@@ -10,9 +11,17 @@ export interface CreateResult {
     data: { spaceId: string; spaceName: string; agentType: string; root: string; projectId: string; scopeId: string; uploadStartsNextTurn: true; overview: string | null } | null;
     error: { message: string; spaceId?: string } | null;
 }
-export type CliResult = AddResult | SearchResult | CreateResult | BindResult | UnbindResult | SpacesResult | PersonalResult;
+export type CliResult = (AddResult | SearchResult | CreateResult | BindResult | UnbindResult | SpacesResult | PersonalResult)
+    & { error: ErrorDetail | null };
 export type Request = <T>(path: string, body: unknown, headers?: Record<string, string>) => Promise<T>;
 export async function run(args: string[], request: Request = (path, body, headers) => serviceRequest(path, body, undefined, headers), env: NodeJS.ProcessEnv = process.env): Promise<CliResult> {
+    try { return await dispatch(args, request, env); }
+    catch (error) {
+        if (!(error instanceof PayloadTooLarge)) throw error;
+        return {ok:false,status:error.code,data:null,error:{message:error.message,code:error.code}};
+    }
+}
+async function dispatch(args: string[], request: Request, env: NodeJS.ProcessEnv): Promise<CliResult> {
     try { args = outputOptions(args).args; }
     catch (error) { return { ok: false, status: 'INVALID_INPUT', data: null, error: { message: error instanceof Error ? error.message : 'Invalid output format' } }; }
     if (!args.length || args.includes('--help') || args.includes('-h')) return { ok: true, status: 'HELP', data: { text: help(args) }, error: null };
@@ -40,11 +49,11 @@ async function listSpaces(args: string[], request: Request, env: NodeJS.ProcessE
         let headers: Record<string, string> | undefined;
         if (scope === 'project' || hasHostIdentity(env)) {
             const identity = await projectContext(request, env);
-            if ('error' in identity) return fail('CONTEXT_MISSING', identity.error);
+            if ('error' in identity) return contextFailure(identity);
             headers = { 'x-memos-context': identity.context };
         }
         return await request<PersonalResult>('/api/spaces/list', { scope }, headers);
-    } catch { return fail('UNAVAILABLE', 'Space listing is unavailable'); }
+    } catch (error) { if (error instanceof PayloadTooLarge) throw error; return fail('UNAVAILABLE', 'Space listing is unavailable'); }
 }
 
 async function search(args: string[], request: Request, env: NodeJS.ProcessEnv): Promise<SearchResult> {
@@ -56,7 +65,7 @@ async function search(args: string[], request: Request, env: NodeJS.ProcessEnv):
     const { query, ...options } = input;
     try {
         return await searchCurrentTurn(request, env, query as string, options);
-    } catch { return fail('UNAVAILABLE', 'Memory retrieval is unavailable'); }
+    } catch (error) { if (error instanceof PayloadTooLarge) throw error; return fail('UNAVAILABLE', 'Memory retrieval is unavailable'); }
 }
 
 async function add(args: string[], request: Request, env: NodeJS.ProcessEnv, command: 'add' | 'correct'): Promise<AddResult> {
@@ -65,20 +74,21 @@ async function add(args: string[], request: Request, env: NodeJS.ProcessEnv, com
     try {
         material = await (command === 'correct' ? readCorrectArgs : readAddArgs)(args);
     } catch (error) {
+        if (error instanceof PayloadTooLarge) throw error;
         return fail('INVALID_INPUT', error instanceof Error ? error.message : 'Invalid memory input');
     }
     let identity;
     try {
         identity = await projectContext(request, env);
-        if ('error' in identity) return fail('CONTEXT_MISSING', identity.error);
-    } catch { return fail('UNAVAILABLE', 'Cannot resolve current project identity'); }
+        if ('error' in identity) return contextFailure(identity);
+    } catch (error) { if (error instanceof PayloadTooLarge) throw error; return fail('UNAVAILABLE', 'Cannot resolve current project identity'); }
     const body = { ...identity, ...material };
     try {
-        if (Buffer.byteLength(JSON.stringify(body)) > maxBodyBytes) return fail('INVALID_INPUT', 'Local request body exceeds 2 MiB');
-    } catch { return fail('INVALID_INPUT', 'JSON nesting is too deep'); }
+        if (Buffer.byteLength(JSON.stringify(body)) > maxBodyBytes) throw new PayloadTooLarge();
+    } catch (error) { if (error instanceof PayloadTooLarge) throw error; return fail('INVALID_INPUT', 'JSON nesting is too deep'); }
     try {
         return await request<AddResult>('/api/add', body);
-    } catch { return fail('UNCERTAIN', 'Write outcome is unconfirmed; check receipts to avoid duplicate submissions'); }
+    } catch (error) { if (error instanceof PayloadTooLarge) throw error; return fail('UNCERTAIN', 'Write outcome is unconfirmed; check receipts to avoid duplicate submissions'); }
 }
 
 async function create(args: string[], request: Request, env: NodeJS.ProcessEnv): Promise<CreateResult> {
@@ -94,11 +104,11 @@ async function create(args: string[], request: Request, env: NodeJS.ProcessEnv):
     let identity;
     try {
         identity = await projectContext(request, env);
-        if ('error' in identity) return fail('CONTEXT_MISSING', identity.error);
-    } catch { return fail('UNAVAILABLE', 'Cannot resolve current project identity'); }
+        if ('error' in identity) return contextFailure(identity);
+    } catch (error) { if (error instanceof PayloadTooLarge) throw error; return fail('UNAVAILABLE', 'Cannot resolve current project identity'); }
     try {
         return await request<CreateResult>('/api/create', { ...identity, ...(name ? { name } : {}), ...(domain ? { domain } : {}) });
-    } catch { return fail('CREATE_UNCERTAIN', 'Project Space creation is unconfirmed; check the outcome without automatic retries'); }
+    } catch (error) { if (error instanceof PayloadTooLarge) throw error; return fail('CREATE_UNCERTAIN', 'Space creation is unconfirmed. Check your account for duplicates. You can retry or bind an existing Space.'); }
 }
 
 async function bind(args: string[], request: Request, env: NodeJS.ProcessEnv): Promise<BindResult> {
@@ -107,10 +117,11 @@ async function bind(args: string[], request: Request, env: NodeJS.ProcessEnv): P
         return fail('INVALID_INPUT', 'Usage: memos space bind --space-id <Space ID>');
     try {
         const identity = await projectContext(request, env);
-        if ('error' in identity) return fail('CONTEXT_MISSING', identity.error);
+        if ('error' in identity) return contextFailure(identity);
         const { context } = identity;
         return await request<BindResult>('/api/bind-project', { context, spaceId: args[1].trim() });
-    } catch {
+    } catch (error) {
+        if (error instanceof PayloadTooLarge) throw error;
         return fail('UNAVAILABLE', 'Binding outcome is unconfirmed; check current project bindings before retrying; no automatic retry was made');
     }
 }
@@ -121,9 +132,10 @@ async function unbind(args: string[], request: Request, env: NodeJS.ProcessEnv):
         return fail('INVALID_INPUT', 'Usage: memos space unbind --space-id <Space ID>');
     try {
         const identity = await projectContext(request, env);
-        if ('error' in identity) return fail('CONTEXT_MISSING', identity.error);
+        if ('error' in identity) return contextFailure(identity);
         return await request<UnbindResult>('/api/unbind-project', { context: identity.context, spaceId: args[1].trim() });
-    } catch {
+    } catch (error) {
+        if (error instanceof PayloadTooLarge) throw error;
         return fail('UNAVAILABLE', 'Unbinding outcome is unconfirmed; check current project bindings; no automatic retry was made');
     }
 }

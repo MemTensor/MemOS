@@ -1,25 +1,29 @@
+import { packageModule, resourceRoot } from '../runtime/paths.ts';
+import { prepareMcpRemoval } from '../mcp/config.ts';
+import { prepareMcpInstallation, McpConfigurationUnavailable } from '../mcp/install.ts';
 import { readFileSync } from 'node:fs';
 import { access, mkdir, readFile, readdir, writeFile, rm, realpath, open } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, delimiter } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { profiles, getProfile } from './registry.ts';
+import { cursorCutoverDate } from './cursor-cli/profile.ts';
+import { profiles, getProfile, defaultAdapterIds } from './registry.ts';
 import { skillBundle } from './_shared/skill-bundle.ts';
 import { hookEvents } from './_shared/hooks.ts';
 import { submitHookTimeoutSeconds } from './_shared/deadline.ts';
 import { object } from './_shared/transcript.ts';
 import { qwenworkSkills } from './qwenwork-cn/paths.ts';
 import type { AdapterProfile } from './types.ts';
-import { removeDshConfig, type DshConfig } from './deepseek-harness/config.ts';
-import { prepareCodexMcp, removeCodexMcp, type CodexMcpConfig } from './codex-cli/config.ts';
+import { type DshConfig } from './deepseek-harness/config.ts';
+import { removeCodexMcp, type CodexMcpConfig } from './codex-cli/config.ts';
 import { commitInstallPlans, digest, installPath, readText, recordedPaths, skillRoot, unsharedFiles, type InstallPlan } from './_shared/install-files.ts';
 const run=promisify(execFile);
 const marker='memos-project-memory';
 interface Options { home?:string; cwd?:string; dshHome?:string; skillDirectory?:string; codexShellOnly?:boolean }
 interface Manifest { configPath?:string; entries?:Record<string,unknown>; skillFile:string; skillHash:string; skillFiles?:Array<{path:string;hash:string}>; previousEnabled?:unknown; installedAt:string; codexShellOnly?:boolean; codexConfig?:CodexMcpConfig }
-export interface InstallResult { installed:boolean; files:string[]; instructions:string[] }
+export interface InstallResult { installed:boolean; files:string[]; instructions:string[]; mcp?:unknown }
 const quote=(value:string):string=>`'${value.replace(/'/g,"'\\''")}'`;
 async function exists(path:string):Promise<boolean>{try{await access(path);return true;}catch{return false;}}
 async function json(path:string):Promise<Record<string,unknown>>{try{return object(JSON.parse(await readFile(path,'utf8')));}catch(error){if(object(error).code==='ENOENT')return {};throw error;}}
@@ -53,13 +57,12 @@ export async function hookNodeExecutable(executable=process.execPath):Promise<st
 }
 async function handlers(profile:AdapterProfile):Promise<Record<string,unknown>>{
  const executable=await hookNodeExecutable();
- const suffix=import.meta.url.endsWith('.ts')?'ts':'js';
- const entry=fileURLToPath(new URL(`./${profile.id}/index.${suffix}`,import.meta.url));
+ const entry=fileURLToPath(packageModule(`adapters/${profile.id}/index`));
  return Object.fromEntries((hookEvents[profile.id] ?? []).map(event=>{
   const command=`${quote(executable)} ${quote(entry)} ${quote(event)}`;
   // All callbacks share the same work deadline and reserve time for stdout delivery.
   const handler={type:'command',command,timeout:submitHookTimeoutSeconds};
-  if(profile.id==='codex-cli'&&event==='PreToolUse')return [event,{matcher:'Bash',hooks:[handler]}];
+  if((profile.id==='codex-cli'||profile.id==='workbuddy')&&event==='PreToolUse')return [event,{matcher:'Bash',hooks:[handler]}];
   if(profile.id==='cursor-cli')return [event,{command}];
   if(profile.id==='copilot-cli')return [event,{type:'command',exec:executable,args:[entry,event],timeoutSec:handler.timeout}];
   if(profile.id==='zcode')return [event,{hooks:[{type:'process',command:executable,args:[entry,event],timeoutMs:handler.timeout*1000}]}];
@@ -85,12 +88,12 @@ async function prepareSkills(profile:AdapterProfile,options:Options,previous:Rec
  return skillBundle(root);
 }
 
-async function prepareAdapter(id:string,options:Options):Promise<InstallPlan>{
+async function prepareAdapterBase(id:string,options:Options):Promise<InstallPlan>{
  const profile=getProfile(id);const home=options.home??homedir();const cwd=options.cwd??process.cwd();
  if(options.skillDirectory!==undefined&&id!=='qwenwork-cn')throw new Error('Only the Qianwen Office integration supports a custom personal Skill directory');
  if(id==='prime-agent')return (await import('./prime-agent/install.ts')).preparePrime(options);
  if(profile.kind!=='hook'){
-  const {prepareNative}=await import('./_shared/native-install.ts');return prepareNative(profile,{home,cwd,dshHome:options.dshHome??(options.home?undefined:process.env.DSH_HOME)});
+  const {prepareNative}=await import('./_shared/native-install.ts');return prepareNative(profile,{home,cwd,executable:await hookNodeExecutable(),dshHome:options.dshHome??(options.home?undefined:process.env.DSH_HOME)});
  }
  const path=manifestPath(profile,home),previous=await json(path);
  const writes=await prepareSkills(profile,options,previous),entries=await handlers(profile);
@@ -106,7 +109,7 @@ async function prepareAdapter(id:string,options:Options):Promise<InstallPlan>{
    if(before&&previous.entries&&before.includes(`# ${marker}:start`)&&!before.includes(kimiBlock(object(previous.entries))))throw new Error(`MemOS hook configuration was modified: ${path}`);
    text=stripKimi(before??'')+'\n'+kimiBlock(entries);
   }else{
-   const config=before===null?{}:JSON.parse(before);
+   const config=before?.trim()?JSON.parse(before):{};
    if(config===null||typeof config!=='object'||Array.isArray(config))throw new Error(`Invalid configuration object in ${path}`);
    for(const value of id==='factory-droid'?[]:id==='antigravity-cli'?[config[marker]]:id==='zcode'?[config.hooks,object(config.hooks).events]:[config.hooks]){
     if(value!==undefined&&(value===null||typeof value!=='object'||Array.isArray(value)))throw new Error(`Invalid hook configuration object in ${path}`);
@@ -126,20 +129,36 @@ async function prepareAdapter(id:string,options:Options):Promise<InstallPlan>{
   }
   manifest.entries=entries;configs.push({path,text,before});
  }
- if(id==='codex-cli' && (options.codexShellOnly ?? previous.codexShellOnly) === true){
-  manifest.codexShellOnly=true;
-  // Preserve ownership of an earlier combined installation without editing its configuration.
-  if(previous.codexConfig)manifest.codexConfig=previous.codexConfig as CodexMcpConfig;
- }else if(id==='codex-cli'){
-  const executable=await hookNodeExecutable(),suffix=import.meta.url.endsWith('.ts')?'ts':'js';
-  const entry=fileURLToPath(new URL(`./codex-cli/mcp.${suffix}`,import.meta.url));
-  const prior=previous.codexConfig as CodexMcpConfig|undefined;
-  const prepared=await prepareCodexMcp(prior?.path??targetPath(profile,'.codex/config.toml',options),executable,entry,prior);
-  manifest.codexConfig=prepared.config;configs.push(prepared.write);
+ const nativeFiles:Array<{path:string;hash:string}>=[];
+ if(id==='copilot-cli'){
+  const entry=packageModule('adapters/copilot-cli/extension/index').href;
+  const path=targetPath(profile,'.copilot/extensions/memos-project-memory/extension.mjs',options);
+  const text=`import {joinSession} from '@github/copilot-sdk/extension';\nimport {startCopilot} from ${JSON.stringify(entry)};\nawait startCopilot(joinSession);\n`;
+  writes.push({path,text});nativeFiles.push({path,hash:digest(text)});
  }
- return {id,path,previous,manifest:{...manifest},writes,configs,
+ if(id==='codex-cli' && (options.codexShellOnly ?? previous.codexShellOnly) === true)manifest.codexShellOnly=true;
+ const plan:InstallPlan={id,path,previous,manifest:{...manifest,...(nativeFiles.length?{files:nativeFiles}:{})},writes,configs,
   ...(id==='codex-cli'?{skillRoots:[targetPath(profile,profile.skillPath,options),targetPath(profile,'.codex/skills',options)]}:{}),
   instructions:[...(profile.limitations??[]),'Start a new Agent session or reload integration settings. If the host requests approval, review the MemOS integration and follow its authorization prompts.']};
+ if(id==='workbuddy')await (await import('./workbuddy/install.ts')).prepareWorkbuddyNative(plan,await hookNodeExecutable());
+ return plan;
+}
+
+/** Every adapter kind, including native extensions and Prime, passes this installation boundary. */
+async function prepareAdapter(id:string,options:Options):Promise<InstallPlan>{
+ const plan=await prepareAdapterBase(id,options);
+ const {version}=JSON.parse(await readFile(new URL('package.json',resourceRoot),'utf8'));
+ if(typeof version!=='string'||!version.trim())throw new Error('The installed plugin package has no version');
+ plan.manifest!.pluginVersion=version;
+ try{await prepareMcpInstallation(plan,{home:options.home??homedir(),
+  executable:await hookNodeExecutable(),entry:fileURLToPath(packageModule('mcp/server')),
+  path:relative=>targetPath(getProfile(id),relative,options),dshHome:options.dshHome??(options.home?undefined:process.env.DSH_HOME)});}
+ catch(error){
+  if(!(error instanceof McpConfigurationUnavailable))throw error;
+  plan.manifest!.mcp={status:'failed',error:error.message};
+  plan.instructions.push('MCP registration failed: '+error.message);
+ }
+ return plan;
 }
 
 /** Serialize deployment and Viewer installation, including their read/prepare phase. */
@@ -158,33 +177,62 @@ async function withInstallLock<T>(home:string,action:()=>Promise<T>):Promise<T>{
 export async function installAdapter(id:string,options:Options={}):Promise<InstallResult>{
  const home=options.home??homedir();
  return withInstallLock(home,async()=>{
+  const hosts=['cursor-cli','grok-build'].includes(id)?await detectCursorHosts():undefined;
+  if(id==='cursor-cli'&&!hosts?.legacy)throw new Error(hosts?.unified
+   ?'This CLI uses Grok Build. Install grok-build instead.'
+   :`Legacy Cursor CLI requires a verified build before ${cursorCutoverDate}.`);
   const plan=await prepareAdapter(id,options);
   const others=await Promise.all(profiles.filter(profile=>profile.id!==id).map(profile=>json(manifestPath(profile,home))));
   await commitInstallPlans([plan],others);
-  return {installed:true,files:[...plan.writes,...plan.configs].map(file=>file.path),instructions:plan.instructions};
+  if(id==='grok-build'&&hosts?.unified&&!hosts.legacy&&object(plan.manifest?.mcp).status==='configured')
+   await removeAdapter('cursor-cli',options);
+  return {installed:true,files:[...plan.writes,...plan.configs].map(file=>file.path),instructions:plan.instructions,mcp:plan.manifest?.mcp};
  });
 }
 
-/** Recorded installations include damaged Skills that health checks intentionally exclude. */
-export async function updateInstalledAdapters(options:Options={}):Promise<Array<{id:string;status:'updated'|'unchanged'|'failed';error?:string;instructions?:string[]}>>{
+/** Reconcile recorded integrations against the default deployment list under one installation lock. */
+export async function deployAdapters(options:Options={}){
  const home=options.home??homedir();
  return withInstallLock(home,async()=>{
+  const results:Array<{id:string;status:'updated'|'unchanged'|'uninstalled'|'skipped'|'failed';error?:string;instructions?:string[]}>=[];
+  const directory=join(home,'.memos-project-memory/adapters');
+  for(const name of (await readdir(directory)).filter(name=>name.endsWith('.json')).sort()){
+   const id=name.slice(0,-5);
+   // Antigravity is managed manually, including removal.
+   if(id==='antigravity-cli'||defaultAdapterIds.includes(id))continue;
+   try{
+    const removed=await removeAdapter(id,options);
+    results.push({id,status:'uninstalled',instructions:removed.instructions});
+   }catch(error){results.push({id,status:'failed',error:String(error)});}
+  }
   const updates:Array<{id:string;previous:Record<string,unknown>;paths:Set<string>;plan?:InstallPlan;error?:string}>=[];
-  for(const profile of profiles){
+  const hosts=await detectCursorHosts();
+  for(const id of defaultAdapterIds){
    let previous:Record<string,unknown>={};
    try{
+    const profile=getProfile(id);
+    const host=await detectAgent(profile,hosts);
+    if(!host.detected){
+     results.push({id,status:'skipped',instructions:[id==='cursor-cli'&&hosts.unified
+      ?'Unified CLI detected. Grok Build owns this integration.'
+      :'Host command not found; existing integration was left unchanged.']});
+     continue;
+    }
+    // Both OpenCode profiles share configuration and must never be enabled together.
+    if(id.startsWith('opencode-')&&host.version?.match(/(?:^|\s)v?(\d+)\.\d+\.\d+(?:\b|-)/)?.[1]!==id.slice('opencode-v'.length)){
+     results.push({id,status:'skipped',instructions:[`OpenCode version ${host.version??'unknown'} does not match ${id}; existing integration was left unchanged.`]});
+     continue;
+    }
     previous=await json(manifestPath(profile,home));
-    if(!Object.keys(previous).length||previous.installed===false)continue;
     const paths=new Set(await Promise.all(recordedPaths(previous).map(installPath)));
     const update={id:profile.id,previous,paths} as typeof updates[number];
     updates.push(update);
     try{
-     update.plan=await prepareAdapter(profile.id,options);
+     update.plan=await prepareAdapter(profile.id,{...options,codexShellOnly:false});
      for(const file of [...update.plan.writes,...update.plan.configs])paths.add(await installPath(file.path));
     }catch(error){update.error=String(error);}
-   }catch(error){updates.push({id:profile.id,previous,paths:new Set(),error:String(error)});}
+   }catch(error){results.push({id,status:'failed',error:String(error)});}
   }
-  const results:Array<{id:string;status:'updated'|'unchanged'|'failed';error?:string;instructions?:string[]}>=[];
   const pending=new Set(updates);
   while(pending.size){
    const group=[pending.values().next().value!];pending.delete(group[0]!);
@@ -195,9 +243,19 @@ export async function updateInstalledAdapters(options:Options={}):Promise<Array<
    try{
     const failed=group.find(update=>update.error);
     if(failed)throw new Error(`${failed.id}: ${failed.error}`);
-    const changed=await commitInstallPlans(group.map(update=>update.plan!),updates.filter(update=>!group.includes(update)).map(update=>update.previous));
+    const others=await Promise.all((await readdir(directory)).filter(name=>name.endsWith('.json')&&!group.some(update=>name===`${update.id}.json`)).map(name=>json(join(directory,name))));
+    const changed=await commitInstallPlans(group.map(update=>update.plan!),others);
     for(const update of group)results.push({id:update.id,status:changed.has(update.id)?'updated':'unchanged',instructions:update.plan!.instructions});
    }catch(error){for(const update of group)results.push({id:update.id,status:'failed',error:String(error)});}
+  }
+  if(hosts.unified&&!hosts.legacy&&results.some(r=>r.id==='grok-build'&&['updated','unchanged'].includes(r.status))
+     &&object(updates.find(u=>u.id==='grok-build')?.plan?.manifest?.mcp).status==='configured'
+     &&await adapterInstalled(getProfile('cursor-cli'),options)){
+   const result=results.find(r=>r.id==='cursor-cli')!;
+   try{
+    await removeAdapter('cursor-cli',options);
+    Object.assign(result,{status:'uninstalled',instructions:['Replaced by Grok Build.']});
+   }catch(error){Object.assign(result,{status:'failed',error:String(error)});}
   }
   return results;
  });
@@ -224,7 +282,7 @@ async function removeAdapter(id:string,options:Options):Promise<InstallResult>{
   const before=await readFile(configPath,'utf8');
   if(id==='kimi-code')configs.push({path:configPath,text:stripKimi(before),before});
   else{
-   const config=JSON.parse(before);
+   const config=before.trim()?JSON.parse(before):{};
    if(!config||typeof config!=='object'||Array.isArray(config))throw new Error(`Invalid configuration object in ${configPath}`);
    const map=eventMap(config,id,false);
    for(const[event,entry]of Object.entries(object(manifest.entries))){
@@ -235,23 +293,26 @@ async function removeAdapter(id:string,options:Options):Promise<InstallResult>{
    configs.push({path:configPath,text:JSON.stringify(config,null,2)+'\n',before});
   }
  }
- if(id==='codex-cli'){
-  const owned=[];
-  for(const file of removable){const current=await readText(file.path);if(current!==null&&digest(current)===file.hash)owned.push(file.path);}
-  await commitInstallPlans([{id,path,previous:manifest,manifest:null,writes:[],configs,instructions:[]}],others);
-  return {installed:false,files:[...configs.map(file=>file.path),...owned],instructions:[]};
- }
+ await prepareMcpRemoval({id,path,previous:manifest,manifest:null,writes:[],configs,instructions:[]});
+ if(id==='workbuddy')await (await import('./workbuddy/install.ts')).removeWorkbuddyNative({id,path,previous:manifest,manifest:null,writes:[],configs,instructions:[]});
  if(manifest.dshConfig){
   const config=manifest.dshConfig as DshConfig;
-  await removeDshConfig(config);files.push(config.path);
+  const before=await readText(config.path);
+  if(before!==null){
+   const prior=configs.find(file=>file.path===config.path);
+   const text=prior?.text??before;
+   if(!text.includes(config.block))throw new Error('DSH configuration was modified');
+   const remaining=text.replace(config.block,'');
+   const meaningful=remaining.split('\n').some(line=>line.trim()&&!line.trimStart().startsWith('#'));
+   const after=meaningful?remaining:remaining+'\n[]\n';
+   if(prior)prior.text=after;else configs.push({path:config.path,text:after,before});
+  }
  }
- for(const config of configs){await writeFile(config.path,config.text);files.push(config.path);}
- for(const file of removable){
-  const current=await readText(file.path);
-  if(current!==null&&digest(current)===file.hash){await rm(file.path);files.push(file.path);}
- }
- await rm(path,{force:true});
- return {installed:false,files,instructions:id==='deepseek-harness'?['Restart DSH to complete removal.']:[]};
+ const owned=[];
+ for(const file of removable){const current=await readText(file.path);if(current!==null&&digest(current)===file.hash)owned.push(file.path);}
+ const plan:InstallPlan={id,path,previous:manifest,manifest:null,writes:[],configs,instructions:[]};
+ await commitInstallPlans([plan],others);
+ return {installed:false,files:[...configs.map(file=>file.path),...owned],instructions:[...plan.instructions,...(id==='deepseek-harness'?['Restart DSH to complete removal.']:[])]};
 }
 
 export function adapterConfigured(agentType: string, home = homedir()): boolean {
@@ -271,16 +332,71 @@ export async function listInstalledAgents(options:Options={}):Promise<Array<Adap
  const installed=await Promise.all(profiles.map(profile=>adapterInstalled(profile,options)));
  return profiles.filter((_,index)=>installed[index]).map(profile=>({...profile,installed:true}));
 }
-export async function listAgents():Promise<Array<AdapterProfile&{route:string;detected:boolean;version:string|null;installed:boolean;support:string}>>{
- return Promise.all(profiles.map(async profile=>{
-  let version:string|null=null;let detected=false;
-  if(!['doubao-work','qwenwork-cn'].includes(profile.id))try{const result=await run(profile.command,['--version'],{timeout:2500,maxBuffer:8192});detected=true;version=(result.stdout||result.stderr).trim().split('\n')[0]??null;}catch{/* Not installed or no version probe supported. */}
+// 3564be9 is a build hash, not an ordered version. Only earlier dated builds are legacy.
+async function detectCursorHosts(){
+ const seen=new Set<string>();
+ let grokPath:string|undefined;
+ let legacy:string|undefined, unified:string|undefined, grok:string|undefined, cursorUnified:string|undefined;
+ for(const command of ['grok','agent','cursor-agent']){
+  let path:string|undefined;
+  for(const dir of (process.env.PATH??'').split(delimiter)){
+   try{const file=join(dir,command);await access(file,1);path=await realpath(file);break;}catch{/* next PATH entry */}
+  }
+  if(!path)continue;
+  if(seen.has(path)){
+   // A Cursor alias can explain a disabled card without changing deployment ownership.
+   if(path===grokPath)cursorUnified??=grok;
+   continue;
+  }
+  seen.add(path);
+  try{
+   const output=await run(command,['--version'],{timeout:2500,maxBuffer:8192});
+   const version=(output.stdout||output.stderr).trim().split('\n')[0];
+   if(!version)continue;
+   const date=version.match(/\b(20\d\d\.\d\d\.\d\d)-[a-f0-9]+\b/i)?.[1];
+   if(command==='grok'){grok=version;grokPath=path;}
+   if(/\[unified\]/i.test(version)||path.includes('/.grok/')||date&&date>=cursorCutoverDate
+     ||command!=='grok'&&/\bgrok\b/i.test(version)){
+    unified??=version;
+    if(command!=='grok'&&(!cursorUnified||date))cursorUnified=version;
+   }else if(command!=='grok'&&date)legacy??=version;
+  }catch{/* An unverified command cannot establish ownership. */}
+ }
+ return {legacy,unified,grok:grok??unified,cursorUnified};
+}
+async function detectAgent(profile:AdapterProfile,hosts:Awaited<ReturnType<typeof detectCursorHosts>> | ReturnType<typeof detectCursorHosts>):Promise<{detected:boolean;version:string|null}>{
+  if(profile.id==='cursor-cli'||profile.id==='grok-build'){
+   const {legacy,grok}=await hosts;
+   const version=(profile.id==='cursor-cli'?legacy:grok)??null;
+   return {detected:!!version,version};
+  }
+  let version:string|null=null;let detected=false;let failure:unknown;
+  if(!['doubao-work','qwenwork-cn'].includes(profile.id))try{const result=await run(profile.command,['--version'],{timeout:2500,maxBuffer:8192});detected=true;version=(result.stdout||result.stderr).trim().split('\n')[0]??null;}catch(error){if(object(error).code!=='ENOENT')failure=error;}
   if(!detected&&process.platform==='darwin'&&['workbuddy','doubao-work','qwenwork-cn'].includes(profile.id)){
    const bundle=profile.id==='doubao-work'?'DoubaoWork':profile.id==='qwenwork-cn'?'QwenWorkCN':'WorkBuddy';
    try{const output=await run('plutil',['-extract','CFBundleShortVersionString','raw',`/Applications/${bundle}.app/Contents/Info.plist`]);version=output.stdout.trim();detected=!!version;}catch{/* Desktop absent. */}
   }
-  const installed=await adapterInstalled(profile);
+  if(!detected&&failure)throw failure;
+  return {detected,version};
+}
+export async function listAgents(options:Options & {defaultsOnly?:boolean}={}):Promise<Array<AdapterProfile&{route:string;detected:boolean;version:string|null;installed:boolean;support:string;versionBefore?:string}>>{
+ const hosts=detectCursorHosts();
+ const available=profiles.filter(profile=>!options.defaultsOnly||defaultAdapterIds.includes(profile.id));
+ // OpenCode profiles share a command, but have separate manifests and version ranges.
+ let openCode:ReturnType<typeof detectAgent>|undefined;
+ const rows=await Promise.all(available.map(async profile=>{
+  const probe=profile.command==='opencode'?(openCode??=detectAgent(profile,hosts)):detectAgent(profile,hosts);
+  const {detected,version}=await probe.catch(()=>({detected:false,version:null}));
+  const installed=await adapterInstalled(profile,options);
+  if(profile.id==='cursor-cli'){
+   const {legacy,cursorUnified}=await hosts;
+   const cursorVersion=legacy??cursorUnified??null;
+   if(!cursorVersion&&!installed)return undefined;
+   return {...profile,route:profile.kind,installed,detected:!!cursorVersion,version:cursorVersion,versionBefore:cursorCutoverDate,
+    support:legacy?'range-matched':cursorUnified?'incompatible':'not-detected'};
+  }
   const matched=version!==null&&profile.versions.some(candidate=>version!.split(/\s+/).includes(candidate)||version!.split(/\s+/).includes(`v${candidate}`));
   return {...profile,route:profile.kind,detected,version,installed,support:!detected?'not-detected':matched?'version-matched':'unverified'};
  }));
+ return rows.filter(row=>row!==undefined);
 }

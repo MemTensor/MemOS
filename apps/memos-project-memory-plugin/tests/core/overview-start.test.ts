@@ -5,7 +5,7 @@ import { once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { PluginService } from '../helpers/configured-service.ts';
+import { accountSpaces, PluginService } from '../helpers/configured-service.ts';
 import type { AgentEvent } from '../../src/adapters/types.ts';
 
 function deferred<T>() {
@@ -19,7 +19,7 @@ async function setup(t: TestContext, agentType = 'qwen-code') {
     const home = await mkdtemp(join(tmpdir(), 'pm-overview-start-'));
     const service = new PluginService(join(home, 'data'), { home, codexRoots: [] });
     t.after(async () => { await service.stop(); await rm(home, { recursive: true, force: true }); });
-    service.configure({ apiKey: 'fixture-key' });
+    service.configure({ apiKey: 'fixture-key' }); accountSpaces(service, 'A','B');
     const project = service.store.bindProject('Project', '/fixture/project', 'A', service.config.value.baseUrl, agentType);
     const event: AgentEvent = { agentType, nativeSessionId: 'native', cwd: '/fixture/project', event: 'session-start' };
     const save = (space: string, content: string) => {
@@ -108,21 +108,6 @@ test('upstream deadline bounds waiting and late cloud success cannot overwrite f
     response.resolve(topics('too late'));
     await new Promise<void>(resolve => setImmediate(resolve));
     assert.deepEqual(service.store.projectOverview(project.scopeId, 'A'), before);
-});
-
-test('cloud slot waiting is included in the startup deadline', async t => {
-    const { service, project, event, save } = await setup(t), released = deferred<void>();
-    save('A', '- cached');
-    let slots = 0, calls = 0;
-    Object.defineProperty(service.cloud, 'freeRequests', { get: () => slots });
-    service.cloud.nextRelease = () => released.promise;
-    service.cloud.call = async () => { calls++; return topics('unexpected') as any; };
-    const result = await service.event({ ...event, deadlineAt: Date.now() + 100 });
-    assert.match(result.overview, /cached/);
-    slots = 4; released.resolve();
-    await new Promise<void>(resolve => setImmediate(resolve));
-    assert.equal(calls, 0, 'expired queue entry must not start cloud I/O');
-    assert.equal(service.store.projectOverviewContent(project.scopeId), '- cached');
 });
 
 test('concurrent session openings share in-flight refresh for the same binding', async t => {

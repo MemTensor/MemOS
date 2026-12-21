@@ -20,25 +20,57 @@ export function requestBody(endpoint: string, body: unknown): Record<string, unk
     return endpoint === 'create/space' ? { space_name: input.space_name } : { ...input };
 }
 
-/** Packing and sending measure the same engineering request. */
+export function serializeRequest(endpoint: string, body: unknown): string {
+    return JSON.stringify(requestBody(endpoint, body));
+}
+
 export function requestBodyBytes(body: unknown): number {
-    return Buffer.byteLength(JSON.stringify(requestBody('add/message', body)), 'utf8');
+    return Buffer.byteLength(serializeRequest('add/message', body), 'utf8');
+}
+
+export function cloudHeaders(config: CloudConnection): Record<string, string> {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    const key = config.apiKey.trim().replace(/^(?:Token|Bearer)\s+/i, '');
+    if (config.authMode !== 'none')
+        headers.Authorization = (config.authMode === 'bearer' ? 'Bearer ' : 'Token ') + key;
+    return headers;
 }
 
 export function prepareRequest(config: CloudConnection, endpoint: string, body: unknown): PreparedRequest {
     if (!endpoints.has(endpoint)) throw new Error('Unknown cloud operation: ' + endpoint);
     const url = new URL(config.baseUrl.replace(/\/+$/, '') + '/' + endpoint);
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    const authMode = config.authMode ?? 'token';
-    if (authMode !== 'none') headers.Authorization = (authMode === 'bearer' ? 'Bearer ' : 'Token ') + config.apiKey;
-    return { url: url.href, method: 'POST', headers, body: JSON.stringify(requestBody(endpoint, body)) };
+    const headers = cloudHeaders(config);
+    return { url: url.href, method: 'POST', headers, body: serializeRequest(endpoint, body) };
+}
+
+// Filter explicit project ownership before either structured output or CLI text projection.
+function scopedProjectResults(project: Record<string, unknown>, ids: string[]) {
+    const allowed = new Set(ids);
+    const inScope = (hit: unknown) => {
+        const id = object(hit).space_id;
+        return id === undefined || allowed.has(id);
+    };
+    const filtered = { ...project };
+    for (const [group, hits] of Object.entries(project)) {
+        if (!Array.isArray(hits)) continue;
+        filtered[group] = hits.filter(inScope).map(hit => {
+            const { sources, conflicts } = object(hit);
+            if (!Array.isArray(sources) && !Array.isArray(conflicts)) return hit;
+            return { ...hit, ...(Array.isArray(sources) ? { sources: sources.filter(inScope) } : {}),
+                ...(Array.isArray(conflicts) ? { conflicts: conflicts.filter(inScope) } : {}) };
+        });
+    }
+    return filtered;
 }
 
 /** The engineering API wraps all operation data in an object. */
-export function responseData(endpoint: string, data: unknown): Record<string, any> {
+export function responseData(endpoint: string, data: unknown, structured = false, request?: unknown): Record<string, any> {
     if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('MemOS ' + endpoint + ' data format is invalid');
     const result = { ...object(data) };
-    if (endpoint === 'search/memory') {
+    const spaceIds = object(request).space_ids, project = result.project_detail_list;
+    if (endpoint === 'search/memory' && Array.isArray(spaceIds) && project && typeof project === 'object' && !Array.isArray(project))
+        result.project_detail_list = scopedProjectResults(project, spaceIds);
+    if (endpoint === 'search/memory' && !structured) {
         const project = projectSearchContent(result.project_detail_list), personal = personalSearchContent(result);
         return { content: [personal && '个人记忆\n' + personal, project && '项目记忆\n' + project].filter(Boolean).join('\n\n') };
     }

@@ -1,35 +1,36 @@
 import { randomUUID, createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join, resolve, sep, basename } from 'node:path';
-import { appendFile, readFile, readdir } from 'node:fs/promises';
+import { readFile, readdir } from 'node:fs/promises';
 import { statSync, type Stats } from 'node:fs';
 import type { AgentEvent, EventResult, Message, TraceInput } from '../types.ts';
 import { object, textField, readTranscript, captureEvent, isoTime } from './transcript.ts';
 import { normalizeTaskTrace, isInjected } from './task-trace.ts';
 import { userInputText } from './user-input.ts';
 import { contextWorkMs, withDeadline, throwIfExpired } from './deadline.ts';
-import { claudeNotification } from '../claude-code/hooks.ts';
+import { claudeNotification, claudeToolEvents, exportClaudeSession } from '../claude-code/hooks.ts';
+import { engineTurn } from '../qwenwork-cn/engine.ts';
 import { normalizeWorkBuddyRecord } from '../workbuddy/normalize.ts';
 import { compactUploadMessage } from './message-content.ts';
 import { cursorSource, cursorTranscript } from '../cursor-cli/source.ts';
 import { copilotEvent, copilotNotification } from '../copilot-cli/capture.ts';
-import { withMemoryGuidance } from './memory-guidance.ts';
+import { retrievalNotice, withMemoryGuidance } from './memory-guidance.ts';
 import { createIdentity, requestCreateContext, type CreateContextRequest } from './create-context.ts';
 import { userIdentity, readUserIdentity } from './user-identity.ts';
 
 const standardEvents = ['SessionStart','UserPromptSubmit','PostToolUse','Stop','SessionEnd','PreCompact'];
 export const hookEvents: Record<string,string[]> = {
- 'claude-code':[...standardEvents,'SubagentStop'], 'codex-cli':[...standardEvents,'PreToolUse','PostCompact','Interrupt','SubagentStop'],
- 'cursor-cli':['sessionStart','sessionEnd','beforeSubmitPrompt','preToolUse','postToolUse','postToolUseFailure','afterAgentResponse','stop','preCompact','subagentStart','subagentStop'],
+ 'claude-code':[...standardEvents,...claudeToolEvents], 'codex-cli':[...standardEvents,'PreToolUse','PostCompact','Interrupt','SubagentStop'],
+ 'cursor-cli':['sessionStart','sessionEnd','beforeSubmitPrompt','preToolUse','beforeMCPExecution','postToolUse','postToolUseFailure','afterAgentResponse','stop','preCompact','subagentStart','subagentStop'],
  'copilot-cli':['sessionStart','userPromptTransformed','postToolUse','postToolUseFailure','agentStop','sessionEnd'],
  'grok-build':[...standardEvents,'PreToolUse','PostToolUseFailure','SubagentStop'], 'qwen-code':[...standardEvents,'PostToolUseFailure','MessageDisplay'],
  'kimi-code':[...standardEvents,'Interrupt'], 'factory-droid':[...standardEvents,'SubagentStop','Notification'],
  'zcode':['SessionStart','UserPromptSubmit','PostToolUse','PostToolUseFailure','Stop'],
  'trae':['SessionStart','UserPromptSubmit','PostToolUse','Stop','Notification'],
- 'antigravity-cli':['SessionStart','PreInvocation','PostInvocation','PostToolUse','Stop'],
+ 'antigravity-cli':['SessionStart','PreInvocation','PostInvocation','PreToolUse','PostToolUse','Stop'],
  'devin-cli':[...standardEvents.filter(x=>x!=='PreCompact'),'PostCompaction'], 'deepagents-dcode':[...standardEvents,'SubagentStop'],
  'qwenwork-cn':['SessionStart','UserPromptSubmit','PreToolUse','PostToolUse','PostToolUseFailure','Stop','SessionEnd'],
- 'workbuddy':[...standardEvents,'PostToolUseFailure','SubagentStop'], 'codebuddy-cli':[...standardEvents,'PostCompact'],
+ 'workbuddy':[...standardEvents,'PreToolUse','PostToolUseFailure','SubagentStop'], 'codebuddy-cli':[...standardEvents,'PostCompact'],
 };
 const eventName = (raw: Record<string,unknown>, fallback?: string): string => textField(raw,'hook_event_name','hookEventName') ?? fallback ?? '';
 const normalizedName = (name:string):string => name.replace(/_/g,'').toLowerCase();
@@ -55,6 +56,25 @@ async function kimiTranscript(sessionId: string, env: NodeJS.ProcessEnv): Promis
    try { await readFile(path); return path; } catch(error) { if (object(error).code!=='ENOENT') throw error; }
  } } catch(error) { if (object(error).code!=='ENOENT') throw error; }
  return undefined;
+}
+
+// Grok also executes compatible Claude hooks, including before a transcript exists.
+function foreignHook(agent:string,input:unknown,env:NodeJS.ProcessEnv) {
+ if(!['claude-code','cursor-cli','grok-build'].includes(agent))return false;
+ const raw=object(input),session=textField(raw,'sessionId','session_id','conversation_id');
+ if(raw.sessionId && raw.session_id && raw.sessionId!==raw.session_id)return true;
+ if(agent==='grok-build'&&env.GROK_SESSION_ID&&env.GROK_SESSION_ID!==session)return true;
+ if(agent!=='grok-build'&&((session&&env.GROK_SESSION_ID===session)||
+    (raw.workspaceRoot&&raw.sessionId&&raw.hookEventName&&raw.hook_event_name)))return true;
+ for(const path of [raw.transcriptPath,raw.transcript_path]){
+  if(typeof path!=='string')continue;
+  const file=resolve(path);
+  if(agent!=='grok-build'&&(/\/\.grok\/(?:agent-host|sessions)\//.test(file)||
+     (env.GROK_HOME&&file.startsWith(resolve(env.GROK_HOME)+sep))))return true;
+  if(agent!=='cursor-cli'&&file.includes('/.cursor/projects/'))return true;
+  if(agent!=='claude-code'&&file.includes('/.claude/projects/'))return true;
+ }
+ return false;
 }
 
 function hookIdentity(agentType:string,input:unknown,env:NodeJS.ProcessEnv) {
@@ -111,6 +131,7 @@ async function normalizeCapturedHook(agentType:string,raw:Record<string,any>,opt
  }
  if(agentType==='qwenwork-cn') {
    if(records.some(record=>object(record.raw).sessionId!==nativeSessionId))throw new Error('QwenWork transcript session mismatch');
+   if(engineTurn(raw)){event.records=isPrompt(name)?[]:records;return event;}
    if(isPrompt(name)) {
      const user=records.findLast(record=>normalizeTaskTrace(agentType,record)?.message?.role==='user');
      const identity=user&&userIdentity(user.raw,agentType);
@@ -196,7 +217,7 @@ export function hookOutput(agentType:string,name:string,result:EventResult,input
    if(name==='userPromptTransformed')return {modifiedTransformedPrompt:`${textField(object(input),'transformedPrompt','prompt') ?? ''}\n\n${result.context}`};
    return '';
  }
- if (agentType==='grok-build') return normalizedName(name).startsWith('posttooluse')?{hookSpecificOutput:{hookEventName:name,additionalContext:result.context}}:'';
+ if (agentType==='grok-build') return isPrompt(name)||normalizedName(name).startsWith('posttooluse')?{hookSpecificOutput:{hookEventName:name,additionalContext:result.context}}:'';
  if (agentType==='antigravity-cli') {
    if(name==='SessionStart')return {injectSteps:[{systemMessage:{systemMessage:result.context}}]};
    if(name==='PreInvocation')return {injectSteps:[{ephemeralMessage:result.context}]};
@@ -210,9 +231,10 @@ export function hookOutput(agentType:string,name:string,result:EventResult,input
 /** Retrieval input is independent of the observational transcript/capture path. */
 function hookUserInput(event: AgentEvent, name: string): string {
  const raw = object(event.raw);
- if ([raw, object(raw.message), object(raw.payload)].some(isInjected) || event.agentType === 'grok-build') return '';
+ if ([raw, object(raw.message), object(raw.payload)].some(isInjected)) return '';
  if (event.agentType === 'qwenwork-cn' || event.agentType === 'antigravity-cli') {
   if (event.event !== 'turn-start') return '';
+  if(event.agentType==='qwenwork-cn'&&engineTurn(raw))return textField(raw,'submitted_prompt')??'';
   const key = event.nativeTurnId ?? event.turnKey;
   const user = event.records?.findLast(record => {
    const message = normalizeTaskTrace(event.agentType, record)?.message;
@@ -235,6 +257,7 @@ function hookUserInput(event: AgentEvent, name: string): string {
 
 interface HookOptions {event?:string;env?:NodeJS.ProcessEnv;deadlineAt?:number;request?:((event:AgentEvent)=>Promise<EventResult>) & {activation?:typeof import('./client.ts').isMemoryActive;createContext?:CreateContextRequest;delivered?:(sessionId:string,identity:Pick<AgentEvent,'agentType'|'nativeSessionId'>)=>Promise<void>};emit?:(output:unknown)=>void}
 export async function processHook(agentType:string,input:unknown,options:HookOptions={}):Promise<unknown> {
+ if(foreignHook(agentType,input,options.env??process.env))return '';
  const deadlineAt=options.deadlineAt??Date.now()+contextWorkMs;
  return withDeadline(deadlineAt,()=>processHookWork(agentType,input,{...options,deadlineAt}));
 }
@@ -243,7 +266,9 @@ async function processHookWork(agentType:string,input:unknown,options:HookOption
  const name=eventName(object(input),options.event), env=options.env??process.env;
  const identity=hookIdentity(agentType,input,env);
  const createRequest=options.request?options.request.createContext:requestCreateContext;
- if(agentType==='qwenwork-cn'&&!isStart(name)&&normalizedName(name)!=='sessionend') {
+ if(agentType==='qwenwork-cn'&&engineTurn(input)){
+   if(isPrompt(name)&&!textField(object(input),'submitted_prompt'))return '';
+ }else if(agentType==='qwenwork-cn'&&!isStart(name)&&normalizedName(name)!=='sessionend') {
    const raw=object(input);
    const path=textField(raw,'transcript_path','transcriptPath');
    const user=path?await readUserIdentity(path.startsWith('~/')?join(env.HOME??homedir(),path.slice(2)):path,identity.nativeSessionId,agentType).catch(()=>undefined):undefined;
@@ -256,13 +281,7 @@ async function processHookWork(agentType:string,input:unknown,options:HookOption
  }
  const receipt=captureEvent(object(input));
  const preparedCopilot=agentType==='copilot-cli'?await normalizeCapturedHook(agentType,receipt,options):undefined;
- // Claude owns this session-scoped file and sources it before later Bash calls.
- // Persist the stable host identity, not a token that becomes stale next turn.
- if(agentType==='claude-code'&&isStart(name)&&env.CLAUDE_ENV_FILE){
-  const session=JSON.stringify({agentType,nativeSessionId:identity.nativeSessionId});
-  try{await appendFile(env.CLAUDE_ENV_FILE,`\nexport MEMOS_PM_BIND_SESSION='${session.replace(/'/g,"'\\''")}'\n`);}
-  catch{/* A missing host environment bridge cannot authorize project operations. */}
- }
+ if(agentType==='claude-code'&&isStart(name))await exportClaudeSession(identity.nativeSessionId,env).catch(()=>{});
  const rawInput=object(input),nativeTurnId=textField(rawInput,'prompt_id','promptId','generation_id','turn_id','turnId');
  const submissionKey=isPrompt(name)&&!nativeTurnId?`${name}:${textField(rawInput,'message_id','messageId','event_id')??String(receipt.timestamp??receipt.createdAt)}`:undefined;
  let metadata=createIdentity({agentType,...identity,event:isStart(name)?'session-start':isPrompt(name)?'turn-start':normalizedName(name)==='sessionend'?'session-end':isEnd(name)?'turn-end':'trace-available',
@@ -279,7 +298,12 @@ async function processHookWork(agentType:string,input:unknown,options:HookOption
      else metadata={...metadata,event:'turn-end'};
     }
    }
-   await createRequest(metadata);
+   const creation=await createRequest(metadata);
+   const callId=textField(rawInput,'tool_use_id','toolUseId','tool_call_id');
+   if(normalizedName(name)==='pretooluse'&&nativeTurnId&&callId&&creation.mcpContext&&!options.request){
+     const {serviceRequest}=await import('./client.ts');
+     await serviceRequest('/api/mcp-context',{agentType,nativeSessionId:identity.nativeSessionId,toolCallId:callId,context:creation.mcpContext});
+   }
   }catch{/* Optional creation identity failure never changes observational capture. */}
  }
  throwIfExpired(options.deadlineAt);
@@ -340,8 +364,9 @@ async function processHookWork(agentType:string,input:unknown,options:HookOption
   await request(child);
  }
  throwIfExpired(options.deadlineAt);
- const context=isStart(name)?[result.overview,result.retrieval?.content].filter(Boolean).join('\n\n'):result.context;
  const enabled=!!(result.sessionId||result.conversationId||result.overview);
+ const notice=enabled&&event.event==='turn-start'&&userInput.trim()?retrievalNotice(result.retrieval?.status):'';
+ const context=isStart(name)?[result.overview,result.retrieval?.content].filter(Boolean).join('\n\n'):notice||result.context;
  const output=hookOutput(agentType,name,{...result,context:enabled?withMemoryGuidance(context):context},input);
  if(output!==''&&options.emit){
   options.emit(output);
@@ -360,10 +385,20 @@ export async function runHook(agentType:string, toolHook?: (name: string, input:
  try {
    const chunks:Buffer[]=[];for await(const chunk of process.stdin)chunks.push(Buffer.from(chunk));
    const input=JSON.parse(Buffer.concat(chunks).toString('utf8'));
+   if(foreignHook(agentType,input,process.env))return;
    const name=eventName(object(input),process.argv[2]);
-   if(toolHook && (name==='PreToolUse'||name==='PostToolUse')){
+   if(toolHook && normalizedName(name)==='posttoolbatch'){
+     await toolHook(name,input);
+     return;
+   }
+   if(agentType==='cursor-cli'&&name==='beforeMCPExecution'&&toolHook){
      const decision=await toolHook(name,input);
-     if(name==='PreToolUse') {
+     if(decision)process.stdout.write(JSON.stringify(decision));
+     return;
+   }
+   if(toolHook && (normalizedName(name)==='pretooluse'||normalizedName(name).startsWith('posttooluse'))){
+     const decision=await toolHook(name,input);
+     if(normalizedName(name)==='pretooluse'&&(decision||agentType==='codex-cli'||agentType==='workbuddy')) {
        if(decision) process.stdout.write(JSON.stringify(decision));
        return;
      }

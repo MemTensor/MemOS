@@ -42,7 +42,6 @@ SCOPE_GROUP: dict[str, str] = {
     "episode.chatter": "chatter",
     "episode.assign": "topic",
     "dec.select": "merge.decision",
-    "dec.relevant": "merge.decision",
     "exp.relevant": "merge.experience",
 }
 # A group whose only purpose is saving calls must not spend one when Jev cannot answer.
@@ -50,7 +49,6 @@ PREFILTERS = {
     "episode.switch",
     "episode.boundary",
     "episode.chatter",
-    "dec.relevant",
     "exp.relevant",
 }
 # Consecutive Jev failures that open a group, and how long it stays open.
@@ -243,7 +241,7 @@ class LLMBackend:
         )
         bounded = remaining() is not None
         if bounded:
-            strict = strict or scope in {"dec.status", "dec.update", "episode.metadata"}
+            strict = strict or scope in {"dec.status", "episode.metadata"}
             attempts = 1
         for _ in range(attempts):
             remaining()
