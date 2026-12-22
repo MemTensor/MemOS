@@ -448,10 +448,15 @@ def _evidence(raw: dict) -> ExperienceSource:
     return ExperienceSource.model_validate(data)
 
 
-def _experience_model(item: dict, fallback: datetime) -> Experience:
+def experience_card(item: dict) -> ExperienceCard:
+    """Normalize an Add card identically before embedding and writing it."""
     card = dict(item.get("card") or {})
     card.update({key: str(card.get(key) or "") for key in _CARD_TEXT})
     card["anchors"] = [str(anchor) for anchor in card.get("anchors") or []]
+    return ExperienceCard.model_validate(card)
+
+
+def _experience_model(item: dict, fallback: datetime) -> Experience:
     confidence = item.get("confidence")
     confidence = 0.5 if confidence is None else float(confidence)
     status = experience_status(item)
@@ -459,7 +464,7 @@ def _experience_model(item: dict, fallback: datetime) -> Experience:
     if extra.get("last_supported_at") == "":
         extra["last_supported_at"] = None
     extra.update(
-        card=ExperienceCard.model_validate(card),
+        card=experience_card(item),
         exp_status=status if status in ("verified", "candidate", "failed_attempt") else "candidate",
         confidence=min(CONF_MAX, max(CONF_MIN, confidence)),
         sources=[_evidence(raw) for raw in source_records(item)],
