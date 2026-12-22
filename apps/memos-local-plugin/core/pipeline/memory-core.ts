@@ -23,6 +23,8 @@
  *     minimal `{ agent, home?, config? }` input. Used by adapters.
  */
 
+import type { MemoryImportBundle, MemoryImportOptions, MemoryImportResult } from "../../agent-contract/import.js";
+import { importMemoryBundle } from "./bundle-import.js";
 import { randomUUID } from "node:crypto";
 
 import { MemosError } from "../../agent-contract/errors.js";
@@ -96,7 +98,7 @@ import {
   registerHostLlmBridge,
   type HostLlmBridge,
 } from "../llm/host-bridge.js";
-import type { ReasoningConfig } from "../llm/types.js";
+import type { ChatGptProviderConfig, ReasoningConfig } from "../llm/types.js";
 
 import { createPipeline } from "./orchestrator.js";
 import { RECOVERY_REASONS } from "./recovery-constants.js";
@@ -129,7 +131,6 @@ import type { UserFeedback } from "../reward/types.js";
 
 const FINAL_HUB_LLM_FILTER_TIMEOUT_MS = 3_000;
 const DEADLINE_FILTER_SAFE_CUTOFF_MS = 2_000;
-const IMPORT_WRITE_BATCH_SIZE = 500;
 
 type DedicatedLlmConfig = {
   provider?: string;
@@ -146,7 +147,36 @@ type DedicatedLlmConfig = {
   maxTokens?: number;
   /** Extra HTTP headers for the provider request. */
   headers?: Record<string, string>;
+  /** Only read when provider = "chatgpt". */
+  chatgpt?: ChatGptProviderConfig;
 };
+
+/**
+ * Endpoint / apiKey for a dedicated LLM slot (skillEvolver, l3Llm). A
+ * `chatgpt` slot with BOTH endpoint and apiKey blank reuses the main `llm`
+ * block's pair for its OpenAI-compatible fallback, and only when the main
+ * block is itself OpenAI-compatible (`openai_compatible` or `chatgpt`).
+ * The pair is inherited together or not at all, so a key is never sent to
+ * an endpoint it was not configured for.
+ */
+function dedicatedFallbackTarget(
+  slot: DedicatedLlmConfig | undefined,
+  provider: string,
+  mainLlm: ResolvedConfig["llm"],
+): { endpoint: string; apiKey: string } {
+  if (provider !== "chatgpt") {
+    return { endpoint: slot?.endpoint ?? "", apiKey: slot?.apiKey ?? "" };
+  }
+  const endpoint = slot?.endpoint?.trim() ?? "";
+  const apiKey = slot?.apiKey?.trim() ?? "";
+  const inherit =
+    slot?.chatgpt?.fallback !== false &&
+    !endpoint &&
+    !apiKey &&
+    (mainLlm.provider === "openai_compatible" || mainLlm.provider === "chatgpt");
+  if (inherit) return { endpoint: mainLlm.endpoint.trim(), apiKey: mainLlm.apiKey.trim() };
+  return { endpoint, apiKey };
+}
 
 export interface BootstrapOptions {
   agent: AgentKind;
@@ -224,6 +254,10 @@ export async function bootstrapMemoryCore(
 export async function bootstrapMemoryCoreFull(
   options: BootstrapOptions,
 ): Promise<BootstrapResult> {
+  const nodeMajor = Number(process.versions.node.split(".")[0]);
+  if (!Number.isInteger(nodeMajor) || nodeMajor < 22) {
+    throw new MemosError("config_invalid", `MemOS requires Node.js >=22 in the actual host runtime (received ${process.versions.node}). Upgrade the host before installing this version.`);
+  }
   const home = options.home ?? resolveHome(options.agent);
   const configResult = options.config
     ? { config: options.config, fromDisk: true, warnings: [], source: home.configFile }
@@ -426,20 +460,22 @@ export async function bootstrapMemoryCoreFull(
     llm = null;
   }
 
-  // Build a dedicated LLM for the reflection phase from skillEvolver
+  // Build a dedicated LLM for L2 induction and skills from skillEvolver
   // config when the user has configured a stronger model there. Falls
-  // back to the main `llm` when skillEvolver.model is blank.
+  // back to the main `llm` when skillEvolver.model is blank, except for
+  // ChatGPT where that field only selects the optional fallback.
   let reflectLlm: ReturnType<typeof createLlmClient> | null = null;
   try {
     const evolver = (config as { skillEvolver?: DedicatedLlmConfig }).skillEvolver;
     const evolverModel = (evolver?.model ?? "").trim();
     const evolverProvider = (evolver?.provider ?? "").trim();
-    if (evolverModel && evolverProvider) {
+    if (evolverProvider && (evolverModel || evolverProvider === "chatgpt")) {
+      const evolverTarget = dedicatedFallbackTarget(evolver, evolverProvider, config.llm);
       reflectLlm = createLlmClient({
         provider: evolverProvider,
         model: evolverModel,
-        endpoint: evolver?.endpoint ?? "",
-        apiKey: evolver?.apiKey ?? "",
+        endpoint: evolverTarget.endpoint,
+        apiKey: evolverTarget.apiKey,
         temperature: evolver?.temperature ?? 0,
         timeoutMs: evolver?.timeoutMs ?? 60_000,
         providerIgnore: evolver?.providerIgnore,
@@ -448,7 +484,8 @@ export async function bootstrapMemoryCoreFull(
         reasoning: evolver?.reasoning,
         maxTokens: evolver?.maxTokens,
         headers: evolver?.headers,
-        maxRetries: 3,
+        chatgpt: evolver?.chatgpt,
+        maxRetries: evolverProvider === "chatgpt" ? config.llm.maxRetries : 3,
         // V7 §0.x — when the user's dedicated skill-evolver model is
         // down (auth, model name typo, server outage), prefer falling
         // back to the host agent's main LLM via the stdio host
@@ -475,7 +512,7 @@ export async function bootstrapMemoryCoreFull(
       } as never);
       log.info("reflectLlm.ready", {
         provider: evolverProvider,
-        model: evolverModel,
+        model: reflectLlm.model,
         source: "skillEvolver",
       });
     }
@@ -498,12 +535,13 @@ export async function bootstrapMemoryCoreFull(
     const l3c = (config as { l3Llm?: DedicatedLlmConfig }).l3Llm;
     const l3Model = (l3c?.model ?? "").trim();
     const l3Provider = (l3c?.provider ?? "").trim();
-    if (l3Model && l3Provider) {
+    if (l3Provider && (l3Model || l3Provider === "chatgpt")) {
+      const l3Target = dedicatedFallbackTarget(l3c, l3Provider, config.llm);
       l3Llm = createLlmClient({
         provider: l3Provider,
         model: l3Model,
-        endpoint: l3c?.endpoint ?? "",
-        apiKey: l3c?.apiKey ?? "",
+        endpoint: l3Target.endpoint,
+        apiKey: l3Target.apiKey,
         temperature: l3c?.temperature ?? 0,
         timeoutMs: l3c?.timeoutMs ?? 60_000,
         providerIgnore: l3c?.providerIgnore,
@@ -512,14 +550,15 @@ export async function bootstrapMemoryCoreFull(
         reasoning: l3c?.reasoning,
         maxTokens: l3c?.maxTokens,
         headers: l3c?.headers,
-        maxRetries: 3,
+        chatgpt: l3c?.chatgpt,
+        maxRetries: l3Provider === "chatgpt" ? config.llm.maxRetries : 3,
         fallbackToHost: true,
         onError: (d: { provider: string; model: string; message: string; code?: string; at?: number }) =>
           log.warn("l3Llm.llm_error", d),
       } as never);
       log.info("l3Llm.ready", {
         provider: l3Provider,
-        model: l3Model,
+        model: l3Llm.model,
         source: "l3Llm",
       });
     }
@@ -4358,276 +4397,9 @@ export function createMemoryCore(
     };
   }
 
-  async function importBundle(bundle: {
-    version?: number;
-    traces?: unknown[];
-    policies?: unknown[];
-    worldModels?: unknown[];
-    skills?: unknown[];
-  }): Promise<{ imported: number; skipped: number }> {
+  async function importBundle(bundle: MemoryImportBundle, options: MemoryImportOptions = {}): Promise<MemoryImportResult> {
     ensureLive();
-    if (bundle.version && bundle.version !== 1) {
-      throw new MemosError("unsupported", `unsupported bundle version: ${bundle.version}`);
-    }
-    let imported = 0;
-    let skipped = 0;
-
-    // Best-effort: only insert rows that don't collide with existing
-    // ids. We don't re-mint fresh ids on collision to keep the shape
-    // deterministic for the user — they opt in via a de-duplicating
-    // pre-pass if they want merging.
-    const traces = Array.isArray(bundle.traces) ? bundle.traces : [];
-    const defaultOwner = ownerFromNamespace(activeNamespace);
-    const seenSessions = new Set<string>();
-    const seenEpisodes = new Set<string>();
-
-    for (const batch of chunkArray(traces, IMPORT_WRITE_BATCH_SIZE)) {
-      const result = handle.db.tx(() => {
-        let batchImported = 0;
-        let batchSkipped = 0;
-        const valid = batch
-          .map((raw) => raw as TraceDTO)
-          .filter((dto) => dto?.id && dto.episodeId && dto.sessionId);
-        batchSkipped += batch.length - valid.length;
-
-        // Phase 0 — ensure every referenced (sessionId, episodeId) row
-        // exists before `traces.insert`, otherwise the FK constraint would
-        // bounce imported legacy/external rows.
-        for (const dto of valid) {
-          const owner = importOwnerFields(dto, defaultOwner);
-          const ts = Number.isFinite(dto.ts) ? dto.ts : Date.now();
-          if (!seenSessions.has(dto.sessionId)) {
-            try {
-              if (!handle.repos.sessions.getById(dto.sessionId)) {
-                handle.repos.sessions.upsert({
-                  id: dto.sessionId,
-                  agent: dto.ownerAgentKind ?? handle.agent,
-                  ...owner,
-                  startedAt: ts,
-                  lastSeenAt: ts,
-                  meta: { source: "import" },
-                } as never);
-              }
-            } catch {
-              // If the synthetic session row is rejected, the FK insert
-              // below will fail and be counted as `skipped`.
-            }
-            seenSessions.add(dto.sessionId);
-          }
-          if (!seenEpisodes.has(dto.episodeId)) {
-            try {
-              if (!handle.repos.episodes.getById(dto.episodeId)) {
-                handle.repos.episodes.upsert({
-                  id: dto.episodeId,
-                  sessionId: dto.sessionId,
-                  ...owner,
-                  share: dto.share ?? null,
-                  startedAt: ts,
-                  endedAt: ts,
-                  traceIds: [],
-                  rTask: null,
-                  status: "closed",
-                  meta: { source: "import" },
-                } as never);
-              }
-            } catch {
-              /* see comment above */
-            }
-            seenEpisodes.add(dto.episodeId);
-          }
-        }
-
-        const existingIds = new Set(
-          handle.repos.traces
-            .getManyByIds(valid.map((dto) => dto.id as TraceId))
-            .map((row) => row.id),
-        );
-        const addedByEpisode = new Map<EpisodeId, TraceId[]>();
-        for (const dto of valid) {
-          try {
-            if (existingIds.has(dto.id)) { batchSkipped++; continue; }
-            const owner = importOwnerFields(dto, defaultOwner);
-            const ts = Number.isFinite(dto.ts) ? dto.ts : Date.now();
-            const turnId = Number.isFinite(dto.turnId) ? dto.turnId : ts;
-            handle.repos.traces.insert({
-              ...owner,
-              id: dto.id,
-              episodeId: dto.episodeId,
-              sessionId: dto.sessionId,
-              ts,
-              userText: dto.userText ?? "",
-              agentText: dto.agentText ?? "",
-              summary: dto.summary ?? null,
-              share: dto.share ?? null,
-              toolCalls: dto.toolCalls ?? [],
-              agentThinking: dto.agentThinking ?? null,
-              reflection: dto.reflection ?? null,
-              value: dto.value ?? 0,
-              alpha: dto.alpha ?? 0,
-              rHuman: dto.rHuman ?? null,
-              priority: dto.priority ?? 0,
-              tags: dto.tags ?? [],
-              vecSummary: null,
-              vecAction: null,
-              turnId,
-              schemaVersion: 1,
-            } as TraceRow);
-            existingIds.add(dto.id);
-            if (!addedByEpisode.has(dto.episodeId)) addedByEpisode.set(dto.episodeId, []);
-            addedByEpisode.get(dto.episodeId)!.push(dto.id as TraceId);
-            batchImported++;
-          } catch {
-            batchSkipped++;
-          }
-        }
-        for (const [episodeId, ids] of addedByEpisode) {
-          const episode = handle.repos.episodes.getById(episodeId);
-          if (!episode) continue;
-          handle.repos.episodes.appendTrace(
-            episodeId,
-            dedupeTraceIds([...episode.traceIds, ...ids]) as string[],
-          );
-        }
-        return { imported: batchImported, skipped: batchSkipped };
-      });
-      imported += result.imported;
-      skipped += result.skipped;
-      await yieldToEventLoop();
-    }
-
-    // Policies / world models / skills use existing repo.insert shape.
-    for (const batch of chunkArray(bundle.policies ?? [], IMPORT_WRITE_BATCH_SIZE)) {
-      const result = handle.db.tx(() => {
-        let batchImported = 0;
-        let batchSkipped = 0;
-        for (const raw of batch) {
-          try {
-            const dto = raw as PolicyDTO;
-            if (!dto?.id || handle.repos.policies.getById(dto.id)) { batchSkipped++; continue; }
-            handle.repos.policies.insert({
-              ...importOwnerFields(dto, defaultOwner),
-              id: dto.id,
-              title: dto.title,
-              trigger: dto.trigger,
-              procedure: dto.procedure,
-              verification: dto.verification,
-              boundary: dto.boundary,
-              support: dto.support ?? 0,
-              gain: dto.gain ?? 0,
-              status: dto.status,
-              experienceType: dto.experienceType ?? "success_pattern",
-              evidencePolarity: dto.evidencePolarity ?? "positive",
-              salience: dto.salience ?? 0,
-              confidence: dto.confidence ?? 0.5,
-              skillEligible: dto.skillEligible !== false,
-              sourceEpisodeIds: dto.sourceEpisodeIds ?? [],
-              sourceFeedbackIds: dto.sourceFeedbackIds ?? [],
-              sourceTraceIds: dto.sourceTraceIds ?? [],
-              inducedBy: "import",
-              decisionGuidance: {
-                preference: [...(dto.preference ?? [])],
-                antiPattern: [...(dto.antiPattern ?? [])],
-              },
-              verifierMeta: dto.verifierMeta ?? null,
-              share: dto.share ?? null,
-              vec: null,
-              createdAt: dto.createdAt ?? Date.now(),
-              updatedAt: dto.updatedAt ?? Date.now(),
-            });
-            batchImported++;
-          } catch {
-            batchSkipped++;
-          }
-        }
-        return { imported: batchImported, skipped: batchSkipped };
-      });
-      imported += result.imported;
-      skipped += result.skipped;
-      await yieldToEventLoop();
-    }
-
-    for (const batch of chunkArray(bundle.skills ?? [], IMPORT_WRITE_BATCH_SIZE)) {
-      const result = handle.db.tx(() => {
-        let batchImported = 0;
-        let batchSkipped = 0;
-        for (const raw of batch) {
-          try {
-            const dto = raw as SkillDTO;
-            if (!dto?.id || handle.repos.skills.getById(dto.id)) { batchSkipped++; continue; }
-            handle.repos.skills.insert({
-              ...importOwnerFields(dto, defaultOwner),
-              id: dto.id,
-              name: dto.name,
-              status: dto.status,
-              invocationGuide: dto.invocationGuide,
-              eta: dto.eta ?? 0,
-              support: dto.support ?? 0,
-              gain: dto.gain ?? 0,
-              trialsAttempted: 0,
-              trialsPassed: 0,
-              sourcePolicyIds: dto.sourcePolicyIds ?? [],
-              sourceWorldModelIds: dto.sourceWorldModelIds ?? [],
-              evidenceAnchors: dto.evidenceAnchors ?? [],
-              procedureJson: {},
-              share: dto.share ?? null,
-              vec: null,
-              createdAt: dto.createdAt ?? Date.now(),
-              updatedAt: dto.updatedAt ?? Date.now(),
-              version: dto.version ?? 1,
-              usageCount: dto.usageCount ?? 0,
-              lastUsedAt: dto.lastUsedAt ?? null,
-            } as SkillRow);
-            batchImported++;
-          } catch {
-            batchSkipped++;
-          }
-        }
-        return { imported: batchImported, skipped: batchSkipped };
-      });
-      imported += result.imported;
-      skipped += result.skipped;
-      await yieldToEventLoop();
-    }
-
-    for (const batch of chunkArray(bundle.worldModels ?? [], IMPORT_WRITE_BATCH_SIZE)) {
-      const result = handle.db.tx(() => {
-        let batchImported = 0;
-        let batchSkipped = 0;
-        for (const raw of batch) {
-          try {
-            const dto = raw as WorldModelDTO;
-            if (!dto?.id || handle.repos.worldModel.getById(dto.id)) { batchSkipped++; continue; }
-            handle.repos.worldModel.insert({
-              ...importOwnerFields(dto, defaultOwner),
-              id: dto.id,
-              title: dto.title,
-              body: dto.body,
-              structure: { environment: [], inference: [], constraints: [] },
-              domainTags: [],
-              confidence: 0.5,
-              policyIds: dto.policyIds ?? [],
-              sourceEpisodeIds: [],
-              inducedBy: "import",
-              share: dto.share ?? null,
-              vec: null,
-              createdAt: dto.createdAt ?? Date.now(),
-              updatedAt: dto.updatedAt ?? Date.now(),
-              version: dto.version ?? 1,
-              status: dto.status ?? "active",
-            } as WorldModelRow);
-            batchImported++;
-          } catch {
-            batchSkipped++;
-          }
-        }
-        return { imported: batchImported, skipped: batchSkipped };
-      });
-      imported += result.imported;
-      skipped += result.skipped;
-      await yieldToEventLoop();
-    }
-
-    return { imported, skipped };
+    return importMemoryBundle(bundle, options, { db: handle.db, repos: handle.repos, namespace: activeNamespace });
   }
 
   async function embeddingMaintenanceStats(): Promise<EmbeddingMaintenanceStats> {
@@ -5579,25 +5351,6 @@ function compareTraceRowsForEpisodeOrder(
   return a.ts - b.ts;
 }
 
-function importOwnerFields(
-  row: {
-    ownerAgentKind?: AgentKind;
-    ownerProfileId?: string;
-    ownerWorkspaceId?: string | null;
-  },
-  fallback: ReturnType<typeof ownerFromNamespace>,
-): {
-  ownerAgentKind: AgentKind;
-  ownerProfileId: string;
-  ownerWorkspaceId: string | null;
-} {
-  return {
-    ownerAgentKind: row.ownerAgentKind ?? fallback.ownerAgentKind,
-    ownerProfileId: row.ownerProfileId ?? fallback.ownerProfileId,
-    ownerWorkspaceId: row.ownerWorkspaceId ?? fallback.ownerWorkspaceId ?? null,
-  };
-}
-
 function dedupeTraceIds(ids: readonly TraceId[]): TraceId[] {
   const seen = new Set<TraceId>();
   const out: TraceId[] = [];
@@ -5607,18 +5360,6 @@ function dedupeTraceIds(ids: readonly TraceId[]): TraceId[] {
     out.push(id);
   }
   return out;
-}
-
-function chunkArray<T>(items: readonly T[], size: number): T[][] {
-  const out: T[][] = [];
-  for (let i = 0; i < items.length; i += size) {
-    out.push(items.slice(i, i + size));
-  }
-  return out;
-}
-
-function yieldToEventLoop(): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, 0));
 }
 
 // ─── Row → DTO mappers ───────────────────────────────────────────────────────
@@ -5920,6 +5661,7 @@ function findLatestPersistedModelStatus(
           status?: unknown;
           provider?: unknown;
           model?: unknown;
+          configuredModel?: unknown;
           message?: unknown;
         };
         if (out.role !== role) continue;
@@ -5927,7 +5669,7 @@ function findLatestPersistedModelStatus(
         // This prevents an old 404 for a typo'd model from keeping the
         // card red after the operator fixes Settings and restarts.
         if (String(out.provider ?? "") !== provider) continue;
-        if (String(out.model ?? "") !== model) continue;
+        if (String(out.configuredModel ?? out.model ?? "") !== model) continue;
         if (out.status !== "ok" && out.status !== "fallback" && out.status !== "error") {
           continue;
         }
@@ -6093,9 +5835,10 @@ function resolveSkillEvolver(
   inheritedLlmInfo: CoreHealth["llm"],
   fallbackTs: number | null,
 ): CoreHealth["skillEvolver"] {
-  const evolver = (config as { skillEvolver?: { provider?: string; model?: string } })
-    .skillEvolver;
-  const own = (evolver?.model ?? "").trim();
+  const evolver = config.skillEvolver;
+  const own = evolver?.provider === "chatgpt"
+    ? evolver.chatgpt?.model?.trim() || "auto"
+    : (evolver?.model ?? "").trim();
   if (own) {
     // `llm` here is the dedicated `reflectLlm` instance built from the
     // skillEvolver config (see `bootstrapMemoryCoreFull`). Reading its
@@ -6147,11 +5890,13 @@ function applyConfiguredModelDisplay(
   embedderInfo: CoreHealth["embedder"],
 ): void {
   const cfg = config as {
-    llm?: { model?: unknown; provider?: unknown };
+    llm?: ResolvedConfig["llm"];
     embedding?: { model?: unknown; provider?: unknown };
   };
   if (cfg.llm) {
-    if (typeof cfg.llm.model === "string") {
+    if (cfg.llm.provider === "chatgpt") {
+      llmInfo.model = cfg.llm.chatgpt?.model?.trim() || "auto";
+    } else if (typeof cfg.llm.model === "string") {
       llmInfo.model = cfg.llm.model;
     }
     if (typeof cfg.llm.provider === "string" && cfg.llm.provider.length > 0) {

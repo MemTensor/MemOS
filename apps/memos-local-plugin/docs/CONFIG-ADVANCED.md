@@ -47,6 +47,84 @@ llm:
   maxRetries: 3
 ```
 
+#### Sign in with ChatGPT (`provider: chatgpt`)
+
+Runs MemOS LLM calls on the user's own ChatGPT plan through OpenAI's
+[Sign in with ChatGPT](https://developers.openai.com/siwc/token-sharing-open-source/sign-in)
+(OAuth with PKCE, no API key). Calls go to the Responses API with
+`store: false` and `stream: true`. By default, a failure can send the
+same prompt to the OpenAI-compatible provider configured in the same
+block. If the compatible target is missing or fails, a registered host
+bridge can also handle a non-streaming call when host fallback is enabled.
+Set `chatgpt.fallback: false` in each ChatGPT block to disable both paths.
+
+In the local Viewer, open **Settings → AI models** and choose **ChatGPT**
+for the summarizer or skill evolver. Click **Continue with ChatGPT** and
+authorize plan access in the browser on the same device. Return to the
+Viewer to confirm the signed-in state, then save and restart if you changed
+the provider or model. Both slots share the default sign-in. MemOS uses the
+OpenAI Responses endpoint automatically and refreshes the OAuth credentials
+in an owner-only file. Endpoint and API key fields under **Fallback settings**
+apply only to the optional compatible provider.
+
+Alternatively, use the CLI from the installed plugin folder. For a source
+checkout, run `npm run build` first.
+
+```bash
+node scripts/chatgpt-login.mjs            # sign in
+node scripts/chatgpt-login.mjs --status   # show sign-in state (never prints tokens)
+node scripts/chatgpt-login.mjs --models   # list models your plan can use
+```
+
+```yaml
+llm:
+  provider: chatgpt
+  endpoint: https://openrouter.ai/api/v1   # fallback
+  model: google/gemini-2.5-flash-lite      # fallback model
+  apiKey: sk-or-v1-...                     # fallback key
+  chatgpt:
+    model: ""              # first listed model, or specify a slug from --models
+    fallback: true         # false disables compatible and host fallback
+    tokenFile: ""          # default ~/.config/memos-local/chatgpt-oauth.json
+    # reasoningEffort: low
+```
+
+After sign-in, the Viewer lists each slot's available models in the order
+returned by OpenAI. Selecting a model saves its exact ID in `chatgpt.model`.
+Refresh the list to see changes or enter an ID manually. A saved ID stays
+selected even if it is missing from the current list. **Automatic** leaves
+the ID blank and shows the current first choice.
+
+With a blank `chatgpt.model`, MemOS uses the first visible model returned
+by `GET /v1/models` for this account. It refreshes that selection when
+the access token changes. An empty list triggers the configured failure
+policy. A specific slug skips discovery.
+
+`skillEvolver` and `l3Llm` accept the same `provider: chatgpt` and
+`chatgpt:` block. They remain independent of the summarizer even when
+their fallback `model` is blank. With fallback enabled, leaving both
+`endpoint` and `apiKey` blank reuses the summarizer's pair if its provider
+is `openai_compatible` or `chatgpt`. Setting either field disables inheritance.
+All three ChatGPT slots honor `llm.maxRetries`. A value of zero disables
+retries, including retries after a 401 or a rejected JSON format.
+
+For a custom credential location, set `chatgpt.tokenFile` locally in
+`config.yaml`. The Viewer uses this saved path for the selected slot.
+When using the CLI, pass the same path with `--file=/path/to/credentials.json`.
+The settings API cannot change this
+path. Existing parent directory permissions are preserved. Sign in again
+if older credentials lack a verified account identity. Plan use requires
+an explicit `chatgpt.tokens.use.direct` grant during sign-in.
+
+The Responses route ignores `temperature` and `maxTokens`. After a
+usage-limit error ChatGPT is skipped for 30 minutes, after "not eligible"
+for 6 hours, and after the server rejects the sign-in for 10 minutes; those
+calls follow the configured fallback policy. "Not signed in" is not paused, so signing
+in takes effect on the next call. Signing in through the Viewer clears an
+authentication pause for that credential file. Quota and eligibility pauses
+remain in effect. The **Check sign-in** button checks the
+sign-in (and refreshes the token if needed) without spending plan usage.
+
 ### `storage`
 ```yaml
 storage:
@@ -138,6 +216,8 @@ algorithm:
     minPolicyGain: 0.02            # eligible L2 gain floor (paired with shrinkage-anchored gain)
     minPolicySupport: 1            # eligible L2 support floor
     clusterMinSimilarity: 0.6      # cosine cutoff for cluster-and-merge decisions
+    maxPoliciesPerCluster: 20      # policies per abstraction batch; overflow is retained
+    maxPromptChars: 32000          # hard total prompt cap; oversized legacy batches are quarantined
     policyCharCap: 800             # chars per policy in the prompt
     traceCharCap: 500              # chars per evidence trace in the prompt
     traceEvidencePerPolicy: 1      # evidence traces per policy in the prompt

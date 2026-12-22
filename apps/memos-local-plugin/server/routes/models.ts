@@ -15,13 +15,19 @@
  *     with `max_tokens: 5` (or provider equivalent). Success iff the
  *     provider returns a non-error response.
  *
- * We deliberately DON'T use the user's saved config — the form may be
- * unsaved, and we don't want to accidentally persist a bad API key.
- * The test runs with values from the request body only.
+ * Masked form secrets are resolved on the server. ChatGPT only checks
+ * the saved sign-in and never accepts a credential path from the form.
  */
 import { createEmbedder, type Embedder } from "../../core/embedding/index.js";
+import type { EmbeddingConfig } from "../../core/embedding/types.js";
+import {
+  ChatGptAuthError, describeCredentials, fetchChatGptModels, getAccessToken,
+  readChatGptModels, runLogin, type ChatGptModel,
+} from "../../core/llm/chatgpt-auth.js";
+import { clearChatGptAuthPause } from "../../core/llm/providers/chatgpt.js";
+import type { ChatGptConfig } from "../../core/config/schema.js";
 import type { ServerDeps } from "../types.js";
-import { parseJson, writeError, type Routes } from "./registry.js";
+import { parseJson, writeError, type RouteContext, type Routes } from "./registry.js";
 
 interface TestRequest {
   type?: "embedding" | "summarizer" | "skillEvolver" | "llm";
@@ -29,9 +35,124 @@ interface TestRequest {
   endpoint?: string;
   model?: string;
   apiKey?: string;
+  local?: EmbeddingConfig["local"];
 }
 
-export function registerModelsRoutes(routes: Routes, deps: ServerDeps): void {
+async function chatGptSettings(deps: ServerDeps, type: TestRequest["type"]) {
+  const saved = await deps.core.getConfig();
+  const slot = saved[type === "skillEvolver" ? "skillEvolver" : "llm"] as { chatgpt?: ChatGptConfig } | undefined;
+  return { file: slot?.chatgpt?.tokenFile?.trim() || undefined, model: slot?.chatgpt?.model?.trim() || "auto" };
+}
+
+// Sign-in opens a browser on the host and writes to a server-selected file.
+// In addition to the normal session/API key checks, require a local Viewer.
+function chatGptSlot(ctx: RouteContext): "summarizer" | "skillEvolver" | undefined {
+  const { headers, socket } = ctx.req;
+  const { host, origin } = headers;
+  if (!["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(socket.remoteAddress ?? "") ||
+      !host || !/^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i.test(host) ||
+      (origin !== `http://${host}` && origin !== `https://${host}`) ||
+      headers["content-type"]?.split(";")[0].trim().toLowerCase() !== "application/json") {
+    writeError(ctx, 403, "local_only", "Open the Viewer on this device to sign in.");
+    return;
+  }
+  const body = parseJson<{ type?: unknown }>(ctx);
+  if ((body?.type !== "summarizer" && body?.type !== "skillEvolver") || Object.keys(body).length !== 1) {
+    writeError(ctx, 400, "invalid_argument", "Expected a summarizer or skillEvolver slot.");
+    return;
+  }
+  return body.type;
+}
+
+async function discoverChatGptModels(file: string | undefined, shutdown?: AbortSignal): Promise<ChatGptModel[]> {
+  const { accessToken } = await getAccessToken({ file });
+  const timeout = AbortSignal.timeout(15_000);
+  const signal = shutdown ? AbortSignal.any([shutdown, timeout]) : timeout;
+  let response = await fetchChatGptModels(accessToken, fetch, signal);
+  if (response.status === 401) {
+    await response.body?.cancel();
+    const rotated = await getAccessToken({ file, force: true, staleAccessToken: accessToken });
+    response = await fetchChatGptModels(rotated.accessToken, fetch, signal);
+  }
+  const models = await readChatGptModels(response);
+  const unique = new Map<string, ChatGptModel>();
+  for (const { slug, displayName } of models) {
+    if (unique.has(slug)) continue;
+    const name = typeof displayName === "string" ? displayName.trim() : "";
+    unique.set(slug, name ? { slug, displayName: name } : { slug });
+  }
+  return [...unique.values()];
+}
+
+export function registerModelsRoutes(routes: Routes, deps: ServerDeps, shutdown?: AbortSignal): void {
+  // Both cards often open together. Share only in-flight work for the same
+  // credential file, never a cached catalog across account changes.
+  const pendingLists = new Map<string | undefined, Promise<ChatGptModel[]>>();
+  routes.set("POST /api/v1/models/chatgpt/list", async (ctx) => {
+    const type = chatGptSlot(ctx);
+    if (!type) return;
+    try {
+      const { file } = await chatGptSettings(deps, type);
+      let pending = pendingLists.get(file);
+      if (!pending) {
+        pending = discoverChatGptModels(file, shutdown).finally(() => {
+          if (pendingLists.get(file) === pending) pendingLists.delete(file);
+        });
+        pendingLists.set(file, pending);
+      }
+      return { ok: true, models: await pending };
+    } catch (err) {
+      const signIn = err instanceof ChatGptAuthError &&
+        ["not_signed_in", "reauth_required", "missing_scope", "invalid_client"].includes(err.kind);
+      return { ok: false, reason: signIn ? "sign_in" : "unavailable" };
+    }
+  });
+
+  routes.set("POST /api/v1/models/chatgpt/status", async (ctx) => {
+    const type = chatGptSlot(ctx);
+    if (!type) return;
+    try {
+      const { file } = await chatGptSettings(deps, type);
+      const status = await describeCredentials(file);
+      return { signedIn: status.signedIn === true && status.planScope === true };
+    } catch {
+      return { signedIn: false };
+    }
+  });
+
+  let signingIn = false;
+  routes.set("POST /api/v1/models/chatgpt/login", async (ctx) => {
+    const type = chatGptSlot(ctx);
+    if (!type) return;
+    if (signingIn) {
+      writeError(ctx, 409, "login_pending", "A ChatGPT sign-in is already in progress.");
+      return;
+    }
+    const controller = new AbortController();
+    const cancel = () => controller.abort();
+    ctx.res.once("close", cancel);
+    signingIn = true;
+    try {
+      const { file } = await chatGptSettings(deps, type);
+      if (ctx.res.destroyed) return;
+      const result = await runLogin({
+        file, timeoutMs: 5 * 60_000, requirePlanScope: true,
+        signal: shutdown ? AbortSignal.any([shutdown, controller.signal]) : controller.signal,
+        print: () => {}, // CLI output includes the authorization URL.
+      });
+      pendingLists.delete(file);
+      clearChatGptAuthPause(file);
+      return { ok: true, newRegistration: result.newRegistration };
+    } catch (err) {
+      const reason = err instanceof ChatGptAuthError && ["missing_scope", "timeout", "denied"].includes(err.kind)
+        ? err.kind : "failed";
+      return { ok: false, reason };
+    } finally {
+      ctx.res.off("close", cancel);
+      signingIn = false;
+    }
+  });
+
   routes.set("POST /api/v1/models/test", async (ctx) => {
     const body = parseJson<TestRequest>(ctx);
     const kind = body.type ?? "llm";
@@ -39,6 +160,24 @@ export function registerModelsRoutes(routes: Routes, deps: ServerDeps): void {
     if (!provider) {
       writeError(ctx, 400, "invalid_argument", "provider is required");
       return;
+    }
+
+    if (provider === "chatgpt" && kind !== "embedding") {
+      const started = Date.now();
+      try {
+        const { file, model } = await chatGptSettings(deps, kind);
+        await getAccessToken({ file });
+        return {
+          ok: true, kind, provider, model,
+          latencyMs: Date.now() - started,
+        };
+      } catch (err) {
+        // Filesystem and config errors can contain local paths.
+        const error = err instanceof ChatGptAuthError
+          ? `ChatGPT: ${err.kind}. Sign in again in Settings.`
+          : "Could not check ChatGPT sign-in. Check the server configuration and file permissions.";
+        return { ok: false, kind, provider, error };
+      }
     }
 
     // Resolve the apiKey / endpoint: the frontend sends an empty
@@ -157,12 +296,13 @@ async function resolveSecrets(
 const DEFAULT_LOCAL_EMBEDDING_MODEL = "Xenova/all-MiniLM-L6-v2";
 
 type LocalProbeEmbedder = Pick<Embedder, "embedOne">;
-type LocalProbeEmbedderFactory = (model: string) => LocalProbeEmbedder;
+type LocalProbeEmbedderFactory = (model: string, local?: EmbeddingConfig["local"]) => LocalProbeEmbedder;
 
-function createLocalProbeEmbedder(model: string): LocalProbeEmbedder {
+function createLocalProbeEmbedder(model: string, local?: EmbeddingConfig["local"]): LocalProbeEmbedder {
   return createEmbedder({
     provider: "local",
     model,
+    local,
     dimensions: 384,
     openRouter: false,
     cache: { enabled: false, maxItems: 0 },
@@ -176,10 +316,12 @@ function createLocalProbeEmbedder(model: string): LocalProbeEmbedder {
 export async function probeLocalEmbedding(
   model: string,
   create: LocalProbeEmbedderFactory = createLocalProbeEmbedder,
+  local?: EmbeddingConfig["local"],
 ): Promise<number> {
   const resolvedModel = model.trim() || DEFAULT_LOCAL_EMBEDDING_MODEL;
   try {
-    const vector = await create(resolvedModel).embedOne("ping");
+    const embedder = local === undefined ? create(resolvedModel) : create(resolvedModel, local);
+    const vector = await embedder.embedOne("ping");
     if (vector.length === 0) throw new Error("no embedding vector returned");
     return vector.length;
   } catch (err) {
@@ -281,7 +423,7 @@ async function probeEmbedding(req: TestRequest): Promise<number> {
       return first.length;
     }
     case "local":
-      return probeLocalEmbedding(model);
+      return probeLocalEmbedding(model, undefined, req.local);
     default:
       throw new Error(`unsupported embedding provider: ${provider}`);
   }

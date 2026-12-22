@@ -43,6 +43,13 @@ const EmbeddingSchema = Type.Object({
   ], { default: "local" }),
   endpoint: StringWithDefault(""),
   model: StringWithDefault("Xenova/all-MiniLM-L6-v2"),
+  local: Type.Optional(Type.Object({
+    remoteHost: StringWithDefault(""),
+    modelPath: StringWithDefault(""),
+    cacheDir: StringWithDefault(""),
+    offline: Bool(false),
+    loadTimeoutMs: NumberInRange(120_000, 1, 3_600_000),
+  }, { default: {} })),
   apiKey: StringWithDefault(""),
   /** OpenRouter provider routing — providers to skip. */
   providerIgnore: Type.Optional(Type.Array(Type.String(), { default: [] })),
@@ -68,6 +75,17 @@ const EmbeddingSchema = Type.Object({
   }, { default: {} }),
 }, { default: {} });
 
+/** Reasoning effort levels accepted by `reasoning.effort` and `chatgpt.reasoningEffort`. */
+const ReasoningEffortSchema = Type.Union([
+  Type.Literal("minimal"),
+  Type.Literal("none"),
+  Type.Literal("low"),
+  Type.Literal("medium"),
+  Type.Literal("high"),
+  Type.Literal("xhigh"),
+  Type.Literal("max"),
+]);
+
 const ReasoningSchema = Type.Object({
   /**
    * OpenRouter-compatible reasoning toggle. Omit the whole block to keep
@@ -75,18 +93,27 @@ const ReasoningSchema = Type.Object({
    */
   enabled: Type.Optional(Type.Boolean()),
   /** Optional provider effort hint for reasoning-capable models. */
-  effort: Type.Optional(Type.Union([
-    Type.Literal("minimal"),
-    Type.Literal("none"),
-    Type.Literal("low"),
-    Type.Literal("medium"),
-    Type.Literal("high"),
-    Type.Literal("xhigh"),
-    Type.Literal("max"),
-  ])),
+  effort: Type.Optional(ReasoningEffortSchema),
   /** Optional token budget for reasoning-capable providers. */
   maxTokens: Type.Optional(Type.Number({ minimum: 1 })),
 }, { default: {} });
+
+/**
+ * Settings for `provider: chatgpt` (Sign in with ChatGPT, see
+ * `core/llm/providers/chatgpt.ts`). Only read when the provider is
+ * "chatgpt"; `endpoint` / `apiKey` / `model` in the same block stay the
+ * openai_compatible fallback.
+ */
+const ChatGptSchema = Type.Object({
+  /** Model slug from GET /v1/models. Blank selects the first visible model. */
+  model: Type.Optional(Type.String()),
+  /** False disables both the OpenAI-compatible fallback and the host bridge. */
+  fallback: Type.Optional(Type.Boolean()),
+  /** Credential file. Default ~/.config/memos-local/chatgpt-oauth.json. */
+  tokenFile: Type.Optional(Type.String()),
+  /** Optional Responses API reasoning effort (e.g. "low"). Omitted when unset. */
+  reasoningEffort: Type.Optional(ReasoningEffortSchema),
+});
 
 const LlmSchema = Type.Object({
   provider: Type.Union([
@@ -97,6 +124,7 @@ const LlmSchema = Type.Object({
     Type.Literal("anthropic"),
     Type.Literal("bedrock"),
     Type.Literal("host"),
+    Type.Literal("chatgpt"),
   ], { default: "" }),
   endpoint: StringWithDefault(""),
   model: StringWithDefault(""),
@@ -120,6 +148,8 @@ const LlmSchema = Type.Object({
   maxTokens: NumberInRange(1024, 100, 131072),
   /** Extra HTTP headers for the provider request. */
   headers: Type.Optional(Type.Record(Type.String(), Type.String(), { default: {} })),
+  /** Only read when provider = "chatgpt" (see ChatGptSchema). */
+  chatgpt: Type.Optional(ChatGptSchema),
 }, { default: {} });
 
 /**
@@ -129,8 +159,8 @@ const LlmSchema = Type.Object({
  * skill generation writes code that will be invoked by the agent.
  *
  * All fields are optional. When `model` is empty we fall back to the
- * main `llm.*` settings — this matches the legacy plugin's "使用
- * Summarizer" button and keeps fresh installs zero-config.
+ * main `llm.*` settings, except for ChatGPT, which selects its primary
+ * model independently via `chatgpt.model`.
  */
 const SkillEvolverSchema = Type.Object({
   provider: Type.Union([
@@ -138,6 +168,7 @@ const SkillEvolverSchema = Type.Object({
     Type.Literal("openai_compatible"),
     Type.Literal("gemini"),
     Type.Literal("anthropic"),
+    Type.Literal("chatgpt"),
   ], { default: "" }),
   endpoint: StringWithDefault(""),
   model: StringWithDefault(""),
@@ -156,6 +187,13 @@ const SkillEvolverSchema = Type.Object({
   maxTokens: NumberInRange(1024, 100, 131072),
   /** Extra HTTP headers for the provider request. */
   headers: Type.Optional(Type.Record(Type.String(), Type.String(), { default: {} })),
+  /**
+   * Only read when provider = "chatgpt". When this block's endpoint and
+   * apiKey are both blank, the openai_compatible fallback uses the main
+   * `llm` block's endpoint and apiKey, provided the main provider is
+   * openai_compatible or chatgpt.
+   */
+  chatgpt: Type.Optional(ChatGptSchema),
 }, { default: {} });
 
 const StorageSchema = Type.Object({
@@ -326,6 +364,10 @@ const AlgorithmSchema = Type.Object({
      * are ignored (policies too disparate to share a world model).
      */
     clusterMinSimilarity: NumberInRange(0.6, 0, 1),
+    /** Maximum policies included in one L3 abstraction prompt. */
+    maxPoliciesPerCluster: NumberInRange(20, 1, 100),
+    /** Hard total character cap for one L3 abstraction prompt. */
+    maxPromptChars: NumberInRange(32_000, 4_000, 128_000),
     /** Chars of L2 body handed to `l3.abstraction`. */
     policyCharCap: NumberInRange(800, 200, 4_000),
     /** Chars of trace body handed per evidence trace. */
@@ -698,4 +740,5 @@ export const ConfigSchema = Type.Object({
 }, { default: {} });
 
 export type ReasoningConfig = Static<typeof ReasoningSchema>;
+export type ChatGptConfig = Static<typeof ChatGptSchema>;
 export type ResolvedConfig = Static<typeof ConfigSchema>;
