@@ -186,14 +186,15 @@ export class PluginService {
         this.viewerReader = undefined;
         const release = () => {
             this.cloud.close(); this.personal.close();
-            this.automatic.close(); this.doubao.close(); this.history.close(); this.claude.close(); this.cursor.close(); this.copilot.close(); this.prime.close(); this.codex.close();
+            this.doubao.close(); this.history.close(); this.claude.close(); this.cursor.close(); this.copilot.close(); this.prime.close();
+            return [this.automatic.close(), this.codex.close()].filter(Boolean);
         };
-        if (!graceful) release();
-        const work = [drained, checking, viewerStopped, this.sessionRead, this.syncing, this.capturing, this.uploading, this.preparing, this.pruning, ...this.overviewLoads.values(), ...this.retrievalWork, ...this.automaticSpace.close()].filter(Boolean);
-        if (!work.length && !viewerReader) { release(); this.store.close(); return this.stopping = Promise.resolve(); }
+        const readers = graceful ? [] : release();
+        const work = [drained, checking, viewerStopped, this.sessionRead, this.syncing, this.capturing, this.uploading, this.preparing, this.pruning, ...this.overviewLoads.values(), ...this.retrievalWork, ...this.automaticSpace.close(), ...readers].filter(Boolean);
+        if (!work.length && !viewerReader && !graceful) { this.store.close(); return this.stopping = Promise.resolve(); }
         return this.stopping = Promise.allSettled(work).then(async () => {
-            if (graceful) await viewerReader?.terminate();
-            release(); this.store.close();
+            if (graceful) await Promise.all([viewerReader?.terminate(), ...release()]);
+            this.store.close();
         });
     }
     start() {

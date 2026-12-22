@@ -1,4 +1,6 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomUUID } from 'node:crypto';
+import { adapterConfigured } from './installation.ts';
 import { compactCapture } from './capture-transport.ts';
 import type { AgentEvent } from '../types.ts';
 import { execFile } from 'node:child_process';
@@ -15,13 +17,22 @@ export class PayloadTooLarge extends Error {
     constructor(source = 'Local request body') { super(source + ' exceeds ' + maxBodyBytes / 1024 ** 2 + ' MiB'); }
 }
 const execute = promisify(execFile);
-let starting: Promise<string> | null = null;
+// Carry the host across tool-specific callbacks as well as normal event delivery.
+const hookAgent = new AsyncLocalStorage<string>();
+export async function withHookAgent<T>(agent: string, work: () => Promise<T>): Promise<T | undefined> {
+    // Cached commands may outlive their installation. Explicit URLs cannot start a local runtime.
+    if (process.env.MEMOS_PM_URL || hookAgent.getStore() === agent) return work();
+    if (!adapterConfigured(agent)) return;
+    return hookAgent.run(agent, work);
+}
+
+const starting = new Map<string, Promise<string>>();
 let failure: { key: string; until: number; error: unknown } | undefined;
 /** Only a failed service probe is safe to retry before a request was sent. */
 export function serviceRetryDelay(error: unknown): number | undefined {
     if (failure && failure.error === error) return Math.max(0, failure.until - Date.now());
 }
-async function startService(): Promise<string> {
+async function startService(agent?: string): Promise<string> {
     if (process.env.MEMOS_PM_URL) {
         const external = await running(5000);
         if (!external) throw new Error('The specified local service is unavailable');
@@ -34,19 +45,25 @@ async function startService(): Promise<string> {
     if (existing) return requireCompatible(existing);
     if (managedAlive()) throw new Error('The local service is busy or unresponsive; its process was not replaced');
     // Read the current on-disk launcher in a fresh process, even inside a resident old host.
-    const result = await execute(process.execPath, [fileURLToPath(packageModule('runtime/manage')), 'ensure'], { env: process.env, timeout: 60000, maxBuffer: 1024 * 1024 });
+    const args = [fileURLToPath(packageModule('runtime/manage')), 'ensure'];
+    if (agent) args.push(agent);
+    const result = await execute(process.execPath, args, { env: process.env, timeout: 60000, maxBuffer: 1024 * 1024 });
     const value = JSON.parse(result.stdout.trim()) as { url: string };
     const ready = await running(5000);
     if (!ready || ready.url !== value.url) throw new Error('The local service did not become ready');
     return requireCompatible(ready);
 }
 export async function ensureService(): Promise<string> {
-    const key = defaultDataDir() + ':' + (process.env.MEMOS_PM_URL ?? '');
+    const agent = hookAgent.getStore();
+    const key = JSON.stringify([defaultDataDir(), process.env.MEMOS_PM_URL, agent]);
     if (failure?.key === key && failure.until > Date.now()) throw failure.error;
-    if (!starting) starting = startService().catch(error => {
+    const pending = starting.get(key);
+    if (pending) return pending;
+    const request = startService(agent).catch(error => {
         failure = { key, until: Date.now() + 2000, error }; throw error;
-    }).finally(() => { starting = null; });
-    return starting;
+    }).finally(() => { starting.delete(key); });
+    starting.set(key, request);
+    return request;
 }
 export async function serviceRequest<T = any>(path: string, body?: unknown, method?: string, headers: Record<string, string> = {}, budget: RequestBudget = currentBudget()): Promise<T> {
     const url = await withDeadline(budget.deadlineAt, () => ensureService());

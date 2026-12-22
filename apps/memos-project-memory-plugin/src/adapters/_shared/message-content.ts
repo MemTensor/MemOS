@@ -48,7 +48,7 @@ function uploadCall(value: unknown): Record<string, unknown> {
     type: callBlock(call) || call.type === undefined ? 'function' : call.type,
     function: { ...(name === undefined ? {} : { name }), ...(args === undefined ? {} : { arguments: typeof args === 'string' ? args : JSON.stringify(args) }) } };
 }
-function plainToolText(body: unknown): string | undefined {
+export function plainToolText(body: unknown): string | undefined {
   if (!Array.isArray(body) || body.length !== 1) return;
   const block = object(body[0]);
   if (block.type === 'text' && typeof block.text === 'string' && Object.keys(block).length === 2) return block.text;
