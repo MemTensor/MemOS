@@ -44,7 +44,6 @@ from .entry_checkpoint import checkpoints
 from .entry_groups import refresh_candidates
 from .entry_hot import acquire, carry_deferred
 from .entry_publish import prepare_entries
-from .entry_routing import entry_candidates
 from .formation_run import FormationPlanning, FormationRun
 from .judge import ModelError
 
@@ -428,7 +427,7 @@ class EpisodeAddRuntime:
             return _formation_result(results)
 
         def prepare():
-            proposal = organize_staged(
+            return organize_staged(
                 self.hub,
                 staged,
                 space,
@@ -436,9 +435,6 @@ class EpisodeAddRuntime:
                 now=now,
                 count_attempt=not force,
             )
-            if entry_candidates(proposal["assignments"]):
-                proposal = attach_metadata(self.hub, proposal)
-            return proposal
 
         success = False
         try:

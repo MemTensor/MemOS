@@ -650,3 +650,24 @@ def test_s4_model_failure_retries_only_unpublished_kind(add_store, project_db, s
     assert [d["kind"] for d in retry["drafts"]] == ["experience"]
     (topic,) = add_store.read_topics("s")
     assert len(topic["timeline"]) == 1 and not topic["experiences"]
+
+
+def _restart_after_publications(add_store, project_db, hub):
+    """Interrupt the final pass after publication, then resume with a fresh step."""
+    from datetime import timedelta
+
+    from memos.project_dbs.item import AddStage
+    from memos.project_memory.add_queue import Worker
+
+    job = project_db.claim_job(AddStage.ORGANIZE_ENTRIES, timedelta(minutes=5))
+    step = _all_steps(project_db, add_store, hub)[-1]
+    step._prepare = Mock(side_effect=TimeoutError)
+    with pytest.raises(TimeoutError):
+        step.work(job)
+    stored = add_store.load_episode(job.episode_id)
+    assert not stored["receipt_topic_ids"]
+
+    Worker(project_db, _all_steps(project_db, add_store, hub)[-1], 1, timedelta(minutes=5)).run_job(
+        job
+    )
+    return stored

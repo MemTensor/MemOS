@@ -14,9 +14,8 @@ from memos.project_memory.add_algorithm import organize_episode, recall_candidat
 from memos.project_memory.add_attachment import attach_plan
 from memos.project_memory.add_commit import EpisodeFenceError
 from memos.project_memory.add_index import ranked_topics, summary_key
-from memos.project_memory.add_merge import VersionConflictError, attach_metadata
+from memos.project_memory.add_merge import VersionConflictError
 from memos.project_memory.add_store import json_value
-from memos.project_memory.entry_routing import entry_candidates
 
 from .common import AddResult, AddStep, RetryLaterError
 
@@ -69,8 +68,6 @@ class TopicStep(AddStep):
         cleared = current_space.get("clear_time")
         if cleared is not None and cleared >= episode["accept_time"]:
             return AddResult(target=AddStage.DONE)
-        if entry_candidates(plan["assignments"]):
-            plan = attach_metadata(self.ctx.hub, plan)
         result = AddResult(target=AddStage.ORGANIZE_ENTRIES, data={"plan": plan})
         if computed:
             result.data["projection"] = (episode["episode_summary"], computed[0])
