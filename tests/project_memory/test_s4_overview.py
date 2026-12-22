@@ -119,3 +119,28 @@ def test_single_slow_failing_entry_does_not_delay_or_replay_overview(
     assert not any(c.args[0] == "episode.metadata" for c in restarted.hub.write.call_args_list)
     assert _ids(runtime) == [topic["id"]]
     assert len(add_store.read_topics(space)[0]["decisions"]) == 1
+
+
+def test_concurrent_s4_transactions_leave_room_for_a_reader(add_store, space):
+    """Three entry types and a header may finish together on a four-connection pool."""
+    from contextlib import ExitStack
+
+    from memos.project_memory.entry_checkpoint import checkpoints
+
+    started = Event()
+
+    def publication():
+        with checkpoints({}, lambda delta: None):
+            started.set()
+            return add_store.read_space(space)
+
+    with ThreadPoolExecutor(1) as pool, add_store.transaction(readonly=True):
+        # One client reads while the three entry transactions are in flight.
+        with ExitStack() as stack, checkpoints({}, lambda delta: None):
+            for _ in range(add_store.pool.maxconn - 1):
+                stack.enter_context(add_store.transaction())
+            future = pool.submit(publication)
+            assert started.wait(5)
+            with pytest.raises(TimeoutError):
+                future.result(timeout=0.1)
+        assert future.result(timeout=5)
