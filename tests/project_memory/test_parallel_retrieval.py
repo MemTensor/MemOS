@@ -15,7 +15,7 @@ from memos.project_dbs.base import BaseProjectDB
 from memos.project_dbs.exceptions import QueryAbortedError
 from memos.project_dbs.item import EntryHit, Experience, Topic
 from memos.project_dbs.postgres_writer import _entry_values
-from memos.project_memory.add_index import index_changeset
+from memos.project_memory.add_index import index_changeset, topic_item_content
 from memos.project_memory.index import Vector
 from memos.project_memory.retrieval import ProjectRetrieval
 from memos.project_memory.store import RetrievalStore, RetrievalUnavailableError, Scope
@@ -135,6 +135,75 @@ def test_experience_details_and_lists_only_show_context_in_the_card(db, experien
         assert item["card"]["failed_attempt"] == "fullscan"
     snapshot = entry_snapshot("experience", experience.model_dump() | experience.extra.model_dump())
     assert snapshot.content == detail["content"]
+
+
+def test_legacy_experience_snapshot_and_embedding_use_current_card_names():
+    item = {
+        "id": "older",
+        "card": {
+            "task_intent": "test",
+            "problem": "build",
+            "principle": "cache",
+            "technical_context": "CI",
+            "failed_shape": "rebuild",
+        },
+    }
+    snapshot = entry_snapshot("experience", item)
+    assert snapshot.task_intent == "test"
+    assert snapshot.content == "test｜build｜cache"
+    assert snapshot.card["apply_steps"] == "cache"
+    assert topic_item_content("experience", item) == "test｜build｜cache\nCI\nrebuild"
+
+
+def test_legacy_experience_in_mixed_topic_is_visible_in_overview_detail_and_search(db, experience):
+    now = experience.chat_time
+    legacy = {
+        "task_intent": "test",
+        "problem": "build",
+        "principle": "cache",
+        "technical_context": "CI",
+        "failed_shape": "rebuild",
+    }
+    older = Experience.model_validate(
+        {
+            **experience.model_dump(),
+            "id": "older",
+            "content": "test｜build｜cache",
+            "extra": {"card": legacy},
+        }
+    )
+    topic = Topic(
+        id="topic_x",
+        space_id="s",
+        topic_name="Build",
+        topic_summary="",
+        topic_description="",
+        first_chat_time=now,
+        last_chat_time=now,
+        create_time=now,
+        update_time=now,
+        experiences=[experience, older],
+    )
+    experience.topic_ids = older.topic_ids = [topic.id]
+    db.list_topics.return_value = SimpleNamespace(total=1, items=[topic])
+    db.get_topics_detail.return_value = [topic]
+    db.get_entry.return_value = older
+    db.search_entries_by_fulltext.return_value = [
+        EntryHit(entry=entry, topic_id=topic.id, score=0.1) for entry in topic.experiences
+    ]
+    hits = search_data(db, None, query="cache")
+    assert "degraded" not in hits
+    by_id = {hit["id"]: hit for hit in hits["project_mem"]["experiences"]}
+    assert set(by_id) == {experience.id, older.id}
+    assert by_id[older.id]["task_intent"] == "test"
+    with closing(RetrievalStore(db)) as store:
+        (preview,) = store.list_topics(SCOPE, 1, 20, {})["topic_detail_list"]
+        detail = store.get(SCOPE, older.id)
+    assert {item["id"] for item in preview["experiences"]} == {experience.id, older.id}
+    assert detail["content"] == by_id[older.id]["content"] == "test｜build｜cache"
+    assert detail["card"]["apply_conditions"] == "CI"
+    assert detail["card"]["failed_attempt"] == "rebuild"
+    assert "principle" not in detail["card"]
 
 
 def test_all_database_reads_aborted_are_not_an_empty_match(db):

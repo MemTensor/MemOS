@@ -831,7 +831,9 @@ COMMIT_ENTRY_CHECKS = f"""{_add_visibility(_ADD_SELECTED)}
     SELECT e.id, e.topic_ids, e.entry_type, e.status, e.version, {_ADD_PROJECTION_KEY},
         CASE WHEN e.entry_type='decision' THEN e.content END AS content,
         CASE WHEN e.entry_type='experience' THEN e.extra#>>'{{card,problem}}' END AS problem,
-        CASE WHEN e.entry_type='experience' THEN e.extra#>>'{{card,apply_steps}}' END AS apply_steps
+        CASE WHEN e.entry_type='experience' THEN
+            COALESCE(e.extra#>>'{{card,apply_steps}}', e.extra#>>'{{card,principle}}')
+        END AS apply_steps
     FROM selected e WHERE e.id NOT IN (SELECT id FROM hidden)"""
 
 
