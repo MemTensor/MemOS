@@ -787,9 +787,11 @@ def metadata_basis(topic: dict) -> dict[str, str]:
     return {key: topic.get(key) or "" for key in ("topic_summary", "topic_description")}
 
 
-def attach_metadata(hub: ModelHub, plan: dict, limits: LengthSettings = LIMITS) -> dict:
-    """Save the S3 input overview before attachment replaces the Topic snapshot.
-    After S4 reloads, regenerate only stale assignments or plans without a known baseline.
+def attach_metadata(
+    hub: ModelHub, plan: dict, limits: LengthSettings = LIMITS, *, route_scores: dict | None = None
+) -> dict:
+    """Refresh stale or missing overviews. A single S4 overview can return its
+    candidate scores to the coordinator without deciding routes by itself.
     """
     if all(
         a.get("overview_done")
@@ -806,6 +808,9 @@ def attach_metadata(hub: ModelHub, plan: dict, limits: LengthSettings = LIMITS) 
     # A stale overview must not choose new destinations for a committed S3 plan.
     routed = "timeline_routes" in out or "entry_routes" in out or "attachment" in out
     candidates = {} if routed else entry_candidates(out["assignments"], enabled_entry_types())
+    pending_ids = (
+        set(out.get("pending_routes", ())) if route_scores is not None else set(candidates)
+    )
     scores = {}
     groups = routed_assignments(out) if routed else out["assignments"]
     for assignment, group in zip(out["assignments"], groups, strict=True):
@@ -822,9 +827,9 @@ def attach_metadata(hub: ModelHub, plan: dict, limits: LengthSettings = LIMITS) 
             draft
             for ep in assignment["episodes"]
             for draft in ep.get("drafts", [])
-            if draft.get("draft_id") in candidates
+            if draft.get("draft_id") in pending_ids
         ]
-        scores[topic["id"]] = {}
+        scores[topic["id"]] = {} if route_scores is None else route_scores
         assignment["metadata"], warning = topic_metadata(
             hub, topic, group["episodes"], limits, pending=pending, scores=scores[topic["id"]]
         )

@@ -26,9 +26,9 @@ from .add_extraction import jsonable
 from .add_layout import current_schema, load_space_topics, mark_topics, topic_create
 from .add_merge import VersionConflictError
 from .add_store import PostgresAddStore, json_value, load_episode, read_space
-from .config import experience_topic_mode
+from .config import enabled_entry_types, experience_topic_mode
 from .entry_recall import recall_entries
-from .entry_routing import routed_assignments
+from .entry_routing import entry_candidates, routed_assignments
 
 
 def _retain_bound_assignments(cur: Any, plan: dict) -> list[dict]:
@@ -292,8 +292,7 @@ def _bind(cur: Any, plan: dict, ids: dict, created: list[str], carrier_id: str |
 
 
 def _plan_view(plan: dict) -> None:
-    """The reviewed `topic_plan` view: each group's destination and the Topic headers S3
-    generated, next to the assignments S4 replays."""
+    """Expose the current destinations and any cached pre-upgrade headers."""
     created = set((plan.get("attachment") or {}).get("created_topic_ids") or [])
     groups: list[dict] = []
     updates: dict[str, dict] = {}
@@ -324,8 +323,7 @@ def _plan_view(plan: dict) -> None:
 
 
 def attach_plan(cur: Any, plan: dict, *, carrier_id: str | None = None) -> dict:
-    """Persist Episode ownership and the replayable Entry plan (with the Topic summaries and
-    descriptions S3 generated) in the caller's transaction (a dictionary cursor).
+    """Persist ownership and all unresolved candidates in the caller's transaction.
 
     With `carrier_id` the plan is that Episode's own (S3): the caller holds its job's lease.
     Without it the plan is a quiet Space's Formation, owned by its first assigned Episode."""
@@ -373,8 +371,15 @@ def attach_plan(cur: Any, plan: dict, *, carrier_id: str | None = None) -> dict:
         cur.execute(sql.MERGE_ORGANIZE_RESULT, (json_value({"topic_plan": out}), owner))
         return out
     ids, created = _attach_topics(cur, out, episodes)
-    # Validate complete drafts first. Persist only the selected copies so partial retries
-    # cannot recover a draft from an unrelated Topic.
+    # Do not let the legacy fallback choose a destination before S4 has scores.
+    candidates = entry_candidates(out["assignments"], enabled_entry_types())
+    unresolved = (
+        candidates.keys()
+        - out.get("entry_routes", {}).keys()
+        - out.get("timeline_routes", {}).keys()
+    )
+    if unresolved:
+        out["pending_routes"] = sorted(unresolved)
     out["assignments"] = routed_assignments(out)
     for field in ("timeline_routes", "entry_routes"):
         if field in out:
