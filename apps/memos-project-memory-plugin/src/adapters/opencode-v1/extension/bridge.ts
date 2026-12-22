@@ -1,13 +1,24 @@
 import { retrievalNotice } from '../../_shared/memory-guidance.ts';
 import { randomUUID } from 'node:crypto';
 import { messageMetadata } from '../../_shared/transcript.ts';
-import { isMemoryActive, serviceRequest } from '../../_shared/client.ts';
+import { isMemoryActive, serviceRequest, withHookAgent } from '../../_shared/client.ts';
 import { createIdentity, requestCreateContext, type CreateCallContext, type CreateContextRequest } from '../../_shared/create-context.ts';
 import type { AgentEvent, EventResult, Message, TraceInput } from '../../types.ts';
 import { contextWorkMs, currentBudget, throwIfExpired, withDeadline } from '../../_shared/deadline.ts';
 export type Send = ((event: AgentEvent) => Promise<EventResult>) & { activation?: typeof isMemoryActive; createContext?: CreateContextRequest; delivered?: (sessionId:string,identity:Pick<AgentEvent,'agentType'|'nativeSessionId'>)=>Promise<void> };
-export const sendEvent: Send = Object.assign((event:AgentEvent) => serviceRequest<EventResult>('/api/events', event), {activation:isMemoryActive,createContext:requestCreateContext,
- delivered:async(sessionId:string,identity:Pick<AgentEvent,'agentType'|'nativeSessionId'>)=>{await serviceRequest('/api/context-delivery',sessionId?{sessionId}:identity);}});
+// Native extensions can stay loaded across uninstall and reinstall. Check each
+// callback, including the activation and context probes that precede capture.
+export const sendEvent: Send = Object.assign(async (event: AgentEvent) =>
+ await withHookAgent(event.agentType, () => serviceRequest<EventResult>('/api/events', event))
+   ?? {sessionId:'', conversationId:null, context:'', overview:''}, {
+ activation: async (...args: Parameters<typeof isMemoryActive>) =>
+   await withHookAgent(args[0], () => isMemoryActive(...args)) ?? false,
+ createContext: async (identity: Parameters<CreateContextRequest>[0]) =>
+   await withHookAgent(identity.agentType, () => requestCreateContext(identity)) ?? {createContext:''},
+ delivered: async (sessionId: string, identity: Pick<AgentEvent,'agentType'|'nativeSessionId'>) => {
+   await withHookAgent(identity.agentType, () => serviceRequest('/api/context-delivery', sessionId ? {sessionId} : identity));
+ },
+});
 export type Data = Record<string, any>;
 export function message(raw: Data): Message | undefined {
  const role = raw.role === 'toolResult' ? 'tool' : raw.role;
