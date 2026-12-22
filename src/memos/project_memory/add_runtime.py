@@ -19,7 +19,7 @@ import os
 import threading
 import time
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
@@ -44,6 +44,7 @@ from .entry_checkpoint import checkpoints
 from .entry_groups import refresh_candidates
 from .entry_hot import acquire, carry_deferred
 from .entry_publish import prepare_entries
+from .entry_routing import entry_candidates
 from .formation_run import FormationPlanning, FormationRun
 from .judge import ModelError
 
@@ -435,7 +436,7 @@ class EpisodeAddRuntime:
                 now=now,
                 count_attempt=not force,
             )
-            if proposal["assignments"]:
+            if entry_candidates(proposal["assignments"]):
                 proposal = attach_metadata(self.hub, proposal)
             return proposal
 
@@ -507,7 +508,14 @@ class EpisodeAddRuntime:
                 with checkpoints(run.state["records"], run.persist):
                     changeset = guarded(
                         lambda: prepare_entries(
-                            self.context, plan, self._prepare_formation, run=run
+                            replace(
+                                self.context,
+                                embedder=self.embedder,
+                                embedding_model_id=self.embedding_model_id,
+                            ),
+                            plan,
+                            self._prepare_formation,
+                            run=run,
                         ),
                         lambda: None,
                         120,
