@@ -176,8 +176,10 @@ def _race(monkeypatch, project_db, ctx):
             drain(project_db, [EntryStep(project_db, ctx)])
 
     def racing_publish(context, changes, job, run):
-        # Multi-kind jobs now write the experience before work() returns.
-        if any(item["kind"] == "experience" for item in changes["draft_entries"].values()):
+        # Attached jobs publish each type before work() returns.
+        if job and any(
+            item["kind"] in ("experience", "decision") for item in changes["draft_entries"].values()
+        ):
             race(job)
         return publish(context, changes, job, run)
 
@@ -490,6 +492,16 @@ def test_s4_publishes_ready_entries_before_slow_kind(
         eid = job.episode_id
         worker = Worker(project_db, EntryStep(project_db, ctx), 1, lease)
 
+    if not detached:
+        write = hub.write.side_effect
+
+        def update(scope, prompt, inputs):
+            if scope == "episode.metadata":
+                return {"summary": "Updated pool", "description": "Updated pool sizing"}
+            return write(scope, prompt, inputs)
+
+        hub.write.side_effect = update
+    summary = "Connection pool" if detached else "Updated pool"
     entered, release = Event(), Event()
     original = getattr(add_merge, slow)
 
@@ -510,7 +522,11 @@ def test_s4_publishes_ready_entries_before_slow_kind(
             deadline = monotonic() + 3
             while monotonic() < deadline:
                 topics = add_store.read_topics("s")
-                if topics and all(topics[0][field] for field in ready):
+                if (
+                    topics
+                    and topics[0]["topic_summary"] == summary
+                    and all(topics[0][field] for field in ready)
+                ):
                     break
                 sleep(0.03)
             assert topics and all(topics[0][field] for field in ready)
@@ -522,6 +538,8 @@ def test_s4_publishes_ready_entries_before_slow_kind(
             }
             assert not topic[pending[slow]]
             assert topic["committed_at"]
+            assert topic["topic_summary"] == summary
+            assert topic["topic_description"] == summary + " sizing"
             assert reader.get(scope, topic["id"])
             hits, _ = reader.recall(scope, "pool", None, None, 10, 0)
             found = {h.data["id"] for hit in hits for h in (hit, *hit.entries)}
@@ -562,6 +580,7 @@ def test_interrupted_s4_reuses_published_timeline(add_store, project_db, space, 
             step.work(job)
     ep = add_store.load_episode(job.episode_id)
     assert ep["stage"] == 4 and not ep["commit_key"]
+    assert ep["topic_plan"]["assignments"][0]["overview_done"]
     drafts = ep["topic_plan"]["assignments"][0]["episodes"][0]["drafts"]
     assert [d["kind"] for d in drafts if d.get("committed")] == ["timeline"]
     (before,) = add_store.read_topics("s")[0]["timeline"]
@@ -591,6 +610,7 @@ def test_s4_lost_lease_rolls_back_publication_and_progress(add_store, project_db
     (topic,) = add_store.read_topics("s")
     assert not topic["timeline"] and not topic["experiences"]
     ep = add_store.load_episode(job.episode_id)
+    assert not ep["topic_plan"]["assignments"][0].get("overview_done")
     assert not any(
         d.get("committed") for d in ep["topic_plan"]["assignments"][0]["episodes"][0]["drafts"]
     )
@@ -608,6 +628,14 @@ def test_s4_model_failure_retries_only_unpublished_kind(add_store, project_db, s
     ctx, _, _ = _two_attached(add_store, project_db, _lane_hub(), text, text)
     lease = timedelta(minutes=5)
     job = project_db.claim_job(AddStage.ORGANIZE_ENTRIES, lease)
+    write = ctx.hub.write.side_effect
+
+    def update(scope, prompt, inputs):
+        if scope == "episode.metadata":
+            return {"summary": "Updated pool", "description": "Updated pool sizing"}
+        return write(scope, prompt, inputs)
+
+    ctx.hub.write.side_effect = update
     failed = Mock(side_effect=ModelError("unavailable"))
     monkeypatch.setattr(add_merge, "prepare_experiences", failed)
     Worker(project_db, EntryStep(project_db, ctx), 1, lease).run_job(job)
@@ -615,7 +643,31 @@ def test_s4_model_failure_retries_only_unpublished_kind(add_store, project_db, s
     ep = add_store.load_episode(job.episode_id)
     assert ep["stage"] == 4
     retry = ep["organize_result"]["retry"]
+    assert not ep["receipt_topic_ids"]
+    assert ep["topic_plan"]["assignments"][0]["overview_done"]
+    assert add_store.read_topics(space)[0]["topic_summary"] == "Updated pool"
     assert retry["reason"] == "MODEL_CALL_FAILED"
     assert [d["kind"] for d in retry["drafts"]] == ["experience"]
     (topic,) = add_store.read_topics("s")
     assert len(topic["timeline"]) == 1 and not topic["experiences"]
+
+
+def _restart_after_publications(add_store, project_db, hub):
+    """Interrupt the final pass after publication, then resume with a fresh step."""
+    from datetime import timedelta
+
+    from memos.project_dbs.item import AddStage
+    from memos.project_memory.add_queue import Worker
+
+    job = project_db.claim_job(AddStage.ORGANIZE_ENTRIES, timedelta(minutes=5))
+    step = _all_steps(project_db, add_store, hub)[-1]
+    step._prepare = Mock(side_effect=TimeoutError)
+    with pytest.raises(TimeoutError):
+        step.work(job)
+    stored = add_store.load_episode(job.episode_id)
+    assert not stored["receipt_topic_ids"]
+
+    Worker(project_db, _all_steps(project_db, add_store, hub)[-1], 1, timedelta(minutes=5)).run_job(
+        job
+    )
+    return stored

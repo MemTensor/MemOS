@@ -401,7 +401,7 @@ def test_flush_reports_committed_page_if_next_page_fails(store, project_db, monk
     assert retry["staged_remaining"] == 0
 
 
-def test_flush_resumes_unpublished_plan_then_forms_new_backlog(store, project_db, monkeypatch):
+def test_flush_resumes_unreceipted_plan_then_forms_new_backlog(store, project_db, monkeypatch):
     from memos.project_memory import add_runtime
 
     hub = _staging_hub()
@@ -411,7 +411,9 @@ def test_flush_resumes_unpublished_plan_then_forms_new_backlog(store, project_db
         patch.setattr(add_runtime, "prepare_merge", Mock(side_effect=ConnectionError))
         assert runtime.flush("test")["formation"]["reason"] == "STORE_UNAVAILABLE"
     assert project_db.list_topics("test").total == 1
-    assert project_db.list_topics("test", published_only=True).total == 0
+    (published,) = project_db.list_topics("test", published_only=True).items
+    assert published.topic_summary and published.topic_description
+    assert all(not store.load_episode(eid)["receipt_topic_ids"] for eid in ready)
 
     _add(runtime, "third", "Set a timeout for new connections.", run=False)
     ready.update(runtime.acceptance.close_open("test"))
@@ -633,7 +635,7 @@ def test_quiet_scan_resumes_attached_formation_without_regrouping(store, project
     # interruption skipped.
     assert store.staged_count("test") == 2
     assert len(add_runtime.pending_formation_plans(store, "test")) == 1
-    assert store.read_topics("test")[0]["decisions"] == []
+    assert len(store.read_topics("test")[0]["decisions"]) == 2
 
     (result,) = runtime.form_due_spaces()
 
@@ -825,9 +827,7 @@ def test_formation_reuses_topic_and_preserves_conflicting_decision(store, projec
     assert sum(c.args[0] == "dec.status" for c in hub.write.call_args_list) == 3
 
 
-def test_stage3_writes_the_overview_into_the_plan_and_stage4_commits_it(store, project_db):
-    """S3 generates the Topic summary and description into organize_result.topic_plan; the
-    Topic shows them only when S4 commits them together with the entries."""
+def test_stage3_only_assigns_and_stage4_updates_the_overview(store, project_db):
     hub = _staging_hub()
     runtime = _runtime(store, project_db, hub, formation_count=1)
     _add(runtime, "seed", "Use eight pool connections.", run=False)
@@ -867,7 +867,8 @@ def test_stage3_writes_the_overview_into_the_plan_and_stage4_commits_it(store, p
         if (ep := store.load_episode(eid))["topic_plan"]
     ]  # fmt: skip
     (assignment,) = carriers[0]["topic_plan"]["assignments"]
-    assert assignment["metadata"]["topic_summary"] == "Updated pool"
+    assert "metadata" not in assignment
+    assert sum(c.args[0] == "episode.metadata" for c in hub.write.call_args_list) == 1
     assert runtime.status(task, "alice")["status"] == "running"
     drain(project_db, [s4])
     assert runtime.status(task, "alice")["status"] == "completed"

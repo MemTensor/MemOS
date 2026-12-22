@@ -896,7 +896,7 @@ def commit_changeset(cursor: Any, episode_id: str, changeset: dict, *, key: str)
         _fence(scope, row["accept_time"])
         _assert_witnesses(cursor, row)
     ids, created, failures = _write_topics(cursor, changeset, scoped, accepted, key)
-    if attached and changeset.get("pending_overviews"):
+    if attached and (failures or changeset.get("pending_overviews")):
         return _partial(
             cursor, current["topic_plan"], changeset, failures, episode_id, "topic_plan"
         )
@@ -939,7 +939,8 @@ def _partial(cursor, plan, changes, failures, owner, field, now=None):
         "entries_failed": failures,
         "remaining_plan": remaining,
         "pending_overviews": changes.get("pending_overviews", []),
-        "metadata_failed": any(e.get("metadata_failed") for e in changes["topics"]),
+        "metadata_failed": changes.get("metadata_failed")
+        or any(e.get("metadata_failed") for e in changes["topics"]),
     }
 
 
