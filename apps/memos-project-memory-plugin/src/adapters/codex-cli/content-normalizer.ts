@@ -243,6 +243,13 @@ export function codexRecordRaw(raw: unknown, message?: Message): Record<string, 
     return out;
   };
   const source=object(raw),out=identity(source),payload=object(source.payload);
+  // MCP can return literal text identical to a JSON envelope. The raw payload
+  // is discarded here, so carry its type through capture and sanitization.
+  const item = object(payload.item);
+  const output = item.type === 'McpToolCall' ? item.result : payload.type === 'mcp_call' ? payload.output ?? payload.result : undefined;
+  if (source.toolOutputKind === 'string' || source.toolOutputKind === 'object') out.toolOutputKind = source.toolOutputKind;
+  else if (message?.role === 'tool' && (typeof output === 'string' || output && typeof output === 'object'))
+    out.toolOutputKind = typeof output;
   // Stored traces already have a canonical message column. Only source metadata belongs in raw.
   if (!message) {
     if (source.payload) out.payload = { ...identity(payload), ...(payload.item ? { item: identity(payload.item) } : {}) };

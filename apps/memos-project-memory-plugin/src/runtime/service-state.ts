@@ -1,4 +1,5 @@
-import { readFileSync, mkdirSync, writeFileSync, linkSync, unlinkSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { lstatSync, readFileSync, mkdirSync, writeFileSync, linkSync, unlinkSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { defaultDataDir } from '../config/config.ts';
@@ -41,11 +42,40 @@ export function alive(pid: number): boolean {
     try { process.kill(pid, 0); return true; }
     catch (error) { return (error as NodeJS.ErrnoException).code !== 'ESRCH'; }
 }
+// Only probe on recovery paths. A zombie still passes kill(pid, 0) until
+// its parent reaps it. Missing or inconclusive ps output never authorizes takeover.
+export function lockOwnerAlive(pid: number): boolean {
+    if (!alive(pid)) return false;
+    if (process.platform !== 'darwin' && process.platform !== 'linux') return true;
+    const status = spawnSync('/bin/ps', ['-p', String(pid), '-o', 'stat='], { encoding: 'utf8', timeout: 1000 });
+    return status.status !== 0 || !status.stdout.trim().startsWith('Z');
+}
+
+// New reset locks are published fully written. Give older writers a short
+// grace period. Only the reset tool may replace a stale lock.
+export function checkResetLock(directory: string) {
+    const path = join(directory, 'pm-tool-reset.lock');
+    try {
+        const info = lstatSync(path);
+        if (!info.isFile() || info.uid !== process.getuid?.() || info.size > 64)
+            throw new Error('无法确认清理锁归属，请检查 ' + path);
+        const raw = readFileSync(path, 'utf8').trim();
+        const pid = Number(raw);
+        if (!/^\d+$/.test(raw) || !Number.isSafeInteger(pid) || pid <= 1 || pid > 0x7fffffff) {
+            if (Date.now() - info.mtimeMs >= 5000) return;
+            throw new Error('清理锁尚未写入有效 PID，请在 5 秒后重试。');
+        }
+        if (lockOwnerAlive(pid)) throw new Error('部署清理正在进行，暂不启动项目记忆服务。');
+    } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+}
 interface StartupOwner { pid: number; token: string; url?: string }
 /** Publish a complete owner record atomically, including the endpoint needed after a crashed restart. */
 export async function withStartupLock<T>(work: (previousUrl?: string) => Promise<T>): Promise<T> {
     const directory = defaultDataDir();
     mkdirSync(directory, { recursive: true, mode: 0o700 });
+    checkResetLock(directory);
     const lock = join(directory, 'service.startup.lock'), token = randomUUID();
     const ownerPath = join(directory, `.service-startup-${process.pid}-${token}`);
     let acquired = false, previousUrl: string | undefined;
@@ -78,6 +108,7 @@ export async function withStartupLock<T>(work: (previousUrl?: string) => Promise
         }
         if (!acquired) throw new Error('Another process is starting the project memory service; retry later');
         process.once('exit', release);
+        checkResetLock(directory);
         return await work(previousUrl);
     } finally {
         process.removeListener('exit', release);
@@ -88,7 +119,7 @@ export async function withStartupLock<T>(work: (previousUrl?: string) => Promise
 export function managedAlive(): boolean {
     try {
         const pid = Number(readFileSync(join(defaultDataDir(), 'service.lock'), 'utf8'));
-        return Number.isSafeInteger(pid) && pid > 1 && alive(pid);
+        return Number.isSafeInteger(pid) && pid > 1 && lockOwnerAlive(pid);
     } catch { return false; }
 }
 export function startupActive(): boolean {
