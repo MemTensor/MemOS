@@ -1596,17 +1596,37 @@ install_dsh() {
     return 1
   fi
 
-  step "Verifying the composed DSH profile"
-  local composed
-  if ! composed="$("${dsh_bin}" --profile "${DSH_PROFILE}" --dump-config 2>&1)"; then
-    error "DSH could not compose profile ${DSH_PROFILE} after installation."
-    printf '%s\n' "${composed}" >&2
-    return 1
-  fi
-  if ! grep -Fq "${NPM_PACKAGE}" <<< "${composed}" \
-    || ! grep -Eq 'id:[[:space:]]*memos-local-memory' <<< "${composed}"; then
-    error "DSH installed the dependency but did not activate the MemOS bundle."
-    return 1
+  if [[ "${DSH_PROFILE}" == "desktop" ]]; then
+    # Only Electron can compose the Desktop profile. Verify what plugin add
+    # registered on disk and leave activation to the next app launch.
+    step "Verifying DSH Desktop bundle registration"
+    if ! node -e '
+      const fs = require("node:fs");
+      const path = require("node:path");
+      const [dir, name] = process.argv.slice(1);
+      const manifest = root => JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
+      const bundles = manifest(dir).dsh?.profile?.bundles;
+      if (!Array.isArray(bundles) || !bundles.includes(name)) process.exit(1);
+      const plugin = path.join(dir, "node_modules", name);
+      const patch = manifest(plugin).dsh?.bundle?.patch;
+      if (!patch || !/^\s*-\s+id:\s*memos-local-memory\s*$/m.test(fs.readFileSync(path.join(plugin, patch), "utf8"))) process.exit(1);
+    ' "${profile_dir}" "${NPM_PACKAGE}"; then
+      error "DSH did not register a valid MemOS bundle in the Desktop profile."
+      return 1
+    fi
+  else
+    step "Verifying the composed DSH profile"
+    local composed
+    if ! composed="$("${dsh_bin}" --profile "${DSH_PROFILE}" --dump-config 2>&1)"; then
+      error "DSH could not compose profile ${DSH_PROFILE} after installation."
+      printf '%s\n' "${composed}" >&2
+      return 1
+    fi
+    if ! grep -Fq "${NPM_PACKAGE}" <<< "${composed}" \
+      || ! grep -Eq 'id:[[:space:]]*memos-local-memory' <<< "${composed}"; then
+      error "DSH installed the dependency but did not activate the MemOS bundle."
+      return 1
+    fi
   fi
 
   step "Verifying DSH native runtime"
@@ -1631,7 +1651,11 @@ install_dsh() {
   success "DeepSeek Harness install complete"
   printf "       ${DIM}Profile:${NC}   %s\n" "${DSH_PROFILE}"
   printf "       ${DIM}Viewer after restart:${NC} ${CYAN}http://127.0.0.1:${DSH_PORT}/${NC}\n"
-  printf "       ${DIM}Next:${NC}      restart with ${BOLD}dsh --profile %s${NC}\n" "${DSH_PROFILE}"
+  if [[ "${DSH_PROFILE}" == "desktop" ]]; then
+    printf "       ${DIM}Next:${NC}      restart DeepSeek Harness Desktop to activate MemOS.\n"
+  else
+    printf "       ${DIM}Next:${NC}      restart with ${BOLD}dsh --profile %s${NC}\n" "${DSH_PROFILE}"
+  fi
   return 0
 }
 
@@ -1705,7 +1729,9 @@ if (( STATUS == 0 )); then
     dsh)
       printf "  ${BOLD}Quick links:${NC}\n"
       printf "    ${DIM}○  Memory Viewer   ${CYAN}http://127.0.0.1:${DSH_PORT}${NC}  (after DSH restart)${NC}\n"
-      printf "    ${GREEN}●${NC}  DSH Web UI      ${CYAN}http://127.0.0.1:3080${NC}\n"
+      if [[ "${DSH_PROFILE}" != "desktop" ]]; then
+        printf "    ${GREEN}●${NC}  DSH Web UI      ${CYAN}http://127.0.0.1:3080${NC}\n"
+      fi
       ;;
     all)
       printf "  ${BOLD}Quick links:${NC}\n"

@@ -159,6 +159,7 @@ export class Routes {
 export function buildRoutes(
   deps: ServerDeps,
   options: ServerOptions,
+  shutdown?: AbortSignal,
 ): Routes {
   const routes = new Routes();
   registerHealthRoutes(routes, deps, options);
@@ -178,7 +179,7 @@ export function buildRoutes(
   registerHubAdminRoutes(routes, deps);
   registerAuthRoutes(routes, deps, options);
   registerAdminRoutes(routes, deps, options);
-  registerModelsRoutes(routes, deps);
+  registerModelsRoutes(routes, deps, shutdown);
   registerEmbeddingRoutes(routes, deps);
   registerApiLogsRoutes(routes, deps);
   registerDiagRoutes(routes, deps);

@@ -55,6 +55,15 @@ export function registerConfigRoutes(routes: Routes, deps: ServerDeps): void {
       writeError(ctx, 400, "invalid_argument", "body must be a JSON object");
       return;
     }
+    // A model probe can rotate credentials. Only local configuration may
+    // select the path it reads and writes, including after a settings save.
+    for (const key of ["llm", "skillEvolver", "l3Llm"]) {
+      const slot = patch[key] as { chatgpt?: unknown } | undefined;
+      if (slot?.chatgpt && Object.hasOwn(slot.chatgpt, "tokenFile")) {
+        writeError(ctx, 400, "invalid_argument", "Set chatgpt.tokenFile locally in config.yaml");
+        return;
+      }
+    }
     try {
       return await deps.core.patchConfig(patch);
     } catch (err) {

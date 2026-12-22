@@ -6,6 +6,15 @@ import {
 } from "../../../viewer/src/views/overview/model-status";
 
 describe("overview model status", () => {
+  it("does not describe all ChatGPT fallback calls as host calls", () => {
+    const status = modelStatusFromInfo({
+      provider: "chatgpt", lastFallbackAt: 1, lastError: { at: 1, message: "auth:not_signed_in" },
+    });
+    expect(status.kind).toBe("fallback");
+    expect(status.label).not.toMatch(/host/i);
+    expect(status.tooltip).not.toMatch(/host/i);
+  });
+
   it("renders a healthy model as Connected, not the status object", () => {
     const status = modelStatusFromInfo({
       available: true,
