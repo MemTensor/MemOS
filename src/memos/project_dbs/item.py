@@ -16,6 +16,8 @@ from pydantic import (
     model_validator,
 )
 
+from memos.configs.project_memory_limits import LIMITS, cut_at_sentence
+
 
 T = TypeVar("T")
 
@@ -67,7 +69,7 @@ class Entry(BaseModel):  # common columns of one project_entries row
     space_id: str | None = None  # same as topic_id
     entry_type: Literal["decision", "experience", "timeline"]
     status: EntryStatus = EntryStatus.ACTIVE  # filled on read; topics and search: ACTIVE only
-    content: str  # decision / timeline <= 100 chars; experience built from the card, <= 200
+    content: str  # for experiences, the indexed text built from the card
     chat_time: AwareDatetime  # when it happened (message chat_time), timezone required
     user_ids: list[str]  # related members (external ids)
     version: int = 1  # managed by storage; ignored on write
@@ -159,7 +161,7 @@ class Decision(Entry):  # the current conclusion row plus child rows assembled o
 
 
 # ---------- experience ----------
-class ExperienceCard(JsonPart):  # content = task, problem, apply_steps joined by U+FF5C on write
+class ExperienceCard(JsonPart):
     task: str
     problem: str
     apply_steps: str
@@ -168,6 +170,11 @@ class ExperienceCard(JsonPart):  # content = task, problem, apply_steps joined b
     why: str | None = None
     validation: str | None = None  # how it was validated; must be found in the quotes
     anchors: list[str] = Field(default_factory=list)  # related files or modules
+
+    def summary(self) -> str:
+        """Public summary shared by search, list and detail responses."""
+        text = "｜".join(value for value in (self.task, self.problem, self.apply_steps) if value)
+        return cut_at_sentence(text, LIMITS.experience)[0]
 
 
 class ExperienceSource(EntrySource):  # one piece of evidence: add / confirm / update / refute
