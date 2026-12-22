@@ -358,6 +358,72 @@ describe("skill/runSkill (integration)", () => {
     expect(after.lastUsedAt).toBe(usedAt);
   });
 
+  it("does not un-archive a skill archived while a rebuild awaits the LLM", async () => {
+    const h = open();
+    const { policyId } = seedFullCandidate(h);
+    await runSkill({ trigger: "manual", policyId }, makeDeps(h).deps);
+    const before = h.repos.skills.list()[0]!;
+
+    const current = h.repos.policies.getById(policyId)!;
+    h.repos.policies.upsert({
+      ...current,
+      procedure: `${current.procedure}\n4. verify service restart`,
+      updatedAt: (before.updatedAt + 1000) as typeof current.updatedAt,
+    });
+
+    const run2 = makeDeps(h, {
+      llm: fakeLlm({
+        completeJson: {
+          "skill.crystallize": () => {
+            h.repos.skills.setStatus(before.id, "archived", Date.now());
+            return makeDraft();
+          },
+        },
+      }),
+    });
+    const r = await runSkill({ trigger: "manual", policyId }, run2.deps);
+    expect(r.rebuilt).toBe(0);
+    expect(h.repos.skills.getById(before.id)!.status).toBe("archived");
+    expect(
+      run2.events.some(
+        (e) =>
+          e.kind === "skill.failed" &&
+          e.stage === "persist" &&
+          e.reason === "skill-archived-during-rebuild",
+      ),
+    ).toBe(true);
+  });
+
+  it("keeps share state and the edited marker across a rebuild", async () => {
+    const h = open();
+    const { policyId } = seedFullCandidate(h);
+    await runSkill({ trigger: "manual", policyId }, makeDeps(h).deps);
+    const before = h.repos.skills.list()[0]!;
+
+    const sharedAt = Date.now();
+    h.repos.skills.updateShare(before.id, { scope: "public", sharedAt });
+    h.repos.skills.updateContent(before.id, { name: before.name });
+    const edited = h.repos.skills.getById(before.id)!;
+    expect(edited.share?.scope).toBe("public");
+    expect(edited.editedAt).toBeTruthy();
+
+    const current = h.repos.policies.getById(policyId)!;
+    h.repos.policies.upsert({
+      ...current,
+      procedure: `${current.procedure}\n4. verify service restart`,
+      updatedAt: (before.updatedAt + 1000) as typeof current.updatedAt,
+    });
+
+    const r = await runSkill({ trigger: "manual", policyId }, makeDeps(h).deps);
+    expect(r.rebuilt).toBe(1);
+
+    const after = h.repos.skills.getById(before.id)!;
+    expect(after.share?.scope).toBe("public");
+    expect(after.share?.sharedAt).toBe(sharedAt);
+    expect(after.editedAt).toBe(edited.editedAt);
+    expect(after.version).toBe((before.version ?? 1) + 1);
+  });
+
   it("skips when LLM is disabled", async () => {
     const h = open();
     const { policyId } = seedFullCandidate(h);

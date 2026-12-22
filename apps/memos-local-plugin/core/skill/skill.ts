@@ -231,10 +231,35 @@ export async function runSkill(
         timings.persist += nowMs() - tPersist;
         continue;
       }
+      if (live.status === "archived") {
+        // Archived while we were awaiting (feedback demotion or a manual
+        // archive). Eligibility never rebuilds an archived skill, so do not
+        // flip it back to `candidate` from the stale snapshot either.
+        rejected += 1;
+        warnings.push({
+          policyId: decision.policy.id,
+          reason: "skill-archived-during-rebuild",
+        });
+        bus.emit({
+          kind: "skill.failed",
+          at: nowMs(),
+          policyId: decision.policy.id,
+          stage: "persist",
+          reason: "skill-archived-during-rebuild",
+        });
+        timings.persist += nowMs() - tPersist;
+        continue;
+      }
       row.trialsAttempted = live.trialsAttempted;
       row.trialsPassed = live.trialsPassed;
       row.usageCount = live.usageCount;
       row.lastUsedAt = live.lastUsedAt;
+      // `upsert` replaces every column, and `buildSkillRow` does not carry
+      // the share / edited markers, so take them from the live row instead
+      // of nulling them. Never write a version at or below the live one.
+      row.share = live.share;
+      row.editedAt = live.editedAt;
+      row.version = Math.max(row.version, (live.version ?? 1) + 1);
       row.eta = recomputeEta(live, decision.policy, config);
     }
 
