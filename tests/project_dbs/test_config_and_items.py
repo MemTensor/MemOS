@@ -268,6 +268,45 @@ def test_experience_requires_a_card_and_bounds_confidence():
         ExperienceExtra(card=CARD, exp_status="retired")
 
 
+def test_experience_card_normalizes_legacy_fields_without_changing_input():
+    raw = {
+        "task_intent": "export",
+        "problem": "timeout",
+        "principle": "paginate",
+        "technical_context": "nightly",
+        "failed_shape": "fullscan",
+        "anchors": ["export.py"],
+        "note": "retained",
+    }
+    card = ExperienceExtra.model_validate({"card": raw}).card
+    assert card.model_dump(exclude_none=True) == {
+        "task": "export",
+        "problem": "timeout",
+        "apply_steps": "paginate",
+        "apply_conditions": "nightly",
+        "failed_attempt": "fullscan",
+        "anchors": ["export.py"],
+        "note": "retained",
+    }
+    assert "task" not in raw and raw["task_intent"] == "export"
+
+
+def test_experience_card_prefers_current_fields_and_drops_duplicate_aliases():
+    current = {**CARD, "apply_conditions": "new", "failed_attempt": "new"}
+    mixed = {
+        **current,
+        "task_intent": "old",
+        "principle": "old",
+        "technical_context": "old",
+        "failed_shape": "old",
+    }
+    assert ExperienceCard.model_validate(mixed).model_dump(exclude_unset=True) == current
+    partial = ExperienceCard.model_validate({**mixed, "apply_steps": None, "failed_attempt": None})
+    assert partial.apply_steps == "old" and partial.failed_attempt is None
+    with pytest.raises(ValidationError):
+        ExperienceCard.model_validate({"task_intent": "export", "problem": "timeout"})
+
+
 def test_source_and_space_shapes():
     assert Source().model_dump() == {"conversation_id": None, "user_ids": [], "agent_id": None}
     with pytest.raises(ValidationError):

@@ -68,17 +68,17 @@ def entry_snapshot(kind: str, item: dict) -> Entry | None:
     if kind == "experience":
         if experience_retired(item):
             return None
-        card = item.get("card") or {}
+        card = experience_card(item)
         return Experience.model_validate(
             {
                 "id": item["id"],
-                "content": experience_card(item).summary(),
+                "content": card.summary(),
                 "time": _iso(item.get("time")),
                 "user_ids": list(item.get("user_ids") or []),
-                "task_intent": card.get("task"),
+                "task_intent": card.task,
                 "exp_status": experience_status(item),
                 "confidence": item.get("confidence"),
-                "card": card,
+                "card": card.model_dump(),
                 "version": item.get("version"),
                 "sources": source_records(item),
             }
