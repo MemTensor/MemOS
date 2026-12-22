@@ -51,6 +51,10 @@ def test_decision_templates_preserve_source_and_time(monkeypatch, partial):
     assert "in English" not in text
     assert "same language as the input text" in text
     assert "each rule" in text
+    assert "another member or agent taking over the work" in text
+    assert "committed" in text and "single milestone" in text
+    assert "even if the question has no question mark" in text
+    assert "the theme change" in text
     assert "If no target or several fit" in text
     assert "essential condition or required unit is missing" in text
     assert "Keep clear decisions from the same or earlier messages" in text
