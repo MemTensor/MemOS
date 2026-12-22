@@ -157,6 +157,11 @@ def _kind(
 ) -> tuple[list[dict], list[dict], int]:
     """One entry type of one window, retried on its own while everything was dropped."""
     spec = KINDS[kind]
+    visible_text = {
+        row["id"]: row.get("content") or ""
+        for row in [*model_inputs.get("prior", []), *model_inputs["episode"]]
+        if row["role"] in _READING_ROLES
+    }
     prompt = (
         experience.prompt(_LIMITS, experience_lang)
         if kind == experience.KIND
@@ -199,7 +204,9 @@ def _kind(
         schema_error = False
         if kind == decision.KIND:
             raw = decision.expand_rules(raw)
-        drafts, notes = _verify_drafts(raw, kinds=frozenset({kind}), **verify)
+        drafts, notes = _verify_drafts(
+            raw, kinds=frozenset({kind}), visible_text=visible_text, **verify
+        )
         if kind == timeline.KIND:
             drafts = _validate_timelines(drafts, notes)
         # Another type's draft is not this call's to repair: it neither counts as a drop here
