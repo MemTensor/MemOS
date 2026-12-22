@@ -112,7 +112,14 @@ def online(store: Any, job: Any, plan: dict) -> Iterator[None]:
 
     with checkpoints(records, persist):
         yield
-    if records:
+    if plan.get("attachment"):
+        # advance_job replaces organize_result. Carry forward fenced publications,
+        # never the working copy with temporary deferrals and skipped drafts.
+        episode = store.load_episode(job.episode_id)
+        if not episode or not episode["topic_plan"]:
+            raise LeaseLostError("Entry plan no longer exists")
+        state["topic_plan"] = episode["topic_plan"]
+    if records or plan.get("attachment"):
         from memos.project_dbs.item import JsonPart
 
         job.organize_result = JsonPart.model_validate(

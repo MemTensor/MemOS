@@ -19,7 +19,7 @@ import os
 import threading
 import time
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
@@ -427,7 +427,7 @@ class EpisodeAddRuntime:
             return _formation_result(results)
 
         def prepare():
-            proposal = organize_staged(
+            return organize_staged(
                 self.hub,
                 staged,
                 space,
@@ -435,9 +435,6 @@ class EpisodeAddRuntime:
                 now=now,
                 count_attempt=not force,
             )
-            if proposal["assignments"]:
-                proposal = attach_metadata(self.hub, proposal)
-            return proposal
 
         success = False
         try:
@@ -507,7 +504,14 @@ class EpisodeAddRuntime:
                 with checkpoints(run.state["records"], run.persist):
                     changeset = guarded(
                         lambda: prepare_entries(
-                            self.context, plan, self._prepare_formation, run=run
+                            replace(
+                                self.context,
+                                embedder=self.embedder,
+                                embedding_model_id=self.embedding_model_id,
+                            ),
+                            plan,
+                            self._prepare_formation,
+                            run=run,
                         ),
                         lambda: None,
                         120,

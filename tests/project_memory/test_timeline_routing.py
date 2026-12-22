@@ -147,7 +147,11 @@ def test_postgres_replays_only_the_planned_timeline_destinations(
 ):
     from memos.project_memory.add_acceptance import AddAcceptance
     from tests.project_memory.helpers import drain
-    from tests.project_memory.test_add_entries import _all_steps, _lane_hub
+    from tests.project_memory.test_add_entries import (
+        _all_steps,
+        _lane_hub,
+        _restart_after_publications,
+    )
     from tests.project_memory.test_add_topics import _add
 
     with add_store.transaction() as cur:
@@ -194,10 +198,10 @@ def test_postgres_replays_only_the_planned_timeline_destinations(
     stored = add_store.load_episode(eid)
     assert stored["stage"] == 4
     assert set(stored["topic_ids"]) == {"search", "export"}
-    plan = stored["topic_plan"]
+    assert "episode.metadata" not in calls
     (did,) = (d["draft_id"] for d in stored["drafts"] if d["kind"] == "timeline")
     targets = {"search", "export"} if joint else {"export"}
-    drain(project_db, _all_steps(project_db, add_store, hub)[3:])
+    plan = _restart_after_publications(add_store, project_db, hub)["topic_plan"]
     assert calls.count("episode.assign") == 1 and calls.count("episode.metadata") == 2
     status = acceptance.status("t1", "member")
     assert status["status"] == "completed"

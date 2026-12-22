@@ -150,7 +150,12 @@ def routed_assignments(plan: dict) -> list[dict]:
     groups = plan["assignments"]
     routes = {**plan.get("timeline_routes", {}), **plan.get("entry_routes", {})}
     # Pre-routing plans use the same single-Topic fallback as missing model scores.
-    missing = {did: item for did, item in entry_candidates(groups).items() if did not in routes}
+    pending = set(plan.get("pending_routes", ()))
+    missing = {
+        did: item
+        for did, item in entry_candidates(groups).items()
+        if did not in routes and did not in pending
+    }
     routes.update(choose_routes(missing, {}))
     if not routes:
         return list(groups)
@@ -167,3 +172,31 @@ def routed_assignments(plan: dict) -> list[dict]:
             episodes.append({**ep, "drafts": drafts})
         result.append({**group, "episodes": episodes})
     return result
+
+
+def record_scores(plan: dict, topic_id: str, scores: dict) -> set[str]:
+    """Freeze each draft's destinations once all of its own candidates replied."""
+    pending = set(plan.get("pending_routes", ()))
+    if not pending:
+        return set()
+    collected = plan.setdefault("route_scores", {})
+    # A retry for a stale header must not replace an earlier score.
+    collected.setdefault(topic_id, scores)
+    candidates = entry_candidates(plan["assignments"])
+    ready = {
+        did: candidate
+        for did, candidate in candidates.items()
+        if did in pending and all(topic["id"] in collected for topic in candidate[1])
+    }
+    for did, targets in choose_routes(ready, collected, warnings=plan["warnings"]).items():
+        field = "timeline_routes" if ready[did][0]["kind"] == "timeline" else "entry_routes"
+        plan.setdefault(field, {})[did] = targets
+    unresolved = pending - ready.keys()
+    if unresolved:
+        plan["pending_routes"] = sorted(unresolved)
+    else:
+        plan.pop("pending_routes")
+        plan.pop("route_scores")
+    if ready:
+        plan["assignments"] = routed_assignments(plan)
+    return set(ready)
