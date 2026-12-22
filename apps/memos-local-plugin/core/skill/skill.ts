@@ -43,7 +43,7 @@ import {
   applyFeedback,
   recomputeEta,
 } from "./lifecycle.js";
-import { buildSkillRow } from "./packager.js";
+import { buildSkillRow, EVIDENCE_ANCHORS_CAP } from "./packager.js";
 import type {
   RunSkillInput,
   RunSkillResult,
@@ -94,6 +94,25 @@ export async function runSkill(
   let crystallized = 0;
   let rebuilt = 0;
   let rejected = 0;
+
+  // A rebuild that finds its target gone or archived after the awaits is
+  // rejected at the persist stage: warn, emit `skill.failed`, book the time.
+  const rejectAtPersist = (
+    policyId: PolicyRow["id"],
+    reason: string,
+    persistStartedAt: number,
+  ): void => {
+    rejected += 1;
+    warnings.push({ policyId, reason });
+    bus.emit({
+      kind: "skill.failed",
+      at: nowMs(),
+      policyId,
+      stage: "persist",
+      reason,
+    });
+    timings.persist += nowMs() - persistStartedAt;
+  };
 
   for (const decision of eligibility.decisions) {
     if (decision.action === "skip") continue;
@@ -205,8 +224,54 @@ export async function runSkill(
     // If rebuilding, start from the existing skill's trial counters but
     // reset η toward the recomputed value — existing practitioner skills
     // lose credibility when the underlying policy shifts materially.
+    //
+    // The `existingSkill` snapshot was taken before the crystallize + embed
+    // awaits above. A `reward.updated` event may have resolved pending
+    // trials while we were suspended (`applySkillFeedback` upserts new
+    // counters), so re-read the live row and carry its counters instead of
+    // writing the stale snapshot values back over them.
     if (decision.action === "rebuild" && decision.existingSkill) {
-      row.eta = recomputeEta(decision.existingSkill, decision.policy, config);
+      const live = repos.skills.getById(decision.existingSkill.id);
+      if (!live) {
+        // Deleted while we were awaiting: do not resurrect it from the
+        // stale snapshot.
+        rejectAtPersist(decision.policy.id, "skill-deleted-during-rebuild", tPersist);
+        continue;
+      }
+      if (live.status === "archived") {
+        // Archived while we were awaiting (feedback demotion or a manual
+        // archive). Eligibility never rebuilds an archived skill, so do not
+        // flip it back to `candidate` from the stale snapshot either.
+        rejectAtPersist(decision.policy.id, "skill-archived-during-rebuild", tPersist);
+        continue;
+      }
+      row.trialsAttempted = live.trialsAttempted;
+      row.trialsPassed = live.trialsPassed;
+      row.usageCount = live.usageCount;
+      row.lastUsedAt = live.lastUsedAt;
+      // `buildSkillRow` merged these from the pre-await snapshot. Union them
+      // with the live row so a policy / world-model link or an evidence
+      // anchor written while we were suspended is not dropped by `upsert`.
+      row.sourcePolicyIds = [...new Set([...row.sourcePolicyIds, ...live.sourcePolicyIds])];
+      row.sourceWorldModelIds = [
+        ...new Set([...row.sourceWorldModelIds, ...live.sourceWorldModelIds]),
+      ];
+      // Anchors that appeared on the live row after the snapshot go first:
+      // `row.evidenceAnchors` is already capped, so appending them at the
+      // tail would let the slice drop exactly the concurrent writes. With no
+      // concurrent write this is a no-op and the packager order stands.
+      const snapshotAnchors = new Set(decision.existingSkill.evidenceAnchors);
+      const lateAnchors = live.evidenceAnchors.filter((a) => !snapshotAnchors.has(a));
+      row.evidenceAnchors = [
+        ...new Set([...lateAnchors, ...row.evidenceAnchors, ...live.evidenceAnchors]),
+      ].slice(0, EVIDENCE_ANCHORS_CAP);
+      // `upsert` replaces every column, and `buildSkillRow` does not carry
+      // the share / edited markers, so take them from the live row instead
+      // of nulling them. Never write a version at or below the live one.
+      row.share = live.share;
+      row.editedAt = live.editedAt;
+      row.version = Math.max(row.version, (live.version ?? 1) + 1);
+      row.eta = recomputeEta(live, decision.policy, config);
     }
 
     repos.skills.upsert(row);

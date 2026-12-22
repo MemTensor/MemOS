@@ -249,6 +249,283 @@ describe("skill/runSkill (integration)", () => {
     expect(after.updatedAt).toBeGreaterThanOrEqual(before.updatedAt);
   });
 
+  it("keeps trial counters recorded while a rebuild awaits the LLM", async () => {
+    const h = open();
+    const { policyId } = seedFullCandidate(h);
+    const first = makeDeps(h);
+    await runSkill({ trigger: "manual", policyId }, first.deps);
+    const before = h.repos.skills.list()[0]!;
+    expect(before.trialsAttempted).toBe(0);
+
+    // Drift the policy so the next run rebuilds the existing skill.
+    const current = h.repos.policies.getById(policyId)!;
+    h.repos.policies.upsert({
+      ...current,
+      procedure: `${current.procedure}\n4. verify service restart`,
+      gain: current.gain + 0.1,
+      updatedAt: (before.updatedAt + 1000) as typeof current.updatedAt,
+    });
+
+    // While the rebuild is suspended inside the crystallize call, a reward
+    // resolves two pending trials (what `resolveTrialsForReward` does).
+    const run2 = makeDeps(h, {
+      llm: fakeLlm({
+        completeJson: {
+          "skill.crystallize": () => {
+            h.repos.skills.bumpTrial(before.id, true, Date.now());
+            h.repos.skills.bumpTrial(before.id, true, Date.now());
+            return makeDraft();
+          },
+        },
+      }),
+    });
+    const r = await runSkill({ trigger: "manual", policyId }, run2.deps);
+    expect(r.rebuilt).toBe(1);
+
+    const after = h.repos.skills.getById(before.id)!;
+    expect(after.trialsAttempted).toBe(2);
+    expect(after.trialsPassed).toBe(2);
+  });
+
+  it("does not resurrect a skill deleted while a rebuild awaits the LLM", async () => {
+    const h = open();
+    const { policyId } = seedFullCandidate(h);
+    await runSkill({ trigger: "manual", policyId }, makeDeps(h).deps);
+    const before = h.repos.skills.list()[0]!;
+
+    const current = h.repos.policies.getById(policyId)!;
+    h.repos.policies.upsert({
+      ...current,
+      procedure: `${current.procedure}\n4. verify service restart`,
+      updatedAt: (before.updatedAt + 1000) as typeof current.updatedAt,
+    });
+
+    const run2 = makeDeps(h, {
+      llm: fakeLlm({
+        completeJson: {
+          "skill.crystallize": () => {
+            h.repos.skills.deleteById(before.id);
+            return makeDraft();
+          },
+        },
+      }),
+    });
+    const r = await runSkill({ trigger: "manual", policyId }, run2.deps);
+    expect(r.rebuilt).toBe(0);
+    expect(h.repos.skills.getById(before.id)).toBeNull();
+    // Downstream consumers (audit log, started-at map cleanup) key off
+    // `skill.failed`, so the persist-stage rejection must emit it too.
+    expect(
+      run2.events.some(
+        (e) =>
+          e.kind === "skill.failed" &&
+          e.stage === "persist" &&
+          e.reason === "skill-deleted-during-rebuild",
+      ),
+    ).toBe(true);
+  });
+
+  it("keeps usage stats recorded while a rebuild awaits the LLM", async () => {
+    const h = open();
+    const { policyId } = seedFullCandidate(h);
+    await runSkill({ trigger: "manual", policyId }, makeDeps(h).deps);
+    const before = h.repos.skills.list()[0]!;
+
+    const current = h.repos.policies.getById(policyId)!;
+    h.repos.policies.upsert({
+      ...current,
+      procedure: `${current.procedure}\n4. verify service restart`,
+      updatedAt: (before.updatedAt + 1000) as typeof current.updatedAt,
+    });
+
+    // A `memos_skill_get` loads the skill while the rebuild is suspended.
+    const usedAt = Date.now() + 5000;
+    const run2 = makeDeps(h, {
+      llm: fakeLlm({
+        completeJson: {
+          "skill.crystallize": () => {
+            h.repos.skills.recordUse(before.id, usedAt);
+            return makeDraft();
+          },
+        },
+      }),
+    });
+    const r = await runSkill({ trigger: "manual", policyId }, run2.deps);
+    expect(r.rebuilt).toBe(1);
+
+    const after = h.repos.skills.getById(before.id)!;
+    expect(after.usageCount).toBe(1);
+    expect(after.lastUsedAt).toBe(usedAt);
+  });
+
+  it("does not un-archive a skill archived while a rebuild awaits the LLM", async () => {
+    const h = open();
+    const { policyId } = seedFullCandidate(h);
+    await runSkill({ trigger: "manual", policyId }, makeDeps(h).deps);
+    const before = h.repos.skills.list()[0]!;
+
+    const current = h.repos.policies.getById(policyId)!;
+    h.repos.policies.upsert({
+      ...current,
+      procedure: `${current.procedure}\n4. verify service restart`,
+      updatedAt: (before.updatedAt + 1000) as typeof current.updatedAt,
+    });
+
+    const run2 = makeDeps(h, {
+      llm: fakeLlm({
+        completeJson: {
+          "skill.crystallize": () => {
+            h.repos.skills.setStatus(before.id, "archived", Date.now());
+            return makeDraft();
+          },
+        },
+      }),
+    });
+    const r = await runSkill({ trigger: "manual", policyId }, run2.deps);
+    expect(r.rebuilt).toBe(0);
+    expect(h.repos.skills.getById(before.id)!.status).toBe("archived");
+    expect(
+      run2.events.some(
+        (e) =>
+          e.kind === "skill.failed" &&
+          e.stage === "persist" &&
+          e.reason === "skill-archived-during-rebuild",
+      ),
+    ).toBe(true);
+  });
+
+  it("keeps share state and the edited marker across a rebuild", async () => {
+    const h = open();
+    const { policyId } = seedFullCandidate(h);
+    await runSkill({ trigger: "manual", policyId }, makeDeps(h).deps);
+    const before = h.repos.skills.list()[0]!;
+
+    const sharedAt = Date.now();
+    h.repos.skills.updateShare(before.id, { scope: "public", sharedAt });
+    h.repos.skills.updateContent(before.id, { name: before.name });
+    const edited = h.repos.skills.getById(before.id)!;
+    expect(edited.share?.scope).toBe("public");
+    expect(edited.editedAt).toBeTruthy();
+
+    const current = h.repos.policies.getById(policyId)!;
+    h.repos.policies.upsert({
+      ...current,
+      procedure: `${current.procedure}\n4. verify service restart`,
+      updatedAt: (before.updatedAt + 1000) as typeof current.updatedAt,
+    });
+
+    const r = await runSkill({ trigger: "manual", policyId }, makeDeps(h).deps);
+    expect(r.rebuilt).toBe(1);
+
+    const after = h.repos.skills.getById(before.id)!;
+    expect(after.share?.scope).toBe("public");
+    expect(after.share?.sharedAt).toBe(sharedAt);
+    expect(after.editedAt).toBe(edited.editedAt);
+    expect(after.version).toBe((before.version ?? 1) + 1);
+  });
+
+  it("keeps source ids and evidence anchors recorded while a rebuild awaits the LLM", async () => {
+    const h = open();
+    const { policyId } = seedFullCandidate(h);
+    await runSkill({ trigger: "manual", policyId }, makeDeps(h).deps);
+    const before = h.repos.skills.list()[0]!;
+
+    const current = h.repos.policies.getById(policyId)!;
+    h.repos.policies.upsert({
+      ...current,
+      procedure: `${current.procedure}\n4. verify service restart`,
+      updatedAt: (before.updatedAt + 1000) as typeof current.updatedAt,
+    });
+
+    // While the rebuild is suspended inside the crystallize call, another
+    // writer links a second policy, a world model and an evidence trace.
+    const run2 = makeDeps(h, {
+      llm: fakeLlm({
+        completeJson: {
+          "skill.crystallize": () => {
+            const live = h.repos.skills.getById(before.id)!;
+            h.repos.skills.upsert({
+              ...live,
+              sourcePolicyIds: [...live.sourcePolicyIds, "po_late" as PolicyId],
+              sourceWorldModelIds: [
+                ...live.sourceWorldModelIds,
+                "wm_late" as (typeof live.sourceWorldModelIds)[number],
+              ],
+              evidenceAnchors: [
+                ...live.evidenceAnchors,
+                "tr_late" as (typeof live.evidenceAnchors)[number],
+              ],
+            });
+            return makeDraft();
+          },
+        },
+      }),
+    });
+    const r = await runSkill({ trigger: "manual", policyId }, run2.deps);
+    expect(r.rebuilt).toBe(1);
+
+    const after = h.repos.skills.getById(before.id)!;
+    expect(after.sourcePolicyIds).toContain(policyId);
+    expect(after.sourcePolicyIds).toContain("po_late");
+    expect(after.sourceWorldModelIds).toContain("wm_late");
+    expect(after.evidenceAnchors).toContain("tr_late");
+    for (const anchor of before.evidenceAnchors) {
+      expect(after.evidenceAnchors).toContain(anchor);
+    }
+    expect(new Set(after.evidenceAnchors).size).toBe(after.evidenceAnchors.length);
+  });
+
+  it("keeps an anchor recorded during a rebuild when the anchor list is already at the cap", async () => {
+    const h = open();
+    const { policyId } = seedFullCandidate(h);
+    await runSkill({ trigger: "manual", policyId }, makeDeps(h).deps);
+    const before = h.repos.skills.list()[0]!;
+    type Anchor = (typeof before.evidenceAnchors)[number];
+    const fresh = before.evidenceAnchors;
+    expect(fresh.length).toBeGreaterThan(0);
+    expect(fresh.length).toBeLessThan(10);
+
+    // The snapshot the rebuild starts from already holds 10 anchors, none of
+    // them the traces the rebuild is about to mine again.
+    const old = Array.from({ length: 10 }, (_, i) => `tr_old_${i}` as Anchor);
+    h.repos.skills.upsert({ ...before, evidenceAnchors: old });
+
+    const current = h.repos.policies.getById(policyId)!;
+    h.repos.policies.upsert({
+      ...current,
+      procedure: `${current.procedure}\n4. verify service restart`,
+      updatedAt: (before.updatedAt + 1000) as typeof current.updatedAt,
+    });
+
+    // While the rebuild is suspended inside the crystallize call, another
+    // writer records one more anchor on the (still full) live row.
+    const run2 = makeDeps(h, {
+      llm: fakeLlm({
+        completeJson: {
+          "skill.crystallize": () => {
+            const live = h.repos.skills.getById(before.id)!;
+            h.repos.skills.upsert({
+              ...live,
+              evidenceAnchors: [...live.evidenceAnchors.slice(0, 9), "tr_late" as Anchor],
+            });
+            return makeDraft();
+          },
+        },
+      }),
+    });
+    const r = await runSkill({ trigger: "manual", policyId }, run2.deps);
+    expect(r.rebuilt).toBe(1);
+
+    const after = h.repos.skills.getById(before.id)!;
+    expect(after.evidenceAnchors).toHaveLength(10);
+    expect(after.evidenceAnchors).toContain("tr_late");
+    // The freshly mined evidence still wins over the older snapshot anchors.
+    for (const anchor of fresh) {
+      expect(after.evidenceAnchors).toContain(anchor);
+    }
+    expect(new Set(after.evidenceAnchors).size).toBe(after.evidenceAnchors.length);
+  });
+
   it("skips when LLM is disabled", async () => {
     const h = open();
     const { policyId } = seedFullCandidate(h);
