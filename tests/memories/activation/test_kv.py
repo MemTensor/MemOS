@@ -9,7 +9,7 @@ from transformers import DynamicCache
 
 from memos.configs.memory import KVCacheMemoryConfig
 from memos.memories.activation.item import KVCacheItem
-from memos.memories.activation.kv import KVCacheMemory
+from memos.memories.activation.kv import _SUPPORTED_MODEL_TYPES, KVCacheMemory
 
 
 @pytest.fixture
@@ -161,6 +161,7 @@ def test_merge_rerotates_second_fragment_to_its_new_position(kv_memory):
     rotary.inv_freq = inv_freq
     rotary.rope_type = "default"
     model = MagicMock()
+    model.config.model_type = "qwen2"
     model.model.rotary_emb = rotary
     kv_memory.llm.model = model
 
@@ -175,65 +176,117 @@ def test_merge_rerotates_second_fragment_to_its_new_position(kv_memory):
     )
 
 
-@pytest.mark.parametrize(
-    "rope_scaling",
-    [
-        None,
-        {"rope_type": "linear", "factor": 2.0},
-        {
-            "rope_type": "llama3",
-            "factor": 8.0,
-            "low_freq_factor": 1.0,
-            "high_freq_factor": 4.0,
-            "original_max_position_embeddings": 64,
-        },
-        {"rope_type": "yarn", "factor": 4.0, "original_max_position_embeddings": 64},
-    ],
-    ids=["default", "linear", "llama3", "yarn"],
-)
-def test_merge_matches_a_single_prefill_on_a_real_model(kv_memory, rope_scaling):
-    """Merged keys must equal the keys of one prefill over the joined tokens.
+def _tiny_model(model_type, **overrides):
+    """A small random model whose cached keys depend only on token and position.
 
-    Layer 0 is the layer where this is exact: its keys come straight from the token
-    embeddings, so they depend on the token and its position but not on the rest of
-    the context. Deeper layers also carry the separate no-shared-context error.
+    Zeroing the attention output stops tokens from mixing. The keys of every layer
+    are then exact after a merge, so all layers can be compared, not just layer 0.
     """
-    from transformers import LlamaConfig, LlamaForCausalLM
+    from transformers import CONFIG_MAPPING, AutoConfig, AutoModelForCausalLM
 
+    if model_type not in CONFIG_MAPPING:
+        pytest.skip(f"this transformers version has no {model_type}")
     torch.manual_seed(0)
-    extra = {} if rope_scaling is None else {"rope_scaling": rope_scaling}
-    config = LlamaConfig(
-        vocab_size=64,
-        hidden_size=32,
-        intermediate_size=32,
-        num_hidden_layers=1,
-        num_attention_heads=2,
-        num_key_value_heads=2,
-        max_position_embeddings=256,
-        **extra,
+    config = AutoConfig.for_model(
+        model_type,
+        **{
+            "vocab_size": 64,
+            "hidden_size": 32,
+            "intermediate_size": 32,
+            "moe_intermediate_size": 16,
+            "shared_expert_intermediate_size": 16,
+            "num_experts": 2,
+            "num_local_experts": 2,
+            "num_experts_per_tok": 1,
+            "num_hidden_layers": 4,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "head_dim": 16,
+            "max_position_embeddings": 256,
+            "pad_token_id": 0,
+            "bos_token_id": 1,
+            "eos_token_id": 2,
+            **overrides,
+        },
     )
-    model = LlamaForCausalLM(config).eval()
-    expected_type = "default" if rope_scaling is None else rope_scaling["rope_type"]
-    assert model.model.rotary_emb.rope_type == expected_type
+    model = AutoModelForCausalLM.from_config(config, attn_implementation="eager").eval()
+    outputs = [
+        module
+        for name, module in model.named_modules()
+        if name.endswith(("self_attn.o_proj", "self_attn.dense"))
+    ]
+    assert len(outputs) == 4, "every layer's attention output must be silenced"
+    for module in outputs:
+        torch.nn.init.zeros_(module.weight)
+        if module.bias is not None:
+            torch.nn.init.zeros_(module.bias)
+    return model
+
+
+def _prefill(model, tokens):
+    with torch.no_grad():
+        return model(tokens, use_cache=True, past_key_values=DynamicCache()).past_key_values
+
+
+def _layer_keys(cache):
+    if hasattr(cache, "layers"):
+        return [layer.keys for layer in cache.layers]
+    return list(cache.key_cache)
+
+
+_LLAMA3_ROPE = {
+    "rope_type": "llama3",
+    "factor": 8.0,
+    "low_freq_factor": 1.0,
+    "high_freq_factor": 4.0,
+    "original_max_position_embeddings": 64,
+}
+_YARN_ROPE = {"rope_type": "yarn", "factor": 4.0, "original_max_position_embeddings": 64}
+
+
+@pytest.mark.parametrize(
+    ("model_type", "overrides", "rope_type"),
+    [
+        # gpt_oss uses yarn out of the box
+        (model_type, {}, "yarn" if model_type == "gpt_oss" else "default")
+        for model_type in _SUPPORTED_MODEL_TYPES
+    ]
+    + [
+        ("llama", {"rope_scaling": {"rope_type": "linear", "factor": 2.0}}, "linear"),
+        ("llama", {"rope_scaling": _LLAMA3_ROPE}, "llama3"),
+        ("llama", {"rope_scaling": _YARN_ROPE}, "yarn"),
+    ],
+)
+def test_merge_matches_a_single_prefill(kv_memory, model_type, overrides, rope_type):
+    """Merged keys must equal the keys of one prefill over the joined tokens."""
+    model = _tiny_model(model_type, **overrides)
+    assert model.model.rotary_emb.rope_type == rope_type
     kv_memory.llm.model = model
 
-    def layer0(cache):
-        if hasattr(cache, "layers"):
-            return cache.layers[0].keys, cache.layers[0].values
-        return cache.key_cache[0], cache.value_cache[0]
-
-    tokens = torch.randint(0, 64, (1, 24))
+    tokens = torch.randint(3, 64, (1, 24))
     # three fragments, so the offsets have to accumulate
-    with torch.no_grad():
-        whole, *fragments = (
-            model(part, use_cache=True, past_key_values=DynamicCache()).past_key_values
-            for part in (tokens, tokens[:, :9], tokens[:, 9:16], tokens[:, 16:])
-        )
+    fragments = [_prefill(model, part) for part in tokens.split([9, 7, 8], dim=-1)]
 
-    got_keys, got_values = layer0(kv_memory._concat_caches(fragments))
-    want_keys, want_values = layer0(whole)
-    torch.testing.assert_close(got_values, want_values, rtol=0, atol=1e-5)
-    torch.testing.assert_close(got_keys, want_keys, rtol=0, atol=1e-5)
+    got = _layer_keys(kv_memory._concat_caches(fragments))
+    want = _layer_keys(_prefill(model, tokens))
+    assert len(got) == len(want) == 4
+    for got_keys, want_keys in zip(got, want, strict=True):
+        torch.testing.assert_close(got_keys, want_keys, rtol=0, atol=1e-5)
+
+
+@pytest.mark.parametrize("model_type", ["cohere", "glm"])
+def test_merge_leaves_unverified_models_alone(kv_memory, caplog, model_type):
+    """These models lay out rotated keys differently, so rotating would corrupt them."""
+    model = _tiny_model(model_type)
+    kv_memory.llm.model = model
+    fragments = [_prefill(model, part) for part in torch.randint(3, 64, (1, 9)).split([5, 4], -1)]
+    plain = [torch.cat(keys, dim=-2) for keys in zip(*map(_layer_keys, fragments), strict=True)]
+
+    with caplog.at_level(logging.WARNING, logger="memos.memories.activation.kv"):
+        merged = kv_memory._concat_caches(fragments)
+
+    assert all(torch.equal(a, b) for a, b in zip(_layer_keys(merged), plain, strict=True))
+    assert any("has not been verified" in r.getMessage() for r in caplog.records)
 
 
 @pytest.mark.parametrize("rope_type", ["dynamic", "longrope"])
@@ -250,6 +303,7 @@ def test_merge_refuses_to_rerotate_non_composing_rope(kv_memory, caplog, rope_ty
     rotary.inv_freq = torch.ones(4)
     rotary.rope_type = rope_type
     model = MagicMock()
+    model.config.model_type = "llama"
     model.model.rotary_emb = rotary
     kv_memory.llm.model = model
 

@@ -36,6 +36,34 @@ logger = get_logger(__name__)
 # longrope pick new frequencies as the sequence grows, so they are left out.
 _COMPOSABLE_ROPE_TYPES = ("default", "linear", "llama3", "yarn")
 
+# Models whose cached keys _rope_shift is known to rotate correctly in every layer.
+# test_kv.py checks each one against transformers. The list is explicit because
+# other models store keys differently while exposing the same rotary_emb.inv_freq:
+# glm, cohere, helium and ernie4_5 pair neighbouring channels instead of the two
+# halves, deepseek_v3 puts the rotated channels last, smollm3 and exaone4 have
+# layers without RoPE, and gemma3 has a second set of frequencies. Rotating those
+# would corrupt the keys, so they are left alone.
+_SUPPORTED_MODEL_TYPES = (
+    "gemma",
+    "gemma2",
+    "gpt_oss",
+    "granite",
+    "llama",
+    "mistral",
+    "mixtral",
+    "nemotron",
+    "olmo",
+    "olmo2",
+    "phi",
+    "phi3",
+    "qwen2",
+    "qwen2_moe",
+    "qwen3",
+    "qwen3_moe",
+    "stablelm",
+    "starcoder2",
+)
+
 
 def _rope_inv_freq_and_type(model) -> tuple:
     """(inv_freq, rope_type) for a HF causal LM, or (None, reason) if unavailable.
@@ -271,8 +299,9 @@ class KVCacheMemory(BaseActMemory):
     def _merge_inv_freq(self):
         """inv_freq to re-rotate merged fragments with, or None to skip.
 
-        Returns None -- and warns -- when the model is unreachable or uses a rope
-        schedule whose rotations do not compose. Skipping reproduces the previous
+        Returns None -- and warns -- when the model is unreachable, is not a type
+        the rotation was verified for, or uses a rope schedule whose rotations do
+        not compose. Skipping reproduces the previous
         (incorrect) behaviour rather than raising, so this change cannot break a
         working deployment; the warning makes the case visible instead of silent.
         """
@@ -283,6 +312,16 @@ class KVCacheMemory(BaseActMemory):
                 "configured LLM exposes no local model, so the rotary frequencies "
                 "are unavailable. Merged fragments after the first will carry the "
                 "phase of their original positions."
+            )
+            return None
+
+        model_type = getattr(getattr(model, "config", None), "model_type", None)
+        if model_type not in _SUPPORTED_MODEL_TYPES:
+            logger.warning(
+                "Merging KV cache fragments without positional re-rotation: it has not "
+                "been verified for model_type %r. Merged fragments after the first will "
+                "carry the phase of their original positions.",
+                model_type,
             )
             return None
 
