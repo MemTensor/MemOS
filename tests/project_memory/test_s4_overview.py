@@ -1,0 +1,146 @@
+"""Publication boundaries observed from a second PostgreSQL connection."""
+
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+from time import monotonic, sleep
+
+import pytest
+
+from memos.project_memory import add_merge
+from memos.project_memory.add_attachment import pending_formation_plans
+from memos.project_memory.store import RetrievalStore, Scope
+from tests.project_memory import test_add_entries as entries
+from tests.project_memory.helpers import drain
+from tests.project_memory.test_add_runtime import _runtime
+from tests.project_memory.test_add_topics import _add
+
+
+add_store = entries.add_store
+space = entries.space
+
+
+def _staged(store, db):
+    runtime = _runtime(store, db, entries._lane_hub(), formation_count=1)
+    eid = _add(runtime.acceptance, "t1", "Pool size is 8 connections.")
+    drain(db, runtime.steps)
+    return runtime, eid
+
+
+def _wait_for_topic(store, ready):
+    deadline = monotonic() + 5
+    while monotonic() < deadline:
+        topics = store.read_topics("s")
+        if topics and ready(topics[0]):
+            return topics[0]
+        sleep(0.02)
+    pytest.fail("Independent S4 publication did not complete")
+
+
+def _ids(runtime):
+    return runtime.status("t1", "member")["memory_views"]["project"]["memory_ids"]
+
+
+def test_slow_then_invalid_overview_hides_persisted_entries(add_store, project_db, space):
+    runtime, eid = _staged(add_store, project_db)
+    write = runtime.hub.write.side_effect
+    release = Event()
+
+    def invalid(scope, prompt, inputs):
+        if scope == "episode.metadata":
+            assert release.wait(15)
+            return {}
+        return write(scope, prompt, inputs)
+
+    runtime.hub.write.side_effect = invalid
+    reader = RetrievalStore(project_db)
+    scope = Scope(None, (space,))
+    with ThreadPoolExecutor(1) as pool:
+        future = pool.submit(runtime.form_space, space)
+        try:
+            topic = _wait_for_topic(add_store, lambda t: t["decisions"])
+            assert not topic["committed_at"]
+            assert not _ids(runtime)
+            assert not reader.list_topics(scope, 1, 10, {})["total"]
+            assert not reader.get(scope, topic["id"])
+            # The original staged decision remains readable without a public Topic.
+            staged = reader.get(scope, topic["decisions"][0]["id"])
+            assert not staged or not staged["topic_ids"]
+            hits, _ = reader.recall(scope, "pool", None, None, 10, 0)
+            assert topic["id"] not in {hit.data["id"] for hit in hits}
+        finally:
+            release.set()
+        assert future.result(timeout=10)["reason"] == "MODEL_CALL_FAILED"
+    assert not reader.get(scope, topic["id"])
+    assert not _ids(runtime)
+    runtime.hub.write.side_effect = write
+    assert runtime.form_space(space, force=True)["ran"]
+    assert _ids(runtime) == [topic["id"]]
+    assert add_store.load_episode(eid)["outcome"] == "committed"
+    (published,) = add_store.read_topics(space)
+    assert published["topic_description"] == "Connection pool sizing"
+    assert [d["id"] for d in published["decisions"]] == [topic["decisions"][0]["id"]]
+
+
+def test_single_slow_failing_entry_does_not_delay_or_replay_overview(
+    add_store, project_db, space, monkeypatch
+):
+    runtime, eid = _staged(add_store, project_db)
+    release = Event()
+    reader = RetrievalStore(project_db)
+    scope = Scope(None, (space,))
+
+    def fail(*args, **kwargs):
+        assert release.wait(15)
+        raise TimeoutError
+
+    with monkeypatch.context() as patch, ThreadPoolExecutor(1) as pool:
+        patch.setattr(add_merge, "plan_status", fail)
+        future = pool.submit(runtime.form_space, space)
+        try:
+            topic = _wait_for_topic(add_store, lambda t: t["committed_at"])
+            assert not topic["decisions"]
+            assert topic["topic_summary"] == "Connection pool"
+            assert topic["topic_description"] == "Connection pool sizing"
+            assert reader.list_topics(scope, 1, 10, {})["total"] == 1
+            assert reader.get(scope, topic["id"])
+            hits, _ = reader.recall(scope, "pool", None, None, 10, 0)
+            assert topic["id"] in {hit.data["id"] for hit in hits}
+            assert not _ids(runtime)
+        finally:
+            release.set()
+        assert future.result(timeout=10)["reason"] == "MODEL_CALL_FAILED"
+    assert not _ids(runtime)
+    assert reader.get(scope, topic["id"])
+    (plan,) = pending_formation_plans(add_store, space)
+    assert plan["assignments"][0]["overview_done"]
+    assert add_store.load_episode(eid)["outcome"] == "staged"
+    restarted = _runtime(add_store, project_db, entries._lane_hub(), formation_count=1)
+    assert restarted.form_space(space, force=True)["ran"]
+    assert not any(c.args[0] == "episode.metadata" for c in restarted.hub.write.call_args_list)
+    assert _ids(runtime) == [topic["id"]]
+    assert len(add_store.read_topics(space)[0]["decisions"]) == 1
+
+
+def test_concurrent_s4_transactions_leave_room_for_a_reader(add_store, space):
+    """Three entry types and a header may finish together on a four-connection pool."""
+    from contextlib import ExitStack
+
+    from memos.project_memory.entry_checkpoint import checkpoints
+
+    started = Event()
+
+    def publication():
+        with checkpoints({}, lambda delta: None):
+            started.set()
+            return add_store.read_space(space)
+
+    with ThreadPoolExecutor(1) as pool, add_store.transaction(readonly=True):
+        # One client reads while the three entry transactions are in flight.
+        with ExitStack() as stack, checkpoints({}, lambda delta: None):
+            for _ in range(add_store.pool.maxconn - 1):
+                stack.enter_context(add_store.transaction())
+            future = pool.submit(publication)
+            assert started.wait(5)
+            with pytest.raises(TimeoutError):
+                future.result(timeout=0.1)
+        assert future.result(timeout=5)
