@@ -506,6 +506,74 @@ def _note(notes: list[dict] | None, raw: dict, reason: str, **extra: Any) -> Non
         )
 
 
+# Same identifier family as add_evidence.key_tokens. A path component or part
+# of a longer code cannot independently establish the subject of a draft.
+_CONTEXT_ID = re.compile(r"(?<![A-Za-z0-9_./-])[A-Z][A-Z_]+[0-9]+(?![A-Za-z0-9_/-]|\.[A-Za-z0-9])")
+
+
+def _earlier_member(source: dict, row: dict) -> bool:
+    seq, current = source.get("message_seq"), row.get("message_seq")
+    return (
+        source["role"] in _ROLE_MEMBER
+        and source.get("conversation_key") == row.get("conversation_key")
+        and (seq is None or current is None or seq < current)
+        and time_key(source.get("chat_time")) <= time_key(row.get("chat_time"))
+        and time_key(source.get("accept_time")) <= time_key(row.get("accept_time"))
+    )
+
+
+def _has_context_identifier(
+    code: str,
+    content: str,
+    row: dict,
+    ref: dict,
+    previous: dict[str, dict],
+    visible: dict[str, str],
+) -> bool:
+    """Match an unambiguous project label without expanding the authorizing quote."""
+    matches = list(_CONTEXT_ID.finditer(content))
+    if len(matches) != 1 or matches[0][0] != code:
+        return False
+    # Accept an ID on its own at the start or in a parenthetical label.
+    # Otherwise require the whole leading name through the ID, so mentioning
+    # PG17 in the background cannot by itself justify "upgrade to PG17".
+    match = matches[0]
+    label = content[: match.end()].strip()
+    before, after = content[: match.start()], content[match.end() :]
+    if any(
+        before.rfind(left) > before.rfind(right) and right in after
+        for left, right in (("(", ")"), ("（", "）"))
+    ):
+        label = code
+
+    found = False
+    for mid, excerpt in visible.items():
+        if mid == str(row["message_id"]):
+            if ref["source_path"] != "/content":
+                continue
+            source = row
+            end = ref["end"]
+        else:
+            source = previous.get(mid)
+            if not source or not _earlier_member(source, row):
+                continue
+            end = len(source.get("content") or "")
+        # Check both the model's excerpt and the original field. Clipping must
+        # neither invent a token boundary nor reveal a hidden identifier.
+        shown = set(_CONTEXT_ID.findall(excerpt))
+        if not shown:
+            continue
+        text = source.get("content") or ""
+        for occurrence in _CONTEXT_ID.finditer(text):
+            if occurrence.end() > end or occurrence[0] not in shown:
+                continue
+            if occurrence[0] != code:
+                return False
+            if label in excerpt and text.endswith(label, 0, occurrence.end()):
+                found = True
+    return found
+
+
 def _draft(
     episode: dict,
     raw: dict,
@@ -519,6 +587,7 @@ def _draft(
     resolvable: dict[str, str] | None = None,
     episode_messages: dict[str, dict] | None = None,
     clipped: bool = False,
+    visible_text: dict[str, str] | None = None,
 ) -> dict | None:
     def drop(reason: str) -> None:
         _note(notes, raw, reason)
@@ -614,12 +683,25 @@ def _draft(
             if len(witness) != 2 or not soft.inherits_duration(value, witness[1], missing):
                 return drop("unsupported_decision_edit")
             missing = []
-    if missing:
-        if kind == "decision" and re.search(
+    if (
+        missing
+        and is_decision
+        and re.search(
             r"[?？]\s*$|(?:要怎么|如何|怎么办|怎么处理)(?:做|处理)?[呢吗]?[。！]?\s*$", text.strip()
-        ):
-            # An unsupported claim cannot fall back to the question that prompted it.
-            return drop("not_a_decision_statement")
+        )
+    ):
+        # An unsupported claim cannot fall back to the question that prompted it.
+        return drop("not_a_decision_statement")
+    # A summary can name the project behind "this project". Never use the
+    # background as evidence for quantities, paths, or a member's approval.
+    if (
+        visible_text
+        and len(missing) == 1
+        and _CONTEXT_ID.fullmatch(missing[0])
+        and _has_context_identifier(missing[0], content, row, ref, previous, visible_text)
+    ):
+        missing = []
+    if missing:
         if kind == "timeline":
             return drop("timeline_unwitnessed_value")
         if origin == "adopted":
@@ -830,6 +912,7 @@ def _verify_drafts(
     aliases: dict[str, str] | None = None,
     truncations: dict[str, list[str]] | None = None,
     window_ids: set[str] | None = None,
+    visible_text: dict[str, str] | None = None,
 ) -> tuple[list[dict], list[dict]]:
     # Direct validation of pre-alias drafts must not pick the last occurrence by default.
     legacy = MessageIndex(messages, previous_messages)
@@ -905,6 +988,7 @@ def _verify_drafts(
             agent_notes,
             resolvable,
             episode_messages=by_id,
+            visible_text=visible_text,
             clipped=item.get("source_path", "/content") in (truncations or {}).get(mid, ()),
         )
         if draft:
