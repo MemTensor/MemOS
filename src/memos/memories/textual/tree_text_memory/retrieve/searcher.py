@@ -58,6 +58,7 @@ class Searcher:
         self.graph_store = graph_store
         self.embedder = embedder
         self.llm = dispatcher_llm
+        self.include_embedding = include_embedding
 
         self.task_goal_parser = TaskGoalParser(dispatcher_llm)
         self.graph_retriever = GraphMemoryRetriever(
@@ -698,7 +699,9 @@ class Searcher:
         sorted_ids = sorted(id_to_score.keys(), key=lambda x: id_to_score[x], reverse=True)
         sorted_ids = sorted_ids[:top_k]
         node_dicts = (
-            self.graph_store.get_nodes(sorted_ids, include_embedding=True, user_name=user_name)
+            self.graph_store.get_nodes(
+                sorted_ids, include_embedding=self.include_embedding, user_name=user_name
+            )
             or []
         )
         id_to_node = {n.get("id"): n for n in node_dicts}
