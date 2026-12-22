@@ -52,7 +52,7 @@ export interface PackagerInput {
 }
 
 /** Hard cap on `SkillRow.evidenceAnchors` so the JSON column stays small. */
-const EVIDENCE_ANCHORS_CAP = 10;
+export const EVIDENCE_ANCHORS_CAP = 10;
 
 export interface PackagerDeps {
   embedder: Embedder | null;

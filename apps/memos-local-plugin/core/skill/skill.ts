@@ -43,7 +43,7 @@ import {
   applyFeedback,
   recomputeEta,
 } from "./lifecycle.js";
-import { buildSkillRow } from "./packager.js";
+import { buildSkillRow, EVIDENCE_ANCHORS_CAP } from "./packager.js";
 import type {
   RunSkillInput,
   RunSkillResult,
@@ -94,6 +94,25 @@ export async function runSkill(
   let crystallized = 0;
   let rebuilt = 0;
   let rejected = 0;
+
+  // A rebuild that finds its target gone or archived after the awaits is
+  // rejected at the persist stage: warn, emit `skill.failed`, book the time.
+  const rejectAtPersist = (
+    policyId: PolicyRow["id"],
+    reason: string,
+    persistStartedAt: number,
+  ): void => {
+    rejected += 1;
+    warnings.push({ policyId, reason });
+    bus.emit({
+      kind: "skill.failed",
+      at: nowMs(),
+      policyId,
+      stage: "persist",
+      reason,
+    });
+    timings.persist += nowMs() - persistStartedAt;
+  };
 
   for (const decision of eligibility.decisions) {
     if (decision.action === "skip") continue;
@@ -216,44 +235,30 @@ export async function runSkill(
       if (!live) {
         // Deleted while we were awaiting: do not resurrect it from the
         // stale snapshot.
-        rejected += 1;
-        warnings.push({
-          policyId: decision.policy.id,
-          reason: "skill-deleted-during-rebuild",
-        });
-        bus.emit({
-          kind: "skill.failed",
-          at: nowMs(),
-          policyId: decision.policy.id,
-          stage: "persist",
-          reason: "skill-deleted-during-rebuild",
-        });
-        timings.persist += nowMs() - tPersist;
+        rejectAtPersist(decision.policy.id, "skill-deleted-during-rebuild", tPersist);
         continue;
       }
       if (live.status === "archived") {
         // Archived while we were awaiting (feedback demotion or a manual
         // archive). Eligibility never rebuilds an archived skill, so do not
         // flip it back to `candidate` from the stale snapshot either.
-        rejected += 1;
-        warnings.push({
-          policyId: decision.policy.id,
-          reason: "skill-archived-during-rebuild",
-        });
-        bus.emit({
-          kind: "skill.failed",
-          at: nowMs(),
-          policyId: decision.policy.id,
-          stage: "persist",
-          reason: "skill-archived-during-rebuild",
-        });
-        timings.persist += nowMs() - tPersist;
+        rejectAtPersist(decision.policy.id, "skill-archived-during-rebuild", tPersist);
         continue;
       }
       row.trialsAttempted = live.trialsAttempted;
       row.trialsPassed = live.trialsPassed;
       row.usageCount = live.usageCount;
       row.lastUsedAt = live.lastUsedAt;
+      // `buildSkillRow` merged these from the pre-await snapshot. Union them
+      // with the live row so a policy / world-model link or an evidence
+      // anchor written while we were suspended is not dropped by `upsert`.
+      row.sourcePolicyIds = [...new Set([...row.sourcePolicyIds, ...live.sourcePolicyIds])];
+      row.sourceWorldModelIds = [
+        ...new Set([...row.sourceWorldModelIds, ...live.sourceWorldModelIds]),
+      ];
+      row.evidenceAnchors = [
+        ...new Set([...row.evidenceAnchors, ...live.evidenceAnchors]),
+      ].slice(0, EVIDENCE_ANCHORS_CAP);
       // `upsert` replaces every column, and `buildSkillRow` does not carry
       // the share / edited markers, so take them from the live row instead
       // of nulling them. Never write a version at or below the live one.

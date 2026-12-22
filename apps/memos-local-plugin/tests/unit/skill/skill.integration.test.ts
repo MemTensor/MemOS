@@ -424,6 +424,57 @@ describe("skill/runSkill (integration)", () => {
     expect(after.version).toBe((before.version ?? 1) + 1);
   });
 
+  it("keeps source ids and evidence anchors recorded while a rebuild awaits the LLM", async () => {
+    const h = open();
+    const { policyId } = seedFullCandidate(h);
+    await runSkill({ trigger: "manual", policyId }, makeDeps(h).deps);
+    const before = h.repos.skills.list()[0]!;
+
+    const current = h.repos.policies.getById(policyId)!;
+    h.repos.policies.upsert({
+      ...current,
+      procedure: `${current.procedure}\n4. verify service restart`,
+      updatedAt: (before.updatedAt + 1000) as typeof current.updatedAt,
+    });
+
+    // While the rebuild is suspended inside the crystallize call, another
+    // writer links a second policy, a world model and an evidence trace.
+    const run2 = makeDeps(h, {
+      llm: fakeLlm({
+        completeJson: {
+          "skill.crystallize": () => {
+            const live = h.repos.skills.getById(before.id)!;
+            h.repos.skills.upsert({
+              ...live,
+              sourcePolicyIds: [...live.sourcePolicyIds, "po_late" as PolicyId],
+              sourceWorldModelIds: [
+                ...live.sourceWorldModelIds,
+                "wm_late" as (typeof live.sourceWorldModelIds)[number],
+              ],
+              evidenceAnchors: [
+                ...live.evidenceAnchors,
+                "tr_late" as (typeof live.evidenceAnchors)[number],
+              ],
+            });
+            return makeDraft();
+          },
+        },
+      }),
+    });
+    const r = await runSkill({ trigger: "manual", policyId }, run2.deps);
+    expect(r.rebuilt).toBe(1);
+
+    const after = h.repos.skills.getById(before.id)!;
+    expect(after.sourcePolicyIds).toContain(policyId);
+    expect(after.sourcePolicyIds).toContain("po_late");
+    expect(after.sourceWorldModelIds).toContain("wm_late");
+    expect(after.evidenceAnchors).toContain("tr_late");
+    for (const anchor of before.evidenceAnchors) {
+      expect(after.evidenceAnchors).toContain(anchor);
+    }
+    expect(new Set(after.evidenceAnchors).size).toBe(after.evidenceAnchors.length);
+  });
+
   it("skips when LLM is disabled", async () => {
     const h = open();
     const { policyId } = seedFullCandidate(h);
