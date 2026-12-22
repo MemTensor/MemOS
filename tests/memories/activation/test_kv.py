@@ -95,6 +95,7 @@ def test_from_textual_memory(kv_memory):
 # RoPE re-rotation on merge
 # --------------------------------------------------------------------------
 
+
 def _rope_reference(k_raw, positions, inv_freq):
     """Rotate raw keys to absolute `positions` using transformers' own kernel.
 
@@ -174,10 +175,72 @@ def test_merge_rerotates_second_fragment_to_its_new_position(kv_memory):
     )
 
 
-def test_merge_refuses_to_rerotate_non_composing_rope(kv_memory, caplog):
+@pytest.mark.parametrize(
+    "rope_scaling",
+    [
+        None,
+        {"rope_type": "linear", "factor": 2.0},
+        {
+            "rope_type": "llama3",
+            "factor": 8.0,
+            "low_freq_factor": 1.0,
+            "high_freq_factor": 4.0,
+            "original_max_position_embeddings": 64,
+        },
+        {"rope_type": "yarn", "factor": 4.0, "original_max_position_embeddings": 64},
+    ],
+    ids=["default", "linear", "llama3", "yarn"],
+)
+def test_merge_matches_a_single_prefill_on_a_real_model(kv_memory, rope_scaling):
+    """Merged keys must equal the keys of one prefill over the joined tokens.
+
+    Layer 0 is the layer where this is exact: its keys come straight from the token
+    embeddings, so they depend on the token and its position but not on the rest of
+    the context. Deeper layers also carry the separate no-shared-context error.
+    """
+    from transformers import LlamaConfig, LlamaForCausalLM
+
+    torch.manual_seed(0)
+    extra = {} if rope_scaling is None else {"rope_scaling": rope_scaling}
+    config = LlamaConfig(
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        max_position_embeddings=256,
+        **extra,
+    )
+    model = LlamaForCausalLM(config).eval()
+    expected_type = "default" if rope_scaling is None else rope_scaling["rope_type"]
+    assert model.model.rotary_emb.rope_type == expected_type
+    kv_memory.llm.model = model
+
+    def layer0(cache):
+        if hasattr(cache, "layers"):
+            return cache.layers[0].keys, cache.layers[0].values
+        return cache.key_cache[0], cache.value_cache[0]
+
+    tokens = torch.randint(0, 64, (1, 24))
+    # three fragments, so the offsets have to accumulate
+    with torch.no_grad():
+        whole, *fragments = (
+            model(part, use_cache=True, past_key_values=DynamicCache()).past_key_values
+            for part in (tokens, tokens[:, :9], tokens[:, 9:16], tokens[:, 16:])
+        )
+
+    got_keys, got_values = layer0(kv_memory._concat_caches(fragments))
+    want_keys, want_values = layer0(whole)
+    torch.testing.assert_close(got_values, want_values, rtol=0, atol=1e-5)
+    torch.testing.assert_close(got_keys, want_keys, rtol=0, atol=1e-5)
+
+
+@pytest.mark.parametrize("rope_type", ["dynamic", "longrope"])
+def test_merge_refuses_to_rerotate_non_composing_rope(kv_memory, caplog, rope_type):
     """A rope schedule that recomputes with length must not be silently re-rotated.
 
-    Dynamic/NTK schedules change the frequencies as the sequence grows, so
+    Dynamic/NTK and longrope change the frequencies as the sequence grows, so
     R(a) then R(b) != R(a+b) and a delta rotation would be wrong in a *different*
     way. Skip and say so, rather than guessing.
     """
@@ -185,7 +248,7 @@ def test_merge_refuses_to_rerotate_non_composing_rope(kv_memory, caplog):
 
     rotary = MagicMock()
     rotary.inv_freq = torch.ones(4)
-    rotary.rope_type = "dynamic"
+    rotary.rope_type = rope_type
     model = MagicMock()
     model.model.rotary_emb = rotary
     kv_memory.llm.model = model

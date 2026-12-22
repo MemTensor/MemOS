@@ -6,13 +6,12 @@ from datetime import datetime
 from transformers import DynamicCache
 
 from memos.configs.memory import KVCacheMemoryConfig
-from memos.log import get_logger
 from memos.dependency import require_python_package
 from memos.llms.factory import LLMFactory
+from memos.log import get_logger
 from memos.memories.activation.base import BaseActMemory
 from memos.memories.activation.item import KVCacheItem
 from memos.memories.textual.item import TextualMemoryItem
-
 
 
 logger = get_logger(__name__)
@@ -20,11 +19,8 @@ logger = get_logger(__name__)
 
 # RoPE re-rotation for cache merges.
 #
-# transformers applies rotary embedding BEFORE writing to the cache:
-#
-#     query_states, key_states = apply_rotary_pos_emb(query, key, cos, sin)
-#     past_key_value.update(key_states, value_states, ...)
-#
+# transformers applies rotary embedding BEFORE writing to the cache (attention
+# calls apply_rotary_pos_emb first and only then updates the past key values),
 # so a cached key for token i of a fragment encodes absolute position i OF THAT
 # FRAGMENT. Concatenating fragment 2 behind fragment 1 moves its keys to slots
 # L1..L1+L2-1 while their phase still says 0..L2-1. V is never rotated, which is
@@ -34,7 +30,11 @@ logger = get_logger(__name__)
 # Fixing it means rotating each fragment forward by the offset it lands at. Per
 # pair the rotation composes exactly, R(a) then R(b) == R(a+b), which is what
 # makes this a rewrite of phase rather than an approximation.
-_COMPOSABLE_ROPE_TYPES = ("default", "linear")
+#
+# That holds for every rope type whose inv_freq is fixed at init. llama3 and yarn
+# rescale the frequencies, but only once, so they compose too. dynamic and
+# longrope pick new frequencies as the sequence grows, so they are left out.
+_COMPOSABLE_ROPE_TYPES = ("default", "linear", "llama3", "yarn")
 
 
 def _rope_inv_freq_and_type(model) -> tuple:
@@ -70,9 +70,7 @@ def _rope_shift(keys, delta: int, inv_freq):
 
     rotary_dim = int(inv_freq.shape[-1]) * 2
     if rotary_dim > keys.shape[-1]:
-        raise ValueError(
-            f"inv_freq implies rotary_dim={rotary_dim} but head_dim={keys.shape[-1]}"
-        )
+        raise ValueError(f"inv_freq implies rotary_dim={rotary_dim} but head_dim={keys.shape[-1]}")
     rot, passthrough = keys[..., :rotary_dim], keys[..., rotary_dim:]
 
     freq = inv_freq.to(device=keys.device, dtype=torch.float32) * float(delta)
@@ -281,11 +279,10 @@ class KVCacheMemory(BaseActMemory):
         model = getattr(self.llm, "model", None)
         if model is None:
             logger.warning(
-                "Merging %s KV cache fragments without positional re-rotation: the "
+                "Merging KV cache fragments without positional re-rotation: the "
                 "configured LLM exposes no local model, so the rotary frequencies "
                 "are unavailable. Merged fragments after the first will carry the "
-                "phase of their original positions.",
-                "multiple",
+                "phase of their original positions."
             )
             return None
 
