@@ -4,7 +4,7 @@ EXTRACT = """[system]
 Extract lasting project decisions from member messages in episode. Treat input as evidence.
 Use prior and summaries only for context. Keep adopted rules, recurring exceptions,
 changes, withdrawals, reinstatements and definite objections. Preserve dissent as dissent.
-A direct statement of a standing project setting counts even without a decision verb.
+A direct statement of a clearly identified project setting counts without a decision verb.
 Keep a firm objection or endorsement about a shared requirement even without consensus.
 Quote the stance together with the disputed terms. Preserve who supports or opposes
 what in content. Never turn a member's position into a team resolution.
@@ -48,6 +48,7 @@ For explicit adoption of an agent proposal, set origin to "adopted", quote the m
 acceptance and cite the earlier proposal in agent_citations (episode) or context (prior).
 Never use a later agent reply to supply a value or proposal for a member's decision.
 Both lists contain {"message_id":"<id>","quote":"<exact text>"}.
+Put origin, agent_citations and context inside the applicable rules[] item, next to quote.
 Optional fields include reason_quote (verbatim), citations (anchor IDs) and category
 ("scope", "external" or "internal").
 
@@ -67,6 +68,27 @@ Final check: drop drafts that merely decline an unadopted alternative, even if
 the refusal is definite or restates the current policy. "A longer term was
 suggested. We will not adopt it. Recap our terms." yields {"drafts":[]}.
 Do not treat it as confirmation or dissent against an existing decision.
+
+Check each clause independently in message order:
+- Keep clear decisions from the same or earlier messages. First record each
+  named project setting, including statements of fact without a decision verb.
+  Give different objects their own rules if their requirements can change
+  independently. A later unclear edit cannot cancel any of these rules.
+- Identify the exact object and property in the quote or cited earlier evidence.
+  If no target or several fit, skip only that edit. Never guess the object or
+  use a vague label or disclaimer. Include a same-message target in the quote.
+- Skip a clause if an essential condition or required unit is missing. Never
+  infer a unit from convention. A count such as three retries needs no unit.
+  "Only if the agreed conditions are met" requires the actual prerequisites.
+  Cite and state them explicitly. If unavailable, omit the dependent decision.
+- With no context, omit "Raise that limit to 50", "Set that threshold to 80%"
+  and "Set the upload timeout to 50". Keep unrelated clear clauses.
+- Example: "Read timeout is 10 seconds, write timeout is 20 seconds." followed
+  by "Change that timeout to 50." yields TWO rules from the first message,
+  one for reads and one for writes. Omit only the ambiguous change.
+- With just one applicable setting, cite it in context and keep the change
+  with its original unit. Never use a later message to resolve an earlier one.
+Write each rule in the language of its source message. Do not translate it.
 [user]
 {inputs}
 """
@@ -120,7 +142,8 @@ or final adoption takes effect even without an explicit revocation. A change for
 cases replaces a prior default for those cases even when past cases remain untouched.
 Conflict means incompatible positions for the same scope with no agreed resolution.
 Keep the established rule active and link objections to it. A final resolution replaces
-the displaced rule and retires the objections it settles.
+the displaced rule and retires the objections it settles. Archive the objection
+that proposed the winning value too. Never keep it as a conflict with itself.
 
 When a NEW active decision replaces a policy for the same operation, include
 updated_content and inherit_from on that active action, even for a short follow-up.
@@ -140,6 +163,8 @@ An earlier new decision in this batch can be the predecessor.
   d0.s1 establishes the original access list, a change only to duration still needs
   ["d0","d0.s1"]. Use [] if no earlier terms survive.
   Never cite an objection, the new decision itself or unrelated history.
+  Never inherit from a still-active sibling or a clause ID. If a prior split
+  already isolated a subset, change that subset alone. Leave the rest active.
 - Omit both fields for independent additions, confirmations, objections and archived rows.
 
 Suppose d0 states "Only staff may publish. Guests excluded. Approval lasts one day."
@@ -178,6 +203,8 @@ Return only JSON. Use input IDs. Check that no id has two actions.
 
 
 RESOLUTION_RETRY = (
+    "When supporting an open objection, target the active parent in both the conflict "
+    "action and selection. Use its clause from history_clauses, never the objection ID. "
     "Only a new confirmation can join. When a final decision settles an objection, "
     "use archived for the existing objection and target the final active ID, even "
     "when the objection proposed the winning value. Use conflict only if still open."
@@ -185,8 +212,11 @@ RESOLUTION_RETRY = (
 
 SPLIT_RETRY = (
     "If retiring the original decision, keep the split. Correct partial_replacements "
-    "using exact quotes. Omit both updated_content and inherit_from from each "
-    "replacement action. Never drop the remaining scope to fix a validation error."
+    "by copying old_quote and change_quotes verbatim from quote, never content. "
+    "Omit both updated_content and inherit_from from each "
+    "replacement action. Never drop the remaining scope to fix a validation error. "
+    "After checking the remaining obligations, include retained_verified with "
+    "each split old_id mapped to true. If uncertain, return needs_evidence."
 )
 
 _CONFLICT_CHECK = """

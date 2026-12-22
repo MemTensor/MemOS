@@ -536,3 +536,50 @@ def test_prepared_sources_cannot_change_before_commit(setup):
     decision["extra"]["sources"][1]["message_id"] = "other"
     with pytest.raises(VersionConflictError):
         db.commit(setup[0], changes)
+
+
+@pytest.mark.parametrize(
+    ("quote", "prior", "content", "keep"),
+    [
+        ("那个上限改为 60", "", "上限改为 60。", False),
+        ("Raise that limit to 80%.", "", "Raise the CPU limit to 80%.", False),
+        ("那个上限改为 60", DEFAULT, "所有 API 超时改为 60 秒。", True),
+        ("那个上限改为 60", DEFAULT, "所有 API 超时改为 60 分钟。", False),
+        ("那个上限改为 60", DEFAULT, "所有 API 超时改为 90 秒。", False),
+        ("那个上限改为 60", "上传超时 10 秒，下载超时 20 秒。", "上传超时改为 60 秒。", False),
+        ("上传超时上限改为 12。", "", "上传超时上限改为 12。", False),
+        ("Set upload timeout to 12.", "", "Upload timeout is 12 seconds.", False),
+        ("上传超时上限改为 12。", "上传超时为 3 秒。", "上传超时设为 12 秒。", True),
+        ("上传最多重试 3 次。", "", "上传最多重试 3 次。", True),
+        ("满足此前商定的条件后才可导出。", "", "审批后才可导出。", False),
+        ("Wait for the previously agreed prerequisite.", "", "Wait for approval.", False),
+        ("财务审批通过后才可导出。", "", "财务审批通过后才可导出。", True),
+        (PAYMENT, "", PAYMENT, True),
+    ],
+)
+def test_reference_edit_requires_grounding(quote, prior, content, keep):
+    reply = output(content, context=[{"message_id": "m1", "quote": prior}] if prior else [])
+    reply["drafts"][0]["rules"][0]["quote"] = quote
+    messages = [row("m1", "user", prior)] if prior else []
+    messages.append(row("m2", "user", quote))
+    result = extract_episode(Writer(reply), {"id": "e"}, messages, entry_types=["decision"])
+    assert [d["content"] for d in result["drafts"]] == ([content] if keep else [])
+    if keep and prior:
+        assert result["drafts"][0]["supporting_sources"][0]["quote"] == prior
+
+
+@pytest.mark.parametrize("valid", [True, False])
+def test_single_rule_checks_misplaced_context(valid):
+    reply = output("所有 API 超时改为 60 秒。")
+    group = reply["drafts"][0]
+    rule = group["rules"][0]
+    rule["quote"] = "那个上限改为 60"
+    group["context"] = rule.pop("context")
+    if not valid:
+        group["context"] = [{"message_id": "m1", "quote": "并不存在的引文"}]
+    messages = [row("m1", "user", DEFAULT), row("m2", "user", rule["quote"])]
+    result = extract_episode(Writer(reply), {"id": "e"}, messages, entry_types=["decision"])
+    if valid:
+        assert result["drafts"][0]["supporting_sources"][0]["quote"] == DEFAULT
+    else:
+        assert not result["drafts"]
