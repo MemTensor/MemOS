@@ -85,13 +85,15 @@ function projectText(text: string, matches: Matches, depth = 0, insideJson = fal
     return cursor ? output + text.slice(cursor) : text;
 }
 
-export function projectHistoryDownloads<T extends {message?: unknown; originSessionId?: unknown}>(
+export function projectHistoryDownloads<T extends {message?: unknown; previousToolMessage?: Message; originSessionId?: unknown}>(
     db: DatabaseSync, owner: Owner, rows: T[],
 ): T[] {
     const scopes = new Map<string, Matches>();
     return rows.map(row => {
         const message = row.message as Message;
-        if (message.role !== 'tool' || typeof message.content !== 'string' || !message.content.includes('{')) return row;
+        const previous = row.previousToolMessage;
+        if (message.role !== 'tool' || typeof message.content !== 'string' ||
+            (!message.content.includes('{') && !previous)) return row;
         const native = typeof row.originSessionId === 'string' ? row.originSessionId : owner.nativeSessionId;
         let matches = scopes.get(native);
         if (!matches) {
@@ -102,6 +104,12 @@ export function projectHistoryDownloads<T extends {message?: unknown; originSess
         }
         if (!matches.size) return row;
         const content = projectText(message.content, matches);
+        // Historical receipts were computed after this same suppression pass.
+        if (previous && typeof previous.content === 'string') {
+            const prior = projectText(previous.content, matches);
+            if (prior !== previous.content) return { ...row, message: { ...message, content },
+                previousToolMessage: { ...previous, content: prior } };
+        }
         return content === message.content ? row : { ...row, message: { ...message, content } };
     });
 }
