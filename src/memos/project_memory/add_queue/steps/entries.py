@@ -1,8 +1,7 @@
 """S4 writes all drafts, including unfiled entries with empty topic_ids.
 
-S3 stores either existing Topic assignments with generated metadata or an unfiled
-Episode in organize_result.topic_plan. S4 refreshes entries, recalls related entries
-across the Space and publishes each ready type to attached Topics. The final
+S3 stores Topic assignments or an unfiled Episode in organize_result.topic_plan.
+S4 publishes each overview independently of the concurrent entry merges. The final
 transaction writes the receipt. Only after S4 finishes can background Formation read a staged
 Episode. A job may therefore complete with an empty list of Topic ids.
 
@@ -77,7 +76,6 @@ class EntryStep(AddStep):
         with online(self.store, job, plan):
             changeset = prepare_entries(self.ctx, plan, self._prepare, job=job)
             carry_deferred(changeset, deferred)
-            job.topic_ids = list(changeset["linked_topic_ids"])
             return AddResult(target=AddStage.DONE, data={"changeset": changeset})
 
     def _prepare(self, plan: dict) -> dict:
