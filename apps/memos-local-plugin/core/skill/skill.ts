@@ -256,8 +256,14 @@ export async function runSkill(
       row.sourceWorldModelIds = [
         ...new Set([...row.sourceWorldModelIds, ...live.sourceWorldModelIds]),
       ];
+      // Anchors that appeared on the live row after the snapshot go first:
+      // `row.evidenceAnchors` is already capped, so appending them at the
+      // tail would let the slice drop exactly the concurrent writes. With no
+      // concurrent write this is a no-op and the packager order stands.
+      const snapshotAnchors = new Set(decision.existingSkill.evidenceAnchors);
+      const lateAnchors = live.evidenceAnchors.filter((a) => !snapshotAnchors.has(a));
       row.evidenceAnchors = [
-        ...new Set([...row.evidenceAnchors, ...live.evidenceAnchors]),
+        ...new Set([...lateAnchors, ...row.evidenceAnchors, ...live.evidenceAnchors]),
       ].slice(0, EVIDENCE_ANCHORS_CAP);
       // `upsert` replaces every column, and `buildSkillRow` does not carry
       // the share / edited markers, so take them from the live row instead

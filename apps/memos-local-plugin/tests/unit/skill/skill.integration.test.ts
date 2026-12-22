@@ -475,6 +475,57 @@ describe("skill/runSkill (integration)", () => {
     expect(new Set(after.evidenceAnchors).size).toBe(after.evidenceAnchors.length);
   });
 
+  it("keeps an anchor recorded during a rebuild when the anchor list is already at the cap", async () => {
+    const h = open();
+    const { policyId } = seedFullCandidate(h);
+    await runSkill({ trigger: "manual", policyId }, makeDeps(h).deps);
+    const before = h.repos.skills.list()[0]!;
+    type Anchor = (typeof before.evidenceAnchors)[number];
+    const fresh = before.evidenceAnchors;
+    expect(fresh.length).toBeGreaterThan(0);
+    expect(fresh.length).toBeLessThan(10);
+
+    // The snapshot the rebuild starts from already holds 10 anchors, none of
+    // them the traces the rebuild is about to mine again.
+    const old = Array.from({ length: 10 }, (_, i) => `tr_old_${i}` as Anchor);
+    h.repos.skills.upsert({ ...before, evidenceAnchors: old });
+
+    const current = h.repos.policies.getById(policyId)!;
+    h.repos.policies.upsert({
+      ...current,
+      procedure: `${current.procedure}\n4. verify service restart`,
+      updatedAt: (before.updatedAt + 1000) as typeof current.updatedAt,
+    });
+
+    // While the rebuild is suspended inside the crystallize call, another
+    // writer records one more anchor on the (still full) live row.
+    const run2 = makeDeps(h, {
+      llm: fakeLlm({
+        completeJson: {
+          "skill.crystallize": () => {
+            const live = h.repos.skills.getById(before.id)!;
+            h.repos.skills.upsert({
+              ...live,
+              evidenceAnchors: [...live.evidenceAnchors.slice(0, 9), "tr_late" as Anchor],
+            });
+            return makeDraft();
+          },
+        },
+      }),
+    });
+    const r = await runSkill({ trigger: "manual", policyId }, run2.deps);
+    expect(r.rebuilt).toBe(1);
+
+    const after = h.repos.skills.getById(before.id)!;
+    expect(after.evidenceAnchors).toHaveLength(10);
+    expect(after.evidenceAnchors).toContain("tr_late");
+    // The freshly mined evidence still wins over the older snapshot anchors.
+    for (const anchor of fresh) {
+      expect(after.evidenceAnchors).toContain(anchor);
+    }
+    expect(new Set(after.evidenceAnchors).size).toBe(after.evidenceAnchors.length);
+  });
+
   it("skips when LLM is disabled", async () => {
     const h = open();
     const { policyId } = seedFullCandidate(h);
