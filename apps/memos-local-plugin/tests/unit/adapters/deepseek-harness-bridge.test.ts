@@ -200,6 +200,62 @@ describe("DeepSeek Harness bridge", () => {
     });
   });
 
+  it.each([undefined, "medium"])(
+    "uses the captured step selection for recall after a model switch (effort %s)",
+    async (reasoningEffort) => {
+      const previous = { provider: "old", model: "old-model", reasoningEffort: "high" };
+      const active = { provider: "new", model: "new-model", ...(reasoningEffort && { reasoningEffort }) };
+      const routes = new DeepSeekHarnessLlmRouteContext();
+      const observed: unknown[] = [];
+      const bridge = createDeepSeekHarnessBridge({
+        core: makeCore({
+          searchMemory: async (query) => {
+            observed.push(routes.current());
+            return { query, hits: [], injectedContext: "test", tierLatencyMs: { tier1: 0, tier2: 0, tier3: 0 } };
+          },
+        }),
+        profileId: "web",
+        recallEnabled: true,
+        captureEnabled: true,
+        recallTimeoutMs: 3_000,
+        contextMaxChars: 6_000,
+        createRecallMessage: recallMessage,
+        runWithLlmRoute: (route, operation) => routes.run(route, operation),
+      });
+      const messages = [userMessage("use the new model")];
+      await bridge.beforeStep({
+        agent: {
+          id: session.id,
+          session: { ...session, requestHeader: () => ({ config: previous }) },
+          options: previous,
+        },
+        modelSelection: active,
+        messages,
+        turn: 2,
+        step: 1,
+        signal: new AbortController().signal,
+      }, async () => ({ kind: "enter", messages }));
+      expect(observed).toStrictEqual([{ ...active, sessionId: session.id }]);
+    },
+  );
+
+  it("preserves the downstream request-series boundary when appending recall", async () => {
+    const messages = [userMessage("start a new request series")];
+    const decision = { kind: "enter", messages, startsRequestSeries: true } as const;
+    const result = await makeBridge(makeCore()).beforeStep({
+      agent: { id: session.id, session },
+      messages,
+      turn: 1,
+      step: 1,
+      signal: new AbortController().signal,
+    }, async () => decision);
+    expect(result).toMatchObject({
+      startsRequestSeries: true,
+      messages: [messages[0], { source: { kind: "plugin:memos-local-memory" } }],
+    });
+    expect(messages).toHaveLength(1);
+  });
+
   it("runs recall and capture under the exact per-turn DSH model route", async () => {
     let currentRoute: unknown;
     const observed: unknown[] = [];

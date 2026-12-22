@@ -70,9 +70,15 @@ export interface DshAgentLike {
 
 export type DshPreStepDecisionLike =
   | { readonly kind: "reject" }
-  | { readonly kind: "enter"; readonly messages: DshUserMessageLike[] };
+  | {
+    readonly kind: "enter";
+    readonly messages: DshUserMessageLike[];
+    readonly startsRequestSeries?: true;
+  };
 
 export interface DshPreStepPayloadLike {
+  /** DSH 0.3 freezes this route before the new request is persisted. */
+  readonly modelSelection?: Omit<DeepSeekHarnessLlmRoute, "sessionId">;
   readonly agent: DshAgentLike;
   readonly messages: DshUserMessageLike[];
   readonly turn: number;
@@ -200,7 +206,10 @@ export class DeepSeekHarnessBridge {
 
     const session = payload.agent.session;
     const state = this.ensureTurn(session, payload.turn);
-    const preStepRoute = extractDeepSeekHarnessLlmRoute(payload.agent);
+    // Keep the selection atomic. An omitted effort uses the new model's default.
+    const preStepRoute = payload.modelSelection
+      ? { ...payload.modelSelection, sessionId: session.id }
+      : extractDeepSeekHarnessLlmRoute(payload.agent);
     if (preStepRoute) this.rememberLlmRoute(state, preStepRoute);
 
     // `next()` is the authoritative waterfall decision. A downstream policy
@@ -267,7 +276,7 @@ export class DeepSeekHarnessBridge {
       if (!context) return decision;
 
       return {
-        kind: "enter",
+        ...decision,
         // Match DSH's native context ordering: accepted user input is recorded
         // first, then source-labelled context. This keeps the conversation UI
         // chronological while preserving the context in the same model step.

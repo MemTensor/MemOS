@@ -10,8 +10,9 @@ modifying the DSH repository.
 > DeepSeek Harness is currently a developer preview. The development API stack
 > is pinned to `0.2.1-rc.3`. The compatibility matrix compiles, builds, and tests
 > this adapter against the published `0.1.0-rc.6`, `0.1.7-rc.2`, `0.2.0-rc.2`,
-> `0.2.1-rc.2`, and `0.2.1-rc.3` packages. These are API/contract checks, not a
-> substitute for validating each packaged Desktop/Web/CLI release.
+> `0.2.1-rc.2`, `0.2.1-rc.3`, `0.2.2-rc.1` through `0.2.2-rc.5`,
+> and `0.3.0-rc.1` through `0.3.0-rc.4` releases.
+> Validate the packaged Desktop/Web/CLI release as well as these API checks.
 
 ## How it works
 
@@ -116,14 +117,17 @@ the MemOS JSON-RPC bridge or a sidecar daemon.
 Prerequisites:
 
 - Node.js `>=22` in the actual host runtime, also satisfying the selected DSH
-  release's engine constraint. Desktop uses its bundled Node/Electron runtime.
+  release's engine constraint. DSH `0.3.0-rc.1` through `0.3.0-rc.4` require
+  `^24.22.3 || >=26.13.1` for the CLI. Desktop uses its bundled runtime.
 - A working DSH installation. The recommended one-command installer prepares
   an isolated `pnpm@11.7.0` for the install when pnpm is absent. Lower-level
   direct `dsh plugin` commands still require pnpm on `PATH`.
 - A provider, model, and API credential already configured and verified with a
   normal DSH prompt. Host delegation avoids configuring that credential again
   in MemOS; it does not make an unconfigured DSH model route usable.
-- `@memtensor/memos-local-plugin` version `2.0.16` or newer.
+- A plugin build whose DSH peer ranges include your host. For the three 0.3
+  candidates, use the source checkout below until a release includes this change.
+  The published `2.0.21` and `2.0.21-beta.1` packages are skipped on these hosts.
 
 For a published package, the recommended macOS/Linux path is the one-command
 installer. It delegates to DSH rather than copying files into the profile:
@@ -133,13 +137,11 @@ curl -fsSL https://raw.githubusercontent.com/MemTensor/MemOS/main/apps/memos-loc
   | bash -s -- --agent dsh --profile web --version 2.0.16
 ```
 
-The installer prepares an isolated `pnpm@11.7.0` when pnpm is absent, handles
-only the reviewed pnpm build-script set described below, retries the same
-registry or local-tarball spec, and verifies that DSH composed the bundle. The
-temporary pnpm is removed when the installer exits and does not change the
-user's global package-manager setup. It fails closed when the dependency graph
-introduces an unreviewed script. Restart the selected DSH profile after
-installation.
+The installer prepares a temporary `pnpm@11.7.0` when pnpm is absent, applies
+the reviewed build policy below and checks SQLite and ONNX CPU support.
+For CLI profiles it verifies the composed bundle. Only Electron can compose
+the Desktop profile, so the installer checks registration and the patch on
+disk. Restart the selected profile after installation.
 
 ### Install from a local checkout
 
@@ -173,6 +175,26 @@ cd /path/to/MemOS/apps/memos-local-plugin
 npm pack
 dsh plugin --profile web add /absolute/path/to/memtensor-memos-local-plugin-<version>.tgz
 ```
+
+For Desktop 0.3.0-rc.3 and rc.4, open the app once to initialize its profile
+and fully quit it. Use the CLI bundled with Desktop. The standalone npm CLI
+can report that the desktop profile is managed exclusively by Electron even
+when its version matches. A direct `dsh plugin add` on a fresh profile can
+also stop at pnpm's build-script review before DSH checks compatibility.
+
+On macOS, adjust the app path if needed and run the installer from the
+checkout that produced the tarball.
+
+```bash
+export PATH="/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin:$PATH"
+command -v dsh
+dsh --version
+bash install.sh --agent dsh --profile desktop --version "/absolute/path/to/memtensor-memos-local-plugin-<version>.tgz"
+```
+
+Restart Desktop and verify MemOS is enabled. An older tarball can carry
+the same package version with different peer ranges. Rebuild it from the
+compatible checkout if DSH reports an incompatible host.
 
 The lower-level registry form is:
 
@@ -622,6 +644,8 @@ For the compatibility matrix, run:
 npm run test:dsh-compat
 # Or select a specific published API stack:
 npm run test:dsh-compat -- 0.2.1-rc.3
+npm run test:dsh-compat -- 0.2.2-rc.5
+npm run test:dsh-compat -- 0.3.0-rc.1 0.3.0-rc.2 0.3.0-rc.3 0.3.0-rc.4
 ```
 
 The script needs npm registry access. It installs each real host peer graph in
@@ -638,14 +662,24 @@ The six optional DSH service peers intentionally declare separate prerelease
 lines:
 
 ```text
->=0.1.0-rc.6 <0.2.0 || >=0.1.7-rc.2 <0.1.8 || >=0.2.0-rc.2 <0.2.1 || >=0.2.1-rc.2 <0.2.2
+>=0.1.0-rc.6 <0.2.0 || >=0.1.7-rc.2 <0.1.8 || >=0.2.0-rc.2 <0.2.1 || >=0.2.1-rc.2 <0.2.2 || 0.2.2-rc.1 || 0.2.2-rc.2 || 0.2.2-rc.3 || 0.2.2-rc.4 || 0.2.2-rc.5 || 0.3.0-rc.1 || 0.3.0-rc.2 || 0.3.0-rc.3 || 0.3.0-rc.4
 ```
 
 npm semver only admits a prerelease when a comparator explicitly names its
 `major.minor.patch` tuple. Simply changing `<0.2.0` to `<0.3.0` would still
-exclude `0.2.1-rc.3`. Unvalidated `0.2.2` and `0.3.x` remain excluded.
+exclude `0.2.1-rc.3`. The matrix pins Cordis `4.1.0` for the five 0.2.2
+candidates and `4.2.1` for `0.3.0-rc.1` through `0.3.0-rc.4`. Each fixture uses
+its host's matching V3-to-V4 codec and checks the Cordis peer ranges.
+Other 0.3 previews and stable releases remain outside the declared range.
+Earlier fixtures retain their original host dependencies.
 The former `0.1.0-rc.5` API baseline is no longer advertised: its core packages
 are unavailable from npm, so it cannot be revalidated by this matrix.
+
+DSH `0.2.2-rc.5` evaluates startup compatibility with
+`includePrerelease: true`. Its loader also accepts `0.2.2-rc.5` under the
+older `>=0.2.1-rc.2 <0.2.2` comparator. npm's default peer evaluation still
+excludes that prerelease, so the explicit declaration above is needed for
+package-manager compatibility. Check both installation and runtime startup.
 
 There are two independent checks to distinguish:
 
@@ -662,6 +696,12 @@ you patched `dist/` by hand, reinstall the released package: a profile install
 can overwrite those patches. A successful `allow-version` exemption alone
 does not verify runtime compatibility. Until this change is released,
 installing npm `2.0.21` still leaves the startup version restriction in place.
+
+When the host reaches Hugging Face through `HTTPS_PROXY`, launch Node with
+`NODE_USE_ENV_PROXY=1` so its `fetch` uses that proxy. On a slow first model
+download, set `embedding.local.loadTimeoutMs` in the MemOS `config.yaml` to a
+larger value; this setting affects model loading, not the bounded foreground
+recall timeout.
 
 ## Known limitations
 
@@ -695,11 +735,11 @@ installing npm `2.0.21` still leaves the startup version restriction in place.
    provider-neutral forced JSON/schema option. MemOS validates prompt-guided
    JSON locally and treats truncation, tool calls, empty text, or malformed
    output as failures.
-5. **Pre-request route edge.** Each per-turn recall runs before DSH finalizes
-   that turn's `agent/request`. It therefore uses the latest persisted request
-   route when present, otherwise public agent defaults, and fails open when no
-   route exists. Turn-end capture refreshes from the now-persisted current
-   route.
+5. **Model switches.** Recall uses the step's `modelSelection` on DSH 0.3,
+   including the selected model's default effort when no effort is specified.
+   Older hosts without a step selection fall back to the last persisted request
+   and then agent defaults. Turn-end capture refreshes from the persisted
+   request. Appending recall preserves the host's `startsRequestSeries` flag.
 6. **Direct-user turns only.** Every accepted, non-empty query whose source kind
    is `user` triggers one automatic recall, including greetings. Re-entry in the
    same logical turn is de-duplicated; plugin and tool messages cannot trigger
