@@ -16,6 +16,7 @@ from memos.project_memory.add_commit import EpisodeFenceError
 from memos.project_memory.add_index import ranked_topics, summary_key
 from memos.project_memory.add_merge import VersionConflictError, attach_metadata
 from memos.project_memory.add_store import json_value
+from memos.project_memory.entry_routing import entry_candidates
 
 from .common import AddResult, AddStep, RetryLaterError
 
@@ -26,7 +27,7 @@ def commit_key(job: AddJob) -> str:
 
 
 class TopicStep(AddStep):
-    """Persist assignment and overview; only S4 writes entries."""
+    """Persist assignments for S4."""
 
     stage = AddStage.ORGANIZE_TOPICS
 
@@ -68,7 +69,7 @@ class TopicStep(AddStep):
         cleared = current_space.get("clear_time")
         if cleared is not None and cleared >= episode["accept_time"]:
             return AddResult(target=AddStage.DONE)
-        if plan["assignments"]:
+        if entry_candidates(plan["assignments"]):
             plan = attach_metadata(self.ctx.hub, plan)
         result = AddResult(target=AddStage.ORGANIZE_ENTRIES, data={"plan": plan})
         if computed:
