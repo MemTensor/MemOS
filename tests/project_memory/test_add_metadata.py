@@ -442,3 +442,15 @@ def test_long_invalid_output_gets_both_corrections_without_reusing_invalid_facts
     assert "1000 characters" in retry["validation_error"]
     assert "previous_output" not in retry
     assert warning is None and result["topic_description"] == "发布受阻。"
+
+
+def test_description_example_drops_former_methods_and_expired_plans_without_leaking_placeholders():
+    status = "The pilot is ready."
+    plan = "Pat will check access."
+    writer = Writer(
+        {"summary": "Improve exports", "description": status + "\n\n<plan_prefix>" + plan}
+    )
+    out, warning = _meta(writer, episodes=_episodes(status + plan), limits=LengthSettings())
+    assert out["topic_description"] == status + "\n\n后续计划：" + plan and warning is None
+    assert "including the fact of its cancellation" in writer.prompts[0]
+    assert 'Description: "B is ready in the pilot only."' in writer.prompts[0]

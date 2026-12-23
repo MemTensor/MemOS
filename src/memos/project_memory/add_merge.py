@@ -156,10 +156,15 @@ say nothing about implementation. A proposal is not a decision. An explicit revo
 by a new choice does not prove deployment. Partial success does not prove completion. Correct
 overstatements in old text. Omit past development and testing once released.
 
-Final edit: State only what holds NOW. Instead of "A was replaced by B", write "B is in use".
-Instead of "Friday was cancelled because approval is pending", write "Blocked on approval".
-Delete rejected suggestions entirely. Never report their rejection. Never repeat the summary.
-Stop as soon as the reader knows the status and any explicit next action.
+Final edit: Read each clause on its own. Remove any clause that names a former method,
+a discarded option or an expired plan, including the fact of its cancellation. Lead with
+the surviving approach directly. State a blocker once. Do not mention a replaced value
+even to contrast it with the current one. Never repeat the summary.
+
+Source: "Stopped using A and switched to B. Pilot is ready. Full release was cancelled."
+Description: "B is ready in the pilot only."
+Source: "A proposal to extend the pilot was rejected. The report was reviewed."
+Description: "The report was reviewed."
 """
 )
 
@@ -624,7 +629,7 @@ _PROGRESS = re.compile(
     r"已(?:经)?(?:完成|上线|发布|部署|暂停|通过|合并|回滚)|正在(?:开发|联调|排查)|目前处于|下一步"
 )
 _DETAIL = re.compile(r"(?:错误码|每批|重试上限|阈值)\s*[:：为]?\s*\d|(?:^|\s)/[\w.-]+/")
-_PLAN_MARKER = re.compile(r"后续计划\s*[:：]")
+_PLAN_MARKER = re.compile(r"后续计划\s*[:：]|<plan_prefix>")
 
 
 def _normalize_description(value: str) -> str:
