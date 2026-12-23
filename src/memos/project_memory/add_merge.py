@@ -78,6 +78,8 @@ def unfiled_topic_snapshot(space_id: str) -> dict:
     }
 
 
+_PLAN_PREFIX = "后续计划："
+
 _METADATA = (
     """[system]
 Update the Topic overview after one or more Episodes have been assigned. Readers use summary
@@ -135,12 +137,12 @@ comes next. Use plain prose in this order, without bullets or headings except th
    first: delivered results, work underway, paused work and unresolved blockers. Preserve scope
    and limits such as "only in staging". If only requirements are confirmed, say so.
 3. Next steps: Only for an explicit, still-active plan, add a separate final paragraph after
-   a blank line. Start it with the exact literal "后续计划：" even in other languages. Write
+   a blank line. Copy the exact value of plan_prefix first, even in other languages. Write
    the plan in the user's language, including owner and timing when stated. Otherwise
    omit the entire paragraph. Replace changed plans and drop completed or cancelled ones.
 
-Example with an active plan (JSON string):
-"Exports use streaming CSV. Production is blocked on access. Staging passed.\\n\\n后续计划：Pat will request access on Monday."
+Example with an active plan (replace <plan_prefix> with the supplied literal):
+"Exports use streaming CSV. Production is blocked on access. Staging passed.\\n\\n<plan_prefix>Pat will request access on Monday."
 Example without a plan: "Switched from batch to streaming. A cache was proposed and rejected.
 The pilot is live. The planned expansion was cancelled." becomes "Streaming is live in the pilot only."
 
@@ -148,7 +150,7 @@ Use current API names, parameters, filenames, PR numbers or models only when ess
 understand progress. Skip goals, rationale, decision and experience recaps, rejected options,
 obsolete values, workarounds, investigations, trials, discussions, test IDs and individual
 verification counts or results. Remove process details first. Avoid chronological transitions
-such as "近期", "本次", "最新迭代" and "此外".
+such as "recently", "this time", "latest iteration" and "in addition" in any language.
 Distinguish actions from outcomes. “Reviewed” does not imply “approved”. Confirmed requirements
 say nothing about implementation. A proposal is not a decision. An explicit revocation followed
 by a new choice does not prove deployment. Partial success does not prove completion. Correct
@@ -541,6 +543,7 @@ def _metadata_inputs(
         add_summary(ordered[0])
     inputs: dict[str, Any] = {
         "name": topic["topic_name"],
+        "plan_prefix": _PLAN_PREFIX,
         "previous_summary": take(topic.get("topic_summary")),
         "previous_description": take(topic.get("topic_description")),
     }
@@ -629,7 +632,7 @@ def _normalize_description(value: str) -> str:
     parts = _PLAN_MARKER.split(value.strip(), maxsplit=1)
     if len(parts) == 1:
         return parts[0]
-    return parts[0].rstrip() + "\n\n后续计划：" + parts[1].lstrip()
+    return parts[0].rstrip() + "\n\n" + _PLAN_PREFIX + parts[1].lstrip()
 
 
 def _field_error(value: str, *, summary: bool) -> str | None:
