@@ -131,7 +131,9 @@ class EpisodeAddRuntime:
         self.now = clock or (lambda: datetime.now(timezone.utc))
         self.embedder = self._metered(embedder, embedding_model_id) if embedder else None
         self.embedding_model_id = embedding_model_id
-        self.acceptance = AddAcceptance(store, clock=self.now, db=db)
+        # Acceptance reads the database clock after locking the Spaces, so its
+        # timestamps are ordered with clears even when the worker clock drifts.
+        self.acceptance = AddAcceptance(store, db=db)
         # Row vectors and turn vectors: written right after acceptance; the timer retries
         # what is still pending.
         self.vectors = SourceVectors(store, db, self.embedder, hub=hub)
