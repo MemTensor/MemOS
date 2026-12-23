@@ -293,7 +293,7 @@ def test_attached_and_staged_workers_preserve_ids(setup):
             )
         )["task_id"]
         queue._drain(runtime)
-        assert runtime.status(task, user)["status"] == "completed"
+        assert runtime.status(task, user)["status"] == "running"
 
     add("alice", "We set the connection pool size to 8.")
     with store.transaction(readonly=True) as cur:
@@ -721,7 +721,7 @@ def test_formation_files_retained_descendants_and_preserves_detail(setup, monkey
             )
         )["task_id"]
         queue._drain(runtime)
-        assert runtime.status(task, user)["status"] == "completed"
+        assert runtime.status(task, user)["status"] == "running"
     assert runtime.form_due_spaces()
     with store.transaction(readonly=True) as cur:
         cur.execute("SELECT id,content,topic_ids FROM project_entries WHERE entry_type='decision'")

@@ -445,6 +445,12 @@ def _write_topics(
             and edit["topic"]["id"] not in changeset.get("recalled_topic_ids", []),
         )
     changeset["blocked_topics"] = sorted(blocked)
+    # Blocking a new overview cannot undo an earlier publication. Keep the
+    # actual visibility separate from the work still owed by this transaction.
+    if pending := changeset.get("pending_overviews"):
+        changeset["published_before_overview"] = [
+            tid for tid in pending if committed.get(tid, {}).get("committed_at")
+        ]
     created = (changeset.get("attachment") or {}).get("created_topic_ids")
     return (
         ids,
@@ -760,6 +766,11 @@ def _write_staged_updates(
             "attempts": update["attempts"],
             "moved_to": target,
         }
+        # Detached plans and their retry budget live on just one batch member.
+        # Let the others find it by primary key while their receipts are pending.
+        attachment = changes.get("attachment")
+        if target and attachment and not skip and attachment["owner"] != episode["id"]:
+            staged["formation_owner"] = attachment["owner"]
         previous = (episode.get("organize_result") or {}).get("staged") or {}
         if update["attempts"] > int(previous.get("attempts") or 0):
             staged["last_attempt_at"] = now.isoformat()
@@ -1040,6 +1051,7 @@ def commit_formation(store: PostgresAddStore, changeset: dict) -> dict:
             # stale rows before any temporary cards or receipts are removed.
             if failures or changeset.get("pending_overviews"):
                 blocked = set(changeset["blocked_topics"])
+                hidden = blocked.difference(changeset.get("published_before_overview", ()))
                 destinations = {}
                 for edit in changeset["topics"]:
                     tid = edit["topic"]["id"]
@@ -1047,9 +1059,16 @@ def commit_formation(store: PostgresAddStore, changeset: dict) -> dict:
                         for eid in edit["episode_ids"]:
                             destinations.setdefault(eid, set()).add(tid)
                 for eid, topics in destinations.items():
-                    if visible := sorted(topics - blocked):
+                    if visible := sorted(topics - hidden):
                         cursor.execute(sql.RECEIPT_MOVED, (visible, now, [eid]))
-                        if not topics.intersection(blocked):
+                        # A Topic ID is not a final receipt. Preserve retries and
+                        # temporary entries until every assignment has succeeded.
+                        partial = bool(topics & blocked)
+                        cursor.execute(
+                            sql.MERGE_ORGANIZE_RESULT,
+                            (json_value({"formation_partial": partial}), eid),
+                        )
+                        if not partial:
                             _drop_unfiled_entries(cursor, [eid])
                 return _partial(
                     cursor,
@@ -1061,6 +1080,12 @@ def commit_formation(store: PostgresAddStore, changeset: dict) -> dict:
                     now,
                 )
             _receipt_moved(cursor, changeset, ids, now, skip=None)
+            for eid, row in scoped.items():
+                if row["organize_result"].get("formation_partial"):
+                    cursor.execute(
+                        sql.MERGE_ORGANIZE_RESULT,
+                        (json_value({"formation_partial": False}), eid),
+                    )
         else:
             _write_staged_updates(cursor, changeset, scoped, ids, now)
             _advance_formation(cursor, space, now)
