@@ -35,7 +35,7 @@ from memos.project_memory.judge import ModelError
 from .common import (
     AddResult,
     AddStep,
-    RetryLaterError,
+    RetryLater,
     last_attempt,
     organize_result,
     plan_episodes,
@@ -67,10 +67,12 @@ class ExtractStep(AddStep):
         if pending:
             # Extraction reads the parsed text: re-deliver in ~30s until the Episode's
             # attachments are done or failed, without consuming an attempt of this stage.
-            raise RetryLaterError(
-                ATTACHMENT_RETRY_SECONDS,
-                count_attempt=False,
-                reason="ATTACHMENTS_PENDING",
+            return AddResult(
+                target=self.stage,
+                retry=RetryLater(
+                    ATTACHMENT_RETRY_SECONDS,
+                    reason="ATTACHMENTS_PENDING",
+                ),
             )
         episode = self.store.load_episode(job.episode_id)
         if episode is None:

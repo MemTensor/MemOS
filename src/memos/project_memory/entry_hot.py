@@ -7,7 +7,7 @@ from typing import Any
 from memos.project_dbs import sql
 from memos.project_dbs.exceptions import LeaseLostError
 
-from .add_merge import VersionConflictError
+from .add_merge import StaleSnapshot
 from .add_store import json_value, read_space
 from .entry_budget import MAX_SECONDS
 
@@ -108,7 +108,7 @@ def acquire(
         hot = ours["hot"]
         until = hot.setdefault("until", now + MAX_SECONDS)
         if until <= now:
-            raise VersionConflictError("Entry coordination timed out")
+            raise StaleSnapshot("Entry coordination timed out")
         before = True
         blocked = set()
         for row in waiters:

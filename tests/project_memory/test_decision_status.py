@@ -8,7 +8,7 @@ import pytest
 
 from memos.project_memory.add_commit import commit_changeset
 from memos.project_memory.add_index import index_changeset
-from memos.project_memory.add_merge import VersionConflictError, prepare_merge
+from memos.project_memory.add_merge import StaleSnapshot, prepare_merge
 from memos.project_memory.decision_status import judge_batch
 from memos.project_memory.judge import Answer, ModelError
 from memos.project_memory.retrieval import ProjectRetrieval
@@ -187,7 +187,7 @@ def test_concurrent_snapshot_must_retry(setup):
         for e_num, e in enumerate(("a", "b"), 1)
     ]
     commit(store, a)
-    with pytest.raises(VersionConflictError):
+    with pytest.raises(StaleSnapshot):
         commit(store, b)
 
 
@@ -1044,7 +1044,7 @@ def test_updates_inherit_only_the_cited_sources_and_keep_latest_first(setup, mon
         assert row["content"] == text
         if i == 2:
             row["content"] = "tampered"
-            with pytest.raises(VersionConflictError):
+            with pytest.raises(StaleSnapshot):
                 commit(store, changes)
             row["content"] = text
         commit(store, changes)
@@ -1128,7 +1128,7 @@ def test_inheritance_keeps_direct_evidence_once_and_excludes_old_confirmations()
     assert pending["b"]["extra"]["sources"] == [*current, older[-1]]
     assert len(current) == 2 and older[0]["type"] == "primary"
     changes["a"]["target_id"] = "other"
-    with pytest.raises(VersionConflictError):
+    with pytest.raises(StaleSnapshot):
         attach_sources(None, "space", pending, changes, set())
 
 

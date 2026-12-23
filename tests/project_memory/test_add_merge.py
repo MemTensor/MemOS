@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from memos.project_memory.add_merge import (
-    VersionConflictError,
+    StaleSnapshot,
     prepare_merge,
     rebase_append_only,
     unfiled_topic_id,
@@ -196,7 +196,7 @@ def test_append_rebase_keeps_overview_only_if_its_baseline_matches():
     rebased = rebase_append_only(change, [concurrent])
     assert rebased["topics"][0]["topic"]["topic_description"] == "联调通过。"
     concurrent["topic_description"] = "已发布。"
-    with pytest.raises(VersionConflictError, match="overview"):
+    with pytest.raises(StaleSnapshot, match="overview"):
         rebase_append_only(change, [concurrent])
 
 

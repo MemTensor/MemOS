@@ -12,9 +12,7 @@ into the `run` / `save` contract of `BaseStep`:
   lost its source witness) ends the job at once: stage FAILED (6) with the error, instead of
   three identical failures. In save the business writes are rolled back to the savepoint
   first;
-- `RetryLaterError` from work or write releases the lease instead of failing: the job is not
-  claimable before next_retry_time, and it counts as an attempt only when the step says so
-  (S3 lost its classification to a concurrent Formation: discard and re-claim, no attempt).
+- A RetryLater result releases the lease without consuming a write attempt.
 """
 
 from __future__ import annotations
@@ -57,14 +55,12 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
-class RetryLaterError(Exception):
-    """Release the claimed job and re-deliver it after `delay` (add_jobs.next_retry_time)."""
+@dataclass(frozen=True)
+class RetryLater:
+    """A scheduling decision. No business writes have been attempted."""
 
-    def __init__(self, delay: timedelta, *, count_attempt: bool = True, reason: str = "") -> None:
-        super().__init__(reason or "retry later")
-        self.delay = delay
-        self.count_attempt = count_attempt
-        self.reason = reason
+    delay: timedelta
+    reason: str
 
 
 @dataclass(frozen=True)
@@ -95,6 +91,7 @@ class AddResult(StepResult):
 
     data: dict[str, Any] = field(default_factory=dict)
     error: dict[str, Any] | None = None
+    retry: RetryLater | None = None
     run_ms: int = 0
     usage: list[dict[str, Any]] = field(default_factory=list)
 
