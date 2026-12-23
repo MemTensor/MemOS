@@ -82,12 +82,17 @@ def reconcile_formation_plans(cur: Any, space_id: str) -> list[dict]:
     return pending
 
 
+def pending_formation_spaces(store: PostgresAddStore) -> list[str]:
+    """Discover work without reconciling plans outside the Formation session."""
+    with store.transaction(readonly=True) as cur:
+        cur.execute(sql.FORMATION_SPACES)
+        return [row["space_id"] for row in cur.fetchall()]
+
+
 def pending_formation_plans(store: PostgresAddStore, space_id: str | None = None) -> list[dict]:
     """Discover detached work, including invalidated targets deleted by other storage clients."""
     if space_id is None:
-        with store.transaction(readonly=True) as cur:
-            cur.execute(sql.FORMATION_SPACES)
-            spaces = [row["space_id"] for row in cur.fetchall()]
+        spaces = pending_formation_spaces(store)
         return [plan for space in spaces for plan in pending_formation_plans(store, space)]
     with store.transaction() as cur:
         cur.execute(sql.HAS_FORMATION_PLAN, (space_id, space_id))
