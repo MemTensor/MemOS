@@ -138,7 +138,7 @@ def test_an_unassigned_episode_is_staged(add_store, project_db, space):
     assert episode["result"]["outcome"] == "staged"
     assert [row["id"] for row in add_store.read_staged("s")] == [episode_id]
     assert not add_store.read_topics("s")
-    assert acceptance.status("t1", "member")["status"] == "completed"
+    assert acceptance.status("t1", "member")["status"] == "running"
 
 
 def test_s3_does_not_wait_for_prior_entries_or_form_pending_episodes(add_store, project_db, space):
