@@ -2405,6 +2405,13 @@ def relink_episodes(schema: str) -> str:
 LOCK_ENTRY_DEPENDENCIES = """SELECT id, space_id, entry_type, topic_ids, status, version
 FROM project_entries WHERE id=ANY(%s::text[]) ORDER BY id FOR UPDATE"""
 
+SAVE_ENTRY_REPAIR = """UPDATE add_jobs SET drafts=%s, organize_result=organize_result || %s::jsonb
+WHERE episode_id=%s AND stage=4 AND lease_token=%s AND lease_until > clock_timestamp()"""
+
+REASSIGN_ENTRY_JOB = """UPDATE add_jobs SET stage=3,
+organize_result=organize_result - 'retry' - 's4_hot' - 's4_checkpoint' - 'entries_failed'
+WHERE episode_id=%s AND stage=5"""
+
 SAVE_ENTRY_CHECKPOINT = """UPDATE add_jobs SET organize_result = organize_result || %s::jsonb
 WHERE episode_id=%s AND stage=4 AND lease_token=%s AND lease_until > clock_timestamp()"""
 

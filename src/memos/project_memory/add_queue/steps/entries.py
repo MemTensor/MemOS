@@ -21,9 +21,12 @@ from datetime import timedelta
 from typing import Any
 
 from memos.project_dbs import sql
-from memos.project_dbs.item import AddJob, AddStage
+from memos.project_dbs.exceptions import LeaseLostError
+from memos.project_dbs.item import AddJob, AddStage, JsonPart
 from memos.project_memory.add_attachment import refresh_topic_plan
 from memos.project_memory.add_commit import EpisodeFenceError, commit_changeset
+from memos.project_memory.add_extraction import jsonable
+from memos.project_memory.add_identity import MessageIndex
 from memos.project_memory.add_index import index_changeset
 from memos.project_memory.add_merge import attach_metadata, prepare_merge
 from memos.project_memory.add_store import json_value
@@ -32,12 +35,22 @@ from memos.project_memory.entry_hot import acquire, carry_deferred, counts, regi
 from memos.project_memory.entry_progress import _failed_drafts
 from memos.project_memory.entry_progress import _mark_committed as _mark_committed
 from memos.project_memory.entry_publish import prepare_entries
+from memos.project_memory.extract.repair import repair_draft
+from memos.project_memory.extract.timeline_checks import language_samples
 
-from .common import AddResult, AddStep, RetryLater, organize_result, stage_error
+from .common import (
+    AddResult,
+    AddStep,
+    RetryLater,
+    organize_result,
+    plan_episodes,
+    set_organize_result,
+    stage_error,
+)
 from .topics import commit_key
 
 
-# Persist the count across S2 repairs. The third failure is terminal.
+SKIP_REPAIR = {"version_conflict", "entry_not_in_topic", "model_call_failed"}
 MAX_ENTRY_RETRIES = 3
 
 
@@ -75,10 +88,139 @@ class EntryStep(AddStep):
                     reason="VERSION_CONFLICT",
                 ),
             )
+        data = organize_result(job)
+        retry = data.get("retry") or {}
+        if retry.get("status") != "repaired" and any(
+            item.get("reason") not in SKIP_REPAIR for item in retry.get("drafts", ())
+        ):
+            repaired = self._repair(job, data)
+            if repaired.error:
+                return repaired
+            if repaired.target == AddStage.ORGANIZE_TOPICS:
+                return AddResult(target=AddStage.DONE, data={"reattach": True})
+            # Independent publications read their own committed copy of the plan.
+            # Persist repairs before starting them, fenced by the current claim.
+            with self.store.transaction() as cur:
+                cur.execute(sql.lock_add_job(), (job.episode_id,))
+                cur.execute(
+                    sql.SAVE_ENTRY_REPAIR,
+                    (
+                        json_value([d.model_dump(mode="json") for d in job.drafts]),
+                        json_value({k: data[k] for k in ("topic_plan", "retry")}),
+                        job.episode_id,
+                        job.lease_token,
+                    ),
+                )
+                if not cur.rowcount:
+                    raise LeaseLostError("S4 repair lost ownership")
+            plan = data["topic_plan"]
+            for group in deferred:
+                for ep in plan_episodes(plan):
+                    for draft in ep["drafts"]:
+                        if draft["draft_id"] in group["drafts"]:
+                            draft["committed"] = True
         with online(self.store, job, plan):
             changeset = prepare_entries(self.ctx, plan, self._prepare, job=job)
             carry_deferred(changeset, deferred)
             return AddResult(target=AddStage.DONE, data={"changeset": changeset})
+
+    def _repair(self, job: AddJob, data: dict[str, Any]) -> AddResult:
+        """Fix the drafts S4 reported as failed and keep the rest marked committed.
+
+        The plan carries every draft S4 merges; a repaired draft replaces its stored copy (in
+        whatever Episode it belongs to), and the other drafts of the plan are marked committed
+        so the next S4 does not merge them a second time."""
+        retry = data["retry"]
+        reasons = {
+            item["draft_id"]: item.get("reason") or ""
+            for item in retry.get("drafts") or []
+            if isinstance(item, dict) and item.get("draft_id")
+        }
+        plan = data.get("topic_plan") or {}
+        repaired: dict[str, dict] = {}
+        for episode in plan_episodes(plan):
+            samples = None
+            for draft in episode.get("drafts") or []:
+                draft_id = draft.get("draft_id")
+                if draft_id in reasons and draft_id not in repaired:
+                    reason = reasons[draft_id]
+                    if reason in SKIP_REPAIR:
+                        repaired[draft_id] = draft
+                        continue
+                    sample = episode.get("user_language_sample") or ""
+                    if draft.get("kind") == "timeline" and draft.get("source_refs"):
+                        # An earlier Turn may have a different request from the last one.
+                        if samples is None:
+                            source = self.store.load_episode(episode["id"])
+                            index = MessageIndex(source["messages"] if source else [])
+                            by_alias = language_samples(index.current)
+                            samples = {}
+                            for mid, rows in index.by_id.items():
+                                for row in rows:
+                                    sample_text = by_alias.get(row["message_id"], "")
+                                    samples[mid, row.get("message_seq")] = sample_text
+                                    if len(rows) == 1:
+                                        samples[mid, None] = sample_text
+                        ref = draft["source_refs"][0]
+                        seq = ref.get("message_seq", draft.get("message_seq"))
+                        sample = samples.get((ref["message_id"], seq), "")
+                    repaired[draft_id] = repair_draft(
+                        self.ctx.hub, draft, reason, user_language_sample=sample
+                    )
+        if not reasons or repaired.keys() != reasons.keys():
+            return AddResult(
+                target=AddStage.DONE, error=stage_error(job, "PREPARE_FAILED", "项目记忆整理失败")
+            )
+        for episode in plan_episodes(plan):
+            drafts = []
+            for draft in episode.get("drafts") or []:
+                draft_id = draft.get("draft_id")
+                if draft_id in repaired and not draft.get("committed"):
+                    draft = {**repaired[draft_id], "committed": False}
+                else:
+                    draft["committed"] = True
+                drafts.append(draft)
+            episode["drafts"] = drafts
+        data["topic_plan"] = plan
+        target = AddStage.ORGANIZE_ENTRIES
+        if attachment := plan.get("attachment"):
+            stored = self.store.load_episode(job.episode_id)
+            if (
+                not stored
+                or stored["space_id"] != job.space_id
+                or attachment["owner"] != job.episode_id
+            ):
+                raise EpisodeFenceError("Invalid assignment owner")
+            expected = {
+                a["topic"]["id"]
+                for a in plan["assignments"]
+                if any(ep["id"] == job.episode_id for ep in a["episodes"])
+            }
+            if expected - set(stored["topic_ids"]):
+                # Only a completely unbound carrier can be safely assigned again.
+                if stored["topic_ids"] or plan.get("formation"):
+                    raise EpisodeFenceError("Partially detached assignment")
+                data.pop("topic_plan")
+                job.topic_ids = []
+                target = AddStage.ORGANIZE_TOPICS
+        current = [part.model_dump(mode="json") for part in job.drafts]
+        job.drafts = [
+            JsonPart.model_validate(
+                repaired.get(
+                    part.get("draft_id"),
+                    {**part, "committed": True} if target == AddStage.ORGANIZE_TOPICS else part,
+                )
+            )
+            for part in current
+        ]
+        data["retry"] = {
+            **retry,
+            "status": "repaired",
+            "at": self.ctx.clock().isoformat(),
+            "repaired": sorted(repaired),
+        }
+        set_organize_result(job, jsonable(data))
+        return AddResult(target=target)
 
     def _prepare(self, plan: dict) -> dict:
         plan = refresh_topic_plan(self.store, plan, embedder=self.ctx.embedder)
@@ -97,6 +239,11 @@ class EntryStep(AddStep):
         return changeset
 
     def write(self, cur: Any, tx: Any, job: AddJob, result: AddResult) -> None:
+        if result.data.get("reattach"):
+            # Only a fully detached carrier needs fresh assignment. Its S2 output survives.
+            cur.execute(sql.REASSIGN_ENTRY_JOB, (job.episode_id,))
+            result.target = AddStage.ORGANIZE_TOPICS
+            return
         receipt = commit_changeset(
             cur, job.episode_id, result.data["changeset"], key=commit_key(job)
         )
@@ -137,11 +284,6 @@ class EntryStep(AddStep):
             {k for f in failures for k in f.get("required", [])},
         )
         target = AddStage.ORGANIZE_ENTRIES
-        if any(
-            d["reason"] not in {"version_conflict", "entry_not_in_topic", "model_call_failed"}
-            for d in drafts
-        ):
-            target = AddStage.EXTRACT
         result.data["retry_reason"] = reason
         retry = {
             "reason": reason,
