@@ -434,11 +434,13 @@ class EpisodeAddRuntime:
             return _formation_result(results)
 
         def prepare():
+            candidates, titles = self.store.read_candidate_snapshot(staged, recall_candidates)
             return organize_staged(
                 self.hub,
                 staged,
                 space,
-                candidates=self.store.read_candidates(staged, recall_candidates),
+                candidates=candidates,
+                existing_titles=titles,
                 now=now,
                 count_attempt=not force,
             )

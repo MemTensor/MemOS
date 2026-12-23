@@ -273,8 +273,12 @@ def test_invalid_formation_reply_preserves_the_staging_plan(reply):
 
 
 def test_rejected_cluster_does_not_discard_other_assignments_or_trigger_another_call():
-    reply = formation_reply(["new"])
-    reply["clusters"].append({"episode_ids": ["old"], "independently_deliverable": False})
+    reply = {
+        "clusters": [
+            {"episode_ids": ["new"], "topic_id": "existing", "same_deliverable": True},
+            {"episode_ids": ["old"], "topic_id": "existing", "same_deliverable": False},
+        ]
+    }
     writer = Writer([reply])
     writer.judge = lambda *args: pytest.fail("Formation must not use a judge")
     plan = organize_staged(
@@ -286,7 +290,9 @@ def test_rejected_cluster_does_not_discard_other_assignments_or_trigger_another_
     )
     assert [scope for scope, _ in writer.calls] == ["episode.formation"]
     assert len(plan["assignments"]) == 1
-    assert plan["formation"]["rejected"] == [{"episode_ids": ["old"], "reason": "not_independent"}]
+    assert plan["formation"]["rejected"] == [
+        {"episode_ids": ["old"], "reason": "not_same_deliverable"}
+    ]
     assert [u["status"] for u in plan["staged_updates"]] == ["moved", "active"]
 
 
@@ -823,7 +829,7 @@ def _rejected_formation(reason):
         reply["clusters"][0]["independently_deliverable"] = False
     elif reason == "invalid_name":
         reply["clusters"][0]["name"] = "2026-11 cache"
-    writer = Writer([reply])
+    writer = Writer([_unmatched("new", "old"), reply])
     plan = _formation_plan(writer, new, [old], all_topics=[existing])
     return writer, plan
 
@@ -832,7 +838,7 @@ def _rejected_formation(reason):
 def test_rejected_formation_records_reason_without_reassigning(reason):
     writer, plan = _rejected_formation(reason)
     assert plan["formation"]["rejected"] == [{"episode_ids": ["new", "old"], "reason": reason}]
-    assert [scope for scope, _ in writer.calls] == ["episode.formation"]
+    assert [row["phase"] for _, row in writer.calls] == ["match", "create"]
     assert plan["assignments"] == []
     assert plan["staged_updates"][0]["reason"] == f"FORMATION_{reason.upper()}"
 
@@ -1123,9 +1129,11 @@ def test_one_formation_groups_shared_release_rule_and_handles_existing_and_stage
     ]
     reply = formation_reply([ep["id"] for ep in releases], "发布代号规范")
     reply["clusters"][0]["deliverable"] = "Northwind RELEASE_CODENAME"
-    reply["clusters"].append({"episode_ids": ["cache"], "topic_id": "t", "same_deliverable": True})
-    reply["remain_staged"] = [{"episode_id": "wait", "reason": "insufficient_evidence"}]
-    writer = Writer([reply])
+    reply["clusters"][0]["confidence"] = 0.96
+    match = _unmatched(*(ep["id"] for ep in releases))
+    match["clusters"].append({"episode_ids": ["cache"], "topic_id": "t", "same_deliverable": True})
+    match["remain_staged"].append({"episode_id": "wait", "reason": "insufficient_evidence"})
+    writer = Writer([match, reply])
     plan = organize_staged(
         writer,
         [*releases, episode("cache"), episode("wait")],
@@ -1133,8 +1141,8 @@ def test_one_formation_groups_shared_release_rule_and_handles_existing_and_stage
         [topic("t", "project")],
         now=NOW,
     )
-    assert len(writer.calls) == 1
-    assert "same decision" in writer.prompts[0] and "different locations" in writer.prompts[0]
+    assert [row["phase"] for _, row in writer.calls] == ["match", "create"]
+    assert "same decision" in writer.prompts[1] and "different locations" in writer.prompts[1]
     assert "remain_staged" in writer.prompts[0]
     assert {a["topic"]["topic_name"]: len(a["episodes"]) for a in plan["assignments"]} == {
         "发布代号规范": 10,
@@ -1159,3 +1167,66 @@ def test_evidence_budget_is_stable_and_covers_distinct_work():
     for order in permutations(drafts):
         assert _evidence({"drafts": order}) == expected
     assert _evidence({"drafts": [drafts[0]] * 5}) == [drafts[0]]
+
+
+def _unmatched(*ids):
+    return {
+        "clusters": [],
+        "remain_staged": [{"episode_id": eid, "reason": "no_match"} for eid in ids],
+    }
+
+
+def test_formation_reuses_before_proposing_only_unmatched_work():
+    match = _unmatched("new")
+    match["clusters"] = [{"episode_ids": ["old"], "topic_id": "t", "same_deliverable": True}]
+    match["remain_staged"].append({"episode_id": "wait", "reason": "ambiguous"})
+    proposal = formation_reply(["new"], "Cache deployment report")
+    proposal["clusters"][0]["confidence"] = 0.90
+    writer = Writer([match, proposal])
+    plan = _formation_plan(
+        writer, episode("old"), [episode("new"), episode("wait")], [topic("t", "project")]
+    )
+    assert [row["phase"] for _, row in writer.calls] == ["match", "create"]
+    creation = writer.calls[1][1]
+    assert [row["id"] for row in creation["episodes"]] == ["new"]
+    assert creation["links"] == []
+    assert creation["existing_topics"][0]["episode_ids"] == ["new"]
+    assert [a["topic"]["topic_name"] for a in plan["assignments"]] == [
+        "Cache rollout",
+        "Cache deployment report",
+    ]
+    assert plan["staged_updates"][-1]["reason"] == "FORMATION_AMBIGUOUS"
+
+
+@pytest.mark.parametrize("value", [0.89, None, True, "0.99", 1.1, float("nan")])
+def test_formation_requires_high_numeric_confidence_even_without_recall(value):
+    proposal = formation_reply(["new"], "Help center")
+    if value is not None:
+        proposal["clusters"][0]["confidence"] = value
+    writer = Writer([proposal])
+    plan = _formation_plan(
+        writer, episode("new", episode_summary="Help center"), [], [topic("t", "project")]
+    )
+    assert not plan["assignments"]
+    assert plan["staged_updates"][0]["reason"] == "FORMATION_LOW_CONFIDENCE"
+
+
+def test_formation_never_creates_during_matching_or_reuses_an_existing_name():
+    proposal = formation_reply(["new"], "  CACHE  Rollout ")
+    proposal["clusters"][0]["confidence"] = 1
+    for outputs, reason in [
+        ([proposal], "invalid_match"),
+        ([_unmatched("new"), proposal], "name_collision"),
+    ]:
+        plan = _formation_plan(Writer(outputs), episode("new"), [], [topic("t", "project")])
+        assert not plan["assignments"]
+        assert plan["staged_updates"][0]["reason"] == f"FORMATION_{reason.upper()}"
+
+
+def test_formation_cannot_reassign_a_matched_episode_in_the_creation_pass():
+    match = _unmatched("new")
+    match["clusters"] = [{"episode_ids": ["old"], "topic_id": "t", "same_deliverable": True}]
+    writer = Writer([match, formation_reply(["old", "new"])])
+    plan = _formation_plan(writer, episode("old"), [episode("new")], [topic("t", "project")])
+    assert len(writer.calls) == 2
+    assert plan["formation"] is None and not plan["staged_updates"]
