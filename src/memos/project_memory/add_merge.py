@@ -95,7 +95,8 @@ verbatim reuse. If uncertain, retain the language of the existing overview. Pres
 ## Input
 - name and optional deliverable identify this work. Ignore other tasks in the same Episode.
 - Extract still-valid goals, context and state from previous_summary and previous_description,
-  which may be empty or cluttered with entry details.
+  which may be empty or cluttered with entry details. Discard temporary measures from the
+  old description unless explicitly confirmed as the current approach.
 - episode_summaries are chronological. Backfilled items marked earlier predate the previous
   overview's latest activity. Never roll the state back on their account.
 - Use evidence only to verify claims. decisions are existing conclusions, experiences are
@@ -120,34 +121,53 @@ parameters, entry conclusions and troubleshooting. Keep scope qualifiers such as
 assessment, prototype and pilot. Never turn an assessment into implementation.
 
 ## description
-Reassess the current state each time. Start with it, in a short paragraph. Include supported
-background or the overall approach only if needed to understand it. Keep only relevant reasons,
-scope and explicit plans that still apply. Avoid restating the goal or inferring an approach
-from filenames or parameters.
-Replace outdated states. Remove resolved blockers, completed or cancelled plans and redundant
-history. Return the complete current picture without an appended log or categorized list.
-Reuse a suitable description if nothing substantive changed.
-Prefer brief source phrases stating the latest relevant facts. Preserve limits such as "only",
-"not yet" and "paused". Omit technical details without turning them into claims of progress.
-If staging acceptance passed, that fact alone is enough. Never add pending production checks
-or speculation about next steps. Replace a planned Friday rollout with "The rollout was cancelled
-due to missing results. Repairs are underway." when those are the reported facts.
+Write the shortest self-contained status a teammate can act on, usually a few sentences.
+Readers may see no progress entries in search results. Every clause must answer one question:
+What is in use? What is delivered, underway or blocked? What action is explicitly planned?
+Rewrite the whole description when the approach, progress or plan changes. History belongs in
+the timeline. Keep a clause only if removing it would obscure where the work stands or what
+comes next. Use plain prose in this order, without bullets or headings except the plan marker:
+
+1. Current approach: In one or two sentences, give only the adopted approach needed to
+   understand progress. Skip it if unstated or unnecessary.
+2. Current progress: Always convey the best supported status. Group by state, most important
+   first: delivered results, work underway, paused work and unresolved blockers. Preserve scope
+   and limits such as "only in staging". If only requirements are confirmed, say so.
+3. Next steps: Only for an explicit, still-active plan, add a separate final paragraph after
+   a blank line. Start it with the exact literal "后续计划：" even in other languages. Write
+   the plan in the user's language, including owner and timing when stated. Otherwise
+   omit the entire paragraph. Replace changed plans and drop completed or cancelled ones.
+
+Example with an active plan (JSON string):
+"Exports use streaming CSV. Production is blocked on access. Staging passed.\\n\\n后续计划：Pat will request access on Monday."
+Example without a plan: "Switched from batch to streaming. A cache was proposed and rejected.
+The pilot is live. The planned expansion was cancelled." becomes "Streaming is live in the pilot only."
+
+Use current API names, parameters, filenames, PR numbers or models only when essential to
+understand progress. Skip goals, rationale, decision and experience recaps, rejected options,
+obsolete values, workarounds, investigations, trials, discussions, test IDs and individual
+verification counts or results. Remove process details first. Avoid chronological transitions
+such as "近期", "本次", "最新迭代" and "此外".
 Distinguish actions from outcomes. “Reviewed” does not imply “approved”. Confirmed requirements
 say nothing about implementation. A proposal is not a decision. An explicit revocation followed
 by a new choice does not prove deployment. Partial success does not prove completion. Correct
 overstatements in old text. Omit past development and testing once released.
-In both fields, keep necessary identifying names but omit entry details such as settings, API
-parameters, error codes, paths, commands, individual test records and debugging steps.
+
+Final edit: State only what holds NOW. Instead of "A was replaced by B", write "B is in use".
+Instead of "Friday was cancelled because approval is pending", write "Blocked on approval".
+Delete rejected suggestions entirely. Never report their rejection. Never repeat the summary.
+Stop as soon as the reader knows the status and any explicit next action.
 """
 )
 
 _METADATA_OUTPUT = """## Output
 Return only this JSON object without explanations or code fences.
-{"summary": "<work and purpose>", "description": "<necessary context, approach and current state>"}
+{"summary": "<work and purpose>", "description": "<current approach, progress and optional plan>"}
 [user]
 {inputs}"""
 _KEY = re.compile(
-    r"(?<![\w])(?:[A-Za-z_][\w.-]*/[\w./-]+|[A-Z][A-Z_]+\d*|\d+(?:\.\d+)?(?:\s*(?:%|ms|kB|MB|GB|MiB|GiB))?)"
+    r"(?<![A-Za-z0-9_])(?:(?:[A-Za-z_][A-Za-z0-9_.-]*)?/[A-Za-z0-9_./-]*[A-Za-z0-9_-]"
+    r"|[A-Z][A-Z_]+\d*|\d+(?:\.\d+)?(?:\s*(?:%|ms|kB|MB|GB|MiB|GiB))?)"
 )
 
 
@@ -600,14 +620,30 @@ _PROGRESS = re.compile(
     r"已(?:经)?(?:完成|上线|发布|部署|暂停|通过|合并|回滚)|正在(?:开发|联调|排查)|目前处于|下一步"
 )
 _DETAIL = re.compile(r"(?:错误码|每批|重试上限|阈值)\s*[:：为]?\s*\d|(?:^|\s)/[\w.-]+/")
+_PLAN_MARKER = re.compile(r"后续计划\s*[:：]")
+
+
+def _normalize_description(value: str) -> str:
+    """Keep the UI separator stable even when the writer used an inline or ASCII colon."""
+    parts = _PLAN_MARKER.split(value.strip(), maxsplit=1)
+    if len(parts) == 1:
+        return parts[0]
+    return parts[0].rstrip() + "\n\n后续计划：" + parts[1].lstrip()
 
 
 def _field_error(value: str, *, summary: bool) -> str | None:
-    if _LIST.search(value) or _DETAIL.search(value):
+    if _LIST.search(value) or (summary and _DETAIL.search(value)):
         return "Replace lists, parameters and operational details with brief Topic-level prose."
     if summary and ("\n" in value or _PROGRESS.search(value) or re.search(r"[。！？]\s*\S", value)):
         return "Summarize the work and purpose in one sentence without progress or status."
     if not summary:
+        parts = _PLAN_MARKER.split(value)
+        if (
+            len(parts) > 2
+            or any(not part.strip() for part in parts)
+            or (len(parts) == 2 and re.search(r"\n\s*\n", parts[1].strip()))
+        ):
+            return "Write current progress first, then at most one nonempty final plan paragraph."
         sentences = [x.strip() for x in re.split(r"[。！？\n]", value) if x.strip()]
         if len(sentences) != len(set(sentences)):
             return "Remove repetition and keep only the current state."
@@ -692,7 +728,7 @@ def _metadata_output(material: dict) -> str:
         return _METADATA_OUTPUT
     example: dict[str, Any] = {
         "summary": "<work and purpose>",
-        "description": "<context, approach and current state>",
+        "description": "<current approach, progress and optional plan>",
     }
     for name, _ in groups:
         example[name] = [{"n": 1, "confidence": 0.95, "joint_object": ""}]
@@ -766,7 +802,10 @@ def topic_metadata(
                     for row, d in zip(shown, drafts, strict=False)
                 ]
                 scores.update(entry_scores(rows, metadata.get(field)))
-        usable = {key: metadata[key].strip() for key in room}
+        usable = {
+            "summary": metadata["summary"].strip(),
+            "description": _normalize_description(metadata["description"]),
+        }
         if all(count_units(usable[key]) <= room[key] for key in room):
             break
     else:
