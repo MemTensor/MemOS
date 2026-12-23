@@ -296,7 +296,14 @@ def prepare_merge(
         # A decision belongs to the Space, even before a Topic is assigned.
         enabled = enabled - {"decision"}
         try:
-            batch = plan_status(store, hub, out["space_id"], assignments, embedder=embedder)
+            batch = plan_status(
+                store,
+                hub,
+                out["space_id"],
+                assignments,
+                embedder=embedder,
+                overwrites=plan.get("queued_overwrites"),
+            )
         except ModelError:
             if not active():
                 raise

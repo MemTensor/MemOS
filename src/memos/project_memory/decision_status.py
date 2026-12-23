@@ -642,6 +642,7 @@ def plan_status(
     assignments: list[dict],
     *,
     embedder: Callable | None = None,
+    overwrites: list[dict] | None = None,
 ) -> dict | None:
     limit = decision_status_top_k()
     rows = _collect(space, assignments, with_anchors=bool(limit))
@@ -682,6 +683,18 @@ def plan_status(
         prior = _read(cur, space, list(rows) + list(replays.values()), selected=selection)
     extra["membership"] = {r["id"]: sorted(r.get("topic_ids") or []) for r in prior}
     snapshot = _snapshot(prior)
+    # The first validated edge survives waiting behind a hot writer. Always rebuild
+    # evidence from this plan, and resolve the live parent in the commit transaction.
+    queued = {
+        edge["key"]: edge
+        for edge in overwrites or []
+        if edge["key"] in candidate_rows and edge["key"] not in snapshot
+    }
+    if queued:
+        extra["queued"] = queued
+        for key, edge in queued.items():
+            candidate_rows.pop(key)
+            rows[key]["extra"]["supersedes"] = [edge["source"]]
     # Formation can bind an existing Decision to a Topic using another embedding model.
     # Its final wording may include inherited scope missing from the replayed draft.
     replay_ids = set(rows).intersection(snapshot) | set(replays.values())
@@ -748,6 +761,7 @@ def plan_status(
         }
         for i, c in changes.items()
     }
+    updates.update({key: edge["action"] for key, edge in queued.items()})
     new_ids = {r["id"] for r in new}
     for label, change in changes.items():
         if change["status"] == ARCHIVED and change["target_id"] in new_ids:
