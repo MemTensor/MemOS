@@ -8,12 +8,77 @@ export function captureBridge(agent: string, cwd: string, send: Send = sendEvent
   const parents = new Map<string, string>();
   const transport = Object.assign(async (event: Parameters<Send>[0]) => send({ ...event,
     ...(parents.has(event.nativeSessionId) ? { parentNativeSessionId: parents.get(event.nativeSessionId) } : {}) }), {
+    stage: send.stage && ((event: Parameters<Send>[0]) => send.stage!({ ...event, parentNativeSessionId: parents.get(event.nativeSessionId) })),
     activation: send.activation && ((agent: string, cwd: string, session?: string) => send.activation!(agent, cwd, session, session ? parents.get(session) : undefined)),
     createContext: send.createContext && ((identity:CreateIdentity) => send.createContext!({ ...identity,
       ...(parents.has(identity.nativeSessionId) ? { parentNativeSessionId: parents.get(identity.nativeSessionId) } : {}) })),
     delivered: send.delivered,
   });
   return { bridge: new Bridge(agent, cwd, transport), parents };
+}
+
+function isSummary(info: Data) {
+  return info.role === 'assistant' && info.summary === true && (info.mode === 'compaction' || info.agent === 'compaction');
+}
+
+export function isContinuation(part: Data) {
+  return part.type === 'text' && part.synthetic === true && part.metadata?.compaction_continue === true;
+}
+
+export function internalUser(info: Data, parts: Data[]) {
+  return info.synthetic || info.isMeta || (parts.length > 0 && parts.every(part =>
+    part.type === 'compaction' || part.synthetic || part.ignored));
+}
+
+/** One ordered native session per scan. Aliases are capture evidence only, never tool credentials. */
+export function openCodeTurnOwner(agent: string) {
+  let current: {id: string; text: string[]; progressed: boolean} | undefined;
+  let compact: {id: string; auto: boolean; overflow?: boolean; complete: boolean} | undefined;
+  const aliases = new Map<string,string>();
+  return (info: Data, parts: string | Data[]): string | undefined => {
+    const blocks = typeof parts === 'string' ? [{type:'text',text:parts}] : parts;
+    if (info.role !== 'user') {
+      if (isSummary(info)) {
+        if (compact && info.parentID === compact.id) {
+          compact.complete = !info.error && !!info.time?.completed && info.finish !== 'error';
+        } else compact = undefined;
+        return;
+      }
+      const owner = aliases.get(info.parentID) ?? info.parentID;
+      if (current && owner === current.id && !info.error && blocks.some(p => p.type === 'tool' || (p.type === 'text' && p.text?.trim()))) {
+        current.progressed = true;
+      }
+      compact = undefined;
+      return owner;
+    }
+    const pending = compact;
+    compact = undefined;
+    const internal = internalUser(info,blocks);
+    const control = blocks.find(p => p.type === 'compaction');
+    if (control && internal) {
+      compact = {id:info.id,auto:control.auto === true,overflow:control.overflow,complete:false};
+      return;
+    }
+    if (internal) {
+      if (pending?.auto && pending.complete && current) {
+        // Kilo marks replay text synthetic even for a preflight overflow (false).
+        // Unmarked OpenCode copies are indistinguishable from a genuine repeat.
+        const original = current.text;
+        const copy = agent === 'kilo-cli' && typeof pending.overflow === 'boolean' && !current.progressed
+          && original.length > 0 && blocks.length === original.length
+          && blocks.every((p,i) => p.type === 'text' && p.synthetic === true && p.text === original[i]);
+        if (blocks.some(isContinuation) || copy) {
+          aliases.set(info.id,current.id);
+          return;
+        }
+      }
+      current = undefined;
+      return;
+    }
+    const text = blocks.filter(p => p.type === 'text' && !p.ignored && !p.synthetic && typeof p.text === 'string').map(p => p.text);
+    current = {id:info.id,text,progressed:false};
+    return info.id;
+  };
 }
 
 /** Project native parts to task evidence before raw or message leaves the adapter. */

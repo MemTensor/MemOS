@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { accountSpaces, PluginService, Store } from '../helpers/configured-service.ts';
+import { accountSpaces, PluginService, Store, reply, seedLegacyBatch } from '../helpers/configured-service.ts';
 import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import { Deliveries } from '../../src/storage/deliveries.ts';
 import { Configuration } from '../../src/config/config.ts';
@@ -17,6 +17,7 @@ import { Configuration } from '../../src/config/config.ts';
       service.configure({ apiKey: 'fixture-key', paused: false });
       for (const spaceId of ['A', 'B', 'C']) service.store.setSpaceDomains(service.config.value.baseUrl, spaceId, ['编程']);
       const project = service.store.bindProject('Project', '/project', 'A', service.config.value.baseUrl, 'claude-code');
+      service.store.db.prepare('UPDATE agent_capture_periods SET startedAt=?').run('2026-01-01T00:00:00.000Z');
       service.store.db.prepare('UPDATE capture_windows SET startedAt=? WHERE scopeId=?').run('2026-01-01T00:00:00.000Z', project.scopeId);
       service.store.db.prepare('UPDATE bindings SET boundAt=? WHERE objectId=?').run('2026-01-01T00:00:00.000Z', project.scopeId);
       const uploads: { space_ids: string[]; messages: { content: string }[] }[] = [];
@@ -29,7 +30,7 @@ import { Configuration } from '../../src/config/config.ts';
       const record = async (id: string, timestamp: string) => {
           const event = { agentType: 'claude-code', nativeSessionId: 'session', cwd: '/project', turnKey: id };
           const context = await service.event({ ...event, event: 'turn-start', records: [{ sourceId: id, raw: { role: 'user', content: id, timestamp } }] });
-          await service.event({ ...event, event: 'turn-end' });
+          await service.event({ ...event, event: 'turn-end', records: reply(id,timestamp) });
           return { nativeSessionId: 'session', sourceId: id, context };
       };
       return { service, project, uploads, record };
@@ -126,7 +127,7 @@ import { Configuration } from '../../src/config/config.ts';
       assert.equal(service.deliveries.ready(queued), undefined);
       await service.sync();
       assert.equal(uploads.length, 0);
-      assert.equal(service.store.row('SELECT COUNT(*) n FROM traces')?.n, 2);
+      assert.equal(service.store.row('SELECT COUNT(*) n FROM traces')?.n, 3);
       assert.equal(service.store.row("SELECT status FROM batch_deliveries WHERE batchId=?", queued.batchId)?.status, 'cancelled');
   });
 }
@@ -152,7 +153,7 @@ import { Configuration } from '../../src/config/config.ts';
       mockCloud();
       service.store.startTurn(session.id, 'turn');
       service.store.capture(session.id, [{ sourceId: 'message', raw: { role: 'user', content: '完整正文', timestamp: new Date(Date.now() + 1000).toISOString() } }]);
-      service.store.finalizeTurn(session.id, 'turn');
+      seedLegacyBatch(service.store, session.id, 'turn');
       return { get service() { return service; }, project, calls,
           reopen() { service.close(); service = new PluginService(home, { home, codexRoots: [] }); mockCloud(); } };
   }
@@ -226,7 +227,7 @@ import { Configuration } from '../../src/config/config.ts';
               const session = service.store.registerSession({ agentType, nativeSessionId: 'live', cwd: root });
               service.store.startTurn(session.id, 'live-turn');
               service.store.capture(session.id, [{ sourceId: 'live-message', raw: { timestamp: new Date().toISOString(), role: 'user', content: 'live-message' } }]);
-              service.store.finalizeTurn(session.id, 'live-turn');
+              seedLegacyBatch(service.store, session.id, 'live-turn');
           },
       };
   }
@@ -278,13 +279,14 @@ import { Configuration } from '../../src/config/config.ts';
       store.setSpaceDomains(config.value.baseUrl, 'A', ['编程']);
       store.setSpaceDomains(config.value.baseUrl, 'B', ['编程']);
       const project = store.bindProject('Project', '/project', 'A', config.value.baseUrl, 'claude-code');
+      store.db.prepare('UPDATE agent_capture_periods SET startedAt=?').run('2019-01-01T00:00:00.000Z');
       store.db.prepare('UPDATE capture_windows SET startedAt=? WHERE scopeId=?').run('2019-01-01T00:00:00.000Z', project.scopeId);
       store.db.prepare('UPDATE bindings SET boundAt=? WHERE objectId=?').run('2019-01-01T00:00:00.000Z', project.scopeId);
       const session = store.registerSession({ agentType: 'claude-code', nativeSessionId: 'session', cwd: '/project' });
       const record = (id: string, timestamp = new Date().toISOString()) => {
           store.startTurn(session.id, id);
           store.capture(session.id, [{ sourceId: id, raw: { role: 'user', content: id, timestamp } }]);
-          store.finalizeTurn(session.id, id);
+          seedLegacyBatch(store, session.id, id);
           return { nativeSessionId: 'session', sourceId: id };
       };
       return { get store() { return store; }, get deliveries() { return deliveries; }, config, project, record,
@@ -349,7 +351,7 @@ SELECT 'reconstructed',sessionId,objectId,NULL,messages,'pending',createdAt FROM
       const record = async (id: string, nativeSessionId = id, content = id) => {
           const event = { agentType: 'qwen-code', nativeSessionId, cwd: '/project', turnKey: id };
           await service.event({ ...event, event: 'turn-start', records: [{ sourceId: id, raw: { role: 'user', content, timestamp: new Date().toISOString() } }] });
-          await service.event({ ...event, event: 'turn-end' });
+          await service.event({ ...event, event: 'turn-end', records: reply(id) });
       };
       return { service, record, dir };
   }
@@ -392,7 +394,7 @@ SELECT 'reconstructed',sessionId,objectId,NULL,messages,'pending',createdAt FROM
       assert.equal(calls.size, 5);
       for (const pieces of calls.values()) {
           assert.ok(pieces.length > 1);
-          assert.equal(pieces.join(''), text);
+          assert.equal(pieces.join(''), text + 'answer');
       }
       assert.equal(service.store.row("SELECT count(DISTINCT taskId) n FROM batch_deliveries WHERE status='accepted' AND attempts=1")!.n, index);
   });

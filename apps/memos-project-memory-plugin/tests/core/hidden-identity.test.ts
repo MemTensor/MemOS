@@ -114,7 +114,7 @@ test('all token consumers reject completed turns while unbound space creation re
 test('Codex hidden resolver admits only an exact current unfinished rollout turn', async t => {
     const f = await fixture(t);
     f.service.store.bindProject('Project', f.cwd, 'space', f.service.config.value.baseUrl, 'codex-cli');
-    f.service.store.db.exec("UPDATE capture_windows SET startedAt='2025-01-01T00:00:00.000Z'");
+    f.service.store.db.exec("UPDATE agent_capture_periods SET startedAt='2025-01-01T00:00:00.000Z'; UPDATE capture_windows SET startedAt='2025-01-01T00:00:00.000Z'");
     const timestamp = new Date().toISOString();
     const rows = (values: object[]) => values.map(payload => JSON.stringify({ ...payload, timestamp })).join('\n') + '\n';
     const path = join(f.roots, 'rollout-native.jsonl');
@@ -141,7 +141,7 @@ test('Codex hidden resolver admits only an exact current unfinished rollout turn
         'untrusted or unknown MCP metadata must not create lifecycle reservations');
 });
 
-test('unbound Codex tool identity comes from its live source without collecting transcript bodies', async t => {
+test('unbound Codex saves local turns without sending them to the cloud', async t => {
     const f = await fixture(t);
     configureAgent(f.home, 'codex-cli');
     t.mock.method(f.service['automaticSpace'], 'ensure', async () => {});
@@ -155,8 +155,9 @@ test('unbound Codex tool identity comes from its live source without collecting 
     const result = await f.service.bindContext({ agentType: 'codex-cli', nativeSessionId: 'unbound', nativeTurnId: 'one' });
     assert.ok(result.context);
     assert.ok(await f.service.projectContext(result.context));
-    assert.equal(f.service.store.rows('SELECT * FROM traces').length, 0);
-    assert.equal(f.service.store.rows('SELECT * FROM sessions').length, 0);
+    assert.equal(f.service.store.rows('SELECT * FROM traces').length, 1);
+    assert.equal(f.service.store.rows('SELECT * FROM sessions').length, 1);
+    assert.equal(f.service.store.rows('SELECT * FROM batch_deliveries').length, 0);
     assert.equal(f.calls.length, 0);
 });
 

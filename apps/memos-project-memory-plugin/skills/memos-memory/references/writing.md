@@ -51,13 +51,46 @@ memos add --input - <<'JSON'
 JSON
 ```
 
-Choose text, a JSON file, or JSON standard input; each supports optional `--space-id`. The CLI reads files and stdin locally. `messages` holds material; `conclusions` holds confirmed conclusions. Actual original wording may support them. Replace example quotations with real evidence; never fabricate user confirmation.
+Choose direct arguments or `--input` with a JSON file or JSON standard input. Both forms support optional `--space-id`. The CLI reads files and stdin locally. `messages` holds material; `conclusions` holds confirmed conclusions. Actual original wording may support them. Replace example quotations with real evidence; never fabricate user confirmation.
 
 With the native tool, pass business arguments such as `{"args":["add","--input","/absolute/path/materials.json"]}`. Complex material can first be saved to a file. Report the route unavailable if reliable hidden execution context is missing.
 
 The program builds cloud `messages[]` and supplies identity and conversation scope. The final `infer=false` and original-evidence contracts are not settled. Do not add that field or claim uploads bypass extraction. The Agent does not supply factual confidence scores.
 
 Native `memos` tools do not have a business stdin stream: never pass `--input -`. Use explicit text or an absolute JSON file path. Relative `--input` paths are rejected to avoid reading the host process directory. The stdin and relative-path Shell examples apply only to the standalone CLI or a host-provided Shell execution with reliable context.
+
+### Attachments
+
+Send only attachments the user asks to retain. Check the target Spaces and use one route per submission. Automatic capture does not initiate attachment uploads.
+
+- CLI accepts optional text followed by `--attach` and one or more paths or cloud-accessible HTTP(S) URLs. You can repeat `--attach`. Relative paths resolve from the shell working directory. Use `--input` separately, without positional text or `--attach`.
+- The native `memos` tool uses the same argument array. Use absolute paths for all local files, including those referenced in JSON.
+- CLI `--input` and MCP `add_materials` or `add_conclusions` share the message format below. Give each message its own `attachments` array of strings. Set `content` to `""` for an attachment-only message. Use only trusted JSON and verify the paths before submitting. MCP resolves relative paths from the bound project root. All MCP local attachments must stay inside that root. Keep `content` textual. Do not build `image_url` or `file` blocks, repeat the URL in the text, or submit a placeholder as an attachment. For `add_conclusions`, include the required `conclusions` array alongside `messages`.
+
+```sh
+memos add 'Keep the approved layout and report' --attach './layout.png' './report.pdf' --space-id '<bound Space ID>'
+```
+
+Native `memos` arguments
+
+```json
+{"args":["add","Keep the report","--attach","/absolute/path/report.pdf","--space-id","<bound Space ID>"]}
+```
+
+Example JSON for `memos add --input ./materials.json` or MCP `add_materials`. Use the CLI flag `--space-id` or the MCP argument `space_id` to select one bound Space.
+
+```json
+{
+  "messages": [
+    {"role": "user", "content": "Initial layout", "attachments": ["./layout.png"]},
+    {"role": "user", "content": "Approved revision", "attachments": ["./final.jpg", "https://example.org/report.pdf"]}
+  ]
+}
+```
+
+The plugin identifies JPG, JPEG, PNG, TXT, PDF, DOC, DOCX, JSON, MD and XML by path extension, ignoring URL query parameters. Missing or unsupported extensions produce an error without a network probe. Supply paths or URLs and let the plugin determine types and encode files. Never paste Base64 into commands or chat. Allow at most 20 attachments per request and 10 MiB for the complete local JSON request after encoding.
+
+An accepted receipt confirms submission only. Check each accepted `taskId` with `memos status` or, for a bound project, `get_task_status` using `task_id`. If asked to verify retrieval, search for a detail unique to the attachment.
 
 ## correct: append an evidenced correction
 

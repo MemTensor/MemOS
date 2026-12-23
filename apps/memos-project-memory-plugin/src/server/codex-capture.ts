@@ -341,7 +341,7 @@ export class CodexCapture {
     }
     async flush(forceDiscovery = false): Promise<boolean> {
         if (this.closed) return false;
-        if (!this.store.memory.all().some(scope => scope.agentType === 'codex-cli' && scope.spaceIds.length)) {
+        if (!this.store.memory.captureStart('codex-cli')) {
             this.pendingSources.clear(); return false;
         }
         while (this.running) {
@@ -350,7 +350,7 @@ export class CodexCapture {
         }
         if (!forceDiscovery && Date.now() - this.lastRead < 2_000 && !this.hasNewReceipt()) return false;
         const work = (async () => {
-            // Binding/config changes during a background read must not admit stale data.
+            // Recheck the installation and retention generation before committing.
             const admission = this.admission();
             const plan = await this.read(forceDiscovery);
             if (!plan || this.closed || admission !== this.admission()) return false;
@@ -364,7 +364,7 @@ export class CodexCapture {
         finally { if (this.running === work) this.running = undefined; }
     }
     private admission() {
-        return JSON.stringify([this.store.config?.value, this.store.memory.all(), this.store.rows('SELECT * FROM capture_windows ORDER BY id'),
+        return JSON.stringify([this.store.memory.captureStart('codex-cli'),
             this.store.codexExpiryRevision]);
     }
     /** Read-only planning also runs in the existing history reader Worker. */
@@ -372,7 +372,7 @@ export class CodexCapture {
         const receipts = this.store.rows("SELECT id,event FROM codex_receipts WHERE status='pending' ORDER BY createdAt,id") as unknown as Receipt[];
         const events = receipts.map(receipt => ({ receipt, event: JSON.parse(receipt.event) as AgentEvent }));
         const previous = new Map((this.store.rows('SELECT path,nativeSessionId,error,updatedAt FROM codex_sources') as unknown as Source[]).map(source => [source.path, source]));
-        if (!this.store.memory.all().some(scope => scope.agentType === 'codex-cli' && scope.spaceIds.length)) { this.pendingSources.clear(); return; }
+        if (!this.store.memory.captureStart('codex-cli')) { this.pendingSources.clear(); return; }
         const selected = await this.selectSources(previous, events, forceDiscovery);
         const results: SourceResult[] = [];
         const before = new Map<string, CodexSnapshot>();
@@ -491,7 +491,7 @@ export class CodexCapture {
         for (const [path, source] of previous) {
             const nativeSessionId = source.nativeSessionId ?? (source.state ? (JSON.parse(source.state) as CodexReaderState).parser.snapshot.nativeSessionId : '');
             const session = this.store.row("SELECT id FROM sessions WHERE agentType='codex-cli' AND nativeSessionId=?", nativeSessionId);
-            if (session && this.store.memory.forSession(this.store.session(String(session.id))!)) selected.add(path);
+            if (session && this.store.memory.localSession(this.store.session(String(session.id))!)) selected.add(path);
         }
         for (const path of this.pendingSources.keys()) if (!selected.has(path)) this.pendingSources.delete(path);
         return selected;
@@ -507,8 +507,7 @@ export class CodexCapture {
         if (saved && checkpoint && checkpoint !== cached?.state) this.readers.set(path, {updatedAt: saved.updatedAt, state: checkpoint});
         const state = checkpoint?.version === codexReaderVersion ? checkpoint : undefined;
         const scope = this.scopeFor(this.headers.get(path)?.id ?? '');
-        const rebound = !!saved && !!scope && (!!scope.enabledAt && scope.enabledAt > saved.updatedAt
-            || !!this.store.row('SELECT 1 FROM capture_windows WHERE scopeId=? AND endedAt>=? LIMIT 1', scope.id, saved.updatedAt));
+        const rebound = !!saved && !!scope && (!!scope.enabledAt && scope.enabledAt > saved.updatedAt);
         const recover = !!saved?.error || !state || rebound;
         const captured = recover ? this.capturedSnapshot(path) : undefined;
         let restored = false;
@@ -527,7 +526,7 @@ export class CodexCapture {
         read: Awaited<ReturnType<typeof readCodexRollout>>): SourceResult {
         const { state, captured } = recovery;
         if (!read.changed && recovery.reuseUnchanged) {
-            // The binding window has already admitted these records. Retain
+            // This installation has already admitted these records. Retain
             // the snapshot for archive and receipt checks without rewriting it.
             read.snapshot.turns = read.snapshot.turns.filter(turn => turn.records.length);
             const gaps = this.store.row('SELECT gaps FROM codex_source_meta WHERE sourcePath=?', path)?.gaps;
@@ -539,7 +538,7 @@ export class CodexCapture {
         // Resolve after the asynchronous read and reuse only for this synchronous filter.
         const allows = (time?: string) => {
             const timestamp = isoTime(time);
-            return !!readScope.enabledAt && !!timestamp && readScope.enabledAt <= timestamp;
+            return !!readScope.enabledAt && (!timestamp || readScope.enabledAt <= timestamp);
         };
         this.filter(read.snapshot, allows, false, captured ?? state?.parser.snapshot);
         this.filter(read.state.parser.snapshot, allows, true, captured ?? state?.parser.snapshot);
@@ -577,9 +576,12 @@ export class CodexCapture {
     }
     private async commitSources(plan: CapturePlan, admission: string) {
         const liveScopes = new Map<string, string>();
-        for (const snapshot of plan.updatedReaders) {
+        for (const snapshot of plan.changedSnapshots) {
             const scope = this.scopeFor(snapshot.nativeSessionId);
-            if (scope) liveScopes.set(snapshot.sourcePath, scope.id);
+            if (scope && snapshot.turns.some(turn => turn.records.length)) {
+                const local = this.store.memory.local('codex-cli',scope.root);
+                if (local) liveScopes.set(snapshot.sourcePath, local.id);
+            }
         }
         const rootPaths = new Map(plan.rootPaths);
         for (const roots of plan.rootGroups) {
@@ -640,7 +642,7 @@ export class CodexCapture {
             if (!header) return undefined;
             if (header.sourceKind === 'user') {
                 if (byDirectory?.has(header.cwd)) return byDirectory.get(header.cwd);
-                const scope = this.store.memory.resolve('codex-cli', header.cwd);
+                const scope = this.store.memory.local('codex-cli', header.cwd, false);
                 byDirectory?.set(header.cwd, scope);
                 return scope;
             }
@@ -771,9 +773,9 @@ export class CodexCapture {
         const prior = new Map(previous?.turns.map(turn => [turn.nativeTurnId, turn]) ?? []);
         snapshot.turns = snapshot.turns.flatMap(turn => {
             const saved = prior.get(turn.nativeTurnId), captured = new Map(saved?.records.map(record => [record.sourceId, record]) ?? []);
-            // Old accepted records are frozen, not readmitted by the new binding.
+            // Preserve earlier local evidence across a fresh installation.
             // Only IDs still present in the verified source can retain their association.
-            const records = turn.records.flatMap(record => allows(record.message.chat_time) ? [record] : captured.has(record.sourceId) ? [captured.get(record.sourceId)!] : []);
+            const records = turn.records.flatMap(record => allows(record.message.chat_time ?? turn.startedAt ?? snapshot.startedAt) ? [record] : captured.has(record.sourceId) ? [captured.get(record.sourceId)!] : []);
             if (!records.length && !retainBoundaries) return [];
             if (saved && records.length && !records.some(record => allows(record.message.chat_time))) return [{ ...saved, records }];
             const boundary = records.length < turn.records.length || !allows(turn.startedAt);

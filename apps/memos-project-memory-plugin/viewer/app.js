@@ -768,18 +768,10 @@ function traceAgent() { return $('#session-filters select[name="agent"]').value;
 function agentName(id) { return adapters.find(agent => agent.agentId === id || agent.id === id)?.name ?? id; }
 function traceGroups() { return traceScopeGroups(state, traceAgent()); }
 function traceFilter() { return { project: selectedProject, query: $('#trace-search').value, ...traceDates }; }
-function renderTraceBreadcrumb(session) {
-  const breadcrumb = clear('#trace-breadcrumb');
-  breadcrumb.append(el('span', t("会话轨迹")));
-  if (!session) return;
-  const group = traceScopeGroups(state, session.agentType).find(group => group.sessions.some(item => item.id === session.id));
-  breadcrumb.append(el('span', '/', 'hint'), el('span', agentName(session.agentType)), el('span', '/', 'hint'), el('span', group?.name ?? t("未归属项目")));
-}
 function clearSelectedSession(message = t("此范围暂无符合条件的会话")) {
   selectedSession = null; tracePage = 1; sessionRequest++;
   const detail = clear('#session-detail'); delete detail.dataset.loading; detail.className = 'empty'; detail.append(el('p', message));
   detail.append(button(t("清除时间和搜索条件"), () => { traceTime = 'all'; traceDates = { from: '', to: '' }; $('#trace-time').value = 'all'; $('#trace-search').value = ''; $('#trace-date-range').hidden = true; renderSessions(); }, 'text-button'));
-  renderTraceBreadcrumb();
 }
 function renderTraceProjects() {
   const groups = traceGroups(), chosen = groups.find(group => group.id === selectedProject);
@@ -811,20 +803,39 @@ function renderSessions(load = true) {
   renderTraceProjects();
   const sessions = traceScopeSessions(groups, traceFilter()), list = clear('#session-list');
   setText($('#trace-session-count'), t("{0} 个会话", sessions.length));
+  const today = new Date(), yesterday = new Date(today);
+  yesterday.setDate(today.getDate() - 1);
+  const todayKey = localDay(today), yesterdayKey = localDay(yesterday);
+  const projectNames = new Map();
+  for (const group of groups) for (const session of group.sessions) projectNames.set(session.id, group.name);
+  let previousDay;
   for (const session of sessions) {
+    const updated = new Date(sessionUpdatedAt(session) ?? NaN);
+    const day = Number.isFinite(updated.getTime()) ? localDay(updated) : '';
+    if (day !== previousDay) {
+      const label = day === todayKey ? t("今天") : day === yesterdayKey ? t("昨天") : day || t("原始时间缺失");
+      list.append(el('h3', label, 'trace-day'));
+      previousDay = day;
+    }
     const row = button('', () => openSession(session.id), `trace-session-row${selectedSession === session.id ? ' selected' : ''}`);
     attr(row, 'aria-current', String(selectedSession === session.id));
-    row.append(el('strong', sessionTitle(session)));
-    const group = groups.find(group => group.sessions.some(item => item.id === session.id));
-    const sources = [!traceAgent() ? agentName(session.agentType) : '', selectedProject === undefined ? group?.name : ''].filter(Boolean);
-    if (sources.length) row.append(el('small', joinText(sources), 'trace-session-source'));
-    const meta = el('small', '', 'trace-session-meta'); meta.append(el('span', t("{0} 轮", Number(session.turnCount) || 0)), el('span', t("最近更新 {0}", traceDate(sessionUpdatedAt(session))))); row.append(meta); list.append(row);
+    const title = sessionTitle(session);
+    attr(row, 'title', title);
+    row.append(el('strong', title));
+    const source = joinText([agentName(session.agentType), selectedProject === undefined ? projectNames.get(session.id) : ''].filter(Boolean));
+    const meta = el('small', '', 'trace-session-meta');
+    const origin = el('span', source);
+    attr(origin, 'title', source);
+    meta.append(origin, el('span', t("{0} 轮", Number(session.turnCount) || 0)));
+    if (day) meta.append(el('time', dateText(updated, true)));
+    row.append(meta);
+    list.append(row);
   }
   if (!sessions.length) { empty(list, t("没有匹配的会话")); clearSelectedSession(); return; }
   if (!sessions.some(session => session.id === selectedSession)) {
     clearSelectedSession();
     if (load) void openSession(sessions[0].id);
-  } else renderTraceBreadcrumb(sessions.find(session => session.id === selectedSession));
+  }
 }
 async function openSession(id, pageNumber = 1) {
   const project = projectSessionGroups(state).find(group => group.sessions.some(session => session.id === id));
@@ -861,27 +872,40 @@ function renderSessionDetail(detail) {
     if (Number.isFinite(detail.total)) local.turnCount = detail.total;
     renderSessions(false);
   }
-  renderTraceBreadcrumb(session);
   const header = el('div', '', 'trace-reading-heading'), heading = el('div');
   heading.append(el('h2', sessionTitle(session)), el('p', t("{0} · {1} · {2} 轮", agentName(session.agentType), traceDate(sessionStartedAt(session)), detail.total ?? 0), 'hint'));
   const metadata = el('details', '', 'trace-session-info'); metadata.append(el('summary', t("会话信息 ⓘ")));
-  info(metadata, [[t("宿主会话 ID"), session.nativeSessionId], [t("目录"), session.cwd], [t("原始开始时间"), traceDate(sessionStartedAt(session))]]);
+  const project = traceScopeGroups(state, session.agentType).find(group => group.sessions.some(item => item.id === session.id));
+  info(metadata, [[t("项目"), project?.name], [t("宿主会话 ID"), session.nativeSessionId], [t("目录"), session.cwd], [t("原始开始时间"), traceDate(sessionStartedAt(session))]]);
   header.append(heading, metadata); target.append(header);
-  const toolbar = el('div', '', 'trace-reading-toolbar');
-  const expand = button(t("展开全部执行过程"), () => {
-    const items = [...target.querySelectorAll('.trace-execution')], open = items.some(item => !item.open);
-    for (const item of items) item.open = open;
-    setText(expand, open ? t("收起全部执行过程") : t("展开全部执行过程"));
-  }, 'text-button'); toolbar.append(el('span', t("对话记录")), expand); target.append(toolbar);
   const total = detail.total ?? 0, size = detail.size ?? 10, current = detail.page ?? tracePage, pages = Math.max(1, Math.ceil(total / size));
+  const cards = [];
   for (const [index, group] of (detail.groups ?? []).entries()) {
     const number = group.roundNumber ?? ((current - 1) * size + index + 1);
     const startedAt = Object.hasOwn(group, 'startedAt') ? group.startedAt : traceChatTime(group.traces[0] ?? {});
-    target.append(taskTurnInline(group, number, traceDate(startedAt)));
+    const card = taskTurnInline(group, number, startedAt, index === 0);
+    cards.push({ group, card });
+    target.append(card);
   }
-  const syncExpansion = () => { const items = [...target.querySelectorAll('.trace-execution')]; setText(expand, items.length && items.every(item => item.open) ? t("收起全部执行过程") : t("展开全部执行过程")); };
-  for (const item of target.querySelectorAll('.trace-execution')) item.addEventListener('toggle', syncExpansion);
-  expand.hidden = !target.querySelector('.trace-execution');
+  if (cards.length) {
+    const filter = el('select');
+    const options = [['normal', t("隐藏采集有缺口的轮次")], ['all', t("本页全部轮次")], ['userOnly', t("仅有用户消息")], ['assistantOnly', t("仅有助手消息")],
+      ['incomplete', t("采集有缺口")], ['missingTime', t("缺少原始时间")], ['waiting_space', t("未绑定 Space")], ['failed', t("上传受阻")]];
+    attr(filter, 'aria-label', t("本页全部轮次"));
+    for (const [key, label] of options) { const option = el('option', label); option.value = key; filter.append(option); }
+    const noMatch = el('p', t("本页没有符合条件的轮次"), 'hint');
+    noMatch.hidden = true;
+    const applyFilter = () => {
+      const key = filter.value || 'normal';
+      for (const { group, card } of cards) card.hidden = !(key === 'normal' && group.captureStatus !== 'incomplete' || key === 'all' || group[key] || group.captureStatus === key ||
+        group.uploadStatus === key || (key === 'failed' && group.uploadStatus === 'blocked'));
+      noMatch.hidden = cards.some(({ card }) => !card.hidden);
+    };
+    filter.addEventListener('change', applyFilter);
+    applyFilter();
+    header.append(filter);
+    target.append(noMatch);
+  }
   if (!detail.groups?.length) empty(target, t("此会话暂无可展示轮次。"));
   if (pages > 1) {
     const pager = el('div', '', 'pagination'), previous = button(t("← 上一页"), () => openSession(selectedSession, current - 1)), next = button(t("下一页 →"), () => openSession(selectedSession, current + 1));

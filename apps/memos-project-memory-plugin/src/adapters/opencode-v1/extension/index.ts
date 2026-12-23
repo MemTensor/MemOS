@@ -1,7 +1,7 @@
 import { withMemoryGuidance } from '../../_shared/memory-guidance.ts';
 import { sourceRow } from '../../_shared/transcript.ts';
 import type { Data, Send } from './bridge.ts';
-import { captureBridge, captureRecords } from './capture.ts';
+import { captureBridge, captureRecords, internalUser, openCodeTurnOwner } from './capture.ts';
 import { userInputText } from '../../_shared/user-input.ts';
 import { createNativeMcp, nativeMcpTools, openCodeArgs, type NativeMcp } from '../../_shared/native-mcp.ts';
 import { routingEnvironmentKeys } from '../../_shared/native-memos-tool.ts';
@@ -12,13 +12,15 @@ export async function createHooks(input: Input, send?: Send, agent='opencode-v1'
  const {bridge,parents}=captureBridge(agent,input.directory,send);
  const calls=new Map<string,Readonly<ToolContext>>();
  const callKey=(session:string,call:string)=>JSON.stringify([session,call]);
- async function replay(sessionID:string,key=bridge.turns.get(sessionID)) {
+ async function replay(sessionID:string,key=bridge.turns.get(sessionID),messageID?:string) {
   if(!key||!await bridge.active(sessionID))return;
   const result=await input.client?.session.messages({path:{id:sessionID}});
-  for(const record of result?.data??[]) {
-   const info=record.info;
-   if(!info || (info.role==='user' ? info.id!==key : info.parentID!==key))continue;
-   for(const row of captureRecords(sourceRow(info),record.parts??[],key))await bridge.trace(sessionID,row.raw,row.sourceId,row.message,key);
+  const owner=openCodeTurnOwner(agent);
+  const records=(result?.data??[]).filter(({info,parts})=>info && (!info.sessionID||info.sessionID===sessionID)
+    && owner(info,parts??[])===key);
+  if(messageID&&!records.some(record=>record.info.id===messageID))return;
+  for(const {info,parts} of records) {
+   for(const row of captureRecords(sourceRow(info),parts??[],key))await bridge.trace(sessionID,row.raw,row.sourceId,row.message,key);
   }
  }
  const tool=Object.fromEntries((agent==='opencode-v1'?nativeMcpTools:[]).map(definition=>[definition.nativeName,{
@@ -56,6 +58,7 @@ export async function createHooks(input: Input, send?: Send, agent='opencode-v1'
    if(snapshot&&bridge.currentCreation(event.sessionID,snapshot.key)?.createContext===snapshot.context)output.env.MEMOS_PM_BIND_CONTEXT=snapshot.context;
   },
   async 'chat.message'(event:{sessionID:string;messageID?:string},output:{message:Data;parts:Data[]}) {
+   if(internalUser(output.message,output.parts))return;
    const id=output.message.id??event.messageID;
    if(typeof id!=='string') throw new Error('OpenCode user message ID missing');
    const records=captureRecords({...sourceRow(output.message),id},output.parts,id);
@@ -81,10 +84,7 @@ export async function createHooks(input: Input, send?: Send, agent='opencode-v1'
    const key=bridge.turns.get(sid);
    if(['message.updated','message.part.updated'].includes(event.type)){
     const messageID=p.info?.id??p.part?.messageID;
-    const result=await input.client?.session.messages({path:{id:sid}});
-    const owner=result?.data?.find(record=>record.info?.id===messageID)?.info;
-    const user=owner?.role==='user'?owner.id:owner?.parentID;
-    if(typeof user==='string'&&user===key)await replay(sid,user);
+    if(messageID&&key)await replay(sid,key,messageID);
    }
    if(event.type==='session.created')await bridge.start(sid);
    if(event.type==='session.idle'||(event.type==='session.status'&&p.status?.type==='idle')){await replay(sid,key);if(key)await bridge.dispatch(sid,'turn-end',undefined,key);}

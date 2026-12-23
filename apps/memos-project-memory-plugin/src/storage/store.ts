@@ -1,3 +1,5 @@
+import { captureGap, isAnswer, orderCaptured } from './turn-capture.ts';
+import { orderTurnTraces } from './trace-order.ts';
 import { encodeTraceRaw, readTrace } from './trace-content.ts';
 import { InternalIds, internalId } from './internal-ids.ts';
 import { retentionMs, type Deliveries } from './deliveries.ts';
@@ -20,7 +22,6 @@ import { CloudDiagnostics } from './diagnostics.ts';
 import { CreateContexts } from './create-contexts.ts';
 import { projectHistoryDownloads } from './history-downloads.ts';
 import { filterUploadTraces } from './upload-filter.ts';
-import { orderCursorTraces } from '../adapters/cursor-cli/source.ts';
 import { isoTime, object } from '../adapters/_shared/transcript.ts';
 import { filterBindRecords, isTraceControl } from '../adapters/_shared/bind-records.ts';
 import type { CodexSnapshot } from '../adapters/codex-cli/types.ts';
@@ -63,9 +64,11 @@ export interface Batch {
     createdAt: string;
 }
 type Row = Record<string, unknown>;
+type TrimBudget = { maxId: number; limit: number; bytes: number };
 interface Project { id: string; name: string; root: string; createdAt: string }
 const now = () => new Date().toISOString();
 const historyRetentionMonths = 3;
+const traceRetentionDays = 7;
 const visibleTraceSql = "COALESCE(json_extract(raw,'$.type'),'') NOT IN ('memos-bind-operation','memos-skill-read')";
 // A WorkBuddy Stop notification and its native final answer have distinct source IDs.
 function workBuddyFinalIdentity(turn: string | undefined, raw: Row, message: Message) {
@@ -119,6 +122,10 @@ CREATE TABLE IF NOT EXISTS space_names(connectionId TEXT NOT NULL,spaceId TEXT N
 CREATE TABLE IF NOT EXISTS space_domains(baseUrl TEXT NOT NULL,spaceId TEXT NOT NULL,domains TEXT NOT NULL,PRIMARY KEY(baseUrl,spaceId));
 CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY,agentType TEXT NOT NULL,nativeSessionId TEXT NOT NULL,cwd TEXT NOT NULL,taskId TEXT REFERENCES tasks(id),objectId TEXT NOT NULL,currentTurnId TEXT,overview TEXT,parentNativeSessionId TEXT,createdAt TEXT NOT NULL,UNIQUE(agentType,nativeSessionId));
 CREATE TABLE IF NOT EXISTS turns(id TEXT PRIMARY KEY,sessionId TEXT REFERENCES sessions(id),nativeKey TEXT NOT NULL,createdAt TEXT NOT NULL,UNIQUE(sessionId,nativeKey));
+CREATE TABLE IF NOT EXISTS local_turn_state(
+    conversationId TEXT PRIMARY KEY REFERENCES turns(id) ON DELETE CASCADE,
+    outcome TEXT, pendingTargets TEXT, connectionId TEXT);
+CREATE INDEX IF NOT EXISTS pending_local_turns ON local_turn_state(conversationId) WHERE pendingTargets IS NOT NULL;
 CREATE TABLE IF NOT EXISTS traces(id INTEGER PRIMARY KEY AUTOINCREMENT,sessionId TEXT REFERENCES sessions(id),conversationId TEXT,sourceId TEXT NOT NULL,raw TEXT NOT NULL,message TEXT NOT NULL,batchId TEXT,createdAt TEXT NOT NULL,UNIQUE(sessionId,sourceId));
 CREATE INDEX IF NOT EXISTS trace_source ON traces(sourceId);
 CREATE TABLE IF NOT EXISTS batches(id TEXT PRIMARY KEY,sessionId TEXT REFERENCES sessions(id),objectId TEXT NOT NULL,spaceId TEXT,messages TEXT NOT NULL,status TEXT NOT NULL,uploaded INTEGER NOT NULL DEFAULT 0,attempts INTEGER NOT NULL DEFAULT 0,error TEXT,taskId TEXT,processingStatus TEXT,createdAt TEXT NOT NULL);
@@ -157,6 +164,33 @@ CREATE TABLE IF NOT EXISTS diagnostics(id INTEGER PRIMARY KEY AUTOINCREMENT,mess
         this.cloudDiagnostics = new CloudDiagnostics(this.db, path);
         this.creation = new CreateContexts(this, path);
         this.migrateConnections(path);
+        // The unbound placeholder is consumed in the same transaction as the next binding.
+        this.db.exec('SAVEPOINT capture_schema');
+        try {
+            for (const [table, fields] of Object.entries({
+                bindings: ['detachedFrom','triggerSession','triggerTurn','triggerAt'],
+                traces: ['receivedAt'],
+                local_turn_state: ['promptAt','captureStatus','contentHash','revision INTEGER DEFAULT 0','gapReason']
+            })) {
+                const columns = new Set(this.rows('PRAGMA table_info('+table+')').map(row=>row.name));
+                for (const field of fields) if (!columns.has(field.split(' ')[0]))
+                    this.db.exec('ALTER TABLE '+table+' ADD COLUMN '+field+(field.includes(' ')?'':' TEXT'));
+            }
+            if (this.row("SELECT 1 FROM sqlite_master WHERE name='detached_scopes'")) this.db.exec(`
+                UPDATE bindings SET detachedFrom=(SELECT spaceId FROM detached_scopes WHERE scopeId=objectId) WHERE spaceId IS NULL;
+                DROP TABLE detached_scopes`);
+            if (this.row("SELECT 1 FROM sqlite_master WHERE name='prompt_receipts'")) this.db.exec(`
+                INSERT INTO local_turn_state(conversationId,promptAt) SELECT conversationId,receivedAt FROM prompt_receipts WHERE 1
+                ON CONFLICT(conversationId) DO UPDATE SET promptAt=excluded.promptAt;
+                DROP TABLE prompt_receipts`);
+            this.db.exec(`DROP TABLE IF EXISTS create_turn_exclusions;
+                CREATE INDEX IF NOT EXISTS capture_gaps ON local_turn_state(conversationId) WHERE captureStatus='incomplete';
+                CREATE TABLE IF NOT EXISTS native_checkpoints(agentType TEXT,source TEXT,revision TEXT NOT NULL,
+                PRIMARY KEY(agentType,source)) WITHOUT ROWID;
+                CREATE TABLE IF NOT EXISTS pending_fragments(sessionId TEXT REFERENCES sessions(id) ON DELETE CASCADE,
+                sourceId TEXT,receivedAt TEXT NOT NULL,body TEXT NOT NULL,PRIMARY KEY(sessionId,sourceId));
+                RELEASE capture_schema`);
+        } catch(error) { this.db.exec('ROLLBACK TO capture_schema; RELEASE capture_schema'); throw error; }
         const metadata = this.rows('PRAGMA table_info(space_names)');
         for (const [column, type] of Object.entries({accessStatus:"TEXT NOT NULL DEFAULT 'unknown'", checkedAt:'INTEGER', deniedAt:'INTEGER', lastErrorCode:'TEXT'}))
             if (!metadata.some(item => item.name === column)) this.db.exec(`ALTER TABLE space_names ADD COLUMN ${column} ${type}`);
@@ -282,6 +316,7 @@ INSERT OR IGNORE INTO project_agents(projectId,agentType) SELECT t.projectId,s.a
                 }
                 this.db.exec('DROP TABLE IF EXISTS codex_event_meta; DELETE FROM traces; DELETE FROM batches; UPDATE sessions SET currentTurnId=NULL; DELETE FROM turns');
                 // Background transcript readers resume with the same bindings, at the new capture boundary.
+                if (tables.has('agent_capture_periods')) this.db.prepare('UPDATE agent_capture_periods SET startedAt=max(startedAt,?) WHERE endedAt IS NULL').run(now());
                 if (tables.has('capture_windows')) this.db.prepare('UPDATE capture_windows SET startedAt=max(startedAt,?) WHERE endedAt IS NULL').run(now());
                 if (!this.rows('PRAGMA table_info(turns)').some(row => row.name === 'completedAt'))
                     this.db.exec('ALTER TABLE turns ADD COLUMN completedAt TEXT');
@@ -358,7 +393,44 @@ INSERT OR IGNORE INTO project_agents(projectId,agentType) SELECT t.projectId,s.a
     }
     // Invalidate concurrent Codex reads only after the service commits an eviction.
     codexExpiryRevision = 0;
-    expireLiveTraces(deliveries: Deliveries, pressure?: {maxId:number; limit:number; bytes:number}): number {
+    private traceEvictionIds(today: Date, pressure?: TrimBudget) {
+        const boundary = new Date(today);
+        boundary.setDate(boundary.getDate() - traceRetentionDays);
+        boundary.setHours(0, 0, 0, 0);
+        const age = 'coalesce(julianday(t.createdAt),0)';
+        const candidate = pressure ? 't.id<=?' : `${age}<julianday(?)`;
+        const threshold = pressure?.maxId ?? boundary.toISOString();
+        // The age index keeps an ordinary maintenance pass cheap when no rows are old enough.
+        // Turn IDs are strings. A legacy trace without a turn keeps its own integer ID.
+        const oldest = this.db.prepare(`SELECT DISTINCT coalesce(t.conversationId,t.id) AS key FROM traces t
+            WHERE ${candidate} ORDER BY ${age},t.id`);
+        // Every member must qualify, including late arrivals and protected uploads.
+        const eligible = pressure ? `${candidate}
+            AND NOT EXISTS(SELECT 1 FROM turns u WHERE u.id=t.conversationId AND u.completedAt IS NULL AND t.isLive=1)
+            AND NOT EXISTS(SELECT 1 FROM batches b WHERE b.id=t.batchId AND b.status IN ('pending','sending','deferred','blocked'))
+            AND NOT EXISTS(SELECT 1 FROM batch_traces bt JOIN batch_deliveries d ON d.batchId=bt.batchId
+                WHERE bt.traceId=t.id AND (d.status IN ('pending','sending','blocked') OR d.acceptanceUnknown=1))` : candidate;
+        const members = `SELECT t.id, (${eligible}) AS eligible,
+            ${pressure ? 'octet_length(t.raw)+octet_length(t.message)' : '0'} AS bytes FROM traces t`;
+        const turn = this.db.prepare(`${members} WHERE t.conversationId=?`);
+        const orphan = this.db.prepare(`${members} WHERE t.id=?`);
+        const ids: number[] = [];
+        const limit = pressure?.limit ?? 100;
+        let remaining = pressure ? Math.min(pressure.bytes, 16 * 1024 ** 2) : Infinity;
+        for (const {key} of oldest.iterate(threshold)) {
+            const group = (typeof key === 'string' ? turn : orphan).all(threshold, key);
+            if (group.some(member => !member.eligible)) continue;
+            // Bound work between turns. A single large turn must still make progress.
+            if (ids.length && ids.length + group.length > limit) break;
+            for (const member of group) {
+                ids.push(Number(member.id));
+                remaining -= Number(member.bytes);
+            }
+            if (ids.length >= limit || remaining <= 0) break;
+        }
+        return ids;
+    }
+    expireLiveTraces(deliveries: Deliveries, pressure?: TrimBudget): number {
         const instant = new Date();
         // Tomorrow shifted back gives the indexed scan a safe upper bound even at a short month's end.
         const ceiling = new Date(instant);
@@ -366,31 +438,19 @@ INSERT OR IGNORE INTO project_agents(projectId,agentType) SELECT t.projectId,s.a
         ceiling.setMonth(ceiling.getMonth() - historyRetentionMonths);
         this.db.exec('BEGIN IMMEDIATE');
         try {
-            const cutoff = instant.getTime() - retentionMs;
             if (!pressure) {
+                const cutoff = instant.getTime() - retentionMs;
+                this.db.prepare('DELETE FROM pending_fragments WHERE receivedAt<?').run(new Date(cutoff).toISOString());
                 this.db.prepare('DELETE FROM history_downloads WHERE createdAt<? AND trace_expiry(createdAt)<?').run(ceiling.toISOString(), instant.getTime());
                 this.db.prepare('DELETE FROM recalls WHERE coalesce(julianday(createdAt),0)<=julianday(?)').run(new Date(cutoff).toISOString());
                 deliveries.expireHistoryBodies(cutoff);
             }
-            // Early eviction must not cancel an upload, split an in-flight request or race new captures.
-            const eligible = pressure ? `t.id<=?
-                AND NOT EXISTS(SELECT 1 FROM turns u WHERE u.id=t.conversationId AND u.completedAt IS NULL AND t.isLive=1)
-                AND NOT EXISTS(SELECT 1 FROM batches b WHERE b.id=t.batchId AND b.status IN ('pending','sending','deferred','blocked'))
-                AND NOT EXISTS(SELECT 1 FROM batch_traces bt JOIN batch_deliveries d ON d.batchId=bt.batchId
-                    WHERE bt.traceId=t.id AND (d.status IN ('pending','sending','blocked') OR d.acceptanceUnknown=1))`
-                : 'coalesce(julianday(t.createdAt),0)<=julianday(?)';
-            const expired = this.rows(`SELECT t.id,t.sourceId,t.sourceId AS storedKey,m.sourceId AS eventKey,
-                octet_length(t.raw)+octet_length(t.message) AS bodyBytes,coalesce(s.agentType,'codex-cli') AS agentType,
+            const ids = this.traceEvictionIds(instant, pressure);
+            const expired = ids.length ? this.rows(`SELECT t.id,t.sourceId,t.sourceId AS storedKey,m.sourceId AS eventKey,
+                coalesce(s.agentType,'codex-cli') AS agentType,
                 coalesce(m.originSessionId,s.nativeSessionId) AS nativeSessionId
                 FROM traces t LEFT JOIN sessions s ON s.id=t.sessionId LEFT JOIN codex_event_meta m ON m.traceId=t.id
-                WHERE ${eligible}
-                ORDER BY coalesce(julianday(t.createdAt),0),t.id LIMIT ?`, pressure?.maxId ?? new Date(cutoff).toISOString(),pressure?.limit ?? 100);
-            if (pressure) {
-                // Limit WAL growth and avoid evicting a whole page of large transcripts at once.
-                let remaining = Math.min(pressure.bytes,16*1024**2);
-                const end = expired.findIndex(row=>(remaining -= Number(row.bodyBytes)) <= 0);
-                if (end >= 0) expired.length = end+1;
-            }
+                WHERE t.id IN (SELECT value FROM json_each(?))`, JSON.stringify(ids)) : [];
             if (expired.length) {
                 const remember = this.db.prepare('INSERT OR IGNORE INTO expired_trace_sources VALUES(?,?,?)');
                 for (const row of expired) {
@@ -404,7 +464,6 @@ INSERT OR IGNORE INTO project_agents(projectId,agentType) SELECT t.projectId,s.a
                         if (alias) save((alias.hook ? 'native:' : 'hook:') + alias.key);
                     }
                 }
-                const ids = expired.map(row => Number(row.id));
                 deliveries.expireTraces(ids);
                 this.codex.expireTraces(ids);
                 this.db.prepare('DELETE FROM traces WHERE id IN (SELECT value FROM json_each(?))').run(JSON.stringify(ids));
@@ -412,7 +471,7 @@ INSERT OR IGNORE INTO project_agents(projectId,agentType) SELECT t.projectId,s.a
             }
             this.db.exec('COMMIT');
             if (expired.some(row=>row.agentType==='codex-cli')) this.codexExpiryRevision++;
-            return expired.length;
+            return ids.length;
         } catch (error) { this.db.exec('ROLLBACK'); throw error; }
     }
     close() { this.db.close(); }
@@ -450,6 +509,7 @@ INSERT OR IGNORE INTO project_agents(projectId,agentType) SELECT t.projectId,s.a
                 project.name = String(association!.localName);
             }
             const sessions = this.rows('SELECT * FROM sessions WHERE agentType=? AND cwd=? AND (parentNativeSessionId IS NULL OR objectId=?)', agentType, root, scopeId);
+            this.memory.captureStart(agentType);
             this.bind(scopeId, spaceId, baseUrl, spaceName, nextTurnOnly);
             for (const session of sessions) {
                 // Preserve session/turn identities, raw traces, payloads and retry counters.
@@ -476,7 +536,7 @@ INSERT OR IGNORE INTO project_agents(projectId,agentType) SELECT t.projectId,s.a
         }
         const cwd = resolve(event.cwd);
         const parent = event.parentNativeSessionId ? this.row('SELECT * FROM sessions WHERE agentType=? AND nativeSessionId=?', event.agentType, event.parentNativeSessionId) as unknown as Session | undefined : undefined;
-        const scope = (parent && this.memory.forSession(parent)) || this.memory.resolve(event.agentType, cwd);
+        const scope = (parent && this.memory.localSession(parent)) || (this.home || this.config ? this.memory.local(event.agentType, cwd) : undefined) || this.memory.resolve(event.agentType, cwd);
         const project = scope ? this.row('SELECT * FROM projects WHERE id=?', scope.projectId) as unknown as Project : this.projectForDirectory(cwd);
         const taskId = randomUUID(), objectId = String(scope?.id ?? project?.id ?? taskId), id = randomUUID(), createdAt = now();
         const ownTransaction = !this.db.isTransaction;
@@ -646,6 +706,7 @@ AND EXISTS(SELECT 1 FROM bindings WHERE objectId=? AND connectionId=? AND spaceI
                     .run(spaceId.trim(), binding.baseUrl, binding.connectionId, objectId);
             if (!this.binding(objectId)) {
                 this.db.prepare('INSERT INTO bindings(objectId,spaceId,baseUrl,name,status,connectionId) VALUES(?,NULL,?,?,?,?)').run(objectId, binding.baseUrl, '', 'unbound', binding.connectionId);
+                this.db.prepare('UPDATE bindings SET detachedFrom=? WHERE objectId=? AND spaceId IS NULL').run(spaceId.trim(),objectId);
                 this.memory.deactivate(objectId, now());
             }
             if (removed.changes) this.db.prepare('UPDATE sessions SET overview=NULL WHERE objectId=?').run(objectId);
@@ -696,11 +757,13 @@ AND EXISTS(SELECT 1 FROM bindings WHERE objectId=? AND connectionId=? AND spaceI
         this.db.prepare("UPDATE recalls SET status='delivered-to-host' WHERE sessionId=? AND kind='initial' AND status='prepared'").run(sessionId);
     }
     admittedTraces(agentType: string, scopeId: string | undefined, records: TraceInput[]): TraceInput[] {
+        const start = scopeId ? this.memory.captureStart(agentType) : undefined;
+        if (scopeId && (!start || this.row('SELECT agentType FROM project_agents WHERE id=?',scopeId)?.agentType !== agentType)) return [];
         return records.flatMap(input => {
             const record = isTraceControl(input) ? input : normalizeTaskTrace(agentType, input);
             if (!record?.message) return [];
-            const time = isoTime(object(input.raw).createdAt) ?? record.message.chat_time;
-            return !scopeId || this.memory.allows(scopeId, time) ? [record] : [];
+            const time = isoTime(object(input.raw).createdAt) ?? isoTime(record.message.chat_time);
+            return !start || !time || time >= start ? [record] : [];
         });
     }
     capture(sessionId: string, records: TraceInput[], replaceCursorHooks?: ReadonlySet<string>) {
@@ -708,20 +771,20 @@ AND EXISTS(SELECT 1 FROM bindings WHERE objectId=? AND connectionId=? AND spaceI
         if (!session)
             throw new Error('Session not found');
         const scope = this.memory.get(session.objectId);
-        if (scope && (!scope.spaceIds.length || this.revokedSession(session.agentType, session.nativeSessionId))) return 0;
+        if (scope && !this.memory.configured(session.agentType)) return 0;
         if (records.length) this.requireCaptureSpace();
         let added = 0, restored = false;
+        const touched = new Set<string>();
         const own = !this.db.isTransaction;
         if (own) this.db.exec('BEGIN');
         try {
             records = this.filterBindings(sessionId, this.admittedTraces(session.agentType, scope?.id, records));
             for (const input of records) {
-                if (this.creation.recordExcluded(sessionId, input.nativeTurnId, this.memory.recordTime(input.raw) ?? input.message?.chat_time)) continue;
                 const record = isTraceControl(input) ? input : stripImages(input);
                 if (!record?.message || !isTraceControl(record) && !hasTaskContent(record.message)) continue;
                 if (!record.sourceId)
                     throw new Error('Raw record lacks a stable source identifier');
-                // Callback receipts authorize capture. The trace's own clock starts at its first insert.
+                const receivedAt = input.receivedAt === null ? null : isoTime(input.receivedAt) ?? isoTime(object(input.raw).createdAt) ?? now();
                 if (Object.hasOwn(object(record.raw), 'createdAt')) {
                     const { createdAt: _receipt, ...raw } = object(record.raw);
                     record.raw = raw;
@@ -743,8 +806,13 @@ AND EXISTS(SELECT 1 FROM bindings WHERE objectId=? AND connectionId=? AND spaceI
                     continue;
                 }
                 const turn = record.nativeTurnId ? this.startTurn(sessionId, record.nativeTurnId, false).id : session.currentTurnId;
-                const result = this.db.prepare('INSERT OR IGNORE INTO traces(sessionId,conversationId,sourceId,raw,message,createdAt,isLive) VALUES(?,?,?,?,?,?,?)').run(sessionId, turn ? String(turn) : null, this.sourceKey(record.sourceId), encodeTraceRaw(record.raw, record.message), JSON.stringify(message), now(), scope?.agentType === session.agentType && scope.spaceIds.length ? 1 : 0);
+                const result = this.db.prepare('INSERT OR IGNORE INTO traces(sessionId,conversationId,sourceId,raw,message,createdAt,isLive,receivedAt) VALUES(?,?,?,?,?,?,?,?)').run(sessionId, turn ? String(turn) : null, this.sourceKey(record.sourceId), encodeTraceRaw(record.raw, record.message), JSON.stringify(message), now(), scope?.agentType === session.agentType ? 1 : 0,receivedAt);
                 added += Number(result.changes);
+                if (turn && result.changes) touched.add(String(turn));
+            }
+            for (const id of touched) {
+                if (this.row('SELECT 1 FROM turns WHERE id=? AND completedAt IS NOT NULL',id))
+                    this.updateCaptureState(session,id);
             }
             if (added || restored || records.some(record => isTraceControl(record) || Array.isArray(object(record.raw).bindCallIds))) this.refreshUnsentBatches(session.id);
             if (own) this.db.exec('COMMIT');
@@ -927,7 +995,7 @@ AND json_extract(t.raw,'$.status')='completed' AND json_extract(t.message,'$.rol
         this.db.prepare('UPDATE batches SET messages=?,status=?,error=? WHERE id=?').run(snapshot.payload, snapshot.status, snapshot.error, batch.id);
         return true;
     }
-    finalizeTurn(sessionId: string, nativeKey?: string, completedAt?: string) {
+    finalizeTurn(sessionId: string, nativeKey?: string, completedAt?: string, outcome?: 'cancelled' | 'failed' | 'interrupted') {
         const session = this.session(sessionId);
         if (!session) throw new Error('Session not found');
         let turn = nativeKey
@@ -941,25 +1009,88 @@ AND json_extract(t.raw,'$.status')='completed' AND json_extract(t.message,'$.rol
             this.db.prepare('UPDATE traces SET conversationId=? WHERE sessionId=? AND conversationId IS NULL').run(String(turn.id), sessionId);
         }
         if (turn.completedAt) return;
-        const own = !this.db.isTransaction;
-        if (own) this.db.exec('BEGIN');
+        const scope = this.memory.forSession(session);
+        const destinations = scope && this.rows('SELECT spaceId,boundAt FROM bindings WHERE objectId=? AND connectionId=? AND spaceId IS NOT NULL',
+            session.objectId,scope.connectionId);
+        const id = String(turn.id);
+        this.db.exec('SAVEPOINT complete_local_turn');
         try {
-            const traces = this.uploadTraces(sessionId, this.turnTraces(sessionId, String(turn.id)));
-            if (traces.length && !this.creation.turnExcluded(sessionId, String(turn.id))) {
-                // Assemble once at completion; the upload worker reuses this exact snapshot.
-                const messages = traces.map(trace => trace.message);
-                const snapshot = this.liveSnapshot(JSON.stringify(messages), session.objectId);
-                const id = randomUUID();
-                this.db.prepare('INSERT INTO batches(id,sessionId,objectId,conversationId,messages,status,error,createdAt,spaceIds) VALUES(?,?,?,?,?,?,?,?,?)').run(id, sessionId, session.objectId, String(turn.id), snapshot.payload, snapshot.status, snapshot.error, now(), snapshot.targets);
-                this.db.prepare('UPDATE traces SET batchId=? WHERE sessionId=? AND conversationId=?').run(id, sessionId, String(turn.id));
-            }
-            this.db.prepare('UPDATE turns SET completedAt=? WHERE id=?').run(completedAt ?? now(), String(turn.id));
-            if (own) this.db.exec('COMMIT');
-            this.onUploadQueued?.();
-        } catch (error) { if (own) this.db.exec('ROLLBACK'); throw error; }
+            this.db.prepare('UPDATE turns SET completedAt=? WHERE id=?').run(completedAt ?? now(), id);
+            this.db.prepare(`INSERT INTO local_turn_state(conversationId,outcome,pendingTargets,connectionId) VALUES(?,?,?,?)
+                ON CONFLICT(conversationId) DO UPDATE SET outcome=excluded.outcome,pendingTargets=excluded.pendingTargets,connectionId=excluded.connectionId`).run(id,outcome ?? null,
+                destinations?.length ? JSON.stringify(destinations) : null,scope?.connectionId ?? null);
+            this.updateCaptureState(session,id);
+            this.db.exec('RELEASE complete_local_turn');
+        } catch (error) {
+            this.db.exec('ROLLBACK TO complete_local_turn; RELEASE complete_local_turn');
+            throw error;
+        }
+        // An upload failure must not roll back captured records, including in adapter transactions.
+        try { this.prepareTurnUpload(session, id); }
+        catch (error) { this.diagnostic('Upload projection deferred: '+String(error)); }
+        this.onUploadQueued?.();
+    }
+
+    updateCaptureState(session: Session, turnId: string) {
+        const rows = this.turnTraces(session.id,turnId);
+        const messages = rows.map(row=>row.message as Message);
+        const gap = captureGap(messages,!!session.parentNativeSessionId);
+        const hash = createHash('sha256').update(JSON.stringify(messages)).digest('hex');
+        this.db.prepare(`UPDATE local_turn_state SET captureStatus=?,gapReason=?,contentHash=?,revision=revision+1
+            WHERE conversationId=? AND contentHash IS NOT ?`).run(gap ? 'incomplete' : 'complete',gap,hash,turnId,hash);
+    }
+
+    private prepareTurnUpload(session: Session, turnId: string, targets?: string[]) {
+        if (this.row("SELECT 1 FROM local_turn_state WHERE conversationId=? AND (captureStatus='incomplete' OR outcome IS NOT NULL)",turnId)) return;
+        const sessionId = session.id;
+        if (this.memory.get(session.objectId) && !this.memory.forSession(session)) return;
+        if (this.batchForTurn(turnId)) return;
+        const traces = this.uploadTraces(sessionId, this.turnTraces(sessionId, turnId));
+        if (!traces.length) return;
+        const snapshot = this.liveSnapshot(JSON.stringify(traces.map(trace => trace.message)), session.objectId, undefined, targets);
+        const id = randomUUID();
+        this.db.exec('SAVEPOINT prepare_live_turn');
+        try {
+            this.db.prepare('INSERT INTO batches(id,sessionId,objectId,conversationId,messages,status,error,createdAt,spaceIds) VALUES(?,?,?,?,?,?,?,?,?)')
+                .run(id, sessionId, session.objectId, turnId, snapshot.payload, snapshot.status, snapshot.error, now(), snapshot.targets);
+            this.db.prepare('UPDATE traces SET batchId=? WHERE sessionId=? AND conversationId=?').run(id, sessionId, turnId);
+            this.db.prepare('UPDATE local_turn_state SET pendingTargets=NULL WHERE conversationId=?').run(turnId);
+            this.db.exec('RELEASE prepare_live_turn');
+        } catch (error) {
+            this.db.exec('ROLLBACK TO prepare_live_turn; RELEASE prepare_live_turn');
+            throw error;
+        }
+    }
+
+    // Only an exact creation grant may wake a previously unbound local round.
+    preparePendingUploads() {
+        // Resume interrupted projections only for the exact original binding generation.
+        for (const row of this.rows(`SELECT u.sessionId,l.* FROM local_turn_state l JOIN turns u ON u.id=l.conversationId
+            WHERE pendingTargets IS NOT NULL AND outcome IS NULL AND captureStatus IS NOT 'incomplete' AND EXISTS(SELECT 1 FROM traces t WHERE t.conversationId=u.id)`)) {
+            const session = this.session(String(row.sessionId));
+            if (!session || !this.matchesConnection(String(row.connectionId))) continue;
+            const targets = this.rows(`SELECT b.spaceId FROM bindings b JOIN json_each(?) j
+                ON b.spaceId=json_extract(j.value,'$.spaceId') AND b.boundAt=json_extract(j.value,'$.boundAt')
+                WHERE b.objectId=? AND b.connectionId=?`,String(row.pendingTargets),session.objectId,String(row.connectionId));
+            if (targets.length) this.prepareTurnUpload(session,String(row.conversationId),targets.map(r=>String(r.spaceId)));
+            else this.db.prepare('UPDATE local_turn_state SET pendingTargets=NULL WHERE conversationId=?').run(String(row.conversationId));
+        }
+        for (const row of this.rows(`SELECT s.id AS sessionId,u.id AS turnId,g.spaceId,r.rootTurnId FROM creation_upload_grants g
+            JOIN bindings b ON b.objectId=g.scopeId AND b.spaceId=g.spaceId AND b.boundAt=g.boundAt AND b.connectionId=g.connectionId
+            JOIN sessions s ON s.nativeSessionId=g.nativeSessionId AND s.objectId=g.scopeId
+            JOIN turns u ON u.sessionId=s.id AND u.nativeKey=turn_key(g.nativeTurnId)
+            LEFT JOIN codex_rounds r ON r.conversationId=u.id
+            WHERE (u.completedAt IS NOT NULL OR r.captureStatus='complete')
+            AND NOT EXISTS(SELECT 1 FROM batches WHERE conversationId=u.id)`)) {
+            const owner = this.session(String(row.sessionId));
+            if (!owner || !this.memory.forSession(owner)) continue;
+            if (row.rootTurnId) this.prepareCodexUploads(true,[String(row.rootTurnId)]);
+            else this.prepareTurnUpload(owner,String(row.turnId),[String(row.spaceId)]);
+        }
     }
     private turnTraces(sessionId: string, conversationId: string) {
-        return orderCursorTraces(this.rows('SELECT * FROM traces WHERE sessionId=? AND conversationId=? ORDER BY id', sessionId, conversationId).map(row => ({ ...row, message: JSON.parse(String(row.message)) })));
+        const rows = this.rows('SELECT * FROM traces WHERE sessionId=? AND conversationId=? ORDER BY id', sessionId, conversationId);
+        return orderTurnTraces(orderCaptured(rows.map(row => ({ ...row, message: JSON.parse(String(row.message)) }))));
     }
     private get batchOrder() {
         // Legacy migrations run before the Codex schema is initialized.
@@ -1048,7 +1179,7 @@ AND json_extract(t.raw,'$.status')='completed' AND json_extract(t.message,'$.rol
         const selected = byTurn
             ? this.rows(`SELECT * FROM traces WHERE sessionId=? AND ${visibleTraceSql} AND ${groupKey} IN (SELECT ${groupKey} FROM traces WHERE sessionId=? AND ${visibleTraceSql} GROUP BY ${groupKey} ORDER BY MIN(id) LIMIT ? OFFSET ?) ORDER BY id`, id, id, size, (page - 1) * size)
             : this.rows(`SELECT * FROM traces WHERE sessionId=? AND ${visibleTraceSql} ORDER BY id LIMIT ? OFFSET ?`, id, size, (page - 1) * size);
-        const traces = orderCursorTraces(selected.map((r): Row => ({ ...r, ...readTrace(r) })));
+        const traces = orderCaptured(selected.map((r): Row => ({ ...r, ...readTrace(r) })));
         const grouped = new Map<string, { id: string; traces: Row[]; captureStatus?: string; uploadOutOfDate?: boolean }>();
         if (byTurn) for (const trace of traces) {
             const key = String(trace.conversationId ?? `trace:${trace.id}`);
@@ -1056,18 +1187,38 @@ AND json_extract(t.raw,'$.status')='completed' AND json_extract(t.message,'$.rol
             grouped.get(key)!.traces.push(trace);
         }
         const total = Number(this.row(`SELECT count(${byTurn ? `DISTINCT ${groupKey}` : '*'}) AS total FROM traces WHERE sessionId=? AND ${visibleTraceSql}`, id)?.total ?? 0);
-        return { session: this.session(id)!, traces, groups: [...grouped.values()], total };
+        const groups = [...grouped.values()];
+        for (const group of groups) group.traces = orderTurnTraces(group.traces);
+        return { session: this.session(id)!, traces: byTurn ? groups.flatMap(group => group.traces) : traces, groups, total };
+    }
+    private viewerTurnState(session: Session, group: Row & { traces: Row[] }) {
+        const id = String(group.id);
+        const state = this.row(`SELECT u.completedAt,l.outcome,l.captureStatus,l.gapReason,b.status,b.uploaded FROM turns u
+            LEFT JOIN local_turn_state l ON l.conversationId=u.id LEFT JOIN batches b ON b.conversationId=u.id
+            WHERE u.id=? AND u.sessionId=?`,id,session.id);
+        const messages = group.traces.map(row=>row.message as Message);
+        const hasUser = messages.some(message=>message.role==='user');
+        const hasAnswer = messages.some(isAnswer);
+        const executionStatus = group.executionStatus ?? state?.outcome ?? (state?.completedAt ? 'completed' : 'running');
+        const captureStatus = group.captureStatus ?? state?.captureStatus ?? (!state?.completedAt ? 'collecting'
+            : (hasUser || session.parentNativeSessionId) && (hasAnswer || state.outcome) ? 'complete' : 'incomplete');
+        const uploadStatus = state?.uploaded ? 'uploaded' : state?.status ?? (this.binding(session.objectId)?.spaceIds.length ? 'local_only' : 'waiting_space');
+        const bindingOperation = !!this.row(`SELECT 1 FROM traces WHERE conversationId=? AND
+            (json_extract(raw,'$.type')='memos-bind-operation' OR json_array_length(raw,'$.bindCallIds')>0) LIMIT 1`,id);
+        return { executionStatus, captureStatus, gapReason:state?.gapReason, uploadStatus, bindingOperation, missingTime: messages.some(message=>!message.chat_time),
+            userOnly: hasUser && !hasAnswer, assistantOnly: !hasUser && hasAnswer };
     }
     viewerSessionDetail(id: string, page: number, size: number) {
         const { session, groups, total } = this.codex.hasSession(id)
             ? this.codex.roundPage(id, page, size, 'turn') : this.tracePage(id, page, size, true);
+        const owner = this.session(id)!;
         const { nativeSessionId, agentType, title, cwd, createdAt } = session;
         return {
             session: { id, nativeSessionId, agentType, title, cwd, createdAt,
                 sourceStartedAt: 'sourceStartedAt' in session ? session.sourceStartedAt : undefined },
             groups: groups.map((group: Row & { traces: Row[] }) => ({
                 roundNumber: group.roundNumber, startedAt: group.startedAt,
-                executionStatus: group.executionStatus, captureStatus: group.captureStatus,
+                ...this.viewerTurnState(owner, group),
                 traces: group.traces.map(({ message, sessionId, originSessionId, agentPath }) =>
                     ({ message, sessionId, originSessionId, agentPath })),
             })),

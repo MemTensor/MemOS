@@ -115,6 +115,11 @@ function reasoningContent(value: unknown): { type: string; text: string }[] {
     });
 }
 
+// Call only for one submitted prompt and its following task records.
+export function workBuddyRequestIds(records: TraceInput[]): Set<string> {
+    return new Set(records.flatMap(r => r.message && r.nativeTurnId ? [r.nativeTurnId] : []));
+}
+
 /** Native WorkBuddy records carry the message timestamp outside provider bookkeeping. */
 export function historyTime(raw: Record<string, unknown>): string | undefined {
     return isoTime(object(raw.message).chat_time) ?? isoTime(object(raw.message).timestamp) ?? isoTime(raw.timestamp);

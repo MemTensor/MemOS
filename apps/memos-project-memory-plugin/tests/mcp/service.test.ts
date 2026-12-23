@@ -10,6 +10,7 @@ import { PluginService } from '../helpers/configured-service.ts';
 import { createLocalServer } from '../../src/server/http.ts';
 import { resolveMcpContext } from '../../src/mcp/context.ts';
 import { run } from '../../src/cli/run.ts';
+import { nativeMemos } from '../../src/adapters/_shared/native-memos-tool.ts';
 import { personalMemory } from '../../src/server/personal.ts';
 async function fixture(t: test.TestContext) {
     const home = await mkdtemp('/tmp/memos-eight-tools-');
@@ -171,7 +172,7 @@ async function fixture(t: test.TestContext) {
     t.after(async () => { await new Promise<void>(done => local.close(() => done())); await service.stop(); await new Promise<void>(done => cloud.close(() => done())); await rm(home, { recursive: true, force: true }); });
     const address = local.address();
     assert.ok(address && typeof address !== 'string');
-    return { localUrl: 'http://127.0.0.1:' + address.port, mode(value: string) { mode = value; }, get service() { return service; }, calls, call, cli, token, mcpContext, identity, home, scopeId, session,
+    return { request, localUrl: 'http://127.0.0.1:' + address.port, mode(value: string) { mode = value; }, get service() { return service; }, calls, call, cli, token, mcpContext, identity, home, scopeId, session,
         afterRead(fn: () => void) { afterRead = fn; },
         async restart() { await new Promise<void>(done => local.close(() => done())); await service.stop(); service = new PluginService(join(home, 'data'), { home, codexRoots: [] }); local = createLocalServer(service); local.listen(0, '127.0.0.1'); await once(local, 'listening'); },
     };
@@ -839,4 +840,119 @@ test('an unbound host cannot use CLI show to read project records', async t => {
     assert.doesNotMatch(JSON.stringify(unknown),/PRIVATE B/);
     f.mode('personal-detail');
     assert.equal((await f.cli('show','personal::record')).ok,true);
+});
+
+test('multimodal CLI sends all four attachment forms to both personal and bound project endpoints', async t => {
+    const f = await fixture(t);
+    const png = join(f.home, 'drawing.png'), pdf = join(f.home, '报告.pdf');
+    await writeFile(png, Buffer.from([1, 2, 3]));
+    await writeFile(pdf, '%PDF');
+    const cases = [
+        ['image', 'https://example.invalid/image.png', 'https://example.invalid/image.png'],
+        ['image', png, 'data:image/png;base64,AQID'],
+        ['file', 'https://example.invalid/doc.pdf', 'https://example.invalid/doc.pdf'],
+        ['file', pdf, 'data:application/pdf;base64,JVBERg=='],
+    ];
+    for (const project of [false, true]) {
+        for (const [kind, value, expected] of cases) {
+            const args = ['add', 'remember', '--attach', value];
+            const result = project ? await f.cli(...args, '--space-id', 'A') : await run(args, f.request, {});
+            assert.equal(result.status, 'ACCEPTED', JSON.stringify(result));
+            const { path, body } = f.calls.at(-1)!;
+            assert.ok(path.endsWith('/add/message'));
+            assert.deepEqual(body.space_ids, project ? ['A'] : undefined);
+            assert.deepEqual(body.messages[0].content, [
+                { type: 'text', text: 'remember' },
+                kind === 'image' ? { type: 'image_url', image_url: { url: expected } } : { type: 'file', file: { file_data: expected } },
+            ]);
+        }
+    }
+    assert.equal(f.calls.length, 8);
+});
+
+test('MCP and native writes preserve explicit attachments and reject invalid targets before sending', async t => {
+    const f = await fixture(t);
+    const path = join(f.home, 'test.png');
+    await writeFile(path, 'abc');
+    const url = 'https://example.invalid/report.pdf?name=wrong.png';
+    const messages = [{ role: 'user', content: '', attachments: ['test.png', url] }];
+    const expected = [
+        { type: 'image_url', image_url: { url: 'data:image/png;base64,YWJj' } },
+        { type: 'file', file: { file_data: url } },
+    ];
+    for (const name of ['add_materials', 'add_conclusions']) {
+        const result = await f.call(name, { messages, space_id: 'A', ...(name === 'add_conclusions' && { conclusions: ['verified'] }) });
+        assert.equal(result.status, 'ACCEPTED', JSON.stringify(result));
+        assert.deepEqual(f.calls.at(-1)!.body.messages[0], { role: 'user', content: expected });
+        assert.ok(result.data.deliveries[0].taskId);
+    }
+    assert.equal((await nativeMemos(['add', '--attach', path], f.token, f.request)).status, 'ACCEPTED');
+    assert.deepEqual(f.calls.at(-1)!.body.messages[0].content, expected.slice(0, 1));
+    assert.equal((await nativeMemos(['add', '--attach', 'test.png'], f.token, f.request)).status, 'INVALID_INPUT');
+    assert.equal((await f.call('add_materials', { messages, space_id: 'C' })).status, 'OUT_OF_SCOPE');
+    assert.equal((await f.call('add_materials', { messages: [{ role: 'user', content: [{ type: 'file', file: {} }] }] })).status, 'INVALID_INPUT');
+    assert.equal(f.calls.length, 3);
+});
+
+test('message-level attachments have identical CLI and MCP wire output with original roles and timestamps', async t => {
+    const f = await fixture(t);
+    const doc = join(f.home, 'data.json'), input = join(f.home, 'manifest.json');
+    await writeFile(doc, '{}');
+    const messages = [
+        { role: 'user', content: 'version 1', attachments: ['https://example.invalid/a.JPG'], chat_time: '2026-12-22T19:00:00Z' },
+        { role: 'assistant', content: 'reviewed' },
+        { role: 'user', content: 'version 2', attachments: [doc] },
+    ];
+    await writeFile(input, JSON.stringify({ messages }));
+    assert.equal((await f.cli('add', '--input', input, '--space-id', 'A')).status, 'ACCEPTED');
+    assert.equal((await f.call('add_materials', { messages, space_id: 'A' })).status, 'ACCEPTED');
+    assert.deepEqual(f.calls[0].body.messages, f.calls[1].body.messages);
+    assert.deepEqual(f.calls[0].body.messages, [
+        { role: 'user', chat_time: messages[0].chat_time, content: [
+            { type: 'text', text: 'version 1' }, { type: 'image_url', image_url: { url: 'https://example.invalid/a.JPG' } },
+        ] },
+        { role: 'assistant', content: 'reviewed' },
+        { role: 'user', content: [
+            { type: 'text', text: 'version 2' }, { type: 'file', file: { file_data: 'data:application/json;base64,e30=' } },
+        ] },
+    ]);
+    for (const bad of [{ content: 'x', attachments: ['https://example.invalid/download?id=a.pdf'] },
+        { content: [{ type: 'input_image', image_url: 'test.png' }] }, { content: 'x', attachments: [{ path: doc }] }]) {
+        const invalid = { messages: [{ role: 'user', ...bad }] };
+        await writeFile(input, JSON.stringify(invalid));
+        assert.equal((await f.cli('add', '--input', input)).status, 'INVALID_INPUT');
+        assert.equal((await f.call('add_materials', invalid)).status, 'INVALID_INPUT');
+    }
+    assert.equal(f.calls.length, 2);
+});
+
+test('automatic capture stores placeholders, preserves time and skips attachment payloads on the wire', async t => {
+    const f = await fixture(t);
+    const stamp = new Date(Date.now() + 500).toISOString();
+    const document = { type: 'file', file: { file_data: 'data:application/pdf;base64,JVBERi0xLjQK' } };
+    const picture = { type: 'image_url', image_url: { url: 'data:image/png;base64,AQID' } };
+    const args = JSON.stringify({ messages: [{ role: 'user', content: [document, picture] }] });
+    const rows = [
+        { role: 'user', content: [{type: 'text', text: 'question'}, document, picture] },
+        { role: 'assistant', content: '', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'add_materials', arguments: args } }] },
+        { role: 'tool', tool_call_id: 'c1', content: 'receipt' },
+        { role: 'assistant', content: 'answer' },
+    ];
+    const store = f.service.store;
+    store.capture(f.session.id, rows.map((row, i) => {
+        const message = { ...row, chat_time: stamp };
+        return { nativeTurnId: 'turn', sourceId: 'attachment-' + i, raw: { timestamp: stamp, message }, message };
+    }));
+    const stored = store.rows('SELECT message,raw FROM traces WHERE sessionId=? ORDER BY id', f.session.id);
+    assert.equal(stored.length, rows.length);
+    assert.doesNotMatch(JSON.stringify(stored), /JVBERi0xLjQK|AQID/);
+    const question = JSON.parse(String(stored[0].message));
+    assert.equal(question.chat_time, stamp);
+    assert.deepEqual(question.content.map((part: {text:string}) => part.text), ['question', '[file]', '[image]']);
+    store.finalizeTurn(f.session.id, 'turn');
+    await f.service.sync();
+    const sent = f.calls.filter(row => row.path.endsWith('/add/message')).flatMap(row => row.body.messages);
+    assert.ok(sent.some(row => row.content === 'answer'));
+    assert.ok(sent.some(row => row.tool_calls?.[0]?.id === 'c1'));
+    assert.doesNotMatch(JSON.stringify(sent), /JVBERi0xLjQK|AQID|file_data/);
 });
