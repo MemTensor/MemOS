@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 
 from memos.log import get_logger
 from memos.project_dbs import sql
+from memos.project_dbs.item import experience_text
 
 from .add_entry_fields import experience_retired
 from .add_layout import child_key
@@ -56,8 +57,7 @@ def topic_item_content(kind: str, item: dict) -> str:
     if kind != "experience":
         return item.get("content") or ""
     card = item.get("card") or item.get("info") or {}
-    text = "｜".join(str(card[key]) for key in ("task", "problem", "apply_steps") if card.get(key))
-    return cut_at_sentence(text, LIMITS.experience)[0]
+    return cut_at_sentence(experience_text(card), LIMITS.experience)[0]
 
 
 def ranked_topics(

@@ -79,7 +79,7 @@ CREATE TABLE IF NOT EXISTS project_memory.project_entries (
     entry_type          TEXT NOT NULL CHECK (entry_type IN ('decision', 'experience', 'timeline')),
     status              SMALLINT NOT NULL DEFAULT 0 CHECK (status IN (0, 1, 2)),  -- 0 active / 1 archived / 2 conflict
     parent_decision_id  TEXT,                                   -- 决策的 archived、conflict 行：所属决策的 id
-    content             TEXT NOT NULL,                          -- 正文；经验为卡片拼成的 task｜problem｜apply_steps
+    content             TEXT NOT NULL,                          -- 正文；经验为 task｜problem｜apply_conditions｜apply_steps，跳过空字段
     chat_time           TIMESTAMPTZ NOT NULL,                   -- 发生时间，取自对应消息的 chat_time
     user_ids            TEXT[] NOT NULL DEFAULT '{}',           -- 相关成员
     extra               JSONB NOT NULL DEFAULT '{}'::JSONB,     -- 展示字段，结构见 item.py

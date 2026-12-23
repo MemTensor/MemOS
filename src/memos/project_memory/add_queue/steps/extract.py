@@ -87,6 +87,7 @@ class ExtractStep(AddStep):
                 "draft_notes": state["draft_notes"],
                 "input_truncations": state["input_truncations"],
                 "experience_truncations": state["experience_truncations"],
+                "experience_success_ids": state["experience_success_ids"],
                 "dropped_drafts": state["dropped_drafts"],
             }
             set_organize_result(job, jsonable(data))

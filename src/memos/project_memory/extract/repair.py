@@ -73,6 +73,26 @@ def repair_draft(
         return draft
     if not isinstance(quote, str) or not quote.strip():
         return draft
+    if draft.get("kind") == "experience":
+        before = draft.get("card") or {}
+        after = repaired.get("card") or {}
+        evidence_fields = (
+            "task",
+            "problem",
+            "apply_conditions",
+            "apply_steps",
+            "validation",
+            "signal",
+            "status",
+        )
+        if quote != draft.get("quote") or any(
+            before.get(k) != after.get(k) for k in evidence_fields
+        ):
+            # Explicit False also prevents S4's legacy fallback to a substring of the quote.
+            after["validation_witnessed"] = False
+        elif "validation_witnessed" in before:
+            after["validation_witnessed"] = before["validation_witnessed"]
+        repaired["card"] = after
     if draft.get("kind") == timeline.KIND:
         original = draft["content"]
         if quote != draft["quote"] or timeline_checks.invalid_content(repaired):

@@ -56,7 +56,7 @@ def plan_with(*ids):
 def test_revised_experience_prompt():
     prompt = experience.prompt({"experience_limit": "123"})
     assert "content 最多 123 字" in prompt
-    assert "同一问题的重试、纠正和复验合写一条" in prompt
+    assert "每个子问题单独核实准入，合并其重试、反馈和复验" in prompt
     assert prompt.count("## 输出\n") == 1 and "{inputs}" in prompt
 
 

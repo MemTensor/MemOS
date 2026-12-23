@@ -104,11 +104,14 @@ def _steps(project_db, store, hub, **settings):
     return [SegmentStep(project_db, ctx), ExtractStep(project_db, ctx), TopicStep(project_db, ctx)]
 
 
-def _add(acceptance, task, text, conversation="chat"):
+def _add(acceptance, task, text, conversation="chat", *, reply=None):
+    messages = [{"message_id": task, "role": "user", "content": text}]
+    if reply is not None:
+        messages.append({"message_id": f"{task}-reply", "role": "assistant", "content": reply})
     acceptance.accept(
         SimpleNamespace(task_id=task, user_id="member", space_ids=["s"],
                         session_id=conversation,
-                        messages=[{"message_id": task, "role": "user", "content": text}])
+                        messages=messages)
     )  # fmt: skip
     (episode_id,) = acceptance.close_open("s")
     return episode_id

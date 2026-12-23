@@ -188,7 +188,9 @@ def test_postgres_replays_only_the_planned_timeline_destinations(
         else "The export release passed acceptance."
     )
     acceptance = AddAcceptance(add_store, db=project_db)
-    eid = _add(acceptance, "t1", text)
+    eid = _add(
+        acceptance, "t1", "The release was missing acceptance checks. Verify it.", reply=text
+    )
     steps = _all_steps(project_db, add_store, hub)
     drain(project_db, steps[:3])
     stored = add_store.load_episode(eid)

@@ -185,7 +185,10 @@ _CONTEXT_CHARS = 6000
 
 
 def _validation_context(
-    validations: dict[str, dict], sources: list[tuple[str, str, str]]
+    validations: dict[str, dict],
+    sources: list[tuple[str, str, str]],
+    *,
+    budget: int = _CONTEXT_CHARS,
 ) -> list[dict]:
     """Locate each claim by unique fragments, then share the context budget across the batch."""
     # A newline separates fields and cannot occur inside a whitespace-normalized fragment.
@@ -198,7 +201,7 @@ def _validation_context(
         offset += len(line) + 1
 
     ranges = []
-    allowance = _CONTEXT_CHARS // len(validations)
+    allowance = budget // len(validations)
     for key, card in validations.items():
         claim = " ".join(card["validation"].split())
         fragments = {
@@ -248,7 +251,10 @@ def _validation_context(
 
 
 def validation_witnessed_many(
-    judge: Callable, validations: dict[str, dict], sources: list[tuple[str, str, str]]
+    judge: Callable,
+    validations: dict[str, dict],
+    sources: dict[str, list[tuple[str, str, str]]],
+    success_ids: dict[str, str],
 ) -> dict[str, bool]:
     """Ask once for unmatched results only, with the relevant operations and outcomes."""
     if not validations or not sources:
@@ -262,6 +268,13 @@ def validation_witnessed_many(
         )
         for key, card in validations.items()
     }
-    context = _validation_context(validations, sources)
+    # Keep one call and one budget, but never merge excerpts from distinct result messages.
+    groups: dict[str, dict[str, dict]] = {}
+    for key, card in validations.items():
+        groups.setdefault(success_ids[key], {})[key] = card
+    context = []
+    for mid, group in groups.items():
+        budget = _CONTEXT_CHARS * len(group) // len(validations)
+        context.extend(_validation_context(group, sources[mid], budget=budget))
     answers = judge(_VALIDATION_SCOPE, {"episode": context}, questions)
     return {key: answered_yes(answers, f"witnessed:{key}", default=False) for key in validations}
