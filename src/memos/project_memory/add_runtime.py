@@ -42,7 +42,7 @@ from .add_vectors import SourceVectors
 from .entry_budget import guarded
 from .entry_checkpoint import checkpoints
 from .entry_groups import refresh_candidates
-from .entry_hot import acquire, carry_deferred
+from .entry_hot import acquire, carry_deferred, queues
 from .entry_publish import prepare_entries
 from .formation_run import FormationPlanning, FormationRun
 from .judge import ModelError
@@ -545,6 +545,8 @@ class EpisodeAddRuntime:
             except Exception as exc:
                 logger.warning("Formation preparation failed (%s)", type(exc).__name__)
                 reason = "PREPARE_FAILED"
+            finally:
+                queues.release(run.space, run.token)
             if reason:
                 run.release(reason, terminal=terminal, deferred=deferred_only)
                 logger.warning(

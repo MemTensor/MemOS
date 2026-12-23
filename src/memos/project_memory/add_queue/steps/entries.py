@@ -32,7 +32,7 @@ from memos.project_memory.add_merge import attach_metadata, prepare_merge
 from memos.project_memory.add_store import json_value
 from memos.project_memory.config import s4_settings
 from memos.project_memory.entry_checkpoint import online
-from memos.project_memory.entry_hot import acquire, carry_deferred, counts, registration
+from memos.project_memory.entry_hot import acquire, carry_deferred, counts, queues, registration
 from memos.project_memory.entry_progress import _failed_drafts
 from memos.project_memory.entry_progress import _mark_committed as _mark_committed
 from memos.project_memory.entry_publish import prepare_entries
@@ -143,6 +143,10 @@ class EntryStep(AddStep):
                             draft["committed"] = True
         with online(self.store, job, plan):
             changeset = prepare_entries(self.ctx, plan, self._prepare, job=job)
+            if hot.get("keys"):
+                # advance_job consumes the lease before the unfiled commit. Its
+                # transaction still owns the Space gate, so carry the acquired roots.
+                changeset["held_entries"] = queues.held(job.space_id, job.lease_token)
             carry_deferred(changeset, deferred)
             return AddResult(target=AddStage.DONE, data={"changeset": changeset})
 

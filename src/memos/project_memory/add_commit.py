@@ -321,6 +321,18 @@ def _write_topics(
         *changeset.get("model_failures", ()),
         *changeset.get("deferred_failures", ()),
     ]
+    if lanes and changeset.get("draft_entries"):
+        from .entry_hot import reserved
+
+        busy = reserved(
+            cursor,
+            space,
+            changeset.get("write_owner") or changeset.get("episode_id"),
+            changeset.get("held_entries", []),
+        )
+        changeset["busy_entries"] = busy
+        if batch := changeset.get("decision_batch"):
+            batch["busy_entries"] = busy
     if lanes:
         failures.extend(fence_lanes(cursor, changeset, updates, change_set.updates, committed))
     for edit, create in zip(creates, change_set.creates, strict=True):
