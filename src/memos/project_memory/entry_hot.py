@@ -174,7 +174,9 @@ def carry_deferred(changes: dict, groups: list[dict]) -> None:
         for did, item in group["drafts"].items():
             dest = changes["draft_entries"].setdefault(did, item.copy())
             dest["entries"] = sorted(set(dest["entries"]) | set(item["entries"]))
-        changes.setdefault("deferred_failures", []).append({**group["failure"], "deferred": True})
+        changes.setdefault("deferred_failures", []).append(
+            {**group["failure"], "deferred": True, "deferred_drafts": sorted(group["drafts"])}
+        )
 
 
 def acquire(

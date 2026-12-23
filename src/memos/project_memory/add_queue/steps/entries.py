@@ -65,6 +65,19 @@ class EntryStep(AddStep):
 
     stage = AddStage.ORGANIZE_ENTRIES
 
+    def _wait(self) -> AddResult:
+        return AddResult(
+            target=self.stage,
+            retry=RetryLater(
+                timedelta(
+                    seconds=random.uniform(
+                        s4_settings().wait_min_seconds, s4_settings().wait_max_seconds
+                    )
+                ),
+                reason="VERSION_CONFLICT",
+            ),
+        )
+
     def work(self, job: AddJob) -> AddResult:
         episode = self.store.load_episode(job.episode_id)
         if episode is None:
@@ -83,17 +96,7 @@ class EntryStep(AddStep):
             plan=plan,
             deferred=deferred,
         ):
-            return AddResult(
-                target=self.stage,
-                retry=RetryLater(
-                    timedelta(
-                        seconds=random.uniform(
-                            s4_settings().wait_min_seconds, s4_settings().wait_max_seconds
-                        )
-                    ),
-                    reason="VERSION_CONFLICT",
-                ),
-            )
+            return self._wait()
         data = (
             organize_result(job)
             if getattr(job, "organize_result", None)
@@ -109,17 +112,39 @@ class EntryStep(AddStep):
             for d in ep["drafts"]
             if not d.get("committed") and d.get("kind") in {"decision", "experience"}
         }
-        if not quota.admit(list(rounds.values())):
+        denied = quota.reserve(rounds)
+        if denied and len(denied) == len(rounds):
+            if deferred:
+                return self._wait()
             return AddResult(
                 target=AddStage.DONE,
                 error=exhausted(
                     job, retry.get("reason") or "VERSION_CONFLICT", max(rounds.values()) - 1
                 ),
             )
+        if denied:
+            # Keep the exhausted operations in the receipt until all independent
+            # siblings have had their own guaranteed retries.
+            for failure in data.get("entries_failed", ()):
+                group = {}
+                for did in denied:
+                    entries = sorted(
+                        set(retry.get("entries", {}).get(did, ())) & set(failure["entry_ids"])
+                    )
+                    if entries:
+                        group[did] = {
+                            "kind": failure["entry_type"],
+                            "entries": entries,
+                            "unresolved": True,
+                        }
+                if group:
+                    deferred.append({"failure": failure, "drafts": group})
+        skipped = {did for group in deferred for did in group["drafts"]}
         if retry.get("status") != "repaired" and any(
-            item.get("reason") not in SKIP_REPAIR for item in retry.get("drafts", ())
+            item.get("reason") not in SKIP_REPAIR and item["draft_id"] not in skipped
+            for item in retry.get("drafts", ())
         ):
-            repaired = self._repair(job, data)
+            repaired = self._repair(job, data, skipped)
             if repaired.error:
                 return repaired
             if repaired.target == AddStage.ORGANIZE_TOPICS:
@@ -140,11 +165,11 @@ class EntryStep(AddStep):
                 if not cur.rowcount:
                     raise LeaseLostError("S4 repair lost ownership")
             plan = data["topic_plan"]
-            for group in deferred:
-                for ep in plan_episodes(plan):
-                    for draft in ep["drafts"]:
-                        if draft["draft_id"] in group["drafts"]:
-                            draft["committed"] = True
+        if skipped:
+            for ep in plan_episodes(plan):
+                for draft in ep["drafts"]:
+                    if draft["draft_id"] in skipped:
+                        draft["committed"] = True
         if hot.get("keys"):
             plan["queued_overwrites"] = [
                 f["overwrite"] for f in data.get("entries_failed", []) if f.get("overwrite")
@@ -158,7 +183,9 @@ class EntryStep(AddStep):
             carry_deferred(changeset, deferred)
             return AddResult(target=AddStage.DONE, data={"changeset": changeset})
 
-    def _repair(self, job: AddJob, data: dict[str, Any]) -> AddResult:
+    def _repair(
+        self, job: AddJob, data: dict[str, Any], skipped: set[str] | None = None
+    ) -> AddResult:
         """Fix the drafts S4 reported as failed and keep the rest marked committed.
 
         The plan carries every draft S4 merges; a repaired draft replaces its stored copy (in
@@ -178,7 +205,7 @@ class EntryStep(AddStep):
                 draft_id = draft.get("draft_id")
                 if draft_id in reasons and draft_id not in repaired:
                     reason = reasons[draft_id]
-                    if reason in SKIP_REPAIR:
+                    if reason in SKIP_REPAIR or (skipped and draft_id in skipped):
                         repaired[draft_id] = draft
                         continue
                     sample = episode.get("user_language_sample") or ""
@@ -317,6 +344,7 @@ class EntryStep(AddStep):
             if f.get("deferred")
             for did, item in written.items()
             if set(item["entries"]).intersection(f["entry_ids"])
+            and did in f.get("deferred_drafts", written)
         }
         draft_counts = {
             d["draft_id"]: previous.get(d["draft_id"], 0)
@@ -325,7 +353,7 @@ class EntryStep(AddStep):
         }
         # Older jobs carry only a common round. Once upgraded, count each draft
         # independently even when other operations in the same job are deferred.
-        used = max(draft_counts.values(), default=0)
+        used = min(draft_counts.values(), default=0)
         if "draft_counts" not in retry and retry.get("round"):
             used = round_
         if used > MAX_ENTRY_RETRIES or (pending and round_ > MAX_ENTRY_RETRIES):
@@ -344,6 +372,7 @@ class EntryStep(AddStep):
             "reason": reason,
             "counts": attempts,
             "draft_counts": draft_counts,
+            "entries": {did: written[did]["entries"] for did in draft_counts},
             "round": round_,
             "drafts": drafts,
             "at": self.ctx.clock().isoformat(),
