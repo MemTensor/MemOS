@@ -332,3 +332,44 @@ def test_filter_other_deliverables_before_summarizing_or_reusing_prior_status():
     _meta(writer, topic, _episodes("账户迁移仍运行旧系统。支付网关改造已发布。"))
     assert "Filter by deliverable first" in writer.prompts[0]
     assert "Remove unrelated work from the old overview" in writer.prompts[0]
+
+
+def test_description_prompt_requires_a_standalone_snapshot_and_optional_final_plan():
+    writer = Writer({"summary": "改进导出", "description": "联调已完成。"})
+    _meta(writer)
+    (prompt,) = writer.prompts
+    assert (
+        prompt.index("Current approach")
+        < prompt.index("Current progress")
+        < prompt.index("Next steps")
+    )
+    assert "后续计划：" in prompt and "even in other languages" in prompt
+    assert "owner and timing" in prompt and "omit the entire paragraph" in prompt
+    assert "one or two sentences" in prompt and "most important" in prompt
+    assert "Start with it, in a short paragraph" not in prompt
+
+
+def test_description_allows_current_values_and_preserves_the_plan_separator():
+    status = "导出采用 /api/export，阈值为 2。灰度已完成。"
+    plan = "小林周一跟进权限。"
+    writer = Writer({"summary": "改进导出", "description": status + "后续计划: " + plan})
+    result, warning = _meta(writer, episodes=_episodes(status + plan), limits=LengthSettings())
+    assert result["topic_description"] == status + "\n\n后续计划：" + plan
+    assert warning is None and len(writer.inputs) == 1
+
+
+def test_invalid_plan_or_invented_parameter_gets_corrective_feedback():
+    good = {"summary": "改进导出", "description": "灰度已完成。"}
+    for bad in [
+        "后续计划：等审批。",
+        "灰度已完成。\n\n后续计划：",
+        "灰度已完成。\n后续计划：等审批。\n后续计划：等发布。",
+        "灰度已完成。\n\n后续计划：等审批。\n\n旧接口已停用。",
+        "已启用阈值 99。",
+        "已启用阈值为99。",
+        "已启用 /unknown。",
+    ]:
+        writer = Writer(dict(good, description=bad), good)
+        result, warning = _meta(writer, episodes=_episodes("灰度已完成。"))
+        assert writer.inputs[1]["validation_error"]
+        assert result["topic_description"] == good["description"] and warning is None
