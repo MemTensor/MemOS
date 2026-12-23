@@ -53,7 +53,7 @@ from .add_layout import (
 )
 from .add_layout import topic_create as build_create
 from .add_layout import topic_update as build_update
-from .add_merge import VersionConflictError, metadata_basis
+from .add_merge import StaleSnapshot, metadata_basis
 from .add_store import (
     PERSISTENT_KEYS,
     json_value,
@@ -351,9 +351,9 @@ def _write_topics(
     except (SpaceClearedError, SpaceNotFoundError) as exc:
         raise EpisodeFenceError(str(exc)) from exc
     except (StorageVersionConflict, TopicNotFoundError) as exc:
-        raise VersionConflictError(str(exc)) from exc
+        raise StaleSnapshot(str(exc)) from exc
     except EntryNotFoundError as exc:
-        raise VersionConflictError(str(exc)) from exc
+        raise StaleSnapshot(str(exc)) from exc
     ids = {
         edit["topic"]["id"]: result.topic_id for edit, result in zip(creates, results, strict=False)
     }
@@ -476,7 +476,7 @@ def _repair_vectors(cursor: Any, edit: dict, update: TopicUpdate, base: dict, fa
     if repairs:
         cursor.execute(sql.SET_ENTRY_VECTORS, (json_value(repairs), base["space_id"], base["id"]))
         if cursor.rowcount != len(repairs):
-            raise VersionConflictError("Entry changed before vector repair")
+            raise StaleSnapshot("Entry changed before vector repair")
 
 
 def _entry_vector_model(cursor: Any, edit: dict, base: dict) -> str | None:
@@ -529,14 +529,14 @@ def _entry_versions(topic: dict) -> dict:
     }
 
 
-class ProjectionConflictError(VersionConflictError):
+class ProjectionConflictError(StaleSnapshot):
     """Another entry publication changed the vector model of this Topic."""
 
 
 def _check_projection_basis(edit: dict, basis: dict, base: dict, *, lanes: bool) -> None:
     # A shared row can change through another Topic without a header version bump.
     if not lanes and _entry_versions(base) != _entry_versions(basis):
-        raise VersionConflictError("Entry snapshot changed before commit")
+        raise StaleSnapshot("Entry snapshot changed before commit")
     model = edit.get("embedding_model_id")
     if not model or not edit.get("item_embeddings"):
         return
@@ -545,26 +545,26 @@ def _check_projection_basis(edit: dict, basis: dict, base: dict, *, lanes: bool)
     if base.get("embedding_model_id") != basis.get("embedding_model_id"):
         raise ProjectionConflictError("Entry vector model changed before commit")
     if model != base.get("embedding_model_id") and _entry_versions(base) != _entry_versions(basis):
-        raise VersionConflictError("Entry set changed during model switch")
+        raise StaleSnapshot("Entry set changed during model switch")
     current = base.get("projection_keys") or {}
     for eid, key in (basis.get("projection_keys") or {}).items():
         if eid in current and current[eid] != key and eid not in edit["item_embeddings"]:
-            raise VersionConflictError("Reused projection changed before commit")
+            raise StaleSnapshot("Reused projection changed before commit")
 
 
 def _update(cursor: Any, committed: dict, edit: dict, *, lanes: bool = False) -> TopicUpdate:
     proposed = edit["topic"]
     base = committed.get(proposed["id"])
     if base is None:
-        raise VersionConflictError("The target Topic no longer exists")
+        raise StaleSnapshot("The target Topic no longer exists")
     if not lanes and base["version"] != edit["expected_version"]:
-        raise VersionConflictError("A target Topic changed while preparing this Episode")
+        raise StaleSnapshot("A target Topic changed while preparing this Episode")
     if basis := edit.get("basis"):
         _check_projection_basis(edit, basis, base, lanes=lanes)
     # Both Add paths hold the Space lock. A changed overview must be regenerated
     # outside the transaction; unrelated entry writes do not invalidate this proposal.
     if not lanes and "metadata_basis" in edit and edit["metadata_basis"] != metadata_basis(base):
-        raise VersionConflictError("Topic overview changed before commit")
+        raise StaleSnapshot("Topic overview changed before commit")
     vectors = edit.get("item_embeddings")
     if lanes and base.get("embedding_model_id") and not edit.get("embedding_model_id"):
         # Unknown model vectors cannot be published under the previous model name.
@@ -586,7 +586,7 @@ def _update(cursor: Any, committed: dict, edit: dict, *, lanes: bool = False) ->
 def _bound_episodes(cursor: Any, changes: dict, plan: dict | None) -> dict:
     """Check that Stage 4 writes exactly the already assigned Episodes and Topics."""
     if not plan or plan["attachment"] != changes["attachment"]:
-        raise VersionConflictError("Entry work does not own these Stage 3 assignments")
+        raise StaleSnapshot("Entry work does not own these Stage 3 assignments")
     targets = {
         a["topic"]["id"]: sorted(ep["id"] for ep in a["episodes"]) for a in plan["assignments"]
     }
@@ -650,9 +650,9 @@ def _staged_episodes(cursor: Any, changes: dict, episode: dict | None = None) ->
             continue
         row = load_episode(cursor, episode_id, lock=True)
         if row is None or row["space_id"] != changes["space_id"] or row["outcome"] != "staged":
-            raise VersionConflictError("A staged Episode is no longer eligible for Formation")
+            raise StaleSnapshot("A staged Episode is no longer eligible for Formation")
         if time_key(row["update_time"]) != time_key(update.get("expected_updated_at")):
-            raise VersionConflictError("A staged Episode changed while preparing Formation")
+            raise StaleSnapshot("A staged Episode changed while preparing Formation")
         scoped[episode_id] = row
     return scoped
 
@@ -879,7 +879,7 @@ def commit_changeset(cursor: Any, episode_id: str, changeset: dict, *, key: str)
     formation = changeset["formation"]
     attached = bool(changeset.get("attachment"))
     if formation and not attached and scope["formation_version"] != formation["version"]:
-        raise VersionConflictError("Default Topic Formation changed during preparation")
+        raise StaleSnapshot("Default Topic Formation changed during preparation")
 
     if attached:
         scoped = _bound_episodes(cursor, changeset, current["topic_plan"])
@@ -970,11 +970,11 @@ def commit_formation(store: PostgresAddStore, changeset: dict) -> dict:
                     sql.FORMATION_HELD, (attachment["owner"], space, attachment["key"], token)
                 )
                 if not cursor.fetchone():
-                    raise VersionConflictError("Formation lost ownership")
+                    raise StaleSnapshot("Formation lost ownership")
             scoped = _bound_episodes(cursor, changeset, data.get("formation_plan"))
         else:
             if scope["formation_version"] != formation["version"]:
-                raise VersionConflictError("Default Topic Formation changed during preparation")
+                raise StaleSnapshot("Default Topic Formation changed during preparation")
             scoped = _staged_episodes(cursor, changeset)
         now = scope["commit_clock"]
         for row in scoped.values():

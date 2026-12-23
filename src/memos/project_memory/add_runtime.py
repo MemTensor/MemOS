@@ -34,7 +34,7 @@ from .add_attachment import pending_formation_plans, refresh_topic_plan
 from .add_attachments import AttachmentParser
 from .add_commit import DraftWitnessError, EpisodeFenceError, commit_formation
 from .add_index import index_changeset
-from .add_merge import VersionConflictError, attach_metadata, prepare_merge
+from .add_merge import StaleSnapshot, attach_metadata, prepare_merge
 from .add_queue import AddQueue, QueueSettings
 from .add_queue.recovery import AddRecovery
 from .add_queue.steps import EntryStep, ExtractStep, SegmentStep, StepContext, TopicStep
@@ -355,7 +355,7 @@ class EpisodeAddRuntime:
                         break
                     # Keep the original version fence, advanced by our own commits only.
                     space = {**space, "formation_version": result["formation_version"]}
-        except VersionConflictError:
+        except StaleSnapshot:
             self._back_off(space_id, self.settings.scan_seconds * 5)
             results.append({**outcome, "reason": "FORMATION_CONFLICT"})
         except (EpisodeFenceError, DraftWitnessError):
@@ -533,7 +533,7 @@ class EpisodeAddRuntime:
                     )
             except LeaseLostError:
                 return {**outcome, "reason": "FORMATION_CONFLICT"}
-            except VersionConflictError:
+            except StaleSnapshot:
                 reason = "VERSION_CONFLICT"
             except (EpisodeFenceError, DraftWitnessError):
                 reason = "FORMATION_REJECTED"

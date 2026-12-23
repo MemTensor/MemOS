@@ -33,7 +33,7 @@ from memos.project_memory.entry_progress import _failed_drafts
 from memos.project_memory.entry_progress import _mark_committed as _mark_committed
 from memos.project_memory.entry_publish import prepare_entries
 
-from .common import AddResult, AddStep, RetryLaterError, organize_result, stage_error
+from .common import AddResult, AddStep, RetryLater, organize_result, stage_error
 from .topics import commit_key
 
 
@@ -68,10 +68,12 @@ class EntryStep(AddStep):
             plan=plan,
             deferred=deferred,
         ):
-            raise RetryLaterError(
-                timedelta(seconds=random.uniform(1, 5)),
-                count_attempt=False,
-                reason="VERSION_CONFLICT",
+            return AddResult(
+                target=self.stage,
+                retry=RetryLater(
+                    timedelta(seconds=random.uniform(1, 5)),
+                    reason="VERSION_CONFLICT",
+                ),
             )
         with online(self.store, job, plan):
             changeset = prepare_entries(self.ctx, plan, self._prepare, job=job)

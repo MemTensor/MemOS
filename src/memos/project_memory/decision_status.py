@@ -736,25 +736,25 @@ def apply_status(
     validated: list[dict] | None = None,
 ) -> set[str]:
     """Write under the Space lock and return Topics whose ranking signals may have changed."""
-    from .add_merge import VersionConflictError
+    from .add_merge import StaleSnapshot
     from .decision_retained import prepare_retained
 
     rows = batch["rows"]
     selection = None
     if "guard" in batch:
         if status_guard(cur, space, list(rows)) != batch["guard"]:
-            raise VersionConflictError("dec.status candidates changed during judgment")
+            raise StaleSnapshot("dec.status candidates changed during judgment")
         selection = list(batch["snapshot"])
     replays = batch.get("joined_replays", {})
     if joined_replays(cur, space, rows) != replays:
-        raise VersionConflictError("dec.status joined sources changed during judgment")
+        raise StaleSnapshot("dec.status joined sources changed during judgment")
     prior = (
         validated
         if validated is not None
         else _read(cur, space, list(rows) + list(replays.values()), lock=True, selected=selection)
     )
     if _snapshot(prior) != batch["snapshot"]:
-        raise VersionConflictError("dec.status Space changed during judgment")
+        raise StaleSnapshot("dec.status Space changed during judgment")
     changes = batch["updates"].copy()
     affected = {t for r in prior if r["id"] in changes for t in r.get("topic_ids", ())}
     active = {r["id"] for r in prior if r["status"] == ACTIVE}
@@ -782,14 +782,14 @@ def apply_status(
                 for source in r["extra"].get("supersedes", [])
             )
         ):
-            raise VersionConflictError("dec.status replacement lost its witness")
+            raise StaleSnapshot("dec.status replacement lost its witness")
         if quote is not None or "scope_from" in r["extra"]:
             source = r["extra"].get("scope_from")
             if (
                 not _scope_supported(source, quote, key, known, incoming_ids, changes)
                 or count_units(r["content"]) > LIMITS.decision
             ):
-                raise VersionConflictError("dec.status inherited scope lost its witness")
+                raise StaleSnapshot("dec.status inherited scope lost its witness")
         if not ep or not any(
             d["draft_id"] == r["draft_id"]
             and d["kind"] == "decision"
@@ -810,7 +810,7 @@ def apply_status(
             and d["source_refs"] == r["extra"]["source_refs"]
             for d in ep["drafts"]
         ):
-            raise VersionConflictError("dec.status draft no longer matches committed evidence")
+            raise StaleSnapshot("dec.status draft no longer matches committed evidence")
         topics = [ids[t] for t in r["topic_ids"]]
         if key in batch["snapshot"] or key in replays:
             # Formation re-files staged statements, including ones since superseded.
@@ -827,7 +827,7 @@ def apply_status(
         try:
             retained, links = prepare_retained(cur, space, batch, prior, pending)
         except ModelError as exc:
-            raise VersionConflictError("dec.status retained decision lost its witness") from exc
+            raise StaleSnapshot("dec.status retained decision lost its witness") from exc
         pending.update(retained)
         for key, row in retained.items():
             changes[key] = {
@@ -873,7 +873,7 @@ def apply_status(
             (c["status"], c["target_id"], json_value(metadata), space, key),
         )
         if cur.rowcount != 1:
-            raise VersionConflictError("dec.status lost the expected prior decision")
+            raise StaleSnapshot("dec.status lost the expected prior decision")
     # update_decision clears disputes using the parent's update_time as its fence.
     # Invalidate older edits once per surviving parent, even for child-only changes.
     parents = {change["target_id"] for change in changes.values() if change["status"] == CONFLICT}

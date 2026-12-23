@@ -13,14 +13,14 @@ from memos.context.context import ContextThreadPoolExecutor, model_log_context
 from memos.log import get_logger
 from memos.project_dbs.exceptions import LeaseLostError, ProjectDBError
 from memos.project_dbs.item import AddStage
-from memos.project_memory.add_commit import VersionConflictError
+from memos.project_memory.add_commit import StaleSnapshot
 from memos.project_memory.add_store import stage_name
 from memos.project_memory.entry_budget import guarded
 from memos.project_memory.judge import ModelError
 from memos.utils import timed_stage
 
 from .settings import QueueSettings
-from .steps.common import AddResult, RetryLaterError, stage_error
+from .steps.common import AddResult, RetryLater, stage_error
 
 
 if TYPE_CHECKING:
@@ -142,6 +142,9 @@ class Worker:
                     )
                 else:
                     result = self.step.run(job)
+            if isinstance(result, AddResult) and result.retry:
+                self._retry(job, result.retry.delay, False, result.retry)
+                return
             try:
                 with self.db.transaction(snapshot=False) as tx:
                     # Advance first: the lease is checked before any business write.
@@ -165,11 +168,9 @@ class Worker:
                 attempt=job.attempt,
                 **({"applied": False} if job.stage == AddStage.ORGANIZE_ENTRIES else {}),
             )
-        except RetryLaterError as retry:
-            self._retry(job, retry.delay, retry.count_attempt, retry)
-        except VersionConflictError as e:
+        except StaleSnapshot as e:
             delay = timedelta(seconds=random.uniform(*CONFLICT_RETRY_SECONDS))
-            self._retry(job, delay, True, e)
+            self._retry(job, delay, job.stage != AddStage.ORGANIZE_TOPICS, e)
         except ModelError as e:
             delay = timedelta(seconds=MODEL_RETRY_SECONDS * 2 ** max(0, job.attempt))
             self._retry(job, delay, True, e)
@@ -200,17 +201,19 @@ class Worker:
                     accepted_at_ms=int(job.accept_time.timestamp() * 1000),
                 )
 
-    def _retry(self, job: AddJob, delay: timedelta, count_attempt: bool, error: Exception) -> None:
+    def _retry(
+        self, job: AddJob, delay: timedelta, count_attempt: bool, error: Exception | RetryLater
+    ) -> None:
         # A deferral that does not count as an attempt is not a failure: no error is stored.
         detail = (
             None
-            if isinstance(error, RetryLaterError) and not error.count_attempt
+            if not count_attempt or isinstance(error, StaleSnapshot)
             else {"type": type(error).__name__, "message": str(error)[:2000]}
         )
         try:
             if job.stage == AddStage.ORGANIZE_ENTRIES and count_attempt:
                 reason = "PREPARE_FAILED"
-                if isinstance(error, VersionConflictError):
+                if isinstance(error, StaleSnapshot):
                     reason = "VERSION_CONFLICT"
                 elif isinstance(error, ConnectionError | ProjectDBError):
                     reason = "STORE_UNAVAILABLE"
@@ -218,8 +221,12 @@ class Worker:
                     reason = "MODEL_CALL_FAILED"
                 detail = stage_error(job, reason, "项目记忆整理失败")
             run = getattr(error, "entry_run", {})
-            if isinstance(error, RetryLaterError) and error.reason == "ATTACHMENTS_PENDING":
+            if isinstance(error, RetryLater):
                 run = {**run, "reason": error.reason}
+            if isinstance(error, StaleSnapshot):
+                run = {**run, "reason": "VERSION_CONFLICT"}
+                run.pop("error", None)
+                detail = None
             self.db.retry_job(job, delay, detail, count_attempt=count_attempt, entry_run=run)
         except LeaseLostError:
             timed_stage.emit_now(
@@ -237,10 +244,10 @@ class Worker:
             timed_stage.emit_now(
                 "project_add",
                 stage_name(job.stage),
-                event="job_retry",
+                event="job_deferred" if not count_attempt else "job_retry",
                 episode_id=job.episode_id,
                 attempt=job.attempt,
-                error_type=type(error).__name__,
+                **({"error_type": type(error).__name__} if detail else {}),
             )
 
     def _fail(self, job: AddJob, error: Exception) -> None:

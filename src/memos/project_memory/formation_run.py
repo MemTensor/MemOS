@@ -211,14 +211,14 @@ class FormationPlanning:
     def attach(self, plan: dict) -> dict:
         """Fence the planning owner, which can differ from the first assigned Episode."""
         from .add_attachment import attach_plan
-        from .add_merge import VersionConflictError
+        from .add_merge import StaleSnapshot
 
         with self.store.transaction() as cur:
             read_space(cur, self.space, lock=True)
             cur.execute(sql.lock_add_job(), (self.owner,))
             cur.execute(sql.PLANNING_HELD, (self.owner, self.space, self.token))
             if not cur.fetchone():
-                raise VersionConflictError("Formation planning lost ownership")
+                raise StaleSnapshot("Formation planning lost ownership")
             return attach_plan(cur, plan)
 
     def finish(self, success: bool) -> None:
