@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Any
+from contextlib import closing, contextmanager
+from hashlib import blake2b
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from memos.project_dbs import sql
@@ -10,6 +12,52 @@ from memos.project_dbs.exceptions import LeaseLostError
 
 from .add_store import json_value, load_episode, read_space
 from .entry_budget import MAX_SECONDS
+
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+    from memos.configs.project_db import PostgresProjectDBConfig
+
+
+@contextmanager
+def formation_session(config: PostgresProjectDBConfig, space_id: str) -> Iterator[bool]:
+    """Serialize scan and flush across processes without holding a transaction or a pool slot.
+
+    Session locks survive commits. Use a dedicated connection so a pooled caller cannot
+    inherit the lock, and a crash or an exception releases it on disconnect.
+    """
+    try:
+        import psycopg2
+    except ImportError as exc:
+        raise ImportError("Project memory Add requires the psycopg2 PostgreSQL driver") from exc
+
+    scope = f"formation:{config.schema_name}:{space_id}".encode()
+    key = int.from_bytes(blake2b(scope, digest_size=8).digest(), "big", signed=True)
+    with closing(
+        psycopg2.connect(
+            host=config.host,
+            port=config.port,
+            dbname=config.db_name,
+            user=config.user,
+            password=config.password,
+            connect_timeout=10,
+            keepalives_idle=30,
+            keepalives_interval=10,
+            keepalives_count=5,
+        )
+    ) as conn:
+        conn.autocommit = True
+        with conn.cursor() as cur:
+            cur.callproc("pg_try_advisory_lock", (key,))
+            (acquired,) = cur.fetchone()
+        try:
+            yield acquired
+        finally:
+            if acquired:
+                # Confirm release before the next caller tries the same Space.
+                with conn.cursor() as cur:
+                    cur.callproc("pg_advisory_unlock", (key,))
 
 
 class FormationRun:
