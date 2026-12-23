@@ -243,7 +243,7 @@ class Worker:
                     if job.organize_result
                     else {}
                 )
-                used = max(retry.get("draft_counts", {}).values(), default=0) + job.attempt
+                used = min(retry.get("draft_counts", {}).values(), default=0) + job.attempt
                 last = used >= s4_settings().max_retries
                 run = {**run, "s4_attempt_limit": job.attempt + (1 if last else 2)}
                 if last:
@@ -268,7 +268,13 @@ class Worker:
                 event="job_deferred" if not count_attempt else "job_retry",
                 episode_id=job.episode_id,
                 attempt=job.attempt,
-                **({"error_type": type(error).__name__} if detail else {}),
+                **(
+                    {"reason": detail["reason"]}
+                    if detail and detail.get("retry_exhausted")
+                    else {"error_type": type(error).__name__}
+                    if detail
+                    else {}
+                ),
             )
 
     def _fail(self, job: AddJob, error: Exception) -> None:

@@ -155,7 +155,12 @@ def test_a_retry_later_waits_without_counting_an_attempt(pg_db, space):  # noqa:
 
     stage, attempt, token, error, delayed = retry_row(pg_db, episode)
     assert (stage, attempt, token, delayed) == (2, 0, None, True)
-    assert error is None  # a deferral that counts no attempt is not a failure
+    assert error is None
+    with pg_db._tx() as cur:
+        cur.execute(
+            "SELECT count(error) FROM project_memory.add_jobs WHERE episode_id=%s", (episode,)
+        )
+        assert cur.fetchone()[0] == 0  # JSON null still counts as an error to SQL dashboards.
     assert claim(pg_db) is None  # not claimable before next_retry_time
 
 

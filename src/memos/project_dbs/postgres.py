@@ -1212,7 +1212,7 @@ class PostgresProjectDB(BaseProjectDB):
                     budget,
                     count_attempt,
                     budget,
-                    json_value(error),
+                    json_value(error) if error is not None else None,
                     json_value([draft.model_dump(mode="json") for draft in job.drafts]),
                     json_value(job.organize_result.model_dump(mode="json"))
                     if job.organize_result
