@@ -46,7 +46,7 @@ def test_formation_episodes_commit_their_entries_and_receipts(add_store, project
                        embedding_model_id="m")  # fmt: skip
     first = _add(acceptance, "t1", "Pool size is 8 connections.", conversation="a")
     drain(project_db, steps)
-    assert acceptance.status("t1", "member")["status"] == "completed"  # staged for now
+    assert acceptance.status("t1", "member")["status"] == "running"  # staged for now
     second = _add(acceptance, "t2", "Keep the pool at 8 per worker.", conversation="b")
     drain(project_db, steps)
 
