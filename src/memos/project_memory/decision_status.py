@@ -277,6 +277,7 @@ def _actions_by_id(result: dict, known: dict, pending: set) -> dict[str, dict]:
         "reason",
         "scope_from",
         "scope_quote",
+        "write_type",
         "updated_content",
         "inherit_from",
     }
@@ -288,6 +289,12 @@ def _actions_by_id(result: dict, known: dict, pending: set) -> dict[str, dict]:
             raise ModelError("dec.status unknown action ID")
         if not isinstance(action, str) or (action != "join" and action not in _ACTION_STATUS):
             raise ModelError(f"dec.status choose active, archived, conflict or join for {key}")
+        if "write_type" in item and (
+            key not in pending
+            or action not in ("active", "archived")
+            or item["write_type"] not in ("create", "modify", "overwrite")
+        ):
+            raise ModelError("dec.status invalid write_type or write target")
         if key in actions:
             raise ModelError(
                 f"dec.status duplicate ID {key} ({actions[key]['action']}, {action}). "
@@ -297,6 +304,49 @@ def _actions_by_id(result: dict, known: dict, pending: set) -> dict[str, dict]:
     if missing := pending - actions.keys():
         raise ModelError(f"dec.status missing new decisions: {sorted(missing)}")
     return actions
+
+
+def _validate_writes(changes: dict, known: dict, pending: set) -> None:
+    """Only explicit, complete replacements qualify for the timestamp fast path."""
+    for key in pending:
+        item = changes.get(key, {})
+        kind = item.get("write_type")
+        if not kind:
+            # Old model/checkpoint responses keep the conservative OCC path.
+            continue
+        parents = [
+            k
+            for k, v in changes.items()
+            if v["status"] == ARCHIVED
+            and v.get("target_id") == key
+            and known[k].get("status") != CONFLICT
+        ]
+        if kind == "create":
+            if parents or item["status"] != ACTIVE:
+                raise ModelError("dec.status create cannot retire another decision")
+            continue
+        if kind == "modify":
+            if item["status"] == ACTIVE and not parents:
+                raise ModelError("dec.status modify requires a predecessor")
+            continue
+        if item.keys() & {"scope_from", "scope_quote", "updated_content", "inherit_from"}:
+            raise ModelError("dec.status overwrite must use standalone incoming content")
+        if item["status"] == ACTIVE and not parents:
+            raise ModelError("dec.status overwrite requires a predecessor")
+        # The model identifies the edge. Code decides its direction for a simple pair.
+        target = item.get("target_id")
+        if item["status"] == ARCHIVED and not isinstance(target, str):
+            raise ModelError("dec.status overwrite requires a target")
+        parent = parents[0] if len(parents) == 1 else target
+        if parent in pending or parent not in known or known[parent].get("status") != ACTIVE:
+            continue
+        newer = time_key(known[key]["chat_time"]) >= time_key(known[parent]["chat_time"])
+        if item["status"] == ACTIVE and not newer:
+            del changes[parent]
+            item.update(status=ARCHIVED, target_id=parent)
+        elif item["status"] == ARCHIVED and newer:
+            changes[parent] = {"status": ARCHIVED, "reason": item["reason"], "target_id": key}
+            item.update(status=ACTIVE, target_id=None)
 
 
 def _validated_status(result, old, new, known, pending, pairs, retained, matches=None) -> dict:
@@ -320,6 +370,7 @@ def _validated_status(result, old, new, known, pending, pairs, retained, matches
         change = item.copy()
         change["status"] = _ACTION_STATUS[change.pop("action")]
         changes[key] = change
+    _validate_writes(changes, known, pending)
     # A join may target an active row that appears later in the response.
     validate_joins(joins, changes, known, pending, pairs)
     if (
@@ -410,6 +461,13 @@ def _validated_status(result, old, new, known, pending, pairs, retained, matches
             or changes.get(target, known[target])["status"] != ACTIVE
         ):
             raise ModelError("dec.status target must be another final active decision")
+        if (
+            item.get("write_type") == "overwrite"
+            or changes.get(target, {}).get("write_type") == "overwrite"
+        ):
+            if time_key(prior["chat_time"]) > time_key(known[target]["chat_time"]):
+                raise ModelError("dec.status incorrect overwrite order")
+            continue
         if (status == ARCHIVED or key not in pending) and time_key(
             prior.get("effective_time") or prior["chat_time"]
         ) > time_key(known[target].get("effective_time") or known[target]["chat_time"]):
@@ -683,6 +741,7 @@ def plan_status(
         extra["retained"] = materialize_retained(space, retained, by_label, snapshot, rows)
     updates = {
         by_label[i]: {
+            **({"write_type": c["write_type"]} if "write_type" in c else {}),
             "status": c["status"],
             "reason": c["reason"],
             "target_id": by_label.get(c.get("target_id")),

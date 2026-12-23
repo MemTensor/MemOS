@@ -85,6 +85,69 @@ def refresh_candidates(store: Any, changes: dict) -> None:
         batch.update(guard=guard, dirty=dirty, refreshed=selected)
 
 
+def _overwrite(
+    cur: Any, space: str, batch: dict, incoming: list[str], group: set[str], ids: dict, scoped: dict
+) -> set[str] | None:
+    """Rebind an independent overwrite to the current parent under the Space gate.
+
+    Keep the normal evidence, idempotency, history and ranking checks in apply_status.
+    Compound edits and unresolved splits still require the original dependency fence.
+    """
+    from .decision_status import ACTIVE, ARCHIVED, CONFLICT, _read, _snapshot, apply_status
+    from .types import time_key
+
+    if len(incoming) != 1:
+        return None
+    key = incoming[0]
+    action = batch["updates"].get(key, {})
+    if action.get("write_type") != "overwrite" or key in batch["snapshot"]:
+        return None
+    row = batch["rows"][key]
+    parents = (
+        row["extra"].get("supersedes", []) if action["status"] == ACTIVE else [action["target_id"]]
+    )
+    original = [k for k in parents if k in batch["snapshot"] and batch["snapshot"][k][0] == ACTIVE]
+    if len(original) != 1:
+        return None
+    # History rows all point directly to the live version, including after repeated swaps.
+    (source,) = original
+    previous = _read(cur, space, [source, key], lock=True, selected=[])
+    if len(previous) != 1 or previous[0]["id"] != source:
+        return None
+    root = previous[0]["parent_decision_id"] or source
+    cur.execute(sql.DECISION_FAMILIES, (space, [root], [root]))
+    family = [r["id"] for r in cur.fetchall()]
+    prior = _read(cur, space, family, lock=True, selected=[])
+    current = next((r for r in prior if r["id"] == root and r["status"] == ACTIVE), None)
+    if not current:
+        return None
+    updates = {key: dict(action)}
+    row = {**row, "extra": dict(row["extra"])}
+    row["extra"].pop("supersedes", None)
+    if time_key(row["chat_time"]) >= time_key(current["chat_time"]):
+        updates[key].update(status=ACTIVE, target_id=None)
+        updates[root] = {"status": ARCHIVED, "reason": action["reason"], "target_id": key}
+        row["extra"]["supersedes"] = [root]
+        for r in prior:
+            if r["status"] == CONFLICT:
+                # Preserve concurrent objections. Only resolve an explicitly judged one.
+                judged = batch["updates"].get(r["id"], {})
+                resolved = (
+                    judged.get("status") == ARCHIVED
+                    and judged.get("target_id") == key
+                    and r["id"] in group
+                )
+                updates[r["id"]] = {
+                    "status": ARCHIVED if resolved else CONFLICT,
+                    "reason": judged.get("reason", "Pending objection"),
+                    "target_id": key,
+                }
+    else:
+        updates[key].update(status=ARCHIVED, target_id=root)
+    part = {"rows": {key: row}, "snapshot": _snapshot(prior), "updates": updates}
+    return apply_status(cur, space, part, ids, scoped, validated=prior)
+
+
 def apply_groups(
     cur: Any, space: str, batch: dict, ids: dict, scoped: dict, failures: list[dict]
 ) -> set[str]:
@@ -129,6 +192,11 @@ def apply_groups(
     for group in decision_groups(batch):
         incoming = sorted(group.intersection(rows))
         if not group.isdisjoint(dirty):
+            if not set(incoming).intersection(actual):
+                applied = _overwrite(cur, space, batch, incoming, group, ids, scoped)
+                if applied is not None:
+                    affected.update(applied)
+                    continue
             failures.append(
                 {
                     "entry_type": "decision",
