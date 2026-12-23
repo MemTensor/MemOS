@@ -229,6 +229,9 @@ def test_original_task_tracks_published_topic_through_overview_exhaustion(
     for expected in ("running", "failed"):
         assert runtime.form_space(space)["reason"] == "MODEL_CALL_FAILED"
         check(expected, [tid])
+        partial = add_store.load_episode(eid)
+        assert partial["receipt_topic_ids"] == [tid]
+        assert "formation_entry_receipt" not in partial["organize_result"]
     assert add_store.load_episode(eid)["stage"] == 5
     runtime.hub.write.side_effect = write
     assert runtime.form_space(space, force=True)["ran"]
