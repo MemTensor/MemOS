@@ -8,6 +8,7 @@ import pytest
 
 from memos.project_dbs.item import AddStage
 from memos.project_memory.add_queue import Worker
+from memos.project_memory.add_runtime import EpisodeAddRuntime
 from tests.project_memory import test_add_runtime as pipeline
 
 
@@ -145,3 +146,42 @@ def test_new_failure_requires_fresh_inspection_and_clear_forbids_replay(store, p
         cur.execute("UPDATE spaces SET clear_time=clock_timestamp() WHERE id='test'")
     assert not recovery.replay("test", first, current)
     assert not recovery.inspect("test", first)["version"]
+
+
+@pytest.mark.parametrize("offset", [-60, 60])
+def test_acceptance_uses_database_clock_across_clear(store, project_db, offset):
+    project_db.clear_space("test")
+    cleared = store.read_space("test")["cleared_at"]
+    runtime = EpisodeAddRuntime(
+        store,
+        pipeline._staging_hub(),
+        project_db,
+        clock=lambda: cleared + timedelta(seconds=offset),
+    )
+    eid = _failed(runtime, 1)
+    recovery = runtime.recovery
+    version = recovery.inspect("test", eid)["version"]
+    assert version
+    assert recovery.replay("test", eid, version)
+    pipeline._drain(runtime)
+    assert runtime.status("eight", "member")["status"] == "completed"
+
+    (job,) = project_db.get_task_jobs("eight")
+    project_db.clear_space("test")
+    assert cleared < job.accept_time < store.read_space("test")["cleared_at"]
+    assert recovery.inspect("test", eid) is None
+
+
+def test_clear_blocks_legacy_failure_with_fast_acceptance_clock(store, project_db):
+    runtime = pipeline._runtime(store, project_db, pipeline._staging_hub())
+    # Older runtimes supplied their application clock even for the persisted acceptance time.
+    ahead = store.read_space("test")["commit_clock"] + timedelta(minutes=1)
+    runtime.acceptance.clock = lambda: ahead
+    eid = _failed(runtime, 1)
+    recovery = runtime.recovery
+    version = recovery.inspect("test", eid)["version"]
+    assert version
+    with store.transaction() as cur:
+        cur.execute("UPDATE spaces SET clear_time=clock_timestamp() WHERE id='test'")
+    assert not recovery.replay("test", eid, version)
+    assert recovery.inspect("test", eid)["version"] is None
