@@ -888,7 +888,13 @@ def test_twenty_concurrent_replacements_commit_with_one_active_parent(setup, rec
 
 
 @pytest.mark.parametrize("recover", [True, False])
-def test_s4_reclaim_after_bad_json_keeps_validated_window(setup, recover):
+def test_s4_reclaim_after_bad_json_keeps_validated_window(setup, recover, monkeypatch):
+    from memos.project_memory.config import S4Settings
+    from memos.project_memory.entry_quota import RetryQuota
+
+    monkeypatch.setattr(
+        "memos.project_memory.add_queue.steps.entries.quota", RetryQuota(S4Settings(retry_ratio=0))
+    )
     from datetime import timedelta
 
     from memos.project_dbs.item import AddStage
@@ -916,7 +922,7 @@ def test_s4_reclaim_after_bad_json_keeps_validated_window(setup, recover):
             raise ModelError("private-model-payload")
         return {"actions": [change(row["id"], "active") for row in rows]}
 
-    for i in range(2 if recover else 3):
+    for i in range(2 if recover else 5):
         hub = Mock()
         hub.write.side_effect = write
         runtime = queue._runtime(store, project, hub)
@@ -941,7 +947,7 @@ def test_s4_reclaim_after_bad_json_keeps_validated_window(setup, recover):
         assert "s4_checkpoint" not in result["organize_result"]
     else:
         assert result["error"]["reason"] == "MODEL_CALL_FAILED"
-    assert calls == ([12, 7, 7] if recover else [12, 7, 7, 7])
+    assert calls == ([12, 7, 7] if recover else [12, 7, 7, 7, 7])
     with store.transaction() as cur:
         cur.execute("SELECT count(*) AS n FROM project_entries")
         assert cur.fetchone()["n"] == (19 if recover else 0)

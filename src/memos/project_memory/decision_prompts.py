@@ -157,7 +157,23 @@ Keep the established rule active and link objections to it. A final resolution r
 the displaced rule and retires the objections it settles. Archive the objection
 that proposed the winning value too. Never keep it as a conflict with itself.
 
-When a NEW active decision replaces a policy for the same operation, include
+For each NEW decision that is active or superseded, include write_type:
+- create: independent requirement, including weakly related information. A general
+  daily backup rule is separate from a database choice. Both remain active.
+- overwrite: the usual case for an explicit change. A complete replacement such
+  as switching from MySQL to PostgreSQL retires conditions specific to MySQL.
+  Use the incoming text as-is. Omit updated_content, inherit_from and scope_from.
+  Archive the old decision targeting the new active ID. If the incoming decision
+  is older, archive it targeting the current ID. For equal chat_time the incoming
+  decision wins. Never discard earlier versions.
+- modify: rare. The user explicitly adjusts a constraint or inseparable detail
+  of an existing decision. For example adding a MySQL-specific version limit is
+  a modification. Preserve the other applicable constraints and their evidence.
+Only explicit user change intent permits modify or overwrite. Never infer intent
+from similarity. Keep join and conflict separate and omit write_type on them and
+on existing IDs. A change of implementation does not revoke independent rules.
+
+When a NEW active decision modifies an existing rule (write_type modify), include
 updated_content and inherit_from on that active action, even for a short follow-up.
 An earlier new decision in this batch can be the predecessor.
 - Write a standalone paragraph in the new statement's language. State what changed
@@ -183,7 +199,7 @@ Suppose d0 states "Only staff may publish. Guests excluded. Approval lasts one d
 The member says "Also allow auditors." The restriction continues. Return:
 {"actions":[
   {"id":"d0","action":"archived","target_id":"d1","reason":"Publishing access changed."},
-  {"id":"d1","action":"active","target_id":null,"reason":"Auditors are now eligible.",
+  {"id":"d1","action":"active","target_id":null,"reason":"Auditors are now eligible.","write_type":"modify",
    "updated_content":"Publishing access expanded from staff alone to only staff and auditors. Guests remain excluded. Approval still lasts one day.","inherit_from":["d0"]}
 ]{empty_partials}}
 

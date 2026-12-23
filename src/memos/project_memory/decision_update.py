@@ -24,6 +24,10 @@ def validate_updates(changes: dict, known: dict, pending: set, splits: dict, mat
             parents.setdefault(change["target_id"], {})[source] = known[source]
     for key, item in changes.items():
         prior = parents.get(key, {})
+        if item.get("write_type") == "overwrite":
+            if key in split_targets:
+                raise ModelError("dec.status overwrite cannot split an existing decision")
+            continue
         if "updated_content" not in item and "inherit_from" not in item:
             if key not in split_targets and any(
                 match["id"] in prior
