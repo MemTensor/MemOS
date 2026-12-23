@@ -94,7 +94,11 @@ class EntryStep(AddStep):
                     reason="VERSION_CONFLICT",
                 ),
             )
-        data = organize_result(job)
+        data = (
+            organize_result(job)
+            if getattr(job, "organize_result", None)
+            else episode.get("organize_result") or {}
+        )
         retry = data.get("retry") or {}
         # Only count assigned work, once even if the same draft spans Topics.
         previous = retry.get("draft_counts", {})
