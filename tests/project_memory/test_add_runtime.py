@@ -914,6 +914,62 @@ def test_attachments_parse_in_the_background_after_acceptance(store, project_db)
     assert _image_status(store) == "done"
 
 
+@pytest.mark.parametrize(
+    "part",
+    [
+        {"type": "image_url", "image_url": {"url": "https://cdn.example/p95.png"}},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}},
+        {
+            "type": "file",
+            "file": {"file_data": "https://cdn.example/p95.pdf", "filename": "p95.pdf"},
+        },
+    ],
+    ids=["image-url", "image-base64", "pdf-url"],
+)
+def test_multimodal_add_completes_when_recalled_topic_has_legacy_experience(
+    store, project_db, part
+):
+    from memos.project_dbs.item import TopicChangeSet
+    from memos.project_memory.add_layout import topic_create
+    from tests.project_memory.test_add_layout import AT, TOPIC
+
+    # Seed a matching Topic, then simulate a card written before the field rename.
+    topic = topic_create(
+        {"topic_name": "Connection pool sizing", "experiences": TOPIC["experiences"]}
+    )
+    with store.transaction() as cur:
+        project_db.apply_changes(
+            cur, TopicChangeSet(space_id="test", accept_time=AT, creates=[topic])
+        )
+        cur.execute(
+            """UPDATE project_entries SET extra = jsonb_set(extra, '{card}',
+                   '{"task_intent":"size pool","problem":"latency","principle":"measure p95"}'::jsonb)
+               WHERE entry_type = 'experience'"""
+        )
+        assert cur.rowcount == 1
+
+    hub = _staging_hub()
+    runtime = EpisodeAddRuntime(
+        store,
+        hub,
+        project_db,
+        RuntimeSettings(),
+        queue_settings=QueueSettings(worker=False),
+        image_parser=lambda url, context: "Latency chart",
+        file_parser=lambda url, name: ("Latency report", [{"page": 1}]),
+    )
+    request = _image_request()
+    request.messages[0]["content"] = [{"type": "text", "text": "Use eight pool connections."}, part]
+    task = runtime.accept(request)
+    runtime.attachments.close(wait=True)
+    assert _image_status(store) == "done"
+    _drain(runtime)
+
+    # Without a candidate, the worker can finish without ever loading the old card.
+    assert any(call.args[0] == "episode.assign" for call in hub.write.call_args_list)
+    assert runtime.status(task["task_id"], "member")["status"] == "completed"
+
+
 @pytest.mark.parametrize("body", ["Is this latency fine?", "Hi"])
 def test_extraction_first_parses_attachments_still_pending(store, project_db, body):
     hub = model_hub()
