@@ -39,7 +39,11 @@ def _plan(*texts):
 
 
 def _reply(*matches):
-    return {"summary": "优化功能", "description": "开发中。", "timeline_matches": list(matches)}
+    return {
+        "summary": "优化功能",
+        "description": "当前做法：按模块开发。\n\n当前进展：开发中。",
+        "timeline_matches": list(matches),
+    }
 
 
 def _notes(changes):

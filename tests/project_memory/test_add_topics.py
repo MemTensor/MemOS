@@ -76,7 +76,10 @@ def hub_for(*, cluster=True, assign=None, continues="yes"):
                          "affects_existing_decisions": False}]  # fmt: skip
             return {"clusters": clusters if cluster else []}
         if scope == "episode.metadata":
-            return {"summary": "Connection pool", "description": "Connection pool sizing"}
+            return {
+                "summary": "Connection pool",
+                "description": "当前做法：Use a shared pool.\n\n当前进展：Connection pool sizing",
+            }
         raise AssertionError(f"Unexpected model operation {scope}")
 
     hub.write.side_effect = write

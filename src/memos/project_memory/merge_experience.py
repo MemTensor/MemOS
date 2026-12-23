@@ -309,7 +309,7 @@ def _prepare_experience(
         raw.pop("validation", None)
         signal = "none"
     status = payload.get("status")
-    if status not in (EXP_VERIFIED, EXP_FAILED) or signal == "none":
+    if status != EXP_VERIFIED or signal == "none":
         status = EXP_CANDIDATE
     card = ExperienceCard(
         id=stable_entry_id("experience", draft["draft_id"]),
@@ -456,6 +456,7 @@ def prepare_experiences(
 ) -> dict[str, dict]:
     """One canonical row per entry, one write owner, and one ordered pass over drafts."""
     work = {}
+    written = {}
     scopes: dict[str, list[str]] = {}
     hits: dict[str, dict[str, None]] = {}
     for assignment in assignments:
@@ -465,6 +466,11 @@ def prepare_experiences(
                 if draft["kind"] != "experience" or draft.get("committed"):
                     continue
                 did = draft["draft_id"]
+                # Replayed or repaired drafts can bypass S2 review. Skip before a
+                # missing witness can downgrade a failed attempt to a candidate.
+                if (draft.get("card") or {}).get("status") == EXP_FAILED:
+                    written[did] = {"kind": "experience", "episode_id": ep["id"], "entries": []}
+                    continue
                 work[did] = (ep, draft)
                 scope = scopes.setdefault(did, [])
                 if tid not in scope:
@@ -473,7 +479,7 @@ def prepare_experiences(
                     dict.fromkeys(assignment.get("recall", {}).get(did, ()))
                 )
     if not work:
-        return {}
+        return written
     snapshots = {**topics, **recalled}
     rows, owners, positions = {}, {}, {}
     for tid, topic in snapshots.items():
@@ -485,7 +491,6 @@ def prepare_experiences(
             members = row["topic_ids"]
             if tid not in members:
                 members.append(tid)
-    written = {}
     changed = {}
     new_ids = []
     for ep, draft in sorted(

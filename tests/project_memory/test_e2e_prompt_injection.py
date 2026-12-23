@@ -117,7 +117,10 @@ def _reply(scope, inputs, *, with_experience=False, attach_topic=None):
             ]
         }
     if scope == "episode.metadata":
-        return {"summary": "Connection pool", "description": "Connection pool sizing"}
+        return {
+            "summary": "Connection pool",
+            "description": "当前做法：Use a shared pool.\n\n当前进展：Connection pool sizing",
+        }
     if scope == "dec.status":
         return status_reply(inputs)
     if scope == "exp.merge":

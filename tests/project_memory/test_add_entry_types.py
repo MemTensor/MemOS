@@ -286,7 +286,10 @@ class MetadataWriter:
 
     def write(self, scope, prompt, inputs=None):
         self.inputs.append(inputs)
-        return {"summary": "连接池", "description": "连接池大小"}
+        return {
+            "summary": "连接池",
+            "description": "当前做法：调整连接池。\n\n当前进展：连接池大小",
+        }
 
 
 @pytest.mark.parametrize("disabled", sorted(ALL))
