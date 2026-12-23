@@ -433,3 +433,39 @@ def test_repair_missing_source_is_not_silently_completed():
     )
     result = _step(EntryStep)._repair(job, job.organize_result.model_dump())
     assert result.error["reason"] == "PREPARE_FAILED"
+
+
+def test_exhausted_draft_cannot_consume_another_drafts_guarantee(monkeypatch):
+    from memos.project_memory.config import S4Settings
+    from memos.project_memory.entry_quota import RetryQuota
+
+    monkeypatch.setattr(entries_module, "quota", RetryQuota(S4Settings(retry_ratio=0)))
+    drafts = [{"draft_id": k, "kind": "experience"} for k in ("old", "fresh")]
+    prior = {
+        "topic_plan": {"staging_episode": {"drafts": drafts}},
+        "retry": {
+            "draft_counts": {"old": 4, "fresh": 1},
+            "reason": "VERSION_CONFLICT",
+            "entries": {"old": ["old"], "fresh": ["fresh"]},
+        },
+        "entries_failed": [
+            {"entry_type": "experience", "entry_ids": [k], "reason": "version_conflict"}
+            for k in ("old", "fresh")
+        ],
+    }
+    job = _job(lease_token=None, organize_result=JsonPart.model_validate(prior))
+    step = _step(EntryStep)
+    step.store.load_episode.return_value = prior
+
+    def prepare(ctx, plan, finish, job):
+        assert [d["draft_id"] for d in drafts if not d.get("committed")] == ["fresh"]
+        return {"draft_entries": {"fresh": {"kind": "experience", "entries": ["fresh"]}}}
+
+    monkeypatch.setattr(entries_module, "prepare_entries", prepare)
+    result = step.work(job)
+    assert not result.error
+    changes = result.data["changeset"]
+    assert changes["deferred_failures"] == [
+        dict(prior["entries_failed"][0], deferred=True, deferred_drafts=["old"])
+    ]
+    assert changes["draft_entries"]["old"]["entries"] == ["old"]

@@ -17,6 +17,18 @@ class RetryQuota:
         self._first = self._retries = 0
         self._lock = Lock()
 
+    def reserve(self, rounds: dict[str, int]) -> set[str]:
+        """Prioritize initial writes and guaranteed retries before optional retries."""
+        if self.admit(list(rounds.values())):
+            return set()
+        mandatory = [n for n in rounds.values() if n <= self.settings.guaranteed_retries]
+        self.admit(mandatory)
+        return {
+            did
+            for did, n in rounds.items()
+            if n > self.settings.guaranteed_retries and not self.admit([n])
+        }
+
     def admit(self, rounds: list[int]) -> bool:
         """Round zero is normal work. Reserve a dependent batch atomically."""
         if not rounds:
