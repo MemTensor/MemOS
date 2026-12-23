@@ -53,8 +53,9 @@ def test_replay_releases_waiting_conversation_in_order(store, project_db, stage)
     _submit(runtime, "ten", "independent")
     pipeline._drain(runtime)
     assert pipeline._drain(runtime) == 0
-    assert runtime.status("ten", "member")["status"] == "completed"
-    assert runtime.status("nine", "member")["status"] == ("completed" if stage == 4 else "running")
+    # Check the queue gate separately from the still-pending Formation.
+    assert project_db.get_task_jobs("ten")[0].stage == AddStage.DONE
+    assert (project_db.get_task_jobs("nine")[0].stage == AddStage.DONE) == (stage == 4)
     recovery = runtime.recovery
     if stage == 4:
         assert not recovery.blocked()
@@ -78,7 +79,8 @@ def test_replay_releases_waiting_conversation_in_order(store, project_db, stage)
     assert not recovery.blocked()
     assert not recovery.replay("test", first, version)
     for task in ("eight", "nine", "ten", "eleven"):
-        assert runtime.status(task, "member")["status"] == "completed"
+        assert project_db.get_task_jobs(task)[0].stage == AddStage.DONE
+        assert runtime.status(task, "member")["status"] == "running"
     (job,) = project_db.get_task_jobs("eight")
     assert sum(e.event == "replayed" for e in job.stage_events) == 1
     assert len(store.read_staged("test")) == 4
@@ -167,9 +169,10 @@ def test_acceptance_uses_database_clock_across_clear(store, project_db, offset):
     assert version
     assert recovery.replay("test", eid, version)
     pipeline._drain(runtime)
-    assert runtime.status("eight", "member")["status"] == "completed"
 
     (job,) = project_db.get_task_jobs("eight")
+    assert job.stage == AddStage.DONE
+    assert runtime.status("eight", "member")["status"] == "running"
     project_db.clear_space("test")
     assert cleared < job.accept_time < store.read_space("test")["cleared_at"]
     assert recovery.inspect("test", eid) is None
