@@ -50,7 +50,9 @@ def _version(cur: Any, job: dict) -> str | None:
         or "receipt" in data
         or "lanes" in data
         or any(d.get("committed") for d in ep["drafts"])
-        or (ep["cleared_at"] and ep["cleared_at"] >= ep["accept_time"])
+        # Legacy accept_time may be ahead of PostgreSQL. The failed transition
+        # stamps update_time in the database, an upper bound on actual acceptance.
+        or (ep["cleared_at"] and ep["cleared_at"] >= min(ep["accept_time"], ep["update_time"]))
     ):
         return None
     cur.execute(
