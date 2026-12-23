@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
 import type { Message } from '../types.ts';
 import { stripImages } from '../_shared/image-content.ts';
@@ -378,11 +379,16 @@ async function bytes(handle: Awaited<ReturnType<typeof open>>, start: number, si
     const result = await handle.read(buffer, 0, size, start);
     return buffer.subarray(0, result.bytesRead);
 }
+// A hook may supply a pipe or the file may be replaced between discovery and open.
+export function openRollout(path: string) {
+    return open(path, constants.O_RDONLY | constants.O_NONBLOCK);
+}
 /** Persist the returned state atomically with its events. Partial final lines are retried on the next read. */
 export async function readCodexRollout(path: string, previous?: CodexReaderState, unchangedSnapshot?: CodexSnapshot): Promise<{ snapshot: CodexSnapshot; state: CodexReaderState; changed: boolean }> {
-    const handle = await open(path, 'r');
+    const handle = await openRollout(path);
     try {
         const stat = await handle.stat();
+        if (!stat.isFile()) throw new Error('Expected a regular Codex rollout file');
         const fileIdentity = `${stat.dev}:${stat.ino}`;
         let reusable = previous?.version === codexReaderVersion && previous.fileIdentity === fileIdentity && previous.byteOffset <= stat.size && !(stat.size === previous.observedSize && stat.mtimeMs !== previous.modifiedAt);
         if (reusable && previous) {

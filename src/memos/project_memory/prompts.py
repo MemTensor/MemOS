@@ -100,6 +100,7 @@ Return JSON only, without explanations.
 
 # exp.merge（经验方案 §5.2）
 EXP_MERGE = r"""你在维护团队的经验库。请将一张新卡片与本批每张已有卡片逐一比较，返回本批的动作列表。
+在同一次比对中判断关联性和合并结果。只合并解决同一具体问题的经验，保留双方仍有效的条件、关键步骤、原因、验收标准和证据。不得扩大验证范围或仅因症状相似而合并。
 
 ## 输入
 - new_card：刚抽出的卡片，字段与下面「卡片字段」一致。新旧卡均为 candidate 时，可参考 new_card.quote。它是新草稿的主引文，仅用于核对纠正依据，不是 validation，不写入输出卡片。
@@ -212,6 +213,7 @@ action 为 add 或 confirm 时 card 必须是 null；action 为 update 或 refut
 
 
 EXP_MERGE_EN = r"""You maintain the team's experience library. Compare one new card with each existing card in this batch and return the list of actions for the batch.
+Decide relevance and the final action together. Merge only the same concrete problem. Preserve valid conditions, key steps, reasons, acceptance criteria and evidence from both cards. Never broaden validation or merge solely on similar symptoms.
 
 ## Input
 - new_card: the newly extracted card with the fields described below. When both cards are candidate, you may consult new_card.quote, the new draft’s main quote. Use it only to assess a correction. It is not validation and must not appear as a field in the output card.

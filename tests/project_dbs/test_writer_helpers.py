@@ -60,3 +60,28 @@ def test_experience_content_joins_card_parts_and_caps_length():
     assert experience_content(card) == "导出｜先读代码"
     long = ExperienceCard(task="导" * 300, problem="出" * 300, apply_steps="z")
     assert count_units(experience_content(long)) <= LIMITS.experience
+
+
+def test_experience_content_indexes_context_without_evidence_or_unknown_metadata():
+    card = ExperienceCard(
+        task="export",
+        problem="timeout",
+        apply_steps="paginate",
+        apply_conditions="nightly",
+        failed_attempt="fullscan",
+        why="backpressure",
+        anchors=["export.py", "scheduler.py"],
+        validation="quoted evidence",
+        internal_note="private metadata",
+    )
+    text = experience_content(card)
+    assert card.summary() == "export｜timeout｜nightly｜paginate"
+    assert text.startswith(card.summary())
+    assert text.count("nightly") == 1
+    for term in ("nightly", "fullscan", "backpressure", "export.py", "scheduler.py"):
+        assert term in text
+    assert "quoted evidence" not in text and "private metadata" not in text
+    assert (
+        count_units(experience_content(card.model_copy(update={"why": "长" * 800})))
+        <= LIMITS.experience
+    )

@@ -79,7 +79,7 @@ CREATE TABLE IF NOT EXISTS project_memory.project_entries (
     entry_type          TEXT NOT NULL CHECK (entry_type IN ('decision', 'experience', 'timeline')),
     status              SMALLINT NOT NULL DEFAULT 0 CHECK (status IN (0, 1, 2)),  -- 0 active / 1 archived / 2 conflict
     parent_decision_id  TEXT,                                   -- 决策的 archived、conflict 行：所属决策的 id
-    content             TEXT NOT NULL,                          -- 正文；经验为 task｜problem｜apply_conditions｜apply_steps，跳过空字段
+    content             TEXT NOT NULL,                          -- 经验存卡片生成的检索文本，展示摘要另由卡片生成
     chat_time           TIMESTAMPTZ NOT NULL,                   -- 发生时间，取自对应消息的 chat_time
     user_ids            TEXT[] NOT NULL DEFAULT '{}',           -- 相关成员
     extra               JSONB NOT NULL DEFAULT '{}'::JSONB,     -- 展示字段，结构见 item.py
@@ -208,6 +208,7 @@ CREATE INDEX IF NOT EXISTS idx_episodes_embedding    ON project_memory.episodes 
 -- Add 任务：一个 Episode 一行，记录它在 Add 各阶段（0 积累中、1 判段、2 抽取、3 主题、4 决策和经验、5 结束、6 失败）的处理状态，与 Episode 同时建行
 CREATE TABLE IF NOT EXISTS project_memory.add_jobs (
     episode_id          TEXT PRIMARY KEY,                       -- 关联 episodes.id
+    previous_episode_id TEXT REFERENCES project_memory.episodes (id) ON DELETE SET NULL,  -- 领取时的前序，S1 推进时校正拆分后的指向
     space_id            TEXT NOT NULL,                          -- 所属空间；租户经它关联 spaces.project_id 取得
     conversation_key    TEXT NOT NULL,                          -- 同 messages
     user_id             TEXT NOT NULL,                          -- 第一条消息的调用方
@@ -241,7 +242,9 @@ CREATE INDEX IF NOT EXISTS idx_add_jobs_retry             ON project_memory.add_
 -- 列出 Default Topic 中暂存的 Episode（已结束、没有归入主题、有 draft）
 CREATE INDEX IF NOT EXISTS idx_add_jobs_staged            ON project_memory.add_jobs (space_id, accept_time) WHERE stage = 5 AND topic_ids = '{}' AND drafts <> '[]'::JSONB;
 -- worker 领取：领取 SQL 里 stage 写成常量（每个线程池一份），用绑定参数时通用执行计划用不上这个部分索引。
--- stage 1、3、4 的门经 episodes.previous_episode_id 找前一 Episode 的 job
+-- 删除前序 Episode 时避免逐行扫描任务表
+CREATE INDEX IF NOT EXISTS idx_add_jobs_previous          ON project_memory.add_jobs (previous_episode_id) WHERE previous_episode_id IS NOT NULL;
+-- stage 1、3、4 领取时通过任务表自身的前序关系判断能否推进
 CREATE INDEX IF NOT EXISTS idx_add_jobs_ready             ON project_memory.add_jobs (stage, accept_time, episode_id) WHERE stage BETWEEN 1 AND 4;
 -- 每用户在途上限：领取时按 user_id 分组统计正在跑的段数；两列都在索引里，分组不必回表
 CREATE INDEX IF NOT EXISTS idx_add_jobs_inflight          ON project_memory.add_jobs (user_id, lease_until) WHERE lease_until IS NOT NULL;

@@ -18,6 +18,7 @@ export class AutomaticHistory {
     private deliveries: Deliveries;
     private closed = false;
     private reader?: Worker;
+    private retiring = new Set<Promise<number>>();
     private current?: Job;
     private options: CodexCaptureOptions & {home?: string};
     private sessions = new Map<number, {position: number; steps: Generator<string | number>; missing: number; startedAt: number}>();
@@ -50,9 +51,15 @@ export class AutomaticHistory {
     private releaseReader() {
         const reader = this.reader;
         this.reader = undefined;
-        if (reader) void reader.terminate();
+        if (!reader) return;
+        const stopped = reader.terminate();
+        this.retiring.add(stopped);
+        void stopped.then(() => this.retiring.delete(stopped));
     }
-    close() { this.closed = true; this.sessions.clear(); this.releaseReader(); }
+    close() {
+        this.closed = true; this.sessions.clear(); this.releaseReader();
+        return this.retiring.size ? Promise.all(this.retiring) : undefined;
+    }
     bindingChanged() {
         if (this.current && !this.valid(this.current)) {
             this.current = undefined;

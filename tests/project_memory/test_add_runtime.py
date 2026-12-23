@@ -2,15 +2,20 @@
 Formation and flush (PostgreSQL; no Redis)."""
 
 import os
+import runpy
 import threading
 import time
 
 from datetime import timedelta
+from io import StringIO
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
+
+from dotenv import dotenv_values
 
 from memos.project_memory.add_queue import QueueSettings
 from memos.project_memory.add_runtime import EpisodeAddRuntime, RuntimeSettings
@@ -396,7 +401,7 @@ def test_flush_reports_committed_page_if_next_page_fails(store, project_db, monk
     assert retry["staged_remaining"] == 0
 
 
-def test_flush_resumes_unpublished_plan_then_forms_new_backlog(store, project_db, monkeypatch):
+def test_flush_resumes_unreceipted_plan_then_forms_new_backlog(store, project_db, monkeypatch):
     from memos.project_memory import add_runtime
 
     hub = _staging_hub()
@@ -406,7 +411,9 @@ def test_flush_resumes_unpublished_plan_then_forms_new_backlog(store, project_db
         patch.setattr(add_runtime, "prepare_merge", Mock(side_effect=ConnectionError))
         assert runtime.flush("test")["formation"]["reason"] == "STORE_UNAVAILABLE"
     assert project_db.list_topics("test").total == 1
-    assert project_db.list_topics("test", published_only=True).total == 0
+    (published,) = project_db.list_topics("test", published_only=True).items
+    assert published.topic_summary and published.topic_description
+    assert all(not store.load_episode(eid)["receipt_topic_ids"] for eid in ready)
 
     _add(runtime, "third", "Set a timeout for new connections.", run=False)
     ready.update(runtime.acceptance.close_open("test"))
@@ -424,18 +431,125 @@ def test_flush_resumes_unpublished_plan_then_forms_new_backlog(store, project_db
     assert [c.args[0] for c in hub.write.call_args_list].count("episode.formation") == 2
 
 
-def test_quiet_space_forms_staged_episodes_only_after_the_interval(store, project_db):
-    runtime = _runtime(store, project_db, _staging_hub(), formation_interval=3600)
+def test_generated_env_leaves_formation_defaults_to_runtime():
+    script = Path(__file__).resolve().parents[2] / "docker/project-memory/make_env.py"
+    generator = runpy.run_path(str(script))
+    rendered = generator["render"](dict.fromkeys(generator["FROM_SOURCE"], "example"))
+    settings = dotenv_values(stream=StringIO(rendered), interpolate=False)
+    assert "PROJECT_MEMORY_FORMATION_COUNT" not in settings
+    assert "PROJECT_MEMORY_FORMATION_INTERVAL" not in settings
+
+
+def test_formation_defaults_and_overrides(monkeypatch):
+    monkeypatch.delenv("PROJECT_MEMORY_FORMATION_COUNT", raising=False)
+    monkeypatch.delenv("PROJECT_MEMORY_FORMATION_INTERVAL", raising=False)
+    settings = RuntimeSettings.from_env()
+    assert (settings.formation_count, settings.formation_interval) == (5, 1800)
+    monkeypatch.setenv("PROJECT_MEMORY_FORMATION_COUNT", "1")
+    monkeypatch.setenv("PROJECT_MEMORY_FORMATION_INTERVAL", "600")
+    settings = RuntimeSettings.from_env()
+    assert (settings.formation_count, settings.formation_interval) == (1, 600)
+
+
+def test_first_staged_episode_can_publish_on_the_next_scan(store, project_db):
+    runtime = _runtime(store, project_db, _staging_hub())
     _add(runtime, "alice", "Pool size is 8 connections.", run=False)
-    _add(runtime, "bob", "Keep the pool at 8 connections per worker.", run=False)
     runtime.acceptance.close_open("test")
     _drain(runtime)
-    assert len(store.read_staged("test")) == 2
+    assert store.staged_count("test") == 1
+    (formed,) = runtime.form_due_spaces()
+    (topic,) = project_db.list_topics("test", published_only=True).items
+    assert formed["created_topic_ids"] == [topic.id]
+    assert store.staged_count("test") == 0
 
-    assert runtime.form_due_spaces() == []
+
+def test_formation_uses_new_staged_arrivals_across_workers(store, project_db):
+    hub = _staging_hub(cluster=False)
+    runtime = _runtime(store, project_db, hub)
+
+    def stage(start, end):
+        for i in range(start, end):
+            _add(runtime, f"user-{i}", f"Set the pool size to {i + 1}.", run=False)
+        runtime.acceptance.close_open("test")
+        _drain(runtime)
+
+    # No cluster is also a completed attempt. Its remaining drafts are retries.
+    stage(0, 1)
+    assert runtime.form_space("test")["ran"]
+    stage(1, 2)
+    assert _runtime(store, project_db, hub).form_space("test")["reason"] == "NOT_DUE"
+    stage(2, 3)
     assert runtime.form_space("test")["reason"] == "NOT_DUE"
-    later = runtime.now() + timedelta(hours=2)
-    runtime.now = lambda: later
+    stage(3, 4)
+    assert runtime.form_space("test")["ran"]
+
+    with store.transaction() as cur:
+        cur.execute("UPDATE spaces SET formation_version=10 WHERE id='test'")
+    stage(4, 9)
+    assert store.read_space("test")["staged_since_last_formation"] == 5
+    assert runtime.form_space("test")["reason"] == "NOT_DUE"
+    stage(9, 14)
+    assert _runtime(store, project_db, hub).form_space("test")["ran"]
+    assert store.read_space("test")["staged_since_last_formation"] == 0
+
+
+def test_formation_volume_counts_filed_episodes_once_across_spaces(store, project_db):
+    from memos.project_memory.add_algorithm import formation_due
+
+    runtime = _runtime(store, project_db, _staging_hub())
+    _add(runtime, "alice", "Pool size is 8 connections.", run=False)
+    runtime.acceptance.close_open("test")
+    _drain(runtime)
+    assert runtime.form_space("test")["created_topic_ids"]
+    assert store.staged_count("test") == 0
+    with store.transaction() as cur:
+        cur.execute("SELECT create_time FROM episodes WHERE space_id='test'")
+        start = cur.fetchone()["create_time"]
+        cur.execute("INSERT INTO spaces (id,space_name,project_id) VALUES ('other','O','project')")
+        cur.execute(
+            """INSERT INTO episodes(id,space_id,conversation_key,message_seq_start,
+            message_seq_end,first_chat_time,last_chat_time,create_time)
+            SELECT i::text,'test',i::text,1,1,now(),now(),%s + i * interval '6 minutes'
+            FROM generate_series(1,15) i""",
+            (start,),
+        )
+    assert store.recent_episode_count("other", start) == 0
+    assert store.recent_episode_count("test", start) == 1
+    # A mature Space receives one Episode every six minutes. Scan every minute,
+    # including immediately after Formation. The usage window does not reset.
+    space = {"formation_version": 10, "last_formation_at": start + timedelta(minutes=24)}
+    staged = []
+    triggered = []
+    for minute in range(25, 85):
+        now = start + timedelta(minutes=minute)
+        if minute % 6 == 0:
+            staged.append({"staged_at": now, "awaiting_formation": True})
+        recent = store.recent_episode_count("test", now)
+        assert recent == 5
+        space["staged_since_last_formation"] = len(staged)
+        if formation_due(
+            space, staged, now, recent_episodes=recent, formation_count=5, formation_interval=1800
+        ):
+            triggered.append((minute, len(staged)))
+            space["last_formation_at"] = now
+            space["formation_version"] += 1
+            staged.clear()
+    assert triggered == [(54, 5), (84, 5)]
+    assert store.recent_episode_count("test", start + timedelta(minutes=120)) == 0
+
+
+def test_quiet_space_retries_unclustered_episodes_only_after_the_interval(store, project_db):
+    runtime = _runtime(store, project_db, _staging_hub(cluster=False))
+    _add(runtime, "alice", "Pool size is 8 connections.", run=False)
+    runtime.acceptance.close_open("test")
+    _drain(runtime)
+    (first,) = runtime.form_due_spaces()
+    assert first["ran"] and not first["created_topic_ids"]
+    last = store.read_space("test")["last_formation_at"]
+    runtime = _runtime(store, project_db, _staging_hub())
+    runtime.now = lambda: last + timedelta(seconds=1799)
+    assert runtime.form_space("test")["reason"] == "NOT_DUE"
+    runtime.now = lambda: last + timedelta(seconds=1800)
     (formed,) = runtime.form_due_spaces()
     assert formed["ran"] is True
     assert store.read_staged("test") == []
@@ -521,7 +635,7 @@ def test_quiet_scan_resumes_attached_formation_without_regrouping(store, project
     # interruption skipped.
     assert store.staged_count("test") == 2
     assert len(add_runtime.pending_formation_plans(store, "test")) == 1
-    assert store.read_topics("test")[0]["decisions"] == []
+    assert len(store.read_topics("test")[0]["decisions"]) == 2
 
     (result,) = runtime.form_due_spaces()
 
@@ -713,9 +827,7 @@ def test_formation_reuses_topic_and_preserves_conflicting_decision(store, projec
     assert sum(c.args[0] == "dec.status" for c in hub.write.call_args_list) == 3
 
 
-def test_stage3_writes_the_overview_into_the_plan_and_stage4_commits_it(store, project_db):
-    """S3 generates the Topic summary and description into organize_result.topic_plan; the
-    Topic shows them only when S4 commits them together with the entries."""
+def test_stage3_only_assigns_and_stage4_updates_the_overview(store, project_db):
     hub = _staging_hub()
     runtime = _runtime(store, project_db, hub, formation_count=1)
     _add(runtime, "seed", "Use eight pool connections.", run=False)
@@ -755,7 +867,8 @@ def test_stage3_writes_the_overview_into_the_plan_and_stage4_commits_it(store, p
         if (ep := store.load_episode(eid))["topic_plan"]
     ]  # fmt: skip
     (assignment,) = carriers[0]["topic_plan"]["assignments"]
-    assert assignment["metadata"]["topic_summary"] == "Updated pool"
+    assert "metadata" not in assignment
+    assert sum(c.args[0] == "episode.metadata" for c in hub.write.call_args_list) == 1
     assert runtime.status(task, "alice")["status"] == "running"
     drain(project_db, [s4])
     assert runtime.status(task, "alice")["status"] == "completed"
@@ -801,10 +914,11 @@ def test_attachments_parse_in_the_background_after_acceptance(store, project_db)
     assert _image_status(store) == "done"
 
 
-def test_extraction_first_parses_attachments_still_pending(store, project_db):
+@pytest.mark.parametrize("body", ["Is this latency fine?", "Hi"])
+def test_extraction_first_parses_attachments_still_pending(store, project_db, body):
     hub = model_hub()
     hub.judge.side_effect = lambda scope, state, questions: {
-        key: Answer(key, "yes" if scope == "episode.gate.timeline" else "no") for key in questions
+        key: Answer(key, "no") for key in questions
     }
     episodes = []
 
@@ -836,7 +950,9 @@ def test_extraction_first_parses_attachments_still_pending(store, project_db):
         image_parser=lambda url, context: "Reviewed a p95 latency chart.",
     )  # fmt: skip
     runtime.attachments.submit = lambda *args: None  # the background parse never ran
-    runtime.accept(_image_request())
+    request = _image_request()
+    request.messages[0]["content"][0]["text"] = body
+    runtime.accept(request)
     assert _image_status(store) == "pending"
     _drain(runtime)
     assert _image_status(store) == "done"
@@ -853,6 +969,74 @@ def test_extraction_first_parses_attachments_still_pending(store, project_db):
         cur.execute("SELECT drafts FROM add_jobs")
         (draft,) = cur.fetchone()["drafts"]
     assert draft["source_refs"][0]["source_path"] == "/attachments/0/text"
+
+
+def test_greeting_with_inline_release_notes_reaches_timeline(store, project_db):
+    hub = _staging_hub()
+    base = hub.write.side_effect
+    facts = ["CSV export shipped.", "PDF export shipped."]
+    prefix = "# Release notes\n"
+
+    def write(scope, prompt, inputs):
+        if scope == "episode.summary":
+            return {"episode_summary": "CSV and PDF exports shipped."}
+        if not scope.startswith("episode.extract."):
+            return base(scope, prompt, inputs)
+        drafts = []
+        for message in inputs["episode"]:
+            (attachment,) = message["attachments"]
+            fact = attachment["text"].splitlines()[-1]
+            drafts.append(
+                {
+                    "kind": "timeline",
+                    "message_id": message["id"],
+                    "quote": fact,
+                    "content": fact,
+                    "source_path": attachment["source_path"],
+                }
+            )
+        return extract_reply(scope, {"drafts": drafts})
+
+    hub.write.side_effect = write
+    hub.judge.side_effect = lambda scope, state, questions: {
+        key: Answer(key, "yes" if scope == "episode.chatter" else "no") for key in questions
+    }
+    runtime = _runtime(store, project_db, hub, formation_count=1)
+    task = runtime.accept(
+        SimpleNamespace(
+            user_id="member",
+            session_id="releases",
+            space_ids=["test"],
+            messages=[
+                {
+                    "message_id": str(i),
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Hi"},
+                        {
+                            "type": "file",
+                            "file": {"filename": "release.md", "file_data": prefix + fact},
+                        },
+                    ],
+                }
+                for i, fact in enumerate(facts)
+            ],
+        )
+    )
+    runtime.acceptance.close_open("test")
+    _drain(runtime)
+    assert runtime.status(task["task_id"], "member")["status"] == "completed"
+    runtime.form_due_spaces()
+    (topic,) = store.read_topics("test")
+    assert [entry["content"] for entry in topic["timeline"]] == facts
+    for i, entry in enumerate(topic["timeline"]):
+        (ref,) = entry["source_refs"]
+        assert ref == {
+            "source_path": "/attachments/0/text",
+            "message_id": str(i),
+            "start": len(prefix),
+            "end": len(prefix + facts[i]),
+        }
 
 
 def test_personal_only_content_skips_the_project_path(store):
@@ -879,6 +1063,69 @@ def test_experience_extra_budget_is_independent(monkeypatch):
     assert runtime.context.experience_extra_budget == 73
 
 
+@pytest.mark.parametrize("failure", ["merge", "planning", "witness", "prepare"])
+def test_formation_isolates_poison_episode_and_continues_in_same_scan(
+    store, project_db, monkeypatch, failure
+):
+    from memos.project_memory import add_runtime
+
+    hub = _staging_hub()
+    runtime = _settled_runtime(store, project_db, hub, formation_count=1)
+    first, bad = [e["id"] for e in store.read_staged("test", background=True)]
+    if failure in {"witness", "prepare"}:
+        first, bad = bad, first
+    write = hub.write.side_effect
+    merge = add_runtime.prepare_merge
+    seen = []
+
+    def fail_if_bad(ids):
+        seen.append(ids)
+        if bad in ids:
+            if failure == "witness":
+                raise add_runtime.DraftWitnessError("missing evidence")
+            if failure == "prepare":
+                raise ValueError("invalid draft")
+            raise ModelError("cannot process this input")
+
+    def plan(scope, prompt, inputs):
+        if failure == "planning" and scope == "episode.formation":
+            fail_if_bad([e["id"] for e in inputs["episodes"]])
+        return write(scope, prompt, inputs)
+
+    def prepare(hub, plan, **kwargs):
+        if failure in {"merge", "prepare"} and plan.get("formation"):
+            fail_if_bad([ep["id"] for a in plan["assignments"] for ep in a["episodes"]])
+        return merge(hub, plan, **kwargs)
+
+    attach = add_runtime.FormationPlanning.attach
+
+    def check_witness(self, proposal):
+        if failure == "witness":
+            fail_if_bad([ep["id"] for a in proposal["assignments"] for ep in a["episodes"]])
+        return attach(self, proposal)
+
+    monkeypatch.setattr(add_runtime.FormationPlanning, "attach", check_witness)
+    hub.write.side_effect = plan
+    monkeypatch.setattr(add_runtime, "prepare_merge", prepare)
+    for _ in range(2):
+        assert not _runtime(store, project_db, hub, formation_count=1).form_space("test")["ran"]
+    result = _runtime(store, project_db, hub, formation_count=1).form_space("test")
+    assert result["ran"] and set(result["moved"]) == {first}
+    assert store.load_episode(first)["receipt_topic_ids"]
+    assert not store.load_episode(bad)["receipt_topic_ids"]
+    assert sum(bad in ids for ids in seen) == 3
+
+    # An exhausted item cannot take the only slot in a later batch or block a new plan.
+    monkeypatch.setattr(add_runtime, "FORMATION_BATCH_SIZE", 1)
+    _add(runtime, "third", "Set a timeout for new connections.", run=False)
+    (third,) = runtime.acceptance.close_open("test")
+    _drain(runtime)
+    result = _runtime(store, project_db, hub, formation_count=1).form_space("test")
+    assert result["ran"] and set(result["moved"]) == {third}
+    assert sum(bad in ids for ids in seen) == 3
+    assert store.load_episode(bad)["stage"] == 5
+
+
 def test_formation_budget_survives_restarts_and_force_can_resume(store, project_db, monkeypatch):
     from memos.project_memory import add_runtime
     from memos.project_memory.judge import ModelError
@@ -896,24 +1143,31 @@ def test_formation_budget_survives_restarts_and_force_can_resume(store, project_
         for i in range(5):
             result = _runtime(store, project_db, hub).form_space("test", force=i == 0)
             assert not result["ran"] and result["reason"] == "MODEL_CALL_FAILED"
-        assert len(calls) == 3
-        (plan,) = add_runtime.pending_formation_plans(store, "test")
-        owner = store.load_episode(plan["attachment"]["owner"])
-        assert owner["stage"] == 5
-        progress = owner["organize_result"]["formation_run"]
-        assert progress["failures"] == 3 and "provider payload" not in str(progress)
-    assert runtime.flush("test")["formation"]["ran"]
-    assert "formation_run" not in store.load_episode(owner["id"])["organize_result"]
+        # Two joint attempts, then one isolated final attempt per member.
+        assert len(calls) == 4
+        plans = add_runtime.pending_formation_plans(store, "test")
+        assert len(plans) == 2
+        for plan in plans:
+            owner = store.load_episode(plan["attachment"]["owner"])
+            assert owner["stage"] == 5
+            progress = owner["organize_result"]["formation_run"]
+            assert progress["failures"] == 3 and "provider payload" not in str(progress)
+    assert len(runtime.flush("test")["formation"]["moved"]) == 2
+    assert not add_runtime.pending_formation_plans(store, "test")
 
 
 def test_formation_planning_failure_cannot_loop_across_scans(store, project_db):
     hub = _staging_hub(formation_error=True)
     runtime = _settled_runtime(store, project_db, hub, formation_count=2)
-    for _ in range(5):
+    for i in range(5):
         runtime = _runtime(store, project_db, hub, formation_count=2)
-        assert runtime.form_space("test")["reason"] == "FORMATION_MODEL_UNAVAILABLE"
-    count = [c.args[0] for c in hub.write.call_args_list].count("episode.formation")
-    assert count == 3
+        result = runtime.form_space("test")
+        assert result["reason"] == ("FORMATION_MODEL_UNAVAILABLE" if i < 3 else "NO_STAGED")
+    batches = [
+        c.args[2]["episodes"] for c in hub.write.call_args_list if c.args[0] == "episode.formation"
+    ]
+    assert [len(batch) for batch in batches] == [2, 2, 1, 1]
+    assert not store.read_staged("test", background=True)
     assert _runtime(store, project_db, _staging_hub()).flush("test")["formation"]["ran"]
 
 
@@ -924,7 +1178,6 @@ def test_two_spaces_eighty_messages_publish_five_topics(
     from datetime import datetime, timezone
 
     from memos.project_memory.judge import Answer
-    from tests.project_memory.helpers import decision_gate
 
     monkeypatch.setenv("PROJECT_MEMORY_DECISION_SELECT", "false")
     monkeypatch.setenv("PROJECT_MEMORY_DECISION_STATUS_TOP_K", "0")
@@ -938,10 +1191,6 @@ def test_two_spaces_eighty_messages_publish_five_topics(
     hub = model_hub()
 
     def judge(scope, state, questions):
-        if scope == "episode.gate.decision":
-            answers = decision_gate(questions)
-            answers.update({k: Answer(k, "no") for k in questions if k.startswith("temporary:")})
-            return answers
         return {k: Answer(k, "no") for k in questions}
 
     def write(scope, prompt, inputs):
@@ -1131,3 +1380,126 @@ def test_formation_expirations_preserve_checkpoint_and_online_receipt(
     assert runtime.flush("test")["formation"]["ran"]
     assert store.staged_count("test") == 0
     assert [c.args[0] for c in hub.write.call_args_list].count("episode.formation") == 1
+
+
+def test_reused_message_ids_reach_both_tasks_and_timeline_entries(store, project_db):
+    hub = _staging_hub()
+    base = hub.write.side_effect
+
+    def write(scope, prompt, inputs):
+        if scope == "episode.summary":
+            return {"episode_summary": "CSV and PDF exports shipped."}
+        if scope.startswith("episode.extract."):
+            return extract_reply(
+                scope,
+                {
+                    "drafts": [
+                        {
+                            "kind": "timeline",
+                            "message_id": row["id"],
+                            "quote": row["content"],
+                            "content": row["content"],
+                        }
+                        for row in inputs["episode"]
+                    ]
+                },
+            )
+        return base(scope, prompt, inputs)
+
+    hub.write.side_effect = write
+    hub.judge.side_effect = lambda scope, state, questions: {
+        key: Answer(key, "no") for key in questions
+    }
+    runtime = _runtime(store, project_db, hub, formation_count=1)
+    texts = ["CSV export shipped.", "PDF export shipped."]
+    tasks = [
+        runtime.accept(
+            SimpleNamespace(
+                user_id="member",
+                session_id="exports",
+                space_ids=["test"],
+                messages=[{"message_id": "same", "role": "user", "content": text}],
+            )
+        )["task_id"]
+        for text in texts
+    ]
+    (eid,) = runtime.acceptance.close_open("test")
+    _drain(runtime)
+    assert [runtime.status(task, "member")["status"] for task in tasks] == ["completed"] * 2
+    assert [d["origin_task_id"] for d in store.load_episode(eid)["drafts"]] == tasks
+    runtime.form_due_spaces()
+    (topic,) = store.read_topics("test")
+    assert [row["content"] for row in topic["timeline"]] == texts
+    refs = [row["source_refs"][0] for row in topic["timeline"]]
+    assert [(ref["message_id"], ref["message_seq"]) for ref in refs] == [("same", 1), ("same", 2)]
+    assert [row["sources"][0]["message_id"] for row in topic["timeline"]] == ["same", "same"]
+
+
+@pytest.mark.parametrize("size", [49, 50, 51, 52, 100, 101])
+def test_background_alternates_fresh_and_retry_without_using_chat_time(store, size):
+    with store.transaction() as cur:
+        cur.execute(
+            """INSERT INTO episodes(id,space_id,conversation_key,message_seq_start,
+            message_seq_end,first_chat_time,last_chat_time)
+            SELECT i::text,'test',i::text,1,1,now(),now()+i*interval '1 day' FROM generate_series(1,%s)i""",
+            (size,),
+        )
+        cur.execute("""INSERT INTO add_jobs(episode_id,space_id,conversation_key,user_id,task_ids,
+            stage,accept_time,drafts,organize_result)
+            SELECT id,'test',id,'user','{t}',5,now(),'[{}]',jsonb_build_object('staged',
+            jsonb_build_object('at',now()+id::int*interval '1 second','attempts',0,
+            'awaiting_formation',true)) FROM episodes""")
+    seen = set()
+    for _ in range(4):
+        page = store.read_staged("test", limit=50, background=True)
+        ids = [e["id"] for e in page]
+        assert len(set(ids)) == min(50, size)
+        if not seen:
+            assert ids == [str(i) for i in range(1, min(50, size) + 1)]
+        else:
+            assert len(seen.intersection(ids)) >= 25
+        seen.update(ids)
+        with store.transaction() as cur:
+            cur.execute(
+                """UPDATE add_jobs SET organize_result=jsonb_build_object('staged',
+                jsonb_build_object('attempts',1,'last_attempt_at',clock_timestamp()))
+                WHERE episode_id=ANY(%s)""",
+                (ids,),
+            )
+        if len(seen) == size:
+            break
+    assert len(seen) == size
+    assert store.staged_episode_ids("test")[0] == str(size)
+
+
+@pytest.mark.parametrize("age", [7 * 86400 - 1, 7 * 86400, 8 * 86400])
+def test_flush_preserves_expired_unassigned_drafts_until_background(store, project_db, age):
+    runtime = _settled_runtime(store, project_db, _staging_hub(cluster=False), formation_interval=1)
+    before = store.read_staged("test")
+    later = max(ep["staged_at"] for ep in before) + timedelta(seconds=age)
+    runtime.now = lambda: later
+    assert runtime.flush("test")["staged_remaining"] == 2
+    assert all(ep["drafts"] and ep["staged_attempts"] == 0 for ep in store.read_staged("test"))
+    assert runtime.form_space("test")["ran"]
+    assert store.staged_count("test") == (2 if age < 7 * 86400 else 0)
+
+
+def test_expired_final_planning_attempt_does_not_block_next_episode(store, project_db, monkeypatch):
+    from memos.project_memory import add_runtime
+    from memos.project_memory.formation_run import FormationPlanning
+
+    runtime = _settled_runtime(store, project_db, _staging_hub(), formation_count=1)
+    bad, healthy = store.read_staged("test", background=True)
+    claim = FormationPlanning(store, "test", [bad], store.read_space("test")["formation_version"])
+    assert claim.claim(False, prior=2) is None
+    with store.transaction() as cur:
+        cur.execute(
+            """UPDATE add_jobs SET organize_result=jsonb_set(organize_result,
+               '{formation_planning,until}', '0') WHERE episode_id=%s""",
+            (bad["id"],),
+        )
+    monkeypatch.setattr(add_runtime, "FORMATION_BATCH_SIZE", 1)
+    result = runtime.form_space("test")
+    assert result["ran"] and set(result["moved"]) == {healthy["id"]}
+    assert not store.read_staged("test", background=True)
+    assert set(runtime.flush("test")["formation"]["moved"]) == {bad["id"]}

@@ -15,7 +15,7 @@ from memos.project_memory.decision_prompts import REPAIR
 from memos.project_memory.prompts import DRAFT_REPAIR
 from memos.project_memory.types import EXTRACT_CARD_FIELDS
 
-from . import gates, timeline, timeline_checks
+from . import soft, timeline, timeline_checks
 
 
 if TYPE_CHECKING:
@@ -48,7 +48,9 @@ def repair_draft(
     if draft.get("kind") == timeline.KIND:
         prompt = prompt.replace(
             "## Rules",
-            "## Rules\n" + timeline.CONTENT_RULE + "\nKeep the original quote.",
+            "## Rules\n"
+            + timeline.CONTENT_RULE
+            + "\nKeep the original quote. For changed content set draft.verified_change to true only if the quote establishes the actual change, scope and milestone and the prose matches the user language sample or original language. Otherwise return the original.",
         )
     reply = hub.write("draft.repair", prompt, inputs)
     fixed = reply.get("draft") if isinstance(reply, dict) else None
@@ -97,17 +99,9 @@ def repair_draft(
         original = draft["content"]
         if quote != draft["quote"] or timeline_checks.invalid_content(repaired):
             return draft
-        if content != original:
-            judge = getattr(hub, "judge", None)
-            if judge is None:
-                return draft
-            answers = judge(
-                gates.TIMELINE_SCOPE,
-                gates.timeline_state(
-                    [repaired], {draft["draft_id"]: user_language_sample or original}
-                ),
-                gates.timeline_questions([repaired]),
-            )
-            if gates.drop_timeline(answers, repaired):
-                return draft
+        if content != original and (
+            fixed.get("verified_change") is not True
+            or soft.unsupported_values(content, quote, space_decision=False)
+        ):
+            return draft
     return repaired

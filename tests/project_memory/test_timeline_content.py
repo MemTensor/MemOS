@@ -65,27 +65,22 @@ def test_unsupported_value_never_falls_back_to_quote():
     ],
 )
 def test_user_language_wins_and_quote_stays_verbatim(request_text, quote, content):
-    writer = Writer(_output(quote, quote), _output(content, quote))
+    writer = Writer(_output(content, quote))
 
     def judge(scope, state, questions):
-        if scope == gates.CHATTER_SCOPE:
-            return {}
-        if scope != gates.TIMELINE_SCOPE:
-            return {k: Answer(k, "yes") for k in questions}
-        item = state["drafts"][0]
-        assert request_text.splitlines()[0] in item["user_language_sample"]
-        assert "print(" not in item["user_language_sample"]
-        return {k: Answer(k, "yes" if item["content"] == content else "no") for k in questions}
+        assert scope == gates.CHATTER_SCOPE
+        return {}
 
     writer.judge = judge
     result = _extract(writer, request_text, quote)
     (draft,) = result["drafts"]
     assert (draft["content"], draft["quote"]) == (content, quote)
-    assert len(writer.inputs(timeline.SCOPE)) == 2
-    assert "validation_errors" in writer.inputs(timeline.SCOPE)[1]
-    for prompt in [timeline.prompt({}), gates.TIMELINE_QUESTION]:
-        assert "language of the user's input" in prompt
-        assert "object + action" in prompt
+    (inputs,) = writer.inputs(timeline.SCOPE)
+    sample = inputs["language_samples"]["result"]
+    assert request_text.splitlines()[0] in sample and "print(" not in sample
+    assert "language of the user's input" in timeline.prompt(
+        {}
+    ) and "object + action" in timeline.prompt({})
 
 
 def test_code_only_request_uses_previous_member_language():
@@ -101,18 +96,8 @@ def test_product_name_in_request_does_not_override_model_language_verdict():
     request = "Please release the 云舟 service."
     quote = "The service was released."
     writer = Writer(_output(quote, quote))
-    samples = []
-
-    def judge(scope, state, questions):
-        if scope == gates.CHATTER_SCOPE:
-            return {}
-        if scope == gates.TIMELINE_SCOPE:
-            samples.append(state["drafts"][0]["user_language_sample"])
-        return {key: Answer(key, "yes") for key in questions}
-
-    writer.judge = judge
     result = _extract(writer, request, quote)
-    assert samples == [request]
+    assert writer.inputs(timeline.SCOPE)[0]["language_samples"]["result"] == request
     assert result["drafts"][0]["content"] == quote
 
 
@@ -145,7 +130,7 @@ def test_user_language_follows_each_turn_and_ignores_technical_names():
 
 def test_unsure_is_not_proof_of_a_state_change():
     quote = "导出接口 CSV"
-    writer = Writer(_output(quote, quote))
+    writer = Writer({"episode_summary": "导出", "drafts": []})
     writer.judge = lambda scope, state, questions: {k: Answer(k, "unsure") for k in questions}
     assert not _extract(writer, "检查导出。", quote)["drafts"]
 
@@ -290,10 +275,10 @@ def test_actual_result_is_kept_even_next_to_a_condition(message, quote):
     assert [d["quote"] for d in result["drafts"]] == [quote]
 
 
-def test_missing_timeline_verdict_is_not_proof():
+def test_valid_timeline_needs_no_verdict():
     writer = Writer(_output(_PAUSED, _PAUSED))
     writer.judge = lambda scope, state, questions: {}
-    assert not _extract(writer, "请检查发布。", _PAUSED)["drafts"]
+    assert _extract(writer, "请检查发布。", _PAUSED)["drafts"][0]["content"] == _PAUSED
 
 
 def test_repair_cannot_turn_a_conditional_clause_into_an_event():
@@ -391,3 +376,24 @@ def test_backfilled_episode_does_not_use_a_newer_episode_as_its_past():
         (inputs,) = writer.inputs(scope)
         assert not inputs.get("prior")
         assert not inputs.get("previous_summary")
+
+
+def test_repair_can_confirm_a_change_without_rejudging():
+    draft = dict(_output("服务已恢复。", "Service restored.")["drafts"][0], draft_id="d")
+
+    class Repair:
+        def write(self, scope, prompt, inputs):
+            assert "verified_change" in prompt
+            return {"draft": {"content": "服务运行已恢复。", "verified_change": True}}
+
+    assert repair_draft(Repair(), draft, "retry")["content"] == "服务运行已恢复。"
+
+
+def test_repair_cannot_certify_a_value_absent_from_the_quote():
+    draft = dict(_output("服务已恢复。", "Service restored.")["drafts"][0], draft_id="d")
+
+    class Repair:
+        def write(self, scope, prompt, inputs):
+            return {"draft": {"content": "服务已恢复，运行了 20 分钟。", "verified_change": True}}
+
+    assert repair_draft(Repair(), draft, "retry") == draft

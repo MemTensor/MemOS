@@ -64,6 +64,14 @@ export function normalizeTaskTrace(agentType: string, record: TraceInput): Trace
   }
   if (agentType === 'cursor-cli' && typeof raw.cursorReadKey === 'string' && /^[a-f0-9]{64}$/.test(raw.cursorReadKey)) retainedRaw.cursorReadKey = raw.cursorReadKey;
   if (Array.isArray(raw.bindCallIds)) retainedRaw.bindCallIds = raw.bindCallIds.filter((id: unknown) => typeof id === 'string');
+  // Keep the distinction between literal stdout and an adapter-encoded object
+  // without retaining another copy of the host response.
+  if (message.role === 'tool') {
+    const output = agentType === 'workbuddy' && raw.type === 'function_call_result'
+      ? raw.output : raw.tool_response ?? raw.toolResult ?? raw.tool_output;
+    if (typeof output === 'string' || output && typeof output === 'object') retainedRaw.toolOutputKind = typeof output;
+    else if (raw.toolOutputKind === 'string' || raw.toolOutputKind === 'object') retainedRaw.toolOutputKind = raw.toolOutputKind;
+  }
   retainedRaw.message = message;
   if (agentType === 'workbuddy' && typeof raw.parentId === 'string') retainedRaw.parentId = raw.parentId;
   if (agentType === 'workbuddy' && typeof raw.status === 'string') retainedRaw.status = raw.status;

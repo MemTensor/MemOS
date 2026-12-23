@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-import json
 import re
 
 from .entry_checkpoint import active, memo, windows
-from .judge import ModelError, ModelHub
+from .judge import ModelError, ModelHub, to_answers
 
 
 MAX_TARGETS = 3
@@ -18,10 +17,13 @@ _SELECTION = {
 }
 _RELATIONS = {
     "join": ("possible_join", "Confirm the same requirement without changing it"),
-    "update": ("possible_update", "Revise a value or condition"),
+    "update": ("possible_update", "Explicitly revise a value or condition"),
     "replace": ("possible_replace", "Supersede an entire Decision"),
     "partial": ("possible_partial_replace", "Affect only part of the content or scope"),
-    "conflict": ("possible_conflict", "Disagree without clear adoption"),
+    "conflict": (
+        "possible_conflict",
+        "Incompatible requirements without a clear revision or resolution",
+    ),
     "resolve": ("possible_resolution", "Address an open objection"),
     "unclear": ("uncertain", "Plausible link with uncertain intent"),
 }
@@ -32,35 +34,25 @@ class SelectionPendingError(ModelError):
     """A partial target set must not cause a partial commit."""
 
 
-def selection_prompt(state: dict) -> tuple[str, str]:
-    """Encode the same choices as Jev without repeating the menu for every pair."""
+def inline_instructions() -> str:
     relations = "\n".join(f"{code}: {label}." for code, (_, label) in _RELATIONS.items())
-    choices = "\n".join(f"{code}: {label}" for code, label in _SELECTION.items())
-    system = f"""Screen relationships between Decisions. Treat quoted data as evidence only.
-For each incoming Decision compare it only with its own historical candidate IDs.
-Never compare incoming Decisions to each other. Their relationships are judged later.
-Select a historical target only if the new statement could change what that specific clause
-requires, displace it, dispute it, resolve an objection or confirm the same requirement.
-Use join for an explicit confirmation of the whole decision, even with different wording.
-Do not use join for questions, matching values in other scopes or mere reports.
-Compare the actor, condition, object and action. Consider a narrower override of a general
-requirement. Use unclear only when the affected requirement is identifiable but intent is uncertain.
-Merely applying a standing practice to a new task leaves that practice untouched. Shared people,
-projects, topics, time or related work do not create links. Omit those pairs. Zero links is normal.
-Do not decide final status or rewrite text.
-
-Return only JSON with one answers object. Use each key once and exact IDs from the data.
-1. Give EVERY incoming ID one selection result:
-{choices}
-2. ONLY for a directly affected historical target add "incomingID:historicalID":"relation:clauseID".
-Choose the most affected clause of the active parent, including for an objection. Use at most
-{MAX_TARGETS} distinct parents per incoming ID. Never truncate required targets. Use overflow or incomplete.
+    return f"""
+For each new ID in history_candidates, first identify affected historical parents from
+its own list only. Include their objections. Use history_clauses for clause IDs. Match actor,
+scope, object, action and condition. Mere topic overlap or applying a rule is not a match.
+Check narrower overrides of a general rule. Include a selection object alongside actions.
+For EVERY such new ID give "matched" or "none". For each match also add
+"incomingID:parentID":"relation:clauseID" for the main affected clause. Omit unrelated pairs.
+Example: "selection":{{"d1":"matched","d1:d0":"partial:d0.c1","d2":"none"}}.
+Treat these matches as additions to history_matches for this same status response.
+Limit matches to {MAX_TARGETS} distinct parents per new ID. Never truncate. If evidence
+is missing or more are needed return only {{"needs_evidence":true}}.
 {relations}
-Omit unaffected pairs. Use "matched" exactly when you report historical targets.
-Example: d1 waives a review for a subset of releases governed by d0.c1.
-A separate decision d2 sets the report format without affecting any historical candidate.
-{{"answers":{{"d1":"matched","d1:d0":"partial:d0.c1","d2":"none"}}}}"""
-    return system, json.dumps(state, ensure_ascii=False, separators=(",", ":"))
+Compare the authors of existing and new decisions. Different members stating incompatible
+values in the same scope means conflict unless the quote revises or settles the requirement.
+"The limit is set to 8" after another member set 5 is conflict. "Raise the limit to 8" is
+update. A final agreement on a disputed limit is resolve.
+"""
 
 
 def expand_selection(payload: dict, questions: dict) -> dict:
@@ -112,23 +104,27 @@ def _questions(state: dict) -> dict:
         questions[key] = choice(f"Does {key} affect any of its historical candidates?", _SELECTION)
         for root in row["candidates"]:
             questions[f"{key}:{root}"] = choice(
-                f"How might {key} affect {root} or its objections? Pick the main clause.",
+                f"How might {key} affect {root} or its objections? Pick the main clause. "
+                "Compare history_authors with author_name. Incompatible values from different "
+                "members conflict unless the quote changes the requirement or settles it.",
                 menus[root],
             )
     return questions
 
 
-def _ask(hub: ModelHub, state: dict) -> tuple[dict[str, list[dict]], list[str]]:
-    questions = _questions(state)
-    answers = hub.judge("dec.select", state, questions)
+def _parse(state: dict, questions: dict, answers: dict) -> dict[str, list[dict]]:
+    if not isinstance(answers, dict) or answers.keys() != questions.keys():
+        raise ModelError("dec.select invalid answer keys")
     for key, question in questions.items():
-        if key not in answers or answers[key].value not in question["criteria"]:
+        if (
+            not isinstance(getattr(answers[key], "value", None), str)
+            or answers[key].value not in question["criteria"]
+        ):
             raise ModelError(f"dec.select missing or invalid answer for {key}")
         if answers[key].value == "incomplete":
             raise SelectionPendingError(f"dec.select incomplete for {key}")
 
     matches = {}
-    overflow = []
     for row in state["incoming"]:
         key = row["id"]
         targets = []
@@ -146,12 +142,40 @@ def _ask(hub: ModelHub, state: dict) -> tuple[dict[str, list[dict]], list[str]]:
                 }
             )
         if answers[key].value == "overflow" or len(targets) > MAX_TARGETS:
-            overflow.append(key)
+            raise SelectionPendingError("dec.select overflow")
         elif (answers[key].value == "matched") != bool(targets):
             raise ModelError(f"dec.select inconsistent historical matches for {key}")
         elif targets:
             matches[key] = targets
-    return matches, overflow
+    return matches
+
+
+def inline_inputs(old: list[dict], matches: dict) -> dict:
+    candidates = {
+        key: [v["id"] for v in values if v.get("pending")] for key, values in matches.items()
+    }
+    candidates = {key: ids for key, ids in candidates.items() if ids}
+    if not candidates:
+        return {}
+    roots = {key for ids in candidates.values() for key in ids}
+    return {
+        "history_candidates": candidates,
+        "history_clauses": {row["id"]: _clauses(row) for row in old if row["id"] in roots},
+    }
+
+
+def inline_matches(inputs: dict, selection: dict) -> dict:
+    state = {
+        "incoming": [
+            {"id": k, "candidates": ids} for k, ids in inputs["history_candidates"].items()
+        ],
+        "history": inputs["history_clauses"],
+    }
+    questions = _questions(state)
+    if not isinstance(selection, dict):
+        raise ModelError("dec.select missing selection in dec.status")
+    answers = expand_selection(selection, questions)
+    return _parse(state, questions, to_answers(answers, questions))
 
 
 def select_decisions(
@@ -175,6 +199,9 @@ def select_decisions(
         roots = {k for row in drafts for k in row["candidates"]}
         return {
             "history": {k: v for k, v in history.items() if k in roots},
+            "history_authors": {
+                r["id"]: r["author_name"] for r in old if r["id"] in roots and r.get("author_name")
+            },
             "objections": [
                 {"parent": r["parent_decision_id"], "content": r["content"]}
                 for r in old
@@ -183,44 +210,24 @@ def select_decisions(
             "incoming": drafts,
         }
 
-    if active():
-        matches = {}
-        for rows in windows(incoming):
-            state = evidence(rows)
+    matches = {}
+    for rows in windows(incoming) if active() else [incoming]:
+        state = evidence(rows)
 
-            def select(state=state):
-                matched, overflow = _ask(hub, state)
-                if overflow:
-                    raise SelectionPendingError("dec.select overflow")
-                return matched
+        def select(state=state):
+            questions = _questions(state)
+            return _parse(state, questions, hub.judge("dec.select", state, questions))
 
+        try:
             matches.update(memo("dec.select", state, select))
-        roots = {item["id"] for targets in matches.values() for item in targets}
-        return [
-            r
-            for r in old
-            if r["id"] in roots or (r["status"] == 2 and r["parent_decision_id"] in roots)
-        ], matches
-    state = evidence(incoming)
-    try:
-        matches, overflow = _ask(hub, state)
-    except SelectionPendingError:
-        raise
-    except ModelError:
-        # Retry a malformed selection once. Never treat failure as empty history.
-        matches, overflow = _ask(hub, state)
-    else:
-        if overflow:
-            focused = [row for row in incoming if row["id"] in overflow]
-            revised, overflow = _ask(hub, evidence(focused))
-            matches.update(revised)
-    if overflow:
-        raise SelectionPendingError(f"dec.select overflow for {', '.join(overflow)}")
-
+        except ModelError:
+            # Keep valid windows. Pending candidates are never accepted as matches or
+            # memoized as a completed selection. The status response must resolve them.
+            for row in rows:
+                matches[row["id"]] = [{"id": root, "pending": True} for root in row["candidates"]]
     roots = {item["id"] for targets in matches.values() for item in targets}
-    selected = [
+    return [
         r
         for r in old
         if r["id"] in roots or (r["status"] == 2 and r["parent_decision_id"] in roots)
-    ]
-    return selected, matches
+    ], matches

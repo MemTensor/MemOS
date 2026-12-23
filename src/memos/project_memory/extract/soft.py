@@ -1,22 +1,16 @@
-"""规则判不了的几处核验，交给模型。
-
-路径归一和引号归一由 `add_evidence` 的规则完成；这里处理规则做不到的：模型的引文和原文措辞
-不同、content 里出现了见证材料没有的取值、经验卡说的验证结果是否真被本段执行结果支持。
-这些题目要读整条消息、综合多段文本，scope 按草稿 kind 分开，由 `judge.SCOPE_GROUP` 决定
-走哪一组 Jev；Jev 不可用时按该组策略回退。
-
-`hub.judge` 是唯一的调用入口；测试替身没有 judge 时调用方退回规则结论。
-"""
+"""Rule-based evidence checks and experience-specific review of unmatched evidence."""
 
 from __future__ import annotations
 
+import re
+
 from bisect import bisect_right
+from decimal import Decimal
 from difflib import SequenceMatcher
 from itertools import pairwise
 from typing import TYPE_CHECKING, Any
 
-from memos.project_memory import decision_prompts
-from memos.project_memory.add_evidence import OMISSION, field_texts, source_ref
+from memos.project_memory.add_evidence import OMISSION, field_texts, source_ref, unwitnessed_tokens
 from memos.project_memory.judge import answered_yes, noul
 
 
@@ -24,8 +18,110 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 
-_QUOTE_SCOPE = "episode.quote.semantic"
-_CONTENT_SCOPE = "episode.content.witnessed"
+# Match whole compound literals. Matching fragments independently lets a model
+# recombine unrelated dates, version numbers, or ratios into a new value.
+_LITERAL = re.compile(
+    r"(?<![A-Za-z0-9_])(?:\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?|"
+    r"\d+(?:\.\d+){2,}|\d+[:/]\d+|"
+    r"\d+(?:\.\d+)?(?:[ -]*(?:[kKMGT]i?[bB](?:ps)?|%|milliseconds?|ms|seconds?|minutes?|hours?|s|毫秒|秒|分钟|小时)(?![a-zA-Z]))?)"
+)
+_DURATION = re.compile(
+    r"(\d+(?:\.\d+)?)[ -]*(milliseconds?|ms|seconds?|s|minutes?|hours?|毫秒|秒|分钟|小时)"
+)
+# Only a whole, unnamed scalar edit requires a separate source. Named edits
+# and quotes that include the antecedent stay on the ordinary evidence path.
+_REFERENCE_EDIT = re.compile(
+    r"(?:(?:把|将)?(?:那个|这个|该|此|这项|那项)(?:上限|下限|阈值|限制|数值|值|threshold|limit)?"
+    r"(?:改为|改成|调整为|调整到|设为|设成|调到|提高到|降低到)|"
+    r"(?:set|change|raise|lower|increase|reduce|adjust)"
+    r"(?:it|(?:this|that|the)(?:limit|threshold|cap|maximum|minimum))to)",
+    re.I,
+)
+_TIMEOUT_SETTING = re.compile(
+    r"(?:超时(?:时间|时长)?(?:上限|下限)?(?:改为|改成|设为|设置为|定为|调整为|为|[=:：])?|"
+    r"\btime[- ]?out(?:\s+(?:limit|value))?(?:\s+(?:to|is|of))?\s*[=:]?)\s*$",
+    re.I,
+)
+_UNRESOLVED_CONDITION = re.compile(
+    r"(?:前面|之前|此前|先前|上文|上述|刚才)(?:已|所)?(?:约定|商定|讨论|提到|说好|确定|提及)?的?"
+    r"(?:前提条件|条件|前提)(?:满足|成立|达成|时|后|下|才能|方可|[。，]|$)|"
+    r"\b(?:previously|earlier) (?:agreed|discussed|mentioned) (?:prerequisites?|conditions?)\b",
+    re.I,
+)
+_SCALE = {
+    "millisecond": 1,
+    "ms": 1,
+    "毫秒": 1,
+    "s": 1000,
+    "second": 1000,
+    "秒": 1000,
+    "minute": 60000,
+    "分钟": 60000,
+    "hour": 3600000,
+    "小时": 3600000,
+}
+
+
+def _literal(token: str) -> str:
+    if match := _DURATION.fullmatch(token):
+        unit = match[2]
+        scale = _SCALE[unit] if unit in _SCALE else _SCALE[unit.removesuffix("s")]
+        milliseconds = Decimal(match[1]) * scale
+        return f"{milliseconds.normalize():f}ms"
+    if re.fullmatch(r"\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?", token):
+        return "-".join(str(int(v)) for v in re.findall(r"\d+", token))
+    return token.replace(" ", "")
+
+
+def unresolved_condition(quote: str) -> bool:
+    """An absent prerequisite cannot be inferred from a reference to a prior agreement."""
+    # A longer quote may itself spell out the prerequisite in another clause.
+    if re.search(r"[，,；;:：。.!！?？]", quote.strip().rstrip("。.!！")):
+        return False
+    return bool(_UNRESOLVED_CONDITION.search(quote))
+
+
+def incomplete_edit(quote: str) -> str | None:
+    """Identify a bare reference or a timeout assignment without a unit."""
+    text = quote.strip(" 。.!！").strip()
+    values = list(_LITERAL.finditer(text))
+    if len(values) != 1 or values[0].end() != len(text):
+        return None
+    prefix = text[: values[0].start()]
+    value = values[0].group()
+    if _REFERENCE_EDIT.fullmatch("".join(prefix.split())):
+        return value
+    if re.fullmatch(r"\d+(?:\.\d+)?", value) and _TIMEOUT_SETTING.search(prefix):
+        return value
+    return None
+
+
+def inherits_duration(value: str, previous: str, missing: list[str]) -> bool:
+    """Allow only the exact new number with the single cited duration's unit."""
+    prior = _LITERAL.findall(previous)
+    if len(prior) != 1 or len(missing) != 1:
+        return False
+    old = _DURATION.fullmatch(prior[0])
+    new = _DURATION.fullmatch(missing[0])
+    return bool(
+        old and new and value == new[1] and _literal(value + old[2]) == _literal(missing[0])
+    )
+
+
+def unsupported_values(content: str, evidence: str, *, space_decision: bool) -> list[str]:
+    """Require evidence for each numeric literal, allowing known equivalent forms."""
+    missing = unwitnessed_tokens(content, evidence, check_numbers=not space_decision)
+    if space_decision:
+        # Common fractional durations are equivalent to their literal restatement.
+        evidence = re.sub(r"(?i)half(?: a| an)?[ -](minute|hour|second)\b", r"0.5 \1", evidence)
+        evidence = re.sub(r"半(分钟|小时|秒)", r"0.5 \1", evidence)
+        supported = {_literal(v) for v in _LITERAL.findall(evidence)}
+        missing.update(v for v in _LITERAL.findall(content) if _literal(v) not in supported)
+    return sorted(missing)
+
+
+_QUOTE_SCOPE = "episode.quote.semantic.experience"
+_CONTENT_SCOPE = "episode.content.witnessed.experience"
 _VALIDATION_SCOPE = "episode.experience.validation"
 
 _QUOTE_QUESTION = """Does the supplied message express the meaning of the following quote?
@@ -37,24 +133,9 @@ Does the evidence support them? Accept equivalent forms such as 500ms and 500 ms
 or full-width and half-width punctuation.
 Conclusion: {content}"""
 
-_TIMELINE_QUOTE_QUESTION = """Do the message and quote report the same result for the same
-object, stage and scope? Allow wording differences only if facts are preserved. Distinguish
-plans and completion, submission and merge, partial and full results.
-Quote: {quote}"""
-
-_TIMELINE_CONTENT_QUESTION = """Does the evidence support these values for this object's
-specific result: {missing}? Accept equivalent wording only. Exclude other objects,
-historical or planned values and results with a different verification scope.
-Conclusion: {content}"""
-
 _VALIDATION_QUESTION = """经验卡说这次任务得到了这样的验证：{validation}
 请核对本条做法、适用条件和实际结果。只有对应的执行结果或明确确认才能作证。
 无关测试、未执行的建议、经验笔记里的自述均不算。失败结果不能证明修复有效。用户确认须有用户原话。"""
-
-
-def _scope(base: str, kind: str | None) -> str:
-    """One scope per draft kind: `SCOPE_GROUP` routes decision / experience / timeline apart."""
-    return f"{base}.{kind}" if kind else base
 
 
 def quote_meaning(
@@ -62,7 +143,6 @@ def quote_meaning(
     message: dict,
     quote: str,
     hint: Any | None = None,
-    kind: str | None = None,
 ) -> tuple[str, dict] | None:
     """A field and span that carry the quote's meaning when the text differs from it.
 
@@ -78,22 +158,16 @@ def quote_meaning(
     ]
     if not fields:
         return None
-    question = _TIMELINE_QUOTE_QUESTION if kind == "timeline" else _QUOTE_QUESTION
-    decision = kind == "decision"
     questions = {
-        "same": noul(
-            decision_prompts.SAME_QUOTE if decision else question.format(quote=quote[:400])
-        ),
+        "same": noul(_QUOTE_QUESTION.format(quote=quote[:400])),
         "field": {
             "type": "choice",
-            "question": decision_prompts.QUOTE_FIELD
-            if decision
-            else "Which field in the material contains the quote?",
+            "question": "Which field in the material contains the quote?",
             "criteria": {pointer: text[:200] for pointer, text in fields},
         },
     }
     answers = judge(
-        _scope(_QUOTE_SCOPE, kind),
+        _QUOTE_SCOPE,
         {
             "message": {pointer: text[:2000] for pointer, text in fields},
             "quote": quote[:400],
@@ -144,7 +218,6 @@ def content_witnessed(
     content: str,
     witness: str,
     missing: list[str] | None = None,
-    kind: str | None = None,
 ) -> bool:
     """Whether the content's values the rule could not find are still supported by the witness.
 
@@ -153,31 +226,16 @@ def content_witnessed(
     """
     if judge is None:
         return False
-    question = _TIMELINE_CONTENT_QUESTION if kind == "timeline" else _CONTENT_QUESTION
     answers = judge(
-        _scope(_CONTENT_SCOPE, kind),
+        _CONTENT_SCOPE,
         {"content": content[:800], "witness": witness[:4000]},
         {
             "faithful": noul(
-                decision_prompts.SUPPORTED_VALUES.format(missing=", ".join(missing or []))
-                if kind == "decision"
-                else question.format(missing=", ".join(missing or []), content=content[:800])
+                _CONTENT_QUESTION.format(missing=", ".join(missing or []), content=content[:800])
             )
         },
     )
     return answered_yes(answers, "faithful", default=False)
-
-
-def validation_witnessed(judge: Callable | None, validation: str, episode_text: str) -> bool:
-    """Whether the Episode's reply or tool output actually shows the stated validation."""
-    if judge is None:
-        return False
-    answers = judge(
-        _VALIDATION_SCOPE,
-        {"validation": validation, "episode": episode_text[:6000]},
-        {"witnessed": noul(_VALIDATION_QUESTION.format(validation=validation))},
-    )
-    return answered_yes(answers, "witnessed", default=False)
 
 
 _WINDOW = 16

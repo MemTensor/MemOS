@@ -1,0 +1,301 @@
+"""Publish S4 overviews and independent entry types as they finish, under the existing claim."""
+
+from __future__ import annotations
+
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import contextmanager
+from contextvars import copy_context
+from copy import deepcopy
+from typing import TYPE_CHECKING
+
+from memos.project_dbs import sql
+from memos.project_dbs.exceptions import LeaseLostError
+
+from .add_attachment import _plan_view, _snapshots, refresh_topic_plan
+from .add_commit import (
+    EpisodeFenceError,
+    ProjectionConflictError,
+    _assert_witnesses,
+    _bound_episodes,
+    _fence,
+    _write_topics,
+)
+from .add_index import index_changeset
+from .add_merge import attach_metadata, prepare_merge
+from .add_store import json_value, load_episode, read_space
+from .config import enabled_entry_types
+from .entry_budget import remaining
+from .entry_groups import refresh_candidates
+from .entry_progress import _failed_drafts, _mark_committed
+from .entry_routing import record_scores, routed_assignments
+from .types import time_key
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from memos.project_dbs.item import AddJob
+
+    from .add_queue.steps.common import StepContext
+    from .formation_run import FormationRun
+
+
+def _drafts(plan):
+    for assignment in plan["assignments"]:
+        for episode in assignment["episodes"]:
+            yield from episode["drafts"]
+
+
+def _prepare(ctx: StepContext, plan: dict, kind: str, selected: set[str]) -> dict:
+    # Only routed Decisions may provide context for Timeline.
+    if pending := set(plan.get("pending_routes", ())):
+        for assignment in plan["assignments"]:
+            for episode in assignment["episodes"]:
+                episode["drafts"] = [d for d in episode["drafts"] if d["draft_id"] not in pending]
+    for draft in _drafts(plan):
+        if draft["kind"] != kind or draft["draft_id"] not in selected:
+            draft["committed"] = True
+    for a in plan["assignments"]:
+        a.pop("metadata", None)
+        a.pop("metadata_failed", None)
+        a["overview_done"] = True
+    plan = refresh_topic_plan(ctx.store, plan, embedder=ctx.embedder)
+    changes = prepare_merge(
+        ctx.hub, plan, entry_types=[kind], store=ctx.store, embedder=ctx.embedder
+    )
+    changes = index_changeset(
+        changes, ctx.embedder, ctx.dim, model_id=ctx.embedding_model_id, cache=ctx.projection_cache
+    )
+    refresh_candidates(ctx.store, changes)
+    # An entry alone must never expose a reserved Topic.
+    changes["publishing"] = []
+    return changes
+
+
+def _overview(ctx: StepContext, local: dict) -> dict:
+    """Generate one assigned overview and any requested scores without entry recall."""
+    pending = set(local.get("pending_routes", ()))
+    scores = {} if any(d["draft_id"] in pending for d in _drafts(local)) else None
+    local = attach_metadata(ctx.hub, local, route_scores=scores)
+    # Omit existing entries from both sides of the diff. Only the header,
+    # sources and anchors belong to this write, even during a model change.
+    for field in ("decisions", "experiences", "timeline"):
+        local["assignments"][0]["topic"][field] = []
+    for draft in _drafts(local):
+        draft["committed"] = True
+    changes = prepare_merge(ctx.hub, local)
+    changes["overview_only"] = True
+    if scores is not None:
+        changes["route_scores"] = scores
+        return changes
+    return _project(ctx, changes)
+
+
+def _project(ctx: StepContext, changes: dict) -> dict:
+    return index_changeset(
+        changes, ctx.embedder, ctx.dim, model_id=ctx.embedding_model_id, cache=ctx.projection_cache
+    )
+
+
+@contextmanager
+def _progress(ctx: StepContext, changes: dict, job: AddJob | None, run: FormationRun | None):
+    """Couple each publication or routing decision to its fenced replay boundary."""
+    remaining()
+    space = changes["space_id"]
+    owner = run.owner if run else job.episode_id
+    field = "formation_plan" if run else "topic_plan"
+    with ctx.store.transaction() as cur:
+        scope = read_space(cur, space, lock=True)
+        row = load_episode(cur, owner, lock=True)
+        if not row or row["space_id"] != space:
+            raise EpisodeFenceError("S4 owner no longer belongs to this Space")
+        _fence(scope, row["accept_time"])
+        plan = row["organize_result"].get(field) if run else row["topic_plan"]
+        bound = plan
+        assignment = None
+        if changes.get("overview_only"):
+            (edit,) = changes["topics"]
+            tid = edit["topic"]["id"]
+            assignment = next(
+                (a for a in (plan or {}).get("assignments", []) if a["topic"]["id"] == tid), None
+            )
+            if not assignment:
+                raise EpisodeFenceError("Overview no longer belongs to this assignment")
+            bound = {**plan, "assignments": [assignment]}
+        scoped = _bound_episodes(cur, changes, bound)
+        for ep in scoped.values():
+            _fence(scope, ep["accept_time"])
+            _assert_witnesses(cur, ep)
+        accepted = min((ep["accept_time"] for ep in scoped.values()), key=time_key)
+        key = (
+            f"formation:{space}:{changes['formation']['version']}"
+            if run
+            else f"{owner}:{job.lease_token}"
+        )
+        changes["write_owner"] = owner
+        yield cur, plan, assignment, scoped, accepted, key
+        # retry_job keeps fenced progress when the claim has a checkpoint,
+        # even if no entry model has finished its first call yet.
+        progress = {field: plan}
+        if not run and "s4_checkpoint" not in row["organize_result"]:
+            progress["s4_checkpoint"] = {}
+        payload = json_value(progress)
+        if run:
+            run._check(cur)
+            cur.execute(sql.MERGE_ORGANIZE_RESULT, (payload, owner))
+        else:
+            cur.execute(sql.SAVE_ENTRY_CHECKPOINT, (payload, owner, job.lease_token))
+            if not cur.rowcount:
+                raise LeaseLostError("Entry publication lost ownership")
+        remaining()
+
+
+def _publish(ctx: StepContext, changes: dict, job: AddJob | None, run: FormationRun | None) -> list:
+    with _progress(ctx, changes, job, run) as (cur, plan, assignment, scoped, accepted, key):
+        _, _, failures = _write_topics(cur, changes, scoped, accepted, key)
+        if assignment is not None:
+            if not changes.get("pending_overviews"):
+                assignment["overview_done"] = True
+                assignment.pop("metadata", None)
+                assignment.pop("metadata_failed", None)
+        else:
+            _mark_committed(
+                plan,
+                {d["draft_id"] for d in _failed_drafts(changes, failures)},
+                changes["draft_entries"],
+                {eid for f in failures for eid in f["entry_ids"]},
+                {eid for f in failures for eid in f.get("required", [])},
+                only_written=True,
+            )
+        return failures
+
+
+def _route(ctx, changes, job, run, plan):
+    """Save the selected copies before starting a merge, even if embedding is slow."""
+    scores = changes.pop("route_scores")
+    tid = changes["topics"][0]["topic"]["id"]
+    with _progress(ctx, changes, job, run) as (_, saved, *_):
+        ready = record_scores(saved, tid, scores)
+        if ready:
+            _plan_view(saved)
+    # Copy only routing decisions. Hot-key deferrals stay local to this attempt.
+    if ready:
+        for key in ("entry_routes", "timeline_routes", "pending_routes"):
+            if key in saved:
+                plan[key] = saved[key]
+            else:
+                plan.pop(key, None)
+        plan["assignments"] = routed_assignments(plan)
+        plan["warnings"].extend(saved["warnings"])
+    return ready
+
+
+def prepare_entries(
+    ctx: StepContext,
+    plan: dict,
+    finish: Callable[[dict], dict],
+    *,
+    job: AddJob | None = None,
+    run: FormationRun | None = None,
+) -> dict:
+    """Publish each overview and entry type independently under one S4 claim.
+
+    Intermediate transactions persist only their own progress. The final writer
+    handles receipts, cleanup and retry accounting, including hot-key deferrals.
+    """
+    if not plan.get("attachment") or not (run or getattr(job, "lease_token", None)):
+        return finish(plan)
+    kinds = enabled_entry_types() & {d["kind"] for d in _drafts(plan) if not d.get("committed")}
+    headers = [a for a in plan["assignments"] if not a.get("overview_done")]
+    if headers:
+        ids = [a["topic"]["id"] for a in headers]
+        with ctx.store.transaction(readonly=True) as cur:
+            snapshots = _snapshots(cur, plan["space_id"], ids)
+        if snapshots.keys() != set(ids):
+            raise EpisodeFenceError("Missing assigned Topic")
+        headers = [{**a, "topic": snapshots[a["topic"]["id"]]} for a in headers]
+    failures, written, model_failures = [], {}, []
+    pending = []
+    invalid = False
+    error = None
+    workers = max(1, len(kinds) + min(4, len(headers)))
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="s4-entry") as pool:
+        futures = {}
+
+        def submit_entries(selected):
+            for kind in kinds:
+                if any(
+                    d["kind"] == kind and d["draft_id"] in selected and not d.get("committed")
+                    for d in _drafts(plan)
+                ):
+                    args = (kind, selected)
+                    future = pool.submit(copy_context().run, _prepare, ctx, deepcopy(plan), *args)
+                    futures[future] = args
+
+        direct = {d["draft_id"] for d in _drafts(plan)} - set(plan.get("pending_routes", ()))
+        submit_entries(direct)
+        for assignment in headers:
+            # The coordinator updates routes as replies arrive. Each model sees
+            # its full, original candidate set regardless of completion order.
+            local = deepcopy({**plan, "assignments": [assignment], "warnings": []})
+            futures[pool.submit(copy_context().run, _overview, ctx, local)] = None
+        while futures:
+            done, _ = wait(futures, return_when=FIRST_COMPLETED)
+            for future in done:
+                args = futures.pop(future)
+                try:
+                    changes = future.result()
+                    if "route_scores" in changes:
+                        ready = _route(ctx, changes, job, run, plan)
+                        if ready:
+                            submit_entries(ready)
+                        projected = pool.submit(copy_context().run, _project, ctx, changes)
+                        futures[projected] = None
+                        continue
+                    if changes.get("overview_only"):
+                        _publish(ctx, changes, job, run)
+                        pending.extend(changes.get("pending_overviews", []))
+                        if changes["topics"][0].get("metadata_failed"):
+                            invalid = True
+                    else:
+                        if changes.get("model_failures"):
+                            model_failures.extend(changes["model_failures"])
+                        elif changes["draft_entries"]:
+                            try:
+                                failures.extend(_publish(ctx, changes, job, run))
+                            except ProjectionConflictError:
+                                # Rebuild once on the sibling's vector model without
+                                # blocking publication of any other ready result.
+                                if args is None:
+                                    raise
+                                retry = pool.submit(
+                                    copy_context().run, _prepare, ctx, deepcopy(plan), *args
+                                )
+                                futures[retry] = None
+                                continue
+                        written.update(changes["draft_entries"])
+                    plan["warnings"].extend(changes["warnings"])
+                except Exception as exc:
+                    # Still publish independent siblings before handing back a failed claim.
+                    error = error or exc
+    if error:
+        raise error
+    if plan.get("pending_routes"):
+        raise EpisodeFenceError("Cannot finalize drafts with unresolved destinations")
+    # Suppress all model calls in the final pass. Failed operations are retried
+    # from the durable plan, not from this temporary copy.
+    for assignment in plan["assignments"]:
+        assignment["overview_done"] = True
+        assignment.pop("metadata", None)
+        assignment.pop("metadata_failed", None)
+    for draft in _drafts(plan):
+        if draft["kind"] in kinds:
+            draft["committed"] = True
+    plan["warnings"] = list(dict.fromkeys(plan["warnings"]))
+    result = finish(plan)
+    result["pending_overviews"] = pending
+    result["metadata_failed"] = invalid
+    result["draft_entries"].update(written)
+    result["early_failures"] = failures
+    result["model_failures"] = model_failures
+    return result

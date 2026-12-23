@@ -4,17 +4,15 @@ Each step implements `work(job)` (reads and model calls, no business writes) and
 `write(cur, tx, job, result)` (business writes in the stage transaction). `AddStep` wraps them
 into the `run` / `save` contract of `BaseStep`:
 
-- run meters model usage and work time. For S4 the Worker appends failure events
+- run meters model usage and work time. The Worker appends failure events
   in the same transaction as the guarded retry or terminal state change.
 - save runs `write` with a dictionary cursor on the stage transaction (`add_cursor`) inside a
-  savepoint, then records claimed, finished (at DONE) and stage_done events;
+  savepoint, then records stage_done and any finished event;
 - an error that no retry can fix (`TERMINAL_ERRORS`: the Space was cleared or removed, a Draft
   lost its source witness) ends the job at once: stage FAILED (6) with the error, instead of
   three identical failures. In save the business writes are rolled back to the savepoint
   first;
-- `RetryLaterError` from work or write releases the lease instead of failing: the job is not
-  claimable before next_retry_time, and it counts as an attempt only when the step says so
-  (S3 lost its classification to a concurrent Formation: discard and re-claim, no attempt).
+- A RetryLater result releases the lease without consuming a write attempt.
 """
 
 from __future__ import annotations
@@ -30,6 +28,7 @@ from memos.log import get_logger
 from memos.project_dbs import sql
 from memos.project_dbs.item import AddOutcome, AddStage, JsonPart, add_outcome
 from memos.project_memory.add_commit import DraftWitnessError, EpisodeFenceError
+from memos.project_memory.add_index import ProjectionCache
 from memos.project_memory.add_queue.base_step import BaseStep, StepResult
 from memos.project_memory.add_store import add_cursor, json_value, record_event, stage_name
 
@@ -56,14 +55,12 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
-class RetryLaterError(Exception):
-    """Release the claimed job and re-deliver it after `delay` (add_jobs.next_retry_time)."""
+@dataclass(frozen=True)
+class RetryLater:
+    """A scheduling decision. No business writes have been attempted."""
 
-    def __init__(self, delay: timedelta, *, count_attempt: bool = True, reason: str = "") -> None:
-        super().__init__(reason or "retry later")
-        self.delay = delay
-        self.count_attempt = count_attempt
-        self.reason = reason
+    delay: timedelta
+    reason: str
 
 
 @dataclass(frozen=True)
@@ -79,6 +76,9 @@ class StepContext:
     # Parses attachments still pending when S2 starts (add_attachments.ensure_attachments).
     attachments: AttachmentParser | None = None
     experience_extra_budget: int = 2_048
+    projection_cache: ProjectionCache = field(
+        default_factory=ProjectionCache, compare=False, repr=False
+    )
 
     @property
     def dim(self) -> int:
@@ -91,6 +91,7 @@ class AddResult(StepResult):
 
     data: dict[str, Any] = field(default_factory=dict)
     error: dict[str, Any] | None = None
+    retry: RetryLater | None = None
     run_ms: int = 0
     usage: list[dict[str, Any]] = field(default_factory=list)
 
@@ -158,14 +159,12 @@ class AddStep(BaseStep):
             except TERMINAL_ERRORS as exc:
                 result = self._terminal(job, exc)
             except Exception as exc:
-                if job.stage == AddStage.ORGANIZE_ENTRIES:
-                    exc.entry_run = {
-                        "run_ms": round((time.perf_counter() - started) * 1000),
-                        "usage": meter.summary(),
-                        "error": type(exc).__name__,
-                    }
-                else:
-                    self._record_failure(job, started, meter.summary(), exc)
+                # Only the fenced Job update can decide whether the run is terminal.
+                exc.entry_run = {
+                    "run_ms": round((time.perf_counter() - started) * 1000),
+                    "usage": meter.summary(),
+                    "error": type(exc).__name__,
+                }
                 raise
         result.run_ms = round((time.perf_counter() - started) * 1000)
         result.usage = meter.summary()
@@ -274,24 +273,3 @@ class AddStep(BaseStep):
             reason=reason,
             finished=done,
         )
-
-    def _record_failure(
-        self, job: AddJob, started: float, usage: list[dict[str, Any]], error: Exception
-    ) -> None:
-        """A failed run in the event log, in a transaction of its own; best effort."""
-        final = last_attempt(job)
-        try:
-            with self.store.transaction() as cur:
-                self._events(
-                    cur,
-                    job,
-                    next_stage=stage_name(AddStage.FAILED) if final else "retry_wait",
-                    outcome=AddOutcome.FAILED.value if final else None,
-                    run_ms=round((time.perf_counter() - started) * 1000),
-                    usage=usage,
-                    error=type(error).__name__,
-                    finished=final,
-                )
-        except Exception as exc:
-            logger.warning("Project Add could not record the failure of %s (%s)",
-                           job.episode_id, type(exc).__name__)  # fmt: skip

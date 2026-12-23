@@ -1,0 +1,172 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtemp, rm, utimes, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { setTimeout as delay } from 'node:timers/promises';
+import { PluginService } from '../helpers/configured-service.ts';
+import type { Worker } from 'node:worker_threads';
+
+const main = fileURLToPath(new URL('../../src/runtime/main.ts', import.meta.url));
+const serviceModule = new URL('../../src/server/service.ts', import.meta.url).href;
+async function fixture(t: test.TestContext) {
+    const home = await mkdtemp(join(tmpdir(), 'pm-shutdown-'));
+    t.after(() => rm(home, { recursive: true, force: true }));
+    const env = { HOME: home, PATH: process.env.PATH, CODEX_HOME: join(home, '.codex'), MEMOS_PM_DATA_DIR: home };
+    const start = (args: string[]) => {
+        const child = spawn(process.execPath, args, { env, cwd: home });
+        const exited = once(child, 'exit');
+        t.after(async () => {
+            if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+            await exited;
+        });
+        return { child, exited };
+    };
+    return { home, start };
+}
+
+test('Codex requests share listeners and shutdown waits for the reader exit', async t => {
+    const { home } = await fixture(t);
+    const service = new PluginService(home, { codexRoots: [join(home, 'sessions')] });
+    t.after(() => service.stop());
+    const calls = Array.from({ length: 16 }, () => service.codex.titles());
+    const reader = (service.codex as unknown as { reader: Worker }).reader;
+    const counts = ['message', 'error', 'exit'].map(name => reader.listenerCount(name));
+    const replies = await Promise.all(calls);
+    assert.ok(replies.every(reply => reply instanceof Map));
+    await service.stop(Promise.resolve(), true);
+    assert.equal(reader.threadId, -1, 'stop resolved before Worker exit');
+    assert.ok(counts.every(count => count <= 2), 'each in-flight request attached listeners');
+});
+
+test('a busy native reader cannot outlive the shutdown deadline or lose ownership early', { timeout: 15000 }, async t => {
+    const { home, start } = await fixture(t);
+    const preload = join(home, 'busy.mjs');
+    // Block in a native SQLite call that Worker.terminate() cannot interrupt. Scale only shutdown timers.
+    await writeFile(preload, `
+        import { PluginService } from ${JSON.stringify(serviceModule)};
+        import { Worker } from 'node:worker_threads';
+        import { DatabaseSync } from 'node:sqlite';
+        const timer = globalThis.setTimeout;
+        PluginService.prototype.start = function () {
+            const db = new DatabaseSync('busy.sqlite');
+            db.exec('CREATE TABLE t(id); BEGIN EXCLUSIVE');
+            this.codex.reader = new Worker(\`
+                const db = new (require('node:sqlite').DatabaseSync)('busy.sqlite');
+                db.exec('PRAGMA busy_timeout=10000');
+                require('node:worker_threads').parentPort.postMessage('started');
+                db.prepare('SELECT * FROM t').all();
+            \`, { eval: true, execArgv: [] });
+            this.codex.reader.once('message', () => timer(() => {
+                globalThis.setTimeout = (fn, ms, ...args) => timer(fn, [30000, 5000, 35000].includes(ms) ? ms / 25 : ms, ...args);
+                process.stdout.write('busy-ready\\n');
+            }, 100));
+            this.busy = db;
+        };
+    `);
+    const { child, exited } = start(['--import', preload, main]);
+    let output = '', errors = '';
+    child.stdout.on('data', data => output += data);
+    child.stderr.on('data', data => errors += data);
+    for (let i = 0; i < 200 && !output.includes('busy-ready') && child.exitCode === null; i++) await delay(25);
+    assert.match(output, /busy-ready/, errors);
+    child.kill('SIGTERM');
+    await delay(350);
+    assert.equal(child.exitCode, null);
+    assert.equal(Number(readFileSync(join(home, 'service.lock'), 'utf8')), child.pid);
+    assert.equal(JSON.parse(readFileSync(join(home, 'service.json'), 'utf8')).pid, child.pid);
+    const result = await Promise.race([exited, delay(4000, 'timeout', { ref: false })]);
+    assert.deepEqual(result, [null, 'SIGKILL'], errors);
+    assert.match(errors, /shutdown.*deadline/i);
+    // A hard stop leaves stale records. The next process must reclaim only dead owners.
+    const next = start([main]);
+    await once(next.child.stdout, 'data');
+    assert.equal(Number(readFileSync(join(home, 'service.lock'), 'utf8')), next.child.pid);
+    next.child.kill('SIGTERM');
+    assert.deepEqual(await next.exited, [0, null]);
+    assert.ok(!existsSync(join(home, 'service.lock')) && !existsSync(join(home, 'service.json')));
+});
+
+test('an active deployment reset blocks direct and managed starts before database creation', { timeout: 10000 }, async t => {
+    const { home, start } = await fixture(t);
+    await writeFile(join(home, 'pm-tool-reset.lock'), String(process.pid));
+    for (const args of [[main], [join(main, '../manage.ts'), 'ensure']]) {
+        const { child, exited } = start(args);
+        let errors = '';
+        child.stderr.on('data', data => errors += data);
+        const result = await Promise.race([exited, delay(3000, 'timeout', { ref: false })]);
+        assert.deepEqual(result, [1, null], errors);
+        assert.match(errors, /清理|reset/i);
+        for (const name of ['memory.sqlite', 'service.startup.lock', 'service.lock', 'service.json']) assert.ok(!existsSync(join(home, name)));
+    }
+});
+
+test('a hook pointing at a named pipe cannot block the Codex reader', { skip: process.platform === 'win32' }, async t => {
+    const { home, start } = await fixture(t);
+    const pipe = join(home, 'rollout-pipe.jsonl');
+    const script = `
+        import { execFileSync } from 'node:child_process';
+        import { PluginService } from ${JSON.stringify(serviceModule)};
+        const pipe = ${JSON.stringify(pipe)};
+        execFileSync('mkfifo', [pipe]);
+        const service = new PluginService(process.cwd(), {home: process.cwd(), codexRoots: []});
+        const active = await service.codex.activation({agentType: 'codex-cli', cwd: process.cwd(),
+            nativeSessionId: 'pipe', raw: {transcript_path: pipe}});
+        await service.stop(Promise.resolve(), true);
+        if (active) process.exitCode = 1;
+    `;
+    const file = join(home, 'pipe.mjs');
+    await writeFile(file, script);
+    const { exited } = start([file]);
+    assert.deepEqual(await Promise.race([exited, delay(4000, 'timeout', {ref: false})]), [0, null]);
+});
+
+test('old incomplete reset records cannot block startup forever or be deleted by a reader', { timeout: 15000 }, async t => {
+    const { home, start } = await fixture(t);
+    const lock = join(home, 'pm-tool-reset.lock');
+    const old = new Date(Date.now() - 60_000);
+    for (const text of ['', 'broken', '99999999']) {
+        await writeFile(lock, text);
+        await utimes(lock, old, old);
+        const { child, exited } = start([main]);
+        assert.equal(await Promise.race([once(child.stdout, 'data').then(() => true), exited.then(() => false)]), true);
+        child.kill('SIGTERM');
+        assert.deepEqual(await exited, [0, null]);
+        assert.equal(readFileSync(lock, 'utf8'), text);
+    }
+    await writeFile(lock, '');
+    assert.deepEqual(await Promise.race([start([main]).exited, delay(3000, 'timeout', { ref: false })]), [1, null]);
+});
+
+test('an unreaped exited service does not prevent a cold restart', { skip: process.platform === 'win32' }, async t => {
+    const { home } = await fixture(t);
+    // Keep this parent blocked, so its exited child remains visible to kill(pid, 0).
+    const dead = spawn(process.execPath, ['-e', ''], { stdio: 'ignore' });
+    const done = once(dead, 'exit');
+    const env = { HOME: home, MEMOS_PM_DATA_DIR: home, PATH: process.env.PATH, CODEX_HOME: join(home, '.codex') };
+    const lock = join(home, 'service.lock');
+    try {
+        for (let i = 0; i < 100; i++) {
+            if (execFileSync('ps', ['-p', String(dead.pid), '-o', 'stat='], {encoding:'utf8'}).trim().startsWith('Z')) break;
+            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+        }
+        process.kill(dead.pid!, 0);
+        writeFileSync(lock, String(dead.pid));
+        const managed = spawnSync(process.execPath, [join(main, '../manage.ts'), 'ensure'], { env, cwd: home, encoding: 'utf8', timeout: 15000 });
+        assert.equal(managed.status, 0, managed.stderr);
+        const { pid } = JSON.parse(managed.stdout);
+        assert.notEqual(pid, dead.pid);
+        assert.equal(Number(readFileSync(lock, 'utf8')), pid);
+    } finally {
+        await done;
+        if (existsSync(join(home, 'service.json'))) {
+            const { pid } = JSON.parse(readFileSync(join(home, 'service.json'), 'utf8'));
+            if (pid !== dead.pid && pid > 1) process.kill(pid, 'SIGTERM');
+            for (let i = 0; i < 100 && existsSync(lock); i++) await delay(25);
+        }
+    }
+});

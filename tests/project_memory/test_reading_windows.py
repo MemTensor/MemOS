@@ -139,7 +139,9 @@ def test_extract_schedules_independent_windows_only_once_without_new_judges():
     full = hub.inputs("episode.summary")
     assert full == hub.inputs("episode.extract.experience")
     assert result["windows_done"] == len(full) == 2
-    assert [s for s, _, _ in hub.asked] == ["episode.chatter"] * 2
+    assert [s for s, _, _ in hub.asked] == [
+        "episode.chatter"
+    ]  # The other window has a tool result.
     assert len(hub.calls) == 8
     assert [[r["id"] for r in i["episode"]] for i in decision] == [["1"], ["2", "3"]]
     assert [[r["id"] for r in i["episode"]] for i in timeline] == [["1", "2"], ["3"]]
@@ -171,7 +173,7 @@ def test_merged_reading_window_is_not_skipped_when_only_last_full_window_is_chat
 
     hub = GateJudge({"drafts": [], "episode_summary": "CSV"}, decide)
     extract_episode(hub, {"id": "e"}, messages, input_budget=200)
-    assert len(hub.asked) == 2
+    assert len(hub.asked) == 1 and hub.asked[0][1]["messages"][0]["content"] == "thanks"
     assert len(hub.inputs("episode.summary")) == 1
     assert len(hub.inputs("episode.extract.experience")) == 1
     (window,) = hub.inputs("episode.extract.decision")

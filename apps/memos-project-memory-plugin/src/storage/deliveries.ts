@@ -23,11 +23,48 @@ export function retryDelay(attempts: number, retryAfterMs = 0): number {
 }
 export type HistoryRecord = { nativeSessionId: string; sourceId: string; replay?: TraceInput & {conversationId:string} };
 
+// A replay may recover the host time or transport ID after a receipt was
+// written. Recreate only exact missing-field variants; never match by ID alone.
+function* toolLayouts(message: Message) {
+    yield message;
+    if (message.role !== 'tool' || uploadFragment(message)) return;
+    const { chat_time, ...untimed } = message;
+    if (chat_time !== undefined) yield untimed;
+    if (message.id !== undefined) {
+        const { id: _id, ...anonymous } = message;
+        yield anonymous;
+        if (chat_time !== undefined) {
+            const { id: _oldId, ...old } = untimed;
+            yield old;
+        }
+    }
+}
+
 // Match a destination's existing receipts in their original layout, including
 // partial uploads. Never reintroduce content removed by the current upload filter.
 function receiptLayout(row: Row, receipts: Message[]): Row[] {
     const message = row.message as Message;
     if (!receipts.length) return [row];
+    // A previously sent tool result owns its original offsets at this destination.
+    // Buffered continuations are checked again and must never expand to the full body.
+    const previousTool = row.previousToolMessage as Message | undefined;
+    if (message.role === 'tool' && !uploadFragment(message)) {
+        const keys = new Set(receipts.flatMap(receipt => {
+            const fragment = uploadFragment(receipt);
+            return fragment ? [fragment.key] : [];
+        }));
+        if (keys.size) {
+            for (const body of previousTool ? [message, previousTool] : [message]) {
+                for (const layout of toolLayouts(body)) {
+                    if (keys.has(receiptRange(layout).key)) return [{ ...row, message: layout }];
+                }
+            }
+        }
+        // matchMessages verifies the complete body and legacy metadata.
+        if (previousTool && receipts.some(receipt => !uploadFragment(receipt) && receipt.role === 'tool' &&
+            receipt.tool_call_id === previousTool.tool_call_id && receipt.content === previousTool.content))
+            return [{ ...row, message: previousTool }];
+    }
     const parts = independentCalls(message);
     if (parts.length > 1 && parts.some(part => receipts.some(receipt => {
         const fragment = uploadFragment(receipt);
@@ -296,8 +333,9 @@ ORDER BY COALESCE(CASE WHEN m.traceId IS NOT NULL THEN json_extract(t.message,'$
         if (row.replayKey && rows.length) {
             const original = readTrace(row).raw.message as Message | undefined;
             const legacy = original && Array.isArray(original.content) ? uploadMessages({...original,id:original.id ?? row.message.id},true) : [];
+            if (row.previousToolMessage) legacy.push(row.previousToolMessage);
             for (const part of new Set<Message>([row.message,...independentCalls(row.message),...legacy]))
-                projections.set(receiptRange(part).key,part);
+                for (const layout of toolLayouts(part)) projections.set(receiptRange(layout).key, layout);
         }
         const receipts = rows.flatMap(item => {
             if (held && item.acceptanceUnknown) return [];

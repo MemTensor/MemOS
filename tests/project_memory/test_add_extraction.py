@@ -134,7 +134,8 @@ def test_truncation_preserves_original_and_revalidates_anchor_source():
     assert result["input_truncations"]
     assert messages[1]["tool_calls"][0]["function"]["arguments"] == args
     observed = collect_anchors(messages)
-    source = next(anchor for anchor in observed if anchor["change_kind"] == "modified")
+    source = next(anchor for anchor in observed if anchor["path"] == "src/cache.py")
+    assert source["operation_status"] == "unknown" and source["strength"] == "weak"
     assert source["status"] == "unresolved"
     (ref,) = source["source_refs"]
     assert args[ref["start"] : ref["end"]] == "src/cache.py"
@@ -232,7 +233,7 @@ def test_a_quote_written_differently_is_still_the_same_statement():
     assert draft["quote"] == message["content"][4:29]
 
 
-def test_a_reworded_quote_is_judged_and_stored_as_the_source_slice():
+def test_a_reworded_quote_requires_extraction_repair_not_rejudgment():
     message = row("ask", "user", "连接池改成 8 个连接，超时就没了。", role_id="alice")
     output = {
         "episode_summary": "调池",
@@ -242,24 +243,36 @@ def test_a_reworded_quote_is_judged_and_stored_as_the_source_slice():
         }],
     }  # fmt: skip
 
-    def decide(scope, state, questions):
-        if scope == "episode.quote.semantic.decision":
-            return {
-                "same": Answer("same", "yes"),
-                "field": Answer("field", "/content"),
-            }
-        if scope == "episode.gate.decision":
-            return {k: Answer(k, "yes" if k.startswith("statement:") else "no") for k in questions}
-        return {}
+    judge = SoftJudge(output, {})
+    result = extract_episode(judge, {"id": "e"}, [message])
+    assert not result["drafts"]
+    assert result["draft_notes"][0]["reason"] == "quote_not_found"
+    assert all(scope == "episode.chatter" for scope, *_ in judge.asked)
 
-    judge = GateJudge(output, decide)
-    (draft,) = extract_episode(judge, {"id": "e"}, [message])["drafts"]
 
-    assert [scope for scope, *_ in judge.asked if scope.startswith("episode.quote")] == [
-        "episode.quote.semantic.decision"
-    ]
-    assert draft["source_refs"][0]["message_id"] == "ask"
-    assert "连接池" in draft["quote"] and "8 个连接" in draft["quote"]
+@pytest.mark.parametrize("duration", ["500ms", "600ms"])
+def test_only_a_missing_value_uses_the_original_quote(duration):
+    message = row("one", "user", "超时时间设成 500 毫秒。", role_id="alice")
+    output = {
+        "episode_summary": "超时时间",
+        "drafts": [{
+            "kind": "decision", "content": f"超时时间设为 {duration}", "message_id": "one",
+            "quote": "超时时间设成 500 毫秒",
+        }],
+    }  # fmt: skip
+    judge = SoftJudge(
+        output, {"episode.content.witnessed.decision": {"faithful": Answer("faithful", "yes")}}
+    )
+
+    result = extract_episode(judge, {"id": "e"}, [message])
+
+    (draft,) = result["drafts"]
+    if duration == "500ms":
+        assert draft["content"] == "超时时间设为 500ms"
+    else:
+        assert draft["content"] == draft["quote"]
+        assert any(note["reason"] == "content_replaced_by_quote" for note in result["draft_notes"])
+    assert not any("witnessed" in scope for scope, *_ in judge.asked)
 
 
 def test_validation_witnessed_goes_to_the_model_when_the_words_differ():
@@ -1193,6 +1206,82 @@ class GateJudge(Writer):
         return self.decide(scope, state, questions)
 
 
+@pytest.mark.parametrize("body", ["Hi", "你好！", "", "Review this"])
+def test_chatter_cannot_hide_a_readable_attachment(body):
+    fact = "CSV export shipped."
+    text = "# Release notes\n" + fact
+    member = _with_attachment(text)
+    member["content"] = body
+    member["attachments"].insert(0, {"status": "failed", "text": "unreadable"})
+    draft = {
+        "kind": "timeline",
+        "message_id": "ask",
+        "quote": fact,
+        "content": fact,
+        "source_path": "/attachments/1/text",
+    }
+    hub = GateJudge(
+        {"drafts": [draft], "episode_summary": fact},
+        lambda scope, state, questions: {key: Answer(key, "yes") for key in questions},
+    )
+    result = extract_episode(hub, {"id": "ep"}, [member])
+    assert len(hub.calls) == 4
+    for _, inputs in hub.calls:
+        assert inputs["episode"][0]["attachments"] == [
+            {"source_path": "/attachments/1/text", "name": "spec.md", "text": text}
+        ]
+    assert not hub.asked
+    (verified,) = result["drafts"]
+    (ref,) = verified["source_refs"]
+    assert ref["source_path"] == "/attachments/1/text"
+    assert text[ref["start"] : ref["end"]] == fact
+
+
+@pytest.mark.parametrize(
+    "attachments",
+    [[], [{"status": "failed", "text": "error"}], [{"status": "done", "text": "  \n"}]],
+)
+def test_greetings_without_readable_evidence_are_free(attachments):
+    hub = GateJudge({}, lambda *args: {})
+    messages = [row("u", "user", "Hi", attachments=attachments), row("a", "assistant", "你好！")]
+    result = extract_episode(hub, {"id": "ep"}, messages)
+    assert result["windows_done"] == 0
+    assert not hub.calls and not hub.asked
+
+
+@pytest.mark.parametrize("with_result", [False, True])
+def test_greetings_do_not_hide_tool_activity(with_result):
+    messages = [row("u", "user", "Hi"), _tool_explanation("a", "收到")]
+    if with_result:
+        messages.append(row("t", "tool", "Export finished."))
+    hub = GateJudge(
+        {"episode_summary": "", "drafts": []}, lambda *args: {"chatter": Answer("chatter", "yes")}
+    )
+    extract_episode(hub, {"id": "ep"}, messages)
+    (summary,) = hub.inputs("episode.summary")
+    assert summary["episode"][1]["tools"] == ["check"]
+    assert "private-arg" not in str(hub.calls)
+    if with_result:
+        assert summary["episode"][2]["content"] == "Export finished."
+
+
+def test_attachment_protects_only_its_own_window_from_chatter():
+    member = _with_attachment("Release notes. " * 60)
+    member["content"] = "Hi"
+    other = row("bye", "user", "Thanks!", turn_id="next")
+    hub = GateJudge(
+        {"episode_summary": "", "drafts": []},
+        lambda *args: {"chatter": Answer("chatter", "yes")},
+    )
+    result = extract_episode(hub, {"id": "ep"}, [member, other], input_budget=350)
+    assert result["windows_done"] == 2
+    assert [state["messages"] for _, state, _ in hub.asked] == [
+        [{"role": "user", "content": "Thanks!"}]
+    ]
+    (summary,) = hub.inputs("episode.summary")
+    assert summary["episode"][0]["attachments"][0]["text"].startswith("Release notes.")
+
+
 def test_a_chatter_window_costs_one_judge_call_and_no_extraction():
     body = "x" * 200
     messages = [
@@ -1237,60 +1326,17 @@ def test_a_chatter_window_costs_one_judge_call_and_no_extraction():
     assert result["episode_summary"] == "先按 X 做"
 
 
-def test_a_personal_pick_is_dropped_before_it_becomes_a_decision():
-    member = row("ask", "user", "我想用 CSV 导出。", role_id="alice")
-    output = {
-        "episode_summary": "导出格式",
-        "drafts": [
-            {
-                "kind": "decision",
-                "content": "用 CSV 导出",
-                "message_id": "ask",
-                "quote": "我想用 CSV 导出",
-            }
-        ],
-    }
-
-    def decide(scope, state, questions):
-        if scope != "episode.gate.decision":
-            return {}
-        return {key: Answer(key, "yes") for key in questions if key.startswith("preference:")}
-
-    result = extract_episode(GateJudge(output, decide), {"id": "e"}, [member])
-
-    assert result["drafts"] == []
-    assert [(note["reason"], note["message_id"]) for note in result["draft_notes"]] == [
-        ("preference", "ask")
-    ]
-
-
-def test_a_question_is_not_kept_as_a_settled_statement():
-    member = row("ask", "user", "导出要怎么做呢？", role_id="alice")
-    output = {
-        "episode_summary": "导出",
-        "drafts": [
-            {
-                "kind": "decision",
-                "content": "导出做法待定",
-                "message_id": "ask",
-                "quote": "导出要怎么做呢？",
-            }
-        ],
-    }
-
-    def decide(scope, state, questions):
-        if scope != "episode.gate.decision":
-            return {}
-        return {key: Answer(key, "no") for key in questions if key.startswith("statement:")}
-
-    result = extract_episode(GateJudge(output, decide), {"id": "e"}, [member])
-
-    assert result["drafts"] == []
-    assert [note["reason"] for note in result["draft_notes"]] == ["not_a_decision_statement"]
+@pytest.mark.parametrize("text", ["我想用 CSV 导出。", "导出要怎么做呢？"])
+def test_empty_decision_extraction_is_final(text):
+    hub = GateJudge({"episode_summary": "导出", "drafts": []}, lambda *_: {})
+    result = extract_episode(hub, {"id": "e"}, [row("ask", "user", text)], entry_types=["decision"])
+    assert not result["drafts"]
+    assert len(hub.inputs("episode.extract.decision")) == 1
+    assert all(scope == "episode.chatter" for scope, *_ in hub.asked)
 
 
 @pytest.mark.parametrize("value", ["30 seconds", "30000ms", "3.5%"])
-def test_space_decision_keeps_numbers_outside_the_final_quote(monkeypatch, value):
+def test_space_decision_keeps_numbers_outside_the_final_quote(value):
     first = row("m1", "user", f"All APIs use {value}.", turn_id="t1")
     final = row(
         "m2",
@@ -1312,26 +1358,18 @@ def test_space_decision_keeps_numbers_outside_the_final_quote(monkeypatch, value
         ],
     }
 
-    def decide(scope, state, questions):
-        if scope != "episode.gate.decision":
-            return {}
-        return {k: Answer(k, "yes" if k.startswith("statement:") else "no") for k in questions}
-
-    judge = GateJudge({"episode_summary": "API timeouts", "drafts": [group]}, decide)
+    judge = GateJudge({"episode_summary": "API timeouts", "drafts": [group]}, lambda *_: {})
     result = extract_episode(judge, {"id": "e"}, [first, final], entry_types=["decision"])
     (draft,) = result["drafts"]
     assert draft["content"] == content
     assert draft["quote"] == final["content"]
     assert all(scope != "episode.content.witnessed.decision" for scope, *_ in judge.asked)
-    ((state, gate),) = [
-        (state, q) for scope, state, q in judge.asked if scope == "episode.gate.decision"
-    ]
-    assert state["drafts"][0]["supporting_sources"][0]["quote"] == first["content"]
-    assert {key.split(":")[0] for key in gate} == {"statement", "temporary", "preference"}
+    assert all(scope == "episode.chatter" for scope, *_ in judge.asked)
+    assert draft["supporting_sources"][0]["quote"] == first["content"]
 
 
 @pytest.mark.parametrize("identifier", ["PG17", "src/cache.py"])
-def test_space_decision_still_checks_identifiers(monkeypatch, identifier):
+def test_space_decision_still_checks_identifiers(identifier):
     quote = "Set the timeout to 30 seconds."
     item = {
         "kind": "decision",
@@ -1343,6 +1381,29 @@ def test_space_decision_still_checks_identifiers(monkeypatch, identifier):
     result = extract_episode(writer, {"id": "e"}, [row("m", "user", quote)])
     assert result["drafts"][0]["content"] == quote
     assert result["draft_notes"][0]["unwitnessed"] == [identifier]
+
+
+def test_a_conclusion_the_member_did_not_authorize_is_dropped():
+    # The member asks for an unrelated cleanup; the conclusion only appears in the Agent reply.
+    member = row(
+        "ask", "user", "探针相关的删除吧，然后原来的两个目录移动到对的地方。", role_id="alice"
+    )
+    output = {
+        "episode_summary": "清理探针和目录",
+        "drafts": [
+            {
+                "kind": "decision",
+                "content": "QUANT-6 汇总父 issue 保持在 backlog 状态，不自动唤醒",
+                "message_id": "ask",
+                "quote": "探针相关的删除吧，然后原来的两个目录移动到对的地方。",
+            }
+        ],
+    }
+
+    output["drafts"][0]["origin"] = "adopted"
+    result = extract_episode(Writer(output), {"id": "e"}, [member])
+    assert not result["drafts"]
+    assert "adoption_without_proposal" in {n["reason"] for n in result["draft_notes"]}
 
 
 def test_timeline_input_excludes_tool_messages():
@@ -1370,27 +1431,10 @@ def test_timeline_input_excludes_tool_messages():
 def test_a_read_only_observation_is_not_a_timeline():
     member = row("ask", "user", "看看现在的实现。", role_id="alice")
     reply = row("say", "assistant", "已有代码有一套失败重试机制。")
-    output = {
-        "episode_summary": "阅读实现",
-        "drafts": [
-            {
-                "kind": "timeline",
-                "content": "已有代码有一套失败重试机制",
-                "message_id": "say",
-                "quote": "已有代码有一套失败重试机制。",
-            }
-        ],
-    }
-
-    def decide(scope, state, questions):
-        if scope != "episode.gate.timeline":
-            return {}
-        return {key: Answer(key, "no") for key in questions}
-
-    result = extract_episode(GateJudge(output, decide), {"id": "e"}, [member, reply])
-
-    assert result["drafts"] == []
-    assert [note["reason"] for note in result["draft_notes"]] == ["not_a_state_change"]
+    hub = GateJudge({"episode_summary": "阅读实现", "drafts": []}, lambda *_: {})
+    result = extract_episode(hub, {"id": "e"}, [member, reply], entry_types=["timeline"])
+    assert not result["drafts"] and len(hub.inputs("episode.extract.timeline")) == 1
+    assert all(scope == "episode.chatter" for scope, *_ in hub.asked)
 
 
 _TRIAL = "type:trial｜subproblem:导出超时｜failure_count:3｜failure_ids:f1,f2,f3｜success_id:run｜reason:修复后测试通过"
@@ -1650,7 +1694,7 @@ def test_experience_gate_keeps_the_verified_card_unless_rejected(answer):
 
 
 def test_timeline_prompt_separates_milestones_and_requires_reported_evidence():
-    from memos.project_memory.extract import gates, timeline
+    from memos.project_memory.extract import timeline
 
     prompt = timeline.prompt({"timeline_limit": "73"})
     assert "timeline is 73 units" in prompt
@@ -1658,35 +1702,20 @@ def test_timeline_prompt_separates_milestones_and_requires_reported_evidence():
     assert "a later merge counts separately" in prompt
     assert "Tool names cannot prove completion" in prompt
     assert "primary source of validation" not in prompt
-    question = gates.timeline_questions([{"draft_id": "t1"}])["state_change:t1"]["question"]
-    assert "`t1`" in question and "overstates a partial result" in question
+    assert "Never expand a partial pause" in prompt
 
 
-@pytest.mark.parametrize("kind", ["timeline", "decision", "experience", None])
-def test_only_timeline_checks_phase_and_scope_in_soft_validation(kind):
-    from memos.project_memory import decision_prompts
-    from memos.project_memory.extract import soft
-
-    questions = {}
-
-    def judge(scope, state, specs):
-        questions.update(specs)
-        return {}
-
-    soft.quote_meaning(judge, {"message_id": "m", "content": "已合并"}, "已提交", kind=kind)
-    soft.content_witnessed(judge, "发布 20%", "测试 20%", ["20%"], kind)
-    quote = questions["same"]["question"]
-    content = questions["faithful"]["question"]
-    if kind == "decision":
-        assert quote == decision_prompts.SAME_QUOTE
-        assert content == decision_prompts.SUPPORTED_VALUES.format(missing="20%")
-        return
-    assert "已提交" in quote and "发布 20%" in content
-    if kind == "timeline":
-        assert "submission and merge" in quote and "different verification scope" in content
-    else:
-        assert quote == soft._QUOTE_QUESTION.format(quote="已提交")
-        assert content == soft._CONTENT_QUESTION.format(missing="20%", content="发布 20%")
+def test_short_confirmation_with_prior_proposal_is_not_chatter():
+    hub = GateJudge(
+        {"drafts": [], "episode_summary": "ok"}, lambda *_: {"chatter": Answer("chatter", "yes")}
+    )
+    extract_episode(
+        hub,
+        {"id": "e"},
+        [row("yes", "user", "同意。")],
+        previous_messages=[row("proposal", "assistant", "建议改为 60 秒。")],
+    )
+    assert not hub.asked and hub.inputs("episode.extract.decision")
 
 
 @pytest.mark.parametrize("supported", [True, False])
@@ -1778,7 +1807,7 @@ def test_shortened_experience_quotes_restore_only_the_main_quote():
     )
 
 
-def test_gate_includes_original_source_when_why_is_absent():
+def test_extraction_reviews_long_experience_without_chatter():
     output = _experience_output()
     output["drafts"][0]["context"] = [{"message_id": "ask", "quote": "先查连接池"}]
     messages = _experience_rows()
@@ -2001,24 +2030,18 @@ def test_experience_budget_preserves_longer_base_and_does_not_restore_removed_ro
     assert [r["id"] for r in hub.inputs("episode.extract.experience")[0]["episode"]] == ["4"]
 
 
-def test_experience_budget_chatter_sees_only_base():
-    def chatter(scope, state, questions):
-        assert scope == "episode.chatter"
-        assert state["messages"][0]["content"].startswith("a")
-        assert len(state["messages"][0]["content"]) < 512
-        return {"chatter": Answer("chatter", "yes")}
-
-    hub = GateJudge({"drafts": []}, chatter)
-    states = []
+def test_clipped_tool_activity_bypasses_chatter():
+    hub = GateJudge(
+        {"episode_summary": "tool output", "drafts": []},
+        lambda *_: {"chatter": Answer("chatter", "yes")},
+    )
     extract_episode(
         hub,
-        {},
+        {"id": "e"},
         [_tool_explanation("a", "a" * 1000), row("b", "user", "b" * 500)],
         input_budget=250,
-        on_window=states.append,
     )
-    assert not hub.calls and len(hub.asked) == 1
-    assert not states[-1]["experience_truncations"]
+    assert not hub.asked and hub.inputs("episode.extract.experience")
 
 
 @pytest.mark.parametrize("length", [200, 1500])

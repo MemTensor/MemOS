@@ -12,10 +12,8 @@ import pytest
 from memos.project_memory.add_commit import (
     DraftWitnessError,
     _assert_witnesses,
-    _has_adoption_witness,
 )
 from memos.project_memory.add_extraction import extract_episode
-from memos.project_memory.judge import Answer
 from tests.project_memory.helpers import model_hub, plan_new_entries
 from tests.project_memory.test_add_extraction import Writer, row
 from tests.project_memory.test_add_merge import plan_for
@@ -92,22 +90,6 @@ def test_an_agent_citation_that_does_not_resolve_rejects_the_whole_draft():
     assert any(note["reason"] == "agent_citation_not_found" for note in result["draft_notes"])
 
 
-class _QuestionJudge(Writer):
-    """The extraction writer, with a judge that says the member's citation is a question and
-    doubts the content's values."""
-
-    def judge(self, scope, _state, questions):
-        # The decision gate's `statement` question is answered "no": the member's words ask a
-        # question instead of settling one. The content-witness check also answers "no".
-        if scope == "episode.gate.decision":
-            return {
-                key: Answer(question=key, value="no" if key.startswith("statement:") else "")
-                for key in questions
-            }
-        answer = "no" if scope == "episode.content.witnessed" else ""
-        return {key: Answer(question=key, value=answer) for key in questions}
-
-
 def test_a_member_question_with_the_agents_path_is_not_a_decision():
     """The historical shape: the question as the member's quote, the reply's path as content."""
     ask, proposal, _ = _quantme_messages()
@@ -119,7 +101,7 @@ def test_a_member_question_with_the_agents_path_is_not_a_decision():
         "category": "共同约定",
     }
     result = extract_episode(
-        _QuestionJudge({"episode_summary": "", "drafts": [draft]}),
+        Writer({"episode_summary": "", "drafts": [draft]}),
         {"id": "episode"},
         [ask, proposal],
         entry_types=["decision"],
@@ -323,10 +305,9 @@ def test_commit_checks_an_agent_citation_against_the_committed_trajectory():
 
 
 def test_an_agent_citation_can_be_the_adoption_witness():
-    episode = _committed_episode()
-    draft = episode["drafts"][0]
-    rows = {message["message_id"]: message for message in episode["messages"]}
-    assert _has_adoption_witness(draft, rows["m1"], rows)
+    _assert_witnesses(None, _committed_episode())
+    with pytest.raises(DraftWitnessError, match="earlier assistant proposal"):
+        _assert_witnesses(None, _committed_episode("不在 Agent 回复里的方案"))
 
 
 def test_one_valid_proposal_cannot_hide_a_future_citation():

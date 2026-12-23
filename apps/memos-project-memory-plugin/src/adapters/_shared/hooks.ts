@@ -7,6 +7,7 @@ import type { AgentEvent, EventResult, Message, TraceInput } from '../types.ts';
 import { object, textField, readTranscript, captureEvent, isoTime } from './transcript.ts';
 import { normalizeTaskTrace, isInjected } from './task-trace.ts';
 import { userInputText } from './user-input.ts';
+import { withHookAgent } from './client.ts';
 import { contextWorkMs, withDeadline, throwIfExpired } from './deadline.ts';
 import { claudeNotification, claudeToolEvents, exportClaudeSession } from '../claude-code/hooks.ts';
 import { engineTurn } from '../qwenwork-cn/engine.ts';
@@ -259,7 +260,8 @@ interface HookOptions {event?:string;env?:NodeJS.ProcessEnv;deadlineAt?:number;r
 export async function processHook(agentType:string,input:unknown,options:HookOptions={}):Promise<unknown> {
  if(foreignHook(agentType,input,options.env??process.env))return '';
  const deadlineAt=options.deadlineAt??Date.now()+contextWorkMs;
- return withDeadline(deadlineAt,()=>processHookWork(agentType,input,{...options,deadlineAt}));
+ const work = () => withDeadline(deadlineAt,()=>processHookWork(agentType,input,{...options,deadlineAt}));
+ return options.request ? work() : withHookAgent(agentType, work);
 }
 
 async function processHookWork(agentType:string,input:unknown,options:HookOptions):Promise<unknown> {
@@ -381,7 +383,12 @@ async function processHookWork(agentType:string,input:unknown,options:HookOption
  return output;
 }
 
-export async function runHook(agentType:string, toolHook?: (name: string, input: unknown) => Promise<unknown>):Promise<void> {
+type ToolHook = (name: string, input: unknown) => Promise<unknown>;
+export async function runHook(agentType:string, toolHook?: ToolHook):Promise<void> {
+ await withHookAgent(agentType, () => dispatchHook(agentType, toolHook));
+}
+
+async function dispatchHook(agentType: string, toolHook?: ToolHook): Promise<void> {
  try {
    const chunks:Buffer[]=[];for await(const chunk of process.stdin)chunks.push(Buffer.from(chunk));
    const input=JSON.parse(Buffer.concat(chunks).toString('utf8'));

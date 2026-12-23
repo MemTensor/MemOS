@@ -39,7 +39,8 @@ transient hand-off of the current stage (e.g. the Formation plan of a quiet Spac
 from __future__ import annotations
 
 from contextlib import contextmanager
-from itertools import pairwise
+from datetime import timedelta
+from threading import BoundedSemaphore
 from typing import TYPE_CHECKING, Any
 
 from memos.project_dbs import sql
@@ -51,10 +52,11 @@ from memos.project_memory.types import as_list
 
 from .add_evidence import anchor_keys
 from .add_layout import aware_time, load_space_topics
+from .entry_budget import remaining
 
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Sequence
+    from collections.abc import Callable, Iterator, Sequence
     from datetime import datetime
 
 
@@ -170,40 +172,32 @@ def task_at(task_ranges: dict[str, list[int]], seq: int) -> str | None:
     return None
 
 
-def turn_starts(messages: list[dict[str, Any]]) -> list[int]:
-    """Start a new turn where messages.turn_seq changes."""
-    return [
-        index
-        for index, message in enumerate(messages)
-        if index == 0 or message["turn_seq"] != messages[index - 1]["turn_seq"]
-    ]
+def turn_id(turn_seq: int) -> str:
+    """Conversation-local Turn identity, independent of client message IDs."""
+    return f"turn:{turn_seq}"
 
 
 def annotate_messages(episode: dict[str, Any], messages: list[dict[str, Any]]) -> list[dict]:
     """Messages in message_seq order with their Turn, owning Task and the Task's caller."""
     out = [dict(message) for message in messages]
-    bounds = [*turn_starts(out), len(out)]
     ranges = episode.get("task_ranges") or {}
     owners = episode.get("task_owners") or {}
     tasks = episode.get("task_ids") or []
     sole_task = tasks[0] if len(tasks) == 1 else None
-    for begin, end in pairwise(bounds):
-        group = out[begin:end]
-        source = group[0]
-        for message in group:
-            task = task_at(ranges, message["message_seq"]) or message.get("task_id") or sole_task
-            owner = owners.get(task) or {}
-            caller = owner.get("user_id") or (
-                episode.get("user_id") if sole_task and task == sole_task else None
-            )
-            message.update(
-                turn_id=source["message_id"],
-                origin_task_id=task,
-                origin_user_id=caller,
-                submitter_ids=owner.get("member_ids") or as_list(caller),
-                accepted_at=message["accept_time"],
-                conversation_id=conversation_id_of(message["conversation_key"]),
-            )
+    for message in out:
+        task = task_at(ranges, message["message_seq"]) or message.get("task_id") or sole_task
+        owner = owners.get(task) or {}
+        caller = owner.get("user_id") or (
+            episode.get("user_id") if sole_task and task == sole_task else None
+        )
+        message.update(
+            turn_id=turn_id(message["turn_seq"]),
+            origin_task_id=task,
+            origin_user_id=caller,
+            submitter_ids=owner.get("member_ids") or as_list(caller),
+            accepted_at=message["accept_time"],
+            conversation_id=conversation_id_of(message["conversation_key"]),
+        )
     return out
 
 
@@ -225,8 +219,6 @@ def episode_turns(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
             }
         turn["message_count"] += 1
         turn["seq_end"] = message["message_seq"]
-        if message["message_id"] == message["turn_id"]:
-            turn.update(task_id=message["origin_task_id"], chat_time=message["chat_time"])
     return list(turns.values())
 
 
@@ -284,6 +276,9 @@ class PostgresAddStore:
         self._search_path = sql.search_path(self.schema_name)
         self._cursor_factory = RealDictCursor
         self.pool = pool
+        # psycopg2 raises instead of waiting at maxconn. Leave a slot for a
+        # reader or lease renewal when all S4 results become ready together.
+        self._entry_slots = BoundedSemaphore(max(1, pool.maxconn - 1))
         with self.transaction() as cursor:
             # Same lock as memos.project_dbs, so the two installers never race.
             cursor.execute(sql.LOCK_INIT, (INIT_LOCK_KEY,))
@@ -321,17 +316,33 @@ class PostgresAddStore:
             )
 
     @contextmanager
+    def _entry_slot(self) -> Iterator[None]:
+        from .entry_checkpoint import active
+
+        if not active():
+            yield
+            return
+        if not self._entry_slots.acquire(timeout=remaining()):
+            raise TimeoutError("S4 deadline waiting for a database connection")
+        try:
+            remaining()
+            yield
+        finally:
+            self._entry_slots.release()
+
+    @contextmanager
     def transaction(self, *, readonly: bool = False) -> Iterator[Any]:
         """Yield a dictionary cursor and commit all writes as one unit."""
-        connection = self.pool.getconn()
-        try:
-            with connection, connection.cursor(cursor_factory=self._cursor_factory) as cursor:
-                if readonly:
-                    cursor.execute(sql.READ_ONLY)
-                cursor.execute(self._search_path)
-                yield cursor
-        finally:
-            self.pool.putconn(connection)
+        with self._entry_slot():
+            connection = self.pool.getconn()
+            try:
+                with connection, connection.cursor(cursor_factory=self._cursor_factory) as cursor:
+                    if readonly:
+                        cursor.execute(sql.READ_ONLY)
+                    cursor.execute(self._search_path)
+                    yield cursor
+            finally:
+                self.pool.putconn(connection)
 
     # ---------- spaces ----------
     def read_space(self, space_id: str) -> dict[str, Any] | None:
@@ -363,12 +374,49 @@ class PostgresAddStore:
         with self.transaction(readonly=True) as cursor:
             return load_space_topics(cursor, space_id, topic_ids)
 
+    def read_candidates(self, episodes: list[dict], rank: Callable) -> dict[str, list[dict]]:
+        """Rank from lightweight signals and load the union of winners in the same snapshot.
+
+        The ranker is purely local. Both indexed recall and model calls run outside
+        this transaction.
+        """
+        from .add_algorithm import RecallIndex
+
+        if not episodes:
+            return {}
+        space = episodes[0]["space_id"]
+        if any(ep["space_id"] != space for ep in episodes):
+            raise ValueError("A recall batch must belong to one Space")
+        with self.transaction(readonly=True) as cur:
+            cur.execute(sql.REPEATABLE_READ)
+            cur.execute(sql.RECALL_SIGNALS, (space, space))
+            topics = cur.fetchall()
+            for topic in topics:
+                topic["anchor_keys"] = anchor_keys(topic.get("anchors") or [])
+                topic["recent_progress"] = list(reversed(topic.pop("latest") or []))
+            index = RecallIndex(space, topics)
+            selected = {ep["id"]: rank(ep, index) for ep in episodes}
+            ids = sorted({row["id"] for rows in selected.values() for row in rows})
+            if not ids:
+                return selected
+            full = {t["id"]: t for t in load_space_topics(cur, space, ids)}
+        return {
+            eid: [{**full[row["id"]], "recall": row["recall"]} for row in rows]
+            for eid, rows in selected.items()
+        }
+
     # ---------- Default Topic ----------
     def staged_space_ids(self) -> list[str]:
         """Spaces that still hold staged Episodes awaiting Formation."""
         with self.transaction(readonly=True) as cursor:
             cursor.execute(sql.STAGED_SPACE_IDS)
             return [row["space_id"] for row in cursor.fetchall()]
+
+    def recent_episode_count(self, space_id: str, now: datetime) -> int:
+        """Space usage over the trailing 30 minutes, including already filed Episodes."""
+        with self.transaction(readonly=True) as cursor:
+            cursor.execute(sql.RECENT_EPISODE_COUNT, (space_id, now - timedelta(minutes=30), now))
+            return cursor.fetchone()["n"]
 
     def staged_count(self, space_id: str) -> int:
         """Staged Episodes of a Space, without the read_staged page limit."""
@@ -389,12 +437,19 @@ class PostgresAddStore:
             return [row["id"] for row in cursor.fetchall()]
 
     def read_staged(
-        self, space_id: str, limit: int = 50, *, episode_ids: list[str] | None = None
+        self,
+        space_id: str,
+        limit: int = 50,
+        *,
+        episode_ids: list[str] | None = None,
+        background: bool = False,
     ) -> list[dict[str, Any]]:
-        """Staged Episodes, latest conversation time first, with their Turn count and where
-        their predecessor went."""
+        """Rotate background work by wait time. Keep flush pages in conversation order."""
         with self.transaction(readonly=True) as cursor:
-            cursor.execute(sql.READ_STAGED, (space_id, episode_ids, episode_ids, limit))
+            cursor.execute(
+                sql.READ_FORMATION_BATCH if background else sql.READ_STAGED,
+                (space_id, episode_ids, episode_ids, limit),
+            )
             rows = cursor.fetchall()
         staged = []
         for row in rows:

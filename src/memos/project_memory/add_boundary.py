@@ -5,15 +5,15 @@ Two decisions live here:
 - **Closure** (`CloseRules`). Acceptance (M01) stores the messages; every reason an Episode
   closes comes from M02: idle or maximum wait, Turn count, input volume and a Turn that does not
   continue the range.
-- **A work switch** (`judge_switch`). S1 (segment) asks one yes/no question per Turn of a closed
+- **A work switch** (`judge_segment`). S1 (segment) asks one yes/no question per Turn of a closed
   Episode (one Add request is one Turn), comparing it with the Turn before it. A switch splits
   the Episode before that Turn, so an Episode never holds two pieces of work.
 
 S1 asks one further question, `continues`: does the Episode's first Turn continue the previous
 Episode's work? It compares with the previous Episode's summary when that is extracted, else
 with its last Turn. `unsure` never splits and counts as continuing, so doubt keeps the
-conservative default. Answers are a few tokens without free-text reasons, so a cheaper judge
-model or a Jev backend can serve them.
+conservative default. Both questions share a single Jev request. Without Jev the same
+default applies and no model is called.
 """
 
 from __future__ import annotations
@@ -259,3 +259,28 @@ def unjudged(previous: dict | None) -> Boundary:
     the rule-free default instead of failing the Episode.
     """
     return Boundary(starts=(0,), continues_previous=bool(previous), judged=False)
+
+
+def judge_segment(
+    hub: ModelHub | None, turns: list[dict], first: int, previous: dict | None
+) -> tuple[Switch, Boundary]:
+    """Compare unprocessed turns and the original Episode boundary in one Jev batch."""
+    fresh = turns[first:]
+    before = turns[first - 1] if first else None
+    questions = switch_questions(fresh, before)
+    scope = "episode.switch" if questions else "episode.boundary"
+    state = switch_input(fresh, before) if questions else {}
+    if previous and turns:
+        questions.update(continuation_questions(previous))
+        state.update(continuation_input(turns, previous))
+    if not questions or hub is None:
+        return Switch(), unjudged(previous)
+    try:
+        answers = hub.judge(scope, state, questions)
+        switch = parse_switch(answers, fresh, before)
+        boundary = parse_continuation(answers, previous)
+    except ModelError:
+        return Switch(), unjudged(previous)
+    if previous and getattr(answers.get("continues"), "reason", "") == "jev_unavailable":
+        boundary = unjudged(previous)
+    return Switch(tuple(first + i for i in switch.starts), switch.judged), boundary

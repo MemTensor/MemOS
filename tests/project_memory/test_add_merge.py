@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from memos.project_memory.add_merge import (
-    VersionConflictError,
+    StaleSnapshot,
     prepare_merge,
     rebase_append_only,
     unfiled_topic_id,
@@ -196,7 +196,7 @@ def test_append_rebase_keeps_overview_only_if_its_baseline_matches():
     rebased = rebase_append_only(change, [concurrent])
     assert rebased["topics"][0]["topic"]["topic_description"] == "联调通过。"
     concurrent["topic_description"] = "已发布。"
-    with pytest.raises(VersionConflictError, match="overview"):
+    with pytest.raises(StaleSnapshot, match="overview"):
         rebase_append_only(change, [concurrent])
 
 
@@ -668,6 +668,40 @@ def test_an_experience_gate_no_adds_the_card_instead():
         "先查连接池上限",
     ]
     assert any(warning.startswith("GATE_REJECTED:") for warning in change["warnings"])
+
+
+def test_valid_experience_update_passes_the_merge_gate():
+    data = _experience_plan()
+    writer = Writer(
+        {
+            "exp.merge": [
+                {
+                    "action": "update",
+                    "target_id": "card",
+                    "card": {
+                        "apply_steps": "先预热再发布，预热失败改查连接池",
+                        "task": "导出超时",
+                        "problem": "超时",
+                        "apply_conditions": None,
+                        "failed_attempt": None,
+                        "validation": None,
+                        "why": None,
+                    },
+                    "reason": "补充证据",
+                }
+            ]
+        }
+    )
+
+    def judge(scope, state, questions):
+        writer.calls.append(scope)
+        return {key: SimpleNamespace(value="yes") for key in questions}
+
+    writer.judge = judge
+    change = prepare_merge(writer, data)
+    assert writer.calls == ["exp.relevant", "exp.merge", "exp.gate"]
+    (updated,) = change["topics"][0]["topic"]["experiences"]
+    assert updated["card"]["apply_steps"] == "先预热再发布，预热失败改查连接池"
 
 
 class TwoCardWriter(Writer):

@@ -195,3 +195,42 @@ def test_round_trip_gives_the_fields_back():
         for m in messages
     ]  # fmt: skip
     assert [m["turn_seq"] for m in whole] == [1, 1, 1, 2]
+
+
+def test_oversized_atomic_rows_preserve_every_embedded_codepoint():
+    from memos.project_memory.add_chunks import EMBED_CHARS
+    from memos.project_memory.add_vectors import _row_text
+
+    for body in [
+        'const payload = "head' + "字😀" * 6000 + "middle" + "z" * 8200 + '"; tailMarker()',
+        json.dumps({"head": "x" * 13000, "tailMarker": 1}),
+    ]:
+        source = "\x60\x60\x60js\n" + body + "\n\x60\x60\x60"
+        rows = message_rows(msg(1, "user", source))
+        assert join_field([r.model_dump() for r in rows]) == source
+        for r in rows:
+            assert source[r.source_start : r.source_end] == r.content
+            assert _row_text(r) == r.prefix + "\n" + r.content
+            assert len(_row_text(r)) <= EMBED_CHARS
+        assert any("tailMarker" in _row_text(r) for r in rows)
+
+
+def test_final_prefix_sets_the_exact_vector_boundary():
+    from memos.project_memory.add_chunks import EMBED_CHARS
+    from memos.project_memory.add_rows import MESSAGE_FIELDS, _Rows
+
+    base = msg(1, "user")
+    for length in [10, 10000]:
+        rows = _Rows({key: base[key] for key in MESSAGE_FIELDS}, len)
+
+        def add(text, rows=rows, length=length):
+            rows.rows.clear()
+            rows.add("/content", text, [(0, len(text), "code", ("a" * length,), "pending")])
+
+        add("a")
+        budget = EMBED_CHARS - len(rows.rows[0].prefix) - 1
+        assert budget > 0
+        add("a" * budget)
+        assert len(rows.rows) == 1
+        add("a" * budget + "😀")
+        assert [row.content for row in rows.rows] == ["a" * budget, "😀"]

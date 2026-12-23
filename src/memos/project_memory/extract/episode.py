@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import contextvars
+import re
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import TYPE_CHECKING, Any
@@ -23,9 +24,11 @@ from memos.project_memory.add_evidence import (
     timeline_order,
     unwitnessed_tokens,
 )
+from memos.project_memory.add_identity import MessageIndex
 from memos.project_memory.add_limits import LIMITS, cut_at_sentence
 from memos.project_memory.config import enabled_entry_types
-from memos.project_memory.judge import ModelError
+from memos.project_memory.entry_checkpoint import digest
+from memos.project_memory.judge import ModelError, ModelHub
 from memos.project_memory.types import time_key
 
 from . import decision, experience, gates, reading, summary, timeline, timeline_checks
@@ -51,8 +54,6 @@ logger = get_logger(__name__)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
-
-    from memos.project_memory.judge import ModelHub
 
 
 # The order entry types are asked for, and the order of the introspection prompt.
@@ -156,6 +157,11 @@ def _kind(
 ) -> tuple[list[dict], list[dict], int]:
     """One entry type of one window, retried on its own while everything was dropped."""
     spec = KINDS[kind]
+    visible_text = {
+        row["id"]: row.get("content") or ""
+        for row in [*model_inputs.get("prior", []), *model_inputs["episode"]]
+        if row["role"] in _READING_ROLES
+    }
     prompt = (
         experience.prompt(_LIMITS, experience_lang)
         if kind == experience.KIND
@@ -199,9 +205,11 @@ def _kind(
         schema_error = False
         if kind == decision.KIND:
             raw = decision.expand_rules(raw)
-        drafts, notes = _verify_drafts(raw, kinds=frozenset({kind}), **verify)
+        drafts, notes = _verify_drafts(
+            raw, kinds=frozenset({kind}), visible_text=visible_text, **verify
+        )
         if kind == timeline.KIND:
-            drafts = _gate_timelines(hub, drafts, notes, samples)
+            drafts = _validate_timelines(drafts, notes)
         # Another type's draft is not this call's to repair: it neither counts as a drop here
         # nor is it fed back.
         foreign = sum(
@@ -235,14 +243,10 @@ def _kind_task(
     verify: dict[str, Any],
     experience_lang: str,
 ) -> tuple[list[dict], list[dict], int]:
-    """One kind of a window, with its own follow-up check: decision and timeline drafts pass
-    their gate, and both read only what members and the Agent said."""
+    """Read only member and Agent statements for Decision and Timeline."""
     drafts, notes, dropped = _kind(
         hub, kind, _for_kind(model_inputs, kind), verify, experience_lang
     )
-    if kind == "decision":
-        drafts, rejected = _gate_decisions(hub, drafts, notes)
-        dropped += rejected
     return drafts, notes, dropped
 
 
@@ -276,40 +280,6 @@ def _ordered(drafts: list[dict], positions: dict[tuple[str, str], int]) -> list[
     return sorted(drafts, key=order)
 
 
-def _gate_decisions(hub: ModelHub, drafts: list[dict], notes: list[dict]) -> tuple[list[dict], int]:
-    """Apply the configured admission questions to the window's Decision drafts in one call."""
-    judge = getattr(hub, "judge", None)
-    # Keep UUIDs on the original drafts. Only the judge sees short, call-local IDs.
-    by_position = {}
-    for pos, draft in enumerate(drafts):
-        if draft["kind"] == "decision":
-            by_position[pos] = {**draft, "draft_id": f"d{len(by_position)}"}
-    if judge is None or not by_position:
-        return drafts, 0
-    decisions = list(by_position.values())
-    answers = judge(
-        gates.DECISION_SCOPE,
-        gates.decision_state(decisions),
-        gates.decision_questions(decisions),
-    )
-    kept = []
-    for pos, draft in enumerate(drafts):
-        reason = gates.drop_decision(answers, by_position[pos]) if pos in by_position else None
-        if reason:
-            notes.append(
-                {
-                    "kind": draft["kind"],
-                    "reason": reason,
-                    "message_id": draft["source_refs"][0]["message_id"],
-                    "quote": draft.get("quote"),
-                    "content": draft.get("content"),
-                }
-            )
-            continue
-        kept.append(draft)
-    return kept, len(drafts) - len(kept)
-
-
 def _distinct_progress(drafts: list[dict], notes: list[dict]) -> list[dict]:
     """De-duplicate the complete Episode before repeated reports can qualify a new Topic."""
     decisions = {statement_key(d) for d in drafts if d["kind"] == "decision"}
@@ -336,31 +306,11 @@ def _distinct_progress(drafts: list[dict], notes: list[dict]) -> list[dict]:
     return kept
 
 
-def _gate_timelines(
-    hub: ModelHub, drafts: list[dict], notes: list[dict], samples: dict[str, str]
-) -> list[dict]:
-    """Validate the final text before leaving the Timeline retry loop."""
-    reasons = {d["draft_id"]: timeline_checks.invalid_content(d) for d in drafts}
-    candidates = [d for d in drafts if not reasons[d["draft_id"]]]
-    judge = getattr(hub, "judge", None)
-    if judge is not None and candidates:
-        answers = judge(
-            gates.TIMELINE_SCOPE,
-            gates.timeline_state(
-                candidates,
-                {
-                    d["draft_id"]: samples.get(d["source_refs"][0]["message_id"], "")
-                    for d in candidates
-                },
-            ),
-            gates.timeline_questions(candidates),
-        )
-        for draft in candidates:
-            if gates.drop_timeline(answers, draft):
-                reasons[draft["draft_id"]] = "not_a_state_change"
+def _validate_timelines(drafts: list[dict], notes: list[dict]) -> list[dict]:
+    """Check objective evidence inside the existing extraction retry loop."""
     kept = []
     for draft in drafts:
-        reason = reasons[draft["draft_id"]]
+        reason = timeline_checks.invalid_content(draft)
         if reason:
             notes.append(
                 {
@@ -428,6 +378,28 @@ def _gate_experiences(
     return kept, len(drafts) - len(kept)
 
 
+_CONFIRMATION = re.compile(
+    r"(?:同意|收到|可以|确认|好[的]?|按这个[办做]?|就这样|yes|ok(?:ay)?|agreed|approved|go ahead)[!！。.?？\s]*",
+    re.I,
+)
+
+
+def _has_extra_evidence(rows: list[dict], *, has_context: bool = False) -> bool:
+    """Never discard a window on the basis of a partial view."""
+    return any(
+        row.get("attachments")
+        or row.get("tools")
+        or row["role"] == "tool"
+        or (
+            has_context
+            and row["role"] in ("user", "member")
+            and _CONFIRMATION.fullmatch((row.get("content") or "").strip())
+        )
+        or len(row.get("content") or "") > gates.CHATTER_LIMIT
+        for row in rows
+    )
+
+
 def extract_episode(
     hub: ModelHub,
     episode: dict,
@@ -459,7 +431,14 @@ def extract_episode(
     enabled = enabled_entry_types(entry_types)
     messages = [msg for msg in messages if msg["role"] != "system"]
     previous_messages = [msg for msg in previous_messages or [] if msg["role"] != "system"]
-    anchors = episode.get("anchors") or collect_anchors(messages, episode.get("resource_bindings"))
+    index_map = MessageIndex(messages, previous_messages)
+    messages, previous_messages = index_map.current, index_map.previous
+    if (saved.get("reading") or {}).get("message_aliases", {}) != index_map.aliases:
+        # A checkpoint with different window IDs cannot safely supply verified drafts.
+        saved = {}
+    anchors = episode.get("anchors")
+    if not anchors or index_map.aliases:
+        anchors = collect_anchors(messages, episode.get("resource_bindings"))
     result = {
         "episode_summary": "",
         "drafts": [],
@@ -471,8 +450,13 @@ def extract_episode(
         "windows_done": 0,
         "carry": None,
     }
-    if not messages or all(_GREETING.fullmatch(m.get("content") or "") for m in messages):
-        return result
+    # Use the same filtered attachments and tool names that extraction actually receives.
+    agent_notes = experience_notes(messages) if "experience" in enabled else []
+    current = _input_rows(messages, anchors, agent_notes)
+    if all(_GREETING.fullmatch(row["content"]) for row in current) and not _has_extra_evidence(
+        current, has_context=bool(previous_messages or episode.get("previous"))
+    ):
+        return index_map.restore(result)
 
     # Previous is linked by upload sequence. A completely newer Episode cannot
     # supply context, evidence or a running summary for a historical backfill.
@@ -486,10 +470,7 @@ def extract_episode(
         previous_messages = []
         previous = {}
 
-    # The Agent's notes are a separate input only while experience is extracted at all.
-    agent_notes = experience_notes(messages) if "experience" in enabled else []
     prior = _input_rows(previous_messages, [])
-    current = _input_rows(messages, anchors, agent_notes)
     experience_lang = episode_language(current) if experience.KIND in enabled else "en"
     windows = _windows(current, messages, input_budget)
     choices, aliases = (
@@ -513,6 +494,55 @@ def extract_episode(
         + [item["text"] for row in sources for item in _attachment_inputs(row)]
     )
 
+    kinds = [kind for kind in _KIND_ORDER if kind in enabled]
+    # A pre-upgrade checkpoint must finish on its original shared boundaries.
+    legacy = "reading" not in saved and bool(saved.get("windows_done") or saved.get("window"))
+    schedule = (
+        {}
+        if legacy
+        else reading.schedule(kinds, windows, messages, previous_messages, input_budget)
+    )
+    version = None
+    if on_window or saved.get("version"):
+        # Hash the actual source rows and uncut window membership, never credentials or
+        # transient job state. Bump the format when the checkpoint semantics change.
+        models = {}
+        if isinstance(hub, ModelHub):
+            llm = getattr(hub.llm_backend, "llm", None)
+            models["writer"] = getattr(getattr(llm, "config", None), "model_name_or_path", None)
+            models["judges"] = {k: getattr(v, "model", None) for k, v in hub.jev_backends.items()}
+            models["judge"] = getattr(hub.jev_backend, "model", None)
+        version = digest(
+            [
+                1,
+                episode.get("id"),
+                episode.get("previous_episode_id"),
+                episode.get("space_id"),
+                sources,
+                previous_summary,
+                anchors,
+                index_map.aliases,
+                input_budget,
+                experience_extra_budget,
+                kinds,
+                LIMITS,
+                extraction_prompt(kinds),
+                models,
+                [[row["id"] for row in window] for window in windows],
+                [
+                    (end, task.key, [row["id"] for row in task.window.rows])
+                    for end, tasks in schedule.items()
+                    for task in tasks
+                ],
+            ]
+        )
+        if saved.get("version") and saved["version"] != version:
+            saved = {}
+        if saved.get("version") == version and saved.get("final"):
+            # A vector retry already passed the final evidence checks and alias
+            # restoration. Its drafts use original message IDs, not window IDs.
+            return {**saved["final"], "drafts": saved["drafts"]}
+
     drafts: list[dict] = list(saved.get("drafts") or [])
     notes: list[dict] = list(saved.get("draft_notes") or [])
     dropped = int(saved.get("dropped_drafts") or 0)
@@ -522,14 +552,6 @@ def extract_episode(
     experience_cuts = dict(saved.get("experience_truncations") or {})
     done = int(saved.get("windows_done") or 0)
     partial = saved.get("window") or {}
-    kinds = [kind for kind in _KIND_ORDER if kind in enabled]
-    # A pre-upgrade checkpoint must finish on its original shared boundaries.
-    legacy = "reading" not in saved and bool(done or partial)
-    schedule = (
-        {}
-        if legacy
-        else reading.schedule(kinds, windows, messages, previous_messages, input_budget)
-    )
     progress = saved.get("reading") or {}
     quiet = set(progress.get("quiet", []))
     clipped = {k: list(v) for k, v in progress.get("clipped", {}).items()}
@@ -541,7 +563,6 @@ def extract_episode(
         "agent_notes": agent_notes,
         "aliases": aliases,
         "truncations": experience_cuts,
-        "judge": getattr(hub, "judge", None),
     }
 
     # Experience evidence must follow the same Turn order as the writer, including late uploads.
@@ -554,10 +575,17 @@ def extract_episode(
 
     def state() -> dict[str, Any]:
         return {
+            "version": version,
             **(
                 {}
                 if legacy
-                else {"reading": {"quiet": sorted(quiet), "clipped": jsonable(clipped)}}
+                else {
+                    "reading": {
+                        "quiet": sorted(quiet),
+                        "clipped": jsonable(clipped),
+                        **({"message_aliases": index_map.aliases} if index_map.aliases else {}),
+                    }
+                }
             ),
             "windows_done": done,
             "carry": carry,
@@ -616,6 +644,10 @@ def extract_episode(
             summary_done = bool(held.get("summary_done"))
 
             window_prior = prior if index == 1 else []
+            # Check before clipping: the independent reading windows can still use the file.
+            check_chatter = not held and not _has_extra_evidence(
+                window, has_context=bool(index > 1 or window_prior or previous_summary)
+            )
             originals: dict[str, dict[str, str]] = {}
             removed = _bounded_input(
                 window_prior,
@@ -639,7 +671,7 @@ def extract_episode(
 
             # One existing chatter verdict per full window. A reading task may span
             # several such windows, or share its end window with another reading task.
-            if not held and gates.chatter(getattr(hub, "judge", None), window):
+            if check_chatter and not removed and gates.chatter(getattr(hub, "judge", None), window):
                 quiet.add(index)
             jobs = []
             if index not in quiet:
@@ -673,6 +705,7 @@ def extract_episode(
                         **evidence,
                         "messages": ordered_messages,
                         "previous_messages": [],
+                        "judge": getattr(hub, "judge", None),
                         "experience_positions": experience_positions,
                         "window_ids": {row["id"] for row in window},
                         "success_ids": window_success_ids,
@@ -843,4 +876,4 @@ def extract_episode(
     )
     if drafts:
         result["extract_status"] = "drafted"
-    return result
+    return index_map.restore(result)

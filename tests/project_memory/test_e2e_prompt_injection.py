@@ -22,7 +22,7 @@ from memos.project_memory.judge import (
     to_json_text,
 )
 from tests.project_memory import test_add_store
-from tests.project_memory.helpers import decision_gate, drain, extract_reply, status_reply
+from tests.project_memory.helpers import drain, extract_reply, status_reply
 from tests.project_memory.test_add_topics import _add
 
 
@@ -158,19 +158,7 @@ class RecordingHub:
         self.records.append(
             {"scope": scope, "prompt": None, "inputs": state, "questions": questions}
         )
-        # Continuation, the decision gate, Formation's new-work gate and the merge checks all
-        # answer "yes"; every other question stays "no". A "no" on the decision gate would drop
-        # the statement as not a decision, and a "no" on Formation's gate would leave the
-        # staged Episode without a Topic.
-        if scope == "episode.gate.decision":
-            return decision_gate(questions)
-        keep = {
-            "episode.boundary",
-            "episode.gate.timeline",
-            "episode.gate.experience",
-            "exp.relevant",
-            "exp.gate",
-        }
+        keep = {"episode.boundary", "episode.gate.experience", "exp.relevant", "exp.gate"}
         return {q: Answer(q, "yes" if scope in keep else "no") for q in questions}
 
 
