@@ -26,8 +26,13 @@ from memos.project_memory.add_evidence import (
     text_at,
 )
 from memos.project_memory.add_identity import MessageIndex
-from memos.project_memory.add_limits import LIMITS, cut_at_sentence
-from memos.project_memory.decision_evidence import assistant_precedes, member_support, speaker_role
+from memos.project_memory.add_limits import LIMITS, count_units, cut_at_sentence
+from memos.project_memory.decision_evidence import (
+    assistant_precedes,
+    clean_subject,
+    member_support,
+    speaker_role,
+)
 from memos.project_memory.types import EXTRACT_CARD_FIELDS, as_list, stable_uuid, time_key
 
 from . import soft
@@ -578,6 +583,7 @@ def _draft(
     episode: dict,
     raw: dict,
     row: dict,
+    ref: dict | None,
     member: dict,
     previous: dict[str, dict],
     anchors: list[dict],
@@ -586,7 +592,6 @@ def _draft(
     agent_notes: list[dict] | None = None,
     resolvable: dict[str, str] | None = None,
     episode_messages: dict[str, dict] | None = None,
-    clipped: bool = False,
     visible_text: dict[str, str] | None = None,
 ) -> dict | None:
     def drop(reason: str) -> None:
@@ -603,11 +608,10 @@ def _draft(
         or not isinstance(field, str)
     ):
         return drop("invalid_shape")
-    found = resolve_quote(row, raw.get("quote"), field, clipped=clipped and kind == "experience")
     owner = _origin_task(member)
-    if found is None:
+    if ref is None:
         return drop("quote_not_found")
-    field, ref = found
+    field = ref["source_path"]
     if not owner:
         return drop("missing_task")
     # A member's own attachment statement is still the member's own decision.
@@ -744,8 +748,18 @@ def _draft(
         reason_text = text_at(row, reason["source_path"]) or ""
         reason_quote = reason_text[reason["start"] : reason["end"]]
         evidence.append({"ref": reason, "quote": reason_quote, "kind": "reason"})
+    # The subject can come from earlier context. Only the quoted evidence supports content.
+    subject = clean_subject(raw.get("subject")) if is_decision else None
+    if subject and count_units(subject) > LIMITS.decision:
+        subject = None
+    # Preserve legacy IDs while keeping identical rules for distinct objects separate.
+    identity = f"draft:{episode['id']}:{kind}:{ref}:{content}"
+    if subject:
+        subject = relative_paths(subject)
+        identity = f"decision:{episode['id']}:{ref}:{json.dumps([subject, content])}"
     draft = {
-        "draft_id": stable_uuid(f"draft:{episode['id']}:{kind}:{ref}:{content}"),
+        "draft_id": stable_uuid(identity),
+        **({"subject": subject} if subject else {}),
         "episode_id": episode["id"],
         "origin_task_id": owner,
         "origin": origin,
@@ -901,6 +915,27 @@ def _member_anchored(item: dict, row: dict, member: dict) -> tuple[dict, dict]:
     return anchored, member
 
 
+def _unique_experience_quote(quote: Any, window: list[dict], by_id: dict[str, dict]) -> dict | None:
+    """Relocate only verbatim text visible in this window. Offsets belong to the original."""
+    if not isinstance(quote, str) or not quote.strip() or OMISSION in quote:
+        return None
+    match = None
+    for row in window:
+        fields = [("/content", row["content"])]
+        fields.extend((a["source_path"], a["text"]) for a in row.get("attachments", []))
+        for path, visible in fields:
+            if quote not in visible:
+                continue
+            if match is not None:
+                return None
+            original = text_at(by_id[row["id"]], path) or ""
+            start = original.find(quote)
+            if start < 0 or original.find(quote, start + 1) >= 0:
+                return None
+            match = source_ref(row["id"], path, start, start + len(quote))
+    return match
+
+
 def _verify_drafts(
     raw_drafts: list,
     episode: dict,
@@ -913,6 +948,7 @@ def _verify_drafts(
     truncations: dict[str, list[str]] | None = None,
     window_ids: set[str] | None = None,
     visible_text: dict[str, str] | None = None,
+    experience_window: list[dict] | None = None,
 ) -> tuple[list[dict], list[dict]]:
     # Direct validation of pre-alias drafts must not pick the last occurrence by default.
     legacy = MessageIndex(messages, previous_messages)
@@ -968,6 +1004,36 @@ def _verify_drafts(
         ):
             _note(notes, item, "message_not_in_window")
             continue
+        field = item.get("source_path", "/content")
+        quote = item.get("quote")
+        experience = item.get("kind") == "experience"
+        found = resolve_quote(
+            row,
+            quote,
+            field,
+            clipped=experience
+            and isinstance(field, str)
+            and field in (truncations or {}).get(mid, ()),
+        )
+        ref = found[1] if found else None
+        if (
+            ref is None
+            and experience
+            and experience_window
+            and any(visible["id"] == mid for visible in experience_window)
+        ):
+            match = _unique_experience_quote(quote, experience_window, by_id)
+            # Do not transfer authorship to another member's turn. Derive chronology,
+            # supporting replies and all evidence below from the corrected source.
+            if (
+                match
+                and witnesses.get(match["message_id"]) is member
+                and (window_ids is None or match["message_id"] in window_ids)
+            ):
+                ref = match
+                mid = ref["message_id"]
+                row = by_id[mid]
+                item = {**item, "message_id": mid}
         turn = str(member.get("turn_id") or member["message_id"])
         support = {
             mid: later
@@ -980,6 +1046,7 @@ def _verify_drafts(
             episode,
             item,
             row,
+            ref,
             member,
             prior_to[str(row["message_id"])],
             anchors,
@@ -989,7 +1056,6 @@ def _verify_drafts(
             resolvable,
             episode_messages=by_id,
             visible_text=visible_text,
-            clipped=item.get("source_path", "/content") in (truncations or {}).get(mid, ()),
         )
         if draft:
             valid[draft["draft_id"]] = draft

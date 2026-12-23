@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 
 from memos.project_memory.add_extraction import experience_notes, extract_episode
+from tests.project_memory.helpers import review_reply
 
 
 NOTE = "先跑 pytest -k pool 再改配置，池大小 8 才不超时"
@@ -43,6 +44,8 @@ class Writer:
     def write(self, scope, prompt, inputs):
         self.calls.append((scope, inputs))
         self.prompts.append(prompt)
+        if scope == "episode.review.experience":
+            return review_reply(inputs)
         if scope == "episode.summary":
             return {"episode_summary": self.output["episode_summary"]}
         kind = scope.rsplit(".", 1)[-1]

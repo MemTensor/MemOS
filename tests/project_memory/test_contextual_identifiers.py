@@ -10,6 +10,9 @@ from tests.project_memory.test_add_extraction import Writer, row
 
 def extract(messages, quote, content, kind="timeline"):
     item = {"kind": kind, "message_id": "result", "quote": quote, "content": content}
+    if kind == "experience":
+        # Keep the synthetic lesson eligible for review so this exercises identifier checks.
+        item["card"] = {"apply_steps": quote}
     writer = Writer({"episode_summary": "导出项目进展", "drafts": [item]})
     return extract_episode(writer, {"id": "ep"}, messages, entry_types=[kind])
 

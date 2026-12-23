@@ -12,6 +12,7 @@ from memos.project_dbs import sql
 
 from .add_index import _vectors
 from .add_layout import current_schema
+from .decision_evidence import decision_text
 from .entry_recall import _anchors, _query_text, _same_topic, _weighted_keys
 from .index import reciprocal_rank
 
@@ -47,7 +48,7 @@ def prepare_vectors(store: Any, space: str, rows: dict, embedder: Callable | Non
     if not fresh:
         return
     try:
-        vectors = _vectors(embedder, [row["content"] for row in fresh], store.dim)
+        vectors = _vectors(embedder, [decision_text(row) for row in fresh], store.dim)
     except Exception as exc:
         logger.warning("Decision recall embedding unavailable (%s)", type(exc).__name__)
         return

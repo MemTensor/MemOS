@@ -12,7 +12,7 @@ from memos.project_dbs.postgres_writer import stable_entry_id
 
 from .add_evidence import unwitnessed_tokens
 from .add_limits import LIMITS, count_units
-from .decision_evidence import supporting_quotes
+from .decision_evidence import decision_subject, supporting_quotes
 from .judge import ModelError
 from .types import time_key
 
@@ -98,6 +98,7 @@ def validate_partials(raw: Any, old: list[dict], new: list[dict], changes: dict)
             )
         seen.add(key)
         source = prior[key] if key in prior else pending[key]
+        subject = decision_subject(source)
         effective = time_key(source.get("effective_time") or source["chat_time"])
         contents = {source["content"].strip()}
         for target in targets:
@@ -143,6 +144,7 @@ def validate_partials(raw: Any, old: list[dict], new: list[dict], changes: dict)
                 raise ModelError("dec.status retained identifier lacks supporting evidence")
             contents.add(content.strip())
             result[ref] = {
+                **({"subject": subject} if subject else {}),
                 "old_id": key,
                 "replaced_by": targets,
                 "content": content.strip(),
@@ -253,6 +255,8 @@ def prepare_retained(
     for key, row in batch["retained"].items():
         old = row["old_id"]
         parent = parents[old]
+        if decision_subject(row) != decision_subject(parent):
+            raise ModelError("dec.status changed retained subject")
         links.setdefault(old, {"replaced_by": row["replaced_by"], "retained_ids": []})[
             "retained_ids"
         ].append(key)
@@ -281,6 +285,7 @@ def prepare_retained(
             name: extra[name]
             for name in (
                 "decision_mode",
+                "subject",
                 "episode_id",
                 "category",
                 "origin",

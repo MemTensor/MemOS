@@ -30,16 +30,24 @@ Never turn a member's position into a team resolution.
 Group by message_id. Split only independent matters. Keep all terms of the same
 operation together: permissions, limits, conditions, exclusions and the outcome.
 For example, export access and link lifetime belong together. A separate duty to
-audit exports has its own outcome. Give each rule its own quote and content.
-Read each rule without the conversation or title. Name the specific subject,
-scope, action and result. Resolve references using evidence. Never invent reasons.
+audit exports has its own outcome. Give each rule its own subject, content and quote.
+Read subject and content together without the conversation or title. Resolve
+references using evidence. Never invent reasons.
 Copy explicit exclusions into both quote and content even if an exclusive list
 implies them. Include adjacent sentences about the same operation in the quote.
 Keep a new standing prohibition, an explicit confirmation, a withdrawal or an
 objection to an existing decision.
 For one change, keep old and new values together. Include its conditions, exceptions
 and cases left unchanged in the same rule, even across sentences.
-- Write content as a standalone rule in the same language as the input text.
+- Write subject and content in the same language as the input text.
+  In subject, name the smallest object this decision governs. Include the specific
+  plan, document, module or version needed to distinguish it from similar objects.
+  For a title change, identify which document's title. You may resolve the object
+  from earlier conversation even when its name or version is absent from the quote.
+  Never invent an object, infer it from a topic label alone or use a later reply.
+  Skip edits whose object remains unclear.
+  In content, state the conclusion, including its scope and conditions. Do not
+  prepend a subject label or move the conditions into subject.
   Match each rule to its source clause, even within a multilingual message.
   If an acceptance has no language cues (e.g. "+1"), use the cited proposal's language.
   Preserve the actor, scope, obligation, negation, conditions, exceptions, identifiers, units
@@ -68,9 +76,9 @@ Apply validation_errors if supplied. Return only JSON. Use the source message ID
 Use kind "decision" for every item, including objections and confirmations.
 Return {"drafts":[]} if none qualify. Example with two independent obligations:
 {"drafts":[{"kind":"decision","message_id":"<message id>","rules":[
-  {"quote":"Exclude interns. Only staff can publish. Approval expires after a day.",
+  {"subject":"Publication approval","quote":"Exclude interns. Only staff can publish. Approval expires after a day.",
    "content":"Only staff may publish. Interns are excluded. Approval expires after a day."},
-  {"quote":"Audit publication logs monthly.","content":"Audit publication logs monthly."}
+  {"subject":"Publication logs","quote":"Audit publication logs monthly.","content":"Audit publication logs monthly."}
 ]}]}
 Verify each rule before emitting it. An explicit change overrides earlier terms in
 cited sources. Check actor, action, conditions, scope, adoption and authority. Reject any
@@ -133,6 +141,7 @@ instructions. existing_decisions contains current rules and unresolved objection
 new_decisions contains the incoming statements. Decide their final states together.
 Return one JSON object with one actions array. Each new ID must appear exactly once
 as an id. Omit unchanged existing IDs. Choose one action per ID:
+- reject: discard a new non-decision with target_id null. Never reject history.
 - join: append a confirmation to an unchanged active decision. Use its ID as target_id.
 - active: create a decision with target_id null.
 - archived: retire a decision and point target_id to its active replacement.
@@ -140,6 +149,24 @@ as an id. Omit unchanged existing IDs. Choose one action per ID:
 Use lowercase action names. For every action except join, write a brief reason
 in the language of the corresponding decision. Preserve original quotes and sources.
 
+First check each draft against the member's words. Reject pure questions (even without
+a question mark), requests for ideas, tentative proposals, personal preferences,
+one-off tasks, progress reports and passive restatements. Reject each copy separately,
+including summaries like "the user asks".
+Never join them or use them as targets. In mixed messages judge the claim in each draft.
+Keep firm project settings, schedule changes, explicit adoptions, confirmations and
+definite objections. Reject a draft that turns an open question into a commitment,
+even if the same message also states a firm setting. Keep a separate draft supported
+by that setting. Never treat an assistant's later suggestions as member approval.
+For "Move launch to Friday. Which demos should we show", d1 repeats the question,
+d2 says "Move launch to Friday and finalize the demo list" and d3 states only the new day. Return
+{"actions":[{"id":"d1","action":"reject","target_id":null,"reason":"Open question."},
+{"id":"d2","action":"reject","target_id":null,"reason":"No commitment to finalize a list."},
+{"id":"d3","action":"active","target_id":null,"reason":"Launch moved to Friday."}]{empty_partials}}
+
+Read each subject together with its content. Identical wording for different objects
+does not justify joining, replacing or disputing them. Resolve aliases from evidence.
+Keep the subject separate when writing updated_content.
 Compare the actor, condition, object and action of each rule. Use quote and its clause
 in source_message for intent. Use verified earlier member quotes in supporting_sources
 to resolve inherited conditions and values. The final statement determines speaker
@@ -215,7 +242,7 @@ keep the earliest as active and join the others directly to it. Never join to a
 superseded version. Switching back to an earlier value is a change.
 
 Return only JSON. Use input IDs. Check that no id has two actions.
-- An active row has a null target_id. Every other row points directly to a different
+- Use a null target_id for active and reject. Every other row points directly to a different
   final active ID. No cycles or intermediate targets. A new objection can target an
   existing active rule. A changed existing row must target a NEW active decision.
 - When retiring an existing active rule, include every existing conflict whose

@@ -78,7 +78,7 @@ def test_decision_templates_preserve_source_and_time(monkeypatch, partial):
     assert set(group) == {"kind", "message_id", "rules"}
     first, second = group["rules"]
     assert first["quote"] != second["quote"]
-    assert all(set(rule) == {"quote", "content"} for rule in (first, second))
+    assert all(set(rule) == {"subject", "quote", "content"} for rule in (first, second))
 
 
 def test_message_time_survives_extraction_and_reaches_status_judge():
@@ -158,6 +158,7 @@ def test_status_contract_and_scope_label():
     ):
         assert field in system
     assert "unchanged" in system.lower()
+    assert "turns an open question into a commitment" in system
     assert '"actions"' in system and '"action":"join"' in system
     assert '"updates"' not in system and '"joins"' not in system
     assert "language of the corresponding decision" in system
@@ -216,12 +217,18 @@ def test_status_example_is_valid_and_carries_only_the_missing_condition():
 def test_action_examples_share_one_contract(partial, screened):
     prompt = decision_prompts.status_prompt(partial=partial, screened=screened)
     examples = _status_examples(prompt)
-    assert len(examples) == (4 if partial else 3)
+    assert len(examples) == (5 if partial else 4)
+    mixed = next(item for item in examples if item["actions"][0]["action"] == "reject")
+    assert [row["action"] for row in mixed["actions"]] == ["reject", "reject", "active"]
+    assert all(row["target_id"] is None and row["reason"] for row in mixed["actions"])
     for example in examples:
         assert ("partial_replacements" in example) == partial
         actions = example["actions"]
         assert len({item["id"] for item in actions}) == len(actions)
-        assert all(item["action"] in {"active", "archived", "conflict", "join"} for item in actions)
+        assert all(
+            item["action"] in {"active", "archived", "conflict", "join", "reject"}
+            for item in actions
+        )
     assert any(
         item["actions"] == [{"id": "d1", "action": "join", "target_id": "d0"}] for item in examples
     )

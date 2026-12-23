@@ -41,7 +41,7 @@ from memos.project_dbs.postgres_writer import (
 
 from .add_evidence import message_witnesses, text_at
 from .add_identity import MessageIndex
-from .add_index import projection_key, topic_item_content
+from .add_index import embedding_text, projection_key, topic_item_content
 from .add_layout import (
     ENTRY_FIELDS,
     aware_time,
@@ -61,7 +61,13 @@ from .add_store import (
     read_space,
 )
 from .config import s4_settings
-from .decision_evidence import assistant_precedes, member_support
+from .decision_evidence import (
+    assistant_precedes,
+    clean_subject,
+    decision_subject,
+    decision_text,
+    member_support,
+)
 from .decision_status import apply_status
 from .entry_groups import fence_lanes
 from .types import time_key
@@ -351,7 +357,7 @@ def _write_topics(
                 eid for eid in update.delete_entry_ids if eid not in detached
             ]
         _stamp_entries(update.upsert_entries, edit.get("embedding_model_id"))
-        _retain_vectors(cursor, update)
+        _retain_vectors(cursor, update, edit.get("basis") or committed[update.topic_id])
         _repair_vectors(cursor, edit, update, committed[update.topic_id], failed)
     try:
         results = write_change_set(
@@ -452,11 +458,14 @@ def _stamp_entries(entries: list, model: str | None) -> None:
     for entry in entries:
         if not entry.embedding or not model:
             continue
-        text = (
-            experience_content(entry.extra.card)
-            if entry.entry_type == "experience"
-            else entry.content
-        )
+        if entry.entry_type == "experience":
+            text = experience_content(entry.extra.card)
+        elif entry.entry_type == "decision":
+            text = decision_text(
+                {"subject": getattr(entry.extra, "subject", None), "content": entry.content}
+            )
+        else:
+            text = entry.content
         key = projection_key(text, model, len(entry.embedding))
         entry.extra = entry.extra.model_copy(update={"_projection_key": key})
 
@@ -475,13 +484,13 @@ def _repair_vectors(cursor: Any, edit: dict, update: TopicUpdate, base: dict, fa
             eid = item["id"]
             if eid in skip or eid not in vectors:
                 continue
-            text = topic_item_content(kind, item)
+            text = embedding_text(kind, item)
             vector = vectors[eid]
             repairs.append(
                 {
                     "id": eid,
                     "version": item["row_version"],
-                    "content": text,
+                    "content": topic_item_content(kind, item),
                     "key": projection_key(text, model, len(vector_values(vector))),
                     "vector": vector,
                 }
@@ -506,7 +515,7 @@ def _entry_vector_model(cursor: Any, edit: dict, base: dict) -> str | None:
     return model
 
 
-def _retain_vectors(cursor: Any, update: TopicUpdate) -> None:
+def _retain_vectors(cursor: Any, update: TopicUpdate, basis: dict) -> None:
     """Whole-row upserts must keep a matching vector even in a mixed batch."""
     targets = {}
     for entry in update.upsert_entries:
@@ -523,9 +532,19 @@ def _retain_vectors(cursor: Any, update: TopicUpdate) -> None:
             )
     if not targets:
         return
+    # The version-fenced snapshot has the old subject. The SQL guard checks only content.
+    subjects = {
+        item["id"]: decision_subject(item)
+        for item in basis.get("decisions") or []
+        if item.get("id") in targets
+    }
     cursor.execute(sql.RETAINED_VECTORS, (update.topic_id, list(targets)))
     for row in cursor.fetchall():
         entry, content = targets[row["id"]]
+        if getattr(entry, "entry_type", None) == "decision" and (
+            clean_subject(getattr(entry.extra, "subject", None)) != subjects.get(row["id"])
+        ):
+            continue
         if row["content"] == content:
             entry.embedding = vector_values(row["vector"])
             if row["projection_key"] and hasattr(entry, "extra"):
@@ -769,13 +788,29 @@ def _finalize_episode(
         merged.update(changes.get("merged_draft_ids", []))
         if merged:
             receipt["merged_draft_ids"] = sorted(merged)
+    # A sibling entry may need a retry after this draft has already been judged.
+    rejected = dict(episode["result"].get("rejected_decisions", {}))
+    rejected.update(
+        (did, item["rejection_reason"])
+        for did, item in changes.get("draft_entries", {}).items()
+        if item.get("episode_id") == episode["id"] and "rejection_reason" in item
+    )
+    if rejected:
+        receipt["rejected_decisions"] = rejected
     persist: dict[str, Any] = {"receipt": receipt}
     if changes.get("lanes"):
         # Which entry types were committed and which are switched off (PROJECT_MEMORY_ENTRY_TYPES).
         persist["lanes"] = changes["lanes"]
     stage = changes["staging"]
     update = next((u for u in changes["staged_updates"] if u["episode_id"] == episode["id"]), {})
-    if stage and not linked:
+    if (
+        stage
+        and not linked
+        and rejected
+        and all(d["draft_id"] in rejected for d in episode["drafts"])
+    ):
+        receipt["outcome"] = "skipped"
+    elif stage and not linked:
         persist["staged"] = {
             "status": update.get("status", "active"),
             "reason": stage["reason"],
