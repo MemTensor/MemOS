@@ -186,6 +186,7 @@ def _kind(
         model_inputs = {**model_inputs, "language_samples": samples}
     drafts: list[dict] = []
     notes: list[dict] = []
+    rejected: list[dict] = []
     dropped = 0
     failed = False
     schema_error = False
@@ -226,12 +227,22 @@ def _kind(
             if isinstance(item, dict) and item.get("kind") in _KINDS and item["kind"] != kind
         )
         dropped = len(raw) - foreign - len(drafts)
+        if kind == experience.KIND:
+            # Keep terminal drops in the audit even if another draft needs repair.
+            admission = [n for n in notes if n["reason"].startswith("admission_")]
+            if admission:
+                rejected.extend(admission)
+                notes = [n for n in notes if not n["reason"].startswith("admission_")]
+                dropped -= len(admission)
+                if not dropped:
+                    break
         if drafts or (not failed and not raw):
             break
         failed = True
     # A draft of another kind was never this lane's candidate, so it is not a dropped draft
     # of this lane either: keep the reason out of the Episode's notes.
-    return drafts, [note for note in notes if note["reason"] != "kind_mismatch"], dropped
+    notes = [note for note in notes if note["reason"] != "kind_mismatch"]
+    return drafts, rejected + notes, dropped + len(rejected)
 
 
 def _kind_task(
@@ -321,6 +332,66 @@ def _validate_timelines(drafts: list[dict], notes: list[dict]) -> list[dict]:
             )
         else:
             kept.append(draft)
+    return kept
+
+
+def _experience_rejection(card: dict) -> str | None:
+    for field in ("task", "problem", "apply_steps"):
+        value = card.get(field)
+        if not isinstance(value, str) or not value.strip():
+            return f"invalid_{field}"
+    if card.get("status") == "candidate":
+        if "validation" not in card or card["validation"] is not None:
+            return "invalid_validation"
+        if card.get("signal") != "none":
+            return "invalid_signal"
+        return None
+    if card.get("status") != "verified":
+        return "invalid_status"
+    validation = card.get("validation")
+    if not isinstance(validation, str) or not validation.strip():
+        return "invalid_validation"
+    if card.get("signal") not in ("test", "build", "review", "user"):
+        return "invalid_signal"
+    if card.get("validation_witnessed") is not True:
+        return "validation_unwitnessed"
+    return None
+
+
+def _record_experience_drop(draft: dict, reason: str, notes: list[dict]) -> None:
+    notes.append(
+        {
+            "kind": draft["kind"],
+            "reason": reason,
+            "message_id": draft["source_refs"][0]["message_id"],
+            "quote": draft.get("quote"),
+            "content": draft.get("content"),
+        }
+    )
+
+
+def _prefer_verified_feedback(
+    drafts: list[dict], feedback_ids: dict[str, str], notes: list[dict]
+) -> list[dict]:
+    """Only a reviewed correction with the same method can supersede an earlier candidate."""
+    verified: dict[str, list[dict]] = {}
+    for draft in drafts:
+        if mid := feedback_ids.get(draft["draft_id"]):
+            verified.setdefault(mid, []).append(draft["card"])
+    if not verified:
+        return drafts
+    kept = []
+    fields = ("problem", "apply_conditions", "apply_steps")
+    for draft in drafts:
+        if draft["kind"] == experience.KIND and draft["card"]["status"] == "candidate":
+            mid = draft["source_refs"][0]["message_id"]
+            if any(
+                all(card.get(key) == draft["card"].get(key) for key in fields)
+                for card in verified.get(mid, ())
+            ):
+                _record_experience_drop(draft, "feedback_verified", notes)
+                continue
+        kept.append(draft)
     return kept
 
 
@@ -473,7 +544,11 @@ def extract_episode(
                 kinds,
                 LIMITS,
                 extraction_prompt(kinds),
-                experience_review.prompt(experience_lang) if experience.KIND in enabled else None,
+                *(
+                    [experience_review.prompt(experience_lang)]
+                    if experience.KIND in enabled
+                    else []
+                ),
                 models,
                 [[row["id"] for row in window] for window in windows],
                 [
@@ -512,6 +587,17 @@ def extract_episode(
         "truncations": experience_cuts,
     }
 
+    # Experience evidence must follow the same Turn order as the writer, including late uploads.
+    bindings = {
+        name: dict(saved.get(f"experience_{name}") or {})
+        for name in ("success_ids", "reply_ids", "feedback_ids")
+    }
+    if experience.KIND in enabled:
+        ordered_ids = [row["id"] for window in windows for row in window]
+        experience_positions = {mid: i for i, mid in enumerate(ordered_ids)}
+        messages_by_id = {str(m["message_id"]): m for m in messages}
+        ordered_messages = [messages_by_id[mid] for mid in ordered_ids]
+
     def state() -> dict[str, Any]:
         return {
             "version": version,
@@ -533,6 +619,7 @@ def extract_episode(
             "draft_notes": jsonable(notes),
             "input_truncations": list(truncations),
             "experience_truncations": experience_cuts.copy(),
+            **{f"experience_{name}": ids.copy() for name, ids in bindings.items()},
             "dropped_drafts": dropped,
         }
 
@@ -634,16 +721,26 @@ def extract_episode(
                 jobs.append((task.key, task.kind, inputs, lane))
 
             futures: dict[Any, str] = {}
+            window_bindings: dict[str, dict[str, str]] = {name: {} for name in bindings}
             for key, kind, inputs, evidence in jobs:
                 if key in finished:
                     continue
                 if kind == experience.KIND:
+                    evidence = {
+                        **evidence,
+                        "messages": ordered_messages,
+                        "previous_messages": [],
+                        "judge": getattr(hub, "judge", None),
+                        "experience_positions": experience_positions,
+                        "window_ids": {row["id"] for row in window},
+                        **window_bindings,
+                    }
                     experience_window, cuts = _experience_window(
                         window, originals, experience_extra_budget
                     )
+                    evidence["experience_window"] = experience_window
                     experience_cuts.update(cuts)
                     inputs = {**inputs, "episode": experience_window}
-                    evidence = {**evidence, "experience_window": experience_window}
                 futures[
                     pool.submit(
                         contextvars.copy_context().run,
@@ -688,6 +785,9 @@ def extract_episode(
                     )
                     continue
                 kind_drafts, kind_notes, kind_dropped = outcome
+                if key == experience.KIND:
+                    for name, ids in window_bindings.items():
+                        bindings[name].update(ids)
                 window_drafts.extend(kind_drafts)
                 window_notes.extend(kind_notes)
                 window_dropped += kind_dropped
@@ -771,17 +871,40 @@ def extract_episode(
             dropped,
             dropped + len(drafts),
         )
-    _witness_validations(drafts, messages, truncated=experience_cuts)
-    distinct = _distinct_progress(drafts, notes)
-    if any(d["kind"] == experience.KIND for d in distinct):
-        distinct = experience_review.review_drafts(
+    _witness_validations(
+        [
+            d
+            for d in drafts
+            if d["kind"] == experience.KIND and d["card"].get("status") == "verified"
+        ],
+        messages,
+        getattr(hub, "judge", None),
+        success_ids=bindings["success_ids"],
+        truncated=experience_cuts,
+    )
+    eligible = []
+    for draft in drafts:
+        if draft["kind"] == "experience" and (reason := _experience_rejection(draft["card"])):
+            _record_experience_drop(draft, reason, notes)
+            dropped += 1
+            continue
+        eligible.append(draft)
+    drafts = eligible
+    if any(d["kind"] == experience.KIND for d in eligible):
+        drafts = experience_review.review_drafts(
             hub,
-            distinct,
-            _input_rows(messages, anchors, agent_notes),
+            eligible,
+            _input_rows(ordered_messages, anchors, agent_notes),
             notes,
             input_budget,
             experience_lang,
+            success_ids=bindings["success_ids"],
+            reply_ids=bindings["reply_ids"],
+            sources=ordered_messages,
         )
+        drafts = _prefer_verified_feedback(drafts, bindings["feedback_ids"], notes)
+        dropped += len(eligible) - len(drafts)
+    distinct = _distinct_progress(drafts, notes)
     dropped += len(drafts) - len(distinct)
     drafts = distinct
     result.update(
