@@ -1,4 +1,4 @@
-"""Only normalized, validated model decisions survive a claim. Inputs are hashed."""
+"""Cache validated results by input digest. Keep retry feedback separate from results."""
 
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ from memos.project_dbs.exceptions import LeaseLostError
 
 from .add_store import json_value
 from .entry_budget import remaining
+from .judge import ModelError
 
 
 if TYPE_CHECKING:
@@ -57,7 +58,8 @@ def checkpoints(saved: dict, persist: Callable) -> Iterator[None]:
         _current.reset(token)
 
 
-def memo(scope: str, inputs: Any, compute: Callable) -> Any:
+def memo(scope: str, inputs: Any, compute: Callable, *, retry: dict | None = None) -> Any:
+    """Sequential windows can opt into one pending correction for the failed window."""
     context = _current.get()
     if not context:
         return compute()
@@ -66,15 +68,32 @@ def memo(scope: str, inputs: Any, compute: Callable) -> Any:
     if scope == "dec.status" and versions:
         versions = {r["id"]: versions.get(r["id"]) for r in inputs[0] + inputs[1]}
     key = digest([1, scope, inputs, versions])
+    retry_key = f"{scope}.retry"
     remaining()
     with lock:
         if key in records:
             return deepcopy(records[key])
-    result = compute()
-    with lock:
-        remaining()
-        persist({key: result})
-        records[key] = deepcopy(result)
+        prior = records.get(retry_key) if retry is not None else None
+        if retry is not None and prior and prior["key"] == key:
+            retry.update(deepcopy(prior["state"]))
+
+    def save(delta: dict) -> None:
+        with lock:
+            remaining()
+            persist(delta)
+            records.update(deepcopy(delta))
+
+    try:
+        result = compute()
+    except ModelError:
+        if retry or prior:
+            save({retry_key: {"key": key, "state": retry} if retry else None})
+        raise
+    # Clear a pending correction in the same write as the validated result.
+    delta = {key: result}
+    if prior:
+        delta[retry_key] = None
+    save(delta)
     return result
 
 

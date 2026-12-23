@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 from .add_algorithm import _terms
+from .decision_evidence import decision_text
 
 
 def entry_text(draft: dict) -> str:
     """Use the scope of a lesson, even when its short content only describes the fix."""
+    if draft.get("kind") == "decision":
+        return decision_text(draft)
     content = draft.get("content") or ""
     if draft.get("kind") != "experience":
         return content

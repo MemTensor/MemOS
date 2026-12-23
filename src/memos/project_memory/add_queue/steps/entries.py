@@ -309,6 +309,9 @@ class EntryStep(AddStep):
             cur, job.episode_id, result.data["changeset"], key=commit_key(job)
         )
         job.topic_ids = list(receipt["topic_ids"])
+        if receipt.get("outcome") == "skipped" and receipt.get("rejected_decisions"):
+            # Mirror the discarded drafts in the queue's completion event.
+            job.drafts = []
         failures = receipt.get("entries_failed") or []
         pending = receipt.get("pending_overviews", [])
         if not failures and not pending:

@@ -310,6 +310,8 @@ def prepare_merge(
             _model_failure(out, assignments, "decision")
             batch = None
         if batch:
+            out["draft_entries"].update(batch.pop("rejected", {}))
+        if batch and batch["rows"]:
             out["decision_batch"] = batch
             destinations = {**batch.get("joined_replays", {}), **batch.get("joins", {})}
             for key, row in batch["rows"].items():
