@@ -606,3 +606,33 @@ def test_incoming_progress_precedes_historical_timeline_on_both_attempts():
         assert "episode_summaries" in inputs["briefing"]
     assert "historical reference" in writer.prompts[0]
     assert "episode_summaries" in retry["validation_error"]
+
+
+def test_wordy_progress_gets_one_soft_retry_without_losing_the_active_plan():
+    plan = "\n\n后续计划：小齐周一跟进审批。"
+    brief = _status("灰度完成，生产待审批。")
+    for progress in [
+        "已完成联调。灰度已通过。生产等待审批。",
+        "已修改路由，已联调，已灰度，生产等待审批。",
+        "Updated routes, built, tested, and staged. Production awaits approval.",
+    ]:
+        original = _status(progress) + plan
+        initial = {"summary": "改进导出", "description": original}
+        for answer, expected in [
+            ({"summary": "改进导出", "description": brief + plan}, brief + plan),
+            ({"summary": "改进导出", "description": brief}, original),
+            (ModelError("offline"), original),
+        ]:
+            writer = Writer(initial, answer)
+            out, warning = _meta(writer, limits=LengthSettings())
+            first, retry = writer.inputs
+            assert first["episode_summaries"] == retry["episode_summaries"]
+            assert "one outcome" in retry["validation_error"]
+            assert out["topic_description"] == expected and warning is None
+
+
+def test_short_sentences_and_formatted_numbers_do_not_trigger_a_style_retry():
+    progress = "Export v1.2 handles 1,000,000,000 rows. Production is paused."
+    writer = Writer({"summary": "Improve exports", "description": _status(progress)})
+    _meta(writer, episodes=_episodes(progress), limits=LengthSettings())
+    assert len(writer.inputs) == 1

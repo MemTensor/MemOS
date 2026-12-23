@@ -817,6 +817,18 @@ def _metadata_output(material: dict) -> str:
 _DESCRIPTION_TARGET = 800
 
 
+def _wordy_status(description: str) -> bool:
+    """A soft editing cue for the approach and progress, never a reason to discard a draft."""
+    for paragraph in (_description_parts(description) or [])[:2]:
+        # Count semicolon-separated clauses as sentences. Ignore decimals and digit grouping.
+        sentences = re.split(r"[。！？!?；;]+|\.(?=\s|$)", paragraph)
+        if sum(bool(sentence.strip()) for sentence in sentences) > 2:
+            return True
+        if any(len(re.findall(r"，|,(?!\d)", sentence)) >= 3 for sentence in sentences):
+            return True
+    return False
+
+
 def _retry_inputs(
     material: dict,
     room: dict[str, int],
@@ -831,6 +843,12 @@ def _retry_inputs(
     if previous is not None:
         lengths = {key: count_units(previous[key]) for key in room}
         compress_description |= lengths["description"] > room["description"]
+        if _wordy_status(previous["description"]):
+            compress_description = True
+            feedback.append(
+                "The description has too many sentences or linked clauses. Shorten it. "
+                "Give one outcome and at most one blocker. Drop intermediate results."
+            )
         inputs["previous_output"] = previous
         inputs["previous_length"] = lengths
         feedback.extend(
@@ -874,7 +892,7 @@ def topic_metadata(
     """Summary and description of `topic` once `episodes` are attached, before their drafts
     are merged; returns them with a METADATA_* warning when a fallback was used.
 
-    A valid but oversized answer gets one compression attempt. Invalid output
+    A valid but oversized or wordy answer gets one compression attempt. Invalid output
     gets corrective feedback. Never use the entry list as a fallback overview.
     For multi-Topic Episodes, collect scores from the first usable reply. Missing scores
     never trigger a retry and the compression pass cannot change a scored assignment.
@@ -933,8 +951,11 @@ def topic_metadata(
             if count_units(usable["summary"]) <= room["summary"]:
                 candidate["summary"] = usable["summary"]
             old, new = usable["description"], candidate["description"]
-            if count_units(old) <= room["description"] and (
-                len(old) <= _DESCRIPTION_TARGET
+            if len(parts) < len(_description_parts(old) or []):
+                # A shorter rewrite must not silently drop the active plan.
+                candidate["description"] = old
+            elif count_units(old) <= room["description"] and (
+                (len(old) <= _DESCRIPTION_TARGET and not _wordy_status(old))
                 or len(new) >= len(old)
                 or count_units(new) > room["description"]
             ):
