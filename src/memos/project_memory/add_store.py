@@ -375,7 +375,12 @@ class PostgresAddStore:
             return load_space_topics(cursor, space_id, topic_ids)
 
     def read_candidates(self, episodes: list[dict], rank: Callable) -> dict[str, list[dict]]:
-        """Rank from lightweight signals and load the union of winners in the same snapshot.
+        return self.read_candidate_snapshot(episodes, rank)[0]
+
+    def read_candidate_snapshot(
+        self, episodes: list[dict], rank: Callable
+    ) -> tuple[dict[str, list[dict]], set[str]]:
+        """Return ranked candidates and all visible titles from the same Space snapshot.
 
         The ranker is purely local. Both indexed recall and model calls run outside
         this transaction.
@@ -383,7 +388,7 @@ class PostgresAddStore:
         from .add_algorithm import RecallIndex
 
         if not episodes:
-            return {}
+            return {}, set()
         space = episodes[0]["space_id"]
         if any(ep["space_id"] != space for ep in episodes):
             raise ValueError("A recall batch must belong to one Space")
@@ -395,15 +400,16 @@ class PostgresAddStore:
                 topic["anchor_keys"] = anchor_keys(topic.get("anchors") or [])
                 topic["recent_progress"] = list(reversed(topic.pop("latest") or []))
             index = RecallIndex(space, topics)
+            titles = {t["topic_name"] for t in index.by_id.values()}
             selected = {ep["id"]: rank(ep, index) for ep in episodes}
             ids = sorted({row["id"] for rows in selected.values() for row in rows})
             if not ids:
-                return selected
+                return selected, titles
             full = {t["id"]: t for t in load_space_topics(cur, space, ids)}
         return {
             eid: [{**full[row["id"]], "recall": row["recall"]} for row in rows]
             for eid, rows in selected.items()
-        }
+        }, titles
 
     # ---------- Default Topic ----------
     def staged_space_ids(self) -> list[str]:

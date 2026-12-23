@@ -106,6 +106,16 @@ def _staging_hub(*, cluster=True, formation_error=False):
                     ],
                 }
             ids = [ep["id"] for ep in inputs["episodes"]]
+            if inputs["phase"] == "match":
+                return {
+                    "clusters": [
+                        {
+                            "episode_ids": ids,
+                            "topic_id": inputs["existing_topics"][0]["id"],
+                            "same_deliverable": True,
+                        }
+                    ]
+                }
             return {
                 "clusters": [
                     {
@@ -322,6 +332,8 @@ def test_flush_bounds_staged_reads_and_leaves_concurrent_completions_for_next_sn
     result = runtime.flush("test")
     assert list(map(len, reads)) == [1, 1]
     assert set(result["formation"]["moved"]) == ready
+    (created,) = result["formation"]["created_topic_ids"]
+    assert set(result["formation"]["moved"].values()) == {created}
     assert result["staged_remaining"] == 1
     assert runtime.flush("test")["staged_remaining"] == 0
 
@@ -616,6 +628,60 @@ def test_concurrent_formation_planning_is_skipped(store, project_db):
     with planning:
         assert runtime.flush("test")["formation"]["reason"] == "FORMATION_RUNNING"
     assert runtime.flush("test")["formation"]["ran"] is True
+
+
+def test_formation_serializes_different_planning_owners_across_runtimes(
+    store, project_db, monkeypatch
+):
+    from memos.project_memory.add_store import PostgresAddStore
+
+    hub = _staging_hub()
+    first = _settled_runtime(store, project_db, hub)
+    peer_store = PostgresAddStore(
+        {"schema_name": store.schema_name, "embedding_dimension": 3}, pool=project_db.pool
+    )
+    peer = _runtime(peer_store, project_db, _staging_hub())
+    with store.transaction() as cur:
+        cur.execute(
+            "INSERT INTO spaces (id, space_name, project_id) VALUES ('other','O','project')"
+        )
+    # Background rotation and flush can select different first Episodes.
+    staged = store.read_staged("test")
+    monkeypatch.setattr(peer, "_formation_batches", lambda *a, **kw: iter([staged[::-1]]))
+    write = hub.write.side_effect
+    observed = []
+
+    def compete(scope, prompt, inputs):
+        if scope == "episode.formation":
+            assert inputs["episodes"][0]["id"] != staged[-1]["id"]
+            observed.append(peer.flush("test")["formation"])
+            observed.append(_runtime(peer_store, project_db, hub).form_space("other"))
+        return write(scope, prompt, inputs)
+
+    hub.write.side_effect = compete
+    result = first.flush("test")["formation"]
+    assert observed[0] == {"space_id": "test", "ran": False, "reason": "FORMATION_RUNNING"}
+    assert observed[1]["reason"] == "NO_STAGED"
+    assert result["ran"] and len(store.read_topics("test")) == 1
+    assert _runtime(peer_store, project_db, hub).form_space("test")["reason"] == "NO_STAGED"
+
+
+def test_formation_holds_space_between_pages_and_releases_after_error(
+    store, project_db, monkeypatch
+):
+    first = _settled_runtime(store, project_db, _staging_hub())
+    peer = _runtime(store, project_db, _staging_hub())
+    staged = store.read_staged("test")
+
+    def pages(*args, **kwargs):
+        yield staged[:1]
+        assert peer.form_space("test", force=True)["reason"] == "FORMATION_RUNNING"
+        raise ConnectionError("interrupted between pages")
+
+    monkeypatch.setattr(first, "_formation_batches", pages)
+    with pytest.raises(ConnectionError, match="between pages"):
+        first.flush("test")
+    assert peer.flush("test")["formation"]["ran"]
 
 
 def test_quiet_scan_resumes_attached_formation_without_regrouping(store, project_db, monkeypatch):
