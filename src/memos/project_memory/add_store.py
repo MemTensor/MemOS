@@ -40,6 +40,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import timedelta
+from threading import BoundedSemaphore
 from typing import TYPE_CHECKING, Any
 
 from memos.project_dbs import sql
@@ -51,6 +52,7 @@ from memos.project_memory.types import as_list
 
 from .add_evidence import anchor_keys
 from .add_layout import aware_time, load_space_topics
+from .entry_budget import remaining
 
 
 if TYPE_CHECKING:
@@ -109,14 +111,16 @@ def episode_view(row: dict[str, Any]) -> dict[str, Any]:
     anchors = kept.get("anchors") or []
     receipt = kept.get("receipt") or {}
     staged = kept.get("staged") or {}
-    if row["stage"] == AddStage.DONE and receipt.get("merged_draft_ids"):
+    rejected = receipt.get("rejected_decisions", {})
+    if row["stage"] == AddStage.DONE and (receipt.get("merged_draft_ids") or rejected):
         # Formation still sees the evidence, but a cross-Topic update already landed in S4.
-        done = set(receipt["merged_draft_ids"])
+        done = set(receipt.get("merged_draft_ids", ()))
         row = {
             **row,
             "drafts": [
                 {**draft, "committed": True} if draft["draft_id"] in done else draft
                 for draft in row["drafts"]
+                if draft["draft_id"] not in rejected
             ],
         }
     if row["stage"] == AddStage.EPISODE_OPEN:
@@ -274,6 +278,9 @@ class PostgresAddStore:
         self._search_path = sql.search_path(self.schema_name)
         self._cursor_factory = RealDictCursor
         self.pool = pool
+        # psycopg2 raises instead of waiting at maxconn. Leave a slot for a
+        # reader or lease renewal when all S4 results become ready together.
+        self._entry_slots = BoundedSemaphore(max(1, pool.maxconn - 1))
         with self.transaction() as cursor:
             # Same lock as memos.project_dbs, so the two installers never race.
             cursor.execute(sql.LOCK_INIT, (INIT_LOCK_KEY,))
@@ -311,17 +318,33 @@ class PostgresAddStore:
             )
 
     @contextmanager
+    def _entry_slot(self) -> Iterator[None]:
+        from .entry_checkpoint import active
+
+        if not active():
+            yield
+            return
+        if not self._entry_slots.acquire(timeout=remaining()):
+            raise TimeoutError("S4 deadline waiting for a database connection")
+        try:
+            remaining()
+            yield
+        finally:
+            self._entry_slots.release()
+
+    @contextmanager
     def transaction(self, *, readonly: bool = False) -> Iterator[Any]:
         """Yield a dictionary cursor and commit all writes as one unit."""
-        connection = self.pool.getconn()
-        try:
-            with connection, connection.cursor(cursor_factory=self._cursor_factory) as cursor:
-                if readonly:
-                    cursor.execute(sql.READ_ONLY)
-                cursor.execute(self._search_path)
-                yield cursor
-        finally:
-            self.pool.putconn(connection)
+        with self._entry_slot():
+            connection = self.pool.getconn()
+            try:
+                with connection, connection.cursor(cursor_factory=self._cursor_factory) as cursor:
+                    if readonly:
+                        cursor.execute(sql.READ_ONLY)
+                    cursor.execute(self._search_path)
+                    yield cursor
+            finally:
+                self.pool.putconn(connection)
 
     # ---------- spaces ----------
     def read_space(self, space_id: str) -> dict[str, Any] | None:
@@ -354,7 +377,12 @@ class PostgresAddStore:
             return load_space_topics(cursor, space_id, topic_ids)
 
     def read_candidates(self, episodes: list[dict], rank: Callable) -> dict[str, list[dict]]:
-        """Rank from lightweight signals and load the union of winners in the same snapshot.
+        return self.read_candidate_snapshot(episodes, rank)[0]
+
+    def read_candidate_snapshot(
+        self, episodes: list[dict], rank: Callable
+    ) -> tuple[dict[str, list[dict]], set[str]]:
+        """Return ranked candidates and all visible titles from the same Space snapshot.
 
         The ranker is purely local. Both indexed recall and model calls run outside
         this transaction.
@@ -362,7 +390,7 @@ class PostgresAddStore:
         from .add_algorithm import RecallIndex
 
         if not episodes:
-            return {}
+            return {}, set()
         space = episodes[0]["space_id"]
         if any(ep["space_id"] != space for ep in episodes):
             raise ValueError("A recall batch must belong to one Space")
@@ -374,15 +402,16 @@ class PostgresAddStore:
                 topic["anchor_keys"] = anchor_keys(topic.get("anchors") or [])
                 topic["recent_progress"] = list(reversed(topic.pop("latest") or []))
             index = RecallIndex(space, topics)
+            titles = {t["topic_name"] for t in index.by_id.values()}
             selected = {ep["id"]: rank(ep, index) for ep in episodes}
             ids = sorted({row["id"] for rows in selected.values() for row in rows})
             if not ids:
-                return selected
+                return selected, titles
             full = {t["id"]: t for t in load_space_topics(cur, space, ids)}
         return {
             eid: [{**full[row["id"]], "recall": row["recall"]} for row in rows]
             for eid, rows in selected.items()
-        }
+        }, titles
 
     # ---------- Default Topic ----------
     def staged_space_ids(self) -> list[str]:

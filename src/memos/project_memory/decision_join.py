@@ -130,16 +130,16 @@ def apply_joins(
     cur: Any, space: str, joins: dict, pending: dict, active: set, changes: dict
 ) -> set[str]:
     """Under the Space lock, combine each root once using only verified incoming drafts."""
-    from .add_merge import VersionConflictError
+    from .add_merge import StaleSnapshot
 
     grouped = defaultdict(list)
     for key, target in joins.items():
         if key not in pending or key in changes or target in joins:
-            raise VersionConflictError("dec.status invalid joined draft")
+            raise StaleSnapshot("dec.status invalid joined draft")
         grouped[target].append(pending.pop(key))
     existing = grouped.keys() - pending.keys()
     if existing - active or existing.intersection(changes):
-        raise VersionConflictError("dec.status join target no longer active")
+        raise StaleSnapshot("dec.status join target no longer active")
     parents = {}
     if existing:
         cur.execute(sql.RETAINED_DECISION_PARENTS, (space, sorted(existing)))
@@ -148,7 +148,7 @@ def apply_joins(
     for target, confirmations in grouped.items():
         if target in pending:
             if changes[target]["status"] != EntryStatus.ACTIVE:
-                raise VersionConflictError("dec.status joined an inactive draft")
+                raise StaleSnapshot("dec.status joined an inactive draft")
             root = pending[target]
             combined = _combine(root, confirmations)
             combined["extra"] = {**root["extra"], **combined["extra"]}
@@ -167,5 +167,5 @@ def apply_joins(
             ),
         )
         if cur.rowcount != 1:
-            raise VersionConflictError("dec.status lost join target")
+            raise StaleSnapshot("dec.status lost join target")
     return affected

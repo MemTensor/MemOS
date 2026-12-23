@@ -6,7 +6,7 @@ from unittest.mock import Mock
 import pytest
 
 from memos.project_memory.add_index import index_changeset
-from memos.project_memory.add_merge import VersionConflictError
+from memos.project_memory.add_merge import StaleSnapshot
 from memos.project_memory.decision_retained import materialize_retained, validate_partials
 from memos.project_memory.decision_status import _statement, apply_status, judge_batch
 from memos.project_memory.judge import ModelError
@@ -531,7 +531,7 @@ def test_commit_rejects_changed_plan(field):
         batch["rows"]["D2"]["extra"]["sources"][0][field] = "altered"
     else:
         row[field] = "tampered"
-    with pytest.raises(VersionConflictError):
+    with pytest.raises(StaleSnapshot):
         apply_status(cur, "space", batch, {"T2": "topic2"}, scoped)
     assert not any("INSERT INTO" in c.args[0] for c in cur.execute.call_args_list)
 

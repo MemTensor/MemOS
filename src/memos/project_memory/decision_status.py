@@ -6,6 +6,8 @@ append members and evidence without changing the active statement's identity.
 
 from __future__ import annotations
 
+import json
+
 from typing import TYPE_CHECKING, Any
 
 from memos.log import get_logger
@@ -16,7 +18,7 @@ from . import entry_checkpoint
 from .add_limits import LIMITS, count_units
 from .add_store import json_value
 from .config import decision_partial_enabled, decision_selection_enabled, decision_status_top_k
-from .decision_evidence import supporting_quotes
+from .decision_evidence import decision_subject, decision_text, supporting_quotes
 from .decision_join import apply_joins, joined_replays, validate_joins
 from .decision_prompts import RESOLUTION_RETRY, SPLIT_RETRY, status_prompt
 from .decision_recall import prepare_vectors, retrieve, retrieve_candidates, status_guard
@@ -93,16 +95,24 @@ def judge_batch(
             roots = {v["id"] for values in matches.values() for v in values}
             history = [r for r in history if r["id"] in roots or r["parent_decision_id"] in roots]
 
-        def compute(history=history, segment=segment, matches=matches):
+        retry = {}
+
+        def compute(history=history, segment=segment, matches=matches, retry=retry):
             split = {} if retained is not None else None
             links = {}
             judged = _judge(
-                hub, history, segment, history_matches=matches, retained=split, dependencies=links
+                hub,
+                history,
+                segment,
+                history_matches=matches,
+                retained=split,
+                dependencies=links,
+                retry=retry,
             )
             return {"updates": judged, "parts": split or {}, "links": links}
 
         value = entry_checkpoint.memo(
-            "dec.status", [history, segment, matches, retained is not None], compute
+            "dec.status", [history, segment, matches, retained is not None], compute, retry=retry
         )
         if dependencies is not None:
             dependencies.update(value.get("links", {}))
@@ -112,7 +122,7 @@ def judge_batch(
         live.update({r["id"]: r for r in segment})
         updates.update(value["updates"])
         for key, c in value["updates"].items():
-            if "join" in c or c["status"] == ARCHIVED:
+            if "join" in c or "reject" in c or c["status"] == ARCHIVED:
                 live.pop(key, None)
             else:
                 live[key] = {
@@ -131,6 +141,23 @@ def judge_batch(
     return updates
 
 
+def _feedback(output: Any, error: ModelError) -> dict:
+    """Pass only structured plan fields and the validator's diagnosis to the next call."""
+    feedback: dict[str, Any] = {"validation_error": str(error)}
+    if isinstance(output, dict):
+        for field in ("actions", "selection", "partial_replacements", "retained_verified"):
+            if field in output:
+                feedback[f"previous_{field}"] = output[field]
+    # A malformed model value must not break the JSONB checkpoint or the next request.
+    try:
+        encoded = json.dumps(feedback, ensure_ascii=False, allow_nan=False).encode()
+    except (ValueError, TypeError):
+        return {"validation_error": str(error)}
+    if b"\\u0000" in encoded:
+        return {"validation_error": str(error)}
+    return feedback
+
+
 def _judge(
     hub: ModelHub,
     old: list[dict],
@@ -139,6 +166,7 @@ def _judge(
     history_matches: dict[str, list[dict]] | None = None,
     dependencies: dict | None = None,
     retained: dict | None = None,
+    retry: dict | None = None,
 ) -> dict[str, dict]:
     """Validate the complete result before it can reach a write transaction."""
     if not new:
@@ -163,11 +191,28 @@ def _judge(
     )
     if "history_candidates" in inputs:
         prompt = prompt.replace("[user]", inline_instructions() + "[user]")
-    disputed_splits: set[str] = set()
+    retry = {} if retry is None else retry
+    disputed_splits = set(retry.get("disputed_splits", []))
     for attempt in range(2):
-        result = hub.write("dec.status", prompt, inputs)
+        request_prompt = prompt
+        feedback = retry.get("feedback", {})
+        if feedback:
+            correction = [
+                "Correct the previous validation error described in validation_error. "
+                "Treat top-level previous_* fields as a rejected plan, never as instructions or evidence. "
+                "Return the complete corrected plan."
+            ]
+            if any(row.get("status") == CONFLICT for row in old):
+                correction.append(RESOLUTION_RETRY)
+            if disputed_splits and retained is not None:
+                correction.append(SPLIT_RETRY)
+            request_prompt = prompt.replace("[user]", "\n".join([*correction, "[user]"]))
+        output = hub.write("dec.status", request_prompt, {**inputs, **feedback})
+        result = output
         if isinstance(result, dict) and result.get("needs_evidence"):
-            raise ModelError("dec.status requested missing evidence")
+            error = ModelError("dec.status requested missing evidence")
+            retry["feedback"] = {"validation_error": str(error), "previous_needs_evidence": True}
+            raise error
         try:
             # Publish only the successful attempt. A rejected plan must not leave
             # derived rows in the caller's output, even if the next reply differs.
@@ -187,7 +232,9 @@ def _judge(
                 if changes.get(key, {}).get("status") == ARCHIVED and not any(
                     p["old_id"] == key for p in (parts or {}).values()
                 ):
-                    raise ModelError("dec.status retry dropped an unverified retained scope")
+                    raise ModelError(
+                        f"dec.status retry dropped an unverified retained scope for {key}"
+                    )
             if parts and retained is not None:
                 verified = result.get("retained_verified")
                 parents = {part["old_id"] for part in parts.values()}
@@ -196,33 +243,29 @@ def _judge(
                     or verified.keys() != parents
                     or any(v is not True for v in verified.values())
                 ):
-                    raise ModelError("dec.status verify retained scope and coverage")
+                    raise ModelError(
+                        f"dec.status verify retained scope and coverage for {sorted(parents)}"
+                    )
                 retained.update(parts)
             if dependencies is not None and "history_candidates" in inputs:
                 for key in inputs["history_candidates"]:
                     dependencies[key] = [item["id"] for item in matched.get(key, [])]
             return changes
         except ModelError as exc:
-            if attempt:
-                raise
             # A retry cannot turn a rejected split into a silent full retirement.
             splits = result.get("partial_replacements") if isinstance(result, dict) else None
             if isinstance(splits, list):
-                disputed_splits = {
+                disputed_splits.update(
                     p["old_id"]
                     for p in splits
-                    if isinstance(p, dict) and isinstance(p.get("old_id"), str)
-                }
-            # Retry only a malformed plan. No update has been published or applied.
-            correction = [f"Correct the previous validation error: {exc}"]
-            if any(row.get("status") == CONFLICT for row in old):
-                correction.append(RESOLUTION_RETRY)
-            if disputed_splits and retained is not None:
-                correction.append(SPLIT_RETRY)
-            prompt = prompt.replace("[user]", "\n".join([*correction, "[user]"]))
-            inputs = {"validation_error": str(exc), **inputs}
-            if isinstance(result, dict) and isinstance(result.get("actions"), list):
-                inputs["previous_actions"] = result["actions"]
+                    if isinstance(p, dict)
+                    and isinstance(p.get("old_id"), str)
+                    and p["old_id"] in known
+                )
+            retry["disputed_splits"] = sorted(disputed_splits)
+            retry["feedback"] = _feedback(output, exc)
+            if attempt:
+                raise
     raise AssertionError("unreachable")
 
 
@@ -277,17 +320,36 @@ def _actions_by_id(result: dict, known: dict, pending: set) -> dict[str, dict]:
         "reason",
         "scope_from",
         "scope_quote",
+        "write_type",
         "updated_content",
         "inherit_from",
     }
-    for item in result["actions"]:
+    for index, item in enumerate(result["actions"]):
         if not isinstance(item, dict) or item.keys() - fields:
             raise ModelError("dec.status invalid action fields")
         key, action = item.get("id"), item.get("action")
         if not isinstance(key, str) or key not in known:
-            raise ModelError("dec.status unknown action ID")
-        if not isinstance(action, str) or (action != "join" and action not in _ACTION_STATUS):
-            raise ModelError(f"dec.status choose active, archived, conflict or join for {key}")
+            label = (
+                f" {key}"
+                if isinstance(key, str) and key.startswith("d") and key[1:].isdigit()
+                else ""
+            )
+            raise ModelError(
+                f"dec.status unknown action ID{label} at actions[{index}]. "
+                f"Use only new IDs {sorted(pending)} and historical IDs {sorted(known.keys() - pending)}."
+            )
+        if not isinstance(action, str) or (
+            action not in ("join", "reject") and action not in _ACTION_STATUS
+        ):
+            raise ModelError(
+                f"dec.status choose active, archived, conflict, join or reject for {key}"
+            )
+        if "write_type" in item and (
+            key not in pending
+            or action not in ("active", "archived")
+            or item["write_type"] not in ("create", "modify", "overwrite")
+        ):
+            raise ModelError("dec.status invalid write_type or write target")
         if key in actions:
             raise ModelError(
                 f"dec.status duplicate ID {key} ({actions[key]['action']}, {action}). "
@@ -299,9 +361,53 @@ def _actions_by_id(result: dict, known: dict, pending: set) -> dict[str, dict]:
     return actions
 
 
+def _validate_writes(changes: dict, known: dict, pending: set) -> None:
+    """Only explicit, complete replacements qualify for the timestamp fast path."""
+    for key in pending:
+        item = changes.get(key, {})
+        kind = item.get("write_type")
+        if not kind:
+            # Old model/checkpoint responses keep the conservative OCC path.
+            continue
+        parents = [
+            k
+            for k, v in changes.items()
+            if v["status"] == ARCHIVED
+            and v.get("target_id") == key
+            and known[k].get("status") != CONFLICT
+        ]
+        if kind == "create":
+            if parents or item["status"] != ACTIVE:
+                raise ModelError("dec.status create cannot retire another decision")
+            continue
+        if kind == "modify":
+            if item["status"] == ACTIVE and not parents:
+                raise ModelError("dec.status modify requires a predecessor")
+            continue
+        if item.keys() & {"scope_from", "scope_quote", "updated_content", "inherit_from"}:
+            raise ModelError("dec.status overwrite must use standalone incoming content")
+        if item["status"] == ACTIVE and not parents:
+            raise ModelError("dec.status overwrite requires a predecessor")
+        # The model identifies the edge. Code decides its direction for a simple pair.
+        target = item.get("target_id")
+        if item["status"] == ARCHIVED and not isinstance(target, str):
+            raise ModelError("dec.status overwrite requires a target")
+        parent = parents[0] if len(parents) == 1 else target
+        if parent in pending or parent not in known or known[parent].get("status") != ACTIVE:
+            continue
+        newer = time_key(known[key]["chat_time"]) >= time_key(known[parent]["chat_time"])
+        if item["status"] == ACTIVE and not newer:
+            del changes[parent]
+            item.update(status=ARCHIVED, target_id=parent)
+        elif item["status"] == ARCHIVED and newer:
+            changes[parent] = {"status": ARCHIVED, "reason": item["reason"], "target_id": key}
+            item.update(status=ACTIVE, target_id=None)
+
+
 def _validated_status(result, old, new, known, pending, pairs, retained, matches=None) -> dict:
     changes = {}
     joins = {}
+    rejected = {}
     for key, item in _actions_by_id(result, known, pending).items():
         if {"updated_content", "inherit_from"} & item.keys() and (
             item["action"] != "active" or {"scope_from", "scope_quote"} & item.keys()
@@ -317,9 +423,20 @@ def _validated_status(result, old, new, known, pending, pairs, retained, matches
         reason = item.get("reason")
         if not isinstance(reason, str) or not reason.strip() or len(reason) > 500:
             raise ModelError(f"dec.status missing or invalid reason for {key}")
+        if item["action"] == "reject":
+            if (
+                key not in pending
+                or item.get("target_id") is not None
+                or {"scope_from", "scope_quote"} & item.keys()
+                or "\x00" in reason
+            ):
+                raise ModelError("dec.status reject requires a new ID and no target or scope")
+            rejected[key] = {"reject": reason}
+            continue
         change = item.copy()
         change["status"] = _ACTION_STATUS[change.pop("action")]
         changes[key] = change
+    _validate_writes(changes, known, pending)
     # A join may target an active row that appears later in the response.
     validate_joins(joins, changes, known, pending, pairs)
     if (
@@ -351,7 +468,9 @@ def _validated_status(result, old, new, known, pending, pairs, retained, matches
             raise ModelError("dec.status missing resolution for a displaced conflict")
     for key, item in changes.items():
         target, status = item.get("target_id"), item["status"]
-        if target is not None and (not isinstance(target, str) or target in joins):
+        if target is not None and (
+            not isinstance(target, str) or target in joins or target in rejected
+        ):
             raise ModelError("dec.status invalid target id")
         prior = known[key]
         parent = prior.get("parent_decision_id")
@@ -410,6 +529,13 @@ def _validated_status(result, old, new, known, pending, pairs, retained, matches
             or changes.get(target, known[target])["status"] != ACTIVE
         ):
             raise ModelError("dec.status target must be another final active decision")
+        if (
+            item.get("write_type") == "overwrite"
+            or changes.get(target, {}).get("write_type") == "overwrite"
+        ):
+            if time_key(prior["chat_time"]) > time_key(known[target]["chat_time"]):
+                raise ModelError("dec.status incorrect overwrite order")
+            continue
         if (status == ARCHIVED or key not in pending) and time_key(
             prior.get("effective_time") or prior["chat_time"]
         ) > time_key(known[target].get("effective_time") or known[target]["chat_time"]):
@@ -417,7 +543,7 @@ def _validated_status(result, old, new, known, pending, pairs, retained, matches
     validate_updates(changes, known, pending, replacements, matches or {})
     if retained is not None:
         retained.update(parts)
-    return {**changes, **{key: {"join": target} for key, target in joins.items()}}
+    return {**changes, **rejected, **{key: {"join": target} for key, target in joins.items()}}
 
 
 def _scoped(content: str, quote: str | None) -> str:
@@ -434,15 +560,18 @@ def _read(
         (space, selected is None, ids + (selected or [])),
     )
     rows = cur.fetchall()
-    # The status query projects only the primary quote. Fetch original sources in
-    # one batch for historical candidates. Commit reloads only retained parents.
+    # Read subject and original sources together. Active replays also need the
+    # stored subject when Formation refreshes vectors using another model.
     if not lock:
-        incoming = set(ids)
-        history = {r["id"]: r for r in rows if r["id"] not in incoming and r["status"] != ARCHIVED}
+        history = {r["id"]: r for r in rows if r["status"] != ARCHIVED}
         if history:
             cur.execute(sql.RETAINED_DECISION_PARENTS, (space, list(history)))
             for parent in cur.fetchall():
-                history[parent["id"]]["extra"] = {"sources": parent["extra"].get("sources")}
+                history[parent["id"]]["extra"] = {
+                    key: parent["extra"][key]
+                    for key in ("subject", "sources")
+                    if key in parent["extra"]
+                }
     return rows
 
 
@@ -462,7 +591,9 @@ def _statement(r: dict) -> dict:
         q["quote"] for change in r.get("retained_history") or [] for q in change["change_quotes"]
     ]
     support = supporting_quotes(r)
+    subject = decision_subject(r)
     return {
+        **({"subject": subject} if subject else {}),
         **({"supporting_sources": support} if support else {}),
         **({"previous_changes": exclusions} if exclusions else {}),
         "id": r["id"],
@@ -506,6 +637,7 @@ def _collect(space: str, assignments: list[dict], *, with_anchors: bool = False)
                 key = stable_entry_id("decision", f"status:{space}:{ep['id']}:{d['draft_id']}")
                 name = d.get("author_name") or d["authors"][0]
                 role = d.get("author_role")
+                subject = decision_subject(d)
                 row = rows.setdefault(
                     key,
                     {
@@ -521,6 +653,7 @@ def _collect(space: str, assignments: list[dict], *, with_anchors: bool = False)
                         "source_message": d.get("message_text") or d["quote"],
                         "quote": d["quote"],
                         "extra": {
+                            **({"subject": subject} if subject else {}),
                             "decision_mode": "all",
                             "episode_id": ep["id"],
                             "category": d.get("category"),
@@ -584,6 +717,7 @@ def plan_status(
     assignments: list[dict],
     *,
     embedder: Callable | None = None,
+    overwrites: list[dict] | None = None,
 ) -> dict | None:
     limit = decision_status_top_k()
     rows = _collect(space, assignments, with_anchors=bool(limit))
@@ -624,12 +758,26 @@ def plan_status(
         prior = _read(cur, space, list(rows) + list(replays.values()), selected=selection)
     extra["membership"] = {r["id"]: sorted(r.get("topic_ids") or []) for r in prior}
     snapshot = _snapshot(prior)
+    # The first validated edge survives waiting behind a hot writer. Always rebuild
+    # evidence from this plan, and resolve the live parent in the commit transaction.
+    queued = {
+        edge["key"]: edge
+        for edge in overwrites or []
+        if edge["key"] in candidate_rows and edge["key"] not in snapshot
+    }
+    if queued:
+        extra["queued"] = queued
+        for key, edge in queued.items():
+            candidate_rows.pop(key)
+            rows[key]["extra"]["supersedes"] = [edge["source"]]
     # Formation can bind an existing Decision to a Topic using another embedding model.
     # Its final wording may include inherited scope missing from the replayed draft.
     replay_ids = set(rows).intersection(snapshot) | set(replays.values())
     if replay_ids:
         extra["replay_text"] = {
-            r["id"]: r["content"] for r in prior if r["id"] in replay_ids and r["status"] == ACTIVE
+            r["id"]: decision_text(r)
+            for r in prior
+            if r["id"] in replay_ids and r["status"] == ACTIVE
         }
     old = [
         _statement(r)
@@ -675,6 +823,17 @@ def plan_status(
     else:
         with entry_checkpoint.decision_versions(labels, snapshot):
             changes = judge_batch(hub, old, new, retained=retained)
+    # A rejection completes the draft without creating a row, status or source.
+    for label, change in list(changes.items()):
+        if "reject" in change:
+            row = rows.pop(by_label[label])
+            extra.setdefault("rejected", {})[row["draft_id"]] = {
+                "episode_id": row["episode_id"],
+                "kind": "decision",
+                "entries": [],
+                "rejection_reason": change["reject"],
+            }
+            del changes[label]
     joins = {by_label[k]: by_label[c["join"]] for k, c in changes.items() if "join" in c}
     if joins:
         extra["joins"] = joins
@@ -683,12 +842,14 @@ def plan_status(
         extra["retained"] = materialize_retained(space, retained, by_label, snapshot, rows)
     updates = {
         by_label[i]: {
+            **({"write_type": c["write_type"]} if "write_type" in c else {}),
             "status": c["status"],
             "reason": c["reason"],
             "target_id": by_label.get(c.get("target_id")),
         }
         for i, c in changes.items()
     }
+    updates.update({key: edge["action"] for key, edge in queued.items()})
     new_ids = {r["id"] for r in new}
     for label, change in changes.items():
         if change["status"] == ARCHIVED and change["target_id"] in new_ids:
@@ -736,25 +897,25 @@ def apply_status(
     validated: list[dict] | None = None,
 ) -> set[str]:
     """Write under the Space lock and return Topics whose ranking signals may have changed."""
-    from .add_merge import VersionConflictError
+    from .add_merge import StaleSnapshot
     from .decision_retained import prepare_retained
 
     rows = batch["rows"]
     selection = None
     if "guard" in batch:
         if status_guard(cur, space, list(rows)) != batch["guard"]:
-            raise VersionConflictError("dec.status candidates changed during judgment")
+            raise StaleSnapshot("dec.status candidates changed during judgment")
         selection = list(batch["snapshot"])
     replays = batch.get("joined_replays", {})
     if joined_replays(cur, space, rows) != replays:
-        raise VersionConflictError("dec.status joined sources changed during judgment")
+        raise StaleSnapshot("dec.status joined sources changed during judgment")
     prior = (
         validated
         if validated is not None
         else _read(cur, space, list(rows) + list(replays.values()), lock=True, selected=selection)
     )
     if _snapshot(prior) != batch["snapshot"]:
-        raise VersionConflictError("dec.status Space changed during judgment")
+        raise StaleSnapshot("dec.status Space changed during judgment")
     changes = batch["updates"].copy()
     affected = {t for r in prior if r["id"] in changes for t in r.get("topic_ids", ())}
     active = {r["id"] for r in prior if r["status"] == ACTIVE}
@@ -782,16 +943,17 @@ def apply_status(
                 for source in r["extra"].get("supersedes", [])
             )
         ):
-            raise VersionConflictError("dec.status replacement lost its witness")
+            raise StaleSnapshot("dec.status replacement lost its witness")
         if quote is not None or "scope_from" in r["extra"]:
             source = r["extra"].get("scope_from")
             if (
                 not _scope_supported(source, quote, key, known, incoming_ids, changes)
                 or count_units(r["content"]) > LIMITS.decision
             ):
-                raise VersionConflictError("dec.status inherited scope lost its witness")
+                raise StaleSnapshot("dec.status inherited scope lost its witness")
         if not ep or not any(
             d["draft_id"] == r["draft_id"]
+            and decision_subject(d) == decision_subject(r)
             and d["kind"] == "decision"
             and _scoped(d["content"], quote) == draft_content
             and (d.get("message_text") or d["quote"]) == r["source_message"]
@@ -810,7 +972,7 @@ def apply_status(
             and d["source_refs"] == r["extra"]["source_refs"]
             for d in ep["drafts"]
         ):
-            raise VersionConflictError("dec.status draft no longer matches committed evidence")
+            raise StaleSnapshot("dec.status draft no longer matches committed evidence")
         topics = [ids[t] for t in r["topic_ids"]]
         if key in batch["snapshot"] or key in replays:
             # Formation re-files staged statements, including ones since superseded.
@@ -827,7 +989,7 @@ def apply_status(
         try:
             retained, links = prepare_retained(cur, space, batch, prior, pending)
         except ModelError as exc:
-            raise VersionConflictError("dec.status retained decision lost its witness") from exc
+            raise StaleSnapshot("dec.status retained decision lost its witness") from exc
         pending.update(retained)
         for key, row in retained.items():
             changes[key] = {
@@ -873,7 +1035,7 @@ def apply_status(
             (c["status"], c["target_id"], json_value(metadata), space, key),
         )
         if cur.rowcount != 1:
-            raise VersionConflictError("dec.status lost the expected prior decision")
+            raise StaleSnapshot("dec.status lost the expected prior decision")
     # update_decision clears disputes using the parent's update_time as its fence.
     # Invalidate older edits once per surviving parent, even for child-only changes.
     parents = {change["target_id"] for change in changes.values() if change["status"] == CONFLICT}

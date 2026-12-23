@@ -31,6 +31,8 @@ from .types import (
     EXP_CANDIDATE,
     EXP_CONFIRM,
     EXP_FAILED,
+    EXP_REFUTE,
+    EXP_UPDATE,
     EXP_VERIFIED,
     MERGE_CARD_FIELDS,
     ROLE_MEMBER,
@@ -128,6 +130,13 @@ _SAME_PRACTICE = """`candidates` 里 id 为 `{cid}` 的经验卡，和 `new` 是
 本阶段仅负责过滤明确无关的经验，不判断具体更新动作。"""
 
 
+_MERGE_KEEP = (
+    "`new` 和 `existing` 是否在解决同一个具体问题，且"
+    " `proposal` 保留了双方仍成立的条件、关键步骤、验收标准和证据？"
+    "若只因症状相似而合并、丢失有效边界、引入无依据的做法或扩大验证范围，答 no。符合要求答 yes。"
+)
+
+
 def _card_view(card: ExperienceCard) -> dict:
     """A card as the judge reads it: the stored fields, long text shortened."""
     return {
@@ -154,6 +163,21 @@ def _relevant_cards(
     }
     rejected = rejected_keys(judge, "exp.relevant", state, questions)
     return [candidate for candidate in candidates if f"same:{candidate.id}" not in rejected]
+
+
+def _merge_gate(
+    hub: ModelHub, card: ExperienceCard, target: ExperienceCard | None, merged: dict | None
+) -> bool:
+    """Whether the merged card may replace the existing one. Only an explicit no blocks it."""
+    judge = getattr(hub, "judge", None)
+    if judge is None or target is None:
+        return True
+    state = {
+        "new": _card_view(card),
+        "existing": _card_view(target),
+        "proposal": merged if merged is not None else _card_view(target),
+    }
+    return "keep" not in rejected_keys(judge, "exp.gate", state, {"keep": noul(_MERGE_KEEP)})
 
 
 _BATCH_SIZE = 10
@@ -285,7 +309,7 @@ def _prepare_experience(
         raw.pop("validation", None)
         signal = "none"
     status = payload.get("status")
-    if status not in (EXP_VERIFIED, EXP_FAILED) or signal == "none":
+    if status != EXP_VERIFIED or signal == "none":
         status = EXP_CANDIDATE
     card = ExperienceCard(
         id=stable_entry_id("experience", draft["draft_id"]),
@@ -335,6 +359,10 @@ def _prepare_experience(
         if action == EXP_ADD and target is not None:
             # A blocked edit is not a claim that the target is wrong.
             blocked = guard_reason
+            separate = True
+            continue
+        if action in (EXP_UPDATE, EXP_REFUTE) and not _merge_gate(hub, card, target, merged):
+            warnings.append(f"GATE_REJECTED:{draft['draft_id']}")
             separate = True
             continue
         operations.append((action, target, merged, reply["reason"] or guard_reason))
@@ -428,6 +456,7 @@ def prepare_experiences(
 ) -> dict[str, dict]:
     """One canonical row per entry, one write owner, and one ordered pass over drafts."""
     work = {}
+    written = {}
     scopes: dict[str, list[str]] = {}
     hits: dict[str, dict[str, None]] = {}
     for assignment in assignments:
@@ -437,6 +466,11 @@ def prepare_experiences(
                 if draft["kind"] != "experience" or draft.get("committed"):
                     continue
                 did = draft["draft_id"]
+                # Replayed or repaired drafts can bypass S2 review. Skip before a
+                # missing witness can downgrade a failed attempt to a candidate.
+                if (draft.get("card") or {}).get("status") == EXP_FAILED:
+                    written[did] = {"kind": "experience", "episode_id": ep["id"], "entries": []}
+                    continue
                 work[did] = (ep, draft)
                 scope = scopes.setdefault(did, [])
                 if tid not in scope:
@@ -445,7 +479,7 @@ def prepare_experiences(
                     dict.fromkeys(assignment.get("recall", {}).get(did, ()))
                 )
     if not work:
-        return {}
+        return written
     snapshots = {**topics, **recalled}
     rows, owners, positions = {}, {}, {}
     for tid, topic in snapshots.items():
@@ -457,7 +491,6 @@ def prepare_experiences(
             members = row["topic_ids"]
             if tid not in members:
                 members.append(tid)
-    written = {}
     changed = {}
     new_ids = []
     for ep, draft in sorted(
@@ -489,9 +522,9 @@ def prepare_experiences(
             if k in rows and not experience_retired(rows[k])
         ]
         if set(draft.get("required_entry_ids", ())) - {c.id for c in candidates}:
-            from .add_merge import VersionConflictError
+            from .add_merge import StaleSnapshot
 
-            raise VersionConflictError("Experience retry target is no longer active")
+            raise StaleSnapshot("Experience retry target is no longer active")
         updates = _prepare_experience(
             hub, ep, draft, scope, rows, candidates, [ep, *(snapshots[t] for t in scope)], warnings
         )

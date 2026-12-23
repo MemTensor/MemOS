@@ -6,6 +6,7 @@ import pytest
 
 from memos.project_memory import config
 from memos.project_memory.add_extraction import extract_episode, extraction_prompt
+from tests.project_memory.helpers import review_reply
 
 
 ALL = frozenset({"decision", "experience", "timeline"})
@@ -47,7 +48,7 @@ def test_entry_types_are_read_once_and_overridable(monkeypatch):
 # ---------- extraction ----------
 _DECISION_RULE = "Extract lasting project decisions"
 _TIMELINE_RULE = "Record only significant state changes"
-_EXPERIENCE_RULE = "从本窗口的 episode 中抽取值得长期保留的 experience 草稿"
+_EXPERIENCE_RULE = "从本窗口的 episode 中抽取有原文依据、可长期复用的 experience 草稿"
 _RULES = {"decision": _DECISION_RULE, "timeline": _TIMELINE_RULE, "experience": _EXPERIENCE_RULE}
 
 
@@ -88,6 +89,8 @@ class Writer:
     def write(self, scope, prompt, inputs):
         self.calls.append((scope, inputs))
         self.prompts.append(prompt)
+        if scope == "episode.review.experience":
+            return review_reply(inputs)
         if scope == "episode.summary":
             return {"episode_summary": self.output["episode_summary"]}
         kind = scope.rsplit(".", 1)[-1]
@@ -109,6 +112,7 @@ def _row(mid, role, content):
 _MESSAGES = [
     _row("ask", "user", "Keep the pool at 8 connections."),
     _row("reply", "assistant", "Set the pool to 8 connections after the timeout tests failed."),
+    _row("run", "tool", "Timeout tests passed."),
 ]
 _DRAFTS = {
     "decision": {
@@ -124,11 +128,19 @@ _DRAFTS = {
         "quote": "Set the pool to 8 connections",
     },
     "experience": {
+        "admission_basis": "type:feedback｜feedback_id:ask｜action_id:reply｜success_id:run｜reason:Timeout tests passed",
         "kind": "experience",
         "content": "Pool size 8 after the timeout tests failed.",
         "message_id": "reply",
         "quote": "after the timeout tests failed",
-        "card": {"task": "pool", "problem": "timeouts", "apply_steps": "use 8"},
+        "card": {
+            "task": "pool",
+            "problem": "timeouts",
+            "apply_steps": "use 8",
+            "validation": "Timeout tests passed.",
+            "signal": "test",
+            "status": "verified",
+        },
     },
 }
 
@@ -138,7 +150,10 @@ def test_drafts_of_a_disabled_type_are_dropped_with_a_note(disabled):
     writer = Writer({"episode_summary": "Pool at 8 connections.", "drafts": list(_DRAFTS.values())})
     enabled = ALL - {disabled}
     result = extract_episode(writer, {"id": "ep"}, _MESSAGES, entry_types=enabled)
-    assert len(writer.calls) == len(enabled) + 1  # one call per enabled type, plus summary
+    assert len(writer.calls) == len(enabled) + 1 + int("experience" in enabled)
+    assert any(scope == "episode.review.experience" for scope, _ in writer.calls) == (
+        "experience" in enabled
+    )
     assert all(_RULES[disabled] not in prompt for prompt in writer.prompts)
     assert sorted(d["kind"] for d in result["drafts"]) == sorted(enabled)
     assert all(n["reason"] != "kind_disabled" for n in result["draft_notes"])
@@ -277,7 +292,10 @@ class MetadataWriter:
 
     def write(self, scope, prompt, inputs=None):
         self.inputs.append(inputs)
-        return {"summary": "连接池", "description": "连接池大小"}
+        return {
+            "summary": "连接池",
+            "description": "当前做法：调整连接池。\n\n当前进展：连接池大小",
+        }
 
 
 @pytest.mark.parametrize("disabled", sorted(ALL))

@@ -6,7 +6,7 @@ import pytest
 
 from memos.project_memory import config, decision_status
 from memos.project_memory.add_index import index_changeset
-from memos.project_memory.add_merge import VersionConflictError, prepare_merge
+from memos.project_memory.add_merge import StaleSnapshot, prepare_merge
 from tests.project_memory import test_decision_status as db
 
 
@@ -110,7 +110,7 @@ def test_stale_top_k_cannot_commit_even_if_new_entry_not_in_snapshot(setup):
     changes, payload = capture(store, plan)
     assert payload["existing_decisions"] == []
     insert(store, space, "race", "Change retention to seven days")
-    with pytest.raises(VersionConflictError):
+    with pytest.raises(StaleSnapshot):
         db.commit(store, changes)
 
 

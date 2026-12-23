@@ -4,6 +4,7 @@ Follows the reviewed table spec (项目记忆算法部分表结构评审). JSONB
 keys kept as is); write and filter parameters are StrictModel (unknown keys rejected).
 """
 
+from collections.abc import Mapping
 from datetime import datetime
 from enum import Enum, IntEnum
 from typing import Annotated, Generic, Literal, TypeVar
@@ -15,6 +16,8 @@ from pydantic import (
     Field,
     model_validator,
 )
+
+from memos.configs.project_memory_limits import LIMITS, cut_at_sentence
 
 
 T = TypeVar("T")
@@ -67,7 +70,7 @@ class Entry(BaseModel):  # common columns of one project_entries row
     space_id: str | None = None  # same as topic_id
     entry_type: Literal["decision", "experience", "timeline"]
     status: EntryStatus = EntryStatus.ACTIVE  # filled on read; topics and search: ACTIVE only
-    content: str  # decision / timeline <= 100 chars; experience built from the card, <= 200
+    content: str  # for experiences, the indexed text built from the card
     chat_time: AwareDatetime  # when it happened (message chat_time), timezone required
     user_ids: list[str]  # related members (external ids)
     version: int = 1  # managed by storage; ignored on write
@@ -159,7 +162,35 @@ class Decision(Entry):  # the current conclusion row plus child rows assembled o
 
 
 # ---------- experience ----------
-class ExperienceCard(JsonPart):  # content = task, problem, apply_steps joined by U+FF5C on write
+def experience_text(card: Mapping[str, object]) -> str:
+    """Join the nonempty card fields in display order before any length limit."""
+    fields = ("task", "problem", "apply_conditions", "apply_steps")
+    parts = (str(card.get(key) or "") for key in fields)
+    return "｜".join(part for part in parts if part.strip())
+
+
+_LEGACY_CARD_FIELDS = {
+    "task_intent": "task",
+    "principle": "apply_steps",
+    "technical_context": "apply_conditions",
+    "failed_shape": "failed_attempt",
+}
+
+
+def normalize_experience_fields(card: dict) -> dict:
+    """Copy a stored or staged card, consuming aliases so only current names are written."""
+    fields = dict(card)
+    for old, current in _LEGACY_CARD_FIELDS.items():
+        if old in fields:
+            value = fields.pop(old)
+            if current not in fields or (
+                current in ("task", "apply_steps") and fields[current] is None
+            ):
+                fields[current] = value
+    return fields
+
+
+class ExperienceCard(JsonPart):
     task: str
     problem: str
     apply_steps: str
@@ -168,6 +199,18 @@ class ExperienceCard(JsonPart):  # content = task, problem, apply_steps joined b
     why: str | None = None
     validation: str | None = None  # how it was validated; must be found in the quotes
     anchors: list[str] = Field(default_factory=list)  # related files or modules
+
+    @model_validator(mode="before")
+    @classmethod
+    def _read_legacy_fields(cls, data: object) -> object:
+        if isinstance(data, dict) and not data.keys().isdisjoint(_LEGACY_CARD_FIELDS):
+            return normalize_experience_fields(data)
+        return data
+
+    def summary(self) -> str:
+        """Public summary shared by search, list and detail responses."""
+        text = experience_text(self.model_dump())
+        return cut_at_sentence(text, LIMITS.experience)[0]
 
 
 class ExperienceSource(EntrySource):  # one piece of evidence: add / confirm / update / refute

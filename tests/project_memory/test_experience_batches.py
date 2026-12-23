@@ -56,7 +56,7 @@ def plan_with(*ids):
 def test_revised_experience_prompt():
     prompt = experience.prompt({"experience_limit": "123"})
     assert "content 最多 123 字" in prompt
-    assert "同一问题的重试、纠正和复验合写一条" in prompt
+    assert "每个子问题单独核实准入，合并其重试、反馈和复验" in prompt
     assert prompt.count("## 输出\n") == 1 and "{inputs}" in prompt
 
 
@@ -130,7 +130,7 @@ def test_prefilter_questions_cover_improvements_and_counterexamples(monkeypatch)
 
 
 @pytest.mark.parametrize("setting", ["false", "0"])
-def test_disabled_prefilter_keeps_all_batches_without_judge(monkeypatch, setting):
+def test_disabled_prefilter_keeps_all_batches_and_update_gate(monkeypatch, setting):
     from unittest.mock import Mock
 
     monkeypatch.setenv("PROJECT_MEMORY_EXPERIENCE_PREFILTER", setting)
@@ -149,7 +149,8 @@ def test_disabled_prefilter_keeps_all_batches_without_judge(monkeypatch, setting
     ids = ["excluded", *map(str, range(10))]
     result = prepare_merge(hub, plan_with(*ids))
     assert sorted(hub.batches) == sorted([ids[:10], ids[10:]])
-    hub.judge.assert_not_called()
+    hub.judge.assert_called_once()
+    assert hub.judge.call_args.args[0] == "exp.gate"
     assert result["draft_entries"]["draft"]["entries"] == ["excluded"]
 
 
@@ -468,7 +469,53 @@ def test_weak_update_can_add_a_boundary_but_cannot_replace_verified_evidence():
     assert guard("update", failed, old, {**boundary, "why": "猜测"})[0] == "add"
 
 
-def test_refute_replaces_only_the_disproved_step_with_no_invented_solution():
+@pytest.mark.parametrize("witnessed", [True, False])
+def test_replayed_failure_only_draft_cannot_refute_a_verified_card(witnessed):
+    plan = _experience_plan("100 万条订单一次导出时内存耗尽")
+    assignment = plan["assignments"][0]
+    old = assignment["topic"]["experiences"][0]
+    old.update(exp_status="verified", signal="test")
+    old["card"]["validation"] = "一次导出通过"
+    draft = assignment["episodes"][0]["drafts"][0]
+    draft["card"].update(
+        status="failed_attempt",
+        signal="test",
+        validation=draft["quote"],
+        validation_witnessed=witnessed,
+    )
+    hub = Hub(lambda _: pytest.fail("failure-only draft reached merge"))
+    changes = prepare_merge(hub, plan)
+    assert not hub.seen
+    assert changes["draft_entries"][draft["draft_id"]]["entries"] == []
+    assert changes["topics"][0]["topic"]["experiences"] == [old]
+
+
+@pytest.mark.parametrize("status", ["candidate", "verified"])
+def test_mixed_drafts_keep_the_correction_with_failure_context(status):
+    plan = _experience_plan("分批导出通过" if status == "verified" else "建议分批导出")
+    assignment = plan["assignments"][0]
+    assignment["topic"]["experiences"] = []
+    drafts = assignment["episodes"][0]["drafts"]
+    draft = drafts[0]
+    drafts.insert(0, {**draft, "draft_id": "failed", "card": {"status": "failed_attempt"}})
+    draft["card"].update(
+        status=status,
+        apply_steps="1. 分批导出",
+        failed_attempt="一次导出超时",
+        signal="test" if status == "verified" else "none",
+        validation=draft["quote"] if status == "verified" else None,
+    )
+    changes = prepare_merge(Hub(lambda _: pytest.fail("no existing cards")), plan)
+    (saved,) = changes["topics"][0]["topic"]["experiences"]
+    assert saved["exp_status"] == status
+    assert changes["draft_entries"]["failed"]["entries"] == []
+    assert saved["card"]["failed_attempt"] == "一次导出超时"
+    assert (saved["signal"], saved["card"]["validation"]) == (
+        ("test", draft["quote"]) if status == "verified" else ("none", None)
+    )
+
+
+def test_refute_replaces_only_the_disproved_step_with_a_verified_solution():
     plan = _experience_plan("100 万条订单一次导出时内存耗尽")
     assignment = plan["assignments"][0]
     old = assignment["topic"]["experiences"][0]
@@ -481,18 +528,24 @@ def test_refute_replaces_only_the_disproved_step_with_no_invented_solution():
         "validation": "一次导出通过",
     }
     draft = assignment["episodes"][0]["drafts"][0]
+    result = "一次导出内存耗尽，分批导出 100 万条通过"
     revised = {
         **old["card"],
         "why": None,
         "failed_attempt": draft["quote"],
-        "apply_steps": "1. 检查订单数量\n2. 待验证：避免一次导出",
-        "validation": draft["quote"],
+        "apply_steps": "1. 检查订单数量\n2. 分批导出",
+        "validation": result,
     }
-    draft["card"] = {**revised, "status": "failed_attempt", "signal": "test"}
+    draft["card"] = {
+        **revised,
+        "status": "verified",
+        "signal": "test",
+        "validation_witnessed": True,
+    }
     proposal = {**action(old["id"], "refute"), "card": revised}
     changes = prepare_merge(Hub(lambda ids: [proposal]), plan)
     (saved,) = changes["topics"][0]["topic"]["experiences"]
-    assert saved["exp_status"] == "failed_attempt" and saved["signal"] == "test"
+    assert saved["exp_status"] == "verified" and saved["signal"] == "test"
     assert saved["sources"][-1]["action"] == "refute"
     assert saved["card"] == {**revised, "anchors": []}
     assert saved["history"][-1]["card"]["validation"] == "一次导出通过"
@@ -644,18 +697,22 @@ def test_quote_exception_is_per_target_in_mixed_batch(status):
     assert separate["exp_status"] == "candidate"
 
 
-@pytest.mark.parametrize("case", ["blank", "untraceable", "oversized"])
+@pytest.mark.parametrize("case", ["blank", "untraceable", "rejected", "oversized"])
 def test_candidate_correction_keeps_existing_protections(case):
     plan, correction = _entry_correction(" " if case == "blank" else "请改查 loader.py。")
     hub = Hub(lambda ids: [correction])
     if case == "untraceable":
         plan["assignments"][0]["episodes"][0]["drafts"][0]["source_refs"][0]["end"] = 0
+    if case == "rejected":
+        hub.judge = lambda scope, state, questions: {"keep": SimpleNamespace(value="no")}
     if case == "oversized":
         correction["card"]["apply_steps"] = "\n".join(f"{i}. check" for i in range(1, 10))
     result = prepare_merge(hub, plan)
     original, separate = result["topics"][0]["topic"]["experiences"]
     assert original["version"] == 1 and original["card"]["apply_steps"] == "1. 查看 settings.py"
     assert separate["exp_status"] == "candidate"
+    if case == "rejected":
+        assert "GATE_REJECTED:draft" in result["warnings"]
 
 
 def test_project_fact_supplement_keeps_existing_entry_point():

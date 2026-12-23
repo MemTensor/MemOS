@@ -22,7 +22,7 @@ from memos.project_memory.judge import (
     to_json_text,
 )
 from tests.project_memory import test_add_store
-from tests.project_memory.helpers import drain, extract_reply, status_reply
+from tests.project_memory.helpers import drain, extract_reply, review_reply, status_reply
 from tests.project_memory.test_add_topics import _add
 
 
@@ -48,14 +48,16 @@ EXPERIENCE_CARD = {
     "failed_attempt": None,
     "why": None,
     "apply_steps": "1. 查看连接数\n2. 调大上限",
-    "validation": None,
-    "signal": "none",
-    "status": "candidate",
+    "validation": "Pool tests passed after tuning the limit.",
+    "signal": "test",
+    "status": "verified",
 }
 
 
 def _reply(scope, inputs, *, with_experience=False, attach_topic=None):
     """每个 scope 的固定回复，取自 hub_for / _merge_hub。"""
+    if scope == "episode.review.experience":
+        return review_reply(inputs)
     if scope == "episode.summary" or scope.startswith("episode.extract."):
         message = inputs["episode"][0]
         drafts = [
@@ -67,8 +69,13 @@ def _reply(scope, inputs, *, with_experience=False, attach_topic=None):
             }
         ]
         if with_experience:
+            result = inputs["episode"][-1]["id"]
             drafts.append(
                 {
+                    "admission_basis": (
+                        f"type:feedback｜feedback_id:{message['id']}｜action_id:{result}｜"
+                        f"success_id:{result}｜reason:Pool tests passed"
+                    ),
                     "kind": "experience",
                     "message_id": message["id"],
                     "quote": message["content"],
@@ -112,7 +119,10 @@ def _reply(scope, inputs, *, with_experience=False, attach_topic=None):
             ]
         }
     if scope == "episode.metadata":
-        return {"summary": "Connection pool", "description": "Connection pool sizing"}
+        return {
+            "summary": "Connection pool",
+            "description": "当前做法：Use a shared pool.\n\n当前进展：Connection pool sizing",
+        }
     if scope == "dec.status":
         return status_reply(inputs)
     if scope == "exp.merge":
@@ -153,7 +163,7 @@ class RecordingHub:
         self.records.append(
             {"scope": scope, "prompt": None, "inputs": state, "questions": questions}
         )
-        keep = {"episode.boundary", "exp.relevant"}
+        keep = {"episode.boundary", "exp.relevant", "exp.gate"}
         return {q: Answer(q, "yes" if scope in keep else "no") for q in questions}
 
 
@@ -245,21 +255,40 @@ def test_e2e_assignment_and_experience_merge_prompt_injection(add_store, project
     )
     acceptance = AddAcceptance(add_store, db=project_db)
     steps = _steps(project_db, add_store, hub)
-    _add(acceptance, "t1", "Pool size is 8 connections.", conversation="a")
+    _add(
+        acceptance,
+        "t1",
+        "Pool size is 8 connections. The limit is too low. Tune it and retest.",
+        reply="I tuned the pool limit. Pool tests passed after tuning the limit.",
+        conversation="a",
+    )
     drain(project_db, steps)
-    _add(acceptance, "t2", "Keep the pool at 8 per worker.", conversation="b")
+    _add(
+        acceptance,
+        "t2",
+        "Keep the pool at 8 per worker. The limit is too low. Tune it and retest.",
+        reply="I tuned the pool limit. Pool tests passed after tuning the limit.",
+        conversation="b",
+    )
     drain(project_db, steps)
     from tests.project_memory.test_add_runtime import _runtime
 
     assert _runtime(add_store, project_db, hub, formation_count=2).form_space("s")["ran"]
     (topic["id"],) = [row["id"] for row in add_store.read_topics("s")]
-    _add(acceptance, "t3", "We raised the limit to 16.", conversation="c")
+    _add(
+        acceptance,
+        "t3",
+        "We raised the limit to 16. The limit is too low. Tune it and retest.",
+        reply="I tuned the pool limit. Pool tests passed after tuning the limit.",
+        conversation="c",
+    )
     drain(project_db, steps)
     _check(
         hub,
         [
             "episode.assign",
             "episode.extract.experience",
+            "episode.review.experience",
             "exp.merge",
             "dec.status",
         ],

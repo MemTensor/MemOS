@@ -53,35 +53,43 @@ LIMITS = LengthSettings(
 )
 
 
+def _status(progress, approach="退避重试。"):
+    return f"当前做法：{approach}\n\n当前进展：{progress}"
+
+
 def _meta(writer, topic=None, episodes=None, limits=LIMITS):
     return topic_metadata(writer, topic or _topic(), episodes or _episodes(), limits)
 
 
 def test_prompt_states_the_budget_that_grows_with_the_topic_and_the_drafts():
-    writer = Writer({"summary": "导出重试", "description": "导出失败重试 2 次。"})
+    writer = Writer({"summary": "导出重试", "description": _status("导出失败重试 2 次。")})
     metadata, warning = _meta(
         writer, episodes=_episodes(drafts=[("decision", "重试上限改为 5 次")])
     )
     assert "at most 10 units" in writer.prompts[0] and "at most 40 units" in writer.prompts[0]
-    assert metadata["topic_description"] == "导出失败重试 2 次。" and warning is None
+    assert metadata["topic_description"] == _status("导出失败重试 2 次。") and warning is None
 
 
 def test_an_overlong_answer_is_sent_back_to_be_compressed():
-    long = "导出功能已完成开发。联调时发现部分请求无法正常返回，目前仍在排查原因，暂停对外发布。"
+    long = _status(
+        "导出功能已完成开发。联调时发现部分请求无法正常返回，目前仍在排查原因，暂停对外发布。"
+    )
     writer = Writer(
         {"summary": "导出重试", "description": long},
-        {"summary": "导出重试", "description": "导出失败重试 2 次。"},
+        {"summary": "导出重试", "description": _status("导出失败重试 2 次。")},
     )
     metadata, warning = _meta(writer)
     assert writer.inputs[1]["previous_output"]["description"] == long
     assert writer.inputs[1]["previous_length"]["description"] == count_units(long)
-    assert metadata["topic_description"] == "导出失败重试 2 次。" and warning is None
+    assert metadata["topic_description"] == _status("导出失败重试 2 次。") and warning is None
 
 
 def test_a_still_overlong_answer_is_cut_at_a_sentence_with_a_warning():
     long = {
         "summary": "导出重试",
-        "description": "导出功能已完成开发。联调时发现部分请求无法正常返回，目前仍在排查原因，暂停对外发布。",
+        "description": _status(
+            "导出功能已完成开发。联调时发现部分请求无法正常返回，目前仍在排查原因，暂停对外发布。"
+        ),
     }
     metadata, warning = _meta(Writer(long, ModelError("down")))
     description = metadata["topic_description"]
@@ -90,16 +98,21 @@ def test_a_still_overlong_answer_is_cut_at_a_sentence_with_a_warning():
 
 
 def test_nothing_usable_falls_back_to_the_name_with_a_warning():
-    invented = {"summary": "导出重试", "description": "重试 99 次"}
+    invented = {"summary": "导出重试", "description": _status("重试 99 次")}
     metadata, warning = _meta(Writer(invented, invented))
     assert "99" not in metadata["topic_description"] and metadata["topic_summary"]
     assert warning == "METADATA_FALLBACK:topic-1"
 
 
-def test_future_wording_is_left_to_the_model_not_a_keyword_rule():
-    writer = Writer({"summary": "导出重试", "description": "下一步上线导出重试。"})
+def test_next_action_is_in_a_separate_plan_paragraph():
+    writer = Writer(
+        {
+            "summary": "导出重试",
+            "description": _status("灰度通过。") + "\n\n后续计划：上线导出重试。",
+        }
+    )
     metadata, _ = _meta(writer)
-    assert metadata["topic_description"] == "下一步上线导出重试。"
+    assert metadata["topic_description"] == _status("灰度通过。") + "\n\n后续计划：上线导出重试。"
 
 
 def _contested_topic():
@@ -124,7 +137,12 @@ def _contested_topic():
 
 def test_a_decision_is_stated_as_its_conclusion_only():
     """Single user: no undecided sides; legacy conflict rows are not facts for the overview."""
-    writer = Writer({"summary": "ledger 月报", "description": "月报金额从 amount 列读取。"})
+    writer = Writer(
+        {
+            "summary": "ledger 月报",
+            "description": _status("规则已确定。", "月报金额从 amount 列读取。"),
+        }
+    )
     _meta(writer, _contested_topic(), _episodes())
     facts = writer.inputs[0]["evidence"]["decisions"]
     assert facts[:2] == ["月报金额改为从 amount 列读取", "月报按 UTC 统计"]
@@ -133,7 +151,7 @@ def test_a_decision_is_stated_as_its_conclusion_only():
 
 
 def test_the_episode_summary_and_drafts_reach_the_prompt_separately():
-    writer = Writer({"summary": "导出重试", "description": "导出失败后按退避重试。"})
+    writer = Writer({"summary": "导出重试", "description": _status("已上线导出重试。")})
     _meta(
         writer,
         episodes=_episodes(drafts=[("timeline", "重试上限 5 次"), ("decision", "按 2 的幂退避")]),
@@ -148,11 +166,11 @@ def test_the_episode_summary_and_drafts_reach_the_prompt_separately():
 def test_attach_metadata_writes_into_the_plan_and_collects_warnings():
     topic = _topic()
     plan = {"assignments": [{"topic": topic, "episodes": _episodes()}], "warnings": []}
-    writer = Writer({"summary": "导出重试", "description": "导出失败后按退避重试。"})
+    writer = Writer({"summary": "导出重试", "description": _status("已上线导出重试。")})
     out = attach_metadata(writer, plan)
     assert out["assignments"][0]["metadata"] == {
         "topic_summary": "导出重试",
-        "topic_description": "导出失败后按退避重试。",
+        "topic_description": _status("已上线导出重试。"),
     }
     assert out["warnings"] == []
     writer = Writer(ModelError("down"), ModelError("down"))
@@ -165,7 +183,7 @@ def test_attach_metadata_writes_into_the_plan_and_collects_warnings():
 
 
 def test_metadata_prompt_separates_goal_and_status_without_assuming_record_order():
-    writer = Writer({"summary": "设置重试策略", "description": "本次要求撤销固定间隔。"})
+    writer = Writer({"summary": "设置重试策略", "description": _status("策略已确定。")})
     _meta(writer, episodes=_episodes("撤销固定间隔，改用退避"))
     (prompt,) = writer.prompts
     assert "goal that holds across versions" in prompt
@@ -183,9 +201,9 @@ def test_overview_orders_episodes_and_separates_history_from_status():
     ep = _episodes("联调完成。", [("decision", "尝试缓存")])[0]
     ep["last_chat_time"] = "2026-11-12"
     earlier = dict(ep, id="earlier", last_chat_time="2026-11-11", episode_summary="开始联调。")
-    writer = Writer({"summary": topic["topic_summary"], "description": "联调完成。"})
+    writer = Writer({"summary": topic["topic_summary"], "description": _status("联调完成。")})
     out, warning = _meta(writer, topic, [ep, earlier])
-    assert warning is None and out["topic_description"] == "联调完成。"
+    assert warning is None and out["topic_description"] == _status("联调完成。")
     assert out["topic_summary"] == topic["topic_summary"]
     (inputs,) = writer.inputs
     assert inputs["previous_description"] == "等待联调。"
@@ -198,14 +216,14 @@ def test_overview_orders_episodes_and_separates_history_from_status():
 def test_tiny_budget_prioritizes_latest_episode_over_details():
     topic = dict(_topic(), topic_description="早期进展" * 50)
     episodes = [{"episode_summary": "旧" * 100}, {"episode_summary": "已经暂停。"}]
-    writer = Writer({"summary": "优化导出", "description": "已经暂停。"})
+    writer = Writer({"summary": "优化导出", "description": _status("已经暂停。")})
     _meta(writer, topic, episodes, LengthSettings(metadata_input=8))
     assert "已经暂停。" in writer.inputs[0]["episode_summaries"]
 
 
 def test_failed_refresh_keeps_old_overview_without_appending_facts():
     old = {"topic_summary": "优化导出，减少中断", "topic_description": "等待联调。"}
-    broken = {"summary": "已完成联调", "description": "1. 增加重试\n2. 上线"}
+    broken = {"summary": "已完成联调", "description": _status("1. 增加重试\n2. 上线")}
     out, warning = _meta(Writer(broken, ModelError("offline")), dict(_topic(), **old))
     assert warning == "METADATA_FALLBACK:topic-1" and out == old
 
@@ -216,15 +234,15 @@ def test_new_topic_fallback_never_promotes_a_draft():
 
 
 def test_corrects_status_in_summary_and_list_in_description():
-    good = {"summary": "优化导出", "description": "发布计划已取消。"}
+    good = {"summary": "优化导出", "description": _status("发布暂停。")}
     for bad in [
         dict(good, summary="导出已上线"),
-        dict(good, description="决策：增加重试\n经验：使用退避"),
-        dict(good, description="1. 开始联调\n2. 联调结束"),
-        dict(good, description="优化导出"),
+        dict(good, description=_status("决策：增加重试\n经验：使用退避")),
+        dict(good, description=_status("1. 开始联调\n2. 联调结束")),
+        dict(good, description=_status("优化导出")),
     ]:
         writer = Writer(bad, good)
-        out, warning = _meta(writer, episodes=_episodes("发布计划已取消。"))
+        out, warning = _meta(writer, episodes=_episodes("发布暂停。"))
         assert (
             writer.inputs[1]["validation_error"].isascii() and writer.inputs[1]["validation_error"]
         )
@@ -238,20 +256,20 @@ def test_each_assigned_topic_gets_one_independent_overview():
         {"topic": dict(_topic(0), id="other", topic_name="导入"), "episodes": episodes},
     ]
     writer = Writer(
-        {"summary": "评估导出可行性", "description": "范围调整为仅评估。"},
-        {"summary": "开发导入", "description": "工作暂停。"},
+        {"summary": "评估导出可行性", "description": _status("范围调整为仅评估。", "未说明。")},
+        {"summary": "开发导入", "description": _status("工作暂停。", "未说明。")},
     )
     result = attach_metadata(writer, {"assignments": assignments})
     assert [x["name"] for x in writer.inputs] == ["导出重试", "导入"]
     first, second = result["assignments"]
     assert first["metadata"]["topic_summary"] == "评估导出可行性"
-    assert second["metadata"]["topic_description"] == "工作暂停。"
+    assert second["metadata"]["topic_description"] == _status("工作暂停。", "未说明。")
 
 
 def test_corrects_verbatim_goal_and_repeated_status_in_description():
-    good = {"summary": "优化导出，减少中断。", "description": "联调已完成。"}
+    good = {"summary": "优化导出，减少中断。", "description": _status("联调已完成。")}
     for bad in ["优化导出，减少中断。联调已完成。", "联调已完成。联调已完成。"]:
-        writer = Writer(dict(good, description=bad), good)
+        writer = Writer(dict(good, description=_status(bad)), good)
         result, _ = _meta(writer, episodes=_episodes("联调已完成。"))
         assert result["topic_description"] == good["description"]
 
@@ -261,17 +279,17 @@ def test_late_episode_is_marked_and_history_is_not_current_evidence():
     topic["decisions"][0]["history"] = [{"content": "废弃值 91"}]
     episodes = [dict(_episodes()[0], last_chat_time="2026-11-01")]
     writer = Writer(
-        {"summary": "改进导出", "description": "当前采用 91。"},
-        {"summary": "改进导出", "description": "已发布。"},
+        {"summary": "改进导出", "description": _status("当前采用 91。")},
+        {"summary": "改进导出", "description": _status("已发布。")},
     )
     out, _ = _meta(writer, topic, episodes)
-    assert out["topic_description"] == "已发布。"
+    assert out["topic_description"] == _status("已发布。")
     assert writer.inputs[0]["episode_summaries"][0].startswith("[earlier]")
 
 
 def test_only_refresh_stale_or_legacy_overviews_and_keep_the_old_plan_immutable():
-    same = {"summary": "开发导出", "description": "开发中。"}
-    writer = Writer(same, same, {"summary": "开发导出", "description": "已经暂停。"}, same)
+    same = {"summary": "开发导出", "description": _status("开发中。")}
+    writer = Writer(same, same, {"summary": "开发导出", "description": _status("已经暂停。")}, same)
     plan = attach_metadata(
         writer,
         {
@@ -286,20 +304,22 @@ def test_only_refresh_stale_or_legacy_overviews_and_keep_the_old_plan_immutable(
     refreshed = attach_metadata(writer, plan)
     assert len(writer.inputs) == 3
     assert writer.inputs[-1]["previous_description"] == "暂停开发。"
-    assert first["metadata"]["topic_description"] == "开发中。"
-    assert refreshed["assignments"][0]["metadata"]["topic_description"] == "已经暂停。"
+    assert first["metadata"]["topic_description"] == _status("开发中。")
+    assert refreshed["assignments"][0]["metadata"]["topic_description"] == _status("已经暂停。")
     del refreshed["assignments"][1]["metadata_basis"]
     attach_metadata(writer, refreshed)
     assert len(writer.inputs) == 4
 
 
 def test_review_is_not_approval_and_assessment_is_not_implementation():
-    writer = Writer({"summary": "评估离线翻译的可行性", "description": "评估报告已评审。"})
+    writer = Writer(
+        {"summary": "评估离线翻译的可行性", "description": _status("评估报告已评审。", "未说明。")}
+    )
     result, warning = _meta(
         writer, topic={"topic_name": "离线翻译"}, episodes=_episodes("只做可行性评估，报告已评审")
     )
     assert warning is None
-    assert result["topic_description"] == "评估报告已评审。"
+    assert result["topic_description"] == _status("评估报告已评审。", "未说明。")
     assert "Keep scope qualifiers" in writer.prompts[0]
     assert "“Reviewed” does not imply “approved”" in writer.prompts[0]
 
@@ -309,7 +329,7 @@ def test_metadata_follows_user_language_even_when_the_old_overview_uses_another(
     writer = Writer(
         {
             "summary": "Improve exports to avoid interruptions.",
-            "description": "Testing is complete.",
+            "description": _status("Testing is complete.", "Method unspecified."),
         }
     )
     episode = _episodes("Improve exports to avoid interruptions. Testing is complete.")
@@ -318,7 +338,7 @@ def test_metadata_follows_user_language_even_when_the_old_overview_uses_another(
     assert "Apply this to both summary and description" in writer.prompts[0]
     assert "If the language changes" in writer.prompts[0]
     assert result["topic_summary"] == "Improve exports to avoid interruptions."
-    assert result["topic_description"] == "Testing is complete."
+    assert result["topic_description"] == _status("Testing is complete.", "Method unspecified.")
 
 
 def test_filter_other_deliverables_before_summarizing_or_reusing_prior_status():
@@ -328,7 +348,183 @@ def test_filter_other_deliverables_before_summarizing_or_reusing_prior_status():
         topic_summary="迁移历史账户。",
         topic_description="迁移已回滚。支付网关已上线。",
     )
-    writer = Writer({"summary": "迁移历史账户。", "description": "仍运行旧系统。"})
+    writer = Writer(
+        {"summary": "迁移历史账户。", "description": _status("仍运行旧系统。", "未说明。")}
+    )
     _meta(writer, topic, _episodes("账户迁移仍运行旧系统。支付网关改造已发布。"))
     assert "Filter by deliverable first" in writer.prompts[0]
     assert "Remove unrelated work from the old overview" in writer.prompts[0]
+
+
+def test_description_prompt_requires_a_standalone_snapshot_and_optional_final_plan():
+    writer = Writer({"summary": "改进导出", "description": _status("联调已完成。")})
+    _meta(writer)
+    (prompt,) = writer.prompts
+    assert (
+        prompt.index("Current approach")
+        < prompt.index("Current progress")
+        < prompt.index("Next steps")
+    )
+    assert "plan_prefix" in prompt and "even in other languages" in prompt
+    assert "first two paragraphs are mandatory" in prompt
+    assert writer.inputs[0]["approach_prefix"] == "当前做法："
+    assert writer.inputs[0]["progress_prefix"] == "当前进展："
+    assert writer.inputs[0]["plan_prefix"] == "后续计划："
+    assert "owner and timing" in prompt and "omit the entire paragraph" in prompt
+    assert "one or two sentences" in prompt and "most important" in prompt
+    assert "Start with it, in a short paragraph" not in prompt
+
+
+def test_description_allows_current_values_and_preserves_the_plan_separator():
+    status = _status("灰度已完成。", "导出采用 /api/export，阈值为 2。")
+    plan = "小林周一跟进权限。"
+    writer = Writer({"summary": "改进导出", "description": status + "后续计划: " + plan})
+    result, warning = _meta(writer, episodes=_episodes(status + plan), limits=LengthSettings())
+    assert result["topic_description"] == status + "\n\n后续计划：" + plan
+    assert warning is None and len(writer.inputs) == 1
+
+
+def test_invalid_plan_or_invented_parameter_gets_corrective_feedback():
+    good = {"summary": "改进导出", "description": _status("灰度已完成。")}
+    for bad in [
+        "后续计划：等审批。",
+        "灰度已完成。\n\n后续计划：",
+        "灰度已完成。\n后续计划：等审批。\n后续计划：等发布。",
+        "灰度已完成。\n\n后续计划：等审批。\n\n旧接口已停用。",
+        "已启用阈值 99。",
+        "已启用阈值为99。",
+        "已启用 /unknown。",
+    ]:
+        writer = Writer(dict(good, description=_status(bad)), good)
+        result, warning = _meta(writer, episodes=_episodes("灰度已完成。"))
+        assert writer.inputs[1]["validation_error"]
+        assert result["topic_description"] == good["description"] and warning is None
+
+
+def test_soft_limit_uses_characters_and_focuses_on_three_latest_events():
+    topic = _topic()
+    topic["timeline"] = [
+        {"content": event, "time": "2026-11-09", "message_seq": i}
+        for i, event in enumerate(["开始开发", "完成开发", "完成联调", "灰度通过", "发布受阻"])
+    ]
+    initial = {
+        "summary": "改进导出",
+        "description": _status(("Export " * 114)[: 800 - len(_status("")) - 1] + "x"),
+    }
+    assert len(initial["description"]) == 800
+    writer = Writer(initial)
+    assert _meta(writer, topic, limits=LengthSettings())[1] is None
+    assert len(writer.inputs) == 1
+
+    initial["description"] += "."
+    assert count_units(initial["description"]) < 800
+    writer = Writer(initial, {"summary": "另一目标", "description": _status("生产发布受阻。")})
+    result, warning = _meta(writer, topic, limits=LengthSettings())
+    first, retry = writer.inputs
+    assert len(first["evidence"]["timeline"]) == 5
+    assert retry["evidence"]["timeline"] == ["发布受阻", "灰度通过", "完成联调"]
+    assert retry["previous_output"] == initial
+    feedback = retry["validation_error"]
+    assert "801 characters" in feedback and "800" in feedback and "too long" in feedback
+    assert "evidence.timeline" in feedback and "blockers" in feedback
+    assert result == {"topic_summary": "改进导出", "topic_description": _status("生产发布受阻。")}
+    assert warning is None
+
+
+def test_soft_retry_keeps_the_shorter_valid_answer_without_forcing_truncation():
+    initial = {"summary": "改进导出", "description": _status("甲" * 850)}
+    for answer, expected in [
+        (ModelError("offline"), initial),
+        (dict(initial, description=_status("阈值 99")), initial),
+        (dict(initial, description=_status("乙" * 900)), initial),
+        (
+            dict(initial, description=_status("乙" * 820)),
+            dict(initial, description=_status("乙" * 820)),
+        ),
+    ]:
+        writer = Writer(initial, answer)
+        result, warning = topic_metadata(writer, _topic(), _episodes(), entry_types=["decision"])
+        assert len(writer.inputs) == 2
+        assert writer.inputs[1]["evidence"]["timeline"] == []
+        assert result["topic_description"] == expected["description"] and warning is None
+
+
+def test_compression_preserves_first_route_scores_and_honors_hard_budget():
+    draft = {"kind": "timeline", "draft_id": "d", "content": "灰度完成"}
+    initial = {"summary": "改进导出", "description": _status("甲" * 1000)}
+    writer = Writer(
+        dict(initial, timeline_matches=[{"n": 1, "confidence": 0.95}]),
+        dict(
+            initial, description=_status("乙" * 950), timeline_matches=[{"n": 1, "confidence": 0.1}]
+        ),
+    )
+    scores = {}
+    result, warning = topic_metadata(writer, _topic(0), _episodes(), pending=[draft], scores=scores)
+    assert len(writer.inputs) == 2
+    assert scores["d"][0] == 0.95
+    assert count_units(result["topic_description"]) <= 800
+    assert warning == "METADATA_TRUNCATED:topic-1"
+
+
+def test_long_invalid_output_gets_both_corrections_without_reusing_invalid_facts():
+    invalid = {"summary": "改进导出", "description": _status("正在排查。" * 200)}
+    writer = Writer(invalid, {"summary": "改进导出", "description": _status("发布受阻。")})
+    result, warning = _meta(writer, limits=LengthSettings())
+    retry = writer.inputs[1]
+    assert "repetition" in retry["validation_error"]
+    assert f"{len(invalid['description'])} characters" in retry["validation_error"]
+    assert "previous_output" not in retry
+    assert warning is None and result["topic_description"] == _status("发布受阻。")
+
+
+def test_description_example_drops_former_methods_and_expired_plans_without_leaking_placeholders():
+    status = _status("The pilot is ready.", "Use streaming.")
+    plan = "Pat will check access."
+    writer = Writer(
+        {"summary": "Improve exports", "description": status + "\n\n<plan_prefix>" + plan}
+    )
+    out, warning = _meta(writer, episodes=_episodes(status + plan), limits=LengthSettings())
+    assert out["topic_description"] == status + "\n\n后续计划：" + plan and warning is None
+    assert "including the fact of its cancellation" in writer.prompts[0]
+    assert "<progress_prefix>Only the pilot is ready." in writer.prompts[0]
+
+
+def test_missing_reversed_empty_or_duplicate_sections_are_rewritten():
+    status = "当前做法：按退避重试。\n\n当前进展：灰度已完成。"
+    good = {"summary": "改进导出", "description": status}
+    for invalid in [
+        "按退避重试。灰度已完成。",
+        "当前进展：灰度已完成。",
+        "当前做法：按退避重试。",
+        "当前进展：灰度已完成。\n\n当前做法：按退避重试。",
+        "当前做法：\n\n当前进展：灰度已完成。",
+        "当前做法：按退避重试。\n\n当前进展：\n\n后续计划：周一发布。",
+        status + "\n\n当前进展：准备发布。",
+    ]:
+        writer = Writer(dict(good, description=invalid), good)
+        result, warning = _meta(writer)
+        assert result["topic_description"] == status and warning is None
+        assert writer.inputs[1]["validation_error"].isascii()
+
+
+def test_hard_limit_cannot_cut_away_current_progress_or_active_plan():
+    initial = {
+        "summary": "改进导出",
+        "description": "当前做法："
+        + "甲" * 65
+        + "\n\n当前进展：发布受阻。\n\n后续计划：小林周一跟进。",
+    }
+    out, warning = _meta(Writer(initial, ModelError("offline")))
+    status = out["topic_description"]
+    assert status.startswith("当前做法：")
+    assert status.endswith("\n\n当前进展：发布受阻。\n\n后续计划：小林周一跟进。")
+    assert count_units(status) <= 35 and warning == "METADATA_TRUNCATED:topic-1"
+
+
+def test_compression_cannot_remove_a_required_section_from_a_valid_first_answer():
+    status = "当前做法：退避重试。\n\n当前进展：" + "甲" * 820
+    initial = {"summary": "改进导出", "description": status}
+    writer = Writer(initial, dict(initial, description="灰度已完成。"))
+    out, warning = _meta(writer, limits=LengthSettings())
+    assert len(writer.inputs) == 2
+    assert out["topic_description"] == status and warning is None
