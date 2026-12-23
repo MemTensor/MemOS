@@ -144,3 +144,25 @@ def test_concurrent_s4_transactions_leave_room_for_a_reader(add_store, space):
             with pytest.raises(TimeoutError):
                 future.result(timeout=0.1)
         assert future.result(timeout=5)
+
+
+def test_soft_rewrite_publishes_the_final_status_and_plan_together(add_store, project_db, space):
+    runtime, _ = _staged(add_store, project_db)
+    write = runtime.hub.write.side_effect
+    first = "Connection pooling " * 45
+    final = "Staging passed.\n\n后续计划：Pat will roll out on Monday."
+    calls = []
+
+    def metadata(scope, prompt, inputs):
+        if scope != "episode.metadata":
+            return write(scope, prompt, inputs)
+        calls.append(inputs)
+        return {"summary": "Connection pool", "description": first if len(calls) == 1 else final}
+
+    runtime.hub.write.side_effect = metadata
+    assert runtime.form_space(space)["ran"]
+    assert len(calls) == 2 and calls[1]["previous_output"]["description"] == first.strip()
+    (topic,) = add_store.read_topics(space)
+    assert topic["committed_at"] and topic["topic_description"] == final
+    assert len(topic["decisions"]) == 1
+    assert _ids(runtime) == [topic["id"]]

@@ -373,3 +373,71 @@ def test_invalid_plan_or_invented_parameter_gets_corrective_feedback():
         result, warning = _meta(writer, episodes=_episodes("灰度已完成。"))
         assert writer.inputs[1]["validation_error"]
         assert result["topic_description"] == good["description"] and warning is None
+
+
+def test_soft_limit_uses_characters_and_focuses_on_three_latest_events():
+    topic = _topic()
+    topic["timeline"] = [
+        {"content": event, "time": "2026-11-09", "message_seq": i}
+        for i, event in enumerate(["开始开发", "完成开发", "完成联调", "灰度通过", "发布受阻"])
+    ]
+    initial = {"summary": "改进导出", "description": "Export " * 114 + "ok"}
+    assert len(initial["description"]) == 800
+    writer = Writer(initial)
+    assert _meta(writer, topic, limits=LengthSettings())[1] is None
+    assert len(writer.inputs) == 1
+
+    initial["description"] += "."
+    assert count_units(initial["description"]) < 800
+    writer = Writer(initial, {"summary": "另一目标", "description": "生产发布受阻。"})
+    result, warning = _meta(writer, topic, limits=LengthSettings())
+    first, retry = writer.inputs
+    assert len(first["evidence"]["timeline"]) == 5
+    assert retry["evidence"]["timeline"] == ["发布受阻", "灰度通过", "完成联调"]
+    assert retry["previous_output"] == initial
+    feedback = retry["validation_error"]
+    assert "801 characters" in feedback and "800" in feedback and "too long" in feedback
+    assert "evidence.timeline" in feedback and "blockers" in feedback
+    assert result == {"topic_summary": "改进导出", "topic_description": "生产发布受阻。"}
+    assert warning is None
+
+
+def test_soft_retry_keeps_the_shorter_valid_answer_without_forcing_truncation():
+    initial = {"summary": "改进导出", "description": "甲" * 850}
+    for answer, expected in [
+        (ModelError("offline"), initial),
+        (dict(initial, description="阈值 99"), initial),
+        (dict(initial, description="乙" * 900), initial),
+        (dict(initial, description="乙" * 820), dict(initial, description="乙" * 820)),
+    ]:
+        writer = Writer(initial, answer)
+        result, warning = topic_metadata(writer, _topic(), _episodes(), entry_types=["decision"])
+        assert len(writer.inputs) == 2
+        assert writer.inputs[1]["evidence"]["timeline"] == []
+        assert result["topic_description"] == expected["description"] and warning is None
+
+
+def test_compression_preserves_first_route_scores_and_honors_hard_budget():
+    draft = {"kind": "timeline", "draft_id": "d", "content": "灰度完成"}
+    initial = {"summary": "改进导出", "description": "甲" * 1000}
+    writer = Writer(
+        dict(initial, timeline_matches=[{"n": 1, "confidence": 0.95}]),
+        dict(initial, description="乙" * 950, timeline_matches=[{"n": 1, "confidence": 0.1}]),
+    )
+    scores = {}
+    result, warning = topic_metadata(writer, _topic(0), _episodes(), pending=[draft], scores=scores)
+    assert len(writer.inputs) == 2
+    assert scores["d"][0] == 0.95
+    assert count_units(result["topic_description"]) <= 800
+    assert warning == "METADATA_TRUNCATED:topic-1"
+
+
+def test_long_invalid_output_gets_both_corrections_without_reusing_invalid_facts():
+    invalid = {"summary": "改进导出", "description": "正在排查。" * 200}
+    writer = Writer(invalid, {"summary": "改进导出", "description": "发布受阻。"})
+    result, warning = _meta(writer, limits=LengthSettings())
+    retry = writer.inputs[1]
+    assert "repetition" in retry["validation_error"]
+    assert "1000 characters" in retry["validation_error"]
+    assert "previous_output" not in retry
+    assert warning is None and result["topic_description"] == "发布受阻。"
