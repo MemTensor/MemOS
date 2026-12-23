@@ -34,7 +34,7 @@ from .add_attachment import pending_formation_plans, refresh_topic_plan
 from .add_attachments import AttachmentParser
 from .add_commit import DraftWitnessError, EpisodeFenceError, commit_formation
 from .add_index import index_changeset
-from .add_merge import VersionConflictError, attach_metadata, prepare_merge
+from .add_merge import StaleSnapshot, attach_metadata, prepare_merge
 from .add_queue import AddQueue, QueueSettings
 from .add_queue.recovery import AddRecovery
 from .add_queue.steps import EntryStep, ExtractStep, SegmentStep, StepContext, TopicStep
@@ -42,7 +42,7 @@ from .add_vectors import SourceVectors
 from .entry_budget import guarded
 from .entry_checkpoint import checkpoints
 from .entry_groups import refresh_candidates
-from .entry_hot import acquire, carry_deferred
+from .entry_hot import acquire, carry_deferred, queues
 from .entry_publish import prepare_entries
 from .formation_run import FormationPlanning, FormationRun
 from .judge import ModelError
@@ -355,7 +355,7 @@ class EpisodeAddRuntime:
                         break
                     # Keep the original version fence, advanced by our own commits only.
                     space = {**space, "formation_version": result["formation_version"]}
-        except VersionConflictError:
+        except StaleSnapshot:
             self._back_off(space_id, self.settings.scan_seconds * 5)
             results.append({**outcome, "reason": "FORMATION_CONFLICT"})
         except (EpisodeFenceError, DraftWitnessError):
@@ -533,7 +533,7 @@ class EpisodeAddRuntime:
                     )
             except LeaseLostError:
                 return {**outcome, "reason": "FORMATION_CONFLICT"}
-            except VersionConflictError:
+            except StaleSnapshot:
                 reason = "VERSION_CONFLICT"
             except (EpisodeFenceError, DraftWitnessError):
                 reason = "FORMATION_REJECTED"
@@ -545,6 +545,8 @@ class EpisodeAddRuntime:
             except Exception as exc:
                 logger.warning("Formation preparation failed (%s)", type(exc).__name__)
                 reason = "PREPARE_FAILED"
+            finally:
+                queues.release(run.space, run.token)
             if reason:
                 run.release(reason, terminal=terminal, deferred=deferred_only)
                 logger.warning(

@@ -6,7 +6,7 @@ import pytest
 
 from memos.project_memory import decision_status as status
 from memos.project_memory.add_index import index_changeset
-from memos.project_memory.add_merge import VersionConflictError, prepare_merge
+from memos.project_memory.add_merge import StaleSnapshot, prepare_merge
 from memos.project_memory.judge import Answer, ModelError
 from tests.project_memory import test_decision_status as db
 
@@ -303,7 +303,7 @@ def test_same_batch_scope_is_verified_and_persists_once(setup, monkeypatch, sele
     assert target["extra"]["scope_quote"] == subject
     target["extra"]["scope_quote"] = "Every night"
     target["content"] = "[Scope: Every night] " + new
-    with pytest.raises(VersionConflictError, match="inherited scope"):
+    with pytest.raises(StaleSnapshot, match="inherited scope"):
         db.commit(store, changes)
     changes = prepare_merge(hub, plan, store=store)
     db.commit(store, changes)

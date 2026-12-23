@@ -5,7 +5,7 @@ from unittest.mock import Mock
 import pytest
 
 from memos.project_memory.add_index import index_changeset
-from memos.project_memory.add_merge import VersionConflictError, prepare_merge
+from memos.project_memory.add_merge import StaleSnapshot, prepare_merge
 from memos.project_memory.add_store import json_value
 from memos.project_memory.decision_status import judge_batch
 from memos.project_memory.judge import Answer, ModelError
@@ -77,7 +77,7 @@ def test_confirmations_preserve_one_id_across_sessions_retries_and_replacement(
         )
     stale = prepare(c)
     db.commit(store, first)
-    with pytest.raises(VersionConflictError):
+    with pytest.raises(StaleSnapshot):
         db.commit(store, stale)
     db.commit(store, prepare(c))
     with store.transaction(readonly=True) as cur:

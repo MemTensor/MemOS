@@ -10,7 +10,7 @@ from memos.project_memory.add_acceptance import AddAcceptance, CloseRules
 from memos.project_memory.add_commit import DraftWitnessError, EpisodeFenceError, commit_changeset
 from memos.project_memory.add_extraction import extract_episode
 from memos.project_memory.add_index import index_changeset, ranked_topics
-from memos.project_memory.add_merge import VersionConflictError, prepare_merge
+from memos.project_memory.add_merge import StaleSnapshot, prepare_merge
 from memos.project_memory.add_store import json_value
 from tests.project_memory.helpers import add_store_on, insert_message
 
@@ -251,7 +251,7 @@ def test_version_conflict_rolls_back_entire_episode_change(store):
     episode(store, "three", third)
     competing = changeset("three", third, basis)
     commit(store, "two", changeset("two", second, basis))
-    with pytest.raises(VersionConflictError):
+    with pytest.raises(StaleSnapshot):
         commit(store, "three", competing)
     (after,) = store.read_topics("space")
     assert after["version"] == 2

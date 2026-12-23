@@ -132,6 +132,7 @@ def _progress(ctx: StepContext, changes: dict, job: AddJob | None, run: Formatio
             if run
             else f"{owner}:{job.lease_token}"
         )
+        changes["write_owner"] = owner
         yield cur, plan, assignment, scoped, accepted, key
         # retry_job keeps fenced progress when the claim has a checkpoint,
         # even if no entry model has finished its first call yet.
