@@ -1259,3 +1259,17 @@ def test_formation_compares_recent_topics_when_a_paraphrase_has_no_recall_signal
     assert call[1]["phase"] == "match"
     assert [t["id"] for t in call[1]["existing_topics"]] == ["pool", "0", "1", "2", "3"]
     assert plan["staged_updates"][0]["topic_id"] == "pool"
+
+
+def test_formation_match_prompt_shows_a_valid_negative_without_duplicate_ids():
+    from memos.project_memory.add_algorithm import _FORMATION_MATCH
+
+    assert "Only positive matches belong in clusters" in _FORMATION_MATCH
+    assert (
+        '{"remain_staged":[{"episode_id":"e1","reason":"no_match"}],"clusters":[]}'
+        in _FORMATION_MATCH
+    )
+    reply = _unmatched("e1")
+    reply["clusters"].append({"episode_ids": ["e1"], "topic_id": "t", "same_deliverable": False})
+    plan = _formation_plan(Writer([reply]), episode("e1"), [], [topic("t", "project")])
+    assert plan["formation"] is None and not plan["assignments"]
