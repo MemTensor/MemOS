@@ -2416,6 +2416,10 @@ SAVE_ENTRY_CHECKPOINT = """UPDATE add_jobs SET organize_result = organize_result
 WHERE episode_id=%s AND stage=4 AND lease_token=%s AND lease_until > clock_timestamp()"""
 
 # Order under the same short Space gate used for commits. No advisory/session lock.
+HOT_DECISION_PARENTS = """SELECT id,parent_decision_id FROM project_entries
+WHERE space_id=%s AND entry_type='decision' AND status=1 AND parent_decision_id IS NOT NULL
+AND id=ANY(%s::text[])"""
+
 HOT_WAITERS = """SELECT episode_id, organize_result->'s4_hot' AS hot,
     CASE WHEN stage=4 AND lease_until>clock_timestamp() THEN lease_token
          WHEN stage=5 AND (organize_result->'formation_run'->>'until')::float8 >

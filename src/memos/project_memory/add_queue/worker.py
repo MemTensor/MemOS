@@ -17,6 +17,7 @@ from memos.project_memory.add_commit import StaleSnapshot
 from memos.project_memory.add_store import stage_name
 from memos.project_memory.config import s4_settings
 from memos.project_memory.entry_budget import guarded
+from memos.project_memory.entry_hot import queues
 from memos.project_memory.entry_quota import exhausted
 from memos.project_memory.judge import ModelError
 from memos.utils import timed_stage
@@ -203,6 +204,10 @@ class Worker:
                     episode_id=job.episode_id,
                     accepted_at_ms=int(job.accept_time.timestamp() * 1000),
                 )
+
+        finally:
+            if job.stage == AddStage.ORGANIZE_ENTRIES:
+                queues.release(job.space_id, job.lease_token)
 
     def _retry(
         self, job: AddJob, delay: timedelta, count_attempt: bool, error: Exception | RetryLater

@@ -191,8 +191,9 @@ def apply_groups(
     destinations = {**replays, **batch.get("joins", {})}
     for group in decision_groups(batch):
         incoming = sorted(group.intersection(rows))
-        if not group.isdisjoint(dirty):
-            if not set(incoming).intersection(actual):
+        busy = any("decision:" + k in batch.get("busy_entries", ()) for k in group)
+        if busy or not group.isdisjoint(dirty):
+            if not busy and not set(incoming).intersection(actual):
                 applied = _overwrite(cur, space, batch, incoming, group, ids, scoped)
                 if applied is not None:
                     affected.update(applied)
@@ -295,6 +296,8 @@ def fence_lanes(
     held = {r["id"]: r for r in cur.fetchall()}
     for key, (tid, expected) in operations.items():
         row = held.get(key)
+        if expected and f"{expected[0]}:{key}" in changes.get("busy_entries", ()):
+            unsafe.add(key)
         if expected is None:
             if row:
                 unsafe.add(key)
