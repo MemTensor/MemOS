@@ -15,7 +15,9 @@ from memos.project_dbs.exceptions import LeaseLostError, ProjectDBError
 from memos.project_dbs.item import AddStage
 from memos.project_memory.add_commit import StaleSnapshot
 from memos.project_memory.add_store import stage_name
+from memos.project_memory.config import s4_settings
 from memos.project_memory.entry_budget import guarded
+from memos.project_memory.entry_quota import exhausted
 from memos.project_memory.judge import ModelError
 from memos.utils import timed_stage
 
@@ -34,8 +36,8 @@ logger = get_logger(__name__)
 
 # Model and embedding services: back off by attempts; S4 conflicts: a few random seconds so
 # Episodes that conflicted together do not read and conflict together again.
-MODEL_RETRY_SECONDS = 5
-CONFLICT_RETRY_SECONDS = (1, 5)
+MODEL_RETRY_SECONDS = s4_settings().model_retry_seconds
+CONFLICT_RETRY_SECONDS = (s4_settings().wait_min_seconds, s4_settings().wait_max_seconds)
 
 
 class Worker:
@@ -228,6 +230,19 @@ class Worker:
                 run = {**run, "reason": "VERSION_CONFLICT"}
                 run.pop("error", None)
                 detail = None
+            if job.stage == AddStage.ORGANIZE_ENTRIES and count_attempt:
+                # Abort-only snapshot checks roll back their whole transaction.
+                # Do not also spend the old three-attempt database budget.
+                retry = (
+                    (job.organize_result.model_dump().get("retry") or {})
+                    if job.organize_result
+                    else {}
+                )
+                used = max(retry.get("draft_counts", {}).values(), default=0) + job.attempt
+                last = used >= s4_settings().max_retries
+                run = {**run, "s4_attempt_limit": job.attempt + (1 if last else 2)}
+                if last:
+                    detail = exhausted(job, reason, used)
             self.db.retry_job(job, delay, detail, count_attempt=count_attempt, entry_run=run)
         except LeaseLostError:
             timed_stage.emit_now(
