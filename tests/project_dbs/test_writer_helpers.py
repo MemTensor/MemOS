@@ -75,7 +75,9 @@ def test_experience_content_indexes_context_without_evidence_or_unknown_metadata
         internal_note="private metadata",
     )
     text = experience_content(card)
-    assert text.startswith("export｜timeout｜paginate")
+    assert card.summary() == "export｜timeout｜nightly｜paginate"
+    assert text.startswith(card.summary())
+    assert text.count("nightly") == 1
     for term in ("nightly", "fullscan", "backpressure", "export.py", "scheduler.py"):
         assert term in text
     assert "quoted evidence" not in text and "private metadata" not in text
