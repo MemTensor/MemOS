@@ -11,6 +11,7 @@ import pytest
 from memos.project_dbs.item import EntryStatus, TopicChangeSet
 from memos.project_dbs.postgres_rows import _ENTRY_COLS, entries_from_rows
 from memos.project_dbs.postgres_writer import tuple_cursor, write_change_set
+from memos.project_memory.add_index import topic_item_content
 from memos.project_memory.add_layout import (
     child_key,
     current_schema,
@@ -18,6 +19,7 @@ from memos.project_memory.add_layout import (
     topic_create,
     topic_update,
 )
+from memos.project_memory.types import ExperienceCard
 from tests.project_memory.helpers import add_store_on
 
 
@@ -214,6 +216,27 @@ def test_legacy_conflict_ids_survive_the_decision_rules(store):
             "SELECT embedding::text AS vector FROM project_entries WHERE id = %s", (conflict["id"],)
         )
         assert cursor.fetchone()["vector"] == "[0,1,0]"
+
+
+@pytest.mark.parametrize(
+    ("conditions", "expected"),
+    [
+        ("Batched exports", "Debug exports｜Rows lost｜Batched exports｜Read"),
+        (None, "Debug exports｜Rows lost｜Read"),
+        ("", "Debug exports｜Rows lost｜Read"),
+        ("   ", "Debug exports｜Rows lost｜Read"),
+    ],
+)
+def test_experience_content_matches_index_and_history(store, conditions, expected):
+    topic = deepcopy(TOPIC)
+    item = topic["experiences"][0]
+    item["card"]["apply_conditions"] = conditions
+    _write(store, creates=[topic_create(topic)])
+    with store.transaction(readonly=True) as cursor:
+        cursor.execute("SELECT content FROM project_entries WHERE entry_type = 'experience'")
+        assert cursor.fetchone()["content"] == expected
+    assert topic_item_content("experience", item) == expected
+    assert ExperienceCard(**item["card"]).memory_text == expected
 
 
 def test_retired_experience_is_archived_and_rows_validate_with_the_storage_models(store):

@@ -40,12 +40,12 @@ from memos.project_dbs.item import (
     TopicChangeSet,
     TopicCreate,
     TopicUpdate,
+    experience_text,
 )
 from memos.project_dbs.ranking import RankSignals, rank_time
 from memos.project_dbs.sql import SCHEMA
 
 
-EXPERIENCE_SEPARATOR = "｜"
 _CARD_COLUMNS = {"id", "content", "chat_time", "user_ids", "embedding"}
 
 # Lanes in the order they are applied; each is one entry type.
@@ -181,11 +181,8 @@ def merge_anchors(
 
 
 def experience_content(card: JsonPart) -> str:
-    """content of an experience: task, problem and apply_steps joined, within the
-    experience limit of memos.configs.project_memory_limits."""
-    data = card.model_dump()
-    parts = (str(data[k]) for k in ("task", "problem", "apply_steps") if data.get(k))
-    return cut_at_sentence(EXPERIENCE_SEPARATOR.join(parts), LIMITS.experience)[0]
+    """Build the stored experience text within the configured length limit."""
+    return cut_at_sentence(experience_text(card.model_dump()), LIMITS.experience)[0]
 
 
 # ---------- entry rows ----------

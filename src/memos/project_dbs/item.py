@@ -4,6 +4,7 @@ Follows the reviewed table spec (项目记忆算法部分表结构评审). JSONB
 keys kept as is); write and filter parameters are StrictModel (unknown keys rejected).
 """
 
+from collections.abc import Mapping
 from datetime import datetime
 from enum import Enum, IntEnum
 from typing import Annotated, Generic, Literal, TypeVar
@@ -159,7 +160,14 @@ class Decision(Entry):  # the current conclusion row plus child rows assembled o
 
 
 # ---------- experience ----------
-class ExperienceCard(JsonPart):  # content = task, problem, apply_steps joined by U+FF5C on write
+def experience_text(card: Mapping[str, object]) -> str:
+    """Join the nonempty card fields in display order before any length limit."""
+    fields = ("task", "problem", "apply_conditions", "apply_steps")
+    parts = (str(card.get(key) or "") for key in fields)
+    return "｜".join(part for part in parts if part.strip())
+
+
+class ExperienceCard(JsonPart):
     task: str
     problem: str
     apply_steps: str
