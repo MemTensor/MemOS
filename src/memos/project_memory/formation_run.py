@@ -96,7 +96,7 @@ class FormationRun:
                 raise LeaseLostError("Formation member disappeared")
             if eid != self.owner and row["organize_result"].get("formation_plan"):
                 raise LeaseLostError("Formation member already has a plan")
-            if row["receipt_topic_ids"]:
+            if row["receipt_topic_ids"] and not row["organize_result"].get("formation_partial"):
                 continue
             assignments = members[eid]
             targets = {a["topic"]["id"] for a in assignments}

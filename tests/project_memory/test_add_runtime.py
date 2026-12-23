@@ -1681,3 +1681,40 @@ def test_unassigned_formation_completes_without_a_topic(store, project_db):
     result = runtime.status(task, "alice")
     assert result["status"] == "completed"
     assert result["memory_views"]["project"]["memory_ids"] == []
+
+
+def test_partial_topic_ids_do_not_skip_isolated_overview_retries(store, project_db):
+    from tests.project_memory.helpers import task_status
+
+    hub = _staging_hub()
+    runtime = _settled_runtime(store, project_db, hub)
+    episodes = store.read_staged("test")
+    write = hub.write.side_effect
+
+    def invalid(scope, prompt, inputs):
+        if scope == "episode.metadata":
+            return {}
+        return write(scope, prompt, inputs)
+
+    hub.write.side_effect = invalid
+    assert runtime.form_space("test")["reason"] == "MODEL_CALL_FAILED"
+    (topic,) = store.read_topics("test")
+    with store.transaction() as cur:
+        cur.execute("UPDATE topics SET extra=extra || jsonb_build_object('committed_at',now())")
+    for state in ("running", "failed"):
+        assert runtime.form_space("test")["reason"] == "MODEL_CALL_FAILED"
+        for ep in episodes:
+            job = store.load_episode(ep["id"])
+            assert job["receipt_topic_ids"] == [topic["id"]]
+            status = task_status(store, project_db, ep["task_ids"][0])
+            assert status["status"] == state
+            assert status["memory_views"]["project"]["memory_ids"] == [topic["id"]]
+    for ep in episodes:
+        run = store.load_episode(ep["id"])["organize_result"]["formation_run"]
+        assert run["failures"] == 3
+    hub.write.side_effect = write
+    assert runtime.form_space("test", force=True)["ran"]
+    for ep in episodes:
+        assert task_status(store, project_db, ep["task_ids"][0])["status"] == "completed"
+    (after,) = store.read_topics("test")
+    assert {d["id"] for d in after["decisions"]} == {d["id"] for d in topic["decisions"]}

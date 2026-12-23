@@ -71,7 +71,15 @@ def task_result(cursor: Any, jobs: list[AddJob]) -> tuple[str, list[str], dict |
         data = job.organize_result.model_extra if job.organize_result else {}
         staged = data.get("staged") or {}
         plan = data.get("formation_plan")
-        if plan or (staged.get("status") == "moved" and not job.topic_ids):
+        # A batch owner may already have settled its own assignments while
+        # another member retries. Conversely, partial IDs do not settle a job.
+        if job.topic_ids and data.get("formation_partial") is False:
+            continue
+        if (
+            plan
+            or data.get("formation_partial")
+            or (staged.get("status") == "moved" and not job.topic_ids)
+        ):
             # Only the batch owner holds the plan. An Episode binding can predate
             # publication, and a batch receipt can include another task's Topics.
             pending[job.space_id][job.episode_id] = data
