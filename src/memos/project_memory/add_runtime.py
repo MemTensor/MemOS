@@ -28,7 +28,12 @@ from memos.log import get_logger
 from memos.project_dbs.exceptions import LeaseLostError, ProjectDBError
 
 from .add_acceptance import AddAcceptance
-from .add_algorithm import FORMATION_BATCH_SIZE, formation_due, organize_staged, recall_candidates
+from .add_algorithm import (
+    FORMATION_BATCH_SIZE,
+    formation_due,
+    organize_staged,
+    recall_formation_candidates,
+)
 from .add_attachment import pending_formation_plans, pending_formation_spaces, refresh_topic_plan
 from .add_attachments import AttachmentParser
 from .add_commit import DraftWitnessError, EpisodeFenceError, commit_formation
@@ -434,7 +439,9 @@ class EpisodeAddRuntime:
             return _formation_result(results)
 
         def prepare():
-            candidates, titles = self.store.read_candidate_snapshot(staged, recall_candidates)
+            candidates, titles = self.store.read_candidate_snapshot(
+                staged, recall_formation_candidates
+            )
             return organize_staged(
                 self.hub,
                 staged,

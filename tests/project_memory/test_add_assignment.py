@@ -444,7 +444,9 @@ def test_formation_rejects_an_existing_topic_not_recalled_by_every_member():
         ]
     }
     writer = Writer([reply])
-    plan = _formation_plan(writer, new, [old], all_topics=[existing])
+    # The old Episode recalls a different Topic, so it won't use the recent fallback.
+    other = topic("other", "other", name="Unrelated", topic_summary="Unrelated")
+    plan = _formation_plan(writer, new, [old], all_topics=[existing, other])
     assert plan["assignments"] == []
     assert plan["formation"]["rejected"] == [
         {"episode_ids": ["new", "old"], "reason": "topic_not_recalled"}
@@ -1203,7 +1205,7 @@ def test_formation_requires_high_numeric_confidence_even_without_recall(value):
     proposal = formation_reply(["new"], "Help center")
     if value is not None:
         proposal["clusters"][0]["confidence"] = value
-    writer = Writer([proposal])
+    writer = Writer([_unmatched("new"), proposal])
     plan = _formation_plan(
         writer, episode("new", episode_summary="Help center"), [], [topic("t", "project")]
     )
@@ -1230,3 +1232,30 @@ def test_formation_cannot_reassign_a_matched_episode_in_the_creation_pass():
     plan = _formation_plan(writer, episode("old"), [episode("new")], [topic("t", "project")])
     assert len(writer.calls) == 2
     assert plan["formation"] is None and not plan["staged_updates"]
+
+
+def test_formation_compares_recent_topics_when_a_paraphrase_has_no_recall_signals():
+    staged = episode("reworded", episode_summary="每台机器能同时借出的 PG 会话数从八个改为十六个。")
+    topics = [
+        topic("foreign", "project", space_id="other"),
+        topic("pending", "project", created_by_episode_id="unfinished"),
+        topic(
+            "pool", "project", "数据库连接池容量", topic_summary="各实例的 PostgreSQL 连接池大小"
+        ),
+        *[topic(str(i), "project") for i in range(10)],
+    ]
+    assert not recall_candidates(staged, topics)
+    writer = Writer(
+        [
+            {
+                "clusters": [
+                    {"episode_ids": ["reworded"], "topic_id": "pool", "same_deliverable": True}
+                ]
+            }
+        ]
+    )
+    plan = _formation_plan(writer, staged, [], topics)
+    (call,) = writer.calls
+    assert call[1]["phase"] == "match"
+    assert [t["id"] for t in call[1]["existing_topics"]] == ["pool", "0", "1", "2", "3"]
+    assert plan["staged_updates"][0]["topic_id"] == "pool"
