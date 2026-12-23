@@ -10,7 +10,7 @@ import pytest
 from memos.project_memory.add_acceptance import AddAcceptance
 from memos.project_memory.add_queue.steps import ExtractStep, SegmentStep, StepContext
 from tests.project_memory import test_add_store
-from tests.project_memory.helpers import drain, extract_reply, model_hub
+from tests.project_memory.helpers import drain, extract_reply, model_hub, review_reply
 
 
 add_store = test_add_store.add_store
@@ -92,6 +92,48 @@ def test_extraction_writes_drafts_and_the_summary_vector(add_store, project_db, 
     assert organize["anchors"] == []
     assert organize["extract"]["status"] == "drafted"
     assert organize["extract"]["windows_done"] == 1
+
+
+def test_reviewed_out_experience_does_not_survive_the_s2_checkpoint(add_store, project_db, space):
+    hub = model_hub()
+    text = "The report code lives in the export module."
+    candidate = {
+        "kind": "experience",
+        "message_id": "a",
+        "quote": text,
+        "content": text,
+        "admission_basis": "type:feedback｜feedback_id:q｜action_id:a｜success_id:a｜reason:export",
+        "card": {
+            "task": "report",
+            "problem": "location",
+            "apply_steps": "Look in export.",
+            "validation": text,
+            "signal": "test",
+            "status": "verified",
+        },
+    }
+
+    def write(scope, _prompt, inputs):
+        if scope == "episode.review.experience":
+            result = review_reply(inputs)
+            result["reviews"][0]["has_reuse_value"] = "no"
+            return result
+        return extract_reply(scope, {"episode_summary": text, "drafts": [candidate]})
+
+    hub.write.side_effect = write
+    eid = _accept(
+        add_store,
+        project_db,
+        {"role": "user", "message_id": "q", "content": "Where is the report code?"},
+        {"role": "assistant", "message_id": "a", "content": text},
+    )
+    assert drain(project_db, _steps(project_db, add_store, hub)) == 2
+    episode = add_store.load_episode(eid)
+    assert episode["outcome"] == "skipped" and not episode["drafts"]
+    with add_store.transaction(readonly=True) as cur:
+        cur.execute("SELECT organize_result FROM add_jobs WHERE episode_id = %s", (eid,))
+        (note,) = cur.fetchone()["organize_result"]["extract"]["draft_notes"]
+    assert note["reason"] == "experience_review_has_reuse_value"
 
 
 def test_nothing_drafted_ends_skipped_with_stage_usage(add_store, project_db, space):

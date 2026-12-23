@@ -87,7 +87,7 @@ def hub_for(*, cluster=True, assign=None, continues="yes"):
     def judge(scope, _state, questions):
         if scope == "episode.boundary":
             return {q: Answer(q, continues) for q in questions}
-        if scope in {"exp.relevant", "exp.gate", "episode.gate.experience"}:
+        if scope in {"exp.relevant", "exp.gate"}:
             return {q: Answer(q, "yes") for q in questions}
         return {q: Answer(q, "no") for q in questions}
 

@@ -592,7 +592,7 @@ def _draft(
     agent_notes: list[dict] | None = None,
     resolvable: dict[str, str] | None = None,
     episode_messages: dict[str, dict] | None = None,
-    clipped: bool = False,
+    found: tuple[str, dict] | None = None,
     visible_text: dict[str, str] | None = None,
     judge: Any | None = None,
 ) -> dict | None:
@@ -610,8 +610,7 @@ def _draft(
         or not isinstance(field, str)
     ):
         return drop("invalid_shape")
-    found = resolve_quote(row, raw.get("quote"), field, clipped=clipped and kind == "experience")
-    if found is None and kind == "experience":
+    if found is None and kind == "experience" and isinstance(raw.get("quote"), str):
         found = soft.quote_meaning(judge, row, raw.get("quote") or "", field)
     owner = _origin_task(member)
     if found is None:
@@ -813,9 +812,6 @@ def _draft(
             or why.strip() in (card.get("problem"), card.get("failed_attempt"))
         ):
             draft["card"]["why"] = None
-        elif judge is None and not any(why in excerpt for excerpt in (text, *contextual_text)):
-            # Without a judge, require the explanation in a verified field.
-            draft["card"]["why"] = None
     if is_decision:
         draft["author_role"] = speaker_role(member, draft["author_name"])
         if member_sources:
@@ -825,7 +821,11 @@ def _draft(
         draft["citations"], unknown = _citations(raw.get("citations"), resolvable or {})
         if unknown:
             _note(notes, raw, "unknown_citation", unknown=unknown)
-    if kind == "experience" and (note := _note_basis(raw, ref, agent_notes or [])):
+    if (
+        kind == "experience"
+        and draft["card"].get("status") != "candidate"
+        and (note := _note_basis(raw, ref, agent_notes or []))
+    ):
         # Based on the Agent's own note: the note is evidence of kind experience_note with the
         # agent_note signal; whether the experience holds is still checked against the results.
         draft["signal"] = AGENT_NOTE
@@ -973,6 +973,52 @@ def _admission_fields(basis: Any) -> dict[str, str]:
     return fields
 
 
+def _candidate_error(
+    fields: dict[str, str],
+    by_id: dict[str, dict],
+    positions: dict[str, int],
+    window_ids: set[str],
+    item: dict,
+) -> str | None:
+    if fields.get("type") != "feedback":
+        return "admission_invalid_type"
+    if tuple(fields) != ("type", "feedback_id", "reply_id", "reason"):
+        return "admission_invalid_format"
+    feedback, reply = fields["feedback_id"], fields["reply_id"]
+    if (
+        feedback != item["message_id"]
+        or item.get("origin") != "member"
+        or feedback not in window_ids
+        or by_id[feedback]["role"] not in _ROLE_MEMBER
+    ):
+        return "admission_invalid_feedback_id"
+    member = by_id[feedback]
+    if reply not in window_ids or by_id[reply]["role"] not in _ROLE_AGENT:
+        return "admission_invalid_reply_id"
+    response = by_id[reply]
+    if positions[reply] <= positions[feedback] or response.get("turn_id") != (
+        member.get("turn_id") or feedback
+    ):
+        return "admission_invalid_reply_order"
+    if not (response.get("content") or "").strip():
+        return "admission_empty_reply"
+
+    # Only an exact match at the declared source may reach normal quote resolution.
+    field = item.get("source_path", "/content")
+    quote = item.get("quote")
+    if field != "/content" and not any(
+        a["source_path"] == field for a in _attachment_inputs(member)
+    ):
+        return "admission_invalid_feedback_source"
+    if (
+        not isinstance(quote, str)
+        or not quote.strip()
+        or quote not in (text_at(member, field) or "")
+    ):
+        return "admission_invalid_feedback_quote"
+    return None
+
+
 def _admission_error(
     fields: dict[str, str],
     by_id: dict[str, dict],
@@ -984,6 +1030,9 @@ def _admission_error(
     """Check structural evidence only. The writer decides what failed and why."""
     if not fields:
         return "admission_invalid_format"
+    card = item.get("card")
+    if isinstance(card, dict) and card.get("status") == "candidate":
+        return _candidate_error(fields, by_id, positions, window_ids, item)
     path = fields.get("type")
     if path == "trial":
         required = ("type", "subproblem", "failure_count", "failure_ids", "success_id", "reason")
@@ -1039,6 +1088,27 @@ def _admission_error(
     return None
 
 
+def _unique_experience_quote(quote: Any, window: list[dict], by_id: dict[str, dict]) -> dict | None:
+    """Relocate only verbatim text visible in this window. Offsets belong to the original."""
+    if not isinstance(quote, str) or not quote.strip() or OMISSION in quote:
+        return None
+    match = None
+    for row in window:
+        fields = [("/content", row["content"])]
+        fields.extend((a["source_path"], a["text"]) for a in row.get("attachments", []))
+        for path, visible in fields:
+            if quote not in visible:
+                continue
+            if match is not None:
+                return None
+            original = text_at(by_id[row["id"]], path) or ""
+            start = original.find(quote)
+            if start < 0 or original.find(quote, start + 1) >= 0:
+                return None
+            match = source_ref(row["id"], path, start, start + len(quote))
+    return match
+
+
 def _verify_drafts(
     raw_drafts: list,
     episode: dict,
@@ -1050,8 +1120,11 @@ def _verify_drafts(
     aliases: dict[str, str] | None = None,
     truncations: dict[str, list[str]] | None = None,
     window_ids: set[str] | None = None,
+    experience_window: list[dict] | None = None,
     experience_positions: dict[str, int] | None = None,
     success_ids: dict[str, str] | None = None,
+    reply_ids: dict[str, str] | None = None,
+    feedback_ids: dict[str, str] | None = None,
     visible_text: dict[str, str] | None = None,
     judge: Any | None = None,
 ) -> tuple[list[dict], list[dict]]:
@@ -1118,6 +1191,35 @@ def _verify_drafts(
         ):
             _note(notes, item, "message_not_in_window")
             continue
+        field = item.get("source_path", "/content")
+        quote = item.get("quote")
+        experience = item.get("kind") == "experience"
+        found = resolve_quote(
+            row,
+            quote,
+            field,
+            clipped=experience
+            and isinstance(field, str)
+            and field in (truncations or {}).get(mid, ()),
+        )
+        if (
+            found is None
+            and experience
+            and experience_window
+            and any(visible["id"] == mid for visible in experience_window)
+        ):
+            match = _unique_experience_quote(quote, experience_window, by_id)
+            # Do not transfer authorship to another member's turn. Derive chronology,
+            # supporting replies and all evidence below from the corrected source.
+            if (
+                match
+                and witnesses.get(match["message_id"]) is member
+                and (window_ids is None or match["message_id"] in window_ids)
+            ):
+                found = (match["source_path"], match)
+                mid = match["message_id"]
+                row = by_id[mid]
+                item = {**item, "message_id": mid}
         turn = str(member.get("turn_id") or member["message_id"])
         support = {
             mid: later
@@ -1140,12 +1242,25 @@ def _verify_drafts(
             episode_messages=by_id,
             visible_text=visible_text,
             judge=judge,
-            clipped=item.get("source_path", "/content") in (truncations or {}).get(mid, ()),
+            found=found,
         )
         if draft:
             if draft["kind"] == "experience":
-                assert success_ids is not None
-                success_ids[draft["draft_id"]] = fields["success_id"]
+                assert (
+                    success_ids is not None and reply_ids is not None and feedback_ids is not None
+                )
+                key = draft["draft_id"]
+                # The last draft for this identity wins, including its evidence.
+                if key in valid:
+                    for ids in (success_ids, reply_ids, feedback_ids):
+                        ids.pop(key, None)
+                if draft["card"].get("status") == "candidate":
+                    draft["card"]["validation_witnessed"] = False
+                    reply_ids[key] = fields["reply_id"]
+                elif draft["card"].get("status") == "verified":
+                    success_ids[key] = fields["success_id"]
+                    if fields["type"] == "feedback":
+                        feedback_ids[key] = fields["feedback_id"]
             valid[draft["draft_id"]] = draft
     return legacy.restore(list(valid.values())), legacy.restore(notes)
 
