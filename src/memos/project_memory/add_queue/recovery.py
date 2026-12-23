@@ -23,6 +23,7 @@ _RETRYABLE = {
     "MODEL_CALL_FAILED",
     "STORE_UNAVAILABLE",
     "VERSION_CONFLICT",
+    "VERSION_CONFLICT_RETRY_EXHAUSTED",
     "LEASE_EXPIRED",
     "ModelError",
     "TimeoutError",

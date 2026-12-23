@@ -7,7 +7,7 @@ import pytest
 
 from memos.project_memory import add_index
 from memos.project_memory.add_index import index_changeset
-from memos.project_memory.add_merge import VersionConflictError
+from memos.project_memory.add_merge import StaleSnapshot
 from tests.project_memory import test_add_commit as db
 from tests.project_memory.test_committed_retrieval import _changeset, _episode
 
@@ -120,7 +120,7 @@ def test_concurrent_repair_cannot_replace_new_text_vector(store):
     with store.transaction() as cur:
         cur.execute("""UPDATE project_entries SET version=version+1, content='concurrent',
                        embedding='[0,0,1]'""")
-    with pytest.raises(VersionConflictError):
+    with pytest.raises(StaleSnapshot):
         db.commit(store, "new", change)
     assert _rows(store)["concurrent"]["vector"] == "[0,0,1]"
     assert "progress new" not in _rows(store)
@@ -227,7 +227,7 @@ def test_attached_append_rechecks_reused_model_at_commit(store, race):
             cur.execute("""UPDATE topics SET extra=extra || '{"embedding_model_id":"other"}'""")
             cur.execute("""UPDATE project_entries SET embedding='[0,1,0]',
                            extra=extra || '{"_projection_key":"different"}'""")
-        with pytest.raises(VersionConflictError):
+        with pytest.raises(StaleSnapshot):
             db.commit(store, "attached", edit)
         assert _rows(store)["history 0"]["vector"] == "[0,1,0]"
         assert "池大小设为 16" not in _rows(store)

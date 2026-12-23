@@ -11,12 +11,14 @@ from typing import TYPE_CHECKING, TypeVar
 
 from memos.project_dbs.exceptions import LeaseLostError
 
+from .config import s4_settings
+
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
 
-MAX_SECONDS = 1200
+MAX_SECONDS = s4_settings().prepare_seconds
 T = TypeVar("T")
 _active: ContextVar[tuple[float, threading.Event] | None] = ContextVar("entry_run", default=None)
 
