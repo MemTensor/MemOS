@@ -732,7 +732,7 @@ def test_formation_preserves_unfiled_decision_ids(store, project_db, by_count):
             )
         )
         _drain(runtime)
-        assert runtime.status(task["task_id"], user)["status"] == "completed"
+        assert runtime.status(task["task_id"], user)["status"] == "running"
 
     def decisions():
         hits, _ = reader.recall(scope, "pool", None, None, 10, 0)
@@ -853,7 +853,7 @@ def test_formation_reuses_topic_and_preserves_conflicting_decision(store, projec
                             messages=[{"message_id": user, "role": "user", "content": content}])
         )["task_id"]  # fmt: skip
         _drain(worker)
-        assert worker.status(task, user)["status"] == "completed"
+        assert worker.status(task, user)["status"] == "running"
         if worker is seed:
             assert seed.form_due_spaces()
             (topic_before,) = store.read_topics("test")
@@ -1042,6 +1042,8 @@ def test_multimodal_add_completes_when_recalled_topic_has_legacy_experience(
 
     # Without a candidate, the worker can finish without ever loading the old card.
     assert any(call.args[0] == "episode.assign" for call in hub.write.call_args_list)
+    assert runtime.status(task["task_id"], "member")["status"] == "running"
+    assert runtime.form_space("test", force=True)["ran"]
     assert runtime.status(task["task_id"], "member")["status"] == "completed"
 
 
@@ -1156,7 +1158,7 @@ def test_greeting_with_inline_release_notes_reaches_timeline(store, project_db):
     )
     runtime.acceptance.close_open("test")
     _drain(runtime)
-    assert runtime.status(task["task_id"], "member")["status"] == "completed"
+    assert runtime.status(task["task_id"], "member")["status"] == "running"
     runtime.form_due_spaces()
     (topic,) = store.read_topics("test")
     assert [entry["content"] for entry in topic["timeline"]] == facts
@@ -1409,12 +1411,14 @@ def test_two_spaces_eighty_messages_publish_five_topics(
     published = set()
     for space, task in tasks.items():
         state = runtime.status(task, "member")
-        assert state["status"] == "completed", state
+        assert state["status"] == "running", state
         assert not state["memory_views"]["project"]["memory_ids"]
         assert len(store.read_staged(space)) == 10
         formed = runtime.flush(space)
         assert formed["formation"]["ran"], formed
-        after = runtime.status(task, "member")["memory_views"]["project"]
+        result = runtime.status(task, "member")
+        assert result["status"] == "completed"
+        after = result["memory_views"]["project"]
         ids = set(after["memory_ids"])
         assert len(ids) == 5 and not ids.intersection(published)
         published.update(ids)
@@ -1559,7 +1563,7 @@ def test_reused_message_ids_reach_both_tasks_and_timeline_entries(store, project
     ]
     (eid,) = runtime.acceptance.close_open("test")
     _drain(runtime)
-    assert [runtime.status(task, "member")["status"] for task in tasks] == ["completed"] * 2
+    assert [runtime.status(task, "member")["status"] for task in tasks] == ["running"] * 2
     assert [d["origin_task_id"] for d in store.load_episode(eid)["drafts"]] == tasks
     runtime.form_due_spaces()
     (topic,) = store.read_topics("test")
@@ -1637,3 +1641,43 @@ def test_expired_final_planning_attempt_does_not_block_next_episode(store, proje
     assert result["ran"] and set(result["moved"]) == {healthy["id"]}
     assert not store.read_staged("test", background=True)
     assert set(runtime.flush("test")["formation"]["moved"]) == {bad["id"]}
+
+
+def test_shared_formation_reports_exhaustion_to_each_member(store, project_db, monkeypatch):
+    from memos.project_memory import add_runtime
+    from tests.project_memory.helpers import task_status
+
+    hub = _staging_hub()
+    runtime = _settled_runtime(store, project_db, hub)
+    with store.transaction(readonly=True) as cur:
+        cur.execute("SELECT task_ids FROM add_jobs")
+        tasks = [row["task_ids"][0] for row in cur.fetchall()]
+    assert len(tasks) == 2
+
+    def interrupted(*args, **kwargs):
+        # A storage outage preserves a joint checkpoint even on the last attempt.
+        raise ConnectionError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(add_runtime, "commit_formation", interrupted)
+        for state in ("running", "running", "failed"):
+            assert runtime.form_space("test")["reason"] == "STORE_UNAVAILABLE"
+            (topic,) = store.read_topics("test")
+            for task in tasks:
+                result = task_status(store, project_db, task)
+                assert result["memory_views"]["project"]["memory_ids"] == [topic["id"]]
+                assert result["status"] == state
+    assert runtime.form_space("test", force=True)["ran"]
+    assert all(task_status(store, project_db, t)["status"] == "completed" for t in tasks)
+
+
+def test_unassigned_formation_completes_without_a_topic(store, project_db):
+    runtime = _runtime(store, project_db, _staging_hub(cluster=False))
+    task = _add(runtime, "alice", "Pool size is 8 connections.", run=False)["task_id"]
+    runtime.acceptance.close_open("test")
+    _drain(runtime)
+    assert runtime.status(task, "alice")["status"] == "running"
+    assert runtime.form_space("test")["ran"]
+    result = runtime.status(task, "alice")
+    assert result["status"] == "completed"
+    assert result["memory_views"]["project"]["memory_ids"] == []

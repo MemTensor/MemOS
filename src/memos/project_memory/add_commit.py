@@ -760,6 +760,11 @@ def _write_staged_updates(
             "attempts": update["attempts"],
             "moved_to": target,
         }
+        # Detached plans and their retry budget live on just one batch member.
+        # Let the others find it by primary key while their receipts are pending.
+        attachment = changes.get("attachment")
+        if target and attachment and not skip and attachment["owner"] != episode["id"]:
+            staged["formation_owner"] = attachment["owner"]
         previous = (episode.get("organize_result") or {}).get("staged") or {}
         if update["attempts"] > int(previous.get("attempts") or 0):
             staged["last_attempt_at"] = now.isoformat()
