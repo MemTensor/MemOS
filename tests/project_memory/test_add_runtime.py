@@ -106,6 +106,16 @@ def _staging_hub(*, cluster=True, formation_error=False):
                     ],
                 }
             ids = [ep["id"] for ep in inputs["episodes"]]
+            if inputs["phase"] == "match":
+                return {
+                    "clusters": [
+                        {
+                            "episode_ids": ids,
+                            "topic_id": inputs["existing_topics"][0]["id"],
+                            "same_deliverable": True,
+                        }
+                    ]
+                }
             return {
                 "clusters": [
                     {
@@ -322,6 +332,8 @@ def test_flush_bounds_staged_reads_and_leaves_concurrent_completions_for_next_sn
     result = runtime.flush("test")
     assert list(map(len, reads)) == [1, 1]
     assert set(result["formation"]["moved"]) == ready
+    (created,) = result["formation"]["created_topic_ids"]
+    assert set(result["formation"]["moved"].values()) == {created}
     assert result["staged_remaining"] == 1
     assert runtime.flush("test")["staged_remaining"] == 0
 
