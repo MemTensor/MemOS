@@ -14,7 +14,7 @@ from memos.project_dbs.exceptions import LeaseLostError
 from memos.project_dbs.item import AddJob, AddStage, JsonPart
 from memos.project_memory.add_acceptance import AddAcceptance
 from memos.project_memory.add_commit import EpisodeFenceError
-from memos.project_memory.add_queue.steps.common import AddResult, AddStep, RetryLaterError
+from memos.project_memory.add_queue.steps.common import AddResult, AddStep
 from memos.project_memory.add_queue.worker import Worker
 from memos.project_memory.add_runtime import EpisodeAddRuntime
 from memos.project_memory.judge import LLMBackend, ModelError
@@ -153,7 +153,6 @@ def test_split_does_not_log_child_or_completion(worker, job, caplog):
     ("error", "attempt", "event"),
     [
         (ModelError("private-text"), 1, "job_retry"),
-        (RetryLaterError(timedelta(seconds=1), count_attempt=False), 2, "job_retry"),
         (ValueError("private-text"), 0, None),
         (ModelError("private-text"), 2, "job_retry"),
         (ValueError("private-text"), 2, None),
@@ -331,7 +330,11 @@ def test_close_on_accept_keeps_closed_episode_ids(events):
     store = Mock(schema_name="test")
     cursor = Mock(rowcount=1)
     cursor.fetchall.return_value = [{"id": "sp", "project_id": "p"}]
-    cursor.fetchone.side_effect = [{"last_seq": 0, "last_turn": 0}, None]
+    cursor.fetchone.side_effect = [
+        {"last_seq": 0, "last_turn": 0},
+        None,
+        {"previous_episode_id": None},
+    ]
 
     store.transaction.return_value = nullcontext(cursor)
     request = SimpleNamespace(
@@ -347,7 +350,11 @@ def test_close_matching_no_open_job_logs_no_closure(events):
     store = Mock(schema_name="test")
     cursor = Mock(rowcount=0)  # another request closed it first: nothing to report here
     cursor.fetchall.return_value = [{"id": "sp", "project_id": "p"}]
-    cursor.fetchone.side_effect = [{"last_seq": 0, "last_turn": 0}, None]
+    cursor.fetchone.side_effect = [
+        {"last_seq": 0, "last_turn": 0},
+        None,
+        {"previous_episode_id": None},
+    ]
 
     store.transaction.return_value = nullcontext(cursor)
     request = SimpleNamespace(
@@ -368,3 +375,30 @@ def test_unpersisted_failure_emits_no_transition(worker, job, caplog, retry):
     assert "event=job_retry" not in caplog.text
     assert "event=episode_finished" not in caplog.text
     # The failure warning is still logged even though the state could not be recorded.
+
+
+def test_deferred_work_has_no_exception_or_failure_event(worker, job, caplog):
+    from memos.project_memory.add_queue.steps.common import RetryLater
+
+    worker.step.run.return_value = AddResult(
+        target=job.stage, retry=RetryLater(timedelta(seconds=1), "ATTACHMENTS_PENDING")
+    )
+    with caplog.at_level("INFO"):
+        worker.run_job(job)
+    worker.db.retry_job.assert_called_once()
+    assert worker.db.retry_job.call_args.args[2] is None
+    assert worker.db.retry_job.call_args.kwargs["count_attempt"] is False
+    assert "error_type" not in caplog.text and "job_retry" not in caplog.text
+    worker.step.save.assert_not_called()
+
+
+def test_terminal_s4_conflict_only_names_the_prd_reason(worker, job, events):
+    from memos.project_memory.add_merge import StaleSnapshot
+    from memos.project_memory.config import s4_settings
+
+    job.stage = AddStage.ORGANIZE_ENTRIES
+    job.attempt = s4_settings().max_retries
+    worker._retry(job, timedelta(seconds=1), True, StaleSnapshot("moved"))
+    assert worker.db.retry_job.call_args.args[2]["reason"] == "VERSION_CONFLICT_RETRY_EXHAUSTED"
+    assert "StaleSnapshot" not in str(events)
+    assert events[-1]["reason"] == "VERSION_CONFLICT_RETRY_EXHAUSTED"

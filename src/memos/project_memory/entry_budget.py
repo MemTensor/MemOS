@@ -1,4 +1,4 @@
-"""Bound one entry preparation, including synchronous providers that cannot be cancelled."""
+"""Bound one extraction or entry preparation, including synchronous providers that cannot be cancelled."""
 
 from __future__ import annotations
 
@@ -11,12 +11,14 @@ from typing import TYPE_CHECKING, TypeVar
 
 from memos.project_dbs.exceptions import LeaseLostError
 
+from .config import s4_settings
+
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
 
-MAX_SECONDS = 1200
+MAX_SECONDS = s4_settings().prepare_seconds
 T = TypeVar("T")
 _active: ContextVar[tuple[float, threading.Event] | None] = ContextVar("entry_run", default=None)
 
@@ -28,10 +30,10 @@ def remaining() -> float | None:
         return None
     until, cancelled = active
     if cancelled.is_set():
-        raise LeaseLostError("Entry work cancelled")
+        raise LeaseLostError("Project Add stage cancelled")
     left = until - time.monotonic()
     if left <= 0:
-        raise TimeoutError("Entry preparation deadline")
+        raise TimeoutError("Project Add stage deadline")
     return left
 
 
@@ -49,12 +51,14 @@ def guarded(work: Callable[[], T], renew: Callable[[], None], interval: float) -
             result.set_exception(exc)
 
     context = copy_context()
-    threading.Thread(target=context.run, args=(run,), daemon=True, name="entry-prepare").start()
+    threading.Thread(
+        target=context.run, args=(run,), daemon=True, name="project-add-prepare"
+    ).start()
     try:
         while True:
             left = deadline - time.monotonic()
             if left <= 0:
-                raise TimeoutError("Entry preparation deadline")
+                raise TimeoutError("Project Add stage deadline")
             try:
                 outcome = result.result(timeout=min(left, interval))
             except TimeoutError:
@@ -64,7 +68,7 @@ def guarded(work: Callable[[], T], renew: Callable[[], None], interval: float) -
                     renew()
             else:
                 if time.monotonic() >= deadline:
-                    raise TimeoutError("Entry preparation deadline")
+                    raise TimeoutError("Project Add stage deadline")
                 return outcome
     finally:
         cancelled.set()

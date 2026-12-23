@@ -6,7 +6,7 @@ import pytest
 
 from memos.project_memory import decision_status as status
 from memos.project_memory.add_index import index_changeset
-from memos.project_memory.add_merge import VersionConflictError, prepare_merge
+from memos.project_memory.add_merge import StaleSnapshot, prepare_merge
 from memos.project_memory.judge import Answer, ModelError
 from tests.project_memory import test_decision_status as db
 
@@ -20,6 +20,7 @@ REST = "All APIs except payment APIs use a timeout of 30 seconds."
 def _partial(old, new):
     return {
         "actions": [db.change(old, "archived", new), db.change(new, "active")],
+        "retained_verified": {old: True},
         "partial_replacements": [
             {
                 "old_id": old,
@@ -86,7 +87,7 @@ def test_no_history_still_judges_every_incoming_decision_together():
     scope, _, payload = hub.write.call_args.args
     assert scope == "dec.status" and payload["new_decisions"] == new
     assert payload["existing_decisions"] == []
-    assert [call.args[0] for call in hub.judge.call_args_list] == ["dec.retained"]
+    hub.judge.assert_not_called()
 
 
 def test_selected_history_and_all_new_share_one_status_call():
@@ -159,8 +160,6 @@ def test_real_store_judges_first_add_then_selects_history_and_skips_replay(setup
     hub = Mock()
 
     def screen(scope, state, questions):
-        if scope == "dec.retained":
-            return {"d0": Answer("d0", "yes")}
         assert scope == "dec.select"
         (draft,) = state["incoming"]
         assert draft["candidates"] == ["d0"]
@@ -214,6 +213,31 @@ def test_invalid_partial_plan_retries_once_without_committing_partial_state():
     assert "partial_replacements" in hub.write.call_args.args[2]["validation_error"]
     assert "Correct the previous validation error" in hub.write.call_args.args[1]
     assert '"partial_replacements":[]' in hub.write.call_args.args[1]
+
+
+def test_retry_preserves_split_after_mixed_replacement_actions():
+    hub = Mock()
+    mixed = _partial("a", "x")
+    mixed["actions"][1].update(updated_content=NEW, inherit_from=[])
+    hub.write.side_effect = [mixed, _partial("a", "x")]
+    parts = {}
+    status.judge_batch(hub, [_event("a", 1, OLD)], [_event("x", 2, NEW)], retained=parts)
+    assert set(parts) == {"R1"}
+    assert "keep the split" in hub.write.call_args.args[1]
+    assert "each split old_id mapped to true" in hub.write.call_args.args[1]
+
+
+def test_retry_retires_the_objection_that_proposed_the_winning_value():
+    hub = Mock()
+    old = [db.event("a", 1), dict(db.event("b", 2, 2), parent_decision_id="a")]
+    common = [db.change("a", "archived", "x"), db.change("x", "active")]
+    hub.write.side_effect = [
+        {"actions": [*common, {"id": "b", "action": "join", "target_id": "x"}]},
+        {"actions": [*common, db.change("b", "archived", "x")]},
+    ]
+    changes = status.judge_batch(hub, old, [db.event("x", 3)])
+    assert changes["b"]["status"] == status.ARCHIVED
+    assert "winning value" in hub.write.call_args.args[1]
 
 
 def test_evidence_deduplication_is_lossless():
@@ -279,7 +303,7 @@ def test_same_batch_scope_is_verified_and_persists_once(setup, monkeypatch, sele
     assert target["extra"]["scope_quote"] == subject
     target["extra"]["scope_quote"] = "Every night"
     target["content"] = "[Scope: Every night] " + new
-    with pytest.raises(VersionConflictError, match="inherited scope"):
+    with pytest.raises(StaleSnapshot, match="inherited scope"):
         db.commit(store, changes)
     changes = prepare_merge(hub, plan, store=store)
     db.commit(store, changes)
@@ -316,11 +340,6 @@ def test_same_batch_split_persists_both_sides_and_replays(setup, monkeypatch, se
     store, plan = _same_batch_plan(setup, monkeypatch, select, OLD, NEW)
     hub = Mock()
 
-    def review(scope, state, questions):
-        assert scope == "dec.retained"
-        return {"d0": Answer("d0", "yes")}
-
-    hub.judge.side_effect = review
     hub.write.return_value = _partial("d0", "d1")
     changes = prepare_merge(hub, plan, store=store)
     topic_ids = db.commit(store, changes)["topic_ids"]
@@ -346,3 +365,70 @@ def test_split_needs_a_later_incoming_replacement(day):
     hub.write.return_value = _partial("a", "b")
     with pytest.raises(ModelError, match="later"):
         status.judge_batch(hub, [], [_event("a", 2, OLD), _event("b", day, NEW)], retained={})
+
+
+@pytest.mark.parametrize("mode", ["missing", "partial", "timeout", "malformed", "open"])
+def test_status_screens_its_own_candidates_in_one_generation(mode):
+    from memos.project_memory.judge import ModelHub
+    from tests.project_memory.test_model_hub import FakeJev, FakeLLM
+
+    old = [_event("a", 1, OLD), _event("b", 1, "Keep logs.")]
+    new = [_event("x", 2, NEW)]
+    reply = _partial("a", "x")
+    reply["selection"] = {"x": "matched", "x:a": "partial:a.c1"}
+    llm = FakeLLM(reply)
+    jev = FakeJev(error=ModelError("timeout") if mode == "timeout" else None)
+    backends = {"missing": {}, "partial": {"topic": jev}}.get(mode, {"merge.decision": jev})
+    hub = ModelHub(llm, backends)
+    if mode == "open":
+        hub._breakers.open = Mock(return_value=True)
+    deps = {}
+    parts = {}
+    changes = status._route(hub, old, new, {"x": ["a", "b"]}, parts, deps)
+    assert deps == {"x": ["a"]} and changes["a"]["status"] == 1
+    assert parts["R1"]["content"] == REST
+    assert len(llm.calls) == 1 and "history_candidates" in str(llm.calls[0])
+    system = llm.calls[0][0]["content"]
+    assert "missing entry" not in system
+    assert "history_matches and selection" in system
+    assert len(jev.calls) == int(mode in ("timeout", "malformed"))
+
+
+def test_inline_selection_cannot_grant_other_candidates():
+    hub = Mock()
+    hub.judge.side_effect = ModelError("down")
+    hub.write.return_value = {
+        "selection": {"x": "matched", "x:b": "replace:b.c1"},
+        "actions": [db.change("b", "archived", "x"), db.change("x", "active")],
+    }
+    with pytest.raises(ModelError, match="dec.select"):
+        status._route(
+            hub,
+            [_event("a", 1, OLD), _event("b", 1, OLD)],
+            [_event("x", 2, NEW)],
+            {"x": ["a"]},
+            None,
+        )
+    hub.judge.assert_called_once()
+    assert hub.write.call_count == 2
+
+
+def test_inline_status_checkpoint_preserves_matches_and_draft_boundaries():
+    from memos.project_memory.entry_checkpoint import checkpoints
+
+    saved = {}
+    old = [_event("a", 1, OLD), _event("b", 1, "Keep logs.")]
+    hub = Mock()
+    hub.judge.side_effect = ModelError("down")
+    hub.write.return_value = {
+        "selection": {"x": "matched", "x:a": "conflict:a.c1"},
+        "actions": [db.change("x", "conflict", "a")],
+    }
+    for _ in range(2):
+        deps = {}
+        with checkpoints(saved, saved.update):
+            status._route(hub, old, [_event("x", 2, NEW)], {"x": ["a", "b"]}, None, deps)
+        assert deps == {"x": ["a"]}
+    hub.write.assert_called_once()
+    with checkpoints(saved, saved.update), pytest.raises(ModelError, match="dec.select"):
+        status._route(hub, old, [_event("x", 2, NEW)], {"x": ["b"]}, None, {})

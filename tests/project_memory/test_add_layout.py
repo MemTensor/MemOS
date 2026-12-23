@@ -15,6 +15,7 @@ from memos.project_memory.add_index import topic_item_content
 from memos.project_memory.add_layout import (
     child_key,
     current_schema,
+    load_commit_topics,
     load_topics,
     topic_create,
     topic_update,
@@ -124,6 +125,21 @@ def _write(store, *, creates=(), updates=()):
             ),
             schema=store.schema_name,
         )
+
+
+def test_legacy_experience_commit_check_matches_full_read(store):
+    (created,) = _write(store, creates=[topic_create(TOPIC)])
+    with store.transaction() as cursor:
+        cursor.execute(
+            """UPDATE project_entries
+               SET extra = jsonb_set(extra, '{card}',
+                   '{"task_intent":"export","problem":"timeout","principle":"paginate"}'::jsonb)
+               WHERE entry_type = 'experience'"""
+        )
+        (checked,) = load_commit_topics(cursor, "space", [created.topic_id])
+    (topic,) = store.read_topics("space")
+    assert checked["experiences"][0]["card"]["apply_steps"] == "paginate"
+    assert topic["experiences"][0]["card"]["apply_steps"] == "paginate"
 
 
 def test_entries_round_trip_with_storage_ids_and_chat_time_order(store):

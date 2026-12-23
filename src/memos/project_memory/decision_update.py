@@ -24,6 +24,10 @@ def validate_updates(changes: dict, known: dict, pending: set, splits: dict, mat
             parents.setdefault(change["target_id"], {})[source] = known[source]
     for key, item in changes.items():
         prior = parents.get(key, {})
+        if item.get("write_type") == "overwrite":
+            if key in split_targets:
+                raise ModelError("dec.status overwrite cannot split an existing decision")
+            continue
         if "updated_content" not in item and "inherit_from" not in item:
             if key not in split_targets and any(
                 match["id"] in prior
@@ -86,7 +90,7 @@ def validate_updates(changes: dict, known: dict, pending: set, splits: dict, mat
 
 def attach_sources(cur: Any, space: str, pending: dict, changes: dict, active: set) -> None:
     """Resolve evidence under the commit lock. Never copy an old vote as a new confirmation."""
-    from .add_merge import VersionConflictError
+    from .add_merge import StaleSnapshot
 
     required = {parent for item in changes.values() for parent, _ in item.get("inherit_from", [])}
     if not required:
@@ -95,7 +99,7 @@ def attach_sources(cur: Any, space: str, pending: dict, changes: dict, active: s
     stored = required - parents.keys()
     if stored:
         if stored - active:
-            raise VersionConflictError("dec.status inherited source is no longer active")
+            raise StaleSnapshot("dec.status inherited source is no longer active")
         cur.execute(sql.RETAINED_DECISION_PARENTS, (space, sorted(stored)))
         parents.update({row["id"]: row for row in cur.fetchall()})
     for key, item in changes.items():
@@ -110,11 +114,11 @@ def attach_sources(cur: Any, space: str, pending: dict, changes: dict, active: s
                 or before.get("status") != EntryStatus.ARCHIVED
                 or before.get("target_id") != key
             ):
-                raise VersionConflictError("dec.status inherited source lost its replacement edge")
+                raise StaleSnapshot("dec.status inherited source lost its replacement edge")
             original = parents[parent]["extra"].get("sources") or []
             eligible = original[:1] + [s for s in original[1:] if s.get("type") == "supporting"]
             if type(index) is not int or not 0 <= index < len(eligible):
-                raise VersionConflictError("dec.status missing inherited source")
+                raise StaleSnapshot("dec.status missing inherited source")
             source = eligible[index]
             _append_support(sources, source)
         # Leave the staged draft intact for replay and validation.

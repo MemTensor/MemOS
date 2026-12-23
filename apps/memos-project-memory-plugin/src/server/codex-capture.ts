@@ -3,14 +3,14 @@ import { Worker, isMainThread } from 'node:worker_threads';
 import { setImmediate as yieldToIO } from 'node:timers/promises';
 import { sanitizeCodexReceipt } from '../storage/sanitize-content.ts';
 import { createHash, randomUUID } from 'node:crypto';
-import { open, readdir, stat } from 'node:fs/promises';
+import { readdir, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { AgentEvent } from '../adapters/types.ts';
 import { isoTime, object, textField } from '../adapters/_shared/transcript.ts';
 import { currentBudget, throwIfExpired } from '../adapters/_shared/deadline.ts';
-import { parseCodexRollout, readCodexRollout } from '../adapters/codex-cli/rollout.ts';
+import { openRollout, parseCodexRollout, readCodexRollout } from '../adapters/codex-cli/rollout.ts';
 import { codexReaderVersion, type CodexReaderState, type CodexSnapshot } from '../adapters/codex-cli/types.ts';
 import type { Config } from '../config/config.ts';
 import { readSessionTitles } from '../adapters/session-titles.ts';
@@ -109,9 +109,10 @@ function pageHeader(row: Record<string, unknown>, payload: Record<string, unknow
 /** Verify both coordinates against the parent's JSONL, including the newline.
  * Never allocate from a host-supplied offset or choose a parent by mtime. */
 async function hasPageBoundary(path: string, offset: number, start: number, end: number): Promise<boolean> {
-    const file = await open(path, 'r');
+    const file = await openRollout(path);
     try {
-        if ((await file.stat()).size < offset) return false;
+        const info = await file.stat();
+        if (!info.isFile() || info.size < offset) return false;
         const newline = Buffer.alloc(1);
         if ((await file.read(newline, 0, 1, offset - 1)).bytesRead !== 1 || newline[0] !== 10) return false;
         let ordinal = start;
@@ -176,8 +177,9 @@ export async function sourceFiles(directory: string, depth = 4): Promise<string[
 }
 
 export async function sourceHeader(path: string): Promise<Header | undefined> {
-    const file = await open(path, 'r');
+    const file = await openRollout(path);
     try {
+        if (!(await file.stat()).isFile()) return undefined;
         const chunks: Buffer[] = [];
         let size = 0;
         // A session header can contain base instructions considerably larger than 64 KiB.
@@ -210,6 +212,8 @@ export class CodexCapture {
     private pendingSources = new Map<string, CodexReaderState>();
     private closed = false;
     private reader?: Worker;
+    private stopping?: Promise<number>;
+    private requests = new Map<string, { resolve: (value: unknown) => void; reject: (error: Error) => void }>();
     private directories = new Map<string, {signature: string; paths: string[]; children: string[]}>();
     private headerStats = new Map<string, string>();
     private toolReaders = new Map<string, {state: CodexReaderState; snapshot: CodexSnapshot}>();
@@ -228,7 +232,7 @@ export class CodexCapture {
     close() {
         this.closed = true; this.pendingSources.clear(); this.readers.clear(); this.toolReaders.clear();
         this.directories.clear(); this.headerStats.clear();
-        if (this.reader) { void this.reader.terminate(); this.reader = undefined; }
+        return this.stopping ??= this.reader?.terminate();
     }
     private read(forceDiscovery: boolean): Promise<CapturePlan | undefined> {
         return this.request<CapturePlan>({capture: true, forceDiscovery});
@@ -236,30 +240,38 @@ export class CodexCapture {
     private request<T>(operation: {capture: true; forceDiscovery: boolean} | SourceLookup): Promise<T | undefined> {
         if (this.closed) return Promise.resolve(undefined);
         if (!this.store.db.location()) return ('capture' in operation ? this.plan(operation.forceDiscovery) : this.lookup(operation)) as Promise<T | undefined>;
-        const worker = this.reader ??= new Worker(new URL('./history-reader.ts', import.meta.url), {
-            workerData: {path: this.store.db.location(), options: {codexRoots: this.roots, home: this.store.home}},
-        });
+        const worker = this.reader ??= this.startReader();
         const id = randomUUID();
         return new Promise((resolve, reject) => {
-            const finish = () => { worker.off('message', message); worker.off('error', failure); worker.off('exit', exit); };
-            const message = (reply: {id?: string; result?: T; headers?: Header[]; error?: string}) => {
-                if (reply.id !== id) return;
-                finish();
-                if (reply.error) reject(new Error(reply.error));
-                else {
-                    if (this.closed) { resolve(undefined); return; }
-                    if (reply.headers) this.headers = new Map(reply.headers.map(header => [header.path, header]));
-                    resolve(reply.result);
-                }
-            };
-            const failure = (error: Error) => {
-                finish(); if (this.reader === worker) { this.reader = undefined; void worker.terminate(); }
-                if (this.closed) resolve(undefined); else reject(error);
-            };
-            const exit = () => failure(new Error('Codex 读取线程已停止'));
-            worker.on('message', message).once('error', failure).once('exit', exit);
-            worker.postMessage({...operation, id, config: this.store.config?.value} satisfies CodexReadRequest);
+            this.requests.set(id, { resolve: value => resolve(value as T | undefined), reject });
+            try { worker.postMessage({...operation, id, config: this.store.config?.value} satisfies CodexReadRequest); }
+            catch (error) { this.requests.delete(id); reject(error); }
         });
+    }
+    private startReader() {
+        const worker = new Worker(new URL('./history-reader.ts', import.meta.url), {
+            workerData: {path: this.store.db.location(), options: {codexRoots: this.roots, home: this.store.home}},
+        });
+        worker.on('message', (reply: {id: string; result?: unknown; headers?: Header[]; error?: string}) => {
+            const request = this.requests.get(reply.id);
+            if (!request) return;
+            this.requests.delete(reply.id);
+            if (this.closed) return request.resolve(undefined);
+            if (reply.error) return request.reject(new Error(reply.error));
+            if (reply.headers) this.headers = new Map(reply.headers.map(header => [header.path, header]));
+            request.resolve(reply.result);
+        });
+        let failure: Error | undefined;
+        worker.once('error', error => { failure = error instanceof Error ? error : new Error(String(error)); });
+        worker.once('exit', () => {
+            this.reader = undefined;
+            for (const request of this.requests.values()) {
+                if (this.closed) request.resolve(undefined);
+                else request.reject(failure ?? new Error('Codex 读取线程已停止'));
+            }
+            this.requests.clear();
+        });
+        return worker;
     }
     get sourceHeaders() { return [...this.headers.values()]; }
     /** Read-only identity checks share the capture reader and never transfer task bodies. */
@@ -309,7 +321,7 @@ export class CodexCapture {
             try {
                 const info = await stat(path), signature = `${info.dev}:${info.ino}:${info.size}:${info.mtimeMs}:${info.ctimeMs}`;
                 if (this.headerStats.get(path) === signature && this.headers.has(path)) continue;
-                const header = await sourceHeader(path);
+                const header = info.isFile() ? await sourceHeader(path) : undefined;
                 if (header) { this.headers.set(path, header); this.headerStats.set(path, signature); }
                 else { this.headers.delete(path); this.headerStats.delete(path); }
             } catch { this.headers.delete(path); this.headerStats.delete(path); }

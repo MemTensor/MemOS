@@ -5,7 +5,7 @@ from unittest.mock import Mock
 import pytest
 
 from memos.project_memory.add_index import index_changeset
-from memos.project_memory.add_merge import VersionConflictError, prepare_merge
+from memos.project_memory.add_merge import StaleSnapshot, prepare_merge
 from memos.project_memory.add_store import json_value
 from memos.project_memory.decision_status import judge_batch
 from memos.project_memory.judge import Answer, ModelError
@@ -43,8 +43,9 @@ def member(store, space, name, day, text):
 
 @pytest.mark.parametrize("mode", [None, "legacy"])
 @pytest.mark.parametrize("select", [True, False])
+@pytest.mark.parametrize("seed_day", [1, 3], ids=["in_order", "out_of_order"])
 def test_confirmations_preserve_one_id_across_sessions_retries_and_replacement(
-    setup, monkeypatch, select, mode
+    setup, monkeypatch, select, mode, seed_day
 ):
     if mode is None:
         monkeypatch.delenv("PROJECT_MEMORY_DECISION_MODE", raising=False)
@@ -54,7 +55,7 @@ def test_confirmations_preserve_one_id_across_sessions_retries_and_replacement(
     monkeypatch.setenv("PROJECT_MEMORY_DECISION_STATUS_TOP_K", "8" if select else "0")
     store, _, reader, tenant, space, _ = setup
     scope = Scope(tenant, (space,))
-    seed = db.prepare(store, member(store, space, "alice", 1, RULE), db.active)
+    seed = db.prepare(store, member(store, space, "alice", seed_day, RULE), db.active)
     db.commit(store, seed)
     root = seed["draft_entries"]["alice"]["entries"][0]
     hub = Mock()
@@ -76,25 +77,27 @@ def test_confirmations_preserve_one_id_across_sessions_retries_and_replacement(
         )
     stale = prepare(c)
     db.commit(store, first)
-    with pytest.raises(VersionConflictError):
+    with pytest.raises(StaleSnapshot):
         db.commit(store, stale)
     db.commit(store, prepare(c))
     with store.transaction(readonly=True) as cur:
         cur.execute("SELECT * FROM project_entries WHERE space_id=%s", (space,))
         (row,) = cur.fetchall()
     assert row["id"] == root and row["content"] == RULE and row["status"] == 0
+    assert row["chat_time"].day == seed_day
     assert row["user_ids"] == ["alice", "bob", "carol"]
     sources = row["extra"]["sources"]
     assert [s["conversation_id"] for s in sources] == ["alice", "bob", "carol"]
     assert [s["type"] for s in sources] == ["primary", "confirmation", "confirmation"]
     assert sources[1]["quote"] == b["staging_episode"]["drafts"][0]["quote"]
+    assert sources[1]["chat_time"] == db.event("bob", 2)["chat_time"]
     assert [s["conversation_id"] for s in reader.get(scope, root)["sources"]] == [
         "alice",
         "bob",
         "carol",
     ]
     monkeypatch.setenv("PROJECT_MEMORY_DECISION_SELECT", "false")
-    newer = member(store, space, "dana", 3, "Production callback timeout changed to 90 seconds.")
+    newer = member(store, space, "dana", 4, "Production callback timeout changed to 90 seconds.")
     db.commit(
         store,
         db.prepare(
@@ -180,6 +183,18 @@ def test_join_cannot_target_a_join_or_a_later_version():
     root = dict(db.event("later", 1), effective_time=db.event("split", 3)["chat_time"])
     with pytest.raises(ModelError, match="earlier or concurrent"):
         judge_batch(hub, [root], [db.event("early", 2)])
+    hub.write.return_value = {"actions": [db.change("later", "active"), join("early", "later")]}
+    with pytest.raises(ModelError, match="earlier or concurrent"):
+        judge_batch(hub, [], [db.event("early", 1), db.event("later", 2)])
+
+
+def test_out_of_order_confirmation_cannot_retire_a_newer_decision():
+    hub = Mock()
+    hub.write.return_value = {
+        "actions": [db.change("later", "archived", "early"), db.change("early", "active")]
+    }
+    with pytest.raises(ModelError, match="older event cannot retire"):
+        judge_batch(hub, [db.event("later", 2)], [db.event("early", 1)])
 
 
 def test_multiple_confirmations_and_a_different_scope_in_one_status_call():

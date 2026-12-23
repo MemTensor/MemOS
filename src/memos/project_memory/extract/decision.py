@@ -1,7 +1,7 @@
 """decision 抽取：提示词与输出字段。
 
 使用空间级 Decision 提示词，按配置启用局部替代。
-抽好后的准入（个人偏好、提问/征询）在 `extract/gates.py`，由 Jev 统一判断。
+抽取时一并排除个人偏好和提问，生成后由代码核对引文和来源。
 """
 
 from __future__ import annotations
@@ -39,6 +39,10 @@ def expand_rules(groups: list) -> list:
                 drafts.append({})
                 continue
             draft = {**rule, "message_id": group.get("message_id"), "kind": KIND}
+            # Some responses put context beside a single rule. Its references
+            # still go through the ordinary source and chronology checks.
+            if len(rules) == 1 and "context" in group:
+                draft.setdefault("context", group["context"])
             category = draft.get("category")
             if isinstance(category, str):
                 draft["category"] = _CATEGORY.get(category, category)

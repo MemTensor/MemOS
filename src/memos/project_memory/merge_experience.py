@@ -129,6 +129,7 @@ _SAME_PRACTICE = """`candidates` 里 id 为 `{cid}` 的经验卡，和 `new` 是
 
 本阶段仅负责过滤明确无关的经验，不判断具体更新动作。"""
 
+
 _MERGE_KEEP = (
     "`new` 和 `existing` 是否在解决同一个具体问题，且"
     " `proposal` 保留了双方仍成立的条件、关键步骤、验收标准和证据？"
@@ -516,9 +517,9 @@ def prepare_experiences(
             if k in rows and not experience_retired(rows[k])
         ]
         if set(draft.get("required_entry_ids", ())) - {c.id for c in candidates}:
-            from .add_merge import VersionConflictError
+            from .add_merge import StaleSnapshot
 
-            raise VersionConflictError("Experience retry target is no longer active")
+            raise StaleSnapshot("Experience retry target is no longer active")
         updates = _prepare_experience(
             hub, ep, draft, scope, rows, candidates, [ep, *(snapshots[t] for t in scope)], warnings
         )

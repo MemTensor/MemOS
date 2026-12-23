@@ -391,7 +391,7 @@ def _entry_payload(entry: AnyEntry) -> dict:
     if entry.entry_type == "decision":
         item["update_time"] = entry.update_time.isoformat()
     if entry.entry_type == "experience":
-        item.update(content=entry.content, version=entry.version)
+        item["version"] = entry.version
     return item
 
 
@@ -493,6 +493,7 @@ def _search_entry(entry, topic, score: float) -> dict:
         # Keep the same lifecycle calculation as the detail view.
         view = entry_view("experience", entry_item(entry), False)
         data.update(
+            content=extra.card.summary(),
             task_intent=extra.card.task,
             exp_status=extra.exp_status,
             confidence=extra.confidence,

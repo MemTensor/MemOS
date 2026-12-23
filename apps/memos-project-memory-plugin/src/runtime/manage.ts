@@ -4,6 +4,7 @@ import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync,
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
+import { adapterConfigured } from '../adapters/_shared/installation.ts';
 import { defaultDataDir } from '../config/config.ts';
 import { packagePath, sourceRuntime } from './paths.ts';
 import { currentRuntimeRevision, STORAGE_EPOCH } from './revision.ts';
@@ -79,7 +80,7 @@ function selectRelease(revision: string) {
     writeFileSync(temp, JSON.stringify({ current: revision, previous: old.current })); renameSync(temp, path);
 }
 
-export async function manageService(mode: 'ensure' | 'upgrade' = 'ensure'): Promise<{ url: string; pid?: number; revision?: string }> {
+export async function manageService(mode: 'ensure' | 'upgrade' = 'ensure', hookAgent?: string): Promise<{ url: string; pid?: number; revision?: string }> {
     if (process.env.MEMOS_PM_URL) {
         const value = await running(5000);
         if (!value) throw new Error('The specified local service is unavailable');
@@ -87,6 +88,9 @@ export async function manageService(mode: 'ensure' | 'upgrade' = 'ensure'): Prom
         return { url: requireCompatible(value), pid: value.health.pid, revision: value.health.runtimeRevision };
     }
     return withStartupLock(async previousUrl => {
+        // A reset may have finished while this hook was waiting for the startup lock.
+        if (hookAgent !== undefined && !adapterConfigured(hookAgent))
+            throw new Error('Hook adapter is not installed');
         const existing = await running(5000);
         const target = currentRuntimeRevision();
         if (existing && (mode === 'ensure' || existing.health.runtimeRevision === target))
@@ -142,6 +146,6 @@ if (import.meta.main) {
     try {
         const mode = process.argv[2] ?? 'ensure';
         if (mode !== 'ensure' && mode !== 'upgrade') throw new Error('Expected ensure or upgrade');
-        process.stdout.write(JSON.stringify(await manageService(mode)) + '\n');
+        process.stdout.write(JSON.stringify(await manageService(mode, process.argv[3])) + '\n');
     } catch (error) { process.stderr.write(String(error) + '\n'); process.exitCode = 1; }
 }

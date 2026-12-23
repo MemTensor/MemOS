@@ -13,14 +13,17 @@ from memos.context.context import ContextThreadPoolExecutor, model_log_context
 from memos.log import get_logger
 from memos.project_dbs.exceptions import LeaseLostError, ProjectDBError
 from memos.project_dbs.item import AddStage
-from memos.project_memory.add_commit import VersionConflictError
+from memos.project_memory.add_commit import StaleSnapshot
 from memos.project_memory.add_store import stage_name
+from memos.project_memory.config import s4_settings
 from memos.project_memory.entry_budget import guarded
+from memos.project_memory.entry_hot import queues
+from memos.project_memory.entry_quota import exhausted
 from memos.project_memory.judge import ModelError
 from memos.utils import timed_stage
 
 from .settings import QueueSettings
-from .steps.common import RetryLaterError, stage_error
+from .steps.common import AddResult, RetryLater, stage_error
 
 
 if TYPE_CHECKING:
@@ -34,8 +37,8 @@ logger = get_logger(__name__)
 
 # Model and embedding services: back off by attempts; S4 conflicts: a few random seconds so
 # Episodes that conflicted together do not read and conflict together again.
-MODEL_RETRY_SECONDS = 5
-CONFLICT_RETRY_SECONDS = (1, 5)
+MODEL_RETRY_SECONDS = s4_settings().model_retry_seconds
+CONFLICT_RETRY_SECONDS = (s4_settings().wait_min_seconds, s4_settings().wait_max_seconds)
 
 
 class Worker:
@@ -132,12 +135,34 @@ class Worker:
                         min(120.0, self.lease.total_seconds() / 5),
                     )
                     job.organize_result, job.topic_ids = pending.organize_result, pending.topic_ids
+                    job.drafts = pending.drafts
+                elif job.stage == AddStage.EXTRACT:
+                    # Model retries retain in-memory partial progress. A deadline or lost
+                    # heartbeat leaves only the last fenced window in storage.
+                    result = guarded(
+                        lambda: self.step.run(job),
+                        lambda: self.db.renew_extract_job(job, self.lease),
+                        min(120.0, self.lease.total_seconds() / 5),
+                    )
                 else:
                     result = self.step.run(job)
-            with self.db.transaction(snapshot=False) as tx:
-                # Advance first: the lease is checked before any business write.
-                self.db.advance_job(tx, job, result.target)
-                self.step.save(tx, job, result)
+            if isinstance(result, AddResult) and result.retry:
+                self._retry(job, result.retry.delay, False, result.retry)
+                return
+            try:
+                with self.db.transaction(snapshot=False) as tx:
+                    # Advance first: the lease is checked before any business write.
+                    self.db.advance_job(tx, job, result.target)
+                    self.step.save(tx, job, result)
+            except Exception as exc:
+                # A failed save rolls back its stage_done as well. Keep the work cost.
+                if isinstance(result, AddResult):
+                    exc.entry_run = {
+                        "run_ms": result.run_ms,
+                        "usage": result.usage,
+                        "error": type(exc).__name__,
+                    }
+                raise
         except LeaseLostError:
             timed_stage.emit_now(
                 "project_add",
@@ -147,11 +172,9 @@ class Worker:
                 attempt=job.attempt,
                 **({"applied": False} if job.stage == AddStage.ORGANIZE_ENTRIES else {}),
             )
-        except RetryLaterError as retry:
-            self._retry(job, retry.delay, retry.count_attempt, retry)
-        except VersionConflictError as e:
+        except StaleSnapshot as e:
             delay = timedelta(seconds=random.uniform(*CONFLICT_RETRY_SECONDS))
-            self._retry(job, delay, True, e)
+            self._retry(job, delay, job.stage != AddStage.ORGANIZE_TOPICS, e)
         except ModelError as e:
             delay = timedelta(seconds=MODEL_RETRY_SECONDS * 2 ** max(0, job.attempt))
             self._retry(job, delay, True, e)
@@ -182,26 +205,50 @@ class Worker:
                     accepted_at_ms=int(job.accept_time.timestamp() * 1000),
                 )
 
-    def _retry(self, job: AddJob, delay: timedelta, count_attempt: bool, error: Exception) -> None:
+        finally:
+            if job.stage == AddStage.ORGANIZE_ENTRIES:
+                queues.release(job.space_id, job.lease_token)
+
+    def _retry(
+        self, job: AddJob, delay: timedelta, count_attempt: bool, error: Exception | RetryLater
+    ) -> None:
         # A deferral that does not count as an attempt is not a failure: no error is stored.
         detail = (
             None
-            if isinstance(error, RetryLaterError) and not error.count_attempt
+            if not count_attempt or isinstance(error, StaleSnapshot)
             else {"type": type(error).__name__, "message": str(error)[:2000]}
         )
         try:
             if job.stage == AddStage.ORGANIZE_ENTRIES and count_attempt:
                 reason = "PREPARE_FAILED"
-                if isinstance(error, VersionConflictError):
+                if isinstance(error, StaleSnapshot):
                     reason = "VERSION_CONFLICT"
                 elif isinstance(error, ConnectionError | ProjectDBError):
                     reason = "STORE_UNAVAILABLE"
                 elif isinstance(error, ModelError | TimeoutError):
                     reason = "MODEL_CALL_FAILED"
                 detail = stage_error(job, reason, "项目记忆整理失败")
-                self.db.retry_job(job, delay, detail, entry_run=getattr(error, "entry_run", {}))
-            else:
-                self.db.retry_job(job, delay, detail, count_attempt=count_attempt)
+            run = getattr(error, "entry_run", {})
+            if isinstance(error, RetryLater):
+                run = {**run, "reason": error.reason}
+            if isinstance(error, StaleSnapshot):
+                run = {**run, "reason": "VERSION_CONFLICT"}
+                run.pop("error", None)
+                detail = None
+            if job.stage == AddStage.ORGANIZE_ENTRIES and count_attempt:
+                # Abort-only snapshot checks roll back their whole transaction.
+                # Do not also spend the old three-attempt database budget.
+                retry = (
+                    (job.organize_result.model_dump().get("retry") or {})
+                    if job.organize_result
+                    else {}
+                )
+                used = min(retry.get("draft_counts", {}).values(), default=0) + job.attempt
+                last = used >= s4_settings().max_retries
+                run = {**run, "s4_attempt_limit": job.attempt + (1 if last else 2)}
+                if last:
+                    detail = exhausted(job, reason, used)
+            self.db.retry_job(job, delay, detail, count_attempt=count_attempt, entry_run=run)
         except LeaseLostError:
             timed_stage.emit_now(
                 "project_add",
@@ -218,15 +265,24 @@ class Worker:
             timed_stage.emit_now(
                 "project_add",
                 stage_name(job.stage),
-                event="job_retry",
+                event="job_deferred" if not count_attempt else "job_retry",
                 episode_id=job.episode_id,
                 attempt=job.attempt,
-                error_type=type(error).__name__,
+                **(
+                    {"reason": detail["reason"]}
+                    if detail and detail.get("retry_exhausted")
+                    else {"error_type": type(error).__name__}
+                    if detail
+                    else {}
+                ),
             )
 
     def _fail(self, job: AddJob, error: Exception) -> None:
         try:
-            self.db.fail_job(job, {"type": type(error).__name__, "message": str(error)[:2000]})
+            fields = {"entry_run": error.entry_run} if hasattr(error, "entry_run") else {}
+            self.db.fail_job(
+                job, {"type": type(error).__name__, "message": str(error)[:2000]}, **fields
+            )
         except LeaseLostError:
             timed_stage.emit_now(
                 "project_add",

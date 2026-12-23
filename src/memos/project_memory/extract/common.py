@@ -25,8 +25,8 @@ from memos.project_memory.add_evidence import (
     resolve_quote,
     source_ref,
     text_at,
-    unwitnessed_tokens,
 )
+from memos.project_memory.add_identity import MessageIndex
 from memos.project_memory.add_limits import LIMITS, cut_at_sentence
 from memos.project_memory.decision_evidence import assistant_precedes, member_support, speaker_role
 from memos.project_memory.types import EXTRACT_CARD_FIELDS, as_list, stable_uuid, time_key
@@ -507,6 +507,74 @@ def _note(notes: list[dict] | None, raw: dict, reason: str, **extra: Any) -> Non
         )
 
 
+# Same identifier family as add_evidence.key_tokens. A path component or part
+# of a longer code cannot independently establish the subject of a draft.
+_CONTEXT_ID = re.compile(r"(?<![A-Za-z0-9_./-])[A-Z][A-Z_]+[0-9]+(?![A-Za-z0-9_/-]|\.[A-Za-z0-9])")
+
+
+def _earlier_member(source: dict, row: dict) -> bool:
+    seq, current = source.get("message_seq"), row.get("message_seq")
+    return (
+        source["role"] in _ROLE_MEMBER
+        and source.get("conversation_key") == row.get("conversation_key")
+        and (seq is None or current is None or seq < current)
+        and time_key(source.get("chat_time")) <= time_key(row.get("chat_time"))
+        and time_key(source.get("accept_time")) <= time_key(row.get("accept_time"))
+    )
+
+
+def _has_context_identifier(
+    code: str,
+    content: str,
+    row: dict,
+    ref: dict,
+    previous: dict[str, dict],
+    visible: dict[str, str],
+) -> bool:
+    """Match an unambiguous project label without expanding the authorizing quote."""
+    matches = list(_CONTEXT_ID.finditer(content))
+    if len(matches) != 1 or matches[0][0] != code:
+        return False
+    # Accept an ID on its own at the start or in a parenthetical label.
+    # Otherwise require the whole leading name through the ID, so mentioning
+    # PG17 in the background cannot by itself justify "upgrade to PG17".
+    match = matches[0]
+    label = content[: match.end()].strip()
+    before, after = content[: match.start()], content[match.end() :]
+    if any(
+        before.rfind(left) > before.rfind(right) and right in after
+        for left, right in (("(", ")"), ("（", "）"))
+    ):
+        label = code
+
+    found = False
+    for mid, excerpt in visible.items():
+        if mid == str(row["message_id"]):
+            if ref["source_path"] != "/content":
+                continue
+            source = row
+            end = ref["end"]
+        else:
+            source = previous.get(mid)
+            if not source or not _earlier_member(source, row):
+                continue
+            end = len(source.get("content") or "")
+        # Check both the model's excerpt and the original field. Clipping must
+        # neither invent a token boundary nor reveal a hidden identifier.
+        shown = set(_CONTEXT_ID.findall(excerpt))
+        if not shown:
+            continue
+        text = source.get("content") or ""
+        for occurrence in _CONTEXT_ID.finditer(text):
+            if occurrence.end() > end or occurrence[0] not in shown:
+                continue
+            if occurrence[0] != code:
+                return False
+            if label in excerpt and text.endswith(label, 0, occurrence.end()):
+                found = True
+    return found
+
+
 def _draft(
     episode: dict,
     raw: dict,
@@ -518,9 +586,10 @@ def _draft(
     notes: list[dict] | None = None,
     agent_notes: list[dict] | None = None,
     resolvable: dict[str, str] | None = None,
-    judge: Any | None = None,
     episode_messages: dict[str, dict] | None = None,
     clipped: bool = False,
+    visible_text: dict[str, str] | None = None,
+    judge: Any | None = None,
 ) -> dict | None:
     def drop(reason: str) -> None:
         _note(notes, raw, reason)
@@ -537,11 +606,8 @@ def _draft(
     ):
         return drop("invalid_shape")
     found = resolve_quote(row, raw.get("quote"), field, clipped=clipped and kind == "experience")
-    if found is None:
-        # A quote whose wording differs from the source is judged by the model against the
-        # fields that exist, never guessed here; a path-like source_path is only a hint.
-        judged = soft.quote_meaning(judge, row, raw.get("quote") or "", field, kind)
-        found = judged
+    if found is None and kind == "experience":
+        found = soft.quote_meaning(judge, row, raw.get("quote") or "", field)
     owner = _origin_task(member)
     if found is None:
         return drop("quote_not_found")
@@ -576,7 +642,9 @@ def _draft(
             if source and source not in member_sources:
                 member_sources.append(source)
         contextual_text.append(quote)
-        if assistant_precedes(earlier, row, in_history=True):
+        if assistant_precedes(earlier, row, in_history=True) and not any(
+            p["ref"] == context for p in proposals
+        ):
             proposals.append({"ref": context, "quote": quote, "kind": "assistant_proposal"})
     agent_citations = []
     excluded_citation = False
@@ -607,15 +675,47 @@ def _draft(
         supporting = [text_at(later, "/content") or "" for later in (support or {}).values()]
         witness = [raw["quote"], *contextual_text, *supporting]
     joined = "\n".join(witness)
-    # The full-space statement gate reviews values in context. Keep the
+    # Full-space extraction reviews values in context. Keep the
     # independent path and identifier check, including after citation filtering.
-    missing = sorted(unwitnessed_tokens(content, joined, check_numbers=not is_decision))
-    if missing and (
-        excluded_citation or not soft.content_witnessed(judge, content, joined, missing, kind)
+    missing = soft.unsupported_values(content, joined, space_decision=is_decision)
+    if is_decision and len(witness) == 1 and soft.unresolved_condition(source_quote):
+        return drop("unresolved_decision_condition")
+    if is_decision and (value := soft.incomplete_edit(source_quote)):
+        if len(witness) == 1:
+            return drop("incomplete_decision_edit")
+        if missing:
+            if len(witness) != 2 or not soft.inherits_duration(value, witness[1], missing):
+                return drop("unsupported_decision_edit")
+            missing = []
+    if (
+        missing
+        and is_decision
+        and re.search(
+            r"[?？]\s*$|(?:要怎么|如何|怎么办|怎么处理)(?:做|处理)?[呢吗]?[。！]?\s*$", text.strip()
+        )
     ):
+        # An unsupported claim cannot fall back to the question that prompted it.
+        return drop("not_a_decision_statement")
+    # A summary can name the project behind "this project". Never use the
+    # background as evidence for quantities, paths, or a member's approval.
+    if (
+        visible_text
+        and len(missing) == 1
+        and _CONTEXT_ID.fullmatch(missing[0])
+        and _has_context_identifier(missing[0], content, row, ref, previous, visible_text)
+    ):
+        missing = []
+    if (
+        missing
+        and kind == "experience"
+        and not excluded_citation
+        and soft.content_witnessed(judge, content, joined, missing)
+    ):
+        missing = []
+    if missing:
         if kind == "timeline":
             return drop("timeline_unwitnessed_value")
-        if excluded_citation and origin == "adopted":
+        if origin == "adopted":
             # An unsupported proposal cannot be replaced with a bare "I agree".
             return drop("unsupported_adopted_content")
         _note(notes, raw, "content_replaced_by_quote", unwitnessed=missing)
@@ -699,7 +799,7 @@ def _draft(
         ):
             draft["card"]["why"] = None
         elif judge is None and not any(why in excerpt for excerpt in (text, *contextual_text)):
-            # Without a judge, keep only an explanation found verbatim in a verified source.
+            # Without a judge, require the explanation in a verified field.
             draft["card"]["why"] = None
     if is_decision:
         draft["author_role"] = speaker_role(member, draft["author_name"])
@@ -933,12 +1033,16 @@ def _verify_drafts(
     kinds: frozenset[str] = frozenset(_KINDS),
     agent_notes: list[dict] | None = None,
     aliases: dict[str, str] | None = None,
-    judge: Any | None = None,
     truncations: dict[str, list[str]] | None = None,
     window_ids: set[str] | None = None,
     experience_positions: dict[str, int] | None = None,
     success_ids: dict[str, str] | None = None,
+    visible_text: dict[str, str] | None = None,
+    judge: Any | None = None,
 ) -> tuple[list[dict], list[dict]]:
+    # Direct validation of pre-alias drafts must not pick the last occurrence by default.
+    legacy = MessageIndex(messages, previous_messages)
+    messages, previous_messages = legacy.current, legacy.previous
     by_id = {str(row["message_id"]): row for row in messages}
     witnesses = message_witnesses(messages)
     history = {str(row["message_id"]): row for row in previous_messages}
@@ -960,6 +1064,21 @@ def _verify_drafts(
             _note(notes, item, "kind_mismatch")
             continue
         mid = item["message_id"]
+        if legacy.aliases and mid not in legacy.by_id:
+            _note(notes, item, "message_not_in_episode")
+            continue
+        if len(legacy.by_id.get(mid, [])) > 1:
+            matches = [
+                r["message_id"]
+                for r in legacy.by_id[mid]
+                if r["message_id"] in by_id
+                and resolve_quote(r, item.get("quote"), item.get("source_path"))
+            ]
+            if len(matches) != 1:
+                _note(notes, item, "ambiguous_message_id" if matches else "quote_not_found")
+                continue
+            mid = matches[0]
+            item = {**item, "message_id": mid}
         if item.get("kind") == "experience":
             assert window_ids is not None and experience_positions is not None
             fields = _admission_fields(item.get("admission_basis"))
@@ -1003,8 +1122,9 @@ def _verify_drafts(
             notes,
             agent_notes,
             resolvable,
-            judge,
             episode_messages=by_id,
+            visible_text=visible_text,
+            judge=judge,
             clipped=item.get("source_path", "/content") in (truncations or {}).get(mid, ()),
         )
         if draft:
@@ -1012,7 +1132,7 @@ def _verify_drafts(
                 assert success_ids is not None
                 success_ids[draft["draft_id"]] = fields["success_id"]
             valid[draft["draft_id"]] = draft
-    return list(valid.values()), notes
+    return legacy.restore(list(valid.values())), legacy.restore(notes)
 
 
 def _turn_order(messages: list[dict]) -> tuple[float, int]:

@@ -34,6 +34,24 @@ def test_no_inline_statements():
     assert not leaks, leaks
 
 
+def test_claim_uses_only_jobs_for_stage_ordering():
+    from memos.project_dbs import sql
+    from memos.project_dbs.item import AddStage
+
+    for stage in (
+        AddStage.SEGMENT,
+        AddStage.EXTRACT,
+        AddStage.ORGANIZE_TOPICS,
+        AddStage.ORGANIZE_ENTRIES,
+    ):
+        for limited in (False, True):
+            statement = sql.claim_job("sandbox", stage, limit_inflight=limited)
+            assert "episodes" not in statement
+            assert ("p.episode_id = j.previous_episode_id" in statement) == (
+                stage != AddStage.EXTRACT
+            )
+
+
 def test_topic_page_binds_space_and_applies_publication_filter_to_count_and_rows():
     from memos.project_dbs import sql
 

@@ -17,7 +17,6 @@ from memos.project_memory.add_queue.steps import (
 from memos.project_memory.judge import Answer
 from tests.project_memory import test_add_store
 from tests.project_memory.helpers import (
-    decision_gate,
     drain,
     extract_reply,
     model_hub,
@@ -26,9 +25,6 @@ from tests.project_memory.helpers import (
 
 
 add_store = test_add_store.add_store
-# The merge asks whether a recalled entry is about the same matter and may be kept; a double
-# that answers "no" would turn every restatement into a second conclusion.
-_MERGE_SCOPES = frozenset({"exp.relevant", "exp.gate"})
 
 
 @pytest.fixture
@@ -86,11 +82,9 @@ def hub_for(*, cluster=True, assign=None, continues="yes"):
     hub.write.side_effect = write
 
     def judge(scope, _state, questions):
-        if scope == "episode.gate.decision":
-            return decision_gate(questions)
         if scope == "episode.boundary":
             return {q: Answer(q, continues) for q in questions}
-        if scope in _MERGE_SCOPES:
+        if scope in {"exp.relevant", "exp.gate", "episode.gate.experience"}:
             return {q: Answer(q, "yes") for q in questions}
         return {q: Answer(q, "no") for q in questions}
 
@@ -195,14 +189,10 @@ def test_a_switch_drops_the_previous_topic_from_recall(add_store, project_db, sp
     drain(project_db, steps)
     _add(acceptance, "two", "We ship on Friday.")
     drain(project_db, steps)
-    # The third Episode continues the second; every other question stays "no" (a "yes" on
-    # preference would drop the Decision draft as a personal pick), except the decision gate:
-    # the statements above are decisions.
-    hub.judge.side_effect = lambda scope, state, questions: (
-        decision_gate(questions)
-        if scope == "episode.gate.decision"
-        else {q: Answer(q, "yes" if scope == "episode.boundary" else "no") for q in questions}
-    )
+    # The third Episode continues the second.
+    hub.judge.side_effect = lambda scope, state, questions: {
+        q: Answer(q, "yes" if scope == "episode.boundary" else "no") for q in questions
+    }
     _add(acceptance, "three", "We keep shipping on Friday.")
     drain(project_db, steps)
     # First Episode: nothing before it; second: does not continue; third: continues.
@@ -229,3 +219,132 @@ def test_formation_duplicate_ids_preserve_staged_rows_without_repair():
     assert plan["formation"] is None and not plan["staged_updates"]
     hub.write.assert_called_once()
     hub.judge.assert_not_called()
+
+
+@pytest.mark.parametrize("failures", [0, 1, 2, 3, 4])
+def test_summary_embedding_across_s2_and_s3(add_store, project_db, space, failures):
+    from unittest.mock import Mock
+
+    hub = hub_for()
+    embed = Mock(side_effect=[ConnectionError()] * failures + [[[1, 0, 0]]])
+    eid = _add(AddAcceptance(add_store, db=project_db), "t1", "Pool size is 8.")
+    steps = _steps(project_db, add_store, hub, embedder=embed, embedding_model_id="model")
+    assert drain(project_db, steps) == 3 + min(2, failures)
+    assert (
+        len([s for s, _ in hub.calls if s.startswith(("episode.summary", "episode.extract."))]) == 4
+    )
+    episode = add_store.load_episode(eid)
+    assert episode["stage"] == 4
+    assert embed.call_count == min(4, 1 + failures)
+    assert all(c.args == ([episode["episode_summary"]],) for c in embed.call_args_list)
+    assert ("EVIDENCE_EMBEDDING_UNAVAILABLE" in episode["warnings"]) == (failures >= 3)
+    with add_store.transaction(readonly=True) as cur:
+        cur.execute("SELECT embedding::text FROM episodes")
+        assert cur.fetchone()["embedding"] == (None if failures == 4 else "[1,0,0]")
+    (job,) = project_db.get_task_jobs("t1")
+    status = job.organize_result.extract["embedding"]["status"]
+    assert status == ("failed" if failures == 4 else "ready")
+
+
+@pytest.mark.parametrize(
+    "change", ["summary", "model", "unknown", "version", "dim", "zero", "missing", "legacy"]
+)
+def test_s3_recomputes_an_untrusted_vector(add_store, project_db, space, monkeypatch, change):
+    from unittest.mock import Mock
+
+    from memos.project_memory import add_index
+
+    hub = hub_for()
+    eid = _add(AddAcceptance(add_store, db=project_db), "t1", "Pool size is 8.")
+    steps = _steps(
+        project_db, add_store, hub, embedder=Mock(return_value=[[1, 0, 0]]), embedding_model_id="v1"
+    )
+    drain(project_db, steps[:2])
+    episode = add_store.load_episode(eid)
+    model = {"model": "v2", "unknown": None}.get(change, "v1")
+    if change == "summary":
+        episode["episode_summary"] += "!"
+    if change == "version":
+        monkeypatch.setattr(add_index, "SUMMARY_PROJECTION_VERSION", 2)
+    if change == "dim":
+        monkeypatch.setattr(add_store, "dim", 4)
+    if change in {"zero", "missing", "legacy"}:
+        with add_store.transaction() as cur:
+            if change == "legacy":
+                cur.execute(
+                    "UPDATE add_jobs SET organize_result = organize_result #- '{extract,embedding}'"
+                )
+            else:
+                cur.execute(
+                    "UPDATE episodes SET embedding = %s::vector",
+                    ("[0,0,0]" if change == "zero" else None,),
+                )
+    embed = Mock(side_effect=ConnectionError())
+    assert add_index.ranked_topics(add_store, episode, embed, model_id=model) == ([], True)
+    embed.assert_called_once_with([episode["episode_summary"]])
+
+
+def test_summary_reuse_preserves_ranking_and_assignment(add_store, project_db, space):
+    from unittest.mock import Mock
+
+    from memos.project_memory.add_index import ranked_topics
+
+    with add_store.transaction() as cur:
+        cur.execute("""INSERT INTO topics (id, space_id, topic_name, topic_summary, topic_description,
+                     first_chat_time, last_chat_time, embedding) VALUES
+                     ('topic_pool','s','Connection pool','Pool sizing','Pool sizing',now(),now(),'[1,0,0]'),
+                     ('topic_log','s','Logging','Output','Log files',now(),now(),'[0,1,0]')""")
+    hub = hub_for(assign="topic_pool")
+    embed = Mock(return_value=[[1, 0, 0]])
+    eid = _add(AddAcceptance(add_store, db=project_db), "t1", "Pool size is 8.")
+    steps = _steps(project_db, add_store, hub, embedder=embed, embedding_model_id="v1")
+    drain(project_db, steps[:2])
+    episode = add_store.load_episode(eid)
+    expected = ranked_topics(add_store, episode, embed)
+    assert embed.call_count == 2
+    assert ranked_topics(add_store, episode, embed, model_id="v1") == expected
+    assert [topic["id"] for _, topic in expected[0]] == ["topic_pool", "topic_log"]
+    assert drain(project_db, steps[2:]) == 1
+    assert embed.call_count == 2
+    assert add_store.load_episode(eid)["topic_ids"] == ["topic_pool"]
+
+
+def test_recover_embedding_after_lexical_only_assignment(add_store, project_db, space):
+    from unittest.mock import Mock
+
+    from memos.project_memory.add_queue import QueueSettings
+    from memos.project_memory.add_runtime import EpisodeAddRuntime
+
+    def unavailable_summary(texts):
+        if any(t.startswith("connection pool sizing ") for t in texts):
+            raise ConnectionError()
+        return [[0, 1, 0] for _ in texts]
+
+    embed = Mock(side_effect=unavailable_summary)
+    runtime = EpisodeAddRuntime(
+        add_store,
+        hub_for(),
+        project_db,
+        embedder=embed,
+        embedding_model_id="m",
+        queue_settings=QueueSettings(worker=False),
+    )
+    eid = _add(runtime.acceptance, "t1", "Pool size is 8.")
+    drain(project_db, runtime.steps)
+    original = add_store.load_episode(eid)
+    assert original["stage"] == 5 and "EVIDENCE_EMBEDDING_UNAVAILABLE" in original["warnings"]
+    embed.reset_mock()
+    assert not runtime.recovery.backfill_summary("another", eid)
+    assert not embed.called
+    assert not runtime.recovery.backfill_summary(space, eid)
+    embed.side_effect = None
+    embed.return_value = [[1, 0, 0]]
+    assert runtime.recovery.backfill_summary(space, eid)
+    assert not runtime.recovery.backfill_summary(space, eid)
+    assert embed.call_count == 2
+    with add_store.transaction(readonly=True) as cur:
+        cur.execute("SELECT embedding::text FROM episodes")
+        assert cur.fetchone()["embedding"] == "[1,0,0]"
+    recovered = add_store.load_episode(eid)
+    for field in ("warnings", "stage", "topic_ids", "drafts", "outcome", "commit_key"):
+        assert recovered[field] == original[field]

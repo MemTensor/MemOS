@@ -44,7 +44,7 @@ if TYPE_CHECKING:
     from .judge import ModelHub
 
 
-class VersionConflictError(MemOSError):
+class StaleSnapshot(MemOSError):  # noqa: N818 - abort a stale transaction, never a job error
     """A prepared ChangeSet's storage baseline is no longer current."""
 
 
@@ -285,11 +285,25 @@ def prepare_merge(
         out["lanes"] = {
             kind: "committed" if kind in enabled else "skipped" for kind in ENTRY_TYPE_NAMES
         }
+    enabled = enabled.intersection(
+        draft["kind"]
+        for a in assignments
+        for ep in a["episodes"]
+        for draft in ep["drafts"]
+        if not draft.get("committed")
+    )
     if "decision" in enabled:
         # A decision belongs to the Space, even before a Topic is assigned.
         enabled = enabled - {"decision"}
         try:
-            batch = plan_status(store, hub, out["space_id"], assignments, embedder=embedder)
+            batch = plan_status(
+                store,
+                hub,
+                out["space_id"],
+                assignments,
+                embedder=embedder,
+                overwrites=plan.get("queued_overwrites"),
+            )
         except ModelError:
             if not active():
                 raise
@@ -343,7 +357,7 @@ def prepare_merge(
             if "metadata_basis" in assignment and assignment["metadata_basis"] != metadata_basis(
                 basis
             ):
-                raise VersionConflictError("Refresh the Topic overview before merging")
+                raise StaleSnapshot("Refresh the Topic overview before merging")
             proposed.update(metadata)
         episodes = assignment["episodes"]
         episode_ids = [ep["id"] for ep in episodes]
@@ -452,16 +466,16 @@ def prepare_merge(
 def rebase_append_only(changeset: dict, topics: list[dict]) -> dict:
     """Reapply stable append operations to a fresh scoped baseline without another M05 call."""
     if changeset["kind"] != "append":
-        raise VersionConflictError("Only append ChangeSets can be rebased")
+        raise StaleSnapshot("Only append ChangeSets can be rebased")
     by_id = {topic["id"]: topic for topic in topics}
     result = deepcopy(changeset)
     for edit in result["topics"]:
         current = deepcopy(by_id.get(edit["topic"]["id"]))
         if current is None:
-            raise VersionConflictError("Append target is no longer in scope")
+            raise StaleSnapshot("Append target is no longer in scope")
         if "metadata_basis" in edit:
             if metadata_basis(current) != edit["metadata_basis"]:
-                raise VersionConflictError("Topic overview changed before rebase")
+                raise StaleSnapshot("Topic overview changed before rebase")
             current.update(metadata_basis(edit["topic"]))
         for field in _TOPIC_LISTS:
             current[field] = _extend(current.get(field) or [], edit["append"][field], field)
@@ -780,9 +794,11 @@ def metadata_basis(topic: dict) -> dict[str, str]:
     return {key: topic.get(key) or "" for key in ("topic_summary", "topic_description")}
 
 
-def attach_metadata(hub: ModelHub, plan: dict, limits: LengthSettings = LIMITS) -> dict:
-    """Save the S3 input overview before attachment replaces the Topic snapshot.
-    After S4 reloads, regenerate only stale assignments or plans without a known baseline.
+def attach_metadata(
+    hub: ModelHub, plan: dict, limits: LengthSettings = LIMITS, *, route_scores: dict | None = None
+) -> dict:
+    """Refresh stale or missing overviews. A single S4 overview can return its
+    candidate scores to the coordinator without deciding routes by itself.
     """
     if all(
         a.get("overview_done")
@@ -799,6 +815,9 @@ def attach_metadata(hub: ModelHub, plan: dict, limits: LengthSettings = LIMITS) 
     # A stale overview must not choose new destinations for a committed S3 plan.
     routed = "timeline_routes" in out or "entry_routes" in out or "attachment" in out
     candidates = {} if routed else entry_candidates(out["assignments"], enabled_entry_types())
+    pending_ids = (
+        set(out.get("pending_routes", ())) if route_scores is not None else set(candidates)
+    )
     scores = {}
     groups = routed_assignments(out) if routed else out["assignments"]
     for assignment, group in zip(out["assignments"], groups, strict=True):
@@ -815,9 +834,9 @@ def attach_metadata(hub: ModelHub, plan: dict, limits: LengthSettings = LIMITS) 
             draft
             for ep in assignment["episodes"]
             for draft in ep.get("drafts", [])
-            if draft.get("draft_id") in candidates
+            if draft.get("draft_id") in pending_ids
         ]
-        scores[topic["id"]] = {}
+        scores[topic["id"]] = {} if route_scores is None else route_scores
         assignment["metadata"], warning = topic_metadata(
             hub, topic, group["episodes"], limits, pending=pending, scores=scores[topic["id"]]
         )
@@ -830,7 +849,7 @@ def attach_metadata(hub: ModelHub, plan: dict, limits: LengthSettings = LIMITS) 
         if warning and warning not in warnings:
             warnings.append(warning)
     if candidates:
-        for did, targets in choose_routes(candidates, scores).items():
+        for did, targets in choose_routes(candidates, scores, warnings=warnings).items():
             field = (
                 "timeline_routes" if candidates[did][0]["kind"] == "timeline" else "entry_routes"
             )

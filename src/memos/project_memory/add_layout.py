@@ -52,6 +52,7 @@ from memos.project_dbs.item import (
     Timeline,
     TopicCreate,
     TopicUpdate,
+    normalize_experience_fields,
 )
 from memos.project_dbs.postgres_rows import TOPIC_FIELDS, entries_from_rows
 from memos.project_dbs.postgres_writer import tuple_cursor
@@ -206,6 +207,41 @@ def entry_item(entry: Any) -> dict:
     return _timeline_item(entry)
 
 
+def load_commit_topics(cursor: Any, space_id: str, topic_ids: Sequence[str]) -> list[dict]:
+    """Read only the current fences and duplicate-detection inputs for an attached S4.
+
+    The original full merge basis is still required for the business diff. Never
+    use this projection to generate proposals or to replace a missing baseline.
+    """
+    cursor.execute(sql.COMMIT_TOPIC_HEADERS, (space_id, list(topic_ids)))
+    topics = {}
+    for row in cursor.fetchall():
+        topics[row["id"]] = {
+            **row,
+            **{key: row["extra"].get(key) for key in TOPIC_EXTRA_FIELDS},
+            **{field: [] for _, field in ENTRY_FIELDS},
+        }
+    if not topics:
+        return []
+    cursor.execute(
+        sql.COMMIT_ENTRY_CHECKS, (list(topics), int(EntryStatus.ACTIVE), int(EntryStatus.ARCHIVED))
+    )
+    for row in cursor.fetchall():
+        kind = row["entry_type"]
+        item = {"id": row["id"], "row_version": row["version"]}
+        if kind == "decision":
+            item["content"] = row["content"]
+        elif kind == "experience":
+            item["card"] = {"problem": row["problem"], "apply_steps": row["apply_steps"]}
+            item["archived"] = row["status"] == EntryStatus.ARCHIVED
+        for tid in row["topic_ids"]:
+            if tid in topics:
+                topics[tid][TOPIC_FIELDS[kind]].append(item)
+                if row["projection_key"]:
+                    topics[tid].setdefault("projection_keys", {})[row["id"]] = row["projection_key"]
+    return list(topics.values())
+
+
 def load_space_topics(
     cursor: Any, space_id: str, topic_ids: Sequence[str] | None = None
 ) -> list[dict[str, Any]]:
@@ -248,11 +284,17 @@ def load_topics(
             (list(by_id), int(EntryStatus.ACTIVE), int(EntryStatus.ARCHIVED))
             + ((entry_ids,) if entry_ids is not None else ()),
         )
-        entries = entries_from_rows(cur, cur.fetchall(), with_children=True, schema=schema)
+        rows = cur.fetchall()
+        keys = {row[0]: row[-1] for row in rows if row[-1]}
+        entries = entries_from_rows(
+            cur, [row[:-1] for row in rows], with_children=True, schema=schema
+        )
     for entry in entries:
         for topic_id in entry.topic_ids:
             if topic_id in by_id:  # an entry of several Topics is read with each of them
                 by_id[topic_id][TOPIC_FIELDS[entry.entry_type]].append(entry_item(entry))
+                if entry.id in keys:
+                    by_id[topic_id].setdefault("projection_keys", {})[entry.id] = keys[entry.id]
     return [by_id[row["id"]] for row in topics]
 
 
@@ -407,10 +449,16 @@ def _evidence(raw: dict) -> ExperienceSource:
     return ExperienceSource.model_validate(data)
 
 
-def _experience_model(item: dict, fallback: datetime) -> Experience:
-    card = dict(item.get("card") or {})
+def experience_card(item: dict) -> ExperienceCard:
+    """Normalize an Add card identically before embedding and writing it."""
+    # Resolve legacy names before filling missing text fields with empty strings.
+    card = normalize_experience_fields(item.get("card") or {})
     card.update({key: str(card.get(key) or "") for key in _CARD_TEXT})
     card["anchors"] = [str(anchor) for anchor in card.get("anchors") or []]
+    return ExperienceCard.model_validate(card)
+
+
+def _experience_model(item: dict, fallback: datetime) -> Experience:
     confidence = item.get("confidence")
     confidence = 0.5 if confidence is None else float(confidence)
     status = experience_status(item)
@@ -418,7 +466,7 @@ def _experience_model(item: dict, fallback: datetime) -> Experience:
     if extra.get("last_supported_at") == "":
         extra["last_supported_at"] = None
     extra.update(
-        card=ExperienceCard.model_validate(card),
+        card=experience_card(item),
         exp_status=status if status in ("verified", "candidate", "failed_attempt") else "candidate",
         confidence=min(CONF_MAX, max(CONF_MIN, confidence)),
         sources=[_evidence(raw) for raw in source_records(item)],

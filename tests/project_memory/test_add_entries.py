@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from unittest.mock import Mock
 
+import pytest
+
 from memos.project_memory.add_acceptance import AddAcceptance
 from memos.project_memory.add_queue.steps import (
     EntryStep,
@@ -16,7 +18,6 @@ from memos.project_memory.add_queue.steps import entries as entries_module
 from memos.project_memory.judge import Answer
 from tests.project_memory import test_add_store, test_add_topics
 from tests.project_memory.helpers import (
-    decision_gate,
     drain,
     extract_reply,
     model_hub,
@@ -139,23 +140,11 @@ def _lane_hub():
         raise AssertionError(f"Unexpected model operation {scope}")
 
     hub.write.side_effect = write
-    # Continuation is answered "yes": every Episode here follows the one before it. The
-    # decision gate keeps these statements (none is a personal preference), the staged seed is
-    # new work Formation forms, the timeline/experience the lanes record are real changes
-    # backed by this Episode, and a recalled entry is about the same matter; every other
-    # question stays "no".
-    keep = {
-        "episode.boundary",
-        "episode.gate.timeline",
-        "episode.gate.experience",
-        "exp.relevant",
-        "exp.gate",
+    # Each Episode continues the previous one, and a recalled card is relevant.
+    keep = {"episode.boundary", "exp.relevant", "exp.gate", "episode.gate.experience"}
+    hub.judge.side_effect = lambda scope, state, questions: {
+        q: Answer(q, "yes" if scope in keep else "no") for q in questions
     }
-    hub.judge.side_effect = lambda scope, state, questions: (
-        decision_gate(questions)
-        if scope == "episode.gate.decision"
-        else {q: Answer(q, "yes" if scope in keep else "no") for q in questions}
-    )
     return hub
 
 
@@ -191,14 +180,31 @@ def _two_attached(add_store, project_db, hub, first, second):
 
 def _race(monkeypatch, project_db, ctx):
     """The first S4 run reads its Topic, then the other Episode's S4 commits before it writes."""
+    from memos.project_memory import entry_publish
+
     work = entries_module.EntryStep.work
+    publish = entry_publish._publish
     runs = []
 
-    def racing_work(self, job):
-        result = work(self, job)
+    def race(job):
         runs.append((job.episode_id, job.attempt))
         if len(runs) == 1:
             drain(project_db, [EntryStep(project_db, ctx)])
+
+    def racing_publish(context, changes, job, run):
+        # Attached jobs publish each type before work() returns.
+        if job and any(
+            item["kind"] in ("experience", "decision") for item in changes["draft_entries"].values()
+        ):
+            race(job)
+        return publish(context, changes, job, run)
+
+    monkeypatch.setattr(entry_publish, "_publish", racing_publish)
+
+    def racing_work(self, job):
+        result = work(self, job)
+        if not any(eid == job.episode_id for eid, _ in runs):
+            race(job)
         return result
 
     monkeypatch.setattr(entries_module.EntryStep, "work", racing_work)
@@ -458,3 +464,235 @@ def test_concurrent_same_experience_refreshes_only_new_candidate(
     assert add_store.load_episode(runs[0][0])["stage"] == 5
     (card,) = add_store.read_topics(space)[0]["experiences"]
     assert len(card["sources"]) == 2 and hub.batches == [[card["id"]]]
+
+
+@pytest.mark.parametrize(
+    "detached,slow,ready",
+    [
+        (False, "prepare_experiences", ("timeline",)),
+        (False, "prepare_timeline", ("experiences",)),
+        (True, "prepare_experiences", ("timeline", "decisions")),
+        (True, "plan_status", ("timeline", "experiences")),
+    ],
+)
+def test_s4_publishes_ready_entries_before_slow_kind(
+    add_store, project_db, space, monkeypatch, detached, slow, ready
+):
+    from concurrent.futures import ThreadPoolExecutor
+    from datetime import timedelta
+    from threading import Event
+    from time import monotonic, sleep
+
+    from memos.project_dbs.item import AddStage
+    from memos.project_memory import add_merge
+    from memos.project_memory.add_queue import Worker
+    from memos.project_memory.store import RetrievalStore, Scope
+
+    hub = _lane_hub()
+    text = "Raised the pool after timeouts."
+    if detached:
+        acceptance = AddAcceptance(add_store, db=project_db)
+        _add(acceptance, "t0", "Pool size is 8 connections.", conversation="seed")
+        eid = _add(
+            acceptance,
+            "t1",
+            "The pool settings still cause timeouts. Adjust them and retest.",
+            conversation="a",
+            reply=text,
+        )
+        drain(project_db, _all_steps(project_db, add_store, hub))
+        runtime = _runtime(add_store, project_db, hub, formation_count=2)
+        if slow == "plan_status":
+            from dataclasses import replace
+
+            runtime.embedder = Mock(side_effect=lambda texts: [[1, 0, 0] for _ in texts])
+            runtime.embedding_model_id = "m"
+            runtime.context = replace(
+                runtime.context, embedder=runtime.embedder, embedding_model_id="m"
+            )
+    else:
+        ctx, _, _ = _two_attached(add_store, project_db, hub, text, text)
+        lease = timedelta(minutes=5)
+        job = project_db.claim_job(AddStage.ORGANIZE_ENTRIES, lease)
+        eid = job.episode_id
+        worker = Worker(project_db, EntryStep(project_db, ctx), 1, lease)
+
+    if not detached:
+        write = hub.write.side_effect
+
+        def update(scope, prompt, inputs):
+            if scope == "episode.metadata":
+                return {"summary": "Updated pool", "description": "Updated pool sizing"}
+            return write(scope, prompt, inputs)
+
+        hub.write.side_effect = update
+    summary = "Connection pool" if detached else "Updated pool"
+    entered, release = Event(), Event()
+    original = getattr(add_merge, slow)
+
+    def wait(*args, **kwargs):
+        entered.set()
+        assert release.wait(15)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(add_merge, slow, wait)
+    reader = RetrievalStore(project_db)
+    scope = Scope(None, ("s",))
+    with ThreadPoolExecutor(1) as pool:
+        future = (
+            pool.submit(runtime.form_space, "s") if detached else pool.submit(worker.run_job, job)
+        )
+        try:
+            assert entered.wait(5)
+            deadline = monotonic() + 3
+            while monotonic() < deadline:
+                topics = add_store.read_topics("s")
+                if (
+                    topics
+                    and topics[0]["topic_summary"] == summary
+                    and all(topics[0][field] for field in ready)
+                ):
+                    break
+                sleep(0.03)
+            assert topics and all(topics[0][field] for field in ready)
+            topic = topics[0]
+            pending = {
+                "prepare_experiences": "experiences",
+                "prepare_timeline": "timeline",
+                "plan_status": "decisions",
+            }
+            assert not topic[pending[slow]]
+            assert topic["committed_at"]
+            assert topic["topic_summary"] == summary
+            assert topic["topic_description"] == summary + " sizing"
+            assert reader.get(scope, topic["id"])
+            hits, _ = reader.recall(scope, "pool", None, None, 10, 0)
+            found = {h.data["id"] for hit in hits for h in (hit, *hit.entries)}
+            for field in ready:
+                assert topic[field][0]["id"] in found
+            episode = add_store.load_episode(eid)
+            if detached:
+                assert not episode["organize_result"].get("formation_entry_receipt")
+            else:
+                assert episode["stage"] == 4
+        finally:
+            release.set()
+        result = future.result(timeout=10)
+        if detached:
+            assert result["ran"]
+    assert add_store.load_episode(eid)["outcome"] == "committed"
+    (topic,) = add_store.read_topics("s")
+    assert [len(topic[k]) for k in ("timeline", "experiences", "decisions")] == [1, 1, 1]
+
+
+def test_interrupted_s4_reuses_published_timeline(add_store, project_db, space, monkeypatch):
+    from datetime import timedelta
+
+    from memos.project_dbs.item import AddStage
+    from memos.project_memory import add_merge
+    from memos.project_memory.add_queue import Worker
+
+    text = "Raised the pool after timeouts."
+    ctx, _, _ = _two_attached(add_store, project_db, _lane_hub(), text, text)
+    lease = timedelta(minutes=5)
+    job = project_db.claim_job(AddStage.ORGANIZE_ENTRIES, lease)
+    step = EntryStep(project_db, ctx)
+    timeline = Mock(wraps=add_merge.prepare_timeline)
+    monkeypatch.setattr(add_merge, "prepare_timeline", timeline)
+    with monkeypatch.context() as patch:
+        patch.setattr(add_merge, "prepare_experiences", Mock(side_effect=TimeoutError))
+        with pytest.raises(TimeoutError):
+            step.work(job)
+    ep = add_store.load_episode(job.episode_id)
+    assert ep["stage"] == 4 and not ep["commit_key"]
+    assert ep["topic_plan"]["assignments"][0]["overview_done"]
+    drafts = ep["topic_plan"]["assignments"][0]["episodes"][0]["drafts"]
+    assert [d["kind"] for d in drafts if d.get("committed")] == ["timeline"]
+    (before,) = add_store.read_topics("s")[0]["timeline"]
+    Worker(project_db, step, 1, lease).run_job(job)
+    assert add_store.load_episode(job.episode_id)["stage"] == 5
+    (topic,) = add_store.read_topics("s")
+    assert [t["id"] for t in topic["timeline"]] == [before["id"]]
+    assert len(topic["experiences"]) == timeline.call_count == 1
+
+
+def test_s4_lost_lease_rolls_back_publication_and_progress(add_store, project_db, space):
+    from datetime import timedelta
+
+    from memos.project_dbs.exceptions import LeaseLostError
+    from memos.project_dbs.item import AddStage
+
+    text = "Raised the pool after timeouts."
+    ctx, _, _ = _two_attached(add_store, project_db, _lane_hub(), text, text)
+    job = project_db.claim_job(AddStage.ORGANIZE_ENTRIES, timedelta(minutes=5))
+    with add_store.transaction() as cur:
+        cur.execute(
+            "UPDATE add_jobs SET lease_until = clock_timestamp() WHERE episode_id = %s",
+            (job.episode_id,),
+        )
+    with pytest.raises(LeaseLostError):
+        EntryStep(project_db, ctx).work(job)
+    (topic,) = add_store.read_topics("s")
+    assert not topic["timeline"] and not topic["experiences"]
+    ep = add_store.load_episode(job.episode_id)
+    assert not ep["topic_plan"]["assignments"][0].get("overview_done")
+    assert not any(
+        d.get("committed") for d in ep["topic_plan"]["assignments"][0]["episodes"][0]["drafts"]
+    )
+
+
+def test_s4_model_failure_retries_only_unpublished_kind(add_store, project_db, space, monkeypatch):
+    from datetime import timedelta
+
+    from memos.project_dbs.item import AddStage
+    from memos.project_memory import add_merge
+    from memos.project_memory.add_queue import Worker
+    from memos.project_memory.judge import ModelError
+
+    text = "Raised the pool after timeouts."
+    ctx, _, _ = _two_attached(add_store, project_db, _lane_hub(), text, text)
+    lease = timedelta(minutes=5)
+    job = project_db.claim_job(AddStage.ORGANIZE_ENTRIES, lease)
+    write = ctx.hub.write.side_effect
+
+    def update(scope, prompt, inputs):
+        if scope == "episode.metadata":
+            return {"summary": "Updated pool", "description": "Updated pool sizing"}
+        return write(scope, prompt, inputs)
+
+    ctx.hub.write.side_effect = update
+    failed = Mock(side_effect=ModelError("unavailable"))
+    monkeypatch.setattr(add_merge, "prepare_experiences", failed)
+    Worker(project_db, EntryStep(project_db, ctx), 1, lease).run_job(job)
+    assert failed.call_count == 1
+    ep = add_store.load_episode(job.episode_id)
+    assert ep["stage"] == 4
+    retry = ep["organize_result"]["retry"]
+    assert not ep["receipt_topic_ids"]
+    assert ep["topic_plan"]["assignments"][0]["overview_done"]
+    assert add_store.read_topics(space)[0]["topic_summary"] == "Updated pool"
+    assert retry["reason"] == "MODEL_CALL_FAILED"
+    assert [d["kind"] for d in retry["drafts"]] == ["experience"]
+    (topic,) = add_store.read_topics("s")
+    assert len(topic["timeline"]) == 1 and not topic["experiences"]
+
+
+def _restart_after_publications(add_store, project_db, hub):
+    """Interrupt the final pass after publication, then resume with a fresh step."""
+    from datetime import timedelta
+
+    from memos.project_dbs.item import AddStage
+    from memos.project_memory.add_queue import Worker
+
+    job = project_db.claim_job(AddStage.ORGANIZE_ENTRIES, timedelta(minutes=5))
+    step = _all_steps(project_db, add_store, hub)[-1]
+    step._prepare = Mock(side_effect=TimeoutError)
+    with pytest.raises(TimeoutError):
+        step.work(job)
+    stored = add_store.load_episode(job.episode_id)
+    assert not stored["receipt_topic_ids"]
+
+    Worker(project_db, _all_steps(project_db, add_store, hub)[-1], 1, timedelta(minutes=5)).run_job(
+        job
+    )
+    return stored

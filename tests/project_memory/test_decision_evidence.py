@@ -7,7 +7,7 @@ import pytest
 
 from memos.project_memory.add_commit import DraftWitnessError
 from memos.project_memory.add_extraction import extract_episode
-from memos.project_memory.add_merge import VersionConflictError, prepare_merge
+from memos.project_memory.add_merge import StaleSnapshot, prepare_merge
 from memos.project_memory.add_store import json_value
 from memos.project_memory.judge import Answer
 from tests.project_memory import test_decision_status as db
@@ -41,33 +41,19 @@ def output(content=MERGED, context=None):
     }
 
 
-@pytest.mark.parametrize("verdict", ["yes", "no", "unsure", None])
-def test_statement_gate_sees_the_original_draft_and_citations_without_numeric_fallback(verdict):
+def test_statement_keeps_verified_context_without_a_second_model_call():
     original = "所有 API 超时半分钟。"
-    reply = output(context=[{"message_id": "m1", "quote": original}])
-
-    def decide(scope, state, questions):
-        if scope != "episode.gate.decision":
-            return {}
-        (candidate,) = state["drafts"]
-        assert candidate["content"] == MERGED and candidate["quote"] == PAYMENT
-        assert [s["quote"] for s in candidate["supporting_sources"]] == [original]
-        if verdict is None:
-            return {}
-        return {k: Answer(k, verdict if k.startswith("statement:") else "no") for k in questions}
-
-    hub = GateJudge(reply, decide)
+    hub = GateJudge(output(context=[{"message_id": "m1", "quote": original}]), lambda *_: {})
     result = extract_episode(
         hub,
         {"id": "e"},
         [row("m1", "user", original), row("m2", "user", PAYMENT)],
         entry_types=["decision"],
     )
-    scopes = [scope for scope, _, _ in hub.asked]
-    assert scopes.count("episode.gate.decision") == 1
-    assert "episode.content.witnessed.decision" not in scopes
-    assert [d["content"] for d in result["drafts"]] == ([MERGED] if verdict == "yes" else [])
-    assert not any(n["reason"] == "content_replaced_by_quote" for n in result["draft_notes"])
+    assert all(scope == "episode.chatter" for scope, *_ in hub.asked)
+    (draft,) = result["drafts"]
+    assert draft["content"] == MERGED and draft["quote"] == PAYMENT
+    assert [s["quote"] for s in draft["supporting_sources"]] == [original]
 
 
 def test_statement_sees_a_value_beyond_the_first_400_characters():
@@ -83,8 +69,8 @@ def test_statement_sees_a_value_beyond_the_first_400_characters():
 
     hub = GateJudge(reply, approve)
     result = extract_episode(hub, {"id": "e"}, [row("m2", "user", quote)], entry_types=["decision"])
-    (candidate,) = [s["drafts"][0] for scope, s, _ in hub.asked if scope == "episode.gate.decision"]
-    assert candidate["content"] == content == result["drafts"][0]["content"]
+    assert all(scope == "episode.chatter" for scope, *_ in hub.asked)
+    assert content == result["drafts"][0]["content"]
 
 
 def test_prior_member_supports_value_without_taking_ownership():
@@ -128,7 +114,7 @@ def test_each_rule_uses_only_its_own_supporting_spans():
     merged, unsupported = result["drafts"]
     assert merged["content"] == content
     assert [s["message_id"] for s in merged["supporting_sources"]] == ["m1", "upload"]
-    assert unsupported["content"] == MERGED
+    assert unsupported["content"] == PAYMENT
     assert not unsupported.get("supporting_sources")
 
 
@@ -164,12 +150,10 @@ def test_statement_sees_only_verified_member_citations(case):
 
     hub = GateJudge(reply, reject)
     result = extract_episode(hub, {"id": "e"}, messages, entry_types=["decision"])
-    (draft,) = [s["drafts"][0] for scope, s, _ in hub.asked if scope == "episode.gate.decision"]
-    assert draft["content"] == rule["content"] and draft["quote"] == PAYMENT
-    quotes = [s["quote"] for s in draft.get("supporting_sources", [])]
-    assert quotes == ([DEFAULT] if case in {"invented", "unit"} else [])
-    assert not result["drafts"]
-    assert [n["reason"] for n in result["draft_notes"]] == ["not_a_decision_statement"]
+    (draft,) = result["drafts"]
+    assert draft["content"] == draft["quote"] == PAYMENT
+    assert not draft.get("supporting_sources")
+    assert all(scope == "episode.chatter" for scope, *_ in hub.asked)
 
 
 @pytest.mark.parametrize(
@@ -185,6 +169,8 @@ def test_statement_sees_only_verified_member_citations(case):
         ("123456789012345678901234567891", "123456789012345678901234567892"),
         ("30 seconds", "30 minutes"),
         ("30 seconds", "90 seconds"),
+        ("the default timeout", "90 seconds"),
+        ("半分钟", "90 seconds"),
         ("1/10 and 2/90", "1/90"),
         ("1:10 and 2:90", "1:90"),
         ("10.0.0.1 and 10.0.1.9", "10.0.0.9"),
@@ -193,7 +179,7 @@ def test_statement_sees_only_verified_member_citations(case):
         ("prefix /30", "prefix /90"),
     ],
 )
-def test_statement_decides_value_fidelity_without_rewriting_the_draft(original, changed):
+def test_changed_compound_values_fall_back_to_member_quote(original, changed):
     quote = f"Use {original}."
     reply = output(f"Use {changed}.", context=[])
     reply["drafts"][0]["rules"][0]["quote"] = quote
@@ -204,10 +190,9 @@ def test_statement_decides_value_fidelity_without_rewriting_the_draft(original, 
 
     hub = GateJudge(reply, reject)
     result = extract_episode(hub, {"id": "e"}, [row("m2", "user", quote)], entry_types=["decision"])
-    (candidate,) = [s["drafts"][0] for scope, s, _ in hub.asked if scope == "episode.gate.decision"]
-    assert candidate["content"] == f"Use {changed}." and candidate["quote"] == quote
-    assert result["drafts"] == []
-    assert [n["reason"] for n in result["draft_notes"]] == ["not_a_decision_statement"]
+    (draft,) = result["drafts"]
+    assert draft["content"] == draft["quote"] == quote
+    assert result["draft_notes"][0]["reason"] == "content_replaced_by_quote"
 
 
 @pytest.mark.parametrize(
@@ -267,8 +252,10 @@ def test_adoption_gate_sees_verified_proposal_and_explicit_citations_once(with_c
     )
     (draft,) = result["drafts"]
     assert [ref["message_id"] for ref in draft["authorizing_evidence_refs"]] == ["m2"]
-    (gate,) = [s["drafts"][0] for scope, s, _ in hub.asked if scope == "episode.gate.decision"]
-    assert gate["agent_quotes"] == [proposal] + (["Keep the retry policy."] if with_current else [])
+    assert [item["quote"] for item in draft["evidence"][1:]] == [proposal] + (
+        ["Keep the retry policy."] if with_current else []
+    )
+    assert all(scope == "episode.chatter" for scope, *_ in hub.asked)
 
 
 @pytest.mark.parametrize(
@@ -359,18 +346,9 @@ def test_late_citation_cannot_supply_a_value_missing_from_member_sources():
         {"message_id": "late", "quote": messages[-1]["content"]}
     ]
 
-    def decide(scope, state, questions):
-        if scope == "episode.gate.decision":
-            (candidate,) = state["drafts"]
-            assert not candidate["agent_quotes"]
-            assert candidate["content"] == MERGED.replace("30", "90")
-            assert [s["quote"] for s in candidate["supporting_sources"]] == [DEFAULT]
-        return {k: Answer(k, "no") for k in questions}
-
-    hub = GateJudge(extracted, decide)
-    result = extract_episode(hub, {"id": "e"}, messages, entry_types=["decision"])
-    assert not result["drafts"]
-    assert [n["reason"] for n in result["draft_notes"]] == ["not_a_decision_statement"]
+    result = extract_episode(Writer(extracted), {"id": "e"}, messages, entry_types=["decision"])
+    assert result["drafts"][0]["content"] == PAYMENT
+    assert not result["drafts"][0].get("agent_citations")
 
 
 @pytest.mark.parametrize("prior_episode", [False, True])
@@ -393,18 +371,7 @@ def test_late_citation_allows_supported_adoption_paraphrases_only(prior_episode,
     else:
         rule["agent_citations"].append(cited)
 
-    def decide(scope, state, questions):
-        assert scope != "episode.content.witnessed.decision"
-        if scope == "episode.gate.decision":
-            (candidate,) = state["drafts"]
-            assert candidate["agent_quotes"] == [PAYMENT]
-            assert candidate["content"] == rule["content"]
-        return {
-            k: Answer(k, "yes" if k.startswith("statement:") and seconds == 60 else "no")
-            for k in questions
-        }
-
-    hub = GateJudge({"episode_summary": "Timeout", "drafts": [rule]}, decide)
+    hub = GateJudge({"episode_summary": "Timeout", "drafts": [rule]}, lambda *_: {})
     result = extract_episode(
         hub,
         {"id": "e", "previous_episode_id": "old"},
@@ -413,14 +380,13 @@ def test_late_citation_allows_supported_adoption_paraphrases_only(prior_episode,
         entry_types=["decision"],
     )
     if seconds == 90:
-        assert [n["reason"] for n in result["draft_notes"]] == ["not_a_decision_statement"]
+        assert result["draft_notes"][0]["reason"] == "unsupported_adopted_content"
         assert not result["drafts"]
         return
     (draft,) = result["drafts"]
     assert draft["content"] == rule["content"] and draft["quote"] == "同意。"
     assert [item["ref"]["message_id"] for item in draft["evidence"]] == ["yes", "offer"]
-    (gate,) = [s["drafts"][0] for scope, s, _ in hub.asked if scope == "episode.gate.decision"]
-    assert gate["agent_quotes"] == [PAYMENT]
+    assert all(scope == "episode.chatter" for scope, *_ in hub.asked)
 
 
 def test_late_citation_cannot_supply_an_unapproved_path_even_if_judge_says_yes():
@@ -532,6 +498,7 @@ def test_commit_and_later_partial_replacement_keep_both_sources(setup):
     hub = Mock()
     hub.write.return_value = {
         "actions": [db.change("d0", "archived", "d1"), db.change("d1", "active")],
+        "retained_verified": {"d0": True},
         "partial_replacements": [
             {
                 "old_id": "d0",
@@ -567,5 +534,52 @@ def test_prepared_sources_cannot_change_before_commit(setup):
     changes, _ = staged(setup)
     (decision,) = changes["decision_batch"]["rows"].values()
     decision["extra"]["sources"][1]["message_id"] = "other"
-    with pytest.raises(VersionConflictError):
+    with pytest.raises(StaleSnapshot):
         db.commit(setup[0], changes)
+
+
+@pytest.mark.parametrize(
+    ("quote", "prior", "content", "keep"),
+    [
+        ("那个上限改为 60", "", "上限改为 60。", False),
+        ("Raise that limit to 80%.", "", "Raise the CPU limit to 80%.", False),
+        ("那个上限改为 60", DEFAULT, "所有 API 超时改为 60 秒。", True),
+        ("那个上限改为 60", DEFAULT, "所有 API 超时改为 60 分钟。", False),
+        ("那个上限改为 60", DEFAULT, "所有 API 超时改为 90 秒。", False),
+        ("那个上限改为 60", "上传超时 10 秒，下载超时 20 秒。", "上传超时改为 60 秒。", False),
+        ("上传超时上限改为 12。", "", "上传超时上限改为 12。", False),
+        ("Set upload timeout to 12.", "", "Upload timeout is 12 seconds.", False),
+        ("上传超时上限改为 12。", "上传超时为 3 秒。", "上传超时设为 12 秒。", True),
+        ("上传最多重试 3 次。", "", "上传最多重试 3 次。", True),
+        ("满足此前商定的条件后才可导出。", "", "审批后才可导出。", False),
+        ("Wait for the previously agreed prerequisite.", "", "Wait for approval.", False),
+        ("财务审批通过后才可导出。", "", "财务审批通过后才可导出。", True),
+        (PAYMENT, "", PAYMENT, True),
+    ],
+)
+def test_reference_edit_requires_grounding(quote, prior, content, keep):
+    reply = output(content, context=[{"message_id": "m1", "quote": prior}] if prior else [])
+    reply["drafts"][0]["rules"][0]["quote"] = quote
+    messages = [row("m1", "user", prior)] if prior else []
+    messages.append(row("m2", "user", quote))
+    result = extract_episode(Writer(reply), {"id": "e"}, messages, entry_types=["decision"])
+    assert [d["content"] for d in result["drafts"]] == ([content] if keep else [])
+    if keep and prior:
+        assert result["drafts"][0]["supporting_sources"][0]["quote"] == prior
+
+
+@pytest.mark.parametrize("valid", [True, False])
+def test_single_rule_checks_misplaced_context(valid):
+    reply = output("所有 API 超时改为 60 秒。")
+    group = reply["drafts"][0]
+    rule = group["rules"][0]
+    rule["quote"] = "那个上限改为 60"
+    group["context"] = rule.pop("context")
+    if not valid:
+        group["context"] = [{"message_id": "m1", "quote": "并不存在的引文"}]
+    messages = [row("m1", "user", DEFAULT), row("m2", "user", rule["quote"])]
+    result = extract_episode(Writer(reply), {"id": "e"}, messages, entry_types=["decision"])
+    if valid:
+        assert result["drafts"][0]["supporting_sources"][0]["quote"] == DEFAULT
+    else:
+        assert not result["drafts"]

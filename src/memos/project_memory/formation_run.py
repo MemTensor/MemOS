@@ -20,11 +20,64 @@ class FormationRun:
         self.owner = self.attachment["owner"]
         self.token = str(uuid4())
         self.state: dict = {}
+        self.split: list[dict] = []
 
     def _write(self, cur: Any) -> None:
         cur.execute(
             sql.MERGE_ORGANIZE_RESULT, (json_value({"formation_run": self.state}), self.owner)
         )
+
+    def _isolate(self, cur: Any, plan: dict) -> list[dict]:
+        """Give each assigned Episode its last attempt under its own durable claim.
+
+        The original owner only carried the batch. It need not be the failing Episode.
+        Keep the original assignments, progress and evidence, without repeating S3.
+        """
+        from .add_attachment import _plan_view
+
+        members = {}
+        for assignment in plan["assignments"]:
+            for episode in assignment["episodes"]:
+                members.setdefault(episode["id"], []).append({**assignment, "episodes": [episode]})
+        if len(members) < 2:
+            return []
+        parts = []
+        for eid in sorted(members):
+            row = load_episode(cur, eid, lock=True)
+            if not row or row["space_id"] != self.space:
+                raise LeaseLostError("Formation member disappeared")
+            if eid != self.owner and row["organize_result"].get("formation_plan"):
+                raise LeaseLostError("Formation member already has a plan")
+            if row["receipt_topic_ids"]:
+                continue
+            assignments = members[eid]
+            targets = {a["topic"]["id"] for a in assignments}
+            key = f"{self.attachment['key']}:{eid}"
+            part = {
+                **plan,
+                "assignments": assignments,
+                "staged_updates": [u for u in plan["staged_updates"] if u["episode_id"] == eid],
+                "attachment": {
+                    "owner": eid,
+                    "key": key,
+                    "created_topic_ids": [
+                        tid for tid in self.attachment["created_topic_ids"] if tid in targets
+                    ],
+                },
+            }
+            _plan_view(part)
+            parts.append(part)
+        if not parts:
+            return []
+        cur.execute(sql.FORMATION_RECEIPT, (json_value({}), self.owner))
+        for part in parts:
+            attachment = part["attachment"]
+            state = {"key": attachment["key"], "failures": 2, "records": {}}
+            cur.execute(
+                sql.MERGE_ORGANIZE_RESULT,
+                (json_value({"formation_plan": part, "formation_run": state}), attachment["owner"]),
+            )
+        return parts
 
     def claim(self, force: bool) -> tuple[dict | None, str | None]:
         with self.store.transaction() as cur:
@@ -43,15 +96,39 @@ class FormationRun:
             if state.get("key") != self.attachment["key"]:
                 state = {"key": self.attachment["key"], "records": {}, "failures": 0}
             self.state = state
-            if state.get("token"):
+            expired = bool(state.get("token"))
+            if expired:
                 if state["until"] > now:
                     return None, "FORMATION_RUNNING"
-                state.update(failures=state["failures"] + 1, reason="PREPARE_FAILED", token=None)
+                state.update(
+                    failures=state["failures"] + 1,
+                    reason="PREPARE_FAILED",
+                    token=None,
+                    expired=True,
+                )
+            # Lease expiry and storage outages say nothing about individual
+            # inputs. Preserve their shared recovery checkpoint for manual retry.
+            if (
+                state["failures"] >= 2
+                and not state.get("expired")
+                and state.get("reason")
+                in {
+                    "PREPARE_FAILED",
+                    "MODEL_CALL_FAILED",
+                    "VERSION_CONFLICT",
+                    "FORMATION_REJECTED",
+                }
+            ):
+                self.split = self._isolate(cur, plan)
+                if self.split:
+                    return None, "FORMATION_SPLIT"
             if state["failures"] >= 3:
                 if not force:
-                    self._write(cur)
+                    if expired:
+                        self._write(cur)
                     return None, state["reason"]
-                state.update(failures=0)
+                state.update(failures=2)
+            state.pop("expired", None)
             state.update(token=self.token, until=now + MAX_SECONDS + 15)
             self._write(cur)
             return plan, None
@@ -91,7 +168,7 @@ class FormationPlanning:
         self.key = digest([version, sorted(ep["id"] for ep in staged)])
         self.token = str(uuid4())
 
-    def claim(self, force: bool) -> str | None:
+    def claim(self, force: bool, *, prior: int = 0) -> str | None:
         with self.store.transaction() as cur:
             scope = read_space(cur, self.space, lock=True)
             row = load_episode(cur, self.owner, lock=True)
@@ -106,15 +183,13 @@ class FormationPlanning:
             now = scope["commit_clock"].timestamp()
             if progress.get("token") and progress["until"] > now:
                 return "FORMATION_RUNNING"
-            self.failures = (
-                progress.get("failures", 0) + int(bool(progress.get("token")))
-                if progress.get("key") == self.key
-                else 0
-            )
+            # A changed batch must not reset this owner's exhausted budget.
+            self.failures = progress.get("failures", 0) + int(bool(progress.get("token")))
+            self.failures = max(prior, self.failures)
             if self.failures >= 3:
                 if not force:
                     return "FORMATION_MODEL_UNAVAILABLE"
-                self.failures = 0
+                self.failures = 2
             cur.execute(
                 sql.MERGE_ORGANIZE_RESULT,
                 (
@@ -136,14 +211,14 @@ class FormationPlanning:
     def attach(self, plan: dict) -> dict:
         """Fence the planning owner, which can differ from the first assigned Episode."""
         from .add_attachment import attach_plan
-        from .add_merge import VersionConflictError
+        from .add_merge import StaleSnapshot
 
         with self.store.transaction() as cur:
             read_space(cur, self.space, lock=True)
             cur.execute(sql.lock_add_job(), (self.owner,))
             cur.execute(sql.PLANNING_HELD, (self.owner, self.space, self.token))
             if not cur.fetchone():
-                raise VersionConflictError("Formation planning lost ownership")
+                raise StaleSnapshot("Formation planning lost ownership")
             return attach_plan(cur, plan)
 
     def finish(self, success: bool) -> None:

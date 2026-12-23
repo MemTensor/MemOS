@@ -34,13 +34,13 @@ from memos.project_dbs.item import (
     ConflictCard,
     DecisionCard,
     EntryStatus,
+    ExperienceCard,
     JsonPart,
     Source,
     TopicChangeResult,
     TopicChangeSet,
     TopicCreate,
     TopicUpdate,
-    experience_text,
 )
 from memos.project_dbs.ranking import RankSignals, rank_time
 from memos.project_dbs.sql import SCHEMA
@@ -180,9 +180,11 @@ def merge_anchors(
     return list(merged.values())
 
 
-def experience_content(card: JsonPart) -> str:
-    """Build the stored experience text within the configured length limit."""
-    return cut_at_sentence(experience_text(card.model_dump()), LIMITS.experience)[0]
+def experience_content(card: ExperienceCard) -> str:
+    """Text for both search_tsv and the entry embedding. Keep evidence quotes out."""
+    parts = (card.summary(), card.failed_attempt, card.why, *card.anchors)
+    text = "\n".join(value.strip() for value in parts if value and value.strip())
+    return cut_at_sentence(text, LIMITS.experience)[0]
 
 
 # ---------- entry rows ----------

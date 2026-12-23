@@ -1,4 +1,4 @@
-"""Cheap checks for unambiguous artifacts. The Timeline judge checks prose and meaning."""
+"""Cheap checks for unambiguous artifacts. Timeline extraction checks prose and meaning."""
 
 from __future__ import annotations
 

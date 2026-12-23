@@ -1,7 +1,7 @@
 import { packageModule, resourceRoot } from '../runtime/paths.ts';
 import { prepareMcpRemoval } from '../mcp/config.ts';
 import { prepareMcpInstallation, McpConfigurationUnavailable } from '../mcp/install.ts';
-import { readFileSync } from 'node:fs';
+import { adapterConfigured, manifestPath } from './_shared/installation.ts';
 import { access, mkdir, readFile, readdir, writeFile, rm, realpath, open } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, delimiter } from 'node:path';
@@ -19,6 +19,7 @@ import type { AdapterProfile } from './types.ts';
 import { type DshConfig } from './deepseek-harness/config.ts';
 import { removeCodexMcp, type CodexMcpConfig } from './codex-cli/config.ts';
 import { commitInstallPlans, digest, installPath, readText, recordedPaths, skillRoot, unsharedFiles, type InstallPlan } from './_shared/install-files.ts';
+export { adapterConfigured };
 const run=promisify(execFile);
 const marker='memos-project-memory';
 interface Options { home?:string; cwd?:string; dshHome?:string; skillDirectory?:string; codexShellOnly?:boolean }
@@ -36,7 +37,6 @@ function targetPath(profile:AdapterProfile,relative:string,options:Options):stri
  }
  return join(home,relative);
 }
-function manifestPath(profile:AdapterProfile,home:string):string{return join(home,'.memos-project-memory','adapters',`${profile.id}.json`);}
 function eventMap(config:Record<string,unknown>,id:string,create:boolean):Record<string,unknown>{
  if(id==='factory-droid')return config;
  if(id==='antigravity-cli'){if(create)config[marker]??={};return object(config[marker]);}
@@ -315,15 +315,6 @@ async function removeAdapter(id:string,options:Options):Promise<InstallResult>{
  return {installed:false,files:[...configs.map(file=>file.path),...owned],instructions:[...plan.instructions,...(id==='deepseek-harness'?['Restart DSH to complete removal.']:[])]};
 }
 
-export function adapterConfigured(agentType: string, home = homedir()): boolean {
- const profile = profiles.find(profile => profile.agentId === agentType);
- if (!profile) return false;
- try {
-  const manifest = JSON.parse(readFileSync(manifestPath(profile, home), 'utf8'));
-  return !!manifest && typeof manifest === 'object' && !Array.isArray(manifest)
-   && Object.keys(manifest).length > 0 && manifest.installed !== false;
- } catch { return false; }
-}
 export async function adapterInstalled(profile:AdapterProfile,options:Options={}):Promise<boolean>{
  return adapterConfigured(profile.agentId, options.home);
 }

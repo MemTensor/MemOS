@@ -1,4 +1,4 @@
-"""Storage conflicts stay in S4. Content repair returns directly from S2."""
+"""Storage conflicts stay in S4. Content repair runs in S4."""
 
 from __future__ import annotations
 
@@ -17,7 +17,6 @@ from memos.project_memory.add_queue.steps.entries import (
     _failed_drafts,
     _mark_committed,
 )
-from memos.project_memory.add_queue.steps.extract import ExtractStep
 from memos.project_memory.extract.repair import repair_draft
 
 
@@ -154,7 +153,8 @@ def test_repair_keeps_the_identity_fields_the_model_tries_to_change():
     )
 
 
-def test_entry_write_keeps_the_job_in_s4_with_the_failed_drafts(monkeypatch):
+@pytest.mark.parametrize("reason", ["version_conflict", "quote_not_found"])
+def test_entry_write_keeps_the_job_in_s4_with_the_failed_drafts(monkeypatch, reason):
     changeset = {
         "draft_entries": {"d1": {"kind": "decision", "entries": ["decision_a"]}},
         "topics": [],
@@ -164,7 +164,7 @@ def test_entry_write_keeps_the_job_in_s4_with_the_failed_drafts(monkeypatch):
         "commit_changeset",
         lambda *_args, **_kwargs: {
             "topic_ids": ["topic"],
-            "entries_failed": [{"entry_ids": ["decision_a"], "reason": "version_conflict"}],
+            "entries_failed": [{"entry_ids": ["decision_a"], "reason": reason}],
         },
     )
     plan = {"assignments": [{"episodes": [{"drafts": [{"draft_id": "d1"}, {"draft_id": "d2"}]}]}]}
@@ -183,9 +183,7 @@ def test_entry_write_keeps_the_job_in_s4_with_the_failed_drafts(monkeypatch):
     # json_value binds the payload as JSONB (psycopg2 Json wraps the plain value).
     data = payload.adapted
     assert data["retry"]["round"] == 1
-    assert data["retry"]["drafts"] == [
-        {"draft_id": "d1", "kind": "decision", "reason": "version_conflict"}
-    ]
+    assert data["retry"]["drafts"] == [{"draft_id": "d1", "kind": "decision", "reason": reason}]
     assert [
         d["committed"] for d in data["topic_plan"]["assignments"][0]["episodes"][0]["drafts"]
     ] == [
@@ -214,7 +212,9 @@ def test_entry_write_fails_explicitly_after_the_last_round(monkeypatch):
 
     _step(EntryStep).write(cur, None, job, result)
 
-    assert result.error["reason"] == "VERSION_CONFLICT"
+    assert result.error["reason"] == "VERSION_CONFLICT_RETRY_EXHAUSTED"
+    assert result.error["code"] is None and result.error["retry_exhausted"]
+    assert result.error["attempt"] == MAX_ENTRY_RETRIES + 1
     assert "ENTRY_DROPPED" not in str(cur.execute.call_args)
 
 
@@ -226,7 +226,7 @@ def test_repair_mapping_keeps_decision_targets():
     assert draft["committed_entry_ids"] == ["a"]
 
 
-def test_extract_repairs_the_failed_drafts_and_marks_the_rest_committed():
+def test_s4_repairs_the_failed_drafts_and_marks_the_rest_committed():
     plan = {
         "assignments": [
             {
@@ -264,7 +264,7 @@ def test_extract_repairs_the_failed_drafts_and_marks_the_rest_committed():
         ),
     )
 
-    result = _step(ExtractStep, hub).work(job)
+    result = _step(EntryStep, hub)._repair(job, job.organize_result.model_dump())
 
     assert result.target == AddStage.ORGANIZE_ENTRIES
     repaired = job.organize_result.model_dump(mode="json")
@@ -277,9 +277,8 @@ def test_extract_repairs_the_failed_drafts_and_marks_the_rest_committed():
     assert job.drafts[0].model_dump(mode="json")["content"] == "新"
 
 
-def test_timeline_repair_and_judge_receive_the_users_original_request():
-    from memos.project_memory.judge import Answer
-
+@pytest.mark.parametrize("reused", [False, True])
+def test_timeline_repair_checks_the_original_request_in_one_call(reused):
     draft = {
         "kind": "timeline",
         "draft_id": "d",
@@ -287,16 +286,16 @@ def test_timeline_repair_and_judge_receive_the_users_original_request():
         "quote": "The latency chart was created.",
         "source_refs": [{"message_id": "answer"}],
     }
+    if reused:
+        draft["message_seq"] = 2
     episode = {"id": "episode", "drafts": [draft], "user_language_sample": "Now publish it."}
     data = {
         "topic_plan": {"staging_episode": episode},
         "retry": {"round": 1, "drafts": [{"draft_id": "d", "reason": "unsupported"}]},
     }
-    hub = RepairHub({"draft": {"content": draft["quote"]}})
-    hub.judge = Mock(
-        side_effect=lambda scope, state, questions: {key: Answer(key, "yes") for key in questions}
-    )
-    step = _step(ExtractStep, hub)
+    hub = RepairHub({"draft": {"content": draft["quote"], "verified_change": True}})
+    hub.judge = Mock()
+    step = _step(EntryStep, hub)
     request = "Draw a latency chart."
     step.store.load_episode.return_value = {
         "messages": [
@@ -305,14 +304,29 @@ def test_timeline_repair_and_judge_receive_the_users_original_request():
                 "role": "assistant",
                 "turn_id": "1",
                 "message_id": "answer",
+                "message_seq": 2,
                 "content": draft["quote"],
             },
             {"role": "user", "turn_id": "2", "message_id": "next", "content": "Now publish it."},
         ]
     }
-    step.work(_job(organize_result=JsonPart.model_validate(data)))
+    if reused:
+        step.store.load_episode.return_value["messages"].append(
+            {
+                "role": "assistant",
+                "turn_id": "2",
+                "message_id": "answer",
+                "message_seq": 4,
+                "content": "Published.",
+            }
+        )
+    job = _job(organize_result=JsonPart.model_validate(data))
+    step._repair(job, job.organize_result.model_dump())
+    assert [scope for scope, _ in hub.calls] == ["draft.repair"]
     assert hub.calls[0][1]["user_language_sample"] == request
-    assert hub.judge.call_args.args[1]["drafts"][0]["user_language_sample"] == request
+    hub.judge.assert_not_called()
+    plan = job.organize_result.model_dump()["topic_plan"]
+    assert plan["staging_episode"]["drafts"][0]["content"] == draft["quote"]
 
 
 def test_experience_repair_only_accepts_extracted_card_fields():
@@ -384,7 +398,7 @@ def test_unknown_write_failure_cannot_end_successfully(monkeypatch):
 def test_repair_of_unbound_episode_discards_stale_assignment_for_s3():
     draft = {"draft_id": "d", "kind": "decision", "content": "before", "quote": "before"}
     job = _job(
-        stage=AddStage.EXTRACT,
+        stage=AddStage.ORGANIZE_ENTRIES,
         space_id="s",
         drafts=[JsonPart.model_validate(draft)],
         organize_result=JsonPart.model_validate(
@@ -402,9 +416,9 @@ def test_repair_of_unbound_episode_discards_stale_assignment_for_s3():
             }
         ),
     )
-    step = _step(ExtractStep, RepairHub({"draft": {"content": "new"}}))
+    step = _step(EntryStep, RepairHub({"draft": {"content": "new"}}))
     step.store.load_episode.return_value = {"id": "episode", "space_id": "s", "topic_ids": []}
-    result = step.work(job)
+    result = step._repair(job, job.organize_result.model_dump())
     assert result.target == AddStage.ORGANIZE_TOPICS
     assert "topic_plan" not in job.organize_result.model_dump()
     assert job.drafts[0].content == "new"
@@ -412,12 +426,12 @@ def test_repair_of_unbound_episode_discards_stale_assignment_for_s3():
 
 def test_repair_missing_source_is_not_silently_completed():
     job = _job(
-        stage=AddStage.EXTRACT,
+        stage=AddStage.ORGANIZE_ENTRIES,
         organize_result=JsonPart.model_validate(
             {"topic_plan": {"assignments": []}, "retry": {"drafts": [{"draft_id": "missing"}]}}
         ),
     )
-    result = _step(ExtractStep).work(job)
+    result = _step(EntryStep)._repair(job, job.organize_result.model_dump())
     assert result.error["reason"] == "PREPARE_FAILED"
 
 
@@ -451,3 +465,39 @@ def test_experience_repair_only_retains_unchanged_verified_evidence(field):
     result = repair_draft(hub, draft, "repair")
     assert result["card"]["validation_witnessed"] is (field is None)
     assert len(hub.calls) == 1
+
+
+def test_exhausted_draft_cannot_consume_another_drafts_guarantee(monkeypatch):
+    from memos.project_memory.config import S4Settings
+    from memos.project_memory.entry_quota import RetryQuota
+
+    monkeypatch.setattr(entries_module, "quota", RetryQuota(S4Settings(retry_ratio=0)))
+    drafts = [{"draft_id": k, "kind": "experience"} for k in ("old", "fresh")]
+    prior = {
+        "topic_plan": {"staging_episode": {"drafts": drafts}},
+        "retry": {
+            "draft_counts": {"old": 4, "fresh": 1},
+            "reason": "VERSION_CONFLICT",
+            "entries": {"old": ["old"], "fresh": ["fresh"]},
+        },
+        "entries_failed": [
+            {"entry_type": "experience", "entry_ids": [k], "reason": "version_conflict"}
+            for k in ("old", "fresh")
+        ],
+    }
+    job = _job(lease_token=None, organize_result=JsonPart.model_validate(prior))
+    step = _step(EntryStep)
+    step.store.load_episode.return_value = prior
+
+    def prepare(ctx, plan, finish, job):
+        assert [d["draft_id"] for d in drafts if not d.get("committed")] == ["fresh"]
+        return {"draft_entries": {"fresh": {"kind": "experience", "entries": ["fresh"]}}}
+
+    monkeypatch.setattr(entries_module, "prepare_entries", prepare)
+    result = step.work(job)
+    assert not result.error
+    changes = result.data["changeset"]
+    assert changes["deferred_failures"] == [
+        dict(prior["entries_failed"][0], deferred=True, deferred_drafts=["old"])
+    ]
+    assert changes["draft_entries"]["old"]["entries"] == ["old"]

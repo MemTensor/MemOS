@@ -6,10 +6,10 @@ from unittest.mock import Mock
 import pytest
 
 from memos.project_memory.add_index import index_changeset
-from memos.project_memory.add_merge import VersionConflictError
+from memos.project_memory.add_merge import StaleSnapshot
 from memos.project_memory.decision_retained import materialize_retained, validate_partials
 from memos.project_memory.decision_status import _statement, apply_status, judge_batch
-from memos.project_memory.judge import Answer, ModelError
+from memos.project_memory.judge import ModelError
 
 
 def _case():
@@ -61,24 +61,21 @@ def _actions(updates):
 
 
 def _reject_retained(old, new, updates, split):
-    """A semantically wrong remainder must reach the judge with the cited spans."""
+    """The status response must explicitly verify coverage before publishing."""
     hub = Mock()
     hub.write.return_value = {
         "actions": _actions(updates),
         "partial_replacements": [split],
     }
-    hub.judge.return_value = {"D1": Answer("D1", "no")}
+    hub.write.return_value["retained_verified"] = {"D1": False}
     parts = {}
     with pytest.raises(ModelError, match="verify retained scope"):
         judge_batch(hub, [old], [new], retained=parts)
-    assert not parts and hub.judge.call_count == 2
-    scope, state, questions = hub.judge.call_args.args
-    assert scope == "dec.retained" and set(questions) == {"D1"}
-    candidate = split["retained"][0]
-    assert state["D1"]["retained"] == [
-        {k: candidate[k] for k in ("content", "old_quote", "change_quotes")}
-    ]
-    return state["D1"]
+    assert not parts and hub.write.call_count == 2
+    hub.judge.assert_not_called()
+    _, prompt, inputs = hub.write.call_args.args
+    assert "retained_verified" in prompt
+    return {"original": inputs["existing_decisions"][0], "replacements": inputs["new_decisions"]}
 
 
 @pytest.mark.parametrize(
@@ -176,7 +173,7 @@ def test_multiscope_retention_is_stable_across_ref_and_input_order():
 
 
 @pytest.mark.parametrize("host", ["10.0.0.9", "1.2.3", "42"])
-def test_retained_judge_receives_the_exact_evidence_for_a_numeric_exception(host):
+def test_retained_check_receives_the_exact_evidence_for_a_numeric_exception(host):
     old, new, updates, split = _case()
     old["quote"] = old["content"] = "All hosts use a half-minute timeout."
     new["quote"] = new["content"] = f"Host {host} uses a 60 second timeout."
@@ -191,16 +188,12 @@ def test_retained_judge_receives_the_exact_evidence_for_a_numeric_exception(host
         "actions": _actions(updates),
         "partial_replacements": [split],
     }
-    hub.judge.return_value = {"D1": Answer("D1", "yes")}
+    hub.write.return_value["retained_verified"] = {"D1": True}
     parts = {}
     judge_batch(hub, [old], [new], retained=parts)
     hub.write.assert_called_once()
-    hub.judge.assert_called_once()
-    scope, state, questions = hub.judge.call_args.args
-    assert scope == "dec.retained" and set(questions) == {"D1"}
-    assert state["D1"]["retained"] == [
-        {k: item[k] for k in ("content", "old_quote", "change_quotes")}
-    ]
+    hub.judge.assert_not_called()
+    assert hub.write.call_args.args[2]["existing_decisions"] == [old]
     assert parts["R1"]["content"] == item["content"]
 
 
@@ -232,7 +225,7 @@ def test_two_unchanged_clauses_are_kept_separately():
         "Except for client 42, endpoints wait 42 seconds.",
     ],
 )
-def test_retained_judge_can_reject_substituted_measurements(content):
+def test_retained_check_can_reject_substituted_measurements(content):
     old, new, updates, split = _case()
     new["quote"] = "For client 42, payment timeout is 60 seconds."
     split["retained"][0].update(
@@ -254,7 +247,7 @@ def test_retained_judge_can_reject_substituted_measurements(content):
         ("応答時間は 30 秒", "client 42 has 60 seconds.", "30 s", "60 s"),
     ],
 )
-def test_retained_judge_can_distinguish_values_from_numeric_scope(previous, change, kept, wrong):
+def test_retained_check_can_distinguish_values_from_numeric_scope(previous, change, kept, wrong):
     old, new, updates, split = _case()
     old["content"] = old["quote"] = previous
     new["content"] = new["quote"] = change
@@ -270,7 +263,7 @@ def test_retained_judge_can_distinguish_values_from_numeric_scope(previous, chan
     _reject_retained(old, new, updates, split)
 
 
-def test_retained_judge_sees_which_old_clause_was_cited():
+def test_retained_check_sees_which_old_clause_was_cited():
     old, new, updates, split = _case()
     old["content"] += " Post updates every 15 minutes."
     old["quote"] += "每 15 分钟提交一次。"
@@ -285,14 +278,14 @@ def test_new_value_in_retained_clause_uses_the_existing_correction_path():
     invalid = deepcopy(split)
     invalid["retained"][0]["content"] = "Non-payment APIs time out after 60 seconds."
     hub = Mock()
-    hub.judge.side_effect = [{"D1": Answer("D1", verdict)} for verdict in ("no", "yes")]
     hub.write.side_effect = [
-        {"actions": changes, "partial_replacements": [item]} for item in (invalid, split)
+        {"actions": changes, "partial_replacements": [item], "retained_verified": {"D1": True}}
+        for item in (invalid, split)
     ]
     parts = {}
     judge_batch(hub, [old], [new], retained=parts)
     assert hub.write.call_count == 2
-    assert hub.judge.call_count == 2
+    hub.judge.assert_not_called()
     assert "verify retained scope" in hub.write.call_args.args[2]["validation_error"]
     assert parts["R1"]["content"] == split["retained"][0]["content"]
 
@@ -368,7 +361,7 @@ def test_second_split_checks_identifiers_and_passes_prior_exclusions_to_judge(ph
         "其他服务接口沿用原有超时设置。",
     ],
 )
-def test_retained_judge_can_require_explicit_old_values(content):
+def test_retained_check_can_require_explicit_old_values(content):
     old, new, updates, split = _case()
     old["content"] = old["quote"] = (
         "All service endpoints in this project must use a timeout of 30 seconds."
@@ -538,7 +531,7 @@ def test_commit_rejects_changed_plan(field):
         batch["rows"]["D2"]["extra"]["sources"][0][field] = "altered"
     else:
         row[field] = "tampered"
-    with pytest.raises(VersionConflictError):
+    with pytest.raises(StaleSnapshot):
         apply_status(cur, "space", batch, {"T2": "topic2"}, scoped)
     assert not any("INSERT INTO" in c.args[0] for c in cur.execute.call_args_list)
 
@@ -550,7 +543,7 @@ def test_commit_rejects_changed_plan(field):
         ("支付接口超时改为 60 秒。", "支付接口超时保持 30 秒。"),
     ],
 )
-def test_retained_judge_can_reject_repeating_the_changed_scope(replacement, wrong):
+def test_retained_check_can_reject_repeating_the_changed_scope(replacement, wrong):
     old, new, updates, split = _case()
     new["content"] = replacement
     split["retained"][0]["content"] = wrong
@@ -566,7 +559,8 @@ def test_unconfirmed_scope_never_publishes_even_on_retry(verdict):
         "actions": _actions(updates),
         "partial_replacements": [split],
     }
-    hub.judge.return_value = {"D1": Answer("D1", verdict)} if verdict else {}
+    if verdict:
+        hub.write.return_value["retained_verified"] = {"D1": verdict}
     parts = {}
     with pytest.raises(ModelError, match="scope"):
         judge_batch(hub, [old], [new], retained=parts)
@@ -581,16 +575,18 @@ def test_scope_review_accepts_only_the_corrected_plan():
     invalid["retained"][0]["content"] = "Internal APIs have a 30 second timeout."
     hub = Mock()
     hub.write.side_effect = [
-        {"actions": _actions(updates), "partial_replacements": [item]} for item in (invalid, split)
+        {
+            "actions": _actions(updates),
+            "partial_replacements": [item],
+            "retained_verified": {"D1": item is split},
+        }
+        for item in (invalid, split)
     ]
-    hub.judge.side_effect = [{"D1": Answer("D1", "no")}, {"D1": Answer("D1", "yes")}]
     parts = {}
     judge_batch(hub, [old], [new], retained=parts)
     assert parts["R1"]["content"] == split["retained"][0]["content"]
-    scope, state, questions = hub.judge.call_args.args
-    assert scope == "dec.retained" and set(questions) == {"D1"}
-    assert state["D1"]["original"]["quote"] == old["quote"]
-    assert state["D1"]["replacements"][0]["quote"] == new["quote"]
+    hub.judge.assert_not_called()
+    assert hub.write.call_args.args[2]["existing_decisions"][0]["quote"] == old["quote"]
 
 
 def test_retry_cannot_discard_an_unverified_remainder():
@@ -599,7 +595,6 @@ def test_retry_cannot_discard_an_unverified_remainder():
     hub.write.side_effect = [
         {"actions": _actions(updates), "partial_replacements": groups} for groups in ([split], [])
     ]
-    hub.judge.return_value = {"D1": Answer("D1", "unsure")}
     parts = {}
     with pytest.raises(ModelError, match="scope"):
         judge_batch(hub, [old], [new], retained=parts)

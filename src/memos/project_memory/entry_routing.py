@@ -38,7 +38,17 @@ def entry_candidates(assignments: list[dict], enabled: frozenset[str] | None = N
                 # operation. Leave their destinations to S4's per-copy progress.
                 if draft.get("committed") or draft.get("committed_entry_ids"):
                     already_written.add(did)
-                _, topics = candidates.setdefault(did, (draft, []))
+                cited = set(draft.get("citations") or [])
+                # Only an explicitly cited, bound resource can break a tie.
+                verified = {
+                    a.get("key")
+                    for a in episode.get("anchors") or []
+                    if a.get("observation_id") in cited
+                    and a.get("trust") == "verified"
+                    and a.get("operation_status") not in ("unknown", "failed")
+                    and a.get("key")
+                }
+                _, topics = candidates.setdefault(did, ({**draft, "verified_keys": verified}, []))
                 topics.append(group["topic"])
     return {
         did: item
@@ -84,13 +94,18 @@ def _route_terms(text: str) -> set[str]:
 
 
 def choose_routes(
-    candidates: _Candidates, scores: dict[str, dict[str, tuple[float, str]]]
+    candidates: _Candidates,
+    scores: dict[str, dict[str, tuple[float, str]]],
+    *,
+    warnings: list[str] | None = None,
 ) -> dict[str, list[str]]:
     """Keep one destination unless the best match and each extra have distinct evidence."""
     routes = {}
     for did, (draft, topics) in candidates.items():
         content = entry_text(draft).casefold()
         text = _route_terms(content)
+        quote = _route_terms(draft.get("quote") or "")
+        context = _route_terms(draft.get("message_text") or "")
         ranked = []
         for topic in topics:
             tid = topic["id"]
@@ -106,14 +121,24 @@ def choose_routes(
                 confidence, witness = 0, ""
             if confidence < _SHARED_CONFIDENCE:
                 witness = ""
-            ranked.append((confidence, len(identity & text), tid, witness))
-        # Stable ties prefer the original assignment order. Older plans have no scores.
-        ranked.sort(key=lambda row: row[:2], reverse=True)
-        _, _, primary, proof = ranked[0]
+            resources = set(topic.get("anchor_keys") or [])
+            rank = (
+                confidence,
+                len(identity & text),
+                len(identity & quote),
+                len(resources.intersection(draft.get("verified_keys") or [])),
+                len(identity & context),
+            )
+            ranked.append((rank, tid, witness))
+        # The last resort must be repeatable on replay, even for pre-scoring plans.
+        ranked.sort(key=lambda row: (tuple(-v for v in row[0]), row[1]))
+        best, primary, proof = ranked[0]
+        if len(ranked) > 1 and ranked[1][0] == best and not proof and warnings is not None:
+            warnings.append(f"LOW_CONFIDENCE_ROUTE:{did}")
         routes[did] = [primary]
         if proof:
             used = [proof]
-            for _, _, tid, witness in ranked[1:]:
+            for _, tid, witness in ranked[1:]:
                 if witness and all(witness not in old and old not in witness for old in used):
                     routes[did].append(tid)
                     used.append(witness)
@@ -125,7 +150,12 @@ def routed_assignments(plan: dict) -> list[dict]:
     groups = plan["assignments"]
     routes = {**plan.get("timeline_routes", {}), **plan.get("entry_routes", {})}
     # Pre-routing plans use the same single-Topic fallback as missing model scores.
-    missing = {did: item for did, item in entry_candidates(groups).items() if did not in routes}
+    pending = set(plan.get("pending_routes", ()))
+    missing = {
+        did: item
+        for did, item in entry_candidates(groups).items()
+        if did not in routes and did not in pending
+    }
     routes.update(choose_routes(missing, {}))
     if not routes:
         return list(groups)
@@ -142,3 +172,31 @@ def routed_assignments(plan: dict) -> list[dict]:
             episodes.append({**ep, "drafts": drafts})
         result.append({**group, "episodes": episodes})
     return result
+
+
+def record_scores(plan: dict, topic_id: str, scores: dict) -> set[str]:
+    """Freeze each draft's destinations once all of its own candidates replied."""
+    pending = set(plan.get("pending_routes", ()))
+    if not pending:
+        return set()
+    collected = plan.setdefault("route_scores", {})
+    # A retry for a stale header must not replace an earlier score.
+    collected.setdefault(topic_id, scores)
+    candidates = entry_candidates(plan["assignments"])
+    ready = {
+        did: candidate
+        for did, candidate in candidates.items()
+        if did in pending and all(topic["id"] in collected for topic in candidate[1])
+    }
+    for did, targets in choose_routes(ready, collected, warnings=plan["warnings"]).items():
+        field = "timeline_routes" if ready[did][0]["kind"] == "timeline" else "entry_routes"
+        plan.setdefault(field, {})[did] = targets
+    unresolved = pending - ready.keys()
+    if unresolved:
+        plan["pending_routes"] = sorted(unresolved)
+    else:
+        plan.pop("pending_routes")
+        plan.pop("route_scores")
+    if ready:
+        plan["assignments"] = routed_assignments(plan)
+    return set(ready)

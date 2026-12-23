@@ -1105,12 +1105,13 @@ class PostgresProjectDB(BaseProjectDB):
                 return None
             job = self._job(row)
             if (
-                stage == AddStage.ORGANIZE_ENTRIES
+                stage in (AddStage.EXTRACT, AddStage.ORGANIZE_ENTRIES)
                 and job.organize_result
-                and getattr(job.organize_result, "s4_expirations", 0) >= MAX_JOB_ATTEMPTS
+                and getattr(job.organize_result, f"s{int(stage)}_expirations", 0)
+                >= MAX_JOB_ATTEMPTS
             ):
                 # Same row lock and transaction as the claim. No new worker is dispatched.
-                cur.execute(sql.expire_entry_job(self.schema), (job.episode_id, token))
+                cur.execute(sql.expire_job(self.schema, stage), (job.episode_id, token))
                 return None
             return job
 
@@ -1118,18 +1119,25 @@ class PostgresProjectDB(BaseProjectDB):
         """All state changes require an unexpired lease on this exact job and stage."""
         # A row lock alone does not change its tuple version. PostgreSQL may have
         # evaluated the UPDATE predicate before waiting, while the lease was live.
-        if job.stage == AddStage.ORGANIZE_ENTRIES:
+        if job.stage in (AddStage.EXTRACT, AddStage.ORGANIZE_ENTRIES):
             cur.execute(sql.lock_add_job(self.schema), (job.episode_id,))
         cur.execute(statement, (*params, job.episode_id, int(job.stage), job.lease_token))
         if cur.rowcount == 0:
             raise LeaseLostError(f"Job {job.episode_id} is no longer held in stage {job.stage}")
+
+    def renew_extract_job(self, job: AddJob, lease: timedelta) -> None:
+        """Renew only the live S2 owner, after locking and rechecking the database clock."""
+        if job.stage != AddStage.EXTRACT or lease <= timedelta(0):
+            raise ValueError("An extraction renewal requires S2 and a positive lease")
+        with self._tx() as cur:
+            self._update_held_job(cur, job, sql.renew_job(self.schema), (lease,))
 
     def renew_entry_job(self, job: AddJob, lease: timedelta) -> None:
         """A stale token can neither resurrect an expired lease nor extend its successor."""
         if job.stage != AddStage.ORGANIZE_ENTRIES or lease <= timedelta(0):
             raise ValueError("An entry renewal requires S4 and a positive lease")
         with self._tx() as cur:
-            self._update_held_job(cur, job, sql.renew_entry_job(self.schema), (lease,))
+            self._update_held_job(cur, job, sql.renew_job(self.schema), (lease,))
 
     def advance_job(self, cur: Any | None, job: AddJob, target_stage: AddStage) -> None:
         if AddStage(target_stage) <= job.stage:
@@ -1146,11 +1154,13 @@ class PostgresProjectDB(BaseProjectDB):
             self._update_held_job(
                 cur,
                 job,
-                sql.advance_job(self.schema),
+                sql.advance_job(self.schema, job.stage),
                 (int(target_stage), *values),
             )
 
-    def fail_job(self, job: AddJob, error: dict[str, Any]) -> None:
+    def fail_job(
+        self, job: AddJob, error: dict[str, Any], *, entry_run: dict | None = None
+    ) -> None:
         """Record a failure of the claimed stage; the third one fails the job (stage 6).
 
         The stage that failed goes to failed_stage: a row in stage 6 no longer says how far it
@@ -1159,6 +1169,7 @@ class PostgresProjectDB(BaseProjectDB):
         Args:
             job: The claimed job.
             error: Error details to store.
+            entry_run: Stage cost and diagnostics to record with the transition.
         """
         with self._tx() as cur:
             self._update_held_job(
@@ -1171,6 +1182,7 @@ class PostgresProjectDB(BaseProjectDB):
                     json_value(error),
                 ),
             )
+            self._record_release(cur, job, error, entry_run, count_attempt=True)
 
     def retry_job(
         self,
@@ -1183,7 +1195,10 @@ class PostgresProjectDB(BaseProjectDB):
     ) -> None:
         """Release the claimed job for `delay`; see BaseProjectDB.retry_job."""
         budget = MAX_JOB_ATTEMPTS
-        if job.stage == AddStage.ORGANIZE_ENTRIES and job.organize_result:
+        if job.stage == AddStage.ORGANIZE_ENTRIES and entry_run and "s4_attempt_limit" in entry_run:
+            entry_run = dict(entry_run)
+            budget = entry_run.pop("s4_attempt_limit")
+        elif job.stage == AddStage.ORGANIZE_ENTRIES and job.organize_result:
             retry = job.organize_result.model_dump(mode="json").get("retry") or {}
             budget = max(1, budget - int(retry.get("round") or 0))
         with self._tx() as cur:
@@ -1197,7 +1212,7 @@ class PostgresProjectDB(BaseProjectDB):
                     budget,
                     count_attempt,
                     budget,
-                    json_value(error),
+                    json_value(error) if error is not None else None,
                     json_value([draft.model_dump(mode="json") for draft in job.drafts]),
                     json_value(job.organize_result.model_dump(mode="json"))
                     if job.organize_result
@@ -1205,25 +1220,37 @@ class PostgresProjectDB(BaseProjectDB):
                     delay,
                 ),
             )
+            self._record_release(cur, job, error, entry_run, count_attempt=count_attempt)
 
-            if entry_run is not None and error:
-                final = job.attempt + 1 >= budget
-                info = {
-                    **entry_run,
-                    "applied": True,
-                    "label": "organize_entries",
-                    "token": job.lease_token,
-                    "reason": error["reason"],
-                    "outcome": "failed" if final else None,
-                    "next_stage": "failed" if final else "retry_wait",
-                }
-                for name, stage in [("stage_done", "organize_entries"), ("finished", "failed")]:
-                    cur.execute(
-                        sql.job_event(self.schema),
-                        (name, stage, job.attempt, json_value(info), job.episode_id),
-                    )
-                    if not final:
-                        break
+    def _record_release(
+        self, cur: Any, job: AddJob, error: dict | None, run: dict | None, *, count_attempt: bool
+    ) -> None:
+        """Use the guarded UPDATE result, including S4's remaining retry budget."""
+        stage, retry_at = cur.fetchone()
+        final = stage == AddStage.FAILED
+        label = job.stage.name.lower()
+        detail = {
+            **(run or {}),
+            "label": label,
+            "token": job.lease_token,
+            "applied": True,
+            "reason": (error or {}).get("reason") or (run or {}).get("reason"),
+            "outcome": "failed" if final else None,
+            "next_stage": "failed" if final else "retry_wait" if count_attempt else "deferred",
+            "retry_at": retry_at.isoformat() if retry_at and not final else None,
+        }
+        if not count_attempt:
+            detail.pop("error", None)
+        cur.execute(
+            sql.job_event(self.schema),
+            ("stage_done", label, job.attempt, json_value(detail), job.episode_id),
+        )
+        if final:
+            outcome = {"outcome": "failed", "reason": detail["reason"]}
+            cur.execute(
+                sql.job_event(self.schema),
+                ("finished", "failed", job.attempt, json_value(outcome), job.episode_id),
+            )
 
     def _close_jobs(self, cur: Any, chosen: str, params: list[Any]) -> list[str]:
         # SKIP LOCKED: an Episode that acceptance is appending to is closed on a later call.
@@ -1309,14 +1336,14 @@ class PostgresProjectDB(BaseProjectDB):
                             j.conversation_key,
                             j.accept_time,
                             json_value([event.model_dump(mode="json") for event in j.stage_events]),
+                            e.previous_episode_id,
                         )
-                        for *values, j in rows
+                        for (*values, j), e in zip(rows, new_episodes, strict=True)
                     ],  # fmt: skip
                     page_size=len(rows),
                 )
-                # 4. Episodes that followed the current one now follow the last new Episode
-                # (their jobs' claim gates read episodes.previous_episode_id). The new Episodes
-                # are excluded: the first one points at the current Episode on purpose.
+                # 4. Relink only existing successors. Do not wait on their job rows:
+                # each successor refreshes its own gate when it advances out of S1.
                 cur.execute(
                     sql.relink_episodes(self.schema), (new_ids[-1], current_episode.id, new_ids)
                 )

@@ -32,10 +32,15 @@ def validate_joins(
             if pairs is not None and frozenset((key, target)) not in pairs:
                 raise ModelError("dec.status unselected join")
             active = target not in changes and known[target]["status"] == EntryStatus.ACTIVE
+        if not active:
+            raise ModelError("dec.status join requires a final active decision")
+        # Concurrent sessions can persist the later confirmation first. Only a
+        # scope change or the choice of a new root within this batch needs ordering.
         root = known[target]
-        if not active or time_key(root.get("effective_time") or root.get("chat_time")) > time_key(
-            known[key].get("chat_time")
-        ):
+        boundary = root.get("effective_time")
+        if not boundary and target in pending:
+            boundary = root.get("chat_time")
+        if boundary and time_key(boundary) > time_key(known[key].get("chat_time")):
             raise ModelError(
                 "dec.status join requires an earlier or concurrent final active decision"
             )
@@ -125,16 +130,16 @@ def apply_joins(
     cur: Any, space: str, joins: dict, pending: dict, active: set, changes: dict
 ) -> set[str]:
     """Under the Space lock, combine each root once using only verified incoming drafts."""
-    from .add_merge import VersionConflictError
+    from .add_merge import StaleSnapshot
 
     grouped = defaultdict(list)
     for key, target in joins.items():
         if key not in pending or key in changes or target in joins:
-            raise VersionConflictError("dec.status invalid joined draft")
+            raise StaleSnapshot("dec.status invalid joined draft")
         grouped[target].append(pending.pop(key))
     existing = grouped.keys() - pending.keys()
     if existing - active or existing.intersection(changes):
-        raise VersionConflictError("dec.status join target no longer active")
+        raise StaleSnapshot("dec.status join target no longer active")
     parents = {}
     if existing:
         cur.execute(sql.RETAINED_DECISION_PARENTS, (space, sorted(existing)))
@@ -143,7 +148,7 @@ def apply_joins(
     for target, confirmations in grouped.items():
         if target in pending:
             if changes[target]["status"] != EntryStatus.ACTIVE:
-                raise VersionConflictError("dec.status joined an inactive draft")
+                raise StaleSnapshot("dec.status joined an inactive draft")
             root = pending[target]
             combined = _combine(root, confirmations)
             combined["extra"] = {**root["extra"], **combined["extra"]}
@@ -162,5 +167,5 @@ def apply_joins(
             ),
         )
         if cur.rowcount != 1:
-            raise VersionConflictError("dec.status lost join target")
+            raise StaleSnapshot("dec.status lost join target")
     return affected

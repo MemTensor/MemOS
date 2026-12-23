@@ -11,9 +11,7 @@ from memos.project_memory import decision_prompts, decision_status
 from memos.project_memory.extract import (
     decision,
     experience,
-    gates,
     repair,
-    soft,
     summary,
     timeline,
 )
@@ -29,7 +27,6 @@ def test_decision_always_uses_space_prompt(monkeypatch, mode):
     prompt = decision.prompt({})
     assert "same language as the input text" in prompt
     assert '"rules"' in prompt
-    assert "authorize:d0" not in gates.decision_questions([{"draft_id": "d0"}])
 
 
 def check_english(text):
@@ -54,6 +51,13 @@ def test_decision_templates_preserve_source_and_time(monkeypatch, partial):
     assert "in English" not in text
     assert "same language as the input text" in text
     assert "each rule" in text
+    assert "another member or agent taking over the work" in text
+    assert "committed" in text and "single milestone" in text
+    assert "even if the question has no question mark" in text
+    assert "the theme change" in text
+    assert "If no target or several fit" in text
+    assert "essential condition or required unit is missing" in text
+    assert "Keep clear decisions from the same or earlier messages" in text
     assert "surrounding messages" not in text
     for term in (
         "137",
@@ -174,9 +178,19 @@ def test_partial_update_keeps_the_original_decision_language():
     assert "in the source language" in prompt
 
 
+def _status_examples(prompt: str) -> list[dict]:
+    return [
+        json.JSONDecoder().raw_decode(prompt[m.start() :])[0]
+        for m in re.finditer(r'\{"actions":', prompt)
+    ]
+
+
 def test_status_example_is_valid_and_carries_only_the_missing_condition():
-    prompt = decision_status.PROMPT
-    example, _ = json.JSONDecoder().raw_decode(prompt[prompt.index('{"actions":') :])
+    example = next(
+        item
+        for item in _status_examples(decision_status.PROMPT)
+        if any("inherit_from" in action for action in item["actions"])
+    )
     archived, active = example["actions"]
     hub = Mock()
     hub.write.return_value = example
@@ -201,45 +215,25 @@ def test_status_example_is_valid_and_carries_only_the_missing_condition():
 @pytest.mark.parametrize("screened", [False, True])
 def test_action_examples_share_one_contract(partial, screened):
     prompt = decision_prompts.status_prompt(partial=partial, screened=screened)
-    examples = [
-        json.JSONDecoder().raw_decode(prompt[m.start() :])[0]
-        for m in re.finditer(r'\{"actions":', prompt)
-    ]
-    assert len(examples) == (3 if partial else 2)
+    examples = _status_examples(prompt)
+    assert len(examples) == (4 if partial else 3)
     for example in examples:
         assert ("partial_replacements" in example) == partial
         actions = example["actions"]
         assert len({item["id"] for item in actions}) == len(actions)
         assert all(item["action"] in {"active", "archived", "conflict", "join"} for item in actions)
-    assert examples[1]["actions"] == [{"id": "d1", "action": "join", "target_id": "d0"}]
-
-
-def test_decision_checks_use_english_and_preserve_question_ids():
-    draft = {"draft_id": "x"}
-    questions = gates.decision_questions([draft])
-    assert set(questions) == {"temporary:x", "preference:x", "statement:x"}
-    calls = []
-
-    def judge(scope, state, questions):
-        calls.append((scope, state, questions))
-        return {}
-
-    judge(gates.DECISION_SCOPE, {}, questions)
-    soft.quote_meaning(
-        judge, {"message_id": "m", "content": "Use the new form."}, "Use the form", kind="decision"
+    assert any(
+        item["actions"] == [{"id": "d1", "action": "join", "target_id": "d0"}] for item in examples
     )
-    soft.content_witnessed(judge, "Use PG17", "Use PG16", ["PG17"], "decision")
-    assert len(calls) == 3
-    llm = Mock()
-    llm.generate.return_value = '{"answers":{}}'
-    backend = LLMBackend(llm)
-    for scope, state, q in calls:
-        backend.answer(scope, state, q)
-        system, user = llm.generate.call_args.args[0]
-        check_english(system["content"])
-        check_english(user["content"])
-        assert all(k in user["content"] for k in q)
-        assert "unsure" in system["content"]
+    conflict = next(item for item in examples if item["actions"][0]["action"] == "conflict")
+    hub = Mock()
+    hub.write.return_value = conflict
+    old = {"id": "d0", "content": "Limit is 5", "author_name": "Ann", "status": 0}
+    new = {"id": "d1", "content": "Limit is 8", "author_name": "Ben"}
+    changes = decision_status.judge_batch(hub, [old], [new])
+    assert set(changes) == {"d1"}
+    assert changes["d1"]["status"] == decision_status.CONFLICT
+    assert changes["d1"]["target_id"] == "d0"
 
 
 def test_draft_repair_and_other_lanes_remain_separate(monkeypatch):
@@ -261,9 +255,9 @@ def test_draft_repair_and_other_lanes_remain_separate(monkeypatch):
     assert llm.generate.call_args.args[0][0]["content"] == split_prompt(JUDGE_LLM)[0]
     monkeypatch.setenv("PROJECT_MEMORY_DECISION_MODE", "legacy")
     assert [spec.prompt({}) for spec in (experience, timeline, summary)] == other
-    backend.answer(gates.DECISION_SCOPE, {}, {})
-    assert llm.generate.call_args.args[0][0]["content"] == decision_prompts.CHECK
-    assert "Extract lasting project decisions" in decision.prompt({})
+    backend.answer("other.scope", {}, {})
+    assert llm.generate.call_args.args[0][0]["content"] == split_prompt(JUDGE_LLM)[0]
+    assert decision.prompt({}) == decision_prompts.EXTRACT.replace("{decision_limit}", "")
     repair.repair_draft(hub, {"kind": "decision"}, "quote_not_found")
     assert hub.write.call_args.args[1] == decision_prompts.REPAIR
 
@@ -272,6 +266,14 @@ def test_exclusions_and_rejected_alternatives_have_distinct_roles():
     prompt = decision_prompts.EXTRACT
     assert "explicit exclusions" in prompt
     assert "unadopted alternative" in prompt
-    assert "unadopted alternative" in decision_prompts.GATE_QUESTIONS["statement"]
+    assert "unadopted alternative" in decision_prompts.EXTRACT
     assert "unadopted alternative" in decision_prompts.STATUS
-    assert "overrides earlier terms" in decision_prompts.GATE_QUESTIONS["statement"]
+    assert "overrides earlier terms" in decision_prompts.EXTRACT
+
+
+def test_group_context_cannot_override_or_spread_to_multiple_rules():
+    group = {"kind": "decision", "message_id": "m", "context": [{"message_id": "a"}]}
+    first = {"quote": "first", "context": []}
+    assert decision.expand_rules([{**group, "rules": [first]}])[0]["context"] == []
+    rules = decision.expand_rules([{**group, "rules": [first, {"quote": "second"}]}])
+    assert "context" not in rules[1]

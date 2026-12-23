@@ -199,6 +199,9 @@ def test_postgres_entry_membership_after_worker_restart(
     drain(project_db, _all_steps(project_db, add_store, hub)[:3])
     stored = add_store.load_episode(eid)
     assert stored["stage"] == 4 and set(stored["topic_ids"]) == both
+    assert not calls.count("episode.metadata")
+    assert not stored["topic_plan"].get("entry_routes")
+    assert all(len(g["drafts"]) == 2 for g in stored["topic_plan"]["groups"])
     original = add_attachment.recall_entries
     scopes = {}
 
@@ -207,7 +210,9 @@ def test_postgres_entry_membership_after_worker_restart(
         return original(cur, **kwargs)
 
     monkeypatch.setattr(add_attachment, "recall_entries", recall)
-    drain(project_db, _all_steps(project_db, add_store, hub)[3:])
+    from tests.project_memory.test_add_entries import _restart_after_publications
+
+    stored = _restart_after_publications(add_store, project_db, hub)
     assert acceptance.status("t1", "member")["status"] == "completed"
     assert calls.count("episode.assign") == 1 and calls.count("episode.metadata") == 2
     with add_store.transaction(readonly=True) as cur:

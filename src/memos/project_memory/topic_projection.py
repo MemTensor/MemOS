@@ -7,6 +7,7 @@ from memos.project_dbs.evidence import source_records
 
 from .add_entry_fields import experience_retired, experience_status
 from .add_evidence import timeline_order
+from .add_layout import experience_card
 from .index import Decision, Entry, Experience, Topic
 from .types import time_key
 
@@ -65,21 +66,19 @@ def entry_snapshot(kind: str, item: dict) -> Entry | None:
             }
         )
     if kind == "experience":
-        from .add_index import topic_item_content
-
         if experience_retired(item):
             return None
-        card = item.get("card") or {}
+        card = experience_card(item)
         return Experience.model_validate(
             {
                 "id": item["id"],
-                "content": item.get("content") or topic_item_content("experience", item) or "",
+                "content": card.summary(),
                 "time": _iso(item.get("time")),
                 "user_ids": list(item.get("user_ids") or []),
-                "task_intent": card.get("task"),
+                "task_intent": card.task,
                 "exp_status": experience_status(item),
                 "confidence": item.get("confidence"),
-                "card": card,
+                "card": card.model_dump(),
                 "version": item.get("version"),
                 "sources": source_records(item),
             }
