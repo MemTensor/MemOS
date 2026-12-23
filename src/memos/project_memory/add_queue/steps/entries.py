@@ -145,6 +145,10 @@ class EntryStep(AddStep):
                     for draft in ep["drafts"]:
                         if draft["draft_id"] in group["drafts"]:
                             draft["committed"] = True
+        if hot.get("keys"):
+            plan["queued_overwrites"] = [
+                f["overwrite"] for f in data.get("entries_failed", []) if f.get("overwrite")
+            ]
         with online(self.store, job, plan):
             changeset = prepare_entries(self.ctx, plan, self._prepare, job=job)
             if hot.get("keys"):

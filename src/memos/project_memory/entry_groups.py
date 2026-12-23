@@ -85,6 +85,27 @@ def refresh_candidates(store: Any, changes: dict) -> None:
         batch.update(guard=guard, dirty=dirty, refreshed=selected)
 
 
+def _overwrite_edge(batch: dict, incoming: list[str]) -> dict | None:
+    from .decision_status import ACTIVE
+
+    if len(incoming) != 1:
+        return None
+    key = incoming[0]
+    action = batch["updates"].get(key, {})
+    if action.get("write_type") != "overwrite" or key in batch["snapshot"]:
+        return None
+    if key in batch.get("queued", {}):
+        return batch["queued"][key]
+    row = batch["rows"][key]
+    parents = (
+        row["extra"].get("supersedes", []) if action["status"] == ACTIVE else [action["target_id"]]
+    )
+    original = [k for k in parents if k in batch["snapshot"] and batch["snapshot"][k][0] == ACTIVE]
+    if len(original) != 1:
+        return None
+    return {"key": key, "source": original[0], "action": action}
+
+
 def _overwrite(
     cur: Any, space: str, batch: dict, incoming: list[str], group: set[str], ids: dict, scoped: dict
 ) -> set[str] | None:
@@ -96,25 +117,18 @@ def _overwrite(
     from .decision_status import ACTIVE, ARCHIVED, CONFLICT, _read, _snapshot, apply_status
     from .types import time_key
 
-    if len(incoming) != 1:
+    edge = _overwrite_edge(batch, incoming)
+    if not edge:
         return None
-    key = incoming[0]
-    action = batch["updates"].get(key, {})
-    if action.get("write_type") != "overwrite" or key in batch["snapshot"]:
-        return None
+    source, key, action = edge["source"], edge["key"], edge["action"]
     row = batch["rows"][key]
-    parents = (
-        row["extra"].get("supersedes", []) if action["status"] == ACTIVE else [action["target_id"]]
-    )
-    original = [k for k in parents if k in batch["snapshot"] and batch["snapshot"][k][0] == ACTIVE]
-    if len(original) != 1:
-        return None
     # History rows all point directly to the live version, including after repeated swaps.
-    (source,) = original
     previous = _read(cur, space, [source, key], lock=True, selected=[])
     if len(previous) != 1 or previous[0]["id"] != source:
         return None
     root = previous[0]["parent_decision_id"] or source
+    if "decision:" + root in batch.get("busy_entries", ()):
+        return None
     cur.execute(sql.DECISION_FAMILIES, (space, [root], [root]))
     family = [r["id"] for r in cur.fetchall()]
     prior = _read(cur, space, family, lock=True, selected=[])
@@ -155,7 +169,7 @@ def apply_groups(
 
     rows, snapshot = batch["rows"], batch["snapshot"]
     selected = None
-    dirty = set(batch.get("dirty", ()))
+    dirty = set(batch.get("dirty", ())) | set(batch.get("queued", {}))
     if "guard" in batch:
         if status_guard(cur, space, list(rows)) != batch["guard"]:
             # Another commit after the last read. No query or model work under the lock.
@@ -198,14 +212,18 @@ def apply_groups(
                 if applied is not None:
                     affected.update(applied)
                     continue
+            edge = _overwrite_edge(batch, incoming)
             failures.append(
                 {
                     "entry_type": "decision",
+                    **({"overwrite": edge} if edge else {}),
                     # Draft receipts point to the root of a confirmation.
                     "entry_ids": sorted({destinations.get(key, key) for key in incoming}),
                     "reason": "version_conflict",
                     "roots": sorted(
-                        {snapshot[k][1] or k for k in group.intersection(snapshot)}
+                        {edge["source"]}
+                        if edge
+                        else {snapshot[k][1] or k for k in group.intersection(snapshot)}
                         or {current[k][1] or k for k in changed if k in current}
                         or incoming
                     ),
