@@ -343,7 +343,8 @@ def test_description_prompt_requires_a_standalone_snapshot_and_optional_final_pl
         < prompt.index("Current progress")
         < prompt.index("Next steps")
     )
-    assert "后续计划：" in prompt and "even in other languages" in prompt
+    assert "plan_prefix" in prompt and "even in other languages" in prompt
+    assert writer.inputs[0]["plan_prefix"] == "后续计划："
     assert "owner and timing" in prompt and "omit the entire paragraph" in prompt
     assert "one or two sentences" in prompt and "most important" in prompt
     assert "Start with it, in a short paragraph" not in prompt
