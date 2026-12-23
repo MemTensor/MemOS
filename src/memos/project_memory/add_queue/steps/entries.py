@@ -30,11 +30,13 @@ from memos.project_memory.add_identity import MessageIndex
 from memos.project_memory.add_index import index_changeset
 from memos.project_memory.add_merge import attach_metadata, prepare_merge
 from memos.project_memory.add_store import json_value
+from memos.project_memory.config import s4_settings
 from memos.project_memory.entry_checkpoint import online
 from memos.project_memory.entry_hot import acquire, carry_deferred, counts, registration
 from memos.project_memory.entry_progress import _failed_drafts
 from memos.project_memory.entry_progress import _mark_committed as _mark_committed
 from memos.project_memory.entry_publish import prepare_entries
+from memos.project_memory.entry_quota import exhausted, quota
 from memos.project_memory.extract.repair import repair_draft
 from memos.project_memory.extract.timeline_checks import language_samples
 
@@ -51,7 +53,7 @@ from .topics import commit_key
 
 
 SKIP_REPAIR = {"version_conflict", "entry_not_in_topic", "model_call_failed"}
-MAX_ENTRY_RETRIES = 3
+MAX_ENTRY_RETRIES = s4_settings().max_retries
 
 
 class EntryStep(AddStep):
@@ -84,12 +86,32 @@ class EntryStep(AddStep):
             return AddResult(
                 target=self.stage,
                 retry=RetryLater(
-                    timedelta(seconds=random.uniform(1, 5)),
+                    timedelta(
+                        seconds=random.uniform(
+                            s4_settings().wait_min_seconds, s4_settings().wait_max_seconds
+                        )
+                    ),
                     reason="VERSION_CONFLICT",
                 ),
             )
         data = organize_result(job)
         retry = data.get("retry") or {}
+        # Only count assigned work, once even if the same draft spans Topics.
+        previous = retry.get("draft_counts", {})
+        prior = getattr(job, "attempt", 0)
+        rounds = {
+            d["draft_id"]: previous.get(d["draft_id"], 0) + prior
+            for ep in plan_episodes(plan)
+            for d in ep["drafts"]
+            if not d.get("committed") and d.get("kind") in {"decision", "experience"}
+        }
+        if not quota.admit(list(rounds.values())):
+            return AddResult(
+                target=AddStage.DONE,
+                error=exhausted(
+                    job, retry.get("reason") or "VERSION_CONFLICT", max(rounds.values()) - 1
+                ),
+            )
         if retry.get("status") != "repaired" and any(
             item.get("reason") not in SKIP_REPAIR for item in retry.get("drafts", ())
         ):
@@ -273,8 +295,29 @@ class EntryStep(AddStep):
             reason = "VERSION_CONFLICT"
         else:
             reason = "PREPARE_FAILED"
-        if invalid or round_ >= MAX_ENTRY_RETRIES:
+        if invalid:
             result.error = stage_error(job, reason, "项目记忆整理失败")
+            return
+        previous = retry.get("draft_counts", {})
+        deferred = {
+            did
+            for f in failures
+            if f.get("deferred")
+            for did, item in written.items()
+            if set(item["entries"]).intersection(f["entry_ids"])
+        }
+        draft_counts = {
+            d["draft_id"]: previous.get(d["draft_id"], 0)
+            + (0 if d["draft_id"] in deferred else getattr(job, "attempt", 0) + 1)
+            for d in drafts
+        }
+        # Older jobs carry only a common round. Once upgraded, count each draft
+        # independently even when other operations in the same job are deferred.
+        used = max(draft_counts.values(), default=0)
+        if "draft_counts" not in retry and retry.get("round"):
+            used = round_
+        if used > MAX_ENTRY_RETRIES or (pending and round_ > MAX_ENTRY_RETRIES):
+            result.error = exhausted(job, reason, max(used, round_) - 1)
             return
         plan = receipt.get("remaining_plan") or _mark_committed(
             data.get("topic_plan") or {},
@@ -288,6 +331,7 @@ class EntryStep(AddStep):
         retry = {
             "reason": reason,
             "counts": attempts,
+            "draft_counts": draft_counts,
             "round": round_,
             "drafts": drafts,
             "at": self.ctx.clock().isoformat(),
@@ -304,7 +348,7 @@ class EntryStep(AddStep):
                             result.data["changeset"],
                             failures,
                             (data.get("s4_hot") or {}).get(
-                                "until", self.ctx.clock().timestamp() + 1200
+                                "until", self.ctx.clock().timestamp() + s4_settings().hot_seconds
                             ),
                         ),
                         "entries_failed": failures,

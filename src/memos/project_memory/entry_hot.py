@@ -9,7 +9,7 @@ from memos.project_dbs.exceptions import LeaseLostError
 
 from .add_merge import StaleSnapshot
 from .add_store import json_value, read_space
-from .entry_budget import MAX_SECONDS
+from .config import s4_settings
 
 
 def targets(failures: list[dict]) -> list[str]:
@@ -106,7 +106,7 @@ def acquire(
         if not ours or ours["token"] != token:
             raise LeaseLostError("Lost entry ownership")
         hot = ours["hot"]
-        until = hot.setdefault("until", now + MAX_SECONDS)
+        until = hot.setdefault("until", now + s4_settings().hot_seconds)
         if until <= now:
             raise StaleSnapshot("Entry coordination timed out")
         before = True

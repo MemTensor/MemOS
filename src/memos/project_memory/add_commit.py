@@ -60,6 +60,7 @@ from .add_store import (
     load_episode,
     read_space,
 )
+from .config import s4_settings
 from .decision_evidence import assistant_precedes, member_support
 from .decision_status import apply_status
 from .entry_groups import fence_lanes
@@ -915,7 +916,7 @@ def commit_changeset(cursor: Any, episode_id: str, changeset: dict, *, key: str)
         ]
     receipt = _finalize_episode(cursor, changeset, current, key, ids, created, now)
     if failures:
-        # The failed entries go back to the merge (Stage 2), with the rest already committed.
+        # The failed entries remain in Stage 4, with the rest already committed.
         receipt["entries_failed"] = failures
         cursor.execute(
             sql.MERGE_ORGANIZE_RESULT, (json_value({"entries_failed": failures}), episode_id)
@@ -931,7 +932,9 @@ def _partial(cursor, plan, changes, failures, owner, field, now=None):
     payload = {field: remaining}
     if field == "formation_plan":
         payload["s4_hot"] = registration(
-            changes, failures, changes.get("hot_until") or now.timestamp() + 1200
+            changes,
+            failures,
+            changes.get("hot_until") or now.timestamp() + s4_settings().hot_seconds,
         )
     cursor.execute(sql.MERGE_ORGANIZE_RESULT, (json_value(payload), owner))
     return {

@@ -212,7 +212,9 @@ def test_entry_write_fails_explicitly_after_the_last_round(monkeypatch):
 
     _step(EntryStep).write(cur, None, job, result)
 
-    assert result.error["reason"] == "VERSION_CONFLICT"
+    assert result.error["reason"] == "VERSION_CONFLICT_RETRY_EXHAUSTED"
+    assert result.error["code"] is None and result.error["retry_exhausted"]
+    assert result.error["attempt"] == MAX_ENTRY_RETRIES + 1
     assert "ENTRY_DROPPED" not in str(cur.execute.call_args)
 
 
