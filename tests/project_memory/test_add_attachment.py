@@ -137,8 +137,11 @@ def test_stale_overview_reloads_before_commit_and_replays_once(store, standalone
 
     plan = make_plan(store, "one", standalone=standalone)
     writer = Writer(
-        {"summary": "优化连接池", "description": "开发中。"},
-        {"summary": "优化连接池", "description": "已经通过联调。"},
+        {"summary": "优化连接池", "description": "当前做法：按模块开发。\n\n当前进展：开发中。"},
+        {
+            "summary": "优化连接池",
+            "description": "当前做法：按模块开发。\n\n当前进展：已经通过联调。",
+        },
     )
     plan = attach_metadata(writer, plan)
     attached = attach_formation(store, plan) if standalone else attach(store, plan, "one")
@@ -192,7 +195,7 @@ def test_stale_overview_reloads_before_commit_and_replays_once(store, standalone
     (topic,) = store.read_topics("space")
     assert (topic["topic_summary"], topic["topic_description"], topic["embedding"]) == (
         "优化连接池",
-        "已经通过联调。",
+        "当前做法：按模块开发。\n\n当前进展：已经通过联调。",
         "[0,1,0]",
     )
     assert [row["content"] for row in topic["timeline"]] == ["池大小设为 16"]
@@ -432,7 +435,7 @@ def test_only_ambiguous_drafts_wait_for_their_candidate_scores(store):
             assert unrelated.wait(15)
         return {
             "summary": "Pool sizing",
-            "description": "Pool limit confirmed",
+            "description": "当前做法：Use a shared pool.\n\n当前进展：Pool limit confirmed",
             "timeline_matches": [match(1, 0.98 if name == "Alternate" else 0.1)],
         }
 

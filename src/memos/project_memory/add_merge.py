@@ -78,7 +78,11 @@ def unfiled_topic_snapshot(space_id: str) -> dict:
     }
 
 
-_PLAN_PREFIX = "后续计划："
+_DESCRIPTION_PREFIXES = {
+    "approach_prefix": "当前做法：",
+    "progress_prefix": "当前进展：",
+    "plan_prefix": "后续计划：",
+}
 
 _METADATA = (
     """[system]
@@ -129,22 +133,22 @@ Readers may see no progress entries in search results. Every clause must answer 
 What is in use? What is delivered, underway or blocked? What action is explicitly planned?
 Rewrite the whole description when the approach, progress or plan changes. History belongs in
 the timeline. Keep a clause only if removing it would obscure where the work stands or what
-comes next. Use plain prose in this order, without bullets or headings except the plan marker:
+comes next. Write separate paragraphs in the following order, separated by a blank line.
+The first two paragraphs are mandatory, including during compression. Begin each paragraph
+with its exact supplied prefix, even in other languages. Write the body in the user's language.
+Use each prefix once. No bullets, Markdown or extra headings.
 
-1. Current approach: In one or two sentences, give only the adopted approach needed to
-   understand progress. Skip it if unstated or unnecessary.
-2. Current progress: Always convey the best supported status. Group by state, most important
-   first: delivered results, work underway, paused work and unresolved blockers. Preserve scope
-   and limits such as "only in staging". If only requirements are confirmed, say so.
-3. Next steps: Only for an explicit, still-active plan, add a separate final paragraph after
-   a blank line. Copy the exact value of plan_prefix first, even in other languages. Write
-   the plan in the user's language, including owner and timing when stated. Otherwise
-   omit the entire paragraph. Replace changed plans and drop completed or cancelled ones.
+1. Current approach (approach_prefix): In one or two sentences, describe the adopted method
+   needed to understand progress. If none is stated, explicitly say the method is unspecified.
+   Never infer one from an option, a goal or a filename.
+2. Current progress (progress_prefix): State what is delivered, underway, paused or blocked.
+   Group by state, most important first. Preserve scope and limits such as "only in staging".
+   If only requirements are confirmed, say so. Never infer completion from a plan.
+3. Next steps (plan_prefix): Only include a still-active explicit plan, including owner and timing
+   when stated. Otherwise omit the entire paragraph. Replace changed plans and drop expired ones.
 
-Example with an active plan (replace <plan_prefix> with the supplied literal):
-"Exports use streaming CSV. Production is blocked on access. Staging passed.\\n\\n<plan_prefix>Pat will request access on Monday."
-Example without a plan: "Switched from batch to streaming. A cache was proposed and rejected.
-The pilot is live. The planned expansion was cancelled." becomes "Streaming is live in the pilot only."
+In these examples replace each placeholder with the supplied literal:
+"<approach_prefix>Exports use streaming CSV.\\n\\n<progress_prefix>Production is blocked on access. Staging passed.\\n\\n<plan_prefix>Pat will request access on Monday."
 
 Use current API names, parameters, filenames, PR numbers or models only when essential to
 understand progress. Skip goals, rationale, decision and experience recaps, rejected options,
@@ -162,15 +166,15 @@ the surviving approach directly. State a blocker once. Do not mention a replaced
 even to contrast it with the current one. Never repeat the summary.
 
 Source: "Stopped using A and switched to B. Pilot is ready. Full release was cancelled."
-Description: "B is ready in the pilot only."
+Description: "<approach_prefix>B is in use.\\n\\n<progress_prefix>Only the pilot is ready."
 Source: "A proposal to extend the pilot was rejected. The report was reviewed."
-Description: "The report was reviewed."
+Description: "<approach_prefix>The method is unspecified.\\n\\n<progress_prefix>The report was reviewed."
 """
 )
 
 _METADATA_OUTPUT = """## Output
 Return only this JSON object without explanations or code fences.
-{"summary": "<work and purpose>", "description": "<current approach, progress and optional plan>"}
+{"summary": "<work and purpose>", "description": "<required labeled approach and progress paragraphs, optional labeled plan>"}
 [user]
 {inputs}"""
 _KEY = re.compile(
@@ -555,7 +559,7 @@ def _metadata_inputs(
         add_summary(ordered[0])
     inputs: dict[str, Any] = {
         "name": topic["topic_name"],
-        "plan_prefix": _PLAN_PREFIX,
+        **_DESCRIPTION_PREFIXES,
         "previous_summary": take(topic.get("topic_summary")),
         "previous_description": take(topic.get("topic_description")),
     }
@@ -636,15 +640,43 @@ _PROGRESS = re.compile(
     r"已(?:经)?(?:完成|上线|发布|部署|暂停|通过|合并|回滚)|正在(?:开发|联调|排查)|目前处于|下一步"
 )
 _DETAIL = re.compile(r"(?:错误码|每批|重试上限|阈值)\s*[:：为]?\s*\d|(?:^|\s)/[\w.-]+/")
-_PLAN_MARKER = re.compile(r"后续计划\s*[:：]|<plan_prefix>")
+_SECTION_MARKER = re.compile(r"(当前做法|当前进展|后续计划)\s*[:：]")
 
 
-def _normalize_description(value: str) -> str:
-    """Keep the UI separator stable even when the writer used an inline or ASCII colon."""
-    parts = _PLAN_MARKER.split(value.strip(), maxsplit=1)
-    if len(parts) == 1:
-        return parts[0]
-    return parts[0].rstrip() + "\n\n" + _PLAN_PREFIX + parts[1].lstrip()
+def _description_parts(value: str) -> list[str] | None:
+    """Parse exactly one approach, one progress paragraph and at most one final plan."""
+    for key, prefix in _DESCRIPTION_PREFIXES.items():
+        value = value.replace(f"<{key}>", prefix)
+    lead, *parts = _SECTION_MARKER.split(value.strip())
+    labels = [prefix[:-1] for prefix in _DESCRIPTION_PREFIXES.values()]
+    if lead or parts[::2] not in (labels[:2], labels):
+        return None
+    bodies = [body.strip() for body in parts[1::2]]
+    if any(not body or "\n" in body for body in bodies):
+        return None
+    return bodies
+
+
+def _render_description(parts: list[str]) -> str:
+    return "\n\n".join(
+        prefix + body for prefix, body in zip(_DESCRIPTION_PREFIXES.values(), parts, strict=False)
+    )
+
+
+def _fit_description(value: str, limit: int) -> str:
+    """Reserve room for every label and body when the compression attempt fails."""
+    parts = _description_parts(value)
+    if not parts:  # Legacy overview preserved on model failure.
+        return cut_at_sentence(value, limit)[0]
+    remaining = limit - count_units(_render_description([""] * len(parts)))
+    if remaining < len(parts):
+        return ""
+    # Fit short paragraphs first so a long approach cannot crowd out progress or the plan.
+    for offset, index in enumerate(sorted(range(len(parts)), key=lambda i: count_units(parts[i]))):
+        allowance = remaining // (len(parts) - offset)
+        parts[index] = cut_at_sentence(parts[index], allowance)[0]
+        remaining -= count_units(parts[index])
+    return _render_description(parts)
 
 
 def _field_error(value: str, *, summary: bool) -> str | None:
@@ -653,13 +685,6 @@ def _field_error(value: str, *, summary: bool) -> str | None:
     if summary and ("\n" in value or _PROGRESS.search(value) or re.search(r"[。！？]\s*\S", value)):
         return "Summarize the work and purpose in one sentence without progress or status."
     if not summary:
-        parts = _PLAN_MARKER.split(value)
-        if (
-            len(parts) > 2
-            or any(not part.strip() for part in parts)
-            or (len(parts) == 2 and re.search(r"\n\s*\n", parts[1].strip()))
-        ):
-            return "Write current progress first, then at most one nonempty final plan paragraph."
         sentences = [x.strip() for x in re.split(r"[。！？\n]", value) if x.strip()]
         if len(sentences) != len(set(sentences)):
             return "Remove repetition and keep only the current state."
@@ -673,10 +698,19 @@ def _metadata_error(out: Any, inputs: dict) -> str | None:
         value = out.get(key)
         if not isinstance(value, str) or not value.strip():
             return f"{key} must be a nonempty string."
-        if error := _field_error(value.strip(), summary=key == "summary"):
-            return error
     summary, description = out["summary"].strip(), out["description"].strip()
-    if summary.rstrip("。.") == description.split("。", 1)[0].rstrip("."):
+    if error := _field_error(summary, summary=True):
+        return error
+    parts = _description_parts(description)
+    if not parts:
+        return (
+            "Write two nonempty paragraphs starting with approach_prefix and progress_prefix, "
+            "in that order. Only an explicit plan may follow, starting with plan_prefix. "
+            "Copy the literal prefix values from the input."
+        )
+    if error := _field_error("\n".join(parts), summary=False):
+        return error
+    if any(summary.rstrip("。.") == part.split("。", 1)[0].rstrip(".") for part in parts):
         return "Describe the approach and current state without repeating the summary."
     sources = [
         inputs["name"],
@@ -744,7 +778,7 @@ def _metadata_output(material: dict) -> str:
         return _METADATA_OUTPUT
     example: dict[str, Any] = {
         "summary": "<work and purpose>",
-        "description": "<current approach, progress and optional plan>",
+        "description": "<required labeled approach and progress paragraphs, optional labeled plan>",
     }
     for name, _ in groups:
         example[name] = [{"n": 1, "confidence": 0.95, "joint_object": ""}]
@@ -794,7 +828,7 @@ def _retry_inputs(
         feedback.append(
             "Keep the current impact of relevant events in evidence.timeline (newest first), "
             "unless superseded. Condense other material first. Do not retell the events. "
-            "Preserve current progress, unresolved blockers and the active plan with its "
+            "Keep both labeled approach and progress paragraphs, blockers and the active plan with its "
             "owner and timing, even if absent from the timeline."
         )
     inputs["validation_error"] = " ".join(feedback)
@@ -860,9 +894,11 @@ def topic_metadata(
                     for row, d in zip(shown, drafts, strict=False)
                 ]
                 scores.update(entry_scores(rows, metadata.get(field)))
+        parts = _description_parts(metadata["description"])
+        assert parts is not None  # Validated by _metadata_error.
         candidate = {
             "summary": metadata["summary"].strip(),
-            "description": _normalize_description(metadata["description"]),
+            "description": _render_description(parts),
         }
         if usable is not None:
             # Compression cannot replace a compliant field or make the description longer.
@@ -887,7 +923,10 @@ def topic_metadata(
             warning = f"METADATA_FALLBACK:{topic.get('id')}"
         elif any(count_units(usable[key]) > room[key] for key in room):
             warning = f"METADATA_TRUNCATED:{topic.get('id')}"
-        usable = {key: cut_at_sentence(usable[key], room[key])[0] for key in room}
+        usable["summary"] = cut_at_sentence(usable["summary"], room["summary"])[0]
+        usable["description"] = _fit_description(usable["description"], room["description"])
+        if not usable["description"]:
+            warning = f"METADATA_FALLBACK:{topic.get('id')}"
     return {
         "topic_summary": usable["summary"],
         "topic_description": usable["description"],
