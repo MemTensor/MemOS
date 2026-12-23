@@ -21,6 +21,7 @@ from tests.project_memory.helpers import (
     drain,
     extract_reply,
     model_hub,
+    review_reply,
     status_reply,
 )
 from tests.project_memory.test_add_runtime import _runtime
@@ -97,8 +98,10 @@ def _lane_hub():
     hub = model_hub()
 
     def write(scope, _prompt, inputs):
+        if scope == "episode.review.experience":
+            return review_reply(inputs)
         if scope == "episode.summary" or scope.startswith("episode.extract."):
-            message = inputs["episode"][0]
+            message = inputs["episode"][-1]
             text = message["content"]
             draft = {"message_id": message["id"], "quote": text, "content": text}
             drafts = (
@@ -106,7 +109,11 @@ def _lane_hub():
                 if text.startswith("Pool size")
                 else [{**draft, "kind": "timeline"},
                       {**draft, "kind": "experience",
-                       "card": {"task": "pool", "problem": text, "apply_steps": text}}]
+                       "admission_basis": (f"type:feedback｜feedback_id:{inputs['episode'][0]['id']}｜"
+                                           f"action_id:{message['id']}｜success_id:{message['id']}｜"
+                                           "reason:Pool tuning confirmed"),
+                       "card": {"task": "pool", "problem": text, "apply_steps": text,
+                                "validation": text, "signal": "test", "status": "verified"}}]
             )  # fmt: skip
             return extract_reply(
                 scope, {"episode_summary": "connection pool sizing " + text, "drafts": drafts}
@@ -132,16 +139,71 @@ def _lane_hub():
         if scope == "draft.repair":
             return {"draft": inputs["draft"]}
         if scope == "episode.metadata":
-            return {"summary": "Connection pool", "description": "Connection pool sizing"}
+            return {
+                "summary": "Connection pool",
+                "description": "当前做法：Use a shared pool.\n\n当前进展：Connection pool sizing",
+            }
         raise AssertionError(f"Unexpected model operation {scope}")
 
     hub.write.side_effect = write
     # Each Episode continues the previous one, and a recalled card is relevant.
-    keep = {"episode.boundary", "exp.relevant"}
+    keep = {"episode.boundary", "exp.relevant", "exp.gate"}
     hub.judge.side_effect = lambda scope, state, questions: {
         q: Answer(q, "yes" if scope in keep else "no") for q in questions
     }
     return hub
+
+
+@pytest.mark.parametrize(
+    "status,with_timeline",
+    [("failed_attempt", False), ("failed_attempt", True), ("candidate", True), ("verified", True)],
+)
+def test_experience_storage_requires_verified_success(
+    add_store, project_db, space, status, with_timeline
+):
+    hub = _lane_hub()
+    original = hub.write.side_effect
+    failure = "A single export timed out."
+    text = failure if status == "failed_attempt" else failure + " Export in batches."
+    if status == "verified":
+        text += " The batched export passed."
+
+    def write(scope, prompt, inputs):
+        if scope == "episode.extract.timeline" and not with_timeline:
+            return {"drafts": []}
+        result = original(scope, prompt, inputs)
+        if scope == "episode.extract.experience":
+            (draft,) = result["drafts"]
+            draft["card"].update(
+                status=status,
+                failed_attempt=failure,
+                signal="none" if status == "candidate" else "test",
+                validation=None if status == "candidate" else text,
+            )
+        return result
+
+    hub.write.side_effect = write
+    eid = _add(AddAcceptance(add_store, db=project_db), "export", "Retry export.", reply=text)
+    drain(project_db, _all_steps(project_db, add_store, hub))
+    episode = add_store.load_episode(eid)
+    assert episode["stage"] == 5
+    with add_store.transaction(readonly=True) as cur:
+        cur.execute("SELECT entry_type, extra FROM project_entries")
+        rows = cur.fetchall()
+    assert any(row["entry_type"] == "timeline" for row in rows) == with_timeline
+    if not with_timeline:
+        assert episode["outcome"] == "skipped"
+        assert not episode["drafts"] and not rows
+    cards = [row["extra"] for row in rows if row["entry_type"] == "experience"]
+    if status != "verified":
+        assert not cards
+        assert not any(
+            call.args[0] == "episode.review.experience" for call in hub.write.call_args_list
+        )
+    else:
+        (card,) = cards
+        assert card["exp_status"] == status
+        assert card["card"]["failed_attempt"] == failure
 
 
 def _two_attached(add_store, project_db, hub, first, second):
@@ -154,8 +216,20 @@ def _two_attached(add_store, project_db, hub, first, second):
     _add(acceptance, "t0", "Pool size is 8 connections.", conversation="seed")
     drain(project_db, steps)
     assert _runtime(add_store, project_db, hub, formation_count=1).form_space("s")["ran"]
-    ids = [_add(acceptance, "t1", first, conversation="a"),
-           _add(acceptance, "t2", second, conversation="b")]  # fmt: skip
+    ids = []
+    for task, text, chat in (("t1", first, "a"), ("t2", second, "b")):
+        if text.startswith("Pool size"):
+            ids.append(_add(acceptance, task, text, conversation=chat))
+        else:
+            ids.append(
+                _add(
+                    acceptance,
+                    task,
+                    "The pool settings still cause timeouts. Adjust them and retest.",
+                    conversation=chat,
+                    reply=text,
+                )
+            )
     drain(project_db, steps[:3])
     assert [add_store.load_episode(eid)["stage"] for eid in ids] == [4, 4]
     (topic,) = add_store.read_topics("s")
@@ -176,8 +250,10 @@ def _race(monkeypatch, project_db, ctx):
             drain(project_db, [EntryStep(project_db, ctx)])
 
     def racing_publish(context, changes, job, run):
-        # Multi-kind jobs now write the experience before work() returns.
-        if any(item["kind"] == "experience" for item in changes["draft_entries"].values()):
+        # Attached jobs publish each type before work() returns.
+        if job and any(
+            item["kind"] in ("experience", "decision") for item in changes["draft_entries"].values()
+        ):
             race(job)
         return publish(context, changes, job, run)
 
@@ -210,7 +286,10 @@ def _lanes(add_store, episode_id):
 
 
 def test_entry_commits_on_one_topic_do_not_conflict(add_store, project_db, space, monkeypatch):
-    first, second = "Raised the pool after timeouts.", "Lowered the idle timeout."
+    first, second = (
+        "Raised the pool after timeouts. Pool tests passed.",
+        "Lowered the idle timeout. Pool tests passed.",
+    )
     ctx, ids, before = _two_attached(add_store, project_db, _lane_hub(), first, second)
     runs = _race(monkeypatch, project_db, ctx)
     assert sorted(runs) == sorted((eid, 0) for eid in ids)  # no retry: no version failure
@@ -424,7 +503,7 @@ def test_partial_staging_repair_preserves_completed_drafts():
 def test_concurrent_same_experience_refreshes_only_new_candidate(
     add_store, project_db, space, monkeypatch
 ):
-    text = "Raised the pool after timeouts."
+    text = "Raised the pool after timeouts. Pool tests passed."
     ctx, _, _ = _two_attached(add_store, project_db, _lane_hub(), text, text)
     runs = _race(monkeypatch, project_db, ctx)
     late = add_store.load_episode(runs[0][0])
@@ -472,7 +551,13 @@ def test_s4_publishes_ready_entries_before_slow_kind(
     if detached:
         acceptance = AddAcceptance(add_store, db=project_db)
         _add(acceptance, "t0", "Pool size is 8 connections.", conversation="seed")
-        eid = _add(acceptance, "t1", text, conversation="a")
+        eid = _add(
+            acceptance,
+            "t1",
+            "The pool settings still cause timeouts. Adjust them and retest.",
+            conversation="a",
+            reply=text,
+        )
         drain(project_db, _all_steps(project_db, add_store, hub))
         runtime = _runtime(add_store, project_db, hub, formation_count=2)
         if slow == "plan_status":
@@ -490,6 +575,19 @@ def test_s4_publishes_ready_entries_before_slow_kind(
         eid = job.episode_id
         worker = Worker(project_db, EntryStep(project_db, ctx), 1, lease)
 
+    if not detached:
+        write = hub.write.side_effect
+
+        def update(scope, prompt, inputs):
+            if scope == "episode.metadata":
+                return {
+                    "summary": "Updated pool",
+                    "description": "当前做法：Use a shared pool.\n\n当前进展：Updated pool sizing",
+                }
+            return write(scope, prompt, inputs)
+
+        hub.write.side_effect = update
+    summary = "Connection pool" if detached else "Updated pool"
     entered, release = Event(), Event()
     original = getattr(add_merge, slow)
 
@@ -510,7 +608,11 @@ def test_s4_publishes_ready_entries_before_slow_kind(
             deadline = monotonic() + 3
             while monotonic() < deadline:
                 topics = add_store.read_topics("s")
-                if topics and all(topics[0][field] for field in ready):
+                if (
+                    topics
+                    and topics[0]["topic_summary"] == summary
+                    and all(topics[0][field] for field in ready)
+                ):
                     break
                 sleep(0.03)
             assert topics and all(topics[0][field] for field in ready)
@@ -522,6 +624,11 @@ def test_s4_publishes_ready_entries_before_slow_kind(
             }
             assert not topic[pending[slow]]
             assert topic["committed_at"]
+            assert topic["topic_summary"] == summary
+            assert (
+                topic["topic_description"]
+                == f"当前做法：Use a shared pool.\n\n当前进展：{summary} sizing"
+            )
             assert reader.get(scope, topic["id"])
             hits, _ = reader.recall(scope, "pool", None, None, 10, 0)
             found = {h.data["id"] for hit in hits for h in (hit, *hit.entries)}
@@ -562,6 +669,7 @@ def test_interrupted_s4_reuses_published_timeline(add_store, project_db, space, 
             step.work(job)
     ep = add_store.load_episode(job.episode_id)
     assert ep["stage"] == 4 and not ep["commit_key"]
+    assert ep["topic_plan"]["assignments"][0]["overview_done"]
     drafts = ep["topic_plan"]["assignments"][0]["episodes"][0]["drafts"]
     assert [d["kind"] for d in drafts if d.get("committed")] == ["timeline"]
     (before,) = add_store.read_topics("s")[0]["timeline"]
@@ -591,6 +699,7 @@ def test_s4_lost_lease_rolls_back_publication_and_progress(add_store, project_db
     (topic,) = add_store.read_topics("s")
     assert not topic["timeline"] and not topic["experiences"]
     ep = add_store.load_episode(job.episode_id)
+    assert not ep["topic_plan"]["assignments"][0].get("overview_done")
     assert not any(
         d.get("committed") for d in ep["topic_plan"]["assignments"][0]["episodes"][0]["drafts"]
     )
@@ -608,6 +717,17 @@ def test_s4_model_failure_retries_only_unpublished_kind(add_store, project_db, s
     ctx, _, _ = _two_attached(add_store, project_db, _lane_hub(), text, text)
     lease = timedelta(minutes=5)
     job = project_db.claim_job(AddStage.ORGANIZE_ENTRIES, lease)
+    write = ctx.hub.write.side_effect
+
+    def update(scope, prompt, inputs):
+        if scope == "episode.metadata":
+            return {
+                "summary": "Updated pool",
+                "description": "当前做法：Use a shared pool.\n\n当前进展：Updated pool sizing",
+            }
+        return write(scope, prompt, inputs)
+
+    ctx.hub.write.side_effect = update
     failed = Mock(side_effect=ModelError("unavailable"))
     monkeypatch.setattr(add_merge, "prepare_experiences", failed)
     Worker(project_db, EntryStep(project_db, ctx), 1, lease).run_job(job)
@@ -615,7 +735,72 @@ def test_s4_model_failure_retries_only_unpublished_kind(add_store, project_db, s
     ep = add_store.load_episode(job.episode_id)
     assert ep["stage"] == 4
     retry = ep["organize_result"]["retry"]
+    assert not ep["receipt_topic_ids"]
+    assert ep["topic_plan"]["assignments"][0]["overview_done"]
+    assert add_store.read_topics(space)[0]["topic_summary"] == "Updated pool"
     assert retry["reason"] == "MODEL_CALL_FAILED"
     assert [d["kind"] for d in retry["drafts"]] == ["experience"]
     (topic,) = add_store.read_topics("s")
     assert len(topic["timeline"]) == 1 and not topic["experiences"]
+
+
+def _restart_after_publications(add_store, project_db, hub):
+    """Interrupt the final pass after publication, then resume with a fresh step."""
+    from datetime import timedelta
+
+    from memos.project_dbs.item import AddStage
+    from memos.project_memory.add_queue import Worker
+
+    job = project_db.claim_job(AddStage.ORGANIZE_ENTRIES, timedelta(minutes=5))
+    step = _all_steps(project_db, add_store, hub)[-1]
+    step._prepare = Mock(side_effect=TimeoutError)
+    with pytest.raises(TimeoutError):
+        step.work(job)
+    stored = add_store.load_episode(job.episode_id)
+    assert not stored["receipt_topic_ids"]
+
+    Worker(project_db, _all_steps(project_db, add_store, hub)[-1], 1, timedelta(minutes=5)).run_job(
+        job
+    )
+    return stored
+
+
+def test_unexecuted_member_correction_stores_candidate_alone(add_store, project_db, space):
+    hub = _lane_hub()
+    original = hub.write.side_effect
+    correction = "Comparing totals misses duplicates. Compare counts per ID instead."
+
+    def write(scope, prompt, inputs):
+        if scope == "episode.extract.timeline":
+            return {"drafts": []}
+        result = original(scope, prompt, inputs)
+        if scope == "episode.extract.experience":
+            member, reply = inputs["episode"]
+            (draft,) = result["drafts"]
+            draft.update(
+                message_id=member["id"],
+                quote=correction,
+                origin="member",
+                content=correction,
+                admission_basis=f"type:feedback｜feedback_id:{member['id']}｜reply_id:{reply['id']}｜reason:Correction acknowledged",
+            )
+            draft["card"].update(
+                task="Check import",
+                problem="Totals miss duplicates",
+                apply_steps="Compare counts per ID.",
+                status="candidate",
+                signal="none",
+                validation=None,
+            )
+        return result
+
+    hub.write.side_effect = write
+    _add(AddAcceptance(add_store, db=project_db), "import", correction, reply="Understood.")
+    drain(project_db, _all_steps(project_db, add_store, hub))
+    with add_store.transaction(readonly=True) as cur:
+        cur.execute("SELECT entry_type, extra FROM project_entries")
+        (entry,) = cur.fetchall()
+    assert entry["entry_type"] == "experience"
+    extra = entry["extra"]
+    assert extra["exp_status"] == "candidate"
+    assert extra["signal"] == "none" and extra["card"]["validation"] is None

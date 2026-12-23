@@ -137,8 +137,11 @@ def test_stale_overview_reloads_before_commit_and_replays_once(store, standalone
 
     plan = make_plan(store, "one", standalone=standalone)
     writer = Writer(
-        {"summary": "优化连接池", "description": "开发中。"},
-        {"summary": "优化连接池", "description": "已经通过联调。"},
+        {"summary": "优化连接池", "description": "当前做法：按模块开发。\n\n当前进展：开发中。"},
+        {
+            "summary": "优化连接池",
+            "description": "当前做法：按模块开发。\n\n当前进展：已经通过联调。",
+        },
     )
     plan = attach_metadata(writer, plan)
     attached = attach_formation(store, plan) if standalone else attach(store, plan, "one")
@@ -192,7 +195,7 @@ def test_stale_overview_reloads_before_commit_and_replays_once(store, standalone
     (topic,) = store.read_topics("space")
     assert (topic["topic_summary"], topic["topic_description"], topic["embedding"]) == (
         "优化连接池",
-        "已经通过联调。",
+        "当前做法：按模块开发。\n\n当前进展：已经通过联调。",
         "[0,1,0]",
     )
     assert [row["content"] for row in topic["timeline"]] == ["池大小设为 16"]
@@ -389,3 +392,84 @@ def test_vector_without_text_proposal_cannot_overwrite_concurrent_header(store):
     assert topic["topic_description"] == "new" and topic["embedding"] == "[1,0,0]"
     assert topic["extra"]["topic_embedding_model_id"] == "current"
     assert len(topic["timeline"]) == 1
+
+
+def test_only_ambiguous_drafts_wait_for_their_candidate_scores(store):
+    from concurrent.futures import ThreadPoolExecutor
+    from copy import deepcopy
+    from threading import Event
+    from time import monotonic, sleep
+
+    from memos.project_memory.add_queue.steps import StepContext
+    from memos.project_memory.entry_publish import prepare_entries
+    from memos.project_memory.formation_run import FormationRun
+    from tests.project_memory.test_entry_topic_routing import match
+
+    plan = make_plan(store, "ambiguous", standalone=True)
+    group = plan["assignments"][0]
+    alternative = deepcopy(group)
+    alternative["topic"].update(id="alternate", topic_name="Alternate")
+    plan["assignments"].append(alternative)
+    for eid in ("direct", "unrelated"):
+        other = make_plan(store, eid, standalone=True)
+        if eid == "direct":
+            group["episodes"].extend(other["assignments"][0]["episodes"])
+        else:
+            other["assignments"][0]["topic"].update(id=eid, topic_name="Unrelated")
+            other["staged_updates"][0]["topic_id"] = eid
+            plan["assignments"].extend(other["assignments"])
+        plan["staged_updates"].extend(other["staged_updates"])
+    plan = attach_formation(store, plan)
+    run = FormationRun(store, plan)
+    plan, reason = run.claim(False)
+    assert not reason
+    score, unrelated = Event(), Event()
+    hub = model_hub()
+
+    def write(scope, prompt, inputs):
+        assert scope == "episode.metadata"
+        name = inputs["name"]
+        if name == "Alternate":
+            assert score.wait(15)
+        if name == "Unrelated":
+            assert unrelated.wait(15)
+        return {
+            "summary": "Pool sizing",
+            "description": "当前做法：Use a shared pool.\n\n当前进展：Pool limit confirmed",
+            "timeline_matches": [match(1, 0.98 if name == "Alternate" else 0.1)],
+        }
+
+    hub.write.side_effect = write
+
+    def wait_for(predicate):
+        deadline = monotonic() + 5
+        while monotonic() < deadline:
+            topics = {t["topic_name"]: t for t in store.read_topics("space")}
+            if predicate(topics):
+                return topics
+            sleep(0.02)
+        pytest.fail("Unrelated S4 work stalled")
+
+    from memos.project_memory.add_merge import prepare_merge
+
+    with ThreadPoolExecutor(1) as pool:
+        future = pool.submit(
+            prepare_entries, StepContext(store, hub), plan, lambda p: prepare_merge(hub, p), run=run
+        )
+        try:
+            topics = wait_for(
+                lambda ts: ts["Connection pool"]["timeline"] and ts["Unrelated"]["timeline"]
+            )
+            assert not topics["Alternate"]["timeline"]
+            (saved,) = pending_formation_plans(store, "space")
+            assert not saved.get("timeline_routes")
+            assert not topics["Unrelated"]["committed_at"]
+            score.set()
+            topics = wait_for(lambda ts: ts["Alternate"]["timeline"])
+            (saved,) = pending_formation_plans(store, "space")
+            assert saved["timeline_routes"] == {"ambiguous": [topics["Alternate"]["id"]]}
+            assert not topics["Unrelated"]["committed_at"]
+        finally:
+            score.set()
+            unrelated.set()
+        future.result(timeout=10)

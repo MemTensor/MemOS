@@ -2,7 +2,7 @@
 
 import asyncio
 
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from datetime import datetime, timezone
 from threading import Barrier, Event
 from types import SimpleNamespace
@@ -10,11 +10,16 @@ from unittest.mock import Mock
 
 import pytest
 
+from memos.api.product_models import ProjectExperienceHit
 from memos.project_dbs.base import BaseProjectDB
 from memos.project_dbs.exceptions import QueryAbortedError
+from memos.project_dbs.item import EntryHit, Experience, Topic
+from memos.project_dbs.postgres_writer import _entry_values
+from memos.project_memory.add_index import index_changeset, topic_item_content
 from memos.project_memory.index import Vector
 from memos.project_memory.retrieval import ProjectRetrieval
 from memos.project_memory.store import RetrievalStore, RetrievalUnavailableError, Scope
+from memos.project_memory.topic_projection import entry_snapshot
 
 
 TEXT = ("topics", "entries", "message_rows", "episodes")
@@ -36,12 +41,10 @@ def db():
     return db
 
 
-def search_data(db, embed, filters=None):
+def search_data(db, embed, filters=None, query="sample"):
     service = ProjectRetrieval(RetrievalStore(db), embed)
     try:
-        return asyncio.run(
-            service.search(SCOPE, "sample", "session", ["project"], 3, filters=filters)
-        )
+        return asyncio.run(service.search(SCOPE, query, "session", ["project"], 3, filters=filters))
     finally:
         service.close()
 
@@ -55,6 +58,152 @@ def test_successful_empty_reads_are_not_failures(db):
         data = search_data(db, embed)
         assert set(data) == {"project_mem"}
         assert not any(data["project_mem"].values())
+
+
+@pytest.fixture
+def experience():
+    card = {
+        "task": "export",
+        "problem": "timeout",
+        "apply_steps": "paginate",
+        "apply_conditions": "nightly",
+        "failed_attempt": "fullscan",
+        "why": "backpressure",
+        "anchors": ["export.py"],
+        "validation": "quoted evidence",
+    }
+    now = datetime.now(timezone.utc)
+    entry = Experience(
+        id="exp",
+        space_id="s",
+        content="",
+        chat_time=now,
+        create_time=now,
+        user_ids=[],
+        extra={"card": card},
+    )
+    entry.content = _entry_values(entry)[1]
+    return entry
+
+
+def test_experience_embedding_uses_the_same_context_as_fulltext(experience):
+    embed = Mock(return_value=[VECTOR.values])
+    topic = {"experiences": [{"id": experience.id, "card": experience.extra.card.model_dump()}]}
+    index_changeset({"topics": [{"topic": topic, "topicless": True}]}, embed, len(VECTOR.values))
+    embed.assert_called_once_with([experience.content])
+    assert "fullscan" in experience.content and "quoted evidence" not in experience.content
+
+
+@pytest.mark.parametrize(
+    ("lane", "score", "relativity"), [("fulltext", 0.1, 0.5), ("embedding", 0.9, 0.9)]
+)
+def test_experience_hits_keep_the_public_summary_and_fields(
+    db, experience, lane, score, relativity
+):
+    method = getattr(db, f"search_entries_by_{lane}")
+    method.return_value = [EntryHit(entry=experience, score=score)]
+    (hit,) = search_data(db, lambda _: VECTOR, query="fullscan")["project_mem"]["experiences"]
+    assert method.call_args.args[2] == ("fullscan" if lane == "fulltext" else VECTOR.values)
+    assert hit["relativity"] == pytest.approx(relativity)
+    assert hit["content"] == "export｜timeout｜nightly｜paginate"
+    assert hit["task_intent"] == "export"
+    assert ProjectExperienceHit.model_validate(hit).model_dump() == hit
+
+
+def test_experience_details_and_lists_only_show_context_in_the_card(db, experience):
+    now = experience.chat_time
+    topic = Topic(
+        id="topic_x",
+        space_id="s",
+        topic_name="Exports",
+        topic_summary="",
+        topic_description="",
+        first_chat_time=now,
+        last_chat_time=now,
+        create_time=now,
+        update_time=now,
+    )
+    experience.topic_ids = [topic.id]
+    db.get_entry.return_value = experience
+    db.get_topics_detail.return_value = [topic]
+    db.list_entries.return_value = SimpleNamespace(total=1, items=[experience])
+    with closing(RetrievalStore(db)) as store:
+        detail = store.get(SCOPE, experience.id)
+        (listed,) = store.list_entries(SCOPE, topic.id, "experience", 1, 10)["entry_detail_list"]
+    for item in (detail, listed):
+        assert item["content"] == "export｜timeout｜nightly｜paginate"
+        assert item["card"]["failed_attempt"] == "fullscan"
+    snapshot = entry_snapshot("experience", experience.model_dump() | experience.extra.model_dump())
+    assert snapshot.content == detail["content"]
+
+
+def test_legacy_experience_snapshot_and_embedding_use_current_card_names():
+    item = {
+        "id": "older",
+        "card": {
+            "task_intent": "test",
+            "problem": "build",
+            "principle": "cache",
+            "technical_context": "CI",
+            "failed_shape": "rebuild",
+        },
+    }
+    snapshot = entry_snapshot("experience", item)
+    assert snapshot.task_intent == "test"
+    assert snapshot.content == "test｜build｜CI｜cache"
+    assert snapshot.card["apply_steps"] == "cache"
+    assert topic_item_content("experience", item) == "test｜build｜CI｜cache\nrebuild"
+
+
+def test_legacy_experience_in_mixed_topic_is_visible_in_overview_detail_and_search(db, experience):
+    now = experience.chat_time
+    legacy = {
+        "task_intent": "test",
+        "problem": "build",
+        "principle": "cache",
+        "technical_context": "CI",
+        "failed_shape": "rebuild",
+    }
+    older = Experience.model_validate(
+        {
+            **experience.model_dump(),
+            "id": "older",
+            "content": "test｜build｜cache",
+            "extra": {"card": legacy},
+        }
+    )
+    topic = Topic(
+        id="topic_x",
+        space_id="s",
+        topic_name="Build",
+        topic_summary="",
+        topic_description="",
+        first_chat_time=now,
+        last_chat_time=now,
+        create_time=now,
+        update_time=now,
+        experiences=[experience, older],
+    )
+    experience.topic_ids = older.topic_ids = [topic.id]
+    db.list_topics.return_value = SimpleNamespace(total=1, items=[topic])
+    db.get_topics_detail.return_value = [topic]
+    db.get_entry.return_value = older
+    db.search_entries_by_fulltext.return_value = [
+        EntryHit(entry=entry, topic_id=topic.id, score=0.1) for entry in topic.experiences
+    ]
+    hits = search_data(db, None, query="cache")
+    assert "degraded" not in hits
+    by_id = {hit["id"]: hit for hit in hits["project_mem"]["experiences"]}
+    assert set(by_id) == {experience.id, older.id}
+    assert by_id[older.id]["task_intent"] == "test"
+    with closing(RetrievalStore(db)) as store:
+        (preview,) = store.list_topics(SCOPE, 1, 20, {})["topic_detail_list"]
+        detail = store.get(SCOPE, older.id)
+    assert {item["id"] for item in preview["experiences"]} == {experience.id, older.id}
+    assert detail["content"] == by_id[older.id]["content"] == "test｜build｜CI｜cache"
+    assert detail["card"]["apply_conditions"] == "CI"
+    assert detail["card"]["failed_attempt"] == "rebuild"
+    assert "principle" not in detail["card"]
 
 
 def test_all_database_reads_aborted_are_not_an_empty_match(db):

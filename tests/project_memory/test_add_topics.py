@@ -76,7 +76,10 @@ def hub_for(*, cluster=True, assign=None, continues="yes"):
                          "affects_existing_decisions": False}]  # fmt: skip
             return {"clusters": clusters if cluster else []}
         if scope == "episode.metadata":
-            return {"summary": "Connection pool", "description": "Connection pool sizing"}
+            return {
+                "summary": "Connection pool",
+                "description": "当前做法：Use a shared pool.\n\n当前进展：Connection pool sizing",
+            }
         raise AssertionError(f"Unexpected model operation {scope}")
 
     hub.write.side_effect = write
@@ -84,7 +87,7 @@ def hub_for(*, cluster=True, assign=None, continues="yes"):
     def judge(scope, _state, questions):
         if scope == "episode.boundary":
             return {q: Answer(q, continues) for q in questions}
-        if scope == "exp.relevant":
+        if scope in {"exp.relevant", "exp.gate"}:
             return {q: Answer(q, "yes") for q in questions}
         return {q: Answer(q, "no") for q in questions}
 
@@ -98,11 +101,14 @@ def _steps(project_db, store, hub, **settings):
     return [SegmentStep(project_db, ctx), ExtractStep(project_db, ctx), TopicStep(project_db, ctx)]
 
 
-def _add(acceptance, task, text, conversation="chat"):
+def _add(acceptance, task, text, conversation="chat", *, reply=None):
+    messages = [{"message_id": task, "role": "user", "content": text}]
+    if reply is not None:
+        messages.append({"message_id": f"{task}-reply", "role": "assistant", "content": reply})
     acceptance.accept(
         SimpleNamespace(task_id=task, user_id="member", space_ids=["s"],
                         session_id=conversation,
-                        messages=[{"message_id": task, "role": "user", "content": text}])
+                        messages=messages)
     )  # fmt: skip
     (episode_id,) = acceptance.close_open("s")
     return episode_id

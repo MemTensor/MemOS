@@ -33,7 +33,11 @@ def _mixed():
 
 
 def _reply(*matches):
-    return {"summary": "优化服务", "description": "正在开发。", "entry_matches": list(matches)}
+    return {
+        "summary": "优化服务",
+        "description": "当前做法：按模块开发。\n\n当前进展：正在开发。",
+        "entry_matches": list(matches),
+    }
 
 
 def match(n, score, obj=""):
@@ -142,17 +146,29 @@ def test_postgres_entry_membership_after_worker_restart(
         calls.append(scope)
         if scope.startswith("episode.extract."):
             mid = inputs["episode"][0]["id"]
+            result = inputs["episode"][-1]["id"]
             return extract_reply(
                 scope,
                 {
                     "drafts": [
                         {"kind": "decision", "message_id": mid, "quote": rule, "content": rule},
                         {
+                            "admission_basis": (
+                                f"type:feedback｜feedback_id:{mid}｜action_id:{result}｜"
+                                f"success_id:{result}｜reason:Batch reads fixed the timeout"
+                            ),
                             "kind": "experience",
-                            "message_id": mid,
+                            "message_id": result,
                             "quote": lesson,
                             "content": lesson,
-                            "card": {"task": "pool", "problem": "timeout", "apply_steps": lesson},
+                            "card": {
+                                "task": "pool",
+                                "problem": "timeout",
+                                "apply_steps": lesson,
+                                "validation": lesson,
+                                "signal": "test",
+                                "status": "verified",
+                            },
                         },
                     ]
                 },
@@ -178,10 +194,18 @@ def test_postgres_entry_membership_after_worker_restart(
 
     hub.write.side_effect = write
     acceptance = AddAcceptance(add_store, db=project_db)
-    eid = test_add_topics._add(acceptance, "t1", f"{rule} {lesson}")
+    eid = test_add_topics._add(
+        acceptance,
+        "t1",
+        f"{rule} Single reads time out. Use batches.",
+        reply=f"Tests passed. {lesson}",
+    )
     drain(project_db, _all_steps(project_db, add_store, hub)[:3])
     stored = add_store.load_episode(eid)
     assert stored["stage"] == 4 and set(stored["topic_ids"]) == both
+    assert not calls.count("episode.metadata")
+    assert not stored["topic_plan"].get("entry_routes")
+    assert all(len(g["drafts"]) == 2 for g in stored["topic_plan"]["groups"])
     original = add_attachment.recall_entries
     scopes = {}
 
@@ -190,7 +214,9 @@ def test_postgres_entry_membership_after_worker_restart(
         return original(cur, **kwargs)
 
     monkeypatch.setattr(add_attachment, "recall_entries", recall)
-    drain(project_db, _all_steps(project_db, add_store, hub)[3:])
+    from tests.project_memory.test_add_entries import _restart_after_publications
+
+    stored = _restart_after_publications(add_store, project_db, hub)
     assert acceptance.status("t1", "member")["status"] == "completed"
     assert calls.count("episode.assign") == 1 and calls.count("episode.metadata") == 2
     with add_store.transaction(readonly=True) as cur:

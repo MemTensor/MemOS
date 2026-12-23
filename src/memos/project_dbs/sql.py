@@ -831,7 +831,9 @@ COMMIT_ENTRY_CHECKS = f"""{_add_visibility(_ADD_SELECTED)}
     SELECT e.id, e.topic_ids, e.entry_type, e.status, e.version, {_ADD_PROJECTION_KEY},
         CASE WHEN e.entry_type='decision' THEN e.content END AS content,
         CASE WHEN e.entry_type='experience' THEN e.extra#>>'{{card,problem}}' END AS problem,
-        CASE WHEN e.entry_type='experience' THEN e.extra#>>'{{card,apply_steps}}' END AS apply_steps
+        CASE WHEN e.entry_type='experience' THEN
+            COALESCE(e.extra#>>'{{card,apply_steps}}', e.extra#>>'{{card,principle}}')
+        END AS apply_steps
     FROM selected e WHERE e.id NOT IN (SELECT id FROM hidden)"""
 
 
@@ -2403,10 +2405,21 @@ def relink_episodes(schema: str) -> str:
 LOCK_ENTRY_DEPENDENCIES = """SELECT id, space_id, entry_type, topic_ids, status, version
 FROM project_entries WHERE id=ANY(%s::text[]) ORDER BY id FOR UPDATE"""
 
+SAVE_ENTRY_REPAIR = """UPDATE add_jobs SET drafts=%s, organize_result=organize_result || %s::jsonb
+WHERE episode_id=%s AND stage=4 AND lease_token=%s AND lease_until > clock_timestamp()"""
+
+REASSIGN_ENTRY_JOB = """UPDATE add_jobs SET stage=3,
+organize_result=organize_result - 'retry' - 's4_hot' - 's4_checkpoint' - 'entries_failed'
+WHERE episode_id=%s AND stage=5"""
+
 SAVE_ENTRY_CHECKPOINT = """UPDATE add_jobs SET organize_result = organize_result || %s::jsonb
 WHERE episode_id=%s AND stage=4 AND lease_token=%s AND lease_until > clock_timestamp()"""
 
 # Order under the same short Space gate used for commits. No advisory/session lock.
+HOT_DECISION_PARENTS = """SELECT id,parent_decision_id FROM project_entries
+WHERE space_id=%s AND entry_type='decision' AND status=1 AND parent_decision_id IS NOT NULL
+AND id=ANY(%s::text[])"""
+
 HOT_WAITERS = """SELECT episode_id, organize_result->'s4_hot' AS hot,
     CASE WHEN stage=4 AND lease_until>clock_timestamp() THEN lease_token
          WHEN stage=5 AND (organize_result->'formation_run'->>'until')::float8 >

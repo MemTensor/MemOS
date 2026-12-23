@@ -16,7 +16,7 @@
 | PROJECT_MEMORY_JEV_API_KEY | 无 | 默认 Jev 的 Bearer token |
 | PROJECT_MEMORY_JEV_MODEL | 无 | 默认 Jev 侧要选的模型名 |
 | PROJECT_MEMORY_JEV_TIMEOUT | 30 | 默认 Jev 单次请求超时（秒） |
-| PROJECT_MEMORY_JEV_<GROUP>_* | 继承默认组 | 分组 Jev 的 URL / API_KEY / MODEL / TIMEOUT；缺项逐项回退默认组，默认和分组都没有 URL 时该组未启用。`<GROUP>` 取 segment / chatter / topic / merge_decision / merge_experience |
+| PROJECT_MEMORY_JEV_<GROUP>_* | 继承默认组 | 分组 Jev 的 URL / API_KEY / MODEL / TIMEOUT；缺项逐项回退默认组，默认和分组都没有 URL 时该组未启用。`<GROUP>` 取 segment / chatter / gate_experience / topic / merge_decision / merge_experience |
 | PROJECT_MEMORY_EMBEDDER_* | 核心的 embedder（MOS_EMBEDDER_*） | BACKEND / PROVIDER / MODEL / API_BASE / API_KEY / DIMENSION / SEND_DIMENSIONS |
 | PROJECT_DB_HOST / PORT / USER / PASSWORD / NAME / MAX_CONN | 见 memos.api.config | 连接存储层 memos.project_dbs；Add 共用它的连接池 |
 | PROJECT_DB_TEXT_SEARCH_PARSER | zhparser | 共享表的中文全文配置；本地没有 zhparser 时设 simple |
@@ -37,6 +37,9 @@ from __future__ import annotations
 import logging
 import os
 
+from dataclasses import dataclass, fields
+from functools import lru_cache
+from math import isfinite
 from typing import TYPE_CHECKING, Any
 
 
@@ -141,6 +144,7 @@ JEV_GROUPS = (
     "chatter",
     "topic",
     "merge.decision",
+    "gate.experience",
     "merge.experience",
 )
 
@@ -284,3 +288,46 @@ ENTRY_TYPES = parse_entry_types(os.getenv(ENTRY_TYPES_ENV))
 def enabled_entry_types(selected: Iterable[str] | None = None) -> frozenset[str]:
     """`selected` checked, or the configured types when None (Add's default everywhere)."""
     return ENTRY_TYPES if selected is None else _checked_types(selected)
+
+
+@dataclass(frozen=True)
+class S4Settings:
+    """Process-local policy. Environment keys are PROJECT_MEMORY_ADD_S4_<FIELD>."""
+
+    retry_ratio: float = 0.10
+    window_seconds: int = 600
+    guaranteed_retries: int = 3
+    max_retries: int = 10
+    queue_size: int = 128
+    hot_seconds: int = 1200
+    wait_min_seconds: float = 1.0
+    wait_max_seconds: float = 5.0
+    model_retry_seconds: float = 5.0
+    prepare_seconds: int = 1200
+
+    @classmethod
+    def from_env(cls) -> S4Settings:
+        values = {}
+        for field in fields(cls):
+            name = f"PROJECT_MEMORY_ADD_S4_{field.name.upper()}"
+            raw = _env(name)
+            if raw is None:
+                continue
+            try:
+                value = type(field.default)(raw)
+            except ValueError as exc:
+                raise ValueError(f"Invalid number for {name}") from exc
+            if not isfinite(value) or value < 0 or (not value and field.name != "retry_ratio"):
+                raise ValueError(f"Invalid range for {name}")
+            values[field.name] = value
+        settings = cls(**values)
+        if settings.retry_ratio > 1 or settings.max_retries < settings.guaranteed_retries:
+            raise ValueError("Invalid S4 retry ratio or retry limits")
+        if settings.wait_min_seconds > settings.wait_max_seconds:
+            raise ValueError("S4 minimum wait exceeds maximum wait")
+        return settings
+
+
+@lru_cache(maxsize=1)
+def s4_settings() -> S4Settings:
+    return S4Settings.from_env()

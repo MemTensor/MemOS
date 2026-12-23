@@ -7,6 +7,24 @@ import re
 from .types import time_key
 
 
+def clean_subject(value: object) -> str | None:
+    if isinstance(value, str) and "\x00" not in value:
+        return " ".join(value.split()) or None
+    return None
+
+
+def decision_subject(row: dict) -> str | None:
+    """Drafts and projected statements are flat. Pending writes keep subject in extra."""
+    return clean_subject(row.get("subject") or (row.get("extra") or {}).get("subject"))
+
+
+def decision_text(row: dict) -> str:
+    """Use the same input for status recall and indexing without rewriting content."""
+    content = row.get("content") or ""
+    subject = decision_subject(row)
+    return f"{subject}\n{content}" if subject and content else content
+
+
 def speaker_role(member: dict, name: str) -> str | None:
     """A role declared in a speaker header is context, never proof of authority."""
     if role := member.get("author_role"):

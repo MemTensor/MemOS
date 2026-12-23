@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 
 from memos.project_memory.add_extraction import experience_notes, extract_episode
+from tests.project_memory.helpers import review_reply
 
 
 NOTE = "先跑 pytest -k pool 再改配置，池大小 8 才不超时"
@@ -43,6 +44,8 @@ class Writer:
     def write(self, scope, prompt, inputs):
         self.calls.append((scope, inputs))
         self.prompts.append(prompt)
+        if scope == "episode.review.experience":
+            return review_reply(inputs)
         if scope == "episode.summary":
             return {"episode_summary": self.output["episode_summary"]}
         kind = scope.rsplit(".", 1)[-1]
@@ -97,11 +100,19 @@ def test_without_experience_only_summary_retains_note_text():
 
 def _experience(**extra):
     return {
+        "admission_basis": "type:feedback｜feedback_id:ask｜action_id:reply｜success_id:out｜reason:调整连接池后测试通过",
         "kind": "experience",
         "content": "池大小 8 才不超时",
         "message_id": "reply",
         "quote": NOTE,
-        "card": {"task": "调连接池", "problem": "超时", "apply_steps": "池大小 8"},
+        "card": {
+            "task": "调连接池",
+            "problem": "超时",
+            "apply_steps": "池大小 8",
+            "validation": "pytest -k pool: 3 passed",
+            "signal": "test",
+            "status": "verified",
+        },
         **extra,
     }
 
@@ -142,10 +153,11 @@ def test_a_validation_stated_only_in_a_note_is_not_witnessed():
     claimed = _experience()
     claimed["card"] = {**claimed["card"], "validation": "池大小 8 才不超时"}
     tested = _experience(content="跑测试确认")
-    tested["card"] = {**tested["card"], "validation": "pytest -k pool: 3 passed"}
-    drafts = extract_episode(Writer([claimed, tested]), {"id": "ep"}, MESSAGES)["drafts"]
-    witnessed = {d["content"]: d["card"]["validation_witnessed"] for d in drafts}
-    assert witnessed == {"池大小 8 才不超时": False, "跑测试确认": True}
+    result = extract_episode(Writer([claimed, tested]), {"id": "ep"}, MESSAGES)
+    (draft,) = result["drafts"]
+    assert draft["content"] == "跑测试确认"
+    assert draft["card"]["validation_witnessed"] is True
+    assert result["draft_notes"][0]["reason"] == "validation_unwitnessed"
 
 
 def test_merge_records_the_agent_note_signal_on_the_evidence():
@@ -154,6 +166,8 @@ def test_merge_records_the_agent_note_signal_on_the_evidence():
     from tests.project_memory.test_add_merge import plan_for
 
     (draft,) = extract_episode(Writer([_experience()]), {"id": "ep"}, MESSAGES)["drafts"]
+    # Simulate a stored draft from before S2 required a verified result.
+    draft["card"] = {k: draft["card"][k] for k in ("task", "problem", "apply_steps")}
     plan = plan_for({})
     plan["assignments"][0]["episodes"][0]["drafts"] = [draft]
 

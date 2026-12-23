@@ -24,11 +24,11 @@ from .add_commit import (
 )
 from .add_extraction import jsonable
 from .add_layout import current_schema, load_space_topics, mark_topics, topic_create
-from .add_merge import VersionConflictError
+from .add_merge import StaleSnapshot
 from .add_store import PostgresAddStore, json_value, load_episode, read_space
-from .config import experience_topic_mode
+from .config import enabled_entry_types, experience_topic_mode
 from .entry_recall import recall_entries
-from .entry_routing import routed_assignments
+from .entry_routing import entry_candidates, routed_assignments
 
 
 def _retain_bound_assignments(cur: Any, plan: dict) -> list[dict]:
@@ -82,12 +82,17 @@ def reconcile_formation_plans(cur: Any, space_id: str) -> list[dict]:
     return pending
 
 
+def pending_formation_spaces(store: PostgresAddStore) -> list[str]:
+    """Discover work without reconciling plans outside the Formation session."""
+    with store.transaction(readonly=True) as cur:
+        cur.execute(sql.FORMATION_SPACES)
+        return [row["space_id"] for row in cur.fetchall()]
+
+
 def pending_formation_plans(store: PostgresAddStore, space_id: str | None = None) -> list[dict]:
     """Discover detached work, including invalidated targets deleted by other storage clients."""
     if space_id is None:
-        with store.transaction(readonly=True) as cur:
-            cur.execute(sql.FORMATION_SPACES)
-            spaces = [row["space_id"] for row in cur.fetchall()]
+        spaces = pending_formation_spaces(store)
         return [plan for space in spaces for plan in pending_formation_plans(store, space)]
     with store.transaction() as cur:
         cur.execute(sql.HAS_FORMATION_PLAN, (space_id, space_id))
@@ -229,7 +234,7 @@ def _attach_topics(cur: Any, plan: dict, episodes: dict) -> tuple[dict, list[str
         _check_scope({"topic": topic, "episode_ids": eids}, space)
         for ep in batch:
             if ep["drafts"] != episodes[ep["id"]]["drafts"] or episodes[ep["id"]]["topic_ids"]:
-                raise VersionConflictError("Episode drafts or Topic assignment changed")
+                raise StaleSnapshot("Episode drafts or Topic assignment changed")
         if topic.get("version") is None:
             starts = [episodes[eid]["first_chat_time"] for eid in eids]
             ends = [episodes[eid]["last_chat_time"] for eid in eids]
@@ -253,7 +258,7 @@ def _attach_topics(cur: Any, plan: dict, episodes: dict) -> tuple[dict, list[str
     if ids:
         cur.execute(sql.SELECTED_TOPIC_IDS, (space, list(ids)))
         if {row["id"] for row in cur.fetchall()} != set(ids):
-            raise VersionConflictError("Attachment target no longer in scope")
+            raise StaleSnapshot("Attachment target no longer in scope")
     if creates:
         change = TopicChangeSet(
             space_id=space,
@@ -292,8 +297,7 @@ def _bind(cur: Any, plan: dict, ids: dict, created: list[str], carrier_id: str |
 
 
 def _plan_view(plan: dict) -> None:
-    """The reviewed `topic_plan` view: each group's destination and the Topic headers S3
-    generated, next to the assignments S4 replays."""
+    """Expose the current destinations and any cached pre-upgrade headers."""
     created = set((plan.get("attachment") or {}).get("created_topic_ids") or [])
     groups: list[dict] = []
     updates: dict[str, dict] = {}
@@ -324,8 +328,7 @@ def _plan_view(plan: dict) -> None:
 
 
 def attach_plan(cur: Any, plan: dict, *, carrier_id: str | None = None) -> dict:
-    """Persist Episode ownership and the replayable Entry plan (with the Topic summaries and
-    descriptions S3 generated) in the caller's transaction (a dictionary cursor).
+    """Persist ownership and all unresolved candidates in the caller's transaction.
 
     With `carrier_id` the plan is that Episode's own (S3): the caller holds its job's lease.
     Without it the plan is a quiet Space's Formation, owned by its first assigned Episode."""
@@ -353,14 +356,14 @@ def attach_plan(cur: Any, plan: dict, *, carrier_id: str | None = None) -> dict:
         if existing and existing["attachment"]["key"] == key:
             return existing
     if formation and scope["formation_version"] != formation["version"]:
-        raise VersionConflictError("Default Topic Formation changed before assignment")
+        raise StaleSnapshot("Default Topic Formation changed before assignment")
     snapshot = out.get("snapshot") or {}
     if (
         snapshot.get("formation_version") is not None
         and scope["formation_version"] != snapshot["formation_version"]
     ):
         # Formation moved the Space on while S3 read and classified the Episode.
-        raise VersionConflictError("A Formation changed after this plan read the Space")
+        raise StaleSnapshot("A Formation changed after this plan read the Space")
     episodes = _staged_episodes(cur, out, current if carrier_id else None)
     for ep in episodes.values():
         _fence(scope, ep["accept_time"])
@@ -369,12 +372,19 @@ def attach_plan(cur: Any, plan: dict, *, carrier_id: str | None = None) -> dict:
         if out["assignments"] or staged["id"] != carrier_id or staged["space_id"] != space:
             raise EpisodeFenceError("Invalid unfiled Episode plan")
         if current["drafts"] != staged["drafts"] or current["topic_ids"]:
-            raise VersionConflictError("Episode drafts or Topic assignment changed")
+            raise StaleSnapshot("Episode drafts or Topic assignment changed")
         cur.execute(sql.MERGE_ORGANIZE_RESULT, (json_value({"topic_plan": out}), owner))
         return out
     ids, created = _attach_topics(cur, out, episodes)
-    # Validate complete drafts first. Persist only the selected copies so partial retries
-    # cannot recover a draft from an unrelated Topic.
+    # Do not let the legacy fallback choose a destination before S4 has scores.
+    candidates = entry_candidates(out["assignments"], enabled_entry_types())
+    unresolved = (
+        candidates.keys()
+        - out.get("entry_routes", {}).keys()
+        - out.get("timeline_routes", {}).keys()
+    )
+    if unresolved:
+        out["pending_routes"] = sorted(unresolved)
     out["assignments"] = routed_assignments(out)
     for field in ("timeline_routes", "entry_routes"):
         if field in out:
