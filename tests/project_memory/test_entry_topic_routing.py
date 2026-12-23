@@ -33,7 +33,11 @@ def _mixed():
 
 
 def _reply(*matches):
-    return {"summary": "优化服务", "description": "正在开发。", "entry_matches": list(matches)}
+    return {
+        "summary": "优化服务",
+        "description": "当前做法：按模块开发。\n\n当前进展：正在开发。",
+        "entry_matches": list(matches),
+    }
 
 
 def match(n, score, obj=""):

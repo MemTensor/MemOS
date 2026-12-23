@@ -77,7 +77,10 @@ def test_slow_then_invalid_overview_hides_persisted_entries(add_store, project_d
     assert _ids(runtime) == [topic["id"]]
     assert add_store.load_episode(eid)["outcome"] == "committed"
     (published,) = add_store.read_topics(space)
-    assert published["topic_description"] == "Connection pool sizing"
+    assert (
+        published["topic_description"]
+        == "当前做法：Use a shared pool.\n\n当前进展：Connection pool sizing"
+    )
     assert [d["id"] for d in published["decisions"]] == [topic["decisions"][0]["id"]]
 
 
@@ -100,7 +103,10 @@ def test_single_slow_failing_entry_does_not_delay_or_replay_overview(
             topic = _wait_for_topic(add_store, lambda t: t["committed_at"])
             assert not topic["decisions"]
             assert topic["topic_summary"] == "Connection pool"
-            assert topic["topic_description"] == "Connection pool sizing"
+            assert (
+                topic["topic_description"]
+                == "当前做法：Use a shared pool.\n\n当前进展：Connection pool sizing"
+            )
             assert reader.list_topics(scope, 1, 10, {})["total"] == 1
             assert reader.get(scope, topic["id"])
             hits, _ = reader.recall(scope, "pool", None, None, 10, 0)
@@ -144,3 +150,34 @@ def test_concurrent_s4_transactions_leave_room_for_a_reader(add_store, space):
             with pytest.raises(TimeoutError):
                 future.result(timeout=0.1)
         assert future.result(timeout=5)
+
+
+@pytest.mark.parametrize("missing_labels", [True, False])
+def test_rewrite_publishes_only_labeled_status_and_plan(
+    add_store, project_db, space, missing_labels
+):
+    runtime, _ = _staged(add_store, project_db)
+    write = runtime.hub.write.side_effect
+    first = "当前做法：Use a shared pool.\n\n当前进展：" + "Connection pooling " * 45
+    if missing_labels:
+        first = "Use a shared pool. Staging passed."
+    final = "当前做法：Use a shared pool.\n\n当前进展：Staging passed.\n\n后续计划：Pat will roll out on Monday."
+    calls = []
+
+    def metadata(scope, prompt, inputs):
+        if scope != "episode.metadata":
+            return write(scope, prompt, inputs)
+        calls.append(inputs)
+        return {"summary": "Connection pool", "description": first if len(calls) == 1 else final}
+
+    runtime.hub.write.side_effect = metadata
+    assert runtime.form_space(space)["ran"]
+    assert len(calls) == 2
+    if missing_labels:
+        assert "approach_prefix" in calls[1]["validation_error"]
+    else:
+        assert calls[1]["previous_output"]["description"] == first.strip()
+    (topic,) = add_store.read_topics(space)
+    assert topic["committed_at"] and topic["topic_description"] == final
+    assert len(topic["decisions"]) == 1
+    assert _ids(runtime) == [topic["id"]]

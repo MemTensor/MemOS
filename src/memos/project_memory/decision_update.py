@@ -37,10 +37,16 @@ def validate_updates(changes: dict, known: dict, pending: set, splits: dict, mat
                 raise ModelError(f"dec.status include updated_content and inherit_from for {key}")
             continue
         text = item.get("updated_content")
+        if not prior:
+            raise ModelError(
+                f"dec.status updated_content requires a complete active replacement for {key}. "
+                f"No eligible predecessor has action archived with target_id {key}. "
+                "For a compatible addition, omit both updated_content and inherit_from. "
+                "Only archive an earlier decision if the new rule actually replaces it."
+            )
         if (
             key not in pending
             or item["status"] != EntryStatus.ACTIVE
-            or not prior
             or key in split_targets
             or not isinstance(text, str)
             or not text.strip()

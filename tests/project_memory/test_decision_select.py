@@ -110,10 +110,10 @@ def _combined(old, new, choices, candidates=None):
 
 def test_selection_shows_speakers_only_for_eligible_parents():
     old = [
-        {**history("d0"), "author_name": "Ann"},
-        {**history("d1"), "author_name": "Cara"},
+        {**history("d0"), "author_name": "Ann", "subject": "Write API"},
+        {**history("d1"), "author_name": "Cara", "subject": "Read API"},
     ]
-    new = {"id": "d2", "author_name": "Ben", "content": "Timeout is 60 s."}
+    new = {"id": "d2", "author_name": "Ben", "subject": "Write API", "content": "Timeout is 60 s."}
     hub = Mock()
     hub.judge.return_value = {
         "d2": Answer("d2", "matched"),
@@ -122,6 +122,8 @@ def test_selection_shows_speakers_only_for_eligible_parents():
     _, matches = select_decisions(hub, old, [new], {"d2": ["d0"]})
     _, payload, _ = hub.judge.call_args.args
     assert payload["history_authors"] == {"d0": "Ann"}
+    assert payload["history_subjects"] == {"d0": "Write API"}
+    assert payload["incoming"][0]["subject"] == "Write API"
     assert payload["incoming"][0]["author_name"] == "Ben"
     assert matches["d2"][0]["relation"] == "possible_conflict"
 

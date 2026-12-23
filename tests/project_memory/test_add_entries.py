@@ -136,7 +136,10 @@ def _lane_hub():
         if scope == "draft.repair":
             return {"draft": inputs["draft"]}
         if scope == "episode.metadata":
-            return {"summary": "Connection pool", "description": "Connection pool sizing"}
+            return {
+                "summary": "Connection pool",
+                "description": "当前做法：Use a shared pool.\n\n当前进展：Connection pool sizing",
+            }
         raise AssertionError(f"Unexpected model operation {scope}")
 
     hub.write.side_effect = write
@@ -522,7 +525,10 @@ def test_s4_publishes_ready_entries_before_slow_kind(
 
         def update(scope, prompt, inputs):
             if scope == "episode.metadata":
-                return {"summary": "Updated pool", "description": "Updated pool sizing"}
+                return {
+                    "summary": "Updated pool",
+                    "description": "当前做法：Use a shared pool.\n\n当前进展：Updated pool sizing",
+                }
             return write(scope, prompt, inputs)
 
         hub.write.side_effect = update
@@ -564,7 +570,10 @@ def test_s4_publishes_ready_entries_before_slow_kind(
             assert not topic[pending[slow]]
             assert topic["committed_at"]
             assert topic["topic_summary"] == summary
-            assert topic["topic_description"] == summary + " sizing"
+            assert (
+                topic["topic_description"]
+                == f"当前做法：Use a shared pool.\n\n当前进展：{summary} sizing"
+            )
             assert reader.get(scope, topic["id"])
             hits, _ = reader.recall(scope, "pool", None, None, 10, 0)
             found = {h.data["id"] for hit in hits for h in (hit, *hit.entries)}
@@ -657,7 +666,10 @@ def test_s4_model_failure_retries_only_unpublished_kind(add_store, project_db, s
 
     def update(scope, prompt, inputs):
         if scope == "episode.metadata":
-            return {"summary": "Updated pool", "description": "Updated pool sizing"}
+            return {
+                "summary": "Updated pool",
+                "description": "当前做法：Use a shared pool.\n\n当前进展：Updated pool sizing",
+            }
         return write(scope, prompt, inputs)
 
     ctx.hub.write.side_effect = update

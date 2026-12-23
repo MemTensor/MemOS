@@ -27,8 +27,13 @@ from memos.project_memory.add_evidence import (
     text_at,
 )
 from memos.project_memory.add_identity import MessageIndex
-from memos.project_memory.add_limits import LIMITS, cut_at_sentence
-from memos.project_memory.decision_evidence import assistant_precedes, member_support, speaker_role
+from memos.project_memory.add_limits import LIMITS, count_units, cut_at_sentence
+from memos.project_memory.decision_evidence import (
+    assistant_precedes,
+    clean_subject,
+    member_support,
+    speaker_role,
+)
 from memos.project_memory.types import EXTRACT_CARD_FIELDS, as_list, stable_uuid, time_key
 
 from . import soft
@@ -755,8 +760,18 @@ def _draft(
         reason_text = text_at(row, reason["source_path"]) or ""
         reason_quote = reason_text[reason["start"] : reason["end"]]
         evidence.append({"ref": reason, "quote": reason_quote, "kind": "reason"})
+    # The subject can come from earlier context. Only the quoted evidence supports content.
+    subject = clean_subject(raw.get("subject")) if is_decision else None
+    if subject and count_units(subject) > LIMITS.decision:
+        subject = None
+    # Preserve legacy IDs while keeping identical rules for distinct objects separate.
+    identity = f"draft:{episode['id']}:{kind}:{ref}:{content}"
+    if subject:
+        subject = relative_paths(subject)
+        identity = f"decision:{episode['id']}:{ref}:{json.dumps([subject, content])}"
     draft = {
-        "draft_id": stable_uuid(f"draft:{episode['id']}:{kind}:{ref}:{content}"),
+        "draft_id": stable_uuid(identity),
+        **({"subject": subject} if subject else {}),
         "episode_id": episode["id"],
         "origin_task_id": owner,
         "origin": origin,
