@@ -9,7 +9,7 @@ import { installAdapter } from '../../src/adapters/installer.ts';
 import { PluginService } from '../../src/server/service.ts';
 import { captureUploads } from '../helpers/capture-uploads.ts';
 import { mkdtempSync, rmSync } from 'node:fs';
-import { Store } from '../helpers/configured-service.ts';
+import { Store, seedLegacyBatch } from '../helpers/configured-service.ts';
 import { Configuration } from '../../src/config/config.ts';
 import { filterBindRecords } from '../../src/adapters/_shared/bind-records.ts';
 import { Store as ProductionStore } from '../../src/storage/store.ts';
@@ -104,7 +104,7 @@ import { projectSearchContent } from '../../src/recall/format.ts';
     service.configure({ authMode: 'none' });
     const { uploads, call } = captureUploads(); service.cloud.call = call;
     const project = service.store.bindProject('Fixture', home, 'A', service.config.value.baseUrl, 'claude-code');
-    service.store.db.exec("UPDATE capture_windows SET startedAt='2020-01-01T00:00:00.000Z'; UPDATE bindings SET boundAt='2020-01-01T00:00:00.000Z'");
+    service.store.db.exec("UPDATE agent_capture_periods SET startedAt='2020-01-01T00:00:00.000Z'; UPDATE capture_windows SET startedAt='2020-01-01T00:00:00.000Z'; UPDATE bindings SET boundAt='2020-01-01T00:00:00.000Z'");
     const identity = { agentType: 'claude-code', nativeSessionId: 'fixture', cwd: home, nativeTurnId: 'turn' };
     const records: TraceInput[] = [
       { sourceId: 'calls', nativeTurnId: 'turn', raw: { timestamp: '2026-01-01T00:00:00.000Z' }, message: { role: 'assistant', content: [
@@ -117,7 +117,7 @@ import { projectSearchContent } from '../../src/recall/format.ts';
       ] } },
     ];
     const context = await service.event({ ...identity, event: 'turn-start', records });
-    await service.event({ ...identity, event: 'turn-end' });
+    seedLegacyBatch(service.store,context.sessionId,'turn');
     const source = service.store.rows('SELECT id,sourceId,raw,message FROM traces ORDER BY id').map(row => ({
       id: Number(row.id), sourceId: String(row.sourceId), nativeTurnId: 'turn', raw: JSON.parse(String(row.raw)), message: JSON.parse(String(row.message)),
     }));
@@ -164,7 +164,7 @@ import { projectSearchContent } from '../../src/recall/format.ts';
     const store = new Store(':memory:', config, home);
     t.after(() => { store.close(); rmSync(home, { recursive: true, force: true }); });
     store.bindProject('Fixture', home, 'space', config.value.baseUrl, 'deepseek-harness');
-    store.db.exec("UPDATE capture_windows SET startedAt='2020-01-01T00:00:00.000Z'");
+    store.db.exec("UPDATE agent_capture_periods SET startedAt='2020-01-01T00:00:00.000Z'; UPDATE capture_windows SET startedAt='2020-01-01T00:00:00.000Z'");
     const session = store.registerSession({ agentType: 'deepseek-harness', nativeSessionId: 'fixture', cwd: home });
     store.startTurn(session.id, 'turn');
     const toolCall = { id: 'skill', type: 'function', function: { name: 'skill', arguments: '{"name":"memos-project-memory"}' } };
@@ -172,7 +172,7 @@ import { projectSearchContent } from '../../src/recall/format.ts';
       { sourceId: 'user', nativeTurnId: 'turn', raw: { timestamp: '2026-01-01T00:00:00.000Z' }, message: { role: 'user', source: { kind: 'user' }, content: 'Inspect the project.' } },
       { sourceId: 'call', nativeTurnId: 'turn', raw: { timestamp: '2026-01-01T00:00:00.000Z' }, message: { role: 'assistant', content: '', tool_calls: [toolCall] } },
     ].map(row => ({ ...row, raw: { ...row.raw, message: row.message } })));
-    store.finalizeTurn(session.id, 'turn');
+    seedLegacyBatch(store, session.id, 'turn');
     const batch = store.batches()[0]!;
     assert.equal(batch.status, 'pending');
     assert.deepEqual(batch.messages[1]!.tool_calls, [toolCall]);
@@ -236,7 +236,7 @@ import { projectSearchContent } from '../../src/recall/format.ts';
           row('answer', { role: 'assistant', content: '业务继续' })]);
         store.capture(session.id, [row('result', result('operation'))]);
         assert.doesNotMatch(JSON.stringify(store.rows('SELECT raw,message FROM traces')), /BOUND_PRIVATE/);
-        store.finalizeTurn(session.id, 'one');
+        seedLegacyBatch(store, session.id, 'one');
         assert.deepEqual(store.batches()[0]!.messages.map(message => message.content), ['保留业务', '业务继续']);
         store.startTurn(session.id, 'two');
         store.capture(session.id, [row('business', result('operation', 'OTHER_TURN'), 'two')]);

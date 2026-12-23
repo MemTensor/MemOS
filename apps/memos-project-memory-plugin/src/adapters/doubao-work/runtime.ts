@@ -29,8 +29,7 @@ export class DoubaoRuntime {
   constructor(store: Store, home?: string, initialize?: (identity: CreationIdentity) => Promise<void>) { this.store = store; this.home = home; this.initialize = initialize; }
 
   private enabled() {
-    return !this.closed && this.store.memory.all().some(scope => scope.agentType === 'doubao-work'
-      && scope.enabledAt && scope.spaceIds.length && this.store.matchesConnection(scope.connectionId));
+    return !this.closed && this.store.memory.configured('doubao-work');
   }
 
   configure() { return this.ready = this.reconfigure(); }

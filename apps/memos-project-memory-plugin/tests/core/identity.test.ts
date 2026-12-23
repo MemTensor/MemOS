@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHmac } from 'node:crypto';
-import { Store } from '../helpers/configured-service.ts';
+import { Store, seedLegacyBatch } from '../helpers/configured-service.ts';
 import { Configuration } from '../../src/config/config.ts';
 import { Deliveries } from '../../src/storage/deliveries.ts';
 import { parseCodexRollout } from '../../src/adapters/codex-cli/rollout.ts';
@@ -38,7 +38,7 @@ import { repairRejectedMessageIds } from '../../src/storage/repair-message-ids.t
     const time = new Date(Date.now() + 1000).toISOString();
     f.store.startTurn(f.session.id, 'turn');
     f.store.capture(f.session.id, [{ sourceId: 'source', raw: { timestamp: time }, message: { role: 'user', content: 'existing fact', chat_time: time } }]);
-    f.store.finalizeTurn(f.session.id, 'turn');
+    seedLegacyBatch(f.store, f.session.id, 'turn');
     const old = JSON.stringify(['engineering', f.config.value.baseUrl.replace(/\/+$/, ''), '',
       createHmac('sha256', f.config.value.installationId).update(JSON.stringify([f.config.value.authMode, f.config.value.apiKey, f.config.value.userId])).digest('hex')]);
     const tables = ['bindings', 'batches', 'space_domains', 'create_space_boundaries', 'project_overviews'];
@@ -191,7 +191,7 @@ import { repairRejectedMessageIds } from '../../src/storage/repair-message-ids.t
       assert.deepEqual(incoming, before);
       assert.deepEqual(local.map(message => message.chat_time), [chatTime, chatTime, chatTime]);
       assert.equal(store.row('SELECT message FROM traces WHERE sessionId=?', legacy.id)?.message, JSON.stringify(oldMessage));
-      store.finalizeTurn(session.id, 'turn');
+      seedLegacyBatch(store, session.id, 'turn');
       assert.ok(store.batches().flatMap(batch => batch.messages).every(message => String(message.id).length <= 42));
       const generated = sourceMessageId({ nativeSessionId: 'native', sourceId: 'generated' });
       assert.equal(generated?.length, 42);
@@ -219,7 +219,7 @@ import { repairRejectedMessageIds } from '../../src/storage/repair-message-ids.t
           const raw = { type: 'event_msg', timestamp: message.chat_time,
               payload: { type: 'item_completed', item: { type: 'CommandExecution' } }, message };
           const sourceId = 'codex:native:turn:tool-call:execution';
-          store.capture(session.id, [{ sourceId, raw, message }]); store.finalizeTurn(session.id, 'turn');
+          store.capture(session.id, [{ sourceId, raw, message }]); seedLegacyBatch(store, session.id, 'turn');
           const batch = store.batches()[0]!, trace = store.row('SELECT id FROM traces')!;
           store.db.prepare('UPDATE traces SET raw=?,message=? WHERE id=?').run(JSON.stringify(raw), JSON.stringify(message), Number(trace.id));
           store.db.prepare("UPDATE batches SET messages=?,status='completed',uploaded=1,attempts=1,taskId='accepted' WHERE id=?").run(JSON.stringify([{ ...message, id: receiptId }]), batch.id);
@@ -249,7 +249,7 @@ import { repairRejectedMessageIds } from '../../src/storage/repair-message-ids.t
       { sourceId: 'codex:native:turn:tool-call:execution', raw: { type: 'event_msg', payload: { type: 'item_completed', item: { type: 'CommandExecution', id: 'execution' } } }, message: { role: 'assistant', content: '', tool_calls: [{ id: 'execution', type: 'function', function: { name: 'exec_command', arguments: '{"command":"pwd"}' } }] } },
       { sourceId: 'codex:native:turn:tool-result:execution', raw: { type: 'event_msg', payload: { type: 'item_completed', item: { type: 'CommandExecution', id: 'execution' } } }, message: { role: 'tool', content: '/project', tool_call_id: 'execution' } },
     ]);
-    store.finalizeTurn(session.id, 'turn');
+    seedLegacyBatch(store, session.id, 'turn');
     const batch = store.batches()[0]!;
     // Reconstruct the old frozen request and canonical rows, before the fix.
     const messages = batch.messages.map(message => ({ ...message, id: 'execution' }));

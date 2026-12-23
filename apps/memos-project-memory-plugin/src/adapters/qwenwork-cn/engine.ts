@@ -1,3 +1,4 @@
+import { isInternalTranscriptRecord } from '../_shared/task-trace.ts';
 import { object } from '../_shared/transcript.ts';
 import type { AgentEvent, TraceInput } from '../types.ts';
 
@@ -15,11 +16,13 @@ export function engineRecords(event:AgentEvent,knownUser?:string):TraceInput[]{
  for(const record of records){
   const raw=object(record.raw),parts=object(raw.message).parts;
   if(raw.sessionId!==event.nativeSessionId||typeof raw.uuid!=='string'||owners.has(raw.uuid))return [];
-  const user=raw.type==='user'&&raw.provenance==='real_user';
+  const internal=isInternalTranscriptRecord('qwenwork-cn',raw);
+  const user=!internal&&raw.type==='user'&&raw.provenance==='real_user';
   const owner=user?raw.uuid:typeof raw.parentUuid==='string'?owners.get(raw.parentUuid):undefined;
   if(!owner)continue;
   owners.set(raw.uuid,owner);
-  if(!Array.isArray(parts))continue;
+  // Internal nodes carry ancestry for the next answer, never task content.
+  if(internal||!Array.isArray(parts))continue;
   const content=parts.filter(p=>!p.thought&&typeof p.text==='string').map(p=>p.text).join('\n');
   const base={...record,nativeTurnId:event.nativeTurnId,sourceId:'qwenwork-cn:'+event.nativeSessionId+':'+raw.uuid};
   if(user)result.push({...base,message:{role:'user',content,id:raw.uuid}});

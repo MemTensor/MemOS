@@ -1,7 +1,7 @@
 import { packageModule, resourceRoot } from '../runtime/paths.ts';
 import { prepareMcpRemoval } from '../mcp/config.ts';
 import { prepareMcpInstallation, McpConfigurationUnavailable } from '../mcp/install.ts';
-import { adapterConfigured, manifestPath } from './_shared/installation.ts';
+import { adapterConfigured, manifestPath, captureInstallation } from './_shared/installation.ts';
 import { access, mkdir, readFile, readdir, writeFile, rm, realpath, open } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, delimiter } from 'node:path';
@@ -150,6 +150,8 @@ async function prepareAdapter(id:string,options:Options):Promise<InstallPlan>{
  const {version}=JSON.parse(await readFile(new URL('package.json',resourceRoot),'utf8'));
  if(typeof version!=='string'||!version.trim())throw new Error('The installed plugin package has no version');
  plan.manifest!.pluginVersion=version;
+ // Native extensions and Skills share the same installation clock as Hook adapters.
+ plan.manifest!.installedAt ??= captureInstallation(id,options.home)?.installedAt ?? new Date().toISOString();
  try{await prepareMcpInstallation(plan,{home:options.home??homedir(),
   executable:await hookNodeExecutable(),entry:fileURLToPath(packageModule('mcp/server')),
   path:relative=>targetPath(getProfile(id),relative,options),dshHome:options.dshHome??(options.home?undefined:process.env.DSH_HOME)});}

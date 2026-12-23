@@ -1,19 +1,21 @@
+import { restoreNativeTurn, isAnswer, orderCaptured, captureGap } from '../storage/turn-capture.ts';
+import { orderTurnTraces } from '../storage/trace-order.ts';
 import { encodeTraceRaw, readTrace } from '../storage/trace-content.ts';
 import { createHash } from 'node:crypto';
 import { filterBindRecords, isTraceControl } from '../adapters/_shared/bind-records.ts';
 import { hasTaskContent } from '../adapters/_shared/message-content.ts';
 import { open, readFile, readdir, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { basename, dirname, join, resolve, sep } from 'node:path';
+import { basename, dirname, join, resolve, sep, isAbsolute } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { isDeepStrictEqual } from 'node:util';
 import { isoTime, object, transcriptLines, transcriptRows, sourceRow, textField } from '../adapters/_shared/transcript.ts';
-import { normalizeTaskTrace } from '../adapters/_shared/task-trace.ts';
+import { createClaudeCompactionFilter } from '../adapters/claude-code/compaction.ts';
+import { isInternalTranscriptRecord, normalizeTaskTrace } from '../adapters/_shared/task-trace.ts';
 import { stripImages } from '../adapters/_shared/image-content.ts';
 import { readCodexRollout } from '../adapters/codex-cli/rollout.ts';
 import type { CodexSnapshot } from '../adapters/codex-cli/types.ts';
-import { captureRecords, historyMessageTime, historyCompletionTime } from '../adapters/opencode-v1/extension/capture.ts';
-import { orderCursorTraces } from '../adapters/cursor-cli/source.ts';
+import { captureRecords, historyMessageTime, historyCompletionTime, isContinuation, openCodeTurnOwner } from '../adapters/opencode-v1/extension/capture.ts';
 import type { TraceInput } from '../adapters/types.ts';
 import type { Store } from '../storage/store.ts';
 import type { MemoryScope } from '../storage/memory-scopes.ts';
@@ -32,14 +34,15 @@ import { historyTime as dshTime } from '../adapters/deepseek-harness/history.ts'
 import { historyTime as piTime } from '../adapters/pi/history.ts';
 import { historyTime as claudeTime } from '../adapters/claude-code/history.ts';
 import { historyTime as kimiTime } from '../adapters/kimi-code/history.ts';
-import { historyTime as workbuddyTime } from '../adapters/workbuddy/normalize.ts';
+import { historyTime as workbuddyTime, normalizeWorkBuddyRecord, workBuddyRequestIds } from '../adapters/workbuddy/normalize.ts';
 
 const historyTimes: Record<string, (raw: Record<string, unknown>) => string | undefined> = {
     'deepseek-harness': dshTime, 'pi': piTime, 'claude-code': claudeTime, 'kimi-code': kimiTime, 'workbuddy': workbuddyTime,
 };
 
+const fileAgents = [...Object.keys(historyTimes),'opencode-v1','opencode-v2'];
 type Source = { path: string; nativeSessionId: string; cwd: string; startedAt?: string; parentNativeSessionId?: string; doubao?: CompletedDoubaoTurn[]; modifiedAt?: number; latestCompletedAt?: string };
-type HistoricalTurn = { key: string; records: TraceInput[]; completedAt: string; missingCompletionTime?: boolean };
+type HistoricalTurn = { outcome?: 'cancelled'|'failed'|'interrupted'; key: string; records: TraceInput[]; completedAt: string; missingCompletionTime?: boolean };
 type SessionTurn = HistoricalTurn & { source?: Source; localId?: string };
 export type SelectedHistoryTurn = { sessionId: string; turnKey: string; completedAt: string; digest: string | [nativeSessionId: string, sourceId: string, hash: string][]; localId?: string; sources?: Source[] };
 
@@ -62,7 +65,7 @@ export class HistoryService {
         return scope;
     }
     private nativeHistoryAvailable(agentType: string) {
-        return ['codex-cli', 'claude-code', 'deepseek-harness', 'pi', 'prime-agent', 'doubao-work', 'opencode-v1', 'opencode-v2', 'kimi-code', 'workbuddy'].includes(agentType);
+        return fileAgents.includes(agentType) || ['codex-cli','prime-agent','doubao-work'].includes(agentType);
     }
     /** Read just the native files belonging to one owning session, including Codex subagents. */
     private async sessionTurns(scope: MemoryScope, sources: Source[], cutoff: string, verifySources: boolean, selected?: ReadonlySet<string>) {
@@ -122,19 +125,21 @@ export class HistoryService {
     }
     private storedTurn(scope: MemoryScope, sessionId: string, id: string): SessionTurn | undefined {
         const row = this.store.row(`SELECT u.nativeKey,u.completedAt,r.captureStatus FROM turns u JOIN sessions s ON s.id=u.sessionId
-            LEFT JOIN codex_rounds r ON r.conversationId=u.id WHERE u.id=? AND s.objectId=? AND s.nativeSessionId=?
+            LEFT JOIN codex_rounds r ON r.conversationId=u.id LEFT JOIN local_turn_state l ON l.conversationId=u.id
+            WHERE l.captureStatus IS NOT 'incomplete' AND l.outcome IS NULL AND (r.executionStatus IS NULL OR r.executionStatus='completed') AND u.id=? AND s.objectId=? AND s.nativeSessionId=?
             AND (s.cwd=? OR s.parentNativeSessionId IS NOT NULL) AND u.completedAt IS NOT NULL`, id, scope.id, sessionId, scope.root);
         if (!row || row.captureStatus && row.captureStatus !== 'complete') return;
         const records = row.captureStatus
             ? this.store.codex.orderedRoundRecords(id).map(record => ({...record,sourceId:'codex:v2:'+record.sourceId}))
-            : orderCursorTraces(this.store.rows('SELECT * FROM traces WHERE conversationId=? ORDER BY id',id)
+            : orderCaptured(this.store.rows('SELECT * FROM traces WHERE conversationId=? ORDER BY id',id)
                 .map(record => ({...record, sourceId:String(record.sourceId), ...readTrace(record)})));
         return {key:String(row.nativeKey), completedAt:String(row.completedAt), localId:id, records:records as TraceInput[]};
     }
     private evidence(agentType: string, sessionId: string, turn: SessionTurn, cutoff: string, includeExpired = false) {
         const records: HistoryRecord[] = [];
         const digest = createHash('sha256'), seen = new Set<string>();
-        let invalid = !!turn.missingCompletionTime || !Number.isFinite(Date.parse(turn.completedAt));
+        let invalid = !!turn.outcome || !!turn.missingCompletionTime || !Number.isFinite(Date.parse(turn.completedAt));
+        if (turn.source && captureGap(turn.records.flatMap(record=>record.message ?? []))) invalid=true;
         // Without a native file, individual fingerprints let a frozen manifest validate surviving
         // records after retention removes one message, regardless of how it was collected.
         const expired = new Map<string,TraceInput>();
@@ -187,13 +192,9 @@ export class HistoryService {
             const native = new Map<string,{item:Ranked;time:string}>(), stored: typeof native = new Map();
             const sourceStart = group.find(source => source.nativeSessionId === sessionId)?.startedAt;
             let start: string | undefined;
-            const excluded = new Set(this.store.rows(`SELECT nativeTurnId FROM create_turn_exclusions WHERE agentType=? AND nativeSessionId=?
-                UNION SELECT nativeTurnId FROM create_contexts WHERE agentType=? AND nativeSessionId=? AND state<>'ready'`,
-                scope.agentType,sessionId,scope.agentType,sessionId).map(row=>row.nativeTurnId));
             const consider = (turn:SessionTurn, list:typeof native) => {
                 const evidence = this.evidence(scope.agentType,sessionId,turn,cutoff,true);
                 if (!evidence.records.length) return;
-                if (excluded.has(turn.key)) return;
                 if (evidence.invalid) { skipped++; return; }
                 const time = evidence.first ?? turn.completedAt;
                 if (!start || time < start) start = time;
@@ -367,6 +368,13 @@ export class HistoryService {
                         .map(input=>({...input,rootTurnId:turn.key,message:input.message!})));
                     for (const row of merged) records.push(byId.get(String(row.sourceId))!);
                 } else for (const record of ordered.records) records.push(record);
+            } else if (turn.localId && scope.agentType !== 'codex-cli') {
+                // Validate the original manifest before applying presentation order to local records.
+                const byId = new Map(evidence.records.map(record => [record.sourceId,record]));
+                for (const row of orderTurnTraces(turn.records)) {
+                    const record = byId.get(row.sourceId);
+                    if (record) records.push(record);
+                }
             } else for (const record of evidence.records) records.push(record);
         }
         return {records:records.filter(record=>record.replay || !this.store.isExpiredSource(scope.agentType,record.nativeSessionId,record.sourceId)),skipped};
@@ -404,6 +412,8 @@ export class HistoryService {
                     .run(session.id, String(turn.id), this.store.sourceKey(record.sourceId), encodeTraceRaw(record.raw, record.message), JSON.stringify(record.message), new Date().toISOString());
             }
             this.store.db.prepare('UPDATE turns SET completedAt=COALESCE(completedAt,?) WHERE id=?').run(item.completedAt, String(turn.id));
+            if (this.store.row("SELECT 1 FROM local_turn_state WHERE conversationId=? AND captureStatus='incomplete'",String(turn.id)))
+                this.store.updateCaptureState(session,String(turn.id));
         }
         if (scope.agentType === 'workbuddy') this.store.refreshUnsentBatches(session.id);
         return consistent;
@@ -507,38 +517,94 @@ export class HistoryService {
             })));
             return;
         }
-        if (scope.agentType.startsWith('opencode-')) {
+        yield* this.fileSources(scope.agentType,cwd=>this.store.memory.resolve(scope.agentType,cwd)?.id===scope.id);
+    }
+    // Service startup and interrupted captures share the native history readers.
+    // No binding, history job, recall request or automatic creation is involved.
+    async recoverNative(onlyGaps=false) {
+        for (const agentType of fileAgents) {
+            if (this.closed) return;
+            const start = this.store.memory.captureStart(agentType);
+            if (!start) continue;
+            const gaps = onlyGaps && new Set(this.store.rows(`SELECT DISTINCT s.nativeSessionId FROM sessions s
+                JOIN turns u ON u.sessionId=s.id LEFT JOIN local_turn_state l ON l.conversationId=u.id
+                WHERE s.agentType=? AND l.captureStatus='incomplete' AND l.outcome IS NULL`,
+                agentType).map(row=>String(row.nativeSessionId)));
+            if (gaps && !gaps.size) continue;
+            const check = () => {
+                if (this.closed || this.store.memory.captureStart(agentType)!==start) throw new Error('CAPTURE_INSTALLATION_CHANGED');
+            };
+            try {
+                for await (const source of this.fileSources(agentType,isAbsolute,Date.parse(start))) {
+                    check();
+                    if (gaps && !gaps.has(source.nativeSessionId)) continue;
+                    const fingerprint = async () => {
+                        const revision = async (path:string) => {
+                            const info = await stat(path,{bigint:true});
+                            return [info.dev,info.ino,info.size,info.mtimeNs].join(':');
+                        };
+                        return start + ':' + await revision(source.path) + (agentType.startsWith('opencode-')
+                            ? ':' + await revision(source.path+'-wal').catch(()=>'-') : '');
+                    };
+                    const key = createHash('sha256').update(JSON.stringify([source.path,source.nativeSessionId,source.cwd])).digest('hex');
+                    try {
+                        const before = await fingerprint();
+                        check();
+                        if (this.store.row('SELECT revision FROM native_checkpoints WHERE agentType=? AND source=?',agentType,key)?.revision===before) continue;
+                        const scope = this.store.memory.local(agentType,source.cwd,false);
+                        if (!scope) continue;
+                        const turns: HistoricalTurn[] = [];
+                        for await (const turn of this.fileTurns(scope,source,new Date().toISOString(),check))
+                            if (turn.completedAt>=start) turns.push(turn);
+                        if (await fingerprint()!==before) continue;
+                        check();
+                        for (const turn of turns) restoreNativeTurn(this.store,{agentType,...source},turn,start);
+                        this.store.db.prepare('INSERT OR REPLACE INTO native_checkpoints VALUES(?,?,?)').run(agentType,key,before);
+                    } catch (error) {
+                        check();
+                        if (object(error).code!=='ENOENT') this.store.diagnostic('Native capture '+agentType+': '+String(error));
+                    }
+                }
+            } catch (error) { if (!this.closed) this.store.diagnostic('Native discovery '+agentType+': '+String(error)); }
+        }
+    }
+
+    private async *fileSources(agentType: string, matches: (cwd: string)=>boolean, since = 0): AsyncGenerator<Source> {
+        const home = this.options.home ?? homedir();
+        const base = (variable: string, fallback: string) => this.options.home ? join(home, fallback) : process.env[variable] || join(home, fallback);
+        if (agentType.startsWith('opencode-')) {
             const data = this.options.home ? join(home, '.local/share') : process.env.XDG_DATA_HOME || join(home, '.local/share');
             const path = join(data, 'opencode', 'opencode.db');
             let db: DatabaseSync; try { db = new DatabaseSync(path, { readOnly: true }); } catch (error) { if (object(error).code === 'ERR_SQLITE_ERROR' && String(error).includes('unable to open')) return []; throw error; }
             try {
                 const table = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='session_v2'").get() ? 'session_v2' : 'session';
                 for(const row of db.prepare(`SELECT id,directory FROM ${table}`).all())
-                    if(this.store.memory.resolve(scope.agentType,String(row.directory))?.id===scope.id)yield {path,nativeSessionId:String(row.id),cwd:String(row.directory)};
+                    if(matches(String(row.directory)))yield {path,nativeSessionId:String(row.id),cwd:String(row.directory)};
                 return;
             } finally { db.close(); }
         }
-        if (scope.agentType === 'kimi-code') {
-            const sources=[...(await this.kimiSources()).values()].filter(source=>this.store.memory.resolve(scope.agentType,source.cwd)?.id===scope.id);
+        if (agentType === 'kimi-code') {
+            const sources=[...(await this.kimiSources()).values()].filter(source=>matches(source.cwd));
             yield* await this.byModification(sources);
             return;
         }
-        const root = scope.agentType === 'deepseek-harness'  ? join(base('DSH_HOME', '.dsh'), 'sessions')
-            : scope.agentType === 'pi' ? join(base('PI_CODING_AGENT_DIR', '.pi/agent'), 'sessions')
-            : scope.agentType === 'claude-code' ? join(base('CLAUDE_CONFIG_DIR', '.claude'), 'projects')
-            : scope.agentType === 'workbuddy' ? join(await workbuddyConfigDir(this.options.home), 'projects') : undefined;
-        if (!root) throw new Error(`${scope.agentType} 暂无可验证的本地历史读取器，不能上传历史会话`);
-        let paths = await this.files(root, scope.agentType === 'deepseek-harness' ? 2 : 1);
-        if (scope.agentType === 'deepseek-harness') {
+        const root = agentType === 'deepseek-harness'  ? join(base('DSH_HOME', '.dsh'), 'sessions')
+            : agentType === 'pi' ? join(base('PI_CODING_AGENT_DIR', '.pi/agent'), 'sessions')
+            : agentType === 'claude-code' ? join(base('CLAUDE_CONFIG_DIR', '.claude'), 'projects')
+            : agentType === 'workbuddy' ? join(await workbuddyConfigDir(this.options.home), 'projects') : undefined;
+        if (!root) throw new Error(`${agentType} 暂无可验证的本地历史读取器，不能上传历史会话`);
+        let paths = await this.files(root, agentType === 'deepseek-harness' ? 2 : 1);
+        if (agentType === 'deepseek-harness') {
             paths = paths.filter(path => /\/session(?:\.v\d+)?\.jsonl(?:\.zstd)?$/.test(path));
             paths.sort((a, b) => Number(/\.v(\d+)/.exec(b)?.[1] ?? 0) - Number(/\.v(\d+)/.exec(a)?.[1] ?? 0) || Number(b.endsWith('.zstd')) - Number(a.endsWith('.zstd')));
             paths = [...new Map(paths.reverse().map(path => [dirname(path), path])).values()];
         }
         for (const {path,modifiedAt} of await this.byModification(paths.map(path=>({path})))) {
+            if (modifiedAt < since && !path.endsWith('.meta.json')) continue;
             if (path.endsWith('.meta.json')) {
                 const metadata = object(JSON.parse(await readFile(path, 'utf8'))), cwd = textField(metadata, 'cwd');
                 const nativeSessionId = textField(metadata, 'sessionId', 'session_id', 'id') ?? basename(path, '.meta.json');
-                if (cwd && this.store.memory.resolve(scope.agentType, cwd)?.id === scope.id) yield {path:path.replace(/\.meta\.json$/,'.jsonl'),nativeSessionId,cwd:resolve(cwd),modifiedAt};
+                if (cwd && matches(cwd)) yield {path:path.replace(/\.meta\.json$/,'.jsonl'),nativeSessionId,cwd:resolve(cwd),modifiedAt};
                 continue;
             }
             const lines = (await this.header(path)).split('\n');
@@ -548,7 +614,7 @@ export class HistoryService {
                 const cwd = textField(row, 'cwd');
                 if (!cwd) continue;
                 const nativeSessionId = textField(row, 'sessionId', 'session_id', 'id');
-                if (nativeSessionId && this.store.memory.resolve(scope.agentType, cwd)?.id === scope.id) yield {path,nativeSessionId,cwd:resolve(cwd),startedAt:isoTime(row.timestamp??row.createdAt),modifiedAt};
+                if (nativeSessionId && matches(cwd)) yield {path,nativeSessionId,cwd:resolve(cwd),startedAt:isoTime(row.timestamp??row.createdAt),modifiedAt};
                 break;
             }
         }
@@ -611,7 +677,8 @@ export class HistoryService {
         const complete = new Set<CodexSnapshot['turns'][number]>();
         for (const group of groups.values()) {
             if (!group.some(item => item.snapshot.sourceKind === 'user' && item.turn.records.some(record => record.message.role === 'user'))) continue;
-            if (group.some(item => item.turn.status === 'running' || !item.turn.completedAt || item.turn.completedAt > scan.cutoff! || item.turn.gaps.length || item.snapshot.gaps.length)) continue;
+            if (!group.some(item => item.snapshot.sourceKind==='user' && item.turn.records.some(record=>isAnswer(record.message)))) continue;
+            if (group.some(item => item.turn.status !== 'completed' || !item.turn.completedAt || item.turn.completedAt > scan.cutoff! || item.turn.gaps.length || item.snapshot.gaps.length)) continue;
             if (group.some(item => item.turn.expectedChildren.some(child => child.status !== 'failed' && !group.some(candidate => candidate.snapshot.nativeSessionId !== item.snapshot.nativeSessionId && (candidate.snapshot.nativeSessionId === child.agentId || !!child.agentPath && candidate.snapshot.agentPath === child.agentPath))))) continue;
             for (const item of group) complete.add(item.turn);
         }
@@ -646,40 +713,71 @@ export class HistoryService {
                 && turn.records.every(record => typeof record.message?.chat_time === 'string' && record.message.chat_time <= cutoff));
             return;
         }
+        yield* this.fileTurns(scope,source,cutoff,()=>{ assertActive?.(); this.active(scope.id,scope); });
+    }
+    private async *fileTurns(scope: Pick<MemoryScope,'agentType'|'id'>, source: Source, cutoff: string, check: ()=>void): AsyncGenerator<HistoricalTurn> {
         if (scope.agentType.startsWith('opencode-')) {yield* this.openCodeTurns(scope,source,cutoff);return;}
         const rows = ['claude-code','kimi-code','workbuddy'].includes(scope.agentType)
             ? transcriptRows(transcriptLines(source.path),`${scope.agentType}:${source.nativeSessionId}`)
             : this.nativeRows(scope.agentType,source.path);
-        let records: TraceInput[] = [], key = '', completedAt: string | undefined, missingCompletionTime = false;
+        let records: TraceInput[] = [], key = '', completedAt: string | undefined, missingCompletionTime = false, outcome: HistoricalTurn['outcome'];
+        let compactedAt: number | undefined, unkeyedPrompt: TraceInput | undefined;
         const finish = (): HistoricalTurn | undefined => {
-            const turn = records.length && completedAt ? {key,records,completedAt,...(missingCompletionTime?{missingCompletionTime}:{})} : undefined;
-            missingCompletionTime=false;records=[];key='';completedAt=undefined;return turn;
+            if (unkeyedPrompt && completedAt) {
+                const ids = workBuddyRequestIds(records);
+                if (ids.size === 1) {
+                    key = ids.values().next().value!;
+                    records[0]!.sourceId = normalizeWorkBuddyRecord({...unkeyedPrompt,nativeTurnId:key}).sourceId;
+                } else if (ids.size > 1 && compactedAt !== undefined && compactedAt < records.length) {
+                    // A trailing marker cannot invalidate a turn which was already complete.
+                    key = '';
+                }
+            }
+            compactedAt = undefined;
+            unkeyedPrompt = undefined;
+            const turn = key && records.length && completedAt ? {key,records,completedAt,outcome,...(missingCompletionTime?{missingCompletionTime}:{})} : undefined;
+            outcome=undefined;missingCompletionTime=false;records=[];key='';completedAt=undefined;return turn;
         };
+        const claudeInternal = scope.agentType === 'claude-code' ? createClaudeCompactionFilter() : undefined;
         let rowCount=0;
         for await (const input of rows) {
-            if(++rowCount%64===0) {await new Promise<void>(resolve=>setImmediate(resolve));assertActive?.();this.active(scope.id,scope);}
-            const raw=object(input.raw),record=normalizeTaskTrace(scope.agentType,input);
+            if(++rowCount%64===0) {await new Promise<void>(resolve=>setImmediate(resolve));check();}
+            const raw=object(input.raw);
             const time=historyTimes[scope.agentType]?.(raw);
+            if (time && time > cutoff) continue;
+            // Internal stop/status fields must not complete, fail or split a real turn.
+            if (claudeInternal ? claudeInternal(raw) : isInternalTranscriptRecord(scope.agentType,raw)) {
+                if (unkeyedPrompt) compactedAt ??= records.length;
+                continue;
+            }
+            const record=normalizeTaskTrace(scope.agentType,input);
             if(record?.message) {
                 const {chat_time:_inferred,...body}=record.message;
                 record.message={...body,...(time?{chat_time:time}:{})};
                 record.raw={...object(record.raw),message:record.message};
             }
-            if (time && time > cutoff) continue;
-            if (record?.message?.role === 'user') { const turn=finish();if(turn)yield turn; key = record.nativeTurnId ?? textField(object(raw.data), 'id') ?? textField(raw, 'uuid', 'id') ?? record.sourceId; }
+            if (record?.message?.role === 'user') {
+                const turn=finish();if(turn)yield turn;
+                if (scope.agentType === 'workbuddy' && !record.nativeTurnId) unkeyedPrompt = input;
+                key = record.nativeTurnId ?? textField(object(raw.data), 'id') ?? textField(raw, 'uuid', 'id') ?? record.sourceId;
+            }
             if (record && key) { records.push(record); completedAt = undefined; }
             if (['function_call', 'function_call_result', 'tool.call.started', 'tool.result'].includes(String(raw.type))) completedAt = undefined;
             const stop = object(raw.message).stop_reason ?? object(raw.message).stopReason;
+            if (stop==='error' || raw.status==='failed') outcome='failed';
+            else if (stop==='aborted' || raw.status==='cancelled') outcome='cancelled';
+            else if (raw.status==='interrupted') outcome='interrupted';
             if (['turn/end', 'turn.end', 'turn.completed', 'turn.finished'].includes(String(raw.type)) || ['end_turn', 'stop', 'error', 'aborted'].includes(String(stop)) || scope.agentType === 'workbuddy' && record?.message?.role === 'assistant' && raw.status === 'completed') { completedAt = time ?? cutoff; missingCompletionTime = !time; }
         }
         const turn=finish();if(turn)yield turn;
     }
-    private *openCodeTurns(scope: MemoryScope, source: Source, cutoff: string): Generator<HistoricalTurn> {
+    private *openCodeTurns(scope: Pick<MemoryScope,'agentType'|'id'>, source: Source, cutoff: string): Generator<HistoricalTurn> {
         const db = new DatabaseSync(source.path, { readOnly: true });
         try {
             const tables = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(row => String(row.name)));
             const table = tables.has('message') ? 'message' : tables.has('message_v2') ? 'message_v2' : tables.has('session_message') ? 'session_message' : undefined;
             if (!table) throw new Error('OpenCode 本地数据库尚无可读取的消息表');
+            const owner = scope.agentType === 'opencode-v1' ? openCodeTurnOwner(scope.agentType) : undefined;
             let records: TraceInput[] = [], key = '', completedAt: string | undefined;
             const finish = () => {const turn=key&&records.length&&completedAt?{key,records,completedAt}:undefined;records=[];completedAt=undefined;return turn;};
             for (const row of db.prepare(`SELECT * FROM ${table} WHERE session_id=? ORDER BY time_created,id`).iterate(source.nativeSessionId)) {
@@ -688,19 +786,35 @@ export class HistoryService {
                 if (!['user', 'assistant'].includes(role)) continue;
                 const time = historyMessageTime(info) ?? isoTime(row.time_created);
                 if (time && time > cutoff) continue;
-                if (role === 'user') {const turn=finish();if(turn)yield turn;key=String(row.id);}
-                if (!key) continue;
                 const partTable = tables.has('part') ? 'part' : tables.has('part_v2') ? 'part_v2' : undefined;
                 const parts = partTable ? db.prepare(`SELECT * FROM ${partTable} WHERE message_id=? ORDER BY time_created,id`).all(row.id!).map(part => ({ ...object(JSON.parse(String(part.data))), id: String(part.id), messageID: String(row.id), sessionID: source.nativeSessionId })) : info.content ?? info.parts ?? info.text ?? '';
+                const content = typeof parts === 'string' || Array.isArray(parts) ? parts : [];
+                if (owner) {
+                    const user = owner({...info,role},content);
+                    if (!user || (role === 'assistant' && user !== key)) continue;
+                }
+                if (role === 'user') {const turn=finish();if(turn)yield turn;key=String(row.id);}
+                if (!key) continue;
                 // Older imports kept the whole native message under one ID. Reuse that retained
                 // row when present. New imports share the extension's per-part IDs and timestamps.
                 const legacy = this.store.row(`SELECT t.sourceId FROM traces t JOIN sessions s ON s.id=t.sessionId
                     WHERE s.objectId=? AND s.nativeSessionId=? AND (json_extract(t.raw,'$.data.message.id')=? OR json_extract(t.raw,'$.info.id')=?) LIMIT 1`,
                     scope.id, source.nativeSessionId, String(row.id), String(row.id));
-                if (legacy) records.push({sourceId:String(legacy.sourceId),nativeTurnId:key,raw:{info,parts},
-                    message:{...info,role,content:parts as string | unknown[],...(time && {chat_time:time})}});
-                else records.push(...captureRecords({...sourceRow(info),role,chat_time:time},
-                    typeof parts === 'string' || Array.isArray(parts) ? parts : [],key));
+                if (legacy) {
+                    let body = parts as string | unknown[];
+                    if (owner && role === 'user') {
+                        const keep = (value: unknown) => {
+                            const part = object(value);
+                            return part.type !== 'compaction' && !isContinuation(part);
+                        };
+                        if (Array.isArray(body)) body = body.filter(keep);
+                        // Some legacy rows also cache the parts inline alongside a string body.
+                        if (Array.isArray(info.content)) info.content = info.content.filter(keep);
+                        if (Array.isArray(info.parts)) info.parts = info.parts.filter(keep);
+                    }
+                    records.push({sourceId:String(legacy.sourceId),nativeTurnId:key,raw:{info,parts:body},
+                        message:{...info,role,content:body,...(time && {chat_time:time})}});
+                } else records.push(...captureRecords({...sourceRow(info),role,chat_time:time},content,key));
                 completedAt = undefined;
                 const completion = historyCompletionTime(info);
                 if (role === 'assistant' && completion && completion <= cutoff && info.finish !== 'tool-calls') completedAt = completion;

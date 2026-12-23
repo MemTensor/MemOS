@@ -1,3 +1,5 @@
+import { captureTurn } from '../storage/turn-capture.ts';
+import { recoverCaptures } from '../adapters/_shared/capture-inbox.ts';
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { setImmediate as yieldToIO } from 'node:timers/promises';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -54,7 +56,7 @@ const creatingSpace = 'Space creation is in progress. Try again shortly.';
 export interface CreateResult {
     ok: boolean;
     status: 'CREATED' | 'INVALID_INPUT' | 'CONTEXT_MISSING' | 'UNAVAILABLE' | 'CREATE_UNCERTAIN' | 'BINDING_FAILED';
-    data: { spaceId: string; spaceName: string; agentType: string; root: string; projectId: string; scopeId: string; uploadStartsNextTurn: true; overview: string | null } | null;
+    data: { spaceId: string; spaceName: string; agentType: string; root: string; projectId: string; scopeId: string; uploadStartsNextTurn: false; overview: string | null } | null;
     error: { message: string; spaceId?: string } | null;
 }
 export interface BindResult {
@@ -90,6 +92,7 @@ export class PluginService {
     personal: PersonalCloud;
     private syncing: Promise<void> | null = null;
     private capturing: Promise<void> | null = null;
+    private nextRecovery = 0;
     private lastStorageStatus: ReturnType<Store['captureCapacity']>['status'] = 'ok';
     private uploading: Promise<void> | null = null;
     private sendingTo?: UploadTarget;
@@ -105,6 +108,7 @@ export class PluginService {
     private stopping: Promise<void> | null = null;
     private overviewLoads = new Map<string, Promise<void>>();
     private readonly recallDirectory: string;
+    private readonly dataDirectory: string;
     private turnRetrievals = new Map<string, TurnRetrieval>();
     private retrievalWork = new Set<Promise<void>>();
     private retrievalConnectionRevision = 0;
@@ -133,6 +137,7 @@ export class PluginService {
     private creations = new Map<string, Promise<CreateResult>>();
     constructor(dataDir: string, options: CodexCaptureOptions & { home?: string } = {}) {
         this.home = options.home;
+        this.dataDirectory = dataDir;
         this.recallDirectory = resolve(dataDir, 'recall-files');
         this.config = new Configuration(dataDir, { home: options.home }); this.store = new Store(join(dataDir, 'memory.sqlite'), this.config, options.home); this.cloud = new CloudClient(this.config, failure => this.store.cloudDiagnostics.record(failure));
         this.personal = new PersonalCloud(this.config, failure => this.store.cloudDiagnostics.record(failure), this.cloud);
@@ -250,16 +255,22 @@ export class PluginService {
             void this.pruneTraces().catch(error=>this.diagnostic(error));
         if (storage.status !== this.lastStorageStatus) {
             process.stderr.write(`[memos-project-memory] capture storage ${storage.status}: database+WAL=${storage.bytes}, available=${storage.availableBytes} bytes\n`);
-            if (this.lastStorageStatus === 'stopped' && storage.status !== 'stopped') void this.doubao.configure();
+            if (this.lastStorageStatus === 'stopped' && storage.status !== 'stopped') { this.nextRecovery=0; void this.doubao.configure(); }
             this.lastStorageStatus = storage.status;
         }
         if (storage.status === 'stopped') return;
         this.capturing = (async () => {
+            await recoverCaptures(this.dataDirectory,this.store.home,event=>this.recoverTrace(event),error=>this.diagnostic(error));
             for (const capture of [this.claude, this.cursor, this.copilot, this.prime]) {
                 if (this.closed) return;
                 await capture.flush();
             }
             if (this.closed) return;
+            if (this.background && Date.now()>=this.nextRecovery) {
+                await this.history.recoverNative(this.nextRecovery!==0);
+                this.nextRecovery=Date.now()+60000;
+                if (this.closed) return;
+            }
             const refreshTitles = Date.now() >= this.nextTitleRefresh;
             await this.captureCodex(false, refreshTitles);
             if (refreshTitles) this.nextTitleRefresh = Date.now() + 30_000;
@@ -317,12 +328,9 @@ export class PluginService {
     }
     async activation(input: { agentType: string; cwd: string; nativeSessionId?: string; parentNativeSessionId?: string }) {
         if (!input.agentType || !isAbsolute(input.cwd)) return false;
-        if (input.nativeSessionId && this.store.revokedSession(input.agentType, input.nativeSessionId)) return false;
+        if (!this.store.memory.captureStart(input.agentType)) return false;
         if (input.agentType === 'codex-cli') return this.codex.activation(input);
-        const known = input.nativeSessionId && this.store.row('SELECT id FROM sessions WHERE agentType=? AND nativeSessionId=?', input.agentType, input.nativeSessionId);
-        if (known) return !!this.store.memory.forSession(this.store.session(String(known.id))!);
-        const parent = input.parentNativeSessionId && this.store.row('SELECT id FROM sessions WHERE agentType=? AND nativeSessionId=?', input.agentType, input.parentNativeSessionId);
-        return parent ? !!this.store.memory.forSession(this.store.session(String(parent.id))!) : !!this.store.memory.resolve(input.agentType, input.cwd);
+        return true;
     }
     state() {
         const state = this.store.state();
@@ -366,7 +374,7 @@ export class PluginService {
             const first = all.find(session => session.projectId === project.id);
             return { ...project, firstActivityAt: first?.sourceStartedAt ?? first?.createdAt ?? null };
         });
-        const bindings = this.store.memory.all().map(scope => ({
+        const bindings = this.store.memory.all(true).map(scope => ({
             id: scope.id, projectId: scope.projectId, name: scope.name, agentType: scope.agentType, spaceIds: scope.spaceIds,
             active: !!scope.enabledAt && scope.spaceIds.length > 0 && scope.connectionId === connectionIdentity(this.config.value),
         }));
@@ -397,7 +405,7 @@ export class PluginService {
     }
     bindingState() {
         const creating = new Set(this.store.rows("SELECT objectId FROM bindings WHERE spaceId IS NULL AND status='creating'").map(row => row.objectId));
-        return this.store.memory.all().filter(scope => !scope.spaceIds.length || this.store.matchesConnection(scope.connectionId)).map(scope => {
+        return this.store.memory.all(true).filter(scope => !scope.spaceIds.length || this.store.matchesConnection(scope.connectionId)).map(scope => {
             const configured = this.store.memory.configured(scope.agentType);
             const bindingStatus = scope.spaceIds.length ? 'bound'
                 : creating.has(scope.id) || this.automaticSpace.isManualCreation(scope.agentType, scope.root) ? 'creating' : 'unbound';
@@ -423,7 +431,7 @@ export class PluginService {
     }
     visibleSession(id: string) {
         const session = this.store.session(id);
-        return !!session && (!!this.store.binding(session.objectId)
+        return !!session && (!!this.store.row('SELECT 1 FROM traces WHERE sessionId=? LIMIT 1', id) || !!this.store.binding(session.objectId)
             || !!this.store.row('SELECT 1 FROM capture_windows WHERE scopeId=? LIMIT 1', session.objectId)
             || !!this.store.row('SELECT 1 FROM batches WHERE sessionId=? AND uploaded=1 LIMIT 1', id));
     }
@@ -448,6 +456,8 @@ export class PluginService {
     }
     async changeAdapter(id: string, uninstall: boolean, skillDirectory?: string) {
         const result = await (uninstall ? uninstallAdapter : installAdapter)(id, { home: this.home, skillDirectory });
+        if (uninstall) this.store.db.prepare('UPDATE agent_capture_periods SET endedAt=? WHERE agentType=? AND endedAt IS NULL').run(new Date().toISOString(),id);
+        else this.store.memory.captureStart(id);
         this.refreshAgentConfiguration();
         if (id === 'doubao-work') await this.doubao.configure();
         if (id === 'codex-cli' && !uninstall) return { ...result, authorization: await this.codexAuthorization() };
@@ -484,7 +494,7 @@ export class PluginService {
                 candidates.push({ name: String(project.name), root: String(project.root) });
         }
         const projects = new Map<string, { name: string; root: string; id?: string; spaceIds?: string[]; bindingStatus?: string }>();
-        const scopes = new Map(this.store.memory.all().filter(scope => scope.agentType === agentType).map(scope => [scope.projectId, scope]));
+        const scopes = new Map(this.store.memory.all(true).filter(scope => scope.agentType === agentType).map(scope => [scope.projectId, scope]));
         const registered = this.store.rows('SELECT * FROM projects ORDER BY createdAt,rowid');
         for (const candidate of candidates) {
             const root = resolve(candidate.root);
@@ -540,8 +550,13 @@ export class PluginService {
                 throw new Error('The cloud connection changed; rebind the project');
             const discoveredName = agentType === 'doubao-work' && this.projectCache.get(agentType)?.find(candidate => candidate.root === resolve(root))?.name;
             const target = spaceId;
-            const project = this.automatic.bind(known?.id, target, () => this.store.bindProject(
-                discoveredName || input.name?.trim() || basename(root) || root, root, target, baseUrl, agentType, spaceName, !!contextToken));
+            const project = this.automatic.bind(known?.id, target, () => {
+                const result = this.store.bindProject(discoveredName || input.name?.trim() || basename(root) || root,
+                    root, target, baseUrl, agentType, spaceName, !!contextToken);
+                const trigger = creating && contextToken ? this.store.creation.get(contextToken) : undefined;
+                if (trigger) this.store.creation.grantCreation(result.scopeId,target,trigger.nativeSessionId,trigger.nativeTurnId);
+                return result;
+            });
             if (!creating) spaceName = this.store.spaces(project.scopeId).find(space => space.spaceId === target)?.name ?? '';
             this.wake();
             if (agentType === 'doubao-work') await this.doubao.configure();
@@ -637,7 +652,7 @@ export class PluginService {
             try {
                 const project = await this.bindProject({ root, name, agentType: context.agentType, spaceName }, context.token);
                 result = { ok: true, status: 'CREATED', data: { spaceId: project.spaceId, spaceName: project.spaceName, root: project.root,
-                    agentType: context.agentType, projectId: project.id, scopeId: project.scopeId, uploadStartsNextTurn: true, overview: project.overview }, error: null };
+                    agentType: context.agentType, projectId: project.id, scopeId: project.scopeId, uploadStartsNextTurn: false, overview: project.overview }, error: null };
                 if (project.overview !== null) this.store.markHostContextDelivered(context.agentType, context.nativeSessionId);
             } catch (error) {
                 const spaceId = error instanceof Error && 'spaceId' in error && typeof error.spaceId === 'string' ? error.spaceId : undefined;
@@ -865,76 +880,67 @@ export class PluginService {
         if (!this.store.matchesConnection(scope.connectionId)) return [];
         return this.store.spaces(objectId);
     }
-    async event(event: AgentEvent): Promise<EventResult> {
-        // Search text is transient adapter input, never capture/receipt metadata.
-        const { userInput, deadlineAt, ...captureEvent } = event;
-        event = captureEvent;
-        if (this.closed || event.agentType === 'doubao-work') return { sessionId: '', conversationId: null, context: '', overview: '' };
-        if (event.event === 'session-end') {
-            const known = this.store.row('SELECT id FROM sessions WHERE agentType=? AND nativeSessionId=?', event.agentType, event.nativeSessionId);
+    /** Only the interactive entry point may run lifecycle operations or retrieval. */
+    async event(input: AgentEvent): Promise<EventResult> {
+        const {userInput,deadlineAt,...event} = input;
+        const empty = {sessionId:'',conversationId:null,context:'',overview:''};
+        if (this.closed || event.agentType==='doubao-work' || !await this.activation(event)) return empty;
+        if (event.event==='session-start') return this.sessionStarted(event,deadlineAt);
+        if (event.event==='session-end') {
+            const known = this.store.row('SELECT id FROM sessions WHERE agentType=? AND nativeSessionId=?',event.agentType,event.nativeSessionId);
             if (known) this.turnRetrievals.delete(String(known.id));
         }
-        if (!await this.activation(event)) return { sessionId: '', conversationId: null, context: '', overview: '' };
-        if (event.event === 'session-start') return this.sessionStarted(event, deadlineAt);
-        const nativePrime = event.agentType === 'prime-agent' && object(event.raw).primeNative === true;
-        if (!nativePrime) this.store.requireCaptureSpace();
-        if (event.agentType === 'copilot-cli' && ['agentStop', 'sessionEnd'].includes(String(object(event.raw).hook_event_name))) this.copilot.enqueue(event);
-        if (nativePrime || event.agentType === 'cursor-cli' || event.agentType === 'codex-cli' || event.agentType === 'claude-code' && object(event.raw).hook_event_name) {
-            const context = event.agentType === 'codex-cli'
-                ? await this.codex.context(event, deadlineAt)
-                : await (event.agentType === 'prime-agent' ? this.prime : event.agentType === 'cursor-cli' ? this.cursor : this.claude).context(event);
-            if (!context) return { sessionId: '', conversationId: null, context: '', overview: '' };
-            this.store.setSessionTitle(context.sessionId, event.title, event.titleRevision);
-            const session = this.store.session(context.sessionId)!;
-            if (!this.store.memory.forSession(session)) return { sessionId: '', conversationId: null, context: '', overview: '' };
-            const result: EventResult = { ...context, overview: '', context: '' };
-            if (event.agentType === 'prime-agent') {
-                const overview = this.overview(session);
-                return { ...result, overview, overviewDelivered: !!session.overviewDelivered || this.store.hostContextDelivered(session.agentType, session.nativeSessionId), context: overview };
-            }
-            const retrieved = await this.retrievedContext(event, result, userInput, deadlineAt);
-            return { ...retrieved, overview: this.overview(session) };
+        // A model callback before the first prompt only reprojects the cached overview.
+        if (event.event==='trace-available' && !event.records?.length && !event.turnKey && !event.nativeTurnId
+            && !this.store.row('SELECT 1 FROM sessions WHERE agentType=? AND nativeSessionId=?',event.agentType,event.nativeSessionId)) {
+            const scope = this.store.memory.resolve(event.agentType,event.cwd);
+            return scope ? {...empty,overview:this.cachedOverview(scope.id) ?? ''} : {...empty,recallAllowed:false};
         }
+        const context = await this.persistCapture(event,true,deadlineAt);
+        if (event.agentType==='qwenwork-cn' && event.event==='turn-end' && event.nativeTurnId)
+            this.store.creation.observe({...event,createdAt:isoTime(object(event.raw).createdAt)});
+        if (!context) return empty;
+        const session = context.sessionId && this.store.session(context.sessionId);
+        const result: EventResult = {...empty,...context,captured:true};
+        if (!session || !this.store.memory.forSession(session)) {
+            if (session) this.turnRetrievals.delete(session.id);
+            return {...result,recallAllowed:false};
+        }
+        if (event.agentType==='prime-agent') {
+            const overview=this.overview(session);
+            return {...result,overview,overviewDelivered:!!session.overviewDelivered || this.store.hostContextDelivered(session.agentType,session.nativeSessionId),context:overview};
+        }
+        const retrieved = await this.retrievedContext(event,result,userInput,deadlineAt);
+        return {...retrieved,overview:this.overview(this.store.session(session.id)!)};
+    }
+
+    async recoverTrace(event: AgentEvent): Promise<boolean> {
+        if (this.closed || event.event==='session-start' || !await this.activation(event)) return false;
+        return !!await this.persistCapture(event,false);
+    }
+
+    private async persistCapture(event: AgentEvent, live: boolean, deadlineAt?: number) {
         if (!event.agentType || !event.nativeSessionId || !event.cwd) throw new Error('Reliable session identity or working directory is missing');
-        if (event.agentType === 'qwenwork-cn') {
-            event.records = qwenworkRecords(this.store, event);
-            if (event.event === 'turn-end' && event.nativeTurnId) this.store.creation.observe({ ...event, createdAt: isoTime(object(event.raw).createdAt) });
+        const prime = event.agentType==='prime-agent' && object(event.raw).primeNative===true;
+        if (!prime) this.store.requireCaptureSpace();
+        if (event.agentType==='copilot-cli' && ['agentStop','sessionEnd'].includes(String(object(event.raw).hook_event_name))) {
+            if (!this.copilot.enqueue(event)) return;
+            const known = this.store.row('SELECT id,currentTurnId FROM sessions WHERE agentType=? AND nativeSessionId=?',event.agentType,event.nativeSessionId);
+            return {sessionId:String(known?.id ?? ''),conversationId:known?.currentTurnId ? String(known.currentTurnId) : null};
         }
-        const turnKey = event.nativeTurnId ?? event.turnKey;
-        if (event.event === 'turn-start' && !turnKey?.trim()) throw new Error('A reliable user-turn boundary is required');
-        const known = this.store.row('SELECT id FROM sessions WHERE agentType=? AND nativeSessionId=?', event.agentType, event.nativeSessionId);
-        const parent = event.parentNativeSessionId && this.store.row('SELECT id FROM sessions WHERE agentType=? AND nativeSessionId=?', event.agentType, event.parentNativeSessionId);
-        const scope = known ? this.store.memory.forSession(this.store.session(String(known.id))!)
-            : parent ? this.store.memory.forSession(this.store.session(String(parent.id))!) : this.store.memory.resolve(event.agentType, event.cwd);
-        if (!scope) return { sessionId: '', conversationId: null, context: '', overview: '' };
-        const records = event.records && this.store.admittedTraces(event.agentType, scope.id, event.records);
-        // Lifecycle and naming notifications do not establish a task. A submitted
-        // input may reserve its context before the transcript body is flushed.
-        if (!known
-            && event.event !== 'turn-start'
-            && !records?.length)
-            return { sessionId: '', conversationId: null, context: '', overview: this.cachedOverview(scope.id) ?? '' };
-        const session = this.store.registerSession(event);
-        if (event.event === 'turn-start')
-            this.store.startTurn(session.id, turnKey!);
-        if (records?.length)
-            this.store.capture(session.id, records.map(record => ({ ...record, nativeTurnId: record.nativeTurnId ?? turnKey })));
-        if (event.event === 'turn-end' || event.event === 'session-end') {
-            const keys = new Set(records?.map(record => record.nativeTurnId).filter((key): key is string => !!key));
-            if (turnKey) keys.add(turnKey);
-            if (event.event === 'session-end') for (const turn of this.store.rows('SELECT nativeKey FROM turns WHERE sessionId=? AND completedAt IS NULL', session.id)) keys.add(String(turn.nativeKey));
-            for (const key of keys) this.store.finalizeTurn(session.id, key, key === turnKey ? this.store.memory.recordTime(event.raw) : undefined);
-            if (!turnKey || event.event === 'session-end') this.store.finalizeTurn(session.id, undefined, this.store.memory.recordTime(event.raw));
+        if (prime || event.agentType==='cursor-cli' || event.agentType==='codex-cli' || event.agentType==='claude-code' && object(event.raw).hook_event_name) {
+            if (!live && event.agentType==='codex-cli') return this.codex.enqueue(event) ? {sessionId:'',conversationId:null} : undefined;
+            const context = event.agentType==='codex-cli' ? await this.codex.context(event,deadlineAt)
+                : prime ? await this.prime.context(event) : event.agentType==='cursor-cli' ? await this.cursor.context(event,live) : await this.claude.context(event,live);
+            if (context) this.store.setSessionTitle(context.sessionId,event.title,event.titleRevision);
+            return context;
         }
-        const current = this.store.session(session.id)!;
-        if (this.store.memory.forSession(current)?.enabledAt !== scope.enabledAt) return { sessionId: '', conversationId: null, context: '', overview: '' };
-        const result: EventResult = { sessionId: current.id, conversationId: current.currentTurnId, overview: '', context: '' };
-        if (event.agentType === 'prime-agent') {
-            const overview = this.overview(current);
-            return { ...result, overview, overviewDelivered: !!current.overviewDelivered || this.store.hostContextDelivered(current.agentType, current.nativeSessionId), context: overview };
+        if (event.agentType==='qwenwork-cn') {
+            const original = event.records;
+            event.records=qwenworkRecords(this.store,event,!live);
+            if (!event.records.length && original?.length && event.event!=='turn-start') return;
         }
-        const retrieved = await this.retrievedContext(event, result, userInput, deadlineAt);
-        return { ...retrieved, overview: this.overview(this.store.session(session.id)!) };
+        return captureTurn(this.store,event,live);
     }
     private retrievalScope(sessionId: string, conversationId: string): string | undefined {
         if (this.closed || !this.store.validContext(sessionId, conversationId)) return;

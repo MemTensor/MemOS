@@ -1,6 +1,7 @@
 import type { AgentEvent, TraceInput } from '../types.ts';
 import { object, readTranscript, textField } from '../_shared/transcript.ts';
 import { normalizeTaskTrace } from '../_shared/task-trace.ts';
+import { createClaudeCompactionFilter } from './compaction.ts';
 import type { Store } from '../../storage/store.ts';
 
 /** Claude alone owns its pending file reads. No Codex reader/state is reused. */
@@ -19,13 +20,14 @@ export class ClaudeCapture {
   }
   private scope(event: AgentEvent) {
     const session = this.session(event.nativeSessionId) ?? (event.parentNativeSessionId ? this.session(event.parentNativeSessionId) : undefined);
-    return session ? this.store.memory.forSession(session) : this.store.memory.resolve('claude-code', event.cwd);
+    return session ? this.store.memory.localSession(session) : this.store.memory.local('claude-code', event.cwd);
   }
   private enqueue(event: AgentEvent) {
     const raw = object(event.raw);
     // Keep only the source address and completion evidence, never tool output or injected context.
     const receipt: AgentEvent = { ...event, records: undefined, raw: {
       hook_event_name: raw.hook_event_name, transcript_path: raw.transcript_path,
+      ...(raw.source === 'compact' ? { source: 'compact' } : {}),
       tool_use_id: raw.tool_use_id, createdAt: this.store.memory.recordTime(raw),
       ...(event.event === 'turn-end' || event.event === 'session-end' ? { last_assistant_message: raw.last_assistant_message } : {}),
     } };
@@ -33,12 +35,12 @@ export class ClaudeCapture {
     if (typeof raw.transcript_path === 'string') this.store.db.prepare("UPDATE claude_receipts SET event=json_set(event,'$.raw.transcript_path',?) WHERE json_extract(event,'$.nativeSessionId')=? AND json_extract(event,'$.raw.transcript_path') IS NULL").run(raw.transcript_path, event.nativeSessionId);
     this.store.db.prepare('INSERT INTO claude_receipts(id,event) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET event=excluded.event').run(id, JSON.stringify(receipt));
   }
-  async context(event: AgentEvent) {
+  async context(event: AgentEvent, live = true) {
     if (event.event === 'turn-start') {
       const key = event.nativeTurnId ?? event.turnKey;
       if (!key) throw new Error('Claude 用户轮缺少可靠标识');
       const session = this.store.registerSession(event);
-      this.store.startTurn(session.id, key);
+      this.store.startTurn(session.id, key, live);
     }
     const raw = object(event.raw);
     if (raw.transcript_path || !raw.agent_transcript_path) this.enqueue(event);
@@ -58,26 +60,43 @@ export class ClaudeCapture {
     try { await work; } finally { if (this.running === work) this.running = undefined; }
   }
   private async collect() {
+    if (!this.store.memory.configured('claude-code')) return;
     for (const receipt of this.store.rows('SELECT id,event,error FROM claude_receipts ORDER BY rowid')) {
       if (this.closed) return;
       const event = JSON.parse(String(receipt.event)) as AgentEvent;
       const scope = this.scope(event);
-      if (!scope || !this.store.memory.allows(scope.id, this.store.memory.recordTime(event.raw))) { this.store.db.prepare('DELETE FROM claude_receipts WHERE id=?').run(String(receipt.id)); continue; }
+      if (!scope || !this.store.memory.accepts(scope.id, this.store.memory.recordTime(event.raw))) { this.store.db.prepare('DELETE FROM claude_receipts WHERE id=?').run(String(receipt.id)); continue; }
+      const raw = object(event.raw), path = textField(raw, 'transcript_path');
+      const compactNotice = raw.hook_event_name === 'PreCompact' || raw.hook_event_name === 'PostCompact'
+        || raw.hook_event_name === 'SessionStart' && raw.source === 'compact';
       try {
-        const raw = object(event.raw), path = textField(raw, 'transcript_path');
+        if (compactNotice && !path) {
+          this.store.db.prepare('DELETE FROM claude_receipts WHERE id=?').run(String(receipt.id));
+          continue;
+        }
         if (!path) throw new Error('Claude 等待原始会话文件路径');
         const source = await readTranscript(path, `claude-code:${event.nativeSessionId}`);
         if (this.closed) return;
         if (this.scope(event)?.enabledAt !== scope.enabledAt) continue;
         const records: TraceInput[] = [];
+        const skipCompact = createClaudeCompactionFilter();
+        let sawCompaction = false;
         let turn: string | undefined;
         for (const record of source) {
           const data = object(record.raw);
           if (data.sessionId && data.sessionId !== event.nativeSessionId && data.sessionId !== event.parentNativeSessionId) continue;
+          if (skipCompact(data)) {
+            if (data.isCompactSummary === true || data.subtype === 'compact_boundary') sawCompaction = true;
+            continue;
+          }
           const normalized = normalizeTaskTrace('claude-code', record);
           if (!normalized?.message) continue;
           if (normalized.message.role === 'user') turn = textField(data, 'promptId', 'prompt_id', 'turn_id') ?? `transcript:${record.sourceId}`;
-          if (turn && this.store.memory.allows(scope.id, this.store.memory.recordTime(record.raw))) records.push({ ...normalized, nativeTurnId: turn });
+          if (turn && this.store.memory.accepts(scope.id, this.store.memory.recordTime(record.raw))) records.push({ ...normalized, nativeTurnId: turn });
+        }
+        if (!records.length && (compactNotice || sawCompaction && !turn && event.event === 'session-end' && !raw.last_assistant_message)) {
+          this.store.db.prepare('DELETE FROM claude_receipts WHERE id=?').run(String(receipt.id));
+          continue;
         }
         if (!records.length) throw new Error('Claude 等待当前绑定范围内的原始会话消息');
         const session = this.session(event.nativeSessionId) ?? this.store.registerSession(event);
@@ -112,6 +131,10 @@ export class ClaudeCapture {
         this.store.db.prepare('DELETE FROM claude_receipts WHERE id=?').run(String(receipt.id));
       } catch (error) {
         if (this.closed) return;
+        if (compactNotice && object(error).code === 'ENOENT') {
+          this.store.db.prepare('DELETE FROM claude_receipts WHERE id=?').run(String(receipt.id));
+          continue;
+        }
         const message = error instanceof Error ? error.message : String(error);
         this.store.db.prepare('UPDATE claude_receipts SET error=? WHERE id=?').run(message, String(receipt.id));
         if (receipt.error !== message) this.store.diagnostic(`Claude 轨迹补读: ${message}`);

@@ -60,7 +60,12 @@ export class AutomaticSpace {
         const pending = this.running.get(key);
         if (pending) {
             if (start < pending.start) pending.start = start;
-            if (pending.scopeId) this.claimAttempt(pending.scopeId, connection, identity.nativeSessionId);
+            if (pending.scopeId) {
+                this.claimAttempt(pending.scopeId, connection, identity.nativeSessionId);
+                if (identity.event === 'turn-start') this.store.db.prepare(`UPDATE bindings SET triggerTurn=?
+                    WHERE objectId=? AND spaceId IS NULL AND connectionId=? AND triggerSession=? AND triggerTurn IS NULL`)
+                    .run(identity.nativeTurnId ?? identity.turnKey ?? null,pending.scopeId,connection,identity.nativeSessionId);
+            }
             return pending.work;
         }
         const job: Pending = { start, work: Promise.resolve() };
@@ -99,6 +104,8 @@ export class AutomaticSpace {
             }
             if (!spaceId) job.scopeId = scopeId;
             store.setCreating(scopeId, config.value.baseUrl);
+            if (!spaceId) store.db.prepare(`UPDATE bindings SET triggerSession=?,triggerTurn=?,triggerAt=?
+                WHERE objectId=? AND spaceId IS NULL`).run(nativeSessionId,identity.nativeTurnId ?? identity.turnKey ?? null,job.start,scopeId);
             store.db.exec('COMMIT');
         } catch (error) { store.db.exec('ROLLBACK'); throw error; }
 
@@ -124,13 +131,16 @@ export class AutomaticSpace {
             const target = spaceId;
             const replacement = store.revokedProject(agentType, root);
             this.history.bind(scopeId, target, () => {
-                const claim = store.row('SELECT name,pendingSpaceId FROM bindings WHERE objectId=? AND spaceId IS NULL AND connectionId=?', scopeId, connection);
+                const claim = store.row('SELECT name,pendingSpaceId,triggerSession,triggerTurn,triggerAt FROM bindings WHERE objectId=? AND spaceId IS NULL AND connectionId=?', scopeId, connection);
                 if (claim?.pendingSpaceId !== target) throw new Error('自动创建的绑定状态已变更');
                 store.db.prepare('DELETE FROM bindings WHERE objectId=? AND spaceId IS NULL').run(scopeId);
-                // Automatic initialization admits the triggering business round; manual create exclusions stay separate.
-                store.memory.activate(scopeId, job.start);
+                // Keep the exact trigger as well as the normal live upload boundary.
+                const from = String(claim.triggerAt ?? job.start);
+                store.memory.activate(scopeId, from);
                 const project = store.bindProject(name, root, target, config.value.baseUrl, agentType, String(claim.name));
-                store.db.prepare('UPDATE bindings SET captureStartsAt=? WHERE objectId=? AND spaceId=?').run(job.start, scopeId, target);
+                store.db.prepare('UPDATE bindings SET captureStartsAt=? WHERE objectId=? AND spaceId=?').run(from, scopeId, target);
+                if (claim.triggerSession && claim.triggerTurn)
+                    store.creation.grantCreation(scopeId,target,String(claim.triggerSession),String(claim.triggerTurn));
                 return project;
             }, !replacement);
         } finally {
