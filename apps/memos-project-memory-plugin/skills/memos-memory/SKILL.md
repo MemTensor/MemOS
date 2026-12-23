@@ -1,6 +1,6 @@
 ---
 name: memos-memory
-description: Search and trace MemOS records, and proactively retain useful experience, explicit user preferences, confirmed project progress, decisions, and validated solutions during tasks. Also browse, correct, preview, and manage records and task receipts. Use when past information can help or new findings are worth retaining; avoid redundant retrieval when current evidence is sufficient.
+description: Search and trace MemOS records, and proactively retain useful experience, explicit user preferences, confirmed project progress, decisions, and validated solutions during tasks. Save images and documents when requested. Also browse, correct, preview, and manage records and task receipts. Use when past information can help or new findings are worth retaining; avoid redundant retrieval when current evidence is sufficient.
 ---
 
 # MemOS memory
@@ -41,6 +41,8 @@ memos add 'The mobile release window is Thursday.' --space-id '<bound Space ID>'
 ```
 
 Save concise conclusions, applicable conditions, and necessary evidence. Distinguish facts from assumptions. Avoid unverified claims, duplicates, sensitive credentials, and information the user explicitly excludes from retention.
+
+Only attach images or documents the user asks to retain. Verify the target Spaces and files before sending. For CLI or native `memos`, put optional text before `--attach` followed by paths or HTTP(S) URLs. Use absolute local paths with the native tool. For CLI `--input` and MCP `add_materials` or `add_conclusions`, put paths or URLs in `messages[].attachments` and keep `content` textual. The plugin creates the cloud image or file blocks. See [attachment examples](references/writing.md#attachments).
 
 Without `--space-id`, the server submits to every Space bound to the current Agent and project, or personal memory for an ordinary unbound project. When a session loses its last Space through revocation, stop memory operations in that session. Never redirect them to personal memory or another Space, including after a key change or rebind. With it, the server verifies the binding and submits only to that Space; unbound targets are rejected. The plugin determines the write scope.
 

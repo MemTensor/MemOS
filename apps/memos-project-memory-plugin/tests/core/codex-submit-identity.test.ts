@@ -20,7 +20,7 @@ async function setup(t: TestContext) {
   const service = new PluginService(join(home, 'data'), { home, codexRoots: [sources] });
   t.after(async () => { await service.stop(); await rm(home, { recursive: true, force: true }); });
   service.store.bindProject('Project', root, 'space', service.config.value.baseUrl, 'codex-cli');
-  service.store.db.exec("UPDATE capture_windows SET startedAt='2025-01-01T00:00:00.000Z'");
+  service.store.db.exec("UPDATE agent_capture_periods SET startedAt='2025-01-01T00:00:00.000Z'; UPDATE capture_windows SET startedAt='2025-01-01T00:00:00.000Z'");
   const path = join(sources, 'rollout-native.jsonl');
   await writeFile(path, jsonl([row('session_meta', { id: 'native', cwd: root, source: 'cli' }, 0), start('old', 1), user('old', 2), end('old', 3)]));
   await service.codex.flush(true);

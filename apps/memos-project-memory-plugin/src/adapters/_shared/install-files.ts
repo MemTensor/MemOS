@@ -124,6 +124,7 @@ export async function commitInstallPlans(plans: InstallPlan[], others: Record<st
   }
   const changed = new Set<string>(skills.changed);
   for (const [path, text] of desired) if (text !== originals.get(path)) for (const id of affected.get(path) ?? []) changed.add(id);
+  const republish = new Set<string>();
   for (const plan of plans) {
     const path = await installPath(plan.path), current = await snapshot(path);
     if (current !== null && JSON.stringify(JSON.parse(current)) !== JSON.stringify(plan.previous)) throw new Error(`Installation record changed during update: ${plan.path}`);
@@ -136,7 +137,8 @@ export async function commitInstallPlans(plans: InstallPlan[], others: Record<st
     // Ignore formatting and preserve timestamps on a genuinely unchanged installation.
     const same = current !== null && JSON.stringify(JSON.parse(current)) === JSON.stringify(plan.manifest);
     if (!same) changed.add(plan.id);
-    if (changed.has(plan.id) && 'installedAt' in plan.manifest) plan.manifest.installedAt = new Date().toISOString();
+    // Republish the manifest last after a repair without resetting the capture period.
+    if (same && changed.has(plan.id)) republish.add(path);
     if (!same || changed.has(plan.id)) desired.set(path, JSON.stringify(plan.manifest, null, 2) + '\n');
   }
   const applied: string[] = [];
@@ -158,7 +160,7 @@ export async function commitInstallPlans(plans: InstallPlan[], others: Record<st
   try {
     await skills.apply();
     for (const [path, text] of desired) {
-      if (text === originals.get(path)) continue;
+      if (text === originals.get(path) && !republish.has(path)) continue;
       if (await readText(path) !== originals.get(path)) throw new Error(`File changed during update: ${path}`);
       applied.push(path);
       await replace(path, text);

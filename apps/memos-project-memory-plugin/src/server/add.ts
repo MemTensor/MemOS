@@ -1,7 +1,7 @@
 import { object } from '../adapters/_shared/transcript.ts';
 import type { Message } from '../adapters/types.ts';
 import { isCloudStatus, operationFailure, type CloudStatus, type ErrorDetail, type Failure } from '../cloud/errors.ts';
-import { messageRequest } from '../cloud/upload.ts';
+import { explicitMessageRequest } from '../cloud/upload.ts';
 import { connectionError, connectionIdentity } from '../config/config.ts';
 import type { PluginService } from './service.ts';
 import { projectAccess } from './memory-access.ts';
@@ -121,7 +121,7 @@ export async function addMemory(service: PluginService, body: Record<string, unk
         } else {
             try {
                 project?.assertBindings();
-                const receipt = await cloud.call<{ task_id: string }>('add/message', messageRequest(config.value.userId, session, id, messages),
+                const receipt = await cloud.call<{ task_id: string }>('add/message', explicitMessageRequest(config.value.userId, session, id, messages),
                     { scopeId: scope.id, projectId: scope.projectId, agentType, sessionId: session.id, conversationId: turn ? String(turn.id) : null, spaceId: id },
                     { beforeSend: assertCurrentContext });
                 delivery = { spaceId: id, status: 'accepted', taskId: receipt.task_id };

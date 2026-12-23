@@ -11,11 +11,8 @@ import { packageModule } from '../../runtime/paths.ts';
 import { LOCAL_API_VERSION } from '../../runtime/revision.ts';
 import { running, managedAlive, startupActive, pause, requireCompatible } from '../../runtime/service-state.ts';
 import { currentBudget, budgetSignal, throwIfExpired, withDeadline, type RequestBudget } from './deadline.ts';
-export const maxBodyBytes = 10 * 1024 * 1024;
-export class PayloadTooLarge extends Error {
-    readonly code = 'PAYLOAD_TOO_LARGE';
-    constructor(source = 'Local request body') { super(source + ' exceeds ' + maxBodyBytes / 1024 ** 2 + ' MiB'); }
-}
+import { maxBodyBytes, PayloadTooLarge } from './payload-limit.ts';
+export { maxBodyBytes, PayloadTooLarge };
 const execute = promisify(execFile);
 // Carry the host across tool-specific callbacks as well as normal event delivery.
 const hookAgent = new AsyncLocalStorage<string>();
@@ -98,7 +95,7 @@ export async function serviceRequest<T = any>(path: string, body?: unknown, meth
     }
 }
 
-/** Binding is scoped to this host and workspace; never reuse an activation cache. */
+/** Local capture eligibility only. Cloud retrieval and upload check their own authorization. */
 export async function isMemoryActive(agentType: string, cwd: string, nativeSessionId?: string, parentNativeSessionId?: string): Promise<boolean> {
  const query = new URLSearchParams({ agentType, cwd });
  if (nativeSessionId) query.set('nativeSessionId', nativeSessionId);

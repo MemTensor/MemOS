@@ -86,7 +86,7 @@ for (const agentType of ['qwen-code']) test(`${agentType}: dialog CLI and truste
   native.MEMOS_PM_BIND_CONTEXT = third.createContext;
   assert.equal((await invoke(['unbind', '--space-id', 'remaining'], native)).status, 'UNBOUND');
   assert.equal((await projectBindings(native)).status, 'EMPTY');
-  assert.equal(await service.activation(identity), false);
+  assert.equal(await service.activation(identity), true, "unbinding keeps local capture enabled");
   assert.deepEqual(calls, []);
   assert.equal(service.store.rows('SELECT id FROM traces').length, 0);
   await service.createContext({ ...identity, turnKey: 'three', event: 'turn-end' });

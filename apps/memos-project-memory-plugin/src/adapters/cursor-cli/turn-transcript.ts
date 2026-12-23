@@ -61,6 +61,7 @@ export function parseTurn(
     if (!line.trim()) continue;
     let raw: Record<string, unknown>;
     try { raw = sourceRow(object(JSON.parse(line))); } catch { return conflict('Cursor 原生记录格式无效，等待核对来源'); }
+    if (object(object(raw.providerOptions).cursor).isSummary === true) continue;
     const nativeKey = textField(raw, 'generation_id', 'turn_id', 'prompt_id');
     if (nativeKey && nativeKey !== receipt.nativeTurnId) return conflict('Cursor 原生轮次标识与通知不一致');
     if (raw.type === 'turn_ended') { terminal = raw; break; }

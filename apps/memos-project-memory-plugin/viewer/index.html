@@ -124,8 +124,15 @@
         <div id="trace-date-range" class="trace-date-range" hidden><label>开始日期<input name="from" type="date" aria-label="开始日期"></label><label>结束日期<input name="to" type="date" aria-label="结束日期"></label><button id="trace-date-apply" type="button">应用</button><button id="trace-date-cancel" class="text-button" type="button">取消</button><span id="trace-date-error" role="alert"></span></div>
       </form>
       <div class="session-layout">
-        <section class="session-index" aria-label="会话列表"><div class="trace-list-heading"><h2 title="按最近开始时间排列">会话列表</h2><span id="trace-session-count" class="hint"></span></div><input id="trace-search" type="search" placeholder="搜索当前范围内的会话…" aria-label="搜索会话"><div id="session-list"></div></section>
-        <section class="session-content" aria-label="会话内容"><nav id="trace-breadcrumb" class="trace-breadcrumb" aria-label="轨迹导航"></nav><div id="session-detail" class="empty" aria-live="polite">请选择会话</div></section>
+        <section class="session-index" aria-label="会话列表">
+          <div class="trace-list-heading"><h2 title="按最近更新时间排列">会话列表</h2><span id="trace-session-count" class="hint"></span></div>
+          <div class="trace-search-box">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><circle cx="10.5" cy="10.5" r="7.5"/><path d="m16 16 5 5"/></svg>
+            <input id="trace-search" type="search" placeholder="搜索会话" aria-label="搜索会话">
+          </div>
+          <div id="session-list"></div>
+        </section>
+        <section class="session-content" aria-label="会话内容"><div id="session-detail" class="empty" aria-live="polite">请选择会话</div></section>
       </div>
     </section>
     <section id="agents" class="page" hidden><div id="agent-notice" class="notice" role="status" aria-live="polite" hidden></div><div id="agent-list" class="card-grid"></div></section>

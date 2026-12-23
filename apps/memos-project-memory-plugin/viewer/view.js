@@ -45,7 +45,6 @@ export function projectSessionGroups(state) {
   const unassigned = { id: null, name: t("未归属项目"), root: '', sessions: [] };
   for (const session of state.sessions ?? []) {
     if (['subagent', 'background', 'unknown'].includes(session.sourceKind)) continue;
-    if ((state.bindings ?? []).some(scope => scope.id === session.objectId && !scope.spaceIds?.length)) continue;
     const projectId = Object.hasOwn(session, 'projectId') ? session.projectId : tasks.get(session.taskId)?.projectId;
     let group = byId.get(projectId);
     const root = session.cwd;
@@ -95,15 +94,20 @@ export function projectBindingTable(projects, agents, openSpaces) {
   return table;
 }
 
-function spaceAction(kind, label, callback) {
-  const button = el('button', '', `space-icon-button${kind === 'unbind' ? ' danger' : ''}`);
-  button.type = 'button'; attr(button, 'title', label); attr(button, 'aria-label', label);
+function lineIcon(d) {
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
   attr(svg, 'viewBox', '0 0 24 24'); attr(svg, 'fill', 'none'); attr(svg, 'stroke', 'currentColor');
   attr(svg, 'stroke-width', '1.7'); attr(svg, 'stroke-linecap', 'round'); attr(svg, 'stroke-linejoin', 'round'); attr(svg, 'aria-hidden', 'true');
   const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-  attr(path, 'd', kind === 'copy' ? 'M9 9h11v11H9zM15 5V3H3v12h2' : 'M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7M14 10v7');
-  svg.append(path); button.append(svg);
+  attr(path, 'd', d);
+  svg.append(path);
+  return svg;
+}
+
+function spaceAction(kind, label, callback) {
+  const button = el('button', '', `space-icon-button${kind === 'unbind' ? ' danger' : ''}`);
+  button.type = 'button'; attr(button, 'title', label); attr(button, 'aria-label', label);
+  button.append(lineIcon(kind === 'copy' ? 'M9 9h11v11H9zM15 5V3H3v12h2' : 'M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7M14 10v7'));
   button.addEventListener('click', async () => { button.disabled = true; try { await callback(); } finally { button.disabled = false; } });
   return button;
 }
@@ -139,30 +143,18 @@ function compactText(text, limit = 80) {
   const compact = String(text).replace(/\s+/g, ' ').trim();
   return compact.length > limit ? `${compact.slice(0, limit)}…` : compact;
 }
-function traceCard(title, time, preview = '') {
-  const card = el('details', '', 'task-trace'), heading = el('summary', '', 'trace-heading');
-  heading.append(el('strong', title), el('span', preview && typeof preview.render === 'function' ? preview : compactText(preview), 'trace-preview'), el('time', time, 'hint'));
-  card.append(heading);
-  return card;
-}
-const toolIdentity = new WeakMap();
-function toolEntry(tool, time, result = false) {
+function toolEntry(tool, result = false) {
   const call = tool.function ?? tool;
-  const name = call.name ?? tool.tool_name ?? tool.toolName;
-  const id = tool.tool_call_id ?? tool.tool_use_id ?? tool.toolCallId ?? tool.id;
-  const card = traceCard(result ? 'tool result' : 'tool use', time, joinText([result ? t('工具结果') : t('工具调用'), ...(name ? [name] : [])]));
-  toolIdentity.set(card, { id, result, error: !!(tool.is_error || tool.isError) });
-  if (id) card.append(el('p', t("调用标识：{0}", id), 'hint'));
-  const input = call.arguments ?? call.input ?? tool.tool_input;
-  if (input !== undefined) card.append(el('p', t("参数"), 'trace-label'), el('pre', traceText(input), 'trace-content'));
-  if (result) {
-    let output = tool.content ?? tool.output ?? tool.result;
-    if (typeof output === 'string') {
-      try { output = JSON.parse(output); } catch { /* Plain tool output remains literal text. */ }
-    }
-    card.append(el('p', (tool.is_error || tool.isError) ? t("错误结果") : t("结果"), 'trace-label'), el('pre', traceText(output), 'trace-content'));
-  }
-  return card;
+  return {
+    kind: result ? 'result' : 'call',
+    id: tool.tool_call_id ?? tool.tool_use_id ?? tool.toolCallId ?? tool.call_id ?? tool.id,
+    name: call.name ?? tool.tool_name ?? tool.toolName,
+    input: call.arguments ?? call.input ?? tool.tool_input,
+    output: result ? tool.content ?? tool.output ?? tool.result : undefined,
+    failed: tool.is_error || tool.isError || tool.success === false || ['failed', 'error'].includes(tool.status),
+    succeeded: tool.success === true || tool.status === 'success',
+    duration: tool.duration_ms ?? tool.durationMs,
+  };
 }
 const thinkingTypes = ['thinking', 'reasoning', 'reasoning_text', 'reasoning_summary_text', 'redacted_thinking'];
 const toolUseTypes = ['tool_use', 'tool-call', 'tool_call', 'toolCall'];
@@ -177,32 +169,27 @@ function thinkingText(value) {
   if (value.type === 'redacted_thinking') return t("宿主未提供可读的思考内容。");
   return thinkingText(value.thinking ?? value.text ?? value.summary ?? value.content);
 }
-function taskTraceCards(trace, time) {
-  const message = trace.message ?? {};
+function traceEntries(message) {
   if (!['user', 'assistant', 'tool'].includes(message.role)) return [];
   const parts = Array.isArray(message.content) ? message.content : [message.content];
   if (message.role === 'tool') {
     if (parts.length && parts.every(part => toolResultTypes.includes(part?.type))) {
-      return parts.map(part => toolEntry(part, time, true));
+      return parts.map(part => toolEntry(parts.length === 1 ? { ...message, ...part, content: part.content ?? part.output ?? part.result } : part, true));
     }
-    return [toolEntry(message, time, true)];
+    return [toolEntry(message, true)];
   }
-  const cards = [], text = [];
+  const entries = [], text = [];
   let kind = message.role === 'user' ? 'user' : message.channel === 'analysis' ? 'thinking' : 'answer';
   const flushText = () => {
     if (!text.length) return;
     const content = text.some(value => value && typeof value.render === 'function') ? joinText([...text], '\n') : text.join('\n'); text.length = 0;
     if (!content) return;
-    const card = traceCard(kind, time, content);
-    card.append(el('pre', content, 'trace-content')); cards.push(card);
+    entries.push({ kind, content });
   };
   // Structured blocks are authoritative; use separate reasoning fields only when absent.
   if (message.role === 'assistant' && !parts.some(part => thinkingTypes.includes(part?.type))) {
     const reasoning = thinkingText(message.reasoning_content ?? message.thinking ?? message.reasoning);
-    if (reasoning) {
-      const card = traceCard('thinking', time, reasoning);
-      card.append(el('pre', reasoning, 'trace-content')); cards.push(card);
-    }
+    if (reasoning) entries.push({ kind: 'thinking', content: reasoning });
   }
   let imagePosition = 0;
   for (let index = 0; index < parts.length; index++) {
@@ -217,8 +204,8 @@ function taskTraceCards(trace, time) {
       if (parts[index + 1]?.text === '</image>') index++;
       continue;
     }
-    if (toolUseTypes.includes(type)) { flushText(); cards.push(toolEntry(part, time)); }
-    else if (toolResultTypes.includes(type)) { flushText(); cards.push(toolEntry(part, time, true)); }
+    if (toolUseTypes.includes(type)) { flushText(); entries.push(toolEntry(part)); }
+    else if (toolResultTypes.includes(type)) { flushText(); entries.push(toolEntry(part, true)); }
     else {
       const nextKind = message.role === 'user' ? 'user' : thinkingTypes.includes(type) || message.channel === 'analysis' ? 'thinking' : 'answer';
       if (kind !== nextKind) flushText();
@@ -227,16 +214,8 @@ function taskTraceCards(trace, time) {
     }
   }
   flushText();
-  for (const call of message.tool_calls ?? []) cards.push(toolEntry(call, time));
-  return cards;
-}
-
-
-export function taskTraceEntries(trace, time) {
-  const cards = taskTraceCards(trace, time);
-  const agent = trace.agentPath || trace.message?.agent_path;
-  if (agent) for (const card of cards) card.children[0].append(el('span', agent, 'trace-agent'));
-  return cards;
+  for (const call of message.tool_calls ?? []) entries.push(toolEntry(call));
+  return entries;
 }
 
 /** Agent is the outer scope; retain explicit project IDs, including null for unassigned. */
@@ -260,59 +239,162 @@ export function traceScopeSessions(groups, { project = undefined, query = '', fr
     });
 }
 
-/** Keep visible messages and contiguous execution runs in source order. */
-export function taskTurnInline(group, number, time) {
-  const article = el('article', '', 'trace-turn'), heading = el('div', '', 'trace-turn-heading');
-  heading.append(el('strong', t("第 {0} 轮", number)), el('time', time, 'hint'));
-  const executionStates = { running: t("执行中"), completed: t("执行结束"), failed: t("执行失败"), cancelled: t("已取消"), interrupted: t("已中断") };
-  const captureStates = { catching_up: t("历史回填中"), collecting: t("采集中"), awaiting_children: t("等待子任务"), complete: t("采集完整"), incomplete: t("采集有缺口") };
-  const states = [executionStates[group.executionStatus], captureStates[group.captureStatus]].filter(Boolean);
-  if (states.length) heading.append(el('span', joinText(states), 'turn-status'));
-  article.append(heading);
-  let run, runSummary, previousTool;
-  let thoughts = 0, calls = 0, results = 0;
-  for (const trace of group.traces ?? []) {
-    const time = traceChatTime(trace);
-    const date = time ? new Date(time) : null;
-    const traceTime = date && Number.isFinite(date.getTime()) ? dateText(date) : t("原始时间缺失");
-    for (const card of taskTraceEntries(trace, traceTime)) {
-      const kind = card.children[0].children[0].textContent;
-      if (kind === 'user' || kind === 'answer') {
-        run = null; previousTool = null;
-        const message = el('section', '', `trace-message ${kind}`);
-        const label = el('div', '', 'trace-message-heading');
-        label.append(el('span', kind === 'user' ? t("你") : t("助手")), el('time', traceTime, 'hint'));
-        const agent = trace.agentPath || trace.message?.agent_path;
-        if (agent) label.append(el('span', agent, 'trace-agent'));
-        message.append(label, ...Array.from(card.children).slice(1));
-        article.append(message);
-        continue;
-      }
-      if (!run) {
-        run = el('details', '', 'trace-execution'); runSummary = el('summary', '', 'trace-execution-summary');
-        run.append(runSummary); article.append(run); thoughts = 0; calls = 0; results = 0;
-      }
-      if (kind === 'thinking') thoughts++;
-      if (kind === 'tool use') calls++;
-      if (kind === 'tool result') results++;
-      const counts = [thoughts ? t("{0} 段思考", thoughts) : '', calls ? t("{0} 次工具调用", calls) : '', results > calls ? t("{0} 条工具结果", results) : ''].filter(Boolean);
-      setText(runSummary, t("执行过程 · {0}", joinText(counts)));
-      const tool = toolIdentity.get(card);
-      const scope = JSON.stringify([trace.originSessionId ?? trace.sessionId ?? '', trace.agentPath ?? trace.message?.agent_path ?? '']);
-      // Pair only adjacent entries: never move a result across another message or agent step.
-      if (tool?.result && tool.id && previousTool?.id === tool.id && previousTool.scope === scope) {
-        const paired = previousTool.card;
-        paired.className = 'task-trace trace-tool-pair';
-        setText(paired.children[0].children[0], t("工具执行"));
-        paired.children[0].append(el('span', tool.error ? t("执行出错") : t("已返回结果"), tool.error ? 'trace-tool-error' : 'hint'));
-        paired.append(el('p', t("结果时间：{0}", traceTime), 'hint'), ...Array.from(card.children).slice(1));
-        previousTool = null;
-      } else {
-        run.append(card);
-        previousTool = tool && !tool.result && tool.id ? { id: tool.id, scope, card } : null;
-      }
+const traceIcons = {
+  user: 'M16 7a4 4 0 1 1-8 0 4 4 0 1 1 8 0M4 21v-2a6 6 0 0 1 6-5h4a6 6 0 0 1 6 5v2',
+  answer: 'M12 3v4m-2-4h4M6 7h12q3 0 3 3v7q0 3-3 3H6q-3 0-3-3v-7q0-3 3-3M8.5 12v3m7-3v3M1 12v3m22-3v3',
+  thinking: 'M9 18h6M10 21h4M9 15c0-2-4-3-4-7a7 7 0 0 1 14 0c0 4-4 5-4 7M12 5a3 3 0 0 1 3 3',
+  tools: 'M15 4a6 6 0 0 0-7 7L2.9 16.1a3.5 3.5 0 0 0 5 5L13 16a6.5 6.5 0 0 0 7.5-8L16 12l-4-4 4-4Z',
+  fold: 'M5 3l7 6 7-6M5 21l7-6 7 6',
+};
+
+function traceClock(time) {
+  if (!time || !Number.isFinite(Date.parse(time))) return el('time', t("原始时间缺失"));
+  const clock = el('time', dateText(time, true));
+  attr(clock, 'datetime', time);
+  attr(clock, 'title', dateText(time));
+  return clock;
+}
+
+// Only unique, ordered pairs in the same turn and agent can share a call number.
+// Interleaved results keep their own slot so nothing jumps over another event.
+function turnEvents(traces) {
+  const events = [], pairs = new Map();
+  let number = 0;
+  for (const trace of traces) {
+    const agent = trace.agentPath || trace.message?.agent_path;
+    const scope = JSON.stringify([trace.originSessionId ?? trace.sessionId ?? '', agent ?? '']);
+    for (const entry of traceEntries(trace.message ?? {})) {
+      const event = { ...entry, agent, scope, time: traceChatTime(trace), index: events.length };
+      events.push(event);
+      if (entry.kind === 'call') event.number = ++number;
+      if (!entry.id) continue;
+      const key = JSON.stringify([scope, entry.id]);
+      if (!pairs.has(key)) pairs.set(key, []);
+      pairs.get(key).push(event);
     }
   }
+  for (const pair of pairs.values()) {
+    const [call, result] = pair;
+    if (pair.length !== 2 || call.kind !== 'call' || result.kind !== 'result') continue;
+    call.result = result;
+    result.number = call.number;
+    result.name ??= call.name;
+    result.inline = result.index === call.index + 1;
+  }
+  return events.filter(event => !event.inline);
+}
+
+function payload(label, value) {
+  const detail = el('details', '', 'trace-payload'), summary = el('summary');
+  const text = traceText(value);
+  summary.append(el('span', label), el('code', compactText(text), 'trace-preview'));
+  detail.append(summary, el('pre', text));
+  return detail;
+}
+
+function toolCard(event) {
+  const card = el('details', '', 'trace-tool'), heading = el('summary');
+  const result = event.kind === 'result' ? event : event.result;
+  const failed = result?.failed || event.failed;
+  const status = failed ? t("执行出错") : result?.succeeded || event.succeeded ? t("成功") : result ? t("已返回结果") : t("暂无结果");
+  if (event.number) heading.append(el('span', '#' + event.number, 'trace-index'));
+  if (event.kind === 'result') heading.append(el('span', t("工具结果")));
+  if (event.name || event.kind === 'call') heading.append(el('code', event.name || t("工具调用"), 'trace-name'));
+  heading.append(el('span', status, failed ? 'trace-outcome error' : 'trace-outcome'));
+  const duration = result?.duration ?? event.duration;
+  const interval = Date.parse(result?.time) - Date.parse(event.time);
+  if (Number.isFinite(duration) && duration >= 0) heading.append(el('span', t("耗时 {0} ms", duration), 'trace-duration'));
+  else if (event.kind === 'call' && interval >= 0) heading.append(el('span', t("返回间隔 {0} ms", interval), 'trace-duration'));
+  card.append(heading);
+  const meta = el('div', '', 'trace-tool-meta');
+  if (event.id) meta.append(el('span', t("调用标识：{0}", event.id)));
+  meta.append(traceClock(event.time));
+  if (result?.inline) meta.append(el('span', t("结果时间：{0}", result.time ? dateText(result.time) : t("原始时间缺失"))));
+  card.append(meta);
+  const input = event.input ?? (result?.inline ? result.input : undefined);
+  if (input !== undefined) card.append(payload(t("输入"), input));
+  if (event.kind === 'result' || result?.inline) {
+    let output = result.output;
+    if (typeof output === 'string') {
+      try { output = JSON.parse(output) ?? output; } catch { /* Plain tool text. */ }
+    }
+    card.append(payload(result.failed ? t("错误结果") : t("输出"), output));
+  }
+  return card;
+}
+
+function renderSteps(target, events, controls) {
+  const execution = [];
+  const labels = { user: t("用户"), thinking: t("思考摘要"), answer: t("助手"), tools: t("工具调用") };
+  for (let i = 0; i < events.length; i++) {
+    const event = events[i];
+    const kind = event.kind === 'call' || event.kind === 'result' ? 'tools' : event.kind;
+    const block = el(kind === 'thinking' ? 'details' : 'section', '', 'trace-block trace-' + kind);
+    const label = el(kind === 'thinking' ? 'summary' : 'div', '', 'trace-role');
+    label.append(lineIcon(traceIcons[kind]), el('span', labels[kind]));
+    if (event.agent) label.append(el('span', event.agent, 'trace-agent'));
+    block.append(label);
+    if (kind === 'tools') {
+      let calls = 0;
+      do {
+        if (events[i].kind === 'call') calls++;
+        block.append(toolCard(events[i]));
+        const next = events[i + 1];
+        if (next?.scope !== event.scope || !['call', 'result'].includes(next.kind)) break;
+        i++;
+      } while (true);
+      if (calls) label.append(el('span', t("{0} 次", calls), 'trace-count'));
+    } else {
+      if (kind === 'thinking') label.append(el('span', typeof event.content === 'string' ? compactText(event.content) : event.content, 'trace-preview'));
+      block.append(el('pre', event.content, 'trace-body'));
+    }
+    label.append(traceClock(event.time));
+    if (kind === 'thinking' || kind === 'tools') execution.push(block);
+    target.append(block);
+  }
+  if (!execution.length) return;
+  const toggle = el('button', '', 'trace-execution-toggle'), label = el('span');
+  toggle.type = 'button';
+  toggle.append(lineIcon(traceIcons.fold), label);
+  const show = visible => {
+    for (const block of execution) block.hidden = !visible;
+    attr(toggle, 'aria-expanded', visible);
+    setText(label, visible ? t("收起执行过程") : t("展开执行过程"));
+  };
+  show(true);
+  toggle.addEventListener('click', () => show(execution[0].hidden));
+  controls.append(toggle);
+}
+
+export function taskTurnInline(group, number, startedAt, expanded = true) {
+  const article = el('article', '', 'trace-turn'), header = el('div', '', 'trace-turn-heading');
+  const toggle = el('button', '', 'trace-toggle'), steps = el('div', '', 'trace-steps');
+  toggle.type = 'button';
+  toggle.append(el('strong', t("第 {0} 轮", number)));
+  const traces = group.traces ?? [];
+  for (const trace of traces) {
+    if (trace.message?.role !== 'user') continue;
+    const question = traceEntries(trace.message).find(entry => entry.kind === 'user');
+    if (!question) continue;
+    toggle.append(el('span', compactText(question.content), 'trace-preview'));
+    break;
+  }
+  const executionStates = { running: t("执行中"), completed: t("执行结束"), failed: t("执行失败"), cancelled: t("已取消"), interrupted: t("已中断") };
+  const captureStates = { catching_up: t("历史回填中"), collecting: t("采集中"), awaiting_children: t("等待子任务"), complete: t("采集完整"), incomplete: t("采集有缺口") };
+  const states = [executionStates[group.executionStatus], captureStates[group.captureStatus],
+    group.uploadStatus && statusLabel(group.uploadStatus), group.missingTime && t("缺少原始时间"),
+    group.bindingOperation && t("空间绑定操作（已脱敏）")].filter(Boolean);
+  if (states.length) toggle.append(el('span', joinText(states), 'turn-status'));
+  toggle.append(traceClock(startedAt));
+  header.append(toggle);
+  article.append(header, steps);
+  const show = open => {
+    if (open && !steps.children.length) renderSteps(steps, turnEvents(traces), header);
+    steps.hidden = !open;
+    attr(toggle, 'aria-expanded', open);
+  };
+  show(expanded);
+  toggle.addEventListener('click', () => show(steps.hidden));
   return article;
 }
 

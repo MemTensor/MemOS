@@ -87,7 +87,7 @@ export function apply(ctx: Context, _config: unknown = {}, send: Send = sendEven
         if (typeof title !== 'string' || !title.trim()) return send(event);
         return send({ ...event, title, ...(Number.isSafeInteger(latest.seq) && latest.seq >= 0 ? { titleRevision: latest.seq } : {}) });
       }, {
-        activation: send.activation, delivered: send.delivered,
+        stage: send.stage, activation: send.activation, delivered: send.delivered,
         createContext: createContext && (async (identity: CreateIdentity) => {
           try { return await createContext(identity); }
           catch (error) {
@@ -110,7 +110,7 @@ export function apply(ctx: Context, _config: unknown = {}, send: Send = sendEven
     warn();
   };
   const queue = (state: SessionState, operation: () => Promise<unknown>) => {
-    state.pending = state.pending.then(operation).then(result => { if (result && typeof result === 'object' && 'sessionId' in result && !result.sessionId) state.text = ''; }, () => { failed(state); });
+    state.pending = state.pending.then(operation).then(result => { if (result && typeof result === 'object' && 'sessionId' in result && (!result.sessionId || 'recallAllowed' in result && result.recallAllowed===false)) state.text = ''; }, () => { failed(state); });
   };
   const acknowledge = async (state:SessionState) => {
     if(!state.overview?.committed)return;

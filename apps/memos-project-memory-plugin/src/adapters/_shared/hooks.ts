@@ -1,3 +1,4 @@
+import { stageCapture } from './capture-inbox.ts';
 import { randomUUID, createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join, resolve, sep, basename } from 'node:path';
@@ -5,13 +6,13 @@ import { readFile, readdir } from 'node:fs/promises';
 import { statSync, type Stats } from 'node:fs';
 import type { AgentEvent, EventResult, Message, TraceInput } from '../types.ts';
 import { object, textField, readTranscript, captureEvent, isoTime } from './transcript.ts';
-import { normalizeTaskTrace, isInjected } from './task-trace.ts';
+import { normalizeTaskTrace, isInjected, isInternalTranscriptRecord } from './task-trace.ts';
 import { userInputText } from './user-input.ts';
 import { withHookAgent } from './client.ts';
 import { contextWorkMs, withDeadline, throwIfExpired } from './deadline.ts';
 import { claudeNotification, claudeToolEvents, exportClaudeSession } from '../claude-code/hooks.ts';
 import { engineTurn } from '../qwenwork-cn/engine.ts';
-import { normalizeWorkBuddyRecord } from '../workbuddy/normalize.ts';
+import { normalizeWorkBuddyRecord, workBuddyRequestIds } from '../workbuddy/normalize.ts';
 import { compactUploadMessage } from './message-content.ts';
 import { cursorSource, cursorTranscript } from '../cursor-cli/source.ts';
 import { copilotEvent, copilotNotification } from '../copilot-cli/capture.ts';
@@ -96,6 +97,10 @@ export async function normalizeHook(agentType:string,input:unknown,options:{even
 async function normalizeCapturedHook(agentType:string,raw:Record<string,any>,options:{event?:string;env?:NodeJS.ProcessEnv}):Promise<AgentEvent> {
  const env=options.env ?? process.env; const name=eventName(raw,options.event);
  const {nativeSessionId,cwd}=hookIdentity(agentType,raw,env);
+ const compact=['precompact','postcompact','postcompaction'].includes(normalizedName(name)) || isStart(name) && raw.source==='compact';
+ // A compaction callback can wake the reader, but neither its text nor its ID owns a task.
+ if(compact)raw={hook_event_name:name,createdAt:raw.createdAt,timestamp:raw.timestamp,source:raw.source,
+   transcript_path:raw.transcript_path??raw.transcriptPath,agent_transcript_path:raw.agent_transcript_path};
  const nativeTurnId=textField(raw,'prompt_id','promptId','generation_id','turn_id','turnId');
  const event:AgentEvent={agentType,nativeSessionId,cwd,event:isStart(name)?'session-start':isPrompt(name)?'turn-start':normalizedName(name)==='sessionend'?'session-end':isEnd(name)?'turn-end':'trace-available',raw};
  if (nativeTurnId) event.nativeTurnId=nativeTurnId;
@@ -118,7 +123,9 @@ async function normalizeCapturedHook(agentType:string,raw:Record<string,any>,opt
  if (agentType==='claude-code') return claudeNotification(event,name,env);
  const transcriptPath=textField(raw,'transcript_path','transcriptPath') ?? (agentType==='cursor-cli'?env.CURSOR_TRANSCRIPT_PATH:undefined) ?? (agentType==='kimi-code'?await kimiTranscript(nativeSessionId,env):undefined);
  const records:TraceInput[]=[];
- if (transcriptPath && agentType !== 'cursor-cli') {
+ const needsTranscript = event.event!=='session-start' && agentType!=='cursor-cli'
+   && !(agentType==='qwenwork-cn' && engineTurn(raw) && isPrompt(name));
+ if (transcriptPath && needsTranscript) {
    const path=transcriptPath.startsWith('~/')?join(env.HOME ?? homedir(),transcriptPath.slice(2)):transcriptPath;
    try {
      const transcript=await readTranscript(path,`${agentType}:${nativeSessionId}`);
@@ -143,6 +150,7 @@ async function normalizeCapturedHook(agentType:string,raw:Record<string,any>,opt
    event.records=records;return event;
  }
  attributeTranscriptTurns(records, event, agentType==='antigravity-cli'&&name==='PreInvocation');
+ if(compact)return {...event,records};
  const prompt=textField(raw,'submitted_prompt','prompt');
  const callId=textField(raw,'tool_use_id','toolUseId','tool_call_id') ?? (raw.stepIdx!==undefined?String(raw.stepIdx):undefined);
  const output=raw.tool_response ?? raw.toolResult ?? raw.tool_output;
@@ -181,20 +189,44 @@ async function normalizeCapturedHook(agentType:string,raw:Record<string,any>,opt
 
 /** Preserve prior transcript rounds; latest records use the hook's active user round. */
 function attributeTranscriptTurns(records:TraceInput[],event:AgentEvent,latestIsPrompt=false):void {
- if(event.agentType==='workbuddy')for(const record of records)Object.assign(record,normalizeWorkBuddyRecord(record));
- const starts=records.flatMap((record,index)=>{
-  const message=normalizeTaskTrace(event.agentType,record)?.message;
-  return message?.role==='user'?[index]:[];
- });
- const last=starts.at(-1);
+ const starts:number[]=[], compacted=new Set<number>();
+ let kept=0;
+ for(const input of records){
+  // Even a row with no task message can otherwise change the active native ID.
+  if(isInternalTranscriptRecord(event.agentType,object(input.raw))){
+   if(event.agentType==='workbuddy'&&starts.length)compacted.add(starts.at(-1)!);
+   continue;
+  }
+  const record=event.agentType==='workbuddy'?normalizeWorkBuddyRecord(input):input;
+  if(normalizeTaskTrace(event.agentType,record)?.message?.role==='user')starts.push(kept);
+  records[kept++]=record;
+ }
+ records.length=kept;
  let key:string|undefined;
- for(const [index,record] of records.entries()){
-  if(starts.includes(index)) {
-   const historical=index!==last || (event.event==='turn-start'&&!latestIsPrompt);
-   key=record.nativeTurnId ?? (historical?`transcript:${record.sourceId}`:event.nativeTurnId ?? (latestIsPrompt?event.turnKey:undefined));
+ let next=0;
+ kept=0;
+ for(let index=0;index<records.length;index++){
+  const record=records[index]!;
+  if(index===starts[next]){
+   const historical=++next<starts.length || (event.event==='turn-start'&&!latestIsPrompt);
+   key=record.nativeTurnId;
+   if(event.agentType==='workbuddy'&&!key){
+    const end=starts[next]??records.length;
+    const ids=workBuddyRequestIds(records.slice(index,end));
+    // A later compact notification must not change an already attributed request.
+    if(ids.size===1)key=ids.values().next().value;
+    if(compacted.has(index)&&(ids.size>1||(!historical&&(!key||event.nativeTurnId&&key!==event.nativeTurnId)))){
+     // Defer every row up to the next real prompt. Otherwise Stop can adopt orphan replies.
+     index=end-1;
+     continue;
+    }
+   }
+   key??=historical?`transcript:${record.sourceId}`:event.nativeTurnId ?? (latestIsPrompt?event.turnKey:undefined);
   } else if(record.nativeTurnId) key=record.nativeTurnId;
   if(!record.nativeTurnId&&key)record.nativeTurnId=key;
+  records[kept++]=record;
  }
+ records.length=kept;
 }
 
 function cursorContext(context: string): string {
@@ -266,6 +298,7 @@ export async function processHook(agentType:string,input:unknown,options:HookOpt
 
 async function processHookWork(agentType:string,input:unknown,options:HookOptions):Promise<unknown> {
  const name=eventName(object(input),options.event), env=options.env??process.env;
+ if(isPrompt(name)&&isInternalTranscriptRecord(agentType,object(input)))return '';
  const identity=hookIdentity(agentType,input,env);
  const createRequest=options.request?options.request.createContext:requestCreateContext;
  if(agentType==='qwenwork-cn'&&engineTurn(input)){
@@ -289,6 +322,50 @@ async function processHookWork(agentType:string,input:unknown,options:HookOption
  let metadata=createIdentity({agentType,...identity,event:isStart(name)?'session-start':isPrompt(name)?'turn-start':normalizedName(name)==='sessionend'?'session-end':isEnd(name)?'turn-end':'trace-available',
   nativeTurnId:preparedCopilot?.nativeTurnId??nativeTurnId,turnKey:preparedCopilot?.turnKey??submissionKey,createdAt:isoTime(rawInput.chat_time ?? rawInput.timestamp ?? object(rawInput.message).chat_time) ?? receipt.createdAt});
 
+ let sourceStat:Stats|undefined, sourceError:string|undefined;
+ const nativePath=agentType==='cursor-cli'?textField(object(input),'transcript_path','transcriptPath')??env.CURSOR_TRANSCRIPT_PATH:undefined;
+ let cursorPath=nativePath?.startsWith('~/')?join(env.HOME??homedir(),nativePath.slice(2)):nativePath;
+ if(agentType==='cursor-cli'&&!cursorPath) {
+   try{cursorPath=cursorTranscript(env.HOME??homedir(),identity.cwd,identity.nativeSessionId);}
+   catch(error){sourceError=error instanceof Error?error.message:String(error);}
+ }
+ const childNativePath=agentType==='cursor-cli'?textField(object(input),'agent_transcript_path'):undefined;
+ const childFile=childNativePath?.startsWith('~/')?join(env.HOME??homedir(),childNativePath.slice(2)):childNativePath;
+ const boundaryPath=normalizedName(name)==='subagentstart'?childFile:cursorPath;
+ if(boundaryPath&&(isPrompt(name)||normalizedName(name)==='subagentstart')) {
+   try{sourceStat=statSync(boundaryPath);}catch(error){if(object(error).code!=='ENOENT')sourceError=error instanceof Error?error.message:String(error);}
+ }
+ const event=preparedCopilot??await normalizeCapturedHook(agentType,receipt,options);
+ throwIfExpired(options.deadlineAt);
+ event.deadlineAt=options.deadlineAt;
+ if(submissionKey&&!event.nativeTurnId&&!preparedCopilot)event.turnKey=submissionKey;
+ const userInput=hookUserInput(event,name);
+ if(userInput)event.userInput=userInput;
+ if(agentType==='cursor-cli') {
+   event.raw={...object(event.raw),hook_event_name:name,transcript_path:cursorPath};
+   if(boundaryPath&&(isPrompt(name)||normalizedName(name)==='subagentstart')) {
+     if(sourceStat)object(event.raw).cursor_source_stat={dev:sourceStat.dev,ino:sourceStat.ino,size:sourceStat.size};
+     try { if(sourceError)throw new Error(sourceError); object(event.raw).cursor_source=await cursorSource(boundaryPath,sourceStat); }
+     catch(error){object(event.raw).cursor_source_error=error instanceof Error?error.message:String(error);}
+   }
+   if(sourceError)object(event.raw).cursor_source_error=sourceError;
+ }
+ const acknowledge=options.request?undefined:await stageCapture(event);
+ const childId=textField(rawInput,'agent_id','agentId');
+ let child:AgentEvent|undefined;
+ if(childFile&&childId&&!['codex-cli','claude-code'].includes(agentType)){
+  const kind=normalizedName(name);
+  if(agentType==='cursor-cli'&&['subagentstart','subagentstop'].includes(kind))
+   child={...event,nativeSessionId:childId,parentNativeSessionId:event.nativeSessionId,nativeTurnId:childId,
+    event:kind==='subagentstart'?'turn-start':'session-end',records:[],
+    raw:{...object(event.raw),transcript_path:childFile,parent_generation_id:event.nativeTurnId}};
+  else if(agentType!=='cursor-cli'){
+   child={...event,event:kind==='subagentstop'?'session-end':'trace-available',nativeSessionId:childId,parentNativeSessionId:event.nativeSessionId,
+    nativeTurnId:undefined,turnKey:undefined,records:await readTranscript(childFile,agentType+':'+childId)};
+   attributeTranscriptTurns(child.records!,child);
+  }
+ }
+ const childAck=child&&!options.request?await stageCapture(child):undefined;
  if(createRequest) {
   try{
    if(agentType==='antigravity-cli'&&name==='PreInvocation') {
@@ -309,19 +386,6 @@ async function processHookWork(agentType:string,input:unknown,options:HookOption
   }catch{/* Optional creation identity failure never changes observational capture. */}
  }
  throwIfExpired(options.deadlineAt);
- let sourceStat:Stats|undefined, sourceError:string|undefined;
- const nativePath=agentType==='cursor-cli'?textField(object(input),'transcript_path','transcriptPath')??env.CURSOR_TRANSCRIPT_PATH:undefined;
- let cursorPath=nativePath?.startsWith('~/')?join(env.HOME??homedir(),nativePath.slice(2)):nativePath;
- if(agentType==='cursor-cli'&&!cursorPath) {
-   try{cursorPath=cursorTranscript(env.HOME??homedir(),identity.cwd,identity.nativeSessionId);}
-   catch(error){sourceError=error instanceof Error?error.message:String(error);}
- }
- const childNativePath=agentType==='cursor-cli'?textField(object(input),'agent_transcript_path'):undefined;
- const childFile=childNativePath?.startsWith('~/')?join(env.HOME??homedir(),childNativePath.slice(2)):childNativePath;
- const boundaryPath=normalizedName(name)==='subagentstart'?childFile:cursorPath;
- if(boundaryPath&&(isPrompt(name)||normalizedName(name)==='subagentstart')) {
-   try{sourceStat=statSync(boundaryPath);}catch(error){if(object(error).code!=='ENOENT')sourceError=error instanceof Error?error.message:String(error);}
- }
  const activation=options.request ? options.request.activation : (await import('./client.ts')).isMemoryActive;
  throwIfExpired(options.deadlineAt);
  if(activation&&!await activation(agentType,identity.cwd,identity.nativeSessionId)) {
@@ -330,41 +394,21 @@ async function processHookWork(agentType:string,input:unknown,options:HookOption
   if(output!==''&&options.emit)options.emit(output);
   return output;
  }
- const event=preparedCopilot??await normalizeCapturedHook(agentType,receipt,options);
- throwIfExpired(options.deadlineAt);
- event.deadlineAt=options.deadlineAt;
- if(submissionKey&&!event.nativeTurnId&&!event.turnKey)event.turnKey=submissionKey;
- const userInput=hookUserInput(event,name);
- if(userInput)event.userInput=userInput;
- if(agentType==='cursor-cli') {
-   event.raw={...object(event.raw),hook_event_name:name,transcript_path:cursorPath};
-   if(boundaryPath&&(isPrompt(name)||normalizedName(name)==='subagentstart')) {
-     if(sourceStat)object(event.raw).cursor_source_stat={dev:sourceStat.dev,ino:sourceStat.ino,size:sourceStat.size};
-     try { if(sourceError)throw new Error(sourceError); object(event.raw).cursor_source=await cursorSource(boundaryPath,sourceStat); }
-     catch(error){object(event.raw).cursor_source_error=error instanceof Error?error.message:String(error);}
-   }
-   if(sourceError)object(event.raw).cursor_source_error=sourceError;
- }
  const request=options.request ?? (async(event:AgentEvent)=>{
    const {serviceRequest}=await import('./client.ts');
    return serviceRequest<EventResult>('/api/events',event);
  });
- const cursorChild=textField(object(input),'agent_id','agentId');
- if(agentType==='cursor-cli'&&cursorChild&&childFile&&['subagentstart','subagentstop'].includes(normalizedName(name))) {
-   if(!activation||await activation(agentType,event.cwd,cursorChild,event.nativeSessionId))
-     await request({...event,nativeSessionId:cursorChild,parentNativeSessionId:event.nativeSessionId,nativeTurnId:cursorChild,
-       event:normalizedName(name)==='subagentstart'?'turn-start':'session-end',records:[],
-       raw:{...object(event.raw),transcript_path:childFile,parent_generation_id:event.nativeTurnId}});
- }
+ const sendChild=async()=>{
+  if(child&&(!activation||await activation(agentType,event.cwd,child.nativeSessionId,event.nativeSessionId))){
+   const saved=await request(child);
+   if(saved.captured)await childAck?.();
+  }
+ };
+ if(agentType==='cursor-cli')await sendChild();
  const result=await request(event);
+ if(result.captured)await acknowledge?.();
  throwIfExpired(options.deadlineAt);
- // Subagent transcripts belong to a different session even when the envelope carries the parent ID.
- const raw=object(input);const childPath=textField(raw,'agent_transcript_path');const childId=textField(raw,'agent_id','agentId');
- if(agentType!=='cursor-cli'&&agentType!=='codex-cli'&&agentType!=='claude-code'&&childPath&&childId&&(!activation||await activation(agentType,event.cwd,childId,event.nativeSessionId))){
-  const child:AgentEvent={...event,event:normalizedName(eventName(raw,options.event))==='subagentstop'?'session-end':'trace-available',nativeSessionId:childId,parentNativeSessionId:event.nativeSessionId,nativeTurnId:undefined,turnKey:undefined,records:await readTranscript(childPath,`${agentType}:${childId}`)};
-  attributeTranscriptTurns(child.records!,child);
-  await request(child);
- }
+ if(agentType!=='cursor-cli')await sendChild();
  throwIfExpired(options.deadlineAt);
  const enabled=!!(result.sessionId||result.conversationId||result.overview);
  const notice=enabled&&event.event==='turn-start'&&userInput.trim()?retrievalNotice(result.retrieval?.status):'';

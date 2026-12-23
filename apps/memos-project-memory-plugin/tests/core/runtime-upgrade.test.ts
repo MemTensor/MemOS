@@ -12,7 +12,7 @@ import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { DatabaseSync } from 'node:sqlite';
 import { Configuration } from '../../src/config/config.ts';
-import { Store, configureAgent } from '../helpers/configured-service.ts';
+import { Store, configureAgent, reply } from '../helpers/configured-service.ts';
 
 const exec = promisify(execFile), repository = fileURLToPath(new URL('../../', import.meta.url));
 const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
@@ -48,8 +48,13 @@ test('real managed upgrades drain upload receipts, restore Viewer on the same po
     });
     cloud.listen(0, '127.0.0.1'); await once(cloud, 'listening');
     const address = cloud.address(); assert.ok(address && typeof address !== 'string');
+    let closeBrowser: (() => Promise<void>) | undefined;
+    let stopResident: (() => void) | undefined;
     t.after(async () => {
         releaseUpload?.();
+        // Chrome writes into the fixture until it exits. Close clients before removing their files.
+        stopResident?.();
+        await closeBrowser?.();
         if (existsSync(join(data, 'service.json'))) {
             try { process.kill(endpoint().pid, 'SIGTERM'); } catch { }
             await until(() => !existsSync(join(data, 'service.json')), 'fixture backend did not exit');
@@ -73,7 +78,7 @@ test('real managed upgrades drain upload receipts, restore Viewer on the same po
     await build();
     const a = await manage('ensure');
     const browser = process.env.VIEWER_TEST_CHROME ? await viewerBrowser(process.env.VIEWER_TEST_CHROME, root, a.url) : undefined;
-    if (browser) t.after(() => browser.close());
+    if (browser) closeBrowser = () => browser.close();
     if (browser) await until(() => browser.evaluate("document.querySelector('#connection')?.textContent === '连接已配置'"), 'Viewer did not load in Chrome');
     const pageIdentity = await browser?.evaluate('performance.timeOrigin');
     assert.equal(endpoint().pid, a.pid);
@@ -86,7 +91,7 @@ test('real managed upgrades drain upload receipts, restore Viewer on the same po
         const event = { agentType: 'qwen-code', nativeSessionId: 'upgrade-fixture', cwd: projectRoot, turnKey: id };
         const timestamp = new Date().toISOString();
         await post({ ...event, event: 'turn-start', records: [{ sourceId: id, raw: { role: 'user', content: id, timestamp } }] });
-        await post({ ...event, event: 'turn-end' });
+        await post({ ...event, event: 'turn-end', records: reply(id,timestamp) });
         return timestamp;
     };
     const firstTime = await record('before-upgrade');
@@ -105,7 +110,7 @@ import {ensureService} from ${JSON.stringify(new URL('file://' + join(root, 'dis
 import {createInterface} from 'node:readline';
 for await (const line of createInterface({input:process.stdin})) { try { console.log(await ensureService()); } catch(e) { console.log('ERROR:'+e.message); } }
 `], { env, stdio: ['pipe', 'pipe', 'pipe'] });
-    t.after(() => { resident.kill(); });
+    stopResident = () => { resident.kill(); };
     const ask = async () => { const result = once(resident.stdout, 'data'); resident.stdin.write('connect\n'); return String((await result)[0]).trim(); };
     assert.equal(await ask(), a.url);
     await writeFile(join(root, 'viewer/upgrade-marker.txt'), 'version-b');

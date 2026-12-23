@@ -1,27 +1,27 @@
 import type { ErrorDetail } from '../cloud/errors.ts';
 import { PayloadTooLarge, maxBodyBytes, serviceRequest } from '../adapters/_shared/client.ts';
 import { contextFailure, projectContext, searchCurrentTurn } from './context.ts';
-import { readAddArgs, readCorrectArgs } from './add-input.ts';
+import { type AddOptions, readAddArgs, readCorrectArgs } from './add-input.ts';
 import { runPersonal, hasHostIdentity, outputOptions, help, readSearchArgs } from './personal.ts';
 import type { PersonalResult } from '../cloud/personal.ts';
 import type { AddResult, BindResult, UnbindResult, SpacesResult, SearchResult } from '../server/service.ts';
 export interface CreateResult {
     ok: boolean;
     status: 'CREATED' | 'INVALID_INPUT' | 'CONTEXT_MISSING' | 'UNAVAILABLE' | 'CREATE_UNCERTAIN' | 'BINDING_FAILED';
-    data: { spaceId: string; spaceName: string; agentType: string; root: string; projectId: string; scopeId: string; uploadStartsNextTurn: true; overview: string | null } | null;
+    data: { spaceId: string; spaceName: string; agentType: string; root: string; projectId: string; scopeId: string; uploadStartsNextTurn: boolean; overview: string | null } | null;
     error: { message: string; spaceId?: string } | null;
 }
 export type CliResult = (AddResult | SearchResult | CreateResult | BindResult | UnbindResult | SpacesResult | PersonalResult)
     & { error: ErrorDetail | null };
 export type Request = <T>(path: string, body: unknown, headers?: Record<string, string>) => Promise<T>;
-export async function run(args: string[], request: Request = (path, body, headers) => serviceRequest(path, body, undefined, headers), env: NodeJS.ProcessEnv = process.env): Promise<CliResult> {
-    try { return await dispatch(args, request, env); }
+export async function run(args: string[], request: Request = (path, body, headers) => serviceRequest(path, body, undefined, headers), env: NodeJS.ProcessEnv = process.env, addOptions: AddOptions = {}): Promise<CliResult> {
+    try { return await dispatch(args, request, env, addOptions); }
     catch (error) {
         if (!(error instanceof PayloadTooLarge)) throw error;
         return {ok:false,status:error.code,data:null,error:{message:error.message,code:error.code}};
     }
 }
-async function dispatch(args: string[], request: Request, env: NodeJS.ProcessEnv): Promise<CliResult> {
+async function dispatch(args: string[], request: Request, env: NodeJS.ProcessEnv, addOptions: AddOptions): Promise<CliResult> {
     try { args = outputOptions(args).args; }
     catch (error) { return { ok: false, status: 'INVALID_INPUT', data: null, error: { message: error instanceof Error ? error.message : 'Invalid output format' } }; }
     if (!args.length || args.includes('--help') || args.includes('-h')) return { ok: true, status: 'HELP', data: { text: help(args) }, error: null };
@@ -34,9 +34,9 @@ async function dispatch(args: string[], request: Request, env: NodeJS.ProcessEnv
             case 'create': return create(options, request, env);
         }
     }
-    if ((args[0] === 'add' || args[0] === 'correct') && hasHostIdentity(env)) return add(args.slice(1), request, env, args[0]);
+    if ((args[0] === 'add' || args[0] === 'correct') && hasHostIdentity(env)) return add(args.slice(1), request, env, args[0], addOptions);
     if (args[0] === 'search' && hasHostIdentity(env)) return search(args.slice(1), request, env);
-    return runPersonal(args, request, env);
+    return runPersonal(args, request, env, addOptions);
 }
 
 async function listSpaces(args: string[], request: Request, env: NodeJS.ProcessEnv): Promise<PersonalResult> {
@@ -68,11 +68,11 @@ async function search(args: string[], request: Request, env: NodeJS.ProcessEnv):
     } catch (error) { if (error instanceof PayloadTooLarge) throw error; return fail('UNAVAILABLE', 'Memory retrieval is unavailable'); }
 }
 
-async function add(args: string[], request: Request, env: NodeJS.ProcessEnv, command: 'add' | 'correct'): Promise<AddResult> {
+async function add(args: string[], request: Request, env: NodeJS.ProcessEnv, command: 'add' | 'correct', addOptions: AddOptions): Promise<AddResult> {
     const fail = (status: AddResult['status'], message: string): AddResult => ({ ok: false, status, data: null, error: { message } });
     let material: Awaited<ReturnType<typeof readAddArgs>>;
     try {
-        material = await (command === 'correct' ? readCorrectArgs : readAddArgs)(args);
+        material = command === 'correct' ? await readCorrectArgs(args) : await readAddArgs(args, addOptions);
     } catch (error) {
         if (error instanceof PayloadTooLarge) throw error;
         return fail('INVALID_INPUT', error instanceof Error ? error.message : 'Invalid memory input');

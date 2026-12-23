@@ -1,6 +1,6 @@
 import { routingEnvironmentKeys } from '../adapters/_shared/host-session.ts';
 import { PayloadTooLarge, maxBodyBytes } from '../adapters/_shared/client.ts';
-import { readAddArgs, readCorrectArgs } from './add-input.ts';
+import { type AddOptions, addUsage, readAddArgs, readCorrectArgs } from './add-input.ts';
 import { contextFailure, projectContext } from './context.ts';
 import type { Request } from './run.ts';
 import type { PersonalResult } from '../cloud/personal.ts';
@@ -10,7 +10,7 @@ const option = (key: string, type?: Option['type']): Option => ({ key, type });
 const aliases: Record<string, string> = { get: 'list', origin: 'show', message: 'messages' };
 const usages: Record<string, string> = {
     search: 'memos search <query> [--conversation-id <ID>] [--limit <count>]',
-    add: 'memos add <content> | memos add --input <JSON file or -> [--conversation-id <ID>]',
+    add: addUsage + ' [--space-id <bound Space ID> (project) | --conversation-id <ID> (personal)]',
     list: 'memos list [--topic-id <Topic ID> --type decision|experience|timeline] [--page <page>] [--size <page size>]',
     show: 'memos show <Memory ID> [--detail brief|detail]',
     messages: 'memos messages --conversation-id <ID> [--limit <count>] [--result-ref <sha256:hash>]',
@@ -133,7 +133,7 @@ async function stdinText(): Promise<string> {
     return new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(buffers));
 }
 
-export async function runPersonal(args: string[], request: Request, env: NodeJS.ProcessEnv): Promise<PersonalResult> {
+export async function runPersonal(args: string[], request: Request, env: NodeJS.ProcessEnv, addOptions: AddOptions = {}): Promise<PersonalResult> {
     const fail = (message: string, status = 'INVALID_INPUT'): PersonalResult => ({ ok: false, status, data: null, error: { message } });
     const requestedCommand = commandName(args);
     const command = requestedCommand === 'correct' ? 'add' : requestedCommand;
@@ -162,7 +162,7 @@ export async function runPersonal(args: string[], request: Request, env: NodeJS.
                 if (!value?.trim() || value.startsWith('--') || input.conversation_id !== undefined) throw new Error('Invalid --conversation-id argument');
                 input.conversation_id = value;
             }
-            const material = await (requestedCommand === 'correct' ? readCorrectArgs : readAddArgs)(materialArgs);
+            const material = requestedCommand === 'correct' ? await readCorrectArgs(materialArgs) : await readAddArgs(materialArgs, addOptions);
             if (material.spaceId !== undefined) throw new Error('Selecting a Space requires valid project host identity');
             if ('text' in material) input.messages = [{ role: 'user', content: material.text }];
             else {

@@ -179,3 +179,95 @@ test('an invalid later copy of a native turn cannot leave its stale valid copy i
   const selected=await f.history.selectTurns(f.scopeId,from,cutoff,1);
   assert.equal(selected.turns[0]!.turnKey,'older');
 });
+
+test('WorkBuddy filters before history splitting, completion, selection and materialization',async t=>{
+  const {home,history,store,scopeId}=await fixture(t,'workbuddy');
+  const dir=join(home,'.workbuddy/projects/test');
+  await mkdir(dir,{recursive:true});
+  const path=join(dir,'source.jsonl');
+  const compact={type:'message',role:'user',id:'s1',sessionId:'s',generation_id:'fake',content:'INTERNAL_SUMMARY',
+    providerData:{isCompactInternal:true},status:'failed',timestamp:stamp(11)};
+  const rows=[
+    {id:'s',sessionId:'s',cwd:'/project'},
+    {id:'q',type:'message',role:'user',sessionId:'s',content:'question',timestamp:stamp(10)},
+    compact,
+    {id:'a',type:'message',role:'assistant',sessionId:'s',content:'answer',status:'completed',timestamp:stamp(12),
+      providerData:{conversationRequestId:'request'}},
+    {...compact,id:'s2',timestamp:stamp(13)},
+  ];
+  await writeFile(path,rows.map(row=>JSON.stringify(row)).join('\n')+'\n');
+  const selected=await history.selectTurns(scopeId,from,cutoff,3);
+  assert.deepEqual(selected.turns.map(x=>[x.turnKey,x.completedAt]),[['request',stamp(12)]]);
+  await history.materializeSelected(scopeId,selected.turns,cutoff);
+  const traces=store.rows('SELECT sourceId,raw,message FROM traces ORDER BY id');
+  assert.equal(traces[0]?.sourceId,store.sourceKey('workbuddy:s:request:message:q'));
+  assert.doesNotMatch(JSON.stringify(traces),/INTERNAL_SUMMARY/);
+  assert.deepEqual(traces.map(x=>JSON.parse(String(x.message))).map(m=>[m.content,m.chat_time]),
+    [['question',stamp(10)],['answer',stamp(12)]]);
+});
+
+test('Claude history cannot take an internal snapshot or summary as a prompt, stop or failure',async t=>{
+  const {home,history,store,scopeId}=await fixture(t,'claude-code');
+  const dir=join(home,'.claude/projects/project');
+  await mkdir(dir,{recursive:true});
+  const summary={type:'user',isCompactSummary:true,promptId:'internal',message:{role:'user',content:'summary',stop_reason:'end_turn'}};
+  const rows=[
+    {type:'user',promptId:'p',message:{role:'user',content:'question'}},
+    {type:'api-request-blob',message:{role:'user',content:'snapshot'}},
+    summary,
+    {type:'assistant',message:{role:'assistant',content:'answer',stop_reason:'end_turn'}},
+    {...summary,status:'failed'},
+  ];
+  await writeFile(join(dir,'s.jsonl'),rows.map((r,i)=>JSON.stringify({...r,uuid:String(i),cwd:'/project',sessionId:'s',timestamp:stamp(i+1)})).join('\n')+'\n');
+  const selected=await history.selectTurns(scopeId,from,cutoff,5);
+  assert.deepEqual(selected.turns.map(t=>[t.turnKey,t.completedAt]),[['p',stamp(4)]]);
+  await history.materializeSelected(scopeId,selected.turns,cutoff);
+  const messages=store.rows('SELECT message FROM traces ORDER BY id').map(r=>JSON.parse(String(r.message)));
+  assert.deepEqual(messages.map(m=>[m.content,m.chat_time]),[['question',stamp(1)],['answer',stamp(4)]]);
+});
+
+for(const requestId of [undefined,'first-request'])test('WorkBuddy keeps completed history stable when compaction is appended, request ID '+requestId,async t=>{
+  const {home,history,store,scopeId}=await fixture(t,'workbuddy');
+  const dir=join(home,'.workbuddy/projects/test');
+  await mkdir(dir,{recursive:true});
+  const path=join(dir,'s.jsonl');
+  const rows=[
+    {id:'u1',role:'user',content:'question',timestamp:stamp(9)},
+    {id:'a1',role:'assistant',content:'answer',timestamp:stamp(10),status:'completed',providerData:{conversationRequestId:requestId}},
+    {id:'compact',role:'user',content:'internal',timestamp:stamp(12),providerData:{isCompactInternal:true,compactType:'pre-message-auto'}},
+  ];
+  const save=(count:number)=>writeFile(path,rows.slice(0,count).map(row=>JSON.stringify({sessionId:'s',cwd:'/project',type:'message',...row})).join('\n')+'\n');
+  await save(2);
+  const selected=await history.selectTurns(scopeId,from,stamp(11),5);
+  assert.equal(selected.turns.length,1);
+  const identities=(turns:typeof selected.turns)=>turns.map(x=>[x.turnKey,x.digest,x.completedAt]);
+  await save(3);
+  for(const until of [stamp(11),stamp(13)]){
+    const again=await history.selectTurns(scopeId,from,until,5);
+    assert.deepEqual(identities(again.turns),identities(selected.turns));
+  }
+  const result=await history.materializeSelected(scopeId,selected.turns,stamp(11));
+  assert.equal(result.skipped,0);
+  await history.materializeSelected(scopeId,selected.turns,stamp(11));
+  assert.deepEqual(store.rows('SELECT message FROM traces ORDER BY id').map(r=>JSON.parse(String(r.message)).content),['question','answer']);
+});
+
+test('WorkBuddy ignores a late compact marker but defers a request with conflicting IDs across compaction',async t=>{
+  const {home,history,scopeId}=await fixture(t,'workbuddy');
+  const dir=join(home,'.workbuddy/projects/test');
+  await mkdir(dir,{recursive:true});
+  const path=join(dir,'s.jsonl');
+  const user={role:'user',id:'u',content:'question',timestamp:stamp(1)};
+  const first={role:'assistant',id:'a',content:'response',timestamp:stamp(2),generation_id:'one'};
+  const last={role:'assistant',id:'b',content:'answer',timestamp:stamp(4),generation_id:'two',status:'completed'};
+  const compact={role:'user',id:'s',content:'internal',timestamp:stamp(5),providerData:{isCompactInternal:true}};
+  const select=async(rows:object[],until=stamp(6))=>{
+    await writeFile(path,rows.map(row=>JSON.stringify({sessionId:'s',cwd:'/project',type:'message',...row})).join('\n')+'\n');
+    return (await history.selectTurns(scopeId,from,until,5)).turns.map(t=>[t.turnKey,t.digest]);
+  };
+  const initial=await select([user,first,last]);
+  assert.equal(initial.length,1);
+  assert.deepEqual(await select([user,first,last,compact]),initial);
+  assert.deepEqual(await select([user,first,compact,last],stamp(4)),initial);
+  assert.deepEqual(await select([user,first,{...compact,timestamp:stamp(3)},last]),[]);
+});

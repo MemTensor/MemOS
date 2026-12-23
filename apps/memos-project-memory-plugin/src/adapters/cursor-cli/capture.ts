@@ -33,13 +33,13 @@ export class CursorCapture {
     this.running = next.catch(() => {});
     return next;
   }
-  context(event: AgentEvent): Promise<{ sessionId: string; conversationId: string | null } | undefined> {
+  context(event: AgentEvent, live = true): Promise<{ sessionId: string; conversationId: string | null } | undefined> {
     return this.serial(async () => {
       if (this.closed) return;
       const known = this.store.row("SELECT id FROM sessions WHERE agentType='cursor-cli' AND nativeSessionId=?", event.nativeSessionId);
       const parent = event.parentNativeSessionId && this.store.row("SELECT id FROM sessions WHERE agentType='cursor-cli' AND nativeSessionId=?", event.parentNativeSessionId);
-      const scope = known ? this.store.memory.forSession(this.store.session(String(known.id))!)
-        : parent ? this.store.memory.forSession(this.store.session(String(parent.id))!) : this.store.memory.resolve('cursor-cli', event.cwd);
+      const scope = known ? this.store.memory.localSession(this.store.session(String(known.id))!)
+        : parent ? this.store.memory.localSession(this.store.session(String(parent.id))!) : this.store.memory.local('cursor-cli', event.cwd);
       if (!scope) return;
       const key = event.nativeTurnId ?? event.turnKey;
       if (!known && event.event !== 'turn-start') return;
@@ -48,10 +48,10 @@ export class CursorCapture {
         if (!key) throw new Error('Cursor 用户轮缺少可靠标识');
         const source = this.source(raw.cursor_source);
         if (source && this.claimed(session.id, key, source.offset)) throw new Error('Cursor 来源区间已归属另一轮次，无法重复关联');
-        const turn = this.store.startTurn(session.id, key);
+        const turn = this.store.startTurn(session.id, key, live);
         if (!this.store.row('SELECT completedAt FROM turns WHERE id=?', String(turn.id))?.completedAt) {
           const submittedAt = this.store.memory.recordTime(raw);
-          if (submittedAt && this.store.memory.allows(scope.id, submittedAt)) {
+          if (submittedAt && this.store.memory.accepts(scope.id, submittedAt)) {
             const receipt: Receipt = { sessionId: session.id, conversationId: String(turn.id), nativeSessionId: event.nativeSessionId,
               nativeTurnId: key, scopeId: scope.id, enabledAt: scope.enabledAt!, submittedAt,
               path: textField(raw, 'transcript_path', 'transcriptPath'), source,
@@ -71,8 +71,8 @@ export class CursorCapture {
         const receipt = pending ? JSON.parse(String(pending.event)) as Receipt : undefined;
         // Record timestamps alone cannot reauthorize a generation from a closed
         // binding window: validate its original admission before any live write.
-        const admitted = receipt && receipt.scopeId === scope.id && receipt.enabledAt === scope.enabledAt
-          && this.store.memory.allows(scope.id, receipt.submittedAt);
+        const admitted = receipt && receipt.scopeId === scope.id
+          && this.store.memory.accepts(scope.id, receipt.submittedAt);
         const records = (event.records ?? []).flatMap(record => {
           if (!admitted) return [];
           const normalized = normalizeTaskTrace('cursor-cli', record);
@@ -325,9 +325,10 @@ export class CursorCapture {
   private async collect() {
     for (const row of this.store.rows('SELECT id,event,error FROM cursor_receipts ORDER BY rowid')) {
       if (this.closed) return;
+      if (!this.store.memory.configured('cursor-cli')) return;
       const receipt = JSON.parse(String(row.event)) as Receipt;
-      const session = this.store.session(receipt.sessionId), scope = session && this.store.memory.forSession(session);
-      if (!session || !scope || scope.id !== receipt.scopeId || scope.enabledAt !== receipt.enabledAt || !this.store.memory.allows(scope.id, receipt.submittedAt)) {
+      const session = this.store.session(receipt.sessionId), scope = session && this.store.memory.localSession(session);
+      if (!session || !scope || scope.id !== receipt.scopeId || !this.store.memory.accepts(scope.id, receipt.submittedAt)) {
         this.store.db.prepare('DELETE FROM cursor_receipts WHERE id=?').run(String(row.id)); continue;
       }
 
@@ -339,7 +340,7 @@ export class CursorCapture {
         if (receipt.path) {
           const file = await this.readTranscript(receipt.path, receipt);
           if (this.closed) return;
-          if (this.store.memory.forSession(session)?.enabledAt !== receipt.enabledAt) continue;
+          if (!this.store.memory.localSession(session)) continue;
           issue = this.collectTranscript(String(row.id), receipt, session, file, row.error);
         } else {
           issue = waiting(String(row.error ?? 'Cursor 尚未定位本轮原生文件'));
