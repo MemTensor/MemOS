@@ -132,6 +132,7 @@ class Worker:
                         min(120.0, self.lease.total_seconds() / 5),
                     )
                     job.organize_result, job.topic_ids = pending.organize_result, pending.topic_ids
+                    job.drafts = pending.drafts
                 elif job.stage == AddStage.EXTRACT:
                     # Model retries retain in-memory partial progress. A deadline or lost
                     # heartbeat leaves only the last fenced window in storage.
