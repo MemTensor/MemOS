@@ -52,6 +52,7 @@ from memos.project_dbs.item import (
     Timeline,
     TopicCreate,
     TopicUpdate,
+    normalize_experience_fields,
 )
 from memos.project_dbs.postgres_rows import TOPIC_FIELDS, entries_from_rows
 from memos.project_dbs.postgres_writer import tuple_cursor
@@ -450,7 +451,8 @@ def _evidence(raw: dict) -> ExperienceSource:
 
 def experience_card(item: dict) -> ExperienceCard:
     """Normalize an Add card identically before embedding and writing it."""
-    card = dict(item.get("card") or {})
+    # Resolve legacy names before filling missing text fields with empty strings.
+    card = normalize_experience_fields(item.get("card") or {})
     card.update({key: str(card.get(key) or "") for key in _CARD_TEXT})
     card["anchors"] = [str(anchor) for anchor in card.get("anchors") or []]
     return ExperienceCard.model_validate(card)
