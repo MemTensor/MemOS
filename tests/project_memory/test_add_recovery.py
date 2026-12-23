@@ -1,5 +1,7 @@
 """Real queue gates, failed predecessor decisions and guarded operator replay."""
 
+import time
+
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from types import SimpleNamespace
@@ -9,6 +11,7 @@ import pytest
 from memos.project_dbs.item import AddStage
 from memos.project_memory.add_queue import Worker
 from memos.project_memory.add_runtime import EpisodeAddRuntime
+from memos.project_memory.add_view import RelationalProjectView
 from tests.project_memory import test_add_runtime as pipeline
 
 
@@ -185,3 +188,32 @@ def test_clear_blocks_legacy_failure_with_fast_acceptance_clock(store, project_d
         cur.execute("UPDATE spaces SET clear_time=clock_timestamp() WHERE id='test'")
     assert not recovery.replay("test", eid, version)
     assert recovery.inspect("test", eid)["version"] is None
+
+
+def test_topic_clear_covers_legacy_job_failing_while_clear_waits(store, project_db):
+    runtime = pipeline._runtime(store, project_db, pipeline._staging_hub())
+    ahead = store.read_space("test")["commit_clock"] + timedelta(minutes=1)
+    runtime.acceptance.clock = lambda: ahead
+    eid = _submit(runtime, "eight")
+    view = RelationalProjectView(store)
+    with ThreadPoolExecutor(1) as pool:
+        with store.transaction() as cur:
+            # An in-flight acceptance holds this Space lock until commit.
+            cur.execute("SELECT id FROM spaces WHERE id='test' FOR SHARE")
+            clear = pool.submit(view.clear_space_topics, "test")
+            deadline = time.monotonic() + 5
+            while True:
+                cur.execute(
+                    "SELECT 1 FROM pg_locks WHERE NOT granted "
+                    "AND pg_backend_pid() = ANY(pg_blocking_pids(pid))"
+                )
+                if cur.fetchone():
+                    break
+                assert time.monotonic() < deadline, "clear did not wait for the Space"
+                time.sleep(0.01)
+            for _ in range(3):
+                job = project_db.claim_job(AddStage.SEGMENT, LEASE)
+                project_db.fail_job(job, {"type": "ModelError"})
+            assert runtime.recovery.inspect("test", eid)["version"]
+        clear.result(timeout=5)
+    assert runtime.recovery.inspect("test", eid)["version"] is None
