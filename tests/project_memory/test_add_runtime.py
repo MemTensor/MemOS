@@ -130,7 +130,10 @@ def _staging_hub(*, cluster=True, formation_error=False):
         if scope == "dec.status":
             return status_reply(inputs)
         if scope == "episode.metadata":
-            return {"summary": "Connection pool", "description": "Connection pool sizing"}
+            return {
+                "summary": "Connection pool",
+                "description": "当前做法：Use a shared pool.\n\n当前进展：Connection pool sizing",
+            }
         raise AssertionError(f"Unexpected model operation {scope}")
 
     hub.write.side_effect = write
@@ -830,7 +833,10 @@ def test_formation_reuses_topic_and_preserves_conflicting_decision(store, projec
                 ],
             }
         if scope == "episode.metadata":
-            return {"summary": "Connection pool", "description": "Connection pool sizing"}
+            return {
+                "summary": "Connection pool",
+                "description": "当前做法：Use a shared pool.\n\n当前进展：Connection pool sizing",
+            }
         if scope == "dec.status":
             if inputs["new_decisions"][0]["content"] != conflict:
                 return status_reply(inputs)
@@ -918,7 +924,10 @@ def test_stage3_only_assigns_and_stage4_updates_the_overview(store, project_db):
                 ]
             }
         if scope == "episode.metadata":
-            return {"summary": "Updated pool", "description": "Updated sizing"}
+            return {
+                "summary": "Updated pool",
+                "description": "当前做法：Use a shared pool.\n\n当前进展：Updated sizing",
+            }
         return base(scope, prompt, inputs)
 
     hub.write.side_effect = write
@@ -1359,7 +1368,10 @@ def test_two_spaces_eighty_messages_publish_five_topics(
         if scope == "episode.assign":
             return {"attachments": []}
         if scope == "episode.metadata":
-            return {"summary": "验收规则", "description": "已确定本批验收规则。"}
+            return {
+                "summary": "验收规则",
+                "description": "当前做法：按批验收。\n\n当前进展：已确定本批验收规则。",
+            }
         raise AssertionError(scope)
 
     hub.judge.side_effect = judge
