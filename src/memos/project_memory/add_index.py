@@ -17,6 +17,7 @@ from memos.project_dbs.postgres_writer import experience_content
 
 from .add_entry_fields import experience_retired
 from .add_layout import child_key, experience_card, vector_values
+from .decision_evidence import decision_text
 from .entry_budget import remaining
 from .entry_checkpoint import digest
 from .index import fuse_rankings
@@ -85,10 +86,14 @@ def summary_vector(embedder: Callable | None, summary: str | None, dimension: in
 
 
 def topic_item_content(kind: str, item: dict) -> str:
-    """Match the stored full-text search input when preparing entry embeddings."""
+    """Derive the stored content used by the vector repair write guard."""
     if kind != "experience":
         return item.get("content") or ""
     return experience_content(experience_card(item))
+
+
+def embedding_text(kind: str, item: dict) -> str:
+    return decision_text(item) if kind == "decision" else topic_item_content(kind, item)
 
 
 def ranked_topics(
@@ -223,11 +228,11 @@ def index_changeset(
             if key in batch.get("joins", {}) or key in batch.get("joined_replays", {}):
                 continue
             if key not in batch["snapshot"] and not row.get("embedding"):
-                texts.append(row["content"])
+                texts.append(decision_text(row))
                 destinations.append((row, "embedding"))
         for row in batch.get("retained", {}).values():
             if not row.get("embedding"):
-                texts.append(row["content"])
+                texts.append(decision_text(row))
                 destinations.append((row, "embedding"))
     for edit in out["topics"]:
         topic = edit["topic"]
@@ -273,7 +278,7 @@ def index_changeset(
             if kind == "decision" and batch and not refresh:
                 continue
             for item in topic.get(field) or []:
-                text = topic_item_content(kind, item)
+                text = embedding_text(kind, item)
                 retired = item.get("archived") or (
                     kind == "experience" and experience_retired(item)
                 )
@@ -296,7 +301,7 @@ def index_changeset(
                 ]
                 for key, row in children:
                     if row.get("content"):
-                        texts.append(row["content"])
+                        texts.append(decision_text(row))
                         destinations.append((edit["item_embeddings"], key))
     if not texts:
         return out

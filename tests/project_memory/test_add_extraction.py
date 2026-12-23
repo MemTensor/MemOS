@@ -5,6 +5,7 @@ import pytest
 from memos.project_memory.add_evidence import collect_anchors
 from memos.project_memory.add_extraction import extract_episode
 from memos.project_memory.judge import Answer, ModelError
+from tests.project_memory.helpers import review_reply
 
 
 class Writer:
@@ -35,6 +36,8 @@ class Writer:
     def write(self, scope, prompt, inputs):
         self.calls.append((scope, inputs))
         self.prompts.append(prompt)
+        if scope == "episode.review.experience":
+            return review_reply(inputs)
         index = self.served.get(scope, 0)
         self.served[scope] = index + 1
         return self._answer(scope, index)
@@ -993,7 +996,7 @@ class BarrierWriter(Writer):
         import time
 
         time.sleep(self.delays.get(scope, 0))
-        if self.barrier is not None:
+        if self.barrier is not None and scope != "episode.review.experience":
             self.barrier.wait(timeout=2)
         return super().write(scope, prompt, inputs)
 
@@ -1048,7 +1051,9 @@ def test_the_window_kinds_and_summary_run_concurrently():
         "episode.extract.decision",
         "episode.extract.experience",
         "episode.extract.timeline",
+        "episode.review.experience",
     }
+    assert writer.calls[-1][0] == "episode.review.experience"
     assert result["windows_done"] == 1
 
 
@@ -1474,12 +1479,13 @@ def _experience_rows():
     ]
 
 
-def test_candidate_experience_is_extracted_once_without_gate():
+def test_candidate_experience_is_extracted_and_reviewed_once_without_jev():
     hub = GateJudge(_experience_output(), lambda *_: {})
     result = extract_episode(hub, {"id": "e"}, _experience_rows(), entry_types=["experience"])
     assert [d["content"] for d in result["drafts"]] == ["导出超时先查连接池上限"]
     assert not result["drafts"][0]["card"]["validation_witnessed"]
     assert len(hub.inputs("episode.extract.experience")) == 1 and not hub.asked
+    assert len(hub.inputs("episode.review.experience")) == 1
 
 
 def test_timeline_prompt_separates_milestones_and_requires_reported_evidence():
@@ -1583,7 +1589,7 @@ def test_shortened_experience_quotes_restore_only_the_main_quote():
     )
 
 
-def test_extraction_keeps_long_source_without_chatter_or_review():
+def test_extraction_keeps_long_source_without_chatter():
     output = _experience_output()
     output["drafts"][0]["context"] = [{"message_id": "ask", "quote": "先查连接池"}]
     messages = _experience_rows()
@@ -1813,5 +1819,5 @@ def test_experience_budget_checkpoint_uses_actual_clipped_sources(length, budget
         entry_types={"experience"},
         checkpoint=states[-1],
     )
-    assert not resume.calls
+    assert [scope for scope, _ in resume.calls] == ["episode.review.experience"]
     assert restored["drafts"][0]["card"]["validation_witnessed"] is (length > 512)
