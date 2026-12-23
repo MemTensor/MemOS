@@ -401,6 +401,45 @@ def test_invalid_plan_or_invented_parameter_gets_corrective_feedback():
         assert result["topic_description"] == good["description"] and warning is None
 
 
+def test_first_pass_prioritizes_the_five_latest_events_over_a_long_old_description():
+    topic = dict(_topic(), topic_description="旧版排查记录。" * 100)
+    topic["timeline"] = [
+        {"content": event, "time": "2026-11-09", "message_seq": i}
+        for i, event in enumerate(
+            ["旧方案", "开始开发", "完成开发", "完成联调", "灰度通过", "发布受阻"]
+        )
+    ]
+    writer = Writer({"summary": "改进导出", "description": _status("生产发布受阻。")})
+    _meta(writer, topic, _episodes("发布受阻。"), LengthSettings(metadata_input=48))
+    (inputs,) = writer.inputs
+    assert inputs["evidence"]["timeline"] == [
+        "发布受阻",
+        "灰度通过",
+        "完成联调",
+        "完成开发",
+        "开始开发",
+    ]
+    assert inputs["episode_summaries"] == ["发布受阻。"]
+    assert 0 < count_units(inputs["previous_description"]) <= 24
+    (prompt,) = writer.prompts
+    assert "evidence.timeline" in prompt and "newest first" in prompt
+    assert "one idea per sentence" in prompt
+    assert "commas or semicolons" in prompt
+
+
+def test_correction_keeps_the_five_event_window_unless_compressing():
+    topic = dict(_topic(), timeline=[{"content": str(i)} for i in range(6)])
+    writer = Writer(
+        {"summary": "改进导出", "description": "缺少段落"},
+        {"summary": "改进导出", "description": _status("发布受阻。")},
+    )
+    _meta(writer, topic)
+    first, retry = writer.inputs
+    assert first["evidence"]["timeline"] == retry["evidence"]["timeline"] == list("01234")
+    assert "active plan" in retry["validation_error"]
+    assert "previous_output" not in retry
+
+
 def test_soft_limit_uses_characters_and_focuses_on_three_latest_events():
     topic = _topic()
     topic["timeline"] = [
@@ -424,6 +463,7 @@ def test_soft_limit_uses_characters_and_focuses_on_three_latest_events():
     assert len(first["evidence"]["timeline"]) == 5
     assert retry["evidence"]["timeline"] == ["发布受阻", "灰度通过", "完成联调"]
     assert retry["previous_output"] == initial
+    assert list(retry)[-1] == "briefing"
     feedback = retry["validation_error"]
     assert "801 characters" in feedback and "800" in feedback and "too long" in feedback
     assert "evidence.timeline" in feedback and "blockers" in feedback
@@ -528,3 +568,71 @@ def test_compression_cannot_remove_a_required_section_from_a_valid_first_answer(
     out, warning = _meta(writer, limits=LengthSettings())
     assert len(writer.inputs) == 2
     assert out["topic_description"] == status and warning is None
+
+
+def test_briefing_reminder_follows_long_inputs_with_or_without_route_scoring():
+    for pending in ([], [{"kind": "timeline", "draft_id": "draft", "content": "灰度完成"}]):
+        writer = Writer({"summary": "改进导出", "description": _status("灰度完成。")})
+        topic_metadata(writer, _topic(), _episodes(), pending=pending)
+        assert writer.prompts[0].endswith("[user]\n{inputs}")
+        (inputs,) = writer.inputs
+        assert list(inputs).index("evidence") < list(inputs).index("briefing")
+        reminder = inputs["briefing"]
+        assert "evidence.timeline" in reminder
+        assert "one outcome" in reminder
+
+
+def test_incoming_progress_precedes_historical_timeline_on_both_attempts():
+    topic = dict(
+        _topic(),
+        last_chat_time="2026-11-10",
+        topic_description="灰度仍在等待审批。" * 30,
+        timeline=[{"content": "审批未完成", "message_seq": i} for i in range(5)],
+    )
+    episodes = [
+        {"episode_summary": "审批通过。", "last_chat_time": "2026-11-11"},
+        {"episode_summary": "生产已上线。", "last_chat_time": "2026-11-12"},
+    ]
+    writer = Writer(
+        {"summary": "改进导出", "description": _status("甲" * 810)},
+        {"summary": "改进导出", "description": _status("生产已上线。")},
+    )
+    out, warning = _meta(writer, topic, episodes, LengthSettings(metadata_input=44))
+    assert warning is None and out["topic_description"] == _status("生产已上线。")
+    first, retry = writer.inputs
+    for inputs, size in [(first, 5), (retry, 3)]:
+        assert inputs["episode_summaries"] == ["审批通过。", "生产已上线。"]
+        assert inputs["evidence"]["timeline"] == ["审批未完成"] * size
+        assert "episode_summaries" in inputs["briefing"]
+    assert "historical reference" in writer.prompts[0]
+    assert "episode_summaries" in retry["validation_error"]
+
+
+def test_wordy_progress_gets_one_soft_retry_without_losing_the_active_plan():
+    plan = "\n\n后续计划：小齐周一跟进审批。"
+    brief = _status("灰度完成，生产待审批。")
+    for progress in [
+        "已完成联调。灰度已通过。生产等待审批。",
+        "已修改路由，已联调，已灰度，生产等待审批。",
+        "Updated routes, built, tested, and staged. Production awaits approval.",
+    ]:
+        original = _status(progress) + plan
+        initial = {"summary": "改进导出", "description": original}
+        for answer, expected in [
+            ({"summary": "改进导出", "description": brief + plan}, brief + plan),
+            ({"summary": "改进导出", "description": brief}, original),
+            (ModelError("offline"), original),
+        ]:
+            writer = Writer(initial, answer)
+            out, warning = _meta(writer, limits=LengthSettings())
+            first, retry = writer.inputs
+            assert first["episode_summaries"] == retry["episode_summaries"]
+            assert "one outcome" in retry["validation_error"]
+            assert out["topic_description"] == expected and warning is None
+
+
+def test_short_sentences_and_formatted_numbers_do_not_trigger_a_style_retry():
+    progress = "Export v1.2 handles 1,000,000,000 rows. Production is paused."
+    writer = Writer({"summary": "Improve exports", "description": _status(progress)})
+    _meta(writer, episodes=_episodes(progress), limits=LengthSettings())
+    assert len(writer.inputs) == 1
