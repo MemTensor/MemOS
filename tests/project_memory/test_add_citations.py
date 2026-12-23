@@ -46,6 +46,10 @@ class Writer:
 
     def write(self, scope, prompt, inputs):
         self.inputs.append(inputs)
+        if scope == "episode.review.experience":
+            from tests.project_memory.helpers import review_reply
+
+            return review_reply(inputs)
         return self.output
 
 

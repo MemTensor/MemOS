@@ -5,12 +5,15 @@ import pytest
 from memos.project_memory.add_evidence import collect_anchors
 from memos.project_memory.add_extraction import extract_episode
 from memos.project_memory.judge import Answer, ModelError
+from tests.project_memory.helpers import review_reply
 
 
 class Writer:
     """A fake hub answering each scope on its own: the summary call takes `episode_summary`,
     a kind call takes the drafts of that kind. `retries` answer later calls of any scope, in
     order, so a summary repair does not consume the drafts' answers."""
+
+    review = staticmethod(review_reply)
 
     def __init__(self, output, *retries):
         self.answers = (output, *retries)
@@ -35,6 +38,8 @@ class Writer:
     def write(self, scope, prompt, inputs):
         self.calls.append((scope, inputs))
         self.prompts.append(prompt)
+        if scope == "episode.review.experience":
+            return self.review(inputs)
         index = self.served.get(scope, 0)
         self.served[scope] = index + 1
         return self._answer(scope, index)
@@ -43,7 +48,11 @@ class Writer:
         return [inputs for mine, inputs in self.calls if mine == scope]
 
     def prompts_for(self, scope):
-        return [prompt for mine, prompt in self.calls if mine == scope]
+        return [
+            prompt
+            for (mine, _), prompt in zip(self.calls, self.prompts, strict=True)
+            if mine == scope
+        ]
 
 
 def row(mid, role, content, task="task-current", **extra):
@@ -968,7 +977,7 @@ class BarrierWriter(Writer):
         import time
 
         time.sleep(self.delays.get(scope, 0))
-        if self.barrier is not None:
+        if self.barrier is not None and scope != "episode.review.experience":
             self.barrier.wait(timeout=2)
         return super().write(scope, prompt, inputs)
 
@@ -1025,7 +1034,8 @@ def test_the_window_kinds_and_summary_run_concurrently():
         ],
     )
 
-    assert {kind for kind, _ in writer.calls} == {
+    assert writer.calls[-1][0] == "episode.review.experience"
+    assert {kind for kind, _ in writer.calls[:-1]} == {
         "episode.summary",
         "episode.extract.decision",
         "episode.extract.experience",
@@ -1636,8 +1646,10 @@ def test_invalid_experience_is_filtered_before_reuse_check(field, value):
     assert result["dropped_drafts"] == 1
     assert result["draft_notes"][0]["kind"] == "experience"
     reason = "validation_unwitnessed" if value == "unsupported result" else f"invalid_{field}"
+    if value == "candidate":
+        reason = "admission_invalid_format"
     assert result["draft_notes"][0]["reason"] == reason
-    assert not any(scope == "episode.gate.experience" for scope, *_ in hub.asked)
+    assert not hub.inputs("episode.review.experience")
 
 
 def test_verified_experience_filter_keeps_other_drafts_in_the_batch():
@@ -1658,39 +1670,27 @@ def test_verified_experience_filter_keeps_other_drafts_in_the_batch():
     result = extract_episode(hub, {"id": "e"}, _experience_rows())
     assert sorted(d["kind"] for d in result["drafts"]) == ["decision", "experience"]
     assert result["dropped_drafts"] == 1
-    (batch,) = [state for scope, state, _ in hub.asked if scope == "episode.gate.experience"]
+    (batch,) = hub.inputs("episode.review.experience")
     assert len(batch["drafts"]) == 1
     assert batch["drafts"][0]["card"]["status"] == "verified"
 
 
-def test_an_experience_without_reusable_support_is_dropped():
-    def decide(scope, state, questions):
-        if scope != "episode.gate.experience":
-            return {}
-        return {key: Answer(key, "no") for key in questions}
+@pytest.mark.parametrize("answer", ["yes", "unsure", "no"])
+def test_experience_review_keeps_the_verified_card_unless_rejected(answer):
+    def review(inputs):
+        result = review_reply(inputs)
+        result["reviews"][0]["has_reuse_value"] = answer
+        return result
 
-    result = extract_episode(
-        GateJudge(_experience_output(), decide), {"id": "e"}, _experience_rows()
-    )
-
-    assert result["drafts"] == []
-    assert [note["reason"] for note in result["draft_notes"]] == ["gate_rejected"]
-
-
-@pytest.mark.parametrize("answer", ["yes", "unsure", None])
-def test_experience_gate_keeps_the_verified_card_unless_rejected(answer):
-    def decide(scope, state, questions):
-        if scope != "episode.gate.experience" or answer is None:
-            return {}
-        return {key: Answer(key, answer) for key in questions}
-
-    result = extract_episode(
-        GateJudge(_experience_output(), decide), {"id": "e"}, _experience_rows()
-    )
-
-    assert [draft["content"] for draft in result["drafts"]] == ["导出超时先查连接池上限"]
-    assert result["drafts"][0]["card"]["status"] == "verified"
-    assert all(note["reason"] != "gate_rejected" for note in result["draft_notes"])
+    hub = Writer(_experience_output())
+    hub.review = review
+    result = extract_episode(hub, {"id": "e"}, _experience_rows())
+    if answer == "no":
+        assert not result["drafts"]
+        assert result["draft_notes"][0]["reason"] == "experience_review_has_reuse_value"
+    else:
+        assert [draft["content"] for draft in result["drafts"]] == ["导出超时先查连接池上限"]
+        assert result["drafts"][0]["card"]["status"] == "verified"
 
 
 def test_timeline_prompt_separates_milestones_and_requires_reported_evidence():
@@ -1748,6 +1748,13 @@ def test_experience_why_and_failed_attempt_with_later_success_in_one_window(supp
         "card": card,
     }
     hub = Writer({"drafts": [raw], "episode_summary": "导出订单"})
+
+    def review(inputs):
+        result = review_reply(inputs)
+        result["reviews"][0]["why_check"] = "yes" if supported else "no"
+        return result
+
+    hub.review = review
     (draft,) = extract_episode(hub, {"id": "e"}, messages, entry_types={"experience"})["drafts"]
     assert "reason_quote" not in draft
     assert draft["card"]["why"] == (reason if supported else None)
@@ -1757,7 +1764,7 @@ def test_experience_why_and_failed_attempt_with_later_success_in_one_window(supp
 
 
 @pytest.mark.parametrize("verdict", ["yes", "no", "unsure"])
-def test_why_uses_only_verified_context_in_the_existing_experience_gate(verdict):
+def test_why_uses_only_verified_context_in_the_experience_review(verdict):
     cause = "慢查询长期占用池中连接"
     output = _experience_output()
     raw = output["drafts"][0]
@@ -1766,20 +1773,20 @@ def test_why_uses_only_verified_context_in_the_existing_experience_gate(verdict)
     rows = _experience_rows()
     rows[0]["content"] += "。" + cause + "。"
 
-    def decide(scope, state, questions):
-        if scope != "episode.gate.experience":
-            return {}
-        (item,) = state["drafts"]
+    def review(inputs):
+        (item,) = inputs["drafts"]
         assert item["context"] == [cause]
         assert item["quote"] == raw["quote"]
         assert item["card"]["why"] == raw["card"]["why"]
-        assert len(questions) == 2
-        return {key: Answer(key, verdict if key.startswith("why:") else "yes") for key in questions}
+        result = review_reply(inputs)
+        result["reviews"][0]["why_check"] = verdict
+        return result
 
-    hub = GateJudge(output, decide)
+    hub = Writer(output)
+    hub.review = review
     (draft,) = extract_episode(hub, {"id": "e"}, rows, entry_types={"experience"})["drafts"]
     assert draft["card"]["why"] == (raw["card"]["why"] if verdict == "yes" else None)
-    assert sum(scope == "episode.gate.experience" for scope, _, _ in hub.asked) == 1
+    assert len(hub.inputs("episode.review.experience")) == 1
 
 
 def test_shortened_experience_quotes_restore_only_the_main_quote():
@@ -1814,13 +1821,12 @@ def test_extraction_reviews_long_experience_without_chatter():
     messages[1]["content"] += "x" * 900
     hub = GateJudge(output, lambda *_: {})
     extract_episode(hub, {"id": "e"}, messages, entry_types={"experience"})
-    (gate,) = [(s, q) for scope, s, q in hub.asked if scope == "episode.gate.experience"]
-    (item,) = gate[0]["drafts"]
-    assert item["message"] == messages[1]["content"][:800]
+    (batch,) = hub.inputs("episode.review.experience")
+    (item,) = batch["drafts"]
+    assert batch["episode"][1]["content"] == messages[1]["content"]
     assert item["context"] == ["先查连接池"]
     assert item["quote"] == output["drafts"][0]["quote"]
-    assert len(gate[1]) == 1
-    question = next(iter(gate[1].values()))["question"]
+    (question,) = hub.prompts_for("episode.review.experience")
     assert "信号错误" in question and "不重判准入或重算失败次数" in question
     assert "无法判断卡片是否可复用时，答 unsure" in question
 
@@ -2090,7 +2096,9 @@ def test_experience_budget_checkpoint_uses_actual_clipped_sources(length, budget
         entry_types={"experience"},
         checkpoint=states[-1],
     )
-    assert not resume.calls
+    assert [scope for scope, _ in resume.calls] == (
+        ["episode.review.experience"] if result["drafts"] else []
+    )
     assert restored["drafts"] == result["drafts"]
     assert restored["dropped_drafts"] == result["dropped_drafts"]
 
@@ -2233,3 +2241,168 @@ def test_late_trial_counts_earlier_failures_without_context_and_uses_success_att
     (draft,) = result["drafts"]
     assert draft["context_refs"] == []
     assert draft["card"]["validation_witnessed"] is True
+
+
+def _correction():
+    quote = "只比总数会漏检，请逐个比较编号的出现次数。"
+    return {
+        "kind": "experience",
+        "origin": "member",
+        "message_id": "ask",
+        "quote": quote,
+        "content": "核对导入时逐个比较编号的出现次数。",
+        "admission_basis": "type:feedback｜feedback_id:ask｜reply_id:reply｜reason:成员纠正后仅收到回复",
+        "card": {
+            "task": "核对导入",
+            "problem": "只比总数会漏检",
+            "apply_conditions": "编号允许重复",
+            "apply_steps": "逐个比较编号的出现次数。",
+            "validation": None,
+            "signal": "none",
+            "status": "candidate",
+        },
+    }
+
+
+@pytest.mark.parametrize("member,agent", [("user", "assistant"), ("member", "agent")])
+def test_candidate_binds_reply_without_claiming_success(member, agent):
+    draft = _correction()
+    draft["card"]["validation_witnessed"] = True
+    writer = Writer({"episode_summary": "纠正核对方法", "drafts": [draft]})
+    messages = [row("ask", member, draft["quote"]), row("reply", agent, "明白了。")]
+    result = extract_episode(writer, {"id": "e"}, messages)
+    (stored,) = result["drafts"]
+    assert stored["card"] == {**draft["card"], "why": None, "validation_witnessed": False}
+    assert stored["origin"] == "member"
+    assert not {"reply_id", "feedback_id", "success_id", "admission_basis"} & stored.keys()
+    (sent,) = writer.inputs("episode.review.experience")[0]["drafts"]
+    assert sent["reply_id"] == "reply" and "success_id" not in sent
+    assert sent["message_id"] == "ask" and sent["quote"] == draft["quote"]
+
+
+def _assert_candidate_rejected(draft, messages):
+    writer = Writer({"episode_summary": "核对", "drafts": [draft]})
+    result = extract_episode(writer, {"id": "e"}, messages, entry_types={"experience"})
+    assert not result["drafts"]
+    assert not writer.inputs("episode.review.experience")
+
+
+@pytest.mark.parametrize(
+    "before,after",
+    [
+        ([], []),
+        ([], [row("reply", "assistant", " ", tool_calls=[{"function": {"name": "check"}}])]),
+        ([], [row("reply", "tool", "明白了。")]),
+        ([], [row("reply", "assistant", "明白了。", turn_id="other")]),
+        ([row("reply", "assistant", "明白了。")], []),
+    ],
+    ids=["absent", "tool-call-only", "wrong-role", "other-turn", "before-feedback"],
+)
+def test_candidate_needs_later_reply_in_same_turn(before, after):
+    draft = _correction()
+    messages = [*before, row("ask", "user", draft["quote"]), *after]
+    _assert_candidate_rejected(draft, messages)
+
+
+@pytest.mark.parametrize(
+    "fields,card",
+    [
+        ({"origin": None}, {}),
+        ({"message_id": "reply", "quote": "明白了。"}, {}),
+        ({"admission_basis": "type:feedback｜reply_id:reply｜feedback_id:ask｜reason:仅回复"}, {}),
+        ({}, {"validation": "明白了。"}),
+        ({}, {"signal": "user"}),
+        ({}, {"apply_steps": " "}),
+        ({}, {"status": "verified", "validation": "明白了。", "signal": "review"}),
+    ],
+)
+def test_invalid_candidate_never_reaches_review(fields, card):
+    draft = {**_correction(), **fields}
+    draft["card"].update(card)
+    _assert_candidate_rejected(
+        draft, [row("ask", "user", _correction()["quote"]), row("reply", "assistant", "明白了。")]
+    )
+
+
+def test_candidate_requires_explicit_null_validation():
+    draft = _correction()
+    del draft["card"]["validation"]
+    _assert_candidate_rejected(
+        draft, [row("ask", "user", draft["quote"]), row("reply", "assistant", "明白了。")]
+    )
+
+
+def test_trial_cannot_be_downgraded_to_candidate():
+    draft = _correction()
+    draft["admission_basis"] = _TRIAL
+    messages = _trial_rows()
+    messages[0]["content"] = draft["quote"]
+    _assert_candidate_rejected(draft, messages)
+
+
+@pytest.mark.parametrize("change", [None, "problem", "apply_conditions", "apply_steps", "rejected"])
+def test_later_verified_feedback_supersedes_only_matching_reviewed_candidate(change):
+    candidate = _correction()
+    verified = {
+        **candidate,
+        "admission_basis": "type:feedback｜feedback_id:ask｜action_id:fix｜success_id:run｜reason:已核对",
+        "message_id": "fix",
+        "quote": "逐个比较编号的出现次数。",
+        "origin": "delegated",
+        "context": [{"message_id": "ask", "quote": candidate["quote"]}],
+        "card": {
+            **candidate["card"],
+            "status": "verified",
+            "validation": "核对通过",
+            "signal": "test",
+        },
+    }
+    if change and change != "rejected":
+        verified["card"][change] += "另查缺失编号。"
+    later = {"turn_id": "later", "chat_time": "2026-11-19T09:10:00+08:00"}
+    messages = [
+        row("ask", "user", candidate["quote"]),
+        row("reply", "assistant", "明白。" + " " * 600),
+        row("go", "user", "开始核对", **later),
+        row("fix", "assistant", verified["quote"], **later),
+        row("run", "tool", "核对通过", **later),
+    ]
+    writer = Writer(
+        {"episode_summary": "成员纠正", "drafts": [candidate]},
+        {"episode_summary": "执行通过", "drafts": [verified]},
+    )
+
+    def review(inputs):
+        output = review_reply(inputs)
+        for sent, verdict in zip(inputs["drafts"], output["reviews"], strict=True):
+            if change == "rejected" and "success_id" in sent:
+                verdict["facts_supported"] = "no"
+        return output
+
+    writer.review = review
+    saved = []
+    options = {"input_budget": 285, "entry_types": {"experience"}}
+    result = extract_episode(writer, {"id": "e"}, messages, on_window=saved.append, **options)
+    assert result["windows_done"] == 2
+    assert sum(len(batch["drafts"]) for batch in writer.inputs("episode.review.experience")) == 2
+    expected = {"verified", "candidate"}
+    if change is None:
+        expected.remove("candidate")
+    elif change == "rejected":
+        expected.remove("verified")
+    assert {d["card"]["status"] for d in result["drafts"]} == expected
+    assert result["dropped_drafts"] == 2 - len(expected)
+    resumed = extract_episode(writer, {"id": "e"}, messages, checkpoint=saved[-1], **options)
+    assert resumed["drafts"] == result["drafts"]
+
+
+def test_candidate_keeps_member_evidence_when_reply_has_an_agent_note():
+    draft = {**_correction(), "note": "n1"}
+    messages = [
+        row("ask", "user", draft["quote"]),
+        row("reply", "assistant", "明白。<experience_note>以后注意核对。</experience_note>"),
+    ]
+    hub = Writer({"episode_summary": "核对导入", "drafts": [draft]})
+    (stored,) = extract_episode(hub, {"id": "e"}, messages)["drafts"]
+    assert "experience_note" not in stored
+    assert "signal" not in stored and stored["card"]["signal"] == "none"

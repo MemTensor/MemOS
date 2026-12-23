@@ -357,7 +357,6 @@ def test_jev_scopes_include_experience_reviews():
         "dec.select",
         "exp.relevant",
         "exp.gate",
-        "episode.gate.experience",
         "episode.quote.semantic.experience",
         "episode.content.witnessed.experience",
         "episode.experience.validation",
@@ -365,9 +364,7 @@ def test_jev_scopes_include_experience_reviews():
     assert set(SCOPE_GROUP.values()) == set(JEV_GROUPS) and len(JEV_GROUPS) == 6
 
 
-@pytest.mark.parametrize(
-    "scope", ["episode.gate.experience", "episode.experience.validation", "exp.gate"]
-)
+@pytest.mark.parametrize("scope", ["episode.experience.validation", "exp.gate"])
 def test_experience_review_uses_llm_when_jev_is_unavailable(scope):
     llm = _judge_llm(["a"])
     hub = ModelHub(llm=llm, jev={})

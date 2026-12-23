@@ -37,7 +37,6 @@ ROUTE_JEV, ROUTE_LLM = "jev", "llm"
 LEGACY_ENV = ("MEMOS_PROJECT_MEMORY_JUDGE_BACKEND",)
 
 EXPERIENCE_REVIEWS = {
-    "episode.gate.experience": "gate.experience",
     "episode.quote.semantic.experience": "gate.experience",
     "episode.content.witnessed.experience": "gate.experience",
     "episode.experience.validation": "gate.experience",
@@ -240,7 +239,7 @@ class LLMBackend:
         messages.append({"role": "user", "content": user})
         last: Exception | None = None
         model = getattr(getattr(self.llm, "config", None), "model_name_or_path", None)
-        strict = scope in {"dec.select", "dec.status"}
+        strict = scope in {"dec.select", "dec.status", "episode.review.experience"}
         # dec.select handles its own retry. Topic retries belong to the job or background scan.
         attempts = (
             1

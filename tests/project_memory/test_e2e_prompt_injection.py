@@ -22,7 +22,7 @@ from memos.project_memory.judge import (
     to_json_text,
 )
 from tests.project_memory import test_add_store
-from tests.project_memory.helpers import drain, extract_reply, status_reply
+from tests.project_memory.helpers import drain, extract_reply, review_reply, status_reply
 from tests.project_memory.test_add_topics import _add
 
 
@@ -56,6 +56,8 @@ EXPERIENCE_CARD = {
 
 def _reply(scope, inputs, *, with_experience=False, attach_topic=None):
     """每个 scope 的固定回复，取自 hub_for / _merge_hub。"""
+    if scope == "episode.review.experience":
+        return review_reply(inputs)
     if scope == "episode.summary" or scope.startswith("episode.extract."):
         message = inputs["episode"][0]
         drafts = [
@@ -161,7 +163,7 @@ class RecordingHub:
         self.records.append(
             {"scope": scope, "prompt": None, "inputs": state, "questions": questions}
         )
-        keep = {"episode.boundary", "episode.gate.experience", "exp.relevant", "exp.gate"}
+        keep = {"episode.boundary", "exp.relevant", "exp.gate"}
         return {q: Answer(q, "yes" if scope in keep else "no") for q in questions}
 
 
@@ -286,6 +288,7 @@ def test_e2e_assignment_and_experience_merge_prompt_injection(add_store, project
         [
             "episode.assign",
             "episode.extract.experience",
+            "episode.review.experience",
             "exp.merge",
             "dec.status",
         ],

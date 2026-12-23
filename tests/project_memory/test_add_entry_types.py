@@ -6,6 +6,7 @@ import pytest
 
 from memos.project_memory import config
 from memos.project_memory.add_extraction import extract_episode, extraction_prompt
+from tests.project_memory.helpers import review_reply
 
 
 ALL = frozenset({"decision", "experience", "timeline"})
@@ -88,6 +89,8 @@ class Writer:
     def write(self, scope, prompt, inputs):
         self.calls.append((scope, inputs))
         self.prompts.append(prompt)
+        if scope == "episode.review.experience":
+            return review_reply(inputs)
         if scope == "episode.summary":
             return {"episode_summary": self.output["episode_summary"]}
         kind = scope.rsplit(".", 1)[-1]
@@ -147,7 +150,10 @@ def test_drafts_of_a_disabled_type_are_dropped_with_a_note(disabled):
     writer = Writer({"episode_summary": "Pool at 8 connections.", "drafts": list(_DRAFTS.values())})
     enabled = ALL - {disabled}
     result = extract_episode(writer, {"id": "ep"}, _MESSAGES, entry_types=enabled)
-    assert len(writer.calls) == len(enabled) + 1  # one call per enabled type, plus summary
+    assert len(writer.calls) == len(enabled) + 1 + int("experience" in enabled)
+    assert any(scope == "episode.review.experience" for scope, _ in writer.calls) == (
+        "experience" in enabled
+    )
     assert all(_RULES[disabled] not in prompt for prompt in writer.prompts)
     assert sorted(d["kind"] for d in result["drafts"]) == sorted(enabled)
     assert all(n["reason"] != "kind_disabled" for n in result["draft_notes"])
