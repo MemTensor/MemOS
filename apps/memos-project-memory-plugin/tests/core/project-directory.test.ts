@@ -4,7 +4,7 @@ import { mkdtempSync, mkdirSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { profiles } from '../../src/adapters/registry.ts';
-import { PluginService } from '../helpers/configured-service.ts';
+import { PluginService, seedLegacyBatch } from '../helpers/configured-service.ts';
 import { HistoryService } from '../../src/server/history.ts';
 import { addMemory } from '../../src/server/add.ts';
 import { contextScope } from '../../src/server/personal.ts';
@@ -57,7 +57,7 @@ test('project discovery and Space dialogs keep a child directory separate from a
     assert.equal(result.data?.root, cwd);
     assert.deepEqual(result.data?.spaces, []);
     const projects = await service.projects(agentType);
-    assert.ok(projects.some(project => project.root === cwd && !project.id));
+    assert.ok(projects.some(project => project.root === cwd && project.id && project.id !== parent.id));
     assert.ok(projects.some(project => project.root === root && project.id === parent.id));
 });
 
@@ -101,7 +101,7 @@ test('a legacy queued upload cannot send a child session to its old parent proje
     service.store.startTurn(session.id, 'old');
     const time = new Date(Date.now() + 1000).toISOString();
     assert.equal(service.store.capture(session.id, [{ sourceId: 'user', raw: { role: 'user', content: 'child-only fact', timestamp: time }, message: { role: 'user', content: 'child-only fact' } }]), 1);
-    service.store.finalizeTurn(session.id, 'old');
+    seedLegacyBatch(service.store, session.id, 'old');
     service.deliveries.queueLive();
     const pending = service.deliveries.nextPending();
     assert.ok(pending);

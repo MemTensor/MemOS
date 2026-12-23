@@ -5,7 +5,7 @@ import { type Message } from '../../src/adapters/types.ts';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { PluginService, Store } from '../helpers/configured-service.ts';
+import { PluginService, Store, reply, seedLegacyBatch } from '../helpers/configured-service.ts';
 import { messageRequest, uploadBudget } from '../../src/cloud/upload.ts';
 import { defaultUploadMaxTokens, Configuration } from '../../src/config/config.ts';
 import { Deliveries } from '../../src/storage/deliveries.ts';
@@ -133,7 +133,7 @@ const wireBudget = (limit: number) => uploadBudget(limit, 'user', { id: 'session
           service.store.capture(session.id, messages.map((message, i) => ({ sourceId: 'source-' + i,
               raw: { timestamp: time, message: { ...message, id: 'source-' + i, chat_time: time,
                   ...(message.role === 'user' ? { source: { kind: 'user' } } : {}) } } })));
-          service.store.finalizeTurn(session.id, 'turn');
+          seedLegacyBatch(service.store, session.id, 'turn');
       };
       return { get service() { return service; }, project, session, uploads, capture,
           reopen() { service.close(); service = new PluginService(home, { home, codexRoots: [] }); mockCloud(); } };
@@ -346,7 +346,7 @@ const wireBudget = (limit: number) => uploadBudget(limit, 'user', { id: 'session
       store.startTurn(f.session.id, 'next');
       store.capture(f.session.id, [{ sourceId: 'later', nativeTurnId: 'next', raw: { timestamp: time,
           message: { role: 'assistant', content: 'later', id: 'later', chat_time: time } } }]);
-      store.finalizeTurn(f.session.id, 'next');
+      seedLegacyBatch(store, f.session.id, 'next');
       await f.service.sync();
       assert.deepEqual(sent.sort(), ['second/later', 'second/original', 'space/later', 'space/original']);
   });
@@ -426,7 +426,7 @@ const wireBudget = (limit: number) => uploadBudget(limit, 'user', { id: 'session
       const record = (key: string) => {
           store.startTurn(session.id,key);
           store.capture(session.id,[{sourceId:key,raw:{role:'user',content:key,timestamp:'2099-01-01T00:00:00Z'}}]);
-          store.finalizeTurn(session.id,key);
+          seedLegacyBatch(store, session.id,key);
       };
       record('first'); deliveries.queueLive();
       assert.equal(store.row('SELECT COUNT(*) AS n FROM batch_deliveries')!.n,2);
@@ -458,7 +458,7 @@ const wireBudget = (limit: number) => uploadBudget(limit, 'user', { id: 'session
       const input = (key: string) => ({ agentType: 'pi', cwd: dir, nativeSessionId: 'session', event: 'turn-start' as const,
           turnKey: key, records: [{ sourceId: key, raw: {role: 'user', content: key, timestamp: new Date().toISOString()} }] });
       await service.event(input('before'));
-      await service.event({ ...input('before'), event: 'turn-end', records: [] });
+      await service.event({ ...input('before'), event: 'turn-end', records: reply('before') });
       const uploads: string[] = [];
       service.cloud.call = async (path: string) => {
           uploads.push(path);
@@ -502,7 +502,7 @@ const wireBudget = (limit: number) => uploadBudget(limit, 'user', { id: 'session
       service.store.bindProject('Project', '/project', 'A', service.config.value.baseUrl, 'qwen-code');
       const event = { agentType: 'qwen-code', nativeSessionId: 'session', cwd: '/project', turnKey: 'turn' };
       await service.event({ ...event, event: 'turn-start', records: [{ sourceId: 'source', raw: { role: 'user', content: 'text', timestamp: new Date().toISOString() } }] });
-      await service.event({ ...event, event: 'turn-end' });
+      await service.event({ ...event, event: 'turn-end', records: reply(event.turnKey) });
       const release = deferred(), pool = service.cloud.searches;
       const send = t.mock.method(service.cloud.uploads, 'post', async () => Response.json({code: 0, data: {success: true, task_id: 'receipt'}}));
       t.mock.method(pool, 'post', async () => {
@@ -532,7 +532,7 @@ const wireBudget = (limit: number) => uploadBudget(limit, 'user', { id: 'session
       const project = service.store.bindProject('Project', '/project', 'A', service.config.value.baseUrl, 'qwen-code');
       const event = { agentType: 'qwen-code', nativeSessionId: 'session', cwd: '/project', turnKey: 'turn' };
       await service.event({ ...event, event: 'turn-start', records: [{ sourceId: 'source', raw: { role: 'user', content: 'text', timestamp: new Date().toISOString() } }] });
-      await service.event({ ...event, event: 'turn-end' });
+      await service.event({ ...event, event: 'turn-end', records: reply(event.turnKey) });
 
       const release = deferred();
       let uploads = 0;
@@ -555,7 +555,7 @@ const wireBudget = (limit: number) => uploadBudget(limit, 'user', { id: 'session
       }
       const next = { ...event, turnKey: 'next' };
       await service.event({ ...next, event: 'turn-start', records: [{ sourceId: 'next', raw: { role: 'user', content: 'next', timestamp: new Date().toISOString() } }] });
-      await service.event({ ...next, event: 'turn-end' });
+      await service.event({ ...next, event: 'turn-end', records: reply(next.turnKey) });
       service.store.unbind(project.scopeId, 'A');
       await service.sync();
       assert.equal(uploads, 1);

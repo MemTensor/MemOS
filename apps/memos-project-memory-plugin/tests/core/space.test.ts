@@ -258,7 +258,7 @@ import { createServer, type Server } from 'node:http';
     const home = await mkdtemp(join(tmpdir(), 'pm-auto-prime-')), root = join(home, 'current-project');
     await installAdapter('prime-agent', { home });
     const directory = join(home, '.prime/agent/sessions'); await mkdir(directory, { recursive: true });
-    const path = join(directory, 'native.jsonl'), time = new Date(Date.now() - 1000).toISOString();
+    const path = join(directory, 'native.jsonl'), time = new Date().toISOString();
     await writeFile(path, [{ type: 'session', id: 'native', cwd: root, rlmDepth: 0 },
       { type: 'message', id: 'user', parentId: null, timestamp: time, message: { role: 'user', content: 'ordinary conversation' } },
     ].map(row => JSON.stringify(row)).join('\n') + '\n');

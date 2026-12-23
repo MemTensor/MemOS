@@ -19,7 +19,7 @@ async function fixture(t: any) {
     await mkdir(sources); await mkdir(project);
     const service = new PluginService(join(dir, 'data'), { codexRoots: [sources] });
     service.store.bindProject('Fixture', project, 'space', service.config.value.baseUrl, 'codex-cli');
-    service.store.db.exec("UPDATE capture_windows SET startedAt='2025-01-01T00:00:00.000Z'");
+    service.store.db.exec("UPDATE agent_capture_periods SET startedAt='2025-01-01T00:00:00.000Z'; UPDATE capture_windows SET startedAt='2025-01-01T00:00:00.000Z'");
     t.after(async () => { if (service.store.db.isOpen) service.close(); await rm(dir, { recursive: true, force: true }); });
     return { dir, sources, project, service };
 }
@@ -72,19 +72,19 @@ test('capture stores host message and tool times separately from the time of col
     const tool = row('event_msg', { type: 'item_completed', started_at_ms: started, completed_at_ms: completed,
         item: { type: 'CommandExecution', id: 'cmd', command: 'pwd', aggregated_output: '/project' } }, 5);
     const path = join(sources, 'rollout-clocks.jsonl');
-    await writeFile(path, jsonl([meta('session', project), user, start('turn'), tool, end('turn', 6)]));
+    await writeFile(path, jsonl([meta('session', project), user, start('turn'), tool, message('a','assistant','done',5), end('turn', 6)]));
     const before = Date.now();
     await service.codex.flush(true);
-    const rows = service.store.rows('SELECT createdAt,message FROM traces ORDER BY id');
+    const rows = service.store.rows("SELECT createdAt,message FROM traces ORDER BY json_extract(message,'$.chat_time')");
     assert.deepEqual(rows.map(row => JSON.parse(String(row.message)).chat_time),
-        [userTime, new Date(started).toISOString(), new Date(completed).toISOString()]);
+        [userTime, new Date(started).toISOString(), new Date(completed).toISOString(),'2026-01-01T00:00:05.000Z']);
     assert.ok(rows.every(row => Date.parse(String(row.createdAt)) >= before && Date.parse(String(row.createdAt)) <= Date.now()));
     const checkpoint = JSON.parse(String(service.store.row('SELECT state FROM codex_sources WHERE path=?', path)!.state));
     for (const record of checkpoint.parser.snapshot.turns[0].records) {
         assert.equal(/"(timestamp|create_time|chat_time|started_at_ms|completed_at_ms)":/.test(JSON.stringify(record.raw)), false);
     }
     assert.deepEqual(service.store.batches()[0]!.messages.map(message => message.chat_time),
-        [userTime, new Date(started).toISOString(), new Date(completed).toISOString()]);
+        [userTime, new Date(started).toISOString(), new Date(completed).toISOString(),'2026-01-01T00:00:05.000Z']);
 });
 
 test('a readable replacement with missing history cannot retire its original source', async t => {
@@ -125,4 +125,17 @@ test('closing while a rollout read is in flight leaves the incomplete batch unco
         await reopened.codex.flush(true);
         assert.equal(reopened.store.rows('SELECT id FROM traces').length, 2);
     } finally { reopened.close(); }
+});
+
+test('Codex task completion without a root answer remains local until the source is complete', async t=>{
+    const {service,project,sources} = await fixture(t);
+    const path = join(sources,'rollout-missing-answer.jsonl');
+    const begin = [meta('session',project),start('turn'),message('u','user','question',2)];
+    await writeFile(path,jsonl([...begin,end('turn',4)]));
+    await service.codex.flush(true);
+    assert.equal(service.store.batches().length,0);
+    assert.match(String(service.store.row('SELECT gaps FROM codex_rounds')?.gaps),/root_assistant_missing/);
+    await writeFile(path,jsonl([...begin,message('answer','assistant','done',3),end('turn',4)]));
+    await service.codex.flush(true);
+    assert.deepEqual(service.store.batches()[0]?.messages.map(r=>r.content),['question','done']);
 });

@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Configuration } from '../../src/config/config.ts';
 import { CloudClient, type CloudFailure } from '../../src/cloud/client.ts';
-import { PluginService, Store } from '../helpers/configured-service.ts';
+import { PluginService, Store, seedLegacyBatch } from '../helpers/configured-service.ts';
 import { cloudMessages } from '../../src/cloud/message-ids.ts';
 import { filterUploadTraces, sourceMessageId } from '../../src/storage/upload-filter.ts';
 import { Deliveries } from '../../src/storage/deliveries.ts';
@@ -288,7 +288,7 @@ import { PersonalCloud } from '../../src/cloud/personal.ts';
           store.startTurn(session.id, 'turn');
           const capturedAt = new Date(Date.now() + 1000).toISOString();
           store.capture(session.id, [{ sourceId: 'original-source', raw: { timestamp: capturedAt }, message: { role: 'user', content: 'confirmed fact', chat_time: capturedAt } }]);
-          store.finalizeTurn(session.id, 'turn');
+          seedLegacyBatch(store, session.id, 'turn');
           const batch = store.batches()[0]!;
           store.db.prepare("UPDATE batches SET attempts=1 WHERE id=?").run(batch.id);
           store.db.prepare("INSERT INTO batch_deliveries(batchId,baseUrl,connectionId,spaceId,kind,status,attempts,acceptanceUnknown,enqueuedAt,nextRunAt) VALUES(?,?,?,?,?,'pending',1,1,?,0)")

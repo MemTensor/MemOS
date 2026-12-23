@@ -180,3 +180,28 @@ test('a queued MCP submission cannot follow a Space into a new binding', async t
  await result;
  assert.equal(post.mock.callCount(),0);
 });
+
+test('DSH exposes attachments and forwards the selected picture as an image, not a placeholder', async t => {
+ const {admit, roots, service, tools} = await fixture(t);
+ const actor = await admit('image-writer', roots[0]!, 1);
+ const write = tools.get('mcp__memos__add_materials');
+ assert.equal(write.parameters.properties.messages.items.properties.attachments.items.type, 'string');
+ assert.match(write.description, /attachments/);
+ const url = 'https://example.invalid/diagram.png';
+ const sent: any[] = [];
+ service.cloud.call = async <T>(endpoint: string, body: unknown) => {
+  assert.equal(endpoint, 'add/message');
+  sent.push(body);
+  return {success: true, task_id: 'image-task'} as T;
+ };
+ const result = await write.execute({messages: [{role: 'user', content: 'Use a blue gradient', attachments: [url]}]}, actor);
+ assert.equal(result.structuredContent.status, 'ACCEPTED');
+ assert.equal(sent.length, 1);
+ assert.deepEqual(sent[0].space_ids, ['A']);
+ assert.deepEqual(sent[0].allow_memory_view, ['project']);
+ assert.deepEqual(sent[0].messages, [{role: 'user', content: [
+  {type: 'text', text: 'Use a blue gradient'}, {type: 'image_url', image_url: {url}},
+ ]}]);
+ await assert.rejects(write.execute({messages: [{role: 'user', content: [{type: 'image_url', image_url: {url}}]}]}, actor));
+ assert.equal(sent.length, 1);
+});

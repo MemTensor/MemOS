@@ -20,18 +20,74 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
   (globalThis as any).document = { createElement: (tag: string) => new Node(tag), createElementNS: (_namespace: string, tag: string) => new Node(tag) };
   // @ts-expect-error viewer is deliberately plain browser JavaScript
   const view = await import('../viewer/view.js');
-  const { taskTraceEntries } = view;
+  const renderTurn = (traces: unknown[], open = true): Node =>
+    view.taskTurnInline({ traces }, 1, '2026-10-01T12:00:00Z', open);
+  const byClass = (root: Node, name: string) => all(root).filter(node => node.className.split(' ').includes(name));
 
   test('trace details preserve full malicious-looking content as text', () => {
     const payload = { message: '<img src=x onerror="alert(1)">', tool: 'complete\n'.repeat(15000), nested: { secretLookingText: '<script>test</script>' } };
-    const [rendered] = taskTraceEntries({ message: { role: 'tool', tool_call_id: 'call-1', content: JSON.stringify(payload) } }, '') as Node[];
+    const rendered = renderTurn([{ message: { role: 'tool', tool_call_id: 'call-1', content: JSON.stringify(payload) } }]);
     assert.ok(rendered);
-    assert.equal(rendered.tagName, 'details');
+    assert.equal(byClass(rendered, 'trace-tool').length, 1);
     assert.ok(all(rendered).some(node => node.tagName === 'pre' && node.textContent === JSON.stringify(payload, null, 2)));
     assert.ok(!all(rendered).some((child) => child.tagName === 'img' || child.tagName === 'script'));
   });
 
   const all=(node:Node):Node[]=>[node,...node.children.flatMap(all)];
+
+  const call = (id: string) => ({ role: 'assistant', chat_time: '2026-10-01T12:00:00Z',
+    tool_calls: [{ id, function: { name: 'lookup-' + id, arguments: '{"query":"one"}' } }] });
+  const result = (id: string) => ({ role: 'tool', tool_call_id: id, content: 'result-' + id, chat_time: '2026-10-01T12:00:00.127Z' });
+
+  test('turn and execution controls are independent and preserve the complete tool payload', () => {
+    const card = renderTurn([{ message: { role: 'user', content: 'question' } },
+      { message: { ...call('a'), reasoning_content: 'summary' } }, { message: result('a') },
+      { message: { role: 'assistant', content: 'reply' } }], false);
+    const toggle = byClass(card, 'trace-toggle')[0]!;
+    assert.equal(toggle.attributes['aria-expanded'], 'false');
+    assert.match(card.text, /question/);
+    toggle.listeners.click!();
+    const tools = byClass(card, 'trace-tool');
+    assert.equal(tools.length, 1);
+    assert.equal(byClass(tools[0]!, 'trace-payload').length, 2);
+    assert.match(tools[0]!.text, /已返回结果.*返回间隔 127 ms/);
+    assert.match(card.text, /question.*summary.*lookup-a.*result-a.*reply/s);
+    const execution = byClass(card, 'trace-execution-toggle')[0]!;
+    execution.listeners.click!();
+    assert.equal(execution.attributes['aria-expanded'], 'false');
+    assert.ok(byClass(card, 'trace-tools')[0]!.hidden);
+    assert.ok(!byClass(card, 'trace-answer')[0]!.hidden);
+    toggle.listeners.click!(); toggle.listeners.click!();
+    assert.equal(byClass(card, 'trace-tool').length, 1);
+    assert.ok(byClass(card, 'trace-thinking')[0]!.hidden);
+  });
+
+  test('interleaved calls keep their result position and never match other agents or ambiguous IDs', () => {
+    const card = renderTurn([{ message: call('a') }, { message: call('b') },
+      { message: { role: 'assistant', content: 'intermediate' } },
+      { message: { ...result('b'), is_error: true } }, { message: result('a') },
+      { message: call('c') }, { message: result('c'), agentPath: 'child' },
+      { message: call('d') }, { message: call('d') }, { message: result('d') }]);
+    const cards = byClass(card, 'trace-tool');
+    assert.equal(cards.length, 9);
+    assert.match(cards[0]!.text, /#1.*已返回结果/);
+    assert.match(cards[1]!.text, /#2.*执行出错/);
+    assert.match(cards[2]!.text, /#2.*result-b/s);
+    assert.match(cards[3]!.text, /#1.*result-a/s);
+    assert.match(card.text, /lookup-a.*lookup-b.*intermediate.*result-b.*result-a/s);
+    for (const index of [4, 6, 7]) assert.match(cards[index]!.text, /暂无结果/);
+    assert.match(card.text, /child/);
+  });
+
+  test('structured blocks preserve redaction, image placeholders, and explicit durations without invented timestamps', () => {
+    const card = renderTurn([{ message: { role: 'user', content: [{ type: 'image', image_url: 'data:image/png;base64,SECRET' }] } },
+      { message: { role: 'assistant', content: [{ type: 'redacted_thinking' }, { type: 'tool_use', id: 'x', name: 'read', input: {} }] } },
+      { message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'x', content: 'done', duration_ms: 35, success: true }] } }]);
+    assert.match(card.text, /宿主未提供可读的思考内容/);
+    assert.match(card.text, /成功.*耗时 35 ms/);
+    assert.doesNotMatch(card.text, /SECRET|返回间隔/);
+    assert.equal(byClass(card, 'trace-user').length, 1);
+  });
 
   test('binding relationships render only Agent, project and Space columns', () => {
     const previous = (globalThis as any).document;
@@ -62,7 +118,7 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
       base,
     ] }, 1, '');
     assert.deepEqual(all(card).filter(node => node.tagName === 'time').slice(1).map(node => node.text), [
-      view.dateText(new Date(chat)).toString(), view.t('原始时间缺失').toString(), view.t('原始时间缺失').toString(),
+      view.dateText(new Date(chat), true).toString(), view.t('原始时间缺失').toString(), view.t('原始时间缺失').toString(),
     ]);
   });
 }
@@ -370,6 +426,28 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
     const chooseProject = (root: string) => { const button=node('#trace-project-options').children.find(option=>option.text.includes(root)); assert.ok(button, `project option ${root}`); button.click(); };
     return { app: context.testApp, node, requests, state, changeAgent, chooseProject };
   }
+
+  test('session groups use update dates and late pages cannot overwrite a newer selection', async () => {
+    const h = await harness();
+    const [first, second] = h.state.sessions;
+    Object.assign(second!, { updatedAt: '2026-11-20T12:00:00Z' });
+    h.app.renderSessions(false);
+    const list = h.node('#session-list');
+    assert.equal(list.querySelectorAll('.trace-day').length, 2);
+    assert.match(list.text, /较早任务.*较晚任务/);
+    const pending = h.app.openSession(first!.id);
+    const latest = h.app.openSession(second!.id, 2);
+    const page = (session: typeof first) => ({ session, page: 2, size: 10, total: 12,
+      groups: ['one', 'two'].map(content => ({ traces: [{ message: { role: 'user', content } }] })) });
+    h.requests[1]!.finish(page(second));
+    await latest;
+    h.requests[0]!.finish(page(first));
+    await pending;
+    const detail = h.node('#session-detail');
+    assert.match(detail.text, /较早任务.*第 11 轮.*第 12 轮/);
+    assert.deepEqual(detail.querySelectorAll('.trace-toggle').map(button => button.attributes['aria-expanded']), ['true', 'false']);
+    assert.equal(detail.querySelectorAll('.trace-user').length, 1);
+  });
 
   test('Agent then project selection isolates equal names, scopes options and restores each Agent project', async () => {
     const h=await harness();

@@ -4,7 +4,7 @@ import { run, type CliResult, type Request } from '../../cli/run.ts';
 import { isAbsolute } from 'node:path';
 import { outputOptions } from '../../cli/personal.ts';
 
-export const memosToolDescription = 'Execute MemOS commands. Pass business arguments after memos as args, for example ["search", "question"] or ["space", "list", "--scope", "project"]. The host supplies session context automatically.';
+export const memosToolDescription = 'Execute MemOS commands. Pass business arguments after memos as args, for example ["search", "question"] or ["space", "list", "--scope", "project"]. For requested attachments use ["add", "Keep report", "--attach", "/absolute/path/report.pdf", "https://example.org/layout.png"]. Put optional text first. Each --attach takes one or more absolute paths or cloud-accessible HTTP(S) URLs with supported extensions. Alternatively use --input with an absolute JSON path and messages[].attachments. The plugin encodes local files. The host supplies session context automatically.';
 export const memosToolSchema = {
  type:'object',properties:{args:{type:'array',items:{type:'string'}}},required:['args'],additionalProperties:false,
 };
@@ -47,7 +47,7 @@ export async function nativeMemos(args:unknown,context:string,request?:Request,i
   }
  }
  if(!context)return fail('CONTEXT_MISSING','This tool call lacks valid execution context');
- const result=await run(normalized,request,{MEMOS_PM_BIND_CONTEXT:context});
+ const result=await run(normalized,request,{MEMOS_PM_BIND_CONTEXT:context},{absolutePathsOnly:io==='embedded'});
  // Preserve source conversation_id and project business fields. Only legacy
  // current-route fields are private, including at the response's data boundary.
  const clean=(value:unknown):unknown=>{

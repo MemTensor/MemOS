@@ -60,7 +60,7 @@ export class PrimeCapture {
     return `${file.dev}:${file.ino}:${file.size}:${file.mtimeMs}`;
   }
   private async collect() {
-    if (this.closed || !this.initialize && !this.store.memory.all().some(scope => scope.agentType === 'prime-agent' && scope.enabledAt && scope.spaceIds.length)) return;
+    if (this.closed || !this.store.memory.captureStart('prime-agent')) return;
     // An uninstalled adapter must not keep collecting from the existing binding.
     try {
       const manifest = object(JSON.parse(await readFile(join(this.home ?? homedir(), '.memos-project-memory/adapters/prime-agent.json'), 'utf8')));
@@ -70,24 +70,7 @@ export class PrimeCapture {
     let roster: Record<string, unknown>[] | undefined;
     for (const source of await primeSources(this.home)) {
       if (this.closed) return;
-      let scope = this.store.memory.resolve('prime-agent', source.cwd);
-      if (!scope && this.initialize) {
-        if (this.store.config && (this.store.config.value.paused || connectionError(this.store.config.value))) continue;
-        roster ??= await this.readStatus();
-        const active = roster.some(row => row.sessionId === source.nativeSessionId && row.isSessionActive === true
-          && typeof row.sessionFile === 'string' && resolve(row.sessionFile) === source.path
-          && typeof row.cwd === 'string' && resolve(row.cwd) === source.cwd);
-        const snapshot = await readPrimeSession(source.path);
-        if (snapshot.partial || snapshot.nativeSessionId !== source.nativeSessionId || snapshot.cwd !== source.cwd) continue;
-        const current = snapshot.turns.find(turn => turn.key === snapshot.currentTurn);
-        const key = current?.key ?? '';
-        if (this.observed.get(source.path) === key || !active && (!current?.completedAt || Date.parse(current.completedAt) < this.observingSince)) continue;
-        await this.initialize({ agentType: 'prime-agent', nativeSessionId: source.nativeSessionId, cwd: source.cwd,
-          event: current ? 'turn-start' : 'session-start', nativeTurnId: current?.key,
-          createdAt: current?.records.map(record => record.message?.chat_time).filter((time): time is string => !!time).sort()[0] });
-        this.observed.set(source.path, key);
-        scope = this.store.memory.resolve('prime-agent', source.cwd);
-      }
+      const scope = this.store.memory.local('prime-agent', source.cwd, false);
       if (!scope?.enabledAt || scope.root !== source.cwd) continue;
       try {
         const before = await this.signature(source.path), signature = `${scope.id}:${scope.enabledAt}:${before}`;
@@ -95,16 +78,33 @@ export class PrimeCapture {
         const snapshot = await readPrimeSession(source.path);
         if (this.closed) return;
         if (snapshot.nativeSessionId !== source.nativeSessionId || snapshot.cwd !== source.cwd) throw new Error('Prime 会话身份发生变化');
-        const turns = snapshot.turns.filter(turn => turn.records.length && turn.records.every(record => this.store.memory.allows(scope.id, this.store.memory.recordTime(record.raw))));
+        const turns = snapshot.turns.filter(turn => turn.records.length && turn.records.some(record => (this.store.memory.recordTime(record.raw) ?? record.message?.chat_time ?? turn.completedAt ?? scope.enabledAt!) >= scope.enabledAt!));
         const candidates = turns.filter(turn => turn.completedAt);
-        const idle = candidates.length ? primeIdle(snapshot, await this.readStatus()) : false;
+        const idle = candidates.length ? primeIdle(snapshot, await this.readStatus().catch(() => [])) : false;
         if (this.closed) return;
         const after = await this.signature(source.path);
         if (this.closed) return;
-        if (before !== after || this.store.memory.resolve('prime-agent', source.cwd)?.enabledAt !== scope.enabledAt) continue;
+        if (before !== after || this.store.memory.captureStart('prime-agent') !== scope.enabledAt) continue;
         if (turns.length) {
           const activeTurn = turns.find(turn => turn.key === snapshot.currentTurn);
-          if (activeTurn) this.observeTurn(source, activeTurn);
+          if (activeTurn && !snapshot.partial) this.observeTurn(source, activeTurn);
+          if (this.initialize && !this.store.memory.resolve('prime-agent',source.cwd) && !this.store.config?.value.paused
+              && (!this.store.config || !connectionError(this.store.config.value))) {
+            roster ??= await this.readStatus().catch(() => []);
+            const active = roster.some(row => row.sessionId === source.nativeSessionId && row.isSessionActive === true
+              && typeof row.sessionFile === 'string' && resolve(row.sessionFile) === source.path
+              && typeof row.cwd === 'string' && resolve(row.cwd) === source.cwd);
+            const key = activeTurn?.key ?? '';
+            if (!snapshot.partial && this.observed.get(source.path) !== key
+                && (active || activeTurn?.completedAt && Date.parse(activeTurn.completedAt) >= this.observingSince)) {
+              await this.initialize({ agentType:'prime-agent',nativeSessionId:source.nativeSessionId,cwd:source.cwd,
+                event:activeTurn ? 'turn-start' : 'session-start',nativeTurnId:activeTurn?.key,
+                createdAt:activeTurn?.records.find(record=>record.message?.role==='user')?.message?.chat_time })
+                .catch(error => this.store.diagnostic(String(error)));
+              this.observed.set(source.path,key);
+            }
+          }
+          if (this.closed || this.store.memory.captureStart('prime-agent') !== scope.enabledAt) continue;
           this.store.db.exec('BEGIN');
           try {
             const session = this.store.registerSession({ agentType: 'prime-agent', ...source, title: snapshot.title });
@@ -144,8 +144,8 @@ export class PrimeCapture {
     if (source.cwd !== resolve(event.cwd) || source.nativeSessionId !== event.nativeSessionId || source.currentTurn !== event.nativeTurnId)
       throw new Error('The current Prime session or user-turn context has expired');
     const turn = source.turns.find(turn => turn.key === source.currentTurn);
-    const scope = this.store.memory.resolve('prime-agent', source.cwd);
-    if (!scope?.enabledAt || scope.root !== source.cwd || !turn || source.partial || turn.completedAt || !turn.records.every(record => this.store.memory.allows(scope.id, this.store.memory.recordTime(record.raw)))) return;
+    const scope = this.store.memory.local('prime-agent', source.cwd);
+    if (!scope?.enabledAt || scope.root !== source.cwd || !turn || source.partial || turn.completedAt || !turn.records.some(record => (this.store.memory.recordTime(record.raw) ?? record.message?.chat_time ?? turn.completedAt ?? scope.enabledAt!) >= scope.enabledAt!)) return;
     this.observeTurn(source, turn);
     const session = this.store.registerSession({ agentType: 'prime-agent', ...source });
     const current = this.store.startTurn(session.id, turn.key);

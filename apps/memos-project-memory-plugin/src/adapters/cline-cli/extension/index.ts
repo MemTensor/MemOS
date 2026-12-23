@@ -10,7 +10,7 @@ import { guidanceStart, memoryGuidance } from '../../_shared/memory-guidance.ts'
 const contextStart = '<memos-project-memory-context>';
 function hostContext(value: Data): boolean {
  const metadata=object(value.metadata);
- return isInjected(value)||metadata.displayRole==='system'||metadata.userRunSpan===0;
+ return isInjected(value)||metadata.kind==='compaction_summary'||metadata.displayRole==='system'||metadata.userRunSpan===0;
 }
 function userMessage(value: Data): boolean {
  return value.role==='user'&&!hostContext(value)

@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { profiles } from '../registry.ts';
@@ -10,11 +10,19 @@ export function manifestPath(profile: AdapterProfile, home: string): string {
 }
 
 export function adapterConfigured(agentType: string, home = homedir()): boolean {
+ return !!captureInstallation(agentType,home);
+}
+
+export function captureInstallation(agentType: string, home = homedir()) {
  const profile = profiles.find(profile => profile.agentId === agentType);
- if (!profile) return false;
+ if (!profile) return;
  try {
-  const manifest = JSON.parse(readFileSync(manifestPath(profile, home), 'utf8'));
-  return !!manifest && typeof manifest === 'object' && !Array.isArray(manifest)
-   && Object.keys(manifest).length > 0 && manifest.installed !== false;
- } catch { return false; }
+  const path = manifestPath(profile,home);
+  const manifest = JSON.parse(readFileSync(path, 'utf8'));
+  if (manifest && typeof manifest === 'object' && !Array.isArray(manifest)
+   && Object.keys(manifest).length > 0 && manifest.installed !== false) {
+   const instant = Date.parse(manifest.installedAt);
+   return { installedAt: Number.isFinite(instant) ? new Date(instant).toISOString() : statSync(path).birthtime.toISOString() };
+  }
+ } catch { return; }
 }

@@ -2,7 +2,8 @@ import { adapterConfigured } from '../adapters/installer.ts';
 import { isoTime } from '../adapters/_shared/transcript.ts';
 import { randomUUID } from 'node:crypto';
 import { chmodSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { captureInstallation } from '../adapters/_shared/installation.ts';
+import { basename, isAbsolute, resolve } from 'node:path';
 import type { Store, Session } from './store.ts';
 
 export interface MemoryScope {
@@ -20,8 +21,10 @@ export interface MemoryScope {
 /** A project is discoverable independently; only its Agent binding admits memory work. */
 export class MemoryScopes {
     private store: Store;
+    private writable: boolean;
     constructor(store: Store, path?: string) {
         this.store = store;
+        this.writable = path !== undefined;
         if (path === undefined) return;
         const columns = store.rows('PRAGMA table_info(project_agents)');
         const migrated = columns.some(column => column.name === 'id');
@@ -39,6 +42,10 @@ export class MemoryScopes {
                 if (!store.rows('PRAGMA table_info(bindings)').some(item => item.name === column))
                     store.db.exec(`ALTER TABLE bindings ADD COLUMN ${column} TEXT`);
             store.db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS project_agent_scope ON project_agents(id);
+CREATE TABLE IF NOT EXISTS agent_capture_periods(
+    agentType TEXT NOT NULL, startedAt TEXT NOT NULL, endedAt TEXT, installationId TEXT NOT NULL,
+    PRIMARY KEY(agentType,startedAt));
+CREATE UNIQUE INDEX IF NOT EXISTS active_agent_period ON agent_capture_periods(agentType) WHERE endedAt IS NULL;
 CREATE TABLE IF NOT EXISTS capture_windows(id INTEGER PRIMARY KEY AUTOINCREMENT,scopeId TEXT NOT NULL,startedAt TEXT NOT NULL,endedAt TEXT);
 CREATE UNIQUE INDEX IF NOT EXISTS capture_window_open ON capture_windows(scopeId) WHERE endedAt IS NULL;`);
             if (!migrated) {
@@ -92,9 +99,48 @@ ON CONFLICT(projectId,agentType) DO UPDATE SET id=excluded.id`).run(projectId, a
         return { ...scope, baseUrl: binding?.baseUrl ?? '', connectionId: binding?.connectionId ?? '', spaceIds: binding?.spaceIds ?? [], enabledAt: open && this.configured(String(scope.agentType)) ? String(open.startedAt) : null } as MemoryScope;
     }
 
-    all(): MemoryScope[] {
-        return this.store.rows('SELECT id FROM project_agents WHERE id IS NOT NULL AND EXISTS(SELECT 1 FROM bindings WHERE objectId=project_agents.id) ORDER BY projectId,agentType')
+    all(includeLocal = false): MemoryScope[] {
+        return this.store.rows('SELECT id FROM project_agents WHERE id IS NOT NULL AND (EXISTS(SELECT 1 FROM bindings WHERE objectId=project_agents.id) OR (? AND EXISTS(SELECT 1 FROM sessions WHERE objectId=project_agents.id))) ORDER BY projectId,agentType',Number(includeLocal))
             .map(row => this.get(String(row.id))!);
+    }
+
+    // Manifest identity survives upgrades. Missing/partially written files suspend observation
+    // without advancing a watermark. A fresh install carries a different installedAt.
+    captureStart(agentType: string): string | undefined {
+        const installation = captureInstallation(agentType, this.store.home);
+        if (!installation) return;
+        const prior = this.store.row('SELECT startedAt,installationId FROM agent_capture_periods WHERE agentType=? AND endedAt IS NULL', agentType);
+        const identity = installation.installedAt;
+        if (prior?.installationId === identity) return String(prior.startedAt);
+        const start = installation.installedAt;
+        if (this.writable) {
+            this.store.db.prepare('UPDATE agent_capture_periods SET endedAt=? WHERE agentType=? AND endedAt IS NULL').run(start, agentType);
+            this.store.db.prepare('INSERT OR IGNORE INTO agent_capture_periods VALUES(?,?,NULL,?)').run(agentType,start,identity);
+        }
+        return start;
+    }
+
+    // Local scopes intentionally carry no cloud credentials or destinations.
+    local(agentType: string, cwd: string, create = true): (MemoryScope & { enabledAt: string }) | undefined {
+        if (!isAbsolute(cwd)) return;
+        const enabledAt = this.captureStart(agentType);
+        if (!enabledAt) return;
+        const root = resolve(cwd), name = basename(root) || root;
+        const project = this.store.projectForDirectory(root) ?? (create && this.writable ? this.store.createProject(name,root) : undefined);
+        const id = !project ? '' : create && this.writable ? this.ensure(project.id,agentType)
+            : String(this.store.row('SELECT id FROM project_agents WHERE projectId=? AND agentType=?',project.id,agentType)?.id ?? '');
+        return { id, agentType, projectId: project?.id ?? '', root, name, enabledAt, spaceIds: [], connectionId: '', baseUrl: '' };
+    }
+    localSession(session: Pick<Session, 'objectId' | 'agentType' | 'cwd' | 'parentNativeSessionId'>) {
+        const scope = this.get(session.objectId);
+        if (!scope || scope.agentType !== session.agentType || (!session.parentNativeSessionId && resolve(session.cwd) !== scope.root)) return;
+        return this.local(scope.agentType,scope.root);
+    }
+    accepts(scopeId: string, sourceTime?: string) {
+        const scope = this.store.row('SELECT agentType FROM project_agents WHERE id=?', scopeId);
+        const start = scope && this.captureStart(String(scope.agentType));
+        const time = isoTime(sourceTime);
+        return !!start && (!time || time >= start);
     }
 
     resolve(agentType: string, cwd: string, requireCurrentConnection = true): MemoryScope | undefined {

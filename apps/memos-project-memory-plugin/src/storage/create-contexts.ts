@@ -44,7 +44,12 @@ export class CreateContexts {
 CREATE TABLE IF NOT EXISTS create_contexts(token TEXT PRIMARY KEY,agentType TEXT NOT NULL,nativeSessionId TEXT NOT NULL,cwd TEXT NOT NULL,nativeTurnId TEXT NOT NULL,startedAt TEXT NOT NULL,endedAt TEXT,current INTEGER NOT NULL DEFAULT 1,state TEXT NOT NULL DEFAULT 'ready',request TEXT,result TEXT,nativeAnswerId TEXT,UNIQUE(agentType,nativeSessionId,nativeTurnId));
 CREATE UNIQUE INDEX IF NOT EXISTS create_current ON create_contexts(agentType,nativeSessionId) WHERE current=1;
 CREATE TABLE IF NOT EXISTS create_space_boundaries(scopeId TEXT NOT NULL,spaceId TEXT NOT NULL,baseUrl TEXT NOT NULL,startedAfter TEXT NOT NULL,PRIMARY KEY(scopeId,spaceId,baseUrl));
-CREATE TABLE IF NOT EXISTS create_turn_exclusions(agentType TEXT NOT NULL,nativeSessionId TEXT NOT NULL,nativeTurnId TEXT NOT NULL,token TEXT NOT NULL,PRIMARY KEY(agentType,nativeSessionId,nativeTurnId));`);
+CREATE TABLE IF NOT EXISTS creation_upload_grants(
+ scopeId TEXT NOT NULL,spaceId TEXT NOT NULL,connectionId TEXT NOT NULL,boundAt TEXT NOT NULL,
+ nativeSessionId TEXT NOT NULL,nativeTurnId TEXT NOT NULL,
+ PRIMARY KEY(scopeId,spaceId,nativeSessionId,nativeTurnId),
+ FOREIGN KEY(scopeId,spaceId) REFERENCES bindings(objectId,spaceId) ON DELETE CASCADE);
+`);
         if (!store.rows('PRAGMA table_info(create_contexts)').some(column => column.name === 'nativeAnswerId'))
             store.db.exec('ALTER TABLE create_contexts ADD COLUMN nativeAnswerId TEXT');
         if (!store.rows('PRAGMA table_info(create_hosts)').some(column => column.name === 'overviewDelivered'))
@@ -106,80 +111,29 @@ CREATE TABLE IF NOT EXISTS create_turn_exclusions(agentType TEXT NOT NULL,native
         if (session.objectId !== scope.id || session.cwd !== scope.root) return;
         return { sessionId: session.id, conversationId: this.store.startTurn(session.id, context.nativeTurnId).id };
     }
-    private hasExclusions(agentType: string, nativeSessionId: string): boolean {
-        const seen = new Set<string>();
-        while (nativeSessionId && !seen.has(nativeSessionId)) {
-            seen.add(nativeSessionId);
-            if (this.store.row("SELECT 1 FROM create_contexts WHERE agentType=? AND nativeSessionId=? AND state<>'ready' LIMIT 1", agentType, nativeSessionId)) return true;
-            const host = this.store.row('SELECT parentNativeSessionId FROM create_hosts WHERE agentType=? AND nativeSessionId=?', agentType, nativeSessionId);
-            const session = host?.parentNativeSessionId ? undefined : this.store.row('SELECT parentNativeSessionId FROM sessions WHERE agentType=? AND nativeSessionId=?', agentType, nativeSessionId);
-            nativeSessionId = String(host?.parentNativeSessionId ?? session?.parentNativeSessionId ?? '');
-        }
-        return false;
-    }
-    excluded(agentType: string, nativeSessionId: string, nativeTurnId?: string, sourceTime?: string): boolean {
-        const origin = nativeSessionId;
-        if (nativeTurnId && this.store.row('SELECT 1 FROM create_turn_exclusions WHERE agentType=? AND nativeSessionId=? AND nativeTurnId=?', agentType, origin, nativeTurnId)) return true;
-        const seen = new Set<string>();
-        while (nativeSessionId && !seen.has(nativeSessionId)) {
-            seen.add(nativeSessionId);
-            const rows = this.store.rows("SELECT token,nativeTurnId,nativeAnswerId,startedAt,endedAt FROM create_contexts WHERE agentType=? AND nativeSessionId=? AND state<>'ready'", agentType, nativeSessionId);
-            // Native question/answer evidence supplies the exact turn, even if no command runs in the following turn.
-            const match = rows.find(row => nativeTurnId === row.nativeTurnId || !row.nativeAnswerId && sourceTime && Date.parse(sourceTime) >= Date.parse(String(row.startedAt))
-                && (!row.endedAt || Date.parse(sourceTime) < Date.parse(String(row.endedAt))));
-            if (match) {
-                if (nativeTurnId) this.store.db.prepare('INSERT OR IGNORE INTO create_turn_exclusions VALUES(?,?,?,?)').run(agentType, origin, nativeTurnId, String(match.token));
-                return true;
-            }
-            const host = this.store.row('SELECT parentNativeSessionId FROM create_hosts WHERE agentType=? AND nativeSessionId=?', agentType, nativeSessionId);
-            const session = host?.parentNativeSessionId ? undefined : this.store.row('SELECT parentNativeSessionId FROM sessions WHERE agentType=? AND nativeSessionId=?', agentType, nativeSessionId);
-            nativeSessionId = String(host?.parentNativeSessionId ?? session?.parentNativeSessionId ?? '');
-        }
-        return false;
-    }
     private turnIdentity(sessionId: string, conversationId: string) {
         const session = this.store.session(sessionId);
         const turn = this.store.row('SELECT nativeKey,createdAt,completedAt FROM turns WHERE id=? AND sessionId=?', conversationId, sessionId);
         if (!session || !turn) return undefined;
         const round = this.store.row('SELECT rootTurnId,startedAt,completedAt FROM codex_rounds WHERE conversationId=?', conversationId);
         const context = this.store.row('SELECT startedAt,state FROM create_contexts WHERE agentType=? AND nativeSessionId=? AND nativeTurnId=?', session.agentType, session.nativeSessionId, String(round?.rootTurnId ?? turn.nativeKey));
-        const first = this.store.row("SELECT coalesce(json_extract(message,'$.chat_time'),createdAt) AS time FROM traces WHERE sessionId=? AND conversationId=? AND json_extract(message,'$.role')='user' ORDER BY id LIMIT 1", sessionId, conversationId);
+        const first = this.store.row("SELECT coalesce(json_extract(message,'$.chat_time'),receivedAt) AS time FROM traces WHERE sessionId=? AND conversationId=? AND json_extract(message,'$.role')='user' ORDER BY id LIMIT 1", sessionId, conversationId);
         const time = context?.startedAt ?? round?.startedAt ?? first?.time;
         return { session, nativeTurnId: String(round?.rootTurnId ?? turn.nativeKey), time: time ? String(time) : undefined,
             completedAt: round?.completedAt ?? turn.completedAt, registered: !!context };
     }
-    recordExcluded(sessionId: string, nativeTurnId: string | undefined, sourceTime: string | undefined): boolean {
-        const session = this.store.session(sessionId);
-        if (!session) return false;
-        if (!this.hasExclusions(session.agentType, session.nativeSessionId)) return false;
-        const turn = nativeTurnId ? this.store.row('SELECT id FROM turns WHERE sessionId=? AND nativeKey=turn_key(?)', sessionId, nativeTurnId)
-            : session.currentTurnId ? { id: session.currentTurnId } : undefined;
-        if (turn && this.turnIdentity(sessionId, String(turn.id))?.time) return this.turnExcluded(sessionId, String(turn.id));
-        return this.excluded(session.agentType, session.nativeSessionId, nativeTurnId, sourceTime);
+    grantCreation(scopeId: string, spaceId: string, session: string, turn?: string) {
+        if (!turn) return;
+        this.store.db.prepare(`INSERT OR REPLACE INTO creation_upload_grants
+            SELECT objectId,spaceId,connectionId,boundAt,?,? FROM bindings WHERE objectId=? AND spaceId=?`)
+            .run(session,turn,scopeId,spaceId);
     }
-    turnExcluded(sessionId: string, conversationId: string): boolean {
-        const session = this.store.session(sessionId);
-        if (!session || !this.hasExclusions(session.agentType, session.nativeSessionId)) return false;
-        const turn = this.turnIdentity(sessionId, conversationId);
-        if (!turn) return false;
-        if (this.excluded(turn.session.agentType, turn.session.nativeSessionId, turn.nativeTurnId, turn.time)) return true;
-        if (turn.registered) return false;
-        // A prompt Hook can run after the source-native round has already begun.
-        // Reconcile that execution interval once, then retain its exact identity
-        // so late records cannot be reassigned when the next prompt arrives.
-        if (!turn.time) return false;
-        const start = Date.parse(turn.time), end = turn.completedAt ? Date.parse(String(turn.completedAt)) : Infinity;
-        const nextUser = this.store.rows("SELECT coalesce(json_extract(message,'$.chat_time'),createdAt) AS time FROM traces WHERE sessionId=? AND conversationId<>? AND json_extract(message,'$.role')='user'", sessionId, conversationId)
-            .reduce((next, row) => { const value = Date.parse(String(row.time)); return value > start ? Math.min(next, value) : next; }, Infinity);
-        // A context already matched to another native turn cannot identify this one, even when timestamps tie.
-        const context = this.store.rows(`SELECT c.token,c.startedAt,c.state FROM create_contexts c WHERE c.agentType=? AND c.nativeSessionId=? AND c.nativeAnswerId IS NULL
-            AND NOT EXISTS (SELECT 1 FROM turns u WHERE u.sessionId=? AND u.nativeKey=turn_key(c.nativeTurnId) AND u.id<>?) ORDER BY c.startedAt`,
-            turn.session.agentType, turn.session.nativeSessionId, sessionId, conversationId)
-            .find(context => Date.parse(String(context.startedAt)) >= start && Date.parse(String(context.startedAt)) < nextUser
-                && (end < start || Date.parse(String(context.startedAt)) <= end));
-        if (!context || context.state === 'ready') return false;
-        this.store.db.prepare('INSERT OR IGNORE INTO create_turn_exclusions VALUES(?,?,?,?)').run(turn.session.agentType, turn.session.nativeSessionId, turn.nativeTurnId, String(context.token));
-        return true;
+    granted(sessionId: string, conversationId: string, spaceId: string) {
+        return !!this.store.row(`SELECT 1 FROM sessions s JOIN turns u ON u.sessionId=s.id
+            JOIN creation_upload_grants g ON g.scopeId=s.objectId AND g.nativeSessionId=s.nativeSessionId
+            JOIN bindings b ON b.objectId=g.scopeId AND b.spaceId=g.spaceId
+                AND b.connectionId=g.connectionId AND b.boundAt=g.boundAt
+            WHERE s.id=? AND u.id=? AND g.spaceId=? AND u.nativeKey=turn_key(g.nativeTurnId)`,sessionId,conversationId,spaceId);
     }
     markBinding(scopeId: string, spaceId: string, baseUrl: string) {
         const binding = this.store.row('SELECT boundAt,connectionId FROM bindings WHERE objectId=? AND spaceId=? AND baseUrl=?', scopeId, spaceId, baseUrl);
@@ -192,7 +146,7 @@ CREATE TABLE IF NOT EXISTS create_turn_exclusions(agentType TEXT NOT NULL,native
         const boundary = this.store.row('SELECT startedAfter FROM create_space_boundaries WHERE scopeId=? AND spaceId=? AND connectionId=?', session.objectId, spaceId, this.store.connectionId(baseUrl));
         const ids = new Set(rows.map(row => row.conversationId));
         for (const id of ids) {
-            if (typeof id === 'string' && this.turnExcluded(sessionId, id)) return false;
+            if (typeof id === 'string' && this.granted(sessionId,id,spaceId)) continue;
             const turn = boundary && typeof id === 'string' ? this.turnIdentity(sessionId, id) : undefined;
             if (boundary && (!turn?.time || Date.parse(turn.time) <= Date.parse(String(boundary.startedAfter)))) return false;
         }

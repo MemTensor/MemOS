@@ -126,16 +126,16 @@ export async function readDoubaoTurn(turn: DoubaoTurn & { endedAt?: number }, ho
 
 export async function captureDoubaoTurn(store: Store, turn: DoubaoTurn & { endedAt?: number }, home = homedir(), stillEnabled: () => boolean | Promise<boolean> = () => true): Promise<'complete' | 'pending' | 'inactive'> {
   const time = new Date(turn.startedAt).toISOString();
-  const scope = store.memory.resolve('doubao-work', turn.root);
-  if (!scope || scope.root !== turn.root || !store.memory.allows(scope.id, time)) return 'inactive';
+  const scope = store.memory.local('doubao-work', turn.root);
+  if (!scope || scope.root !== turn.root || !store.memory.accepts(scope.id, time)) return 'inactive';
   const completed = () => store.row(`SELECT t.completedAt FROM sessions s JOIN turns t ON t.sessionId=s.id
     WHERE s.agentType='doubao-work' AND s.nativeSessionId=? AND s.cwd=? AND s.objectId=? AND t.nativeKey=turn_key(?)`, turn.sessionId, turn.root, scope.id, turn.questionId)?.completedAt;
   if (completed()) return 'complete';
   const records = await readDoubaoTurn(turn, home);
   if (!await stillEnabled()) return 'inactive';
-  const current = store.memory.resolve('doubao-work', turn.root);
+  const current = store.memory.local('doubao-work', turn.root);
   if (current?.id !== scope.id || current.root !== turn.root || current.enabledAt !== scope.enabledAt
-    || current.connectionId !== scope.connectionId || !store.memory.allows(scope.id, time)) return 'inactive';
+    || current.connectionId !== scope.connectionId || !store.memory.accepts(scope.id, time)) return 'inactive';
   if (!records) return 'pending';
   if (completed()) return 'complete';
   store.db.exec('BEGIN');

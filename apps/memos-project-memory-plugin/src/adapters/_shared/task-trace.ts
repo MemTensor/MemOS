@@ -2,8 +2,42 @@ import type { Message, TraceInput } from '../types.ts';
 import { asMessage, messageMetadata, object } from './transcript.ts';
 import { normalizeWorkBuddyRecord } from '../workbuddy/normalize.ts';
 
+/** Host-generated context is not evidence of a prompt, answer or turn boundary. */
+export function isInternalTranscriptRecord(agentType: string, raw: Record<string, unknown>): boolean {
+  switch (agentType) {
+    case 'claude-code':
+      return raw.type === 'api-request-blob' || raw.type === 'user' && object(raw.message).role === 'user' && raw.isCompactSummary === true;
+    case 'workbuddy':
+    case 'codebuddy-cli': {
+      const data = object(raw.providerData);
+      if (data.startsNewUserRequest === true || data.isPtlRecovery || data.isMediaBodyRecovery) return false;
+      if (agentType === 'workbuddy') return raw.type === 'message' && raw.role === 'user' && data.isCompactInternal === true;
+      const role = raw.role ?? object(raw.message).role;
+      return role === 'user' && (data.isCompactInternal === true || data.isManualCompactCommand === true && data.startsNewUserRequest === false)
+        || role === 'assistant' && data.isCompactInternal === true && data.isSummary === true;
+    }
+    case 'qwenwork-cn': {
+      const update = object(raw.update ?? object(raw.params).update);
+      return raw.isCompactSummary === true || raw.type === 'system' && raw.subtype === 'compact_boundary'
+        || ['compaction_update','compaction_summary_chunk'].includes(String(update.sessionUpdate ?? raw.type));
+    }
+    case 'kimi-code': {
+      const origin = object(object(raw.message).origin ?? raw.origin);
+      return ['context.apply_compaction','compaction.started','compaction.completed','full_compaction.begin','full_compaction.cancel'].includes(String(raw.type))
+        || origin.kind === 'compaction_summary' || origin.kind === 'injection'
+          && (origin.variant === 'compaction_elision' || origin.variant === 'compaction_continuation');
+    }
+    case 'qwen-code': return raw.type === 'system' && raw.subtype === 'chat_compression';
+    case 'grok-build': return raw.type === 'system' && raw.subtype === 'compact_boundary';
+    case 'factory-droid': return raw.type === 'compaction_state' || raw.type === 'session_compacted';
+    case 'deepagents-dcode': return object(object(raw.message).additional_kwargs ?? raw.additional_kwargs).lc_source === 'summarization';
+    default: return false;
+  }
+}
+
 /** Only task messages enter storage/upload; host bookkeeping has no fallback message. */
 export function normalizeTaskTrace(agentType: string, record: TraceInput): TraceInput | undefined {
+  if (isInternalTranscriptRecord(agentType, object(record.raw))) return;
   if (agentType === 'workbuddy') record = normalizeWorkBuddyRecord(record);
   const raw = object(record.raw), data = object(raw.data);
   let message: Message | undefined;

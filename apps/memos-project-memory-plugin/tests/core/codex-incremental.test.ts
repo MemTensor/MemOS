@@ -25,7 +25,7 @@ async function fixture(t: test.TestContext, configure = false) {
   const service = new PluginService(join(directory, 'data'), { codexRoots: [sources] });
   if (configure) service.configure({apiKey:'fixture'});
   service.store.bindProject('Project', project, 'A', service.config.value.baseUrl, 'codex-cli');
-  service.store.db.exec("UPDATE capture_windows SET startedAt='2025-01-01T00:00:00.000Z'");
+  service.store.db.exec("UPDATE agent_capture_periods SET startedAt='2025-01-01T00:00:00.000Z'; UPDATE capture_windows SET startedAt='2025-01-01T00:00:00.000Z'");
   t.after(async () => { await service.stop(); await rm(directory, { recursive: true, force: true }); });
   return { service, sources, project };
 }
@@ -110,7 +110,7 @@ test('cold Codex recovery keeps real HTTP health probes responsive during parsin
   assert.equal(service.store.rows('SELECT * FROM codex_rounds').length, 300);
 });
 
-test('a binding change during background parsing discards the plan without persisting a stale checkpoint', async t => {
+test('a binding change during background parsing preserves the local checkpoint without authorizing a new destination', async t => {
   const { service, sources, project } = await fixture(t);
   const path = join(sources, 'rollout-rebind.jsonl');
   await writeFile(path, jsonl([meta('rebound', project), ...turn('before-rebind', 1)]));
@@ -118,10 +118,11 @@ test('a binding change during background parsing discards the plan without persi
   const scope = service.store.memory.resolve('codex-cli', project)!;
   service.store.unbind(scope.id, 'A');
   await work;
-  assert.equal(service.store.rows('SELECT * FROM traces').length, 0);
-  assert.equal(service.store.rows('SELECT * FROM codex_sources').length, 0);
+  assert.equal(service.store.rows('SELECT * FROM traces').length, 2);
+  assert.equal(service.store.rows('SELECT * FROM codex_sources').length, 1);
+  assert.equal(service.store.rows('SELECT * FROM batch_deliveries').length, 0);
   service.store.bind(scope.id, 'A', service.config.value.baseUrl);
-  service.store.db.exec("UPDATE capture_windows SET startedAt='2025-01-01T00:00:00.000Z' WHERE endedAt IS NULL");
+  service.store.db.exec("UPDATE agent_capture_periods SET startedAt='2025-01-01T00:00:00.000Z'; UPDATE capture_windows SET startedAt='2025-01-01T00:00:00.000Z' WHERE endedAt IS NULL");
   await service.codex.flush(true);
   assert.equal(service.store.rows('SELECT * FROM traces').length, 2);
 });
@@ -412,7 +413,8 @@ test('Codex reuses directory ownership only during selection and filters all rec
   const { service, sources, project } = await fixture(t);
   const { store, codex } = service;
   const start = row('event_msg',{},10).timestamp;
-  store.db.prepare('UPDATE capture_windows SET startedAt=?').run(start);
+  store.db.prepare('UPDATE agent_capture_periods SET startedAt=?').run(start);
+      store.db.prepare('UPDATE capture_windows SET startedAt=?').run(start);
   for (let i=0;i<4;i++) {
     const id = 'same-dir-' + i;
     await writeFile(join(sources,'rollout-' + id + '.jsonl'), jsonl([meta(id,project), ...turn(id+'-old',1), ...turn(id+'-at',9),
@@ -432,7 +434,7 @@ test('Codex reuses directory ownership only during selection and filters all rec
   assert.ok(get.mock.callCount() < 30);
   const scope = store.memory.resolve('codex-cli',project)!;
   store.unbind(scope.id,'A');
-  assert.equal(await codex.plan(true),undefined);
+  assert.ok(await codex.plan(true));
 });
 
 test('incremental parsing keeps pending input and late turn corrections isolated from earlier checkpoints', async t => {
