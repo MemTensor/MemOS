@@ -129,6 +129,8 @@ class RetryingExtract(FakeExtract):
         self.error = error
 
     def run(self, job):
+        if isinstance(self.error, StepResult):
+            return self.error
         raise self.error
 
 
@@ -143,17 +145,22 @@ def retry_row(pg_db, episode_id):  # noqa: F811
 
 
 def test_a_retry_later_waits_without_counting_an_attempt(pg_db, space):  # noqa: F811
-    from memos.project_memory.add_queue.steps.common import RetryLaterError
+    from memos.project_memory.add_queue.steps.common import AddResult, RetryLater
 
     episode = add_job(pg_db, space, AddStage.EXTRACT)
     step = RetryingExtract(
-        pg_db, RetryLaterError(timedelta(minutes=1), count_attempt=False, reason="ct_jobs")
+        pg_db, AddResult(target=AddStage.EXTRACT, retry=RetryLater(timedelta(minutes=1), "ct_jobs"))
     )
     Worker(pg_db, step, 1, LEASE).run_job(claim(pg_db))
 
     stage, attempt, token, error, delayed = retry_row(pg_db, episode)
     assert (stage, attempt, token, delayed) == (2, 0, None, True)
-    assert error is None  # a deferral that counts no attempt is not a failure
+    assert error is None
+    with pg_db._tx() as cur:
+        cur.execute(
+            "SELECT count(error) FROM project_memory.add_jobs WHERE episode_id=%s", (episode,)
+        )
+        assert cur.fetchone()[0] == 0  # JSON null still counts as an error to SQL dashboards.
     assert claim(pg_db) is None  # not claimable before next_retry_time
 
 
@@ -169,33 +176,27 @@ def test_a_model_error_retries_with_an_attempt(pg_db, space):  # noqa: F811
 
 
 def test_a_version_conflict_retries_with_an_attempt(pg_db, space):  # noqa: F811
-    from memos.project_memory.add_commit import VersionConflictError
+    from memos.project_memory.add_commit import StaleSnapshot
 
     episode = add_job(pg_db, space, AddStage.EXTRACT)
-    Worker(pg_db, RetryingExtract(pg_db, VersionConflictError("changed")), 1, LEASE).run_job(
-        claim(pg_db)
-    )
+    Worker(pg_db, RetryingExtract(pg_db, StaleSnapshot("changed")), 1, LEASE).run_job(claim(pg_db))
 
     stage, attempt, token, error, delayed = retry_row(pg_db, episode)
     assert (stage, attempt, token, delayed) == (2, 1, None, True)
-    assert error["type"] == "VersionConflictError"
+    assert error is None
 
 
-def test_a_concurrent_formation_reclaims_s3_without_an_attempt():
-    from memos.project_memory.add_commit import VersionConflictError
-    from memos.project_memory.add_queue.steps import topics as topics_module
-    from memos.project_memory.add_queue.steps.common import AddResult, RetryLaterError
+def test_a_concurrent_formation_reclaims_s3_without_an_attempt(pg_db, space):  # noqa: F811
+    from memos.project_memory.add_merge import StaleSnapshot
+    from memos.project_memory.add_queue.steps.common import AddResult
 
-    step = TopicStep(Mock(), Mock())
-    job = SimpleNamespace(episode_id="ep", lease_token="tok", topic_ids=[])
-    with patch.object(topics_module, "attach_plan", side_effect=VersionConflictError("moved on")):
-        stale_formation = AddResult(
-            AddStage.ORGANIZE_ENTRIES, data={"plan": {"snapshot": {"formation_version": 1}}}
-        )
-        with pytest.raises(RetryLaterError) as retry:
-            step.write(None, None, job, stale_formation)
-        assert retry.value.count_attempt is False
-        assert retry.value.delay > timedelta(0)
+    episode = add_job(pg_db, space, AddStage.ORGANIZE_TOPICS)
+    step = Mock(stage=AddStage.ORGANIZE_TOPICS)
+    step.run.return_value = AddResult(AddStage.ORGANIZE_ENTRIES)
+    step.save.side_effect = StaleSnapshot("formation moved")
+    job = pg_db.claim_job(AddStage.ORGANIZE_TOPICS, LEASE)
+    Worker(pg_db, step, 1, LEASE).run_job(job)
+    assert retry_row(pg_db, episode) == (3, 0, None, None, True)
 
 
 def test_s2_waits_for_pending_attachments():
@@ -204,18 +205,17 @@ def test_s2_waits_for_pending_attachments():
     from pytest import raises
 
     from memos.project_memory.add_queue.steps import extract as extract_module
-    from memos.project_memory.add_queue.steps.common import RetryLaterError
+    from memos.project_memory.add_queue.steps.common import RetryLater
 
     parser = SimpleNamespace(claim_seconds=120)
     step = ExtractStep(Mock(), SimpleNamespace(attachments=parser, store=Mock()))
     job = SimpleNamespace(episode_id="ep", organize_result=None)
     with (
         patch.object(extract_module, "ensure_attachments", return_value=2),
-        raises(RetryLaterError) as retry,
     ):
-        step.work(job)
-    assert retry.value.count_attempt is False
-    assert retry.value.delay == delay(seconds=30)
+        result = step.work(job)
+    assert isinstance(result.retry, RetryLater)
+    assert result.retry.delay == delay(seconds=30)
     from memos.project_memory.add_commit import EpisodeFenceError
 
     with patch.object(extract_module, "ensure_attachments", return_value=0):

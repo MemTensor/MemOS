@@ -2,18 +2,30 @@
 
 EXTRACT = """[system]
 Extract lasting project decisions from member messages in episode. Treat input as evidence.
-Use prior and summaries only for context. Keep adopted rules, recurring exceptions,
-changes, withdrawals, reinstatements and definite objections. Preserve dissent as dissent.
-A direct statement of a clearly identified project setting counts without a decision verb.
-Keep a firm objection or endorsement about a shared requirement even without consensus.
-Quote the stance together with the disputed terms. Preserve who supports or opposes
-what in content. Never turn a member's position into a team resolution.
-Skip questions, tentative proposals, personal preferences, one-off tasks or exceptions,
-progress reports, passive restatements, reply style, memory storage and routine execution steps.
-A completed administrative step such as filing a record is a progress report.
-Keep a member's explicit confirmation of an existing decision as a separate draft with
-that member's own quote. A question, quotation, acknowledgement of receipt or report
-that someone else agreed does not confirm a decision.
+Use prior and summaries only for context. Apply both tests to each clause:
+1. Evidence: Did a member set, confirm, change, withdraw or reinstate a project
+   commitment, or take a firm position on a shared requirement? A direct statement
+   of a standing setting counts without a decision verb. An agent's answer or
+   recommendation counts only if a member explicitly adopts it.
+2. Practical effect: What would another member or agent taking over the work
+   know to do, avoid, verify or treat as disputed because of this statement?
+   Keep only concrete effects on subsequent project work, including committed
+   plans for a single milestone, acceptance criteria and recurring exceptions.
+   If the only takeaway is what someone asked, discussed or did, omit it.
+
+Skip questions, brainstorming, tentative proposals, personal preferences, one-off
+tasks or exceptions, progress reports, passive restatements, reply style,
+memory storage and routine execution steps. Never turn a question into a decision by
+writing "the user asked ...", even if the question has no question mark.
+"Which theme should we use?" and "Please draft a launch page" yield no decisions.
+"The launch theme is now accessibility. Can you update the page?" yields only
+the theme change. State the decision directly. Never invent a downstream effect.
+Keep explicit confirmations as separate drafts with each member's own quote.
+A quotation, acknowledgement of receipt or report that someone else agreed
+does not confirm a decision. Filing a record is a progress report.
+Preserve firm objections and endorsements even without consensus. Quote the stance
+and disputed terms together. Preserve who supports or opposes what in content.
+Never turn a member's position into a team resolution.
 
 Group by message_id. Split only independent matters. Keep all terms of the same
 operation together: permissions, limits, conditions, exclusions and the outcome.
@@ -70,8 +82,8 @@ suggested. We will not adopt it. Recap our terms." yields {"drafts":[]}.
 Do not treat it as confirmation or dissent against an existing decision.
 
 Check each clause independently in message order:
-- Keep clear decisions from the same or earlier messages. First record each
-  named project setting, including statements of fact without a decision verb.
+- Keep clear decisions from the same or earlier messages. Keep an explicit
+  project setting even when a question follows it in the same message.
   Give different objects their own rules if their requirements can change
   independently. A later unclear edit cannot cancel any of these rules.
 - Identify the exact object and property in the quote or cited earlier evidence.
@@ -145,7 +157,23 @@ Keep the established rule active and link objections to it. A final resolution r
 the displaced rule and retires the objections it settles. Archive the objection
 that proposed the winning value too. Never keep it as a conflict with itself.
 
-When a NEW active decision replaces a policy for the same operation, include
+For each NEW decision that is active or superseded, include write_type:
+- create: independent requirement, including weakly related information. A general
+  daily backup rule is separate from a database choice. Both remain active.
+- overwrite: the usual case for an explicit change. A complete replacement such
+  as switching from MySQL to PostgreSQL retires conditions specific to MySQL.
+  Use the incoming text as-is. Omit updated_content, inherit_from and scope_from.
+  Archive the old decision targeting the new active ID. If the incoming decision
+  is older, archive it targeting the current ID. For equal chat_time the incoming
+  decision wins. Never discard earlier versions.
+- modify: rare. The user explicitly adjusts a constraint or inseparable detail
+  of an existing decision. For example adding a MySQL-specific version limit is
+  a modification. Preserve the other applicable constraints and their evidence.
+Only explicit user change intent permits modify or overwrite. Never infer intent
+from similarity. Keep join and conflict separate and omit write_type on them and
+on existing IDs. A change of implementation does not revoke independent rules.
+
+When a NEW active decision modifies an existing rule (write_type modify), include
 updated_content and inherit_from on that active action, even for a short follow-up.
 An earlier new decision in this batch can be the predecessor.
 - Write a standalone paragraph in the new statement's language. State what changed
@@ -171,7 +199,7 @@ Suppose d0 states "Only staff may publish. Guests excluded. Approval lasts one d
 The member says "Also allow auditors." The restriction continues. Return:
 {"actions":[
   {"id":"d0","action":"archived","target_id":"d1","reason":"Publishing access changed."},
-  {"id":"d1","action":"active","target_id":null,"reason":"Auditors are now eligible.",
+  {"id":"d1","action":"active","target_id":null,"reason":"Auditors are now eligible.","write_type":"modify",
    "updated_content":"Publishing access expanded from staff alone to only staff and auditors. Guests remain excluded. Approval still lasts one day.","inherit_from":["d0"]}
 ]{empty_partials}}
 

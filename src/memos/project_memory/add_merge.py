@@ -44,7 +44,7 @@ if TYPE_CHECKING:
     from .judge import ModelHub
 
 
-class VersionConflictError(MemOSError):
+class StaleSnapshot(MemOSError):  # noqa: N818 - abort a stale transaction, never a job error
     """A prepared ChangeSet's storage baseline is no longer current."""
 
 
@@ -296,7 +296,14 @@ def prepare_merge(
         # A decision belongs to the Space, even before a Topic is assigned.
         enabled = enabled - {"decision"}
         try:
-            batch = plan_status(store, hub, out["space_id"], assignments, embedder=embedder)
+            batch = plan_status(
+                store,
+                hub,
+                out["space_id"],
+                assignments,
+                embedder=embedder,
+                overwrites=plan.get("queued_overwrites"),
+            )
         except ModelError:
             if not active():
                 raise
@@ -350,7 +357,7 @@ def prepare_merge(
             if "metadata_basis" in assignment and assignment["metadata_basis"] != metadata_basis(
                 basis
             ):
-                raise VersionConflictError("Refresh the Topic overview before merging")
+                raise StaleSnapshot("Refresh the Topic overview before merging")
             proposed.update(metadata)
         episodes = assignment["episodes"]
         episode_ids = [ep["id"] for ep in episodes]
@@ -459,16 +466,16 @@ def prepare_merge(
 def rebase_append_only(changeset: dict, topics: list[dict]) -> dict:
     """Reapply stable append operations to a fresh scoped baseline without another M05 call."""
     if changeset["kind"] != "append":
-        raise VersionConflictError("Only append ChangeSets can be rebased")
+        raise StaleSnapshot("Only append ChangeSets can be rebased")
     by_id = {topic["id"]: topic for topic in topics}
     result = deepcopy(changeset)
     for edit in result["topics"]:
         current = deepcopy(by_id.get(edit["topic"]["id"]))
         if current is None:
-            raise VersionConflictError("Append target is no longer in scope")
+            raise StaleSnapshot("Append target is no longer in scope")
         if "metadata_basis" in edit:
             if metadata_basis(current) != edit["metadata_basis"]:
-                raise VersionConflictError("Topic overview changed before rebase")
+                raise StaleSnapshot("Topic overview changed before rebase")
             current.update(metadata_basis(edit["topic"]))
         for field in _TOPIC_LISTS:
             current[field] = _extend(current.get(field) or [], edit["append"][field], field)
