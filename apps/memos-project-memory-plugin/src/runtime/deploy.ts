@@ -10,7 +10,7 @@ async function configureAgents() {
       await warn(`${result.id}: ${result.error}`);
     }
     for (const instruction of result.instructions ?? []) {
-      if (instruction.startsWith('MCP registration failed:')) await warn(`${result.id}: ${instruction}`);
+      if (instruction.startsWith('MCP registration failed:') || instruction.startsWith('Grok MCP:')) await warn(`${result.id}: ${instruction}`);
     }
   }
 

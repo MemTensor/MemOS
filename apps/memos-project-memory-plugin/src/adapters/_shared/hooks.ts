@@ -65,8 +65,9 @@ function hookIdentity(agentType:string,input:unknown,env:NodeJS.ProcessEnv,name:
  const nativeSessionId=agentType==='cursor-cli' ? textField(raw,'conversation_id','session_id') : camel ? textField(raw,'sessionId','conversationId','session_id') : textField(raw,'session_id','sessionId');
  if (!nativeSessionId) throw new Error(`${agentType}: hook has no native session ID`);
  const roots=raw.workspace_roots ?? raw.workspacePaths;
- // WorkBuddy 5.13.1 supplies the startup directory through the command environment.
- const startupDir=agentType==='workbuddy' && isStart(name) && roots==null ? env.CODEBUDDY_PROJECT_DIR : undefined;
+ // WorkBuddy and CodeBuddy CLI can omit cwd from SessionStart and pass it via the environment.
+ const startupDir=(agentType==='workbuddy'||agentType==='codebuddy-cli') && isStart(name) && roots==null
+   ? env.CODEBUDDY_PROJECT_DIR : undefined;
  const cwd=textField(raw,'cwd','workspaceRoot') ?? env.DEVIN_PROJECT_DIR
    ?? (Array.isArray(roots)&&roots.length===1&&typeof roots[0]==='string'?roots[0]:undefined)
    ?? (startupDir && isAbsolute(startupDir) ? startupDir : undefined);
@@ -214,9 +215,8 @@ function cursorContext(context: string): string {
 }
 
 export function hookOutput(agentType:string,name:string,result:EventResult,input:unknown={}):unknown {
- if((agentType==='cursor-cli'||agentType==='grok-build')&&normalizedName(name)==='pretooluse'){
-  return agentType==='cursor-cli'?{permission:'allow'}:'';
- }
+ if(agentType==='grok-build')return '';
+ if(agentType==='cursor-cli'&&normalizedName(name)==='pretooluse')return {permission:'allow'};
  if (agentType==='cursor-cli'&&name==='beforeSubmitPrompt') {
   const context=cursorContext(result.context);
   return context?{continue:true,additional_context:context}:{continue:true};
@@ -228,13 +228,13 @@ export function hookOutput(agentType:string,name:string,result:EventResult,input
    if(name==='userPromptTransformed')return {modifiedTransformedPrompt:`${textField(object(input),'transformedPrompt','prompt') ?? ''}\n\n${result.context}`};
    return '';
  }
- if (agentType==='grok-build') return isPrompt(name)||normalizedName(name).startsWith('posttooluse')?{hookSpecificOutput:{hookEventName:name,additionalContext:result.context}}:'';
  if (agentType==='antigravity-cli') {
    if(name==='SessionStart')return {injectSteps:[{systemMessage:{systemMessage:result.context}}]};
    if(name==='PreInvocation')return {injectSteps:[{ephemeralMessage:result.context}]};
    return '';
  }
- if(agentType==='kimi-code')return isPrompt(name)?result.context:'';
+ // Kimi accepts structured startup context but expects plain text on prompt submission.
+ if(agentType==='kimi-code'&&!isStart(name))return isPrompt(name)?result.context:'';
  if(isStart(name)||isPrompt(name)||['PostCompact','PostCompaction'].includes(name))return {hookSpecificOutput:{hookEventName:name,additionalContext:result.context}};
  return '';
 }
@@ -319,7 +319,7 @@ async function processHookWork(agentType:string,input:unknown,options:HookOption
  event.deadlineAt=options.deadlineAt;
  if(submissionKey&&!event.nativeTurnId&&!preparedCopilot)event.turnKey=submissionKey;
  if(agentType==='kimi-code')metadata=createIdentity({...event,createdAt:metadata.createdAt});
- const userInput=hookUserInput(event,name);
+ const userInput=agentType==='grok-build'?'':hookUserInput(event,name);
  if(userInput)event.userInput=userInput;
  if(agentType==='cursor-cli') {
    event.raw={...object(event.raw),hook_event_name:name,transcript_path:cursorPath};
@@ -392,7 +392,9 @@ async function processHookWork(agentType:string,input:unknown,options:HookOption
  throwIfExpired(options.deadlineAt);
  const enabled=!!(result.sessionId||result.conversationId||result.overview);
  const notice=enabled&&event.event==='turn-start'&&userInput.trim()?retrievalNotice(result.retrieval?.status):'';
- const context=isStart(name)?[result.overview,result.retrieval?.content].filter(Boolean).join('\n\n'):notice||result.context;
+ // CodeBuddy can submit the first prompt concurrently with startup. Only submit owns that turn's recall.
+ const overviewOnly=agentType==='codebuddy-cli'&&isStart(name)&&rawInput.source==='startup';
+ const context=isStart(name)?[result.overview,overviewOnly?'':result.retrieval?.content].filter(Boolean).join('\n\n'):notice||result.context;
  const output=hookOutput(agentType,name,{...result,context:enabled?withMemoryGuidance(context):context},input);
  if(output!==''&&options.emit){
   options.emit(output);
