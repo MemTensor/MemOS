@@ -717,8 +717,9 @@ def _draft(
         )
     ):
         remainder = content[: version.start()] + " " + content[version.end() :]
-        if not soft.unsupported_values(remainder, joined, space_decision=False):
-            missing = []
+        # The remaining label may still contain a project code. Require its
+        # own evidence below without allowing it to excuse missing quantities.
+        missing = soft.unsupported_values(remainder, joined, space_decision=False)
     # A summary can name the project behind "this project". Never use the
     # background as evidence for quantities, paths, or a member's approval.
     if (
