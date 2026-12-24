@@ -1174,3 +1174,42 @@ def test_supporting_quote_keeps_the_statement_it_qualifies():
     }
     result = judge_batch(hub, [old], [event("b", 2)])
     assert result["b"]["inherit_from"] == [("a", 0), ("a", 1)]
+
+
+@pytest.mark.parametrize("settled", [False, True])
+def test_same_value_settlement_and_personal_confirmation_have_different_history(setup, settled):
+    """Exercise independent model actions through commit, without reading prompt examples."""
+    store, _, _, _, space, _ = setup
+
+    def conflict(old, new):
+        return [change(new, "conflict", old[0]["id"])]
+
+    def resolution(old, new):
+        parent = next(row["id"] for row in old if row["status"] == 0)
+        if not settled:
+            return [{"id": new, "action": "join", "target_id": parent}]
+        return [
+            {**change(new, "active"), "write_type": "overwrite"},
+            *(change(row["id"], "archived", new) for row in old),
+        ]
+
+    report = "The review retained 30 and retired 45." if settled else "I support 30."
+    for day, (text, response) in enumerate(
+        [
+            ("Set the timeout to 30.", active),
+            ("I object and want 45.", conflict),
+            (report, resolution),
+        ],
+        1,
+    ):
+        plan = stage(store, space, f"ep{day}", day, text)
+        commit(store, prepare(store, plan, response))
+    with store.transaction(readonly=True) as cur:
+        cur.execute(
+            "SELECT id,status,parent_decision_id FROM project_entries WHERE space_id=%s ORDER BY chat_time",
+            (space,),
+        )
+        rows = cur.fetchall()
+    assert [row["status"] for row in rows] == ([1, 1, 0] if settled else [0, 2])
+    parent = rows[-1] if settled else rows[0]
+    assert all(row["parent_decision_id"] == parent["id"] for row in rows if row["status"] != 0)
