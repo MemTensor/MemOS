@@ -386,12 +386,38 @@ def test_late_turns_reach_timeline_in_chat_order_with_message_times():
 
 
 @pytest.mark.parametrize(
-    "text", ["下载链接延长至 48 小时的方案不采用。", "The 48-hour proposal was rejected."]
+    "text",
+    [
+        "下载链接延长至 48 小时的方案不采用。",
+        "延长到 48 小时的提议已被否决。",
+        "The 48-hour proposal was rejected.",
+    ],
 )
 def test_rejected_proposal_alone_is_not_a_delivery(text):
     result = _extract(Writer(_output(text, text)), "请跟进。" if "方案" in text else "Check.", text)
     assert not result["drafts"]
     assert result["draft_notes"][0]["reason"] == "timeline_repeats_decision"
+
+
+@pytest.mark.parametrize(
+    ("message", "content", "keep"),
+    [
+        ("评审已决定将生产导出验收上限从20条调至50条。", "生产导出验收上限已调至50条。", True),
+        ("评审正式决定把交付范围缩小至客户端。", "交付范围已缩小至客户端。", True),
+        ("评审已决定将生产导出验收上限从20条调至50条。", "生产导出已通过验收。", False),
+        ("评审已决定将生产导出验收上限调至50条。", "生产导出验收上限从40条调至50条。", False),
+        ("如果评审已决定将生产导出验收上限调至50条。", "生产导出验收上限已调至50条。", False),
+        ("若压测成功，评审决定将生产导出验收上限调至50条。", "生产导出验收上限已调至50条。", False),
+        ("评审尚未决定将生产导出验收上限调至50条。", "生产导出验收上限已调至50条。", False),
+        ("评审已决定将生产导出验收上限调至50条。", "生产导出验收上限已调至50条并上线。", False),
+    ],
+)
+def test_a_confirmed_standard_change_only_witnesses_the_standard(message, content, keep):
+    writer = Writer(_output(content, message))
+    result = extract_episode(
+        writer, {"id": "ep"}, [row("result", "user", message)], entry_types={"timeline"}
+    )
+    assert bool(result["drafts"]) is keep
 
 
 def test_backfilled_episode_does_not_use_a_newer_episode_as_its_past():

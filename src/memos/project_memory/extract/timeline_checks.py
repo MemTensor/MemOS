@@ -17,7 +17,7 @@ _CODE = re.compile(
 )
 _NON_PROSE = re.compile(r"```.*?(?:```|$)|~~~.*?(?:~~~|$)|`[^`]*`|https?://\S+", re.S)
 _REJECTED_PROPOSAL = re.compile(
-    r"^[^，,。.!！;；]*(?:(?:方案|提案|建议)(?:已被|被|已)?(?:不予采纳|不采纳|不采用|否决|拒绝)"
+    r"^[^，,。.!！;；]*(?:(?:方案|提案|提议|建议)(?:已被|被|已)?(?:不予采纳|不采纳|不采用|否决|拒绝)"
     r"|\b(?:proposal|suggestion) (?:was |is |has been )?(?:rejected|declined|not adopted))$",
     re.I,
 )
@@ -82,9 +82,38 @@ def quote_context(draft: dict) -> tuple[str, str]:
     return before, after
 
 
+# A confirmed revision can use the same decision verb as a conditional action.
+# Only accept the quoted subject and change, allowing omission of the previous value.
+_CONFIRMED = re.compile(r"(?:已经?|正式)决定[将把]")
+_REVISION = re.compile(
+    r"(?P<subject>[^，,。！？；;]*(?:验收(?:上限|下限|标准|指标|要求|门槛)|交付范围|发布范围))"
+    r"(?:已|被)?(?P<old>[从由][^，,。！？；;]+?)?"
+    r"(?P<change>(?:调整|上调|下调|调|改|缩小|扩大)[至为][^，,。！？；;]+)"
+)
+
+
+def _confirmed_revision(draft: dict, before: str, after: str) -> bool:
+    if draft.get("origin") != "member":
+        return False
+    parts = _CONFIRMED.split(draft["quote"], maxsplit=1)
+    if len(parts) != 2 or _CONDITION.search(before + "".join(parts) + after):
+        return False
+    source = _REVISION.fullmatch(parts[1].strip().rstrip("。"))
+    report = _REVISION.fullmatch(draft["content"].strip().rstrip("。"))
+    if not source or not report:
+        return False
+    return (
+        source["subject"] == report["subject"]
+        and source["change"] == report["change"]
+        and report["old"] in (None, source["old"])
+    )
+
+
 def _conditional_only(draft: dict) -> bool:
     before, after = quote_context(draft)
     if not _CONDITION.search(before + draft["quote"] + after):
+        return False
+    if _confirmed_revision(draft, before, after):
         return False
     # A mixed quote can also report a real result. "报表已完成" or "已连续三次失败"
     # cannot witness "已暂停": look for the claimed action in a separate factual clause.
