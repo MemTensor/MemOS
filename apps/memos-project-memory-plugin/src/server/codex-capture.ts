@@ -484,8 +484,8 @@ export class CodexCapture {
             }
         }
         // This cache lives only for the synchronous header pass. Recheck each source before I/O.
-        const byDirectory = new Map<string, MemoryScope | undefined>();
-        for (const header of this.headers.values()) if (this.scopeFor(header.id, byDirectory)) selected.add(header.path);
+        const bySession = new Map<string, MemoryScope | undefined>();
+        for (const header of this.headers.values()) if (this.scopeFor(header.id, bySession)) selected.add(header.path);
         // A replaced path must be quarantined using its header alone. Never read
         // a replacement body just because this path used to belong to a bound project.
         for (const [path, source] of previous) {
@@ -579,7 +579,7 @@ export class CodexCapture {
         for (const snapshot of plan.changedSnapshots) {
             const scope = this.scopeFor(snapshot.nativeSessionId);
             if (scope && snapshot.turns.some(turn => turn.records.length)) {
-                const local = this.store.memory.local('codex-cli',scope.root);
+                const local = this.scopeFor(snapshot.nativeSessionId, undefined, true);
                 if (local) liveScopes.set(snapshot.sourcePath, local.id);
             }
         }
@@ -633,7 +633,7 @@ export class CodexCapture {
             for (const update of plan.updates) this.pendingSources.delete(update.path);
         } catch (error) { this.store.db.exec('ROLLBACK'); throw error; }
     }
-    private scopeFor(nativeSessionId: string, byDirectory?: Map<string, MemoryScope | undefined>) {
+    private scopeFor(nativeSessionId: string, bySession?: Map<string, MemoryScope | undefined>, create = false) {
         const seen = new Set<string>();
         let id: string | undefined = nativeSessionId;
         while (id && !seen.has(id)) {
@@ -641,9 +641,9 @@ export class CodexCapture {
             const header = [...this.headers.values()].find(candidate => candidate.id === id);
             if (!header) return undefined;
             if (header.sourceKind === 'user') {
-                if (byDirectory?.has(header.cwd)) return byDirectory.get(header.cwd);
-                const scope = this.store.memory.local('codex-cli', header.cwd, false);
-                byDirectory?.set(header.cwd, scope);
+                if (bySession?.has(header.id)) return bySession.get(header.id);
+                const scope = this.store.memory.local('codex-cli', header.cwd, create, header.id);
+                bySession?.set(header.id, scope);
                 return scope;
             }
             if (header.sourceKind !== 'subagent') return undefined;

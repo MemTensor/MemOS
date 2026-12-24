@@ -75,7 +75,7 @@ export async function addMemory(service: PluginService, body: Record<string, unk
         if (scope?.id !== project.scopeId || !scope.spaceIds.length) return fail('NOT_BOUND', 'Project binding changed');
         project.assertBindings();
     }
-    if (store.revokedSession(agentType, nativeSessionId) || (!scope?.spaceIds.length && store.revokedProject(agentType, cwd))) return fail('NOT_BOUND', 'Project Space access has been revoked');
+    if (store.revokedSession(agentType, nativeSessionId) || (!scope?.spaceIds.length && store.revokedProject(agentType, cwd, nativeSessionId))) return fail('NOT_BOUND', 'Project Space access has been revoked');
     if (!scope?.spaceIds.length && !spaceId) {
         const result = await personalMemory(service, { command: 'add', input: { messages }, context: body.context });
         const receipt = object(object(result.data).data ?? result.data);
@@ -116,7 +116,7 @@ export async function addMemory(service: PluginService, body: Record<string, unk
         let delivery: Delivery;
         if (expired) {
             delivery = { spaceId: id, status: 'skipped', error: 'The current host identity has expired' };
-        } else if (service.spaceAccess.blocked(id) || store.revokedSession(agentType, nativeSessionId) || revision !== config.revision || store.session(session.id)?.objectId !== scope.id || typeof boundAt !== 'string' || bindingTime(id) !== boundAt) {
+        } else if (contextScope(service, currentHost)?.id !== scope.id || service.spaceAccess.blocked(id) || store.revokedSession(agentType, nativeSessionId) || revision !== config.revision || store.session(session.id)?.objectId !== scope.id || typeof boundAt !== 'string' || bindingTime(id) !== boundAt) {
             delivery = { spaceId: id, status: 'skipped', error: 'Bindings or configuration have changed' };
         } else {
             try {

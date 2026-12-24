@@ -7,7 +7,7 @@ These are the complete product-approved installation targets. Adapter IDs come f
 | # | Supported name | Adapter ID / status |
 |---|---|---|
 | 1 | Claude Code | `claude-code` |
-| 2 | Codex CLI | `codex-cli` |
+| 2 | ChatGPT | `codex-cli` |
 | 3 | Cursor CLI | `cursor-cli` |
 | 4 | GitHub Copilot CLI | `copilot-cli` |
 | 5 | Grok Build | `grok-build` |
@@ -49,7 +49,7 @@ Older CLIs used values such as `claude`, `codex`, `cursor`, `copilot`, `deepseek
 
 Approximate matching supports questions, not execution. Installation candidates come only from the 22 targets; removal candidates come only from reliable current installed-state results.
 
-Example: for “install MemOS for codx,” ask whether Codex CLI was intended, then check the version mapping and execute after confirmation. For removal, first query actual integrations and offer Codex only if present.
+Example: for “install MemOS for codx,” ask whether ChatGPT was intended, then check the version mapping and execute after confirmation. For removal, first query actual integrations and offer Codex only if present.
 
 Retain original operation, candidate, and canonical ID while waiting. A yes confirms the preceding unique candidate; a number maps to the previously shown ID, not a reordered list. Clarify ambiguous answers and changed targets; stop on cancellation. Recheck current integration and version capabilities across turns or host/configuration changes without asking again about an already resolved name.
 

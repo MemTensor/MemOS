@@ -31,7 +31,7 @@ npm run viewer
 
 | 默认检测的 Agent | 使用提示 |
 | --- | --- |
-| Codex CLI | 如果显示「待授权」，在 Codex Desktop 的 Settings → Hooks 或 Review hooks 中信任并启用 MemOS，或在 CLI 输入 `/hooks`。回到 Viewer 点击「重新检查授权」。 |
+| ChatGPT | 如果显示「待授权」，在 ChatGPT 的 Settings → Hooks 或 Review hooks 中信任并启用 MemOS，也可以在 codex 命令行输入 `/hooks`。回到 Viewer 点击「重新检查授权」。 |
 | Claude Code、WorkBuddy | 在会话中可以请 Agent 检索或保存记忆。若出现工具或命令授权提示，按需确认。 |
 | DeepSeek Harness（DSH） | 安装后按平常方式启动，例如 `dsh web`。 |
 | GitHub Copilot CLI | 使用原生工具时需启用 `--experimental`，并信任扩展和采集 Hook。 |

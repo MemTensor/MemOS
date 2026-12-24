@@ -1,3 +1,4 @@
+import { DatabaseSync } from 'node:sqlite';
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, writeFile, rm, appendFile } from 'node:fs/promises';
@@ -22,6 +23,12 @@ import { createServer, type Server } from 'node:http';
     const roots = join(home, '.codex/sessions'), root = join(home, 'project'), data = join(home, 'data');
     await mkdir(roots, { recursive: true }); await mkdir(root);
     await installAdapter('codex-cli', { home });
+    const desktop = new DatabaseSync(join(home, '.codex/.codex-global-state.sqlite'));
+    desktop.exec('CREATE TABLE settings(scope TEXT,key TEXT,value TEXT,PRIMARY KEY(scope,key))');
+    const save = desktop.prepare("INSERT OR REPLACE INTO settings VALUES('global',?,?)");
+    save.run('local-projects', JSON.stringify({project:{name:'project',rootPaths:[root]}}));
+    const assignments: Record<string,unknown> = {};
+    t.after(() => desktop.close());
     let service = new PluginService(data, { home, codexRoots: [roots] });
     let creations = 0;
     const uploads: { session: string; messages: any[]; spaces: string[] }[] = [];
@@ -46,6 +53,8 @@ import { createServer, type Server } from 'node:http';
       + (complete ? row('response_item', { type: 'message', id: key + '-a', role: 'assistant', phase: 'final_answer', content: key + ' answer' }, at)
         + row('event_msg', { type: 'task_complete', turn_id: key }, at) : '');
     async function session(id: string, cwd: string, turns: string) {
+      if (cwd === root) assignments[id] = {projectKind:'local',projectId:'project'};
+      save.run('thread-project-assignments', JSON.stringify(assignments));
       const path = join(roots, 'rollout-' + id + '.jsonl');
       await writeFile(path, row('session_meta', { id, cwd, source: 'cli' }, time(-2 * 86400000)) + turns);
       return path;
@@ -86,7 +95,7 @@ import { createServer, type Server } from 'node:http';
     release(); await Promise.all([first, second]);
     assert.equal(f.creations, 1);
     assert.equal(f.service.store.rows('SELECT * FROM auto_history_jobs').length, 1);
-    assert.equal(f.service.store.memory.resolve('codex-cli', f.root)?.root, f.root);
+    assert.equal(f.service.store.memory.resolve('codex-cli', f.root, true, 'one')?.root, f.root);
   });
 
   test('a known created Space survives local binding failure and restart without another creation', async t => {
@@ -95,11 +104,11 @@ import { createServer, type Server } from 'node:http';
     f.service.store.db.exec("CREATE TRIGGER fail_auto_history BEFORE INSERT ON auto_history_jobs BEGIN SELECT RAISE(ABORT,'fixture binding failure'); END");
     await f.service.createContext(f.identity('one', 'one'));
     assert.equal(f.creations, 1);
-    assert.equal(f.service.store.memory.resolve('codex-cli', f.root), undefined);
+    assert.equal(f.service.store.memory.resolve('codex-cli', f.root, true, 'one'), undefined);
     f.service.store.db.exec('DROP TRIGGER fail_auto_history');
     await f.reopen(); await f.service.createContext(f.identity('one', 'one'));
     assert.equal(f.creations, 1);
-    assert.deepEqual(f.service.store.memory.resolve('codex-cli', f.root)?.spaceIds, ['automatic-space']);
+    assert.deepEqual(f.service.store.memory.resolve('codex-cli', f.root, true, 'one')?.spaceIds, ['automatic-space']);
     assert.equal(f.service.store.rows('SELECT * FROM auto_history_jobs').length, 1);
   });
 
@@ -121,7 +130,7 @@ import { createServer, type Server } from 'node:http';
   test('manual binding waits for in-flight automatic creation and recovers an unknown outcome after restart', async t => {
     const f = await fixture(t);
     await f.session('one', f.root, f.turn('one', f.time(-1000), false));
-    const project = { agentType: 'codex-cli', root: f.root };
+    const project = { agentType: 'codex-cli', root: f.root, hostProjectId: 'project' };
     let release!: () => void, started!: () => void;
     const entered = new Promise<void>(resolve => { started = resolve; });
     const waiting = new Promise<void>(resolve => { release = resolve; });
@@ -189,7 +198,7 @@ import { createServer, type Server } from 'node:http';
 
   test('an explicit retry excludes simultaneous automatic and manual requests, then releases on failure', async t => {
     const f = await fixture(t);
-    const project = { agentType: 'codex-cli', root: f.root };
+    const project = { agentType: 'codex-cli', root: f.root, hostProjectId: 'project' };
     await f.session('one', f.root, f.turn('one', f.time(-1000), false));
     await f.session('two', f.root, f.turn('two', f.time(-500), false));
     f.setCreate(async () => { throw new Error('timeout'); });
@@ -214,7 +223,7 @@ import { createServer, type Server } from 'node:http';
 
   test('legacy uncertain placeholders become unbound on restart and allow automatic creation', async t => {
     const f = await fixture(t);
-    const project = f.service.store.createProject('project', f.root);
+    const project = f.service.store.ensureCodexProject(f.service.store.codexProjects.project('project')!);
     const scope = f.service.store.memory.ensure(project.id, 'codex-cli');
     f.service.store.setCreating(scope, f.service.config.value.baseUrl);
     f.service.store.db.prepare("UPDATE bindings SET status='uncertain' WHERE objectId=?").run(scope);

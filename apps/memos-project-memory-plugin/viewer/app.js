@@ -1,4 +1,4 @@
-import { el, statusLabel, sessionTitle, projectBindingTable, spaceBindingItem, projectSessionGroups, sessionStartedAt, sessionUpdatedAt, traceChatTime, taskTurnInline, traceScopeGroups, traceScopeSessions, cloudOperations, cloudDiagnosticDetail, t, setText, attr, joinText, dateText, errorText, initTranslations } from './view.js';
+import { el, statusLabel, sessionTitle, projectBindingTable, spaceBindingItem, projectSessionGroups, sessionStartedAt, sessionUpdatedAt, traceChatTime, taskTurnInline, traceScopeGroups, traceScopeSessions, cloudOperations, cloudDiagnosticDetail, t, setText, attr, joinText, dateText, errorText, initTranslations, enhanceSelect, setSelectValue, focusSelect, agentDisplayName } from './view.js';
 
 const $ = (selector) => document.querySelector(selector);
 initTranslations();
@@ -11,13 +11,14 @@ const memoryFilters = { options: {agents: [], projects: []}, agent: '', project:
 const shanghaiDay = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai' });
 let memoryListRequest = 0, memoryDetailRequest = 0, memoryTrigger;
 let projectOptions = [], projectLoad = 0;
+let bindingSpaces, bindingSpacesRequest, recoveredSpace;
+let bindingSpacesFailed = false;
 const projectCache = new Map(), projectSelections = new Map(), projectRequests = new Map();
 let projectAgent = '';
 const bindingFilters = { agent: '', path: '' };
 const bindingPageSize = 10;
 let bindingPage = 1;
 let projectSpaceMode = 'create', projectSaving = false, pendingProjectBinding;
-let customProjectDomain = '', projectDomainSelection = '';
 let selectedProject, sessionRequest = 0;
 const traceProjectMemory = new Map();
 let traceTime = 'all', traceDates = { from: '', to: '' };
@@ -42,8 +43,10 @@ let accessRevision, accessPid, accessCheckedAt;
 function clearSpaceViews(keepTopic = false) {
   memoryListRequest++; projectLoad++;
   projectCache.clear(); projectRequests.clear(); projectOptions = [];
+  bindingSpaces = bindingSpacesRequest = recoveredSpace = undefined;
+  bindingSpacesFailed = false;
   state.bindings = [];
-  for (const dialog of document.querySelectorAll('.space-drawer[open]')) dialog.close();
+  for (const dialog of document.querySelectorAll('.space-detail-dialog[open]')) dialog.close();
   clear('#project-list');
   clear('#binding-pages');
   memory.topics = null;
@@ -78,8 +81,15 @@ async function acceptSpaceAccess(health) {
   return changed;
 }
 async function refreshSpaceAccess() {
-  await api('/api/memories/spaces');
-  return acceptSpaceAccess(await api('/api/health'));
+  const { list } = await api('/api/memories/spaces');
+  const changed = await acceptSpaceAccess(await api('/api/health'));
+  if (!changed && pageName() === 'projects') {
+    bindingSpacesRequest = undefined;
+    bindingSpaces = list;
+    bindingSpacesFailed = false;
+    if (projectSpaceMode === 'bind') renderBindingSpaces();
+  }
+  return changed;
 }
 async function monitorConnection() {
   try {
@@ -230,11 +240,11 @@ function setFilterOptions(select, allLabel, choices, selected) {
     const option = el('option', label);
     option.value = id; select.append(option);
   }
-  select.value = selected;
+  setSelectValue(select, selected);
 }
 function renderMemoryFilters() {
   const {agents, projects} = memoryFilters.options;
-  setFilterOptions($('#memory-agent'), t("全部 Agent"), agents.map(id => [id, memoryFilters.options.agent_names?.[id] ?? agentName(id)]), memoryFilters.agent);
+  setFilterOptions($('#memory-agent'), t("全部 Agent"), agents.map(id => [id, agentDisplayName(id, memoryFilters.options.agent_names?.[id] ?? agentName(id))]), memoryFilters.agent);
   const available = projects.filter(project => !memoryFilters.agent || project.agent_types.includes(memoryFilters.agent));
   setFilterOptions($('#memory-project'), t("全部项目"), available.map(project =>
     [project.id, project.root ? project.name + ' · ' + project.root : project.name]), memoryFilters.project);
@@ -519,12 +529,13 @@ function renderProjects() {
   const select = $('#project-form select[name="agentType"]'), selected = select.value;
   select.replaceChildren();
   const placeholder = el('option', t("选择 Agent")); placeholder.value = ''; select.append(placeholder);
-  const agents = new Map(adapters.filter(agent => agent.installed).map(agent => [agent.agentId, agent.name]));
+  const agents = new Map(adapters.filter(agent => agent.installed).map(agent => [agent.agentId, agentDisplayName(agent.agentId, agent.name)]));
   for (const [agentType, name] of agents) { const option = el('option', name); option.value = agentType; select.append(option); }
-  select.value = agents.has(selected) ? selected : '';
+  setSelectValue(select, agents.has(selected) ? selected : '');
   const report = pageNotifier();
   const loading = loadProjectOptions().catch(error => report(errorText(error.message), true));
   renderBindings();
+  if (projectSpaceMode === 'bind') { renderBindingSpaces(); void loadBindingSpaces(); }
   return loading;
 }
 function renderBindings(page = bindingPage) {
@@ -547,11 +558,15 @@ function renderBindings(page = bindingPage) {
   });
 }
 function openProjectSpaces(project, trigger) {
-  const dialog = el('dialog', '', 'trace-drawer space-drawer'), header = el('header', '', 'drawer-header');
+  const dialog = el('dialog', '', 'space-detail-dialog'), header = el('header', '', 'space-detail-header');
   attr(dialog, 'aria-labelledby', 'space-detail-title');
-  const title = el('h2', `${agentName(project.agentType)} · ${project.name}`); title.id = 'space-detail-title';
-  const body = el('div', '', 'drawer-body'), notice = el('p', '', 'notice'); notice.hidden = true; attr(notice, 'role', 'status'); attr(notice, 'aria-live', 'polite');
-  header.append(title, button(t("关闭"), () => dialog.close(), 'secondary')); dialog.append(header, body);
+  const heading = el('div'), title = el('h2', t("已绑定 Space"));
+  title.id = 'space-detail-title'; title.tabIndex = -1;
+  heading.append(title, el('p', `${project.name} · ${agentName(project.agentType)}`, 'hint'));
+  const close = button('×', () => dialog.close(), 'space-icon-button space-detail-close');
+  attr(close, 'aria-label', t("关闭")); attr(close, 'title', t("关闭"));
+  const body = el('div', '', 'space-detail-body'), notice = el('p', '', 'notice'); notice.hidden = true; attr(notice, 'role', 'status'); attr(notice, 'aria-live', 'polite');
+  header.append(heading, close); dialog.append(header, body);
   let spaces = [], active = true;
   const showNotice = (message, error = false) => { setText(notice, errorText(message)); notice.hidden = false; notice.className = error ? 'notice error' : 'notice'; };
   const copySpace = async spaceId => {
@@ -564,19 +579,17 @@ function openProjectSpaces(project, trigger) {
       spaces = spaces.filter(space => space.spaceId !== spaceId);
       if (active) { renderSpaces(); showNotice(t("已解除该 Space 的绑定。")); }
       await reload();
-      if (active) (body.querySelector('.space-icon-button') ?? header.querySelector('button')).focus();
+      if (active) (body.querySelector('.space-icon-button') ?? close).focus();
     } catch (error) { if (active) showNotice(errorText(error.message), true); }
   };
   function renderSpaces() {
     body.replaceChildren(); body.append(notice);
-    const group = el('details', '', 'space-binding-group'); group.open = true;
-    group.append(el('summary', t("已绑定 {0} 个 Space", spaces.length)));
+    setText(title, t("已绑定 {0} 个 Space", spaces.length));
     if (spaces.length) {
       const list = el('ul', '', 'space-binding-list');
       for (const space of spaces) list.append(spaceBindingItem(space, copySpace, unbindSpace));
-      group.append(list);
-    } else group.append(el('p', t("暂无绑定的 Space。"), 'empty'));
-    body.append(group);
+      body.append(list);
+    } else body.append(el('p', t("暂无绑定的 Space。"), 'empty'));
   }
   body.append(el('p', t("正在读取 Space 列表…"), 'hint'));
   dialog.addEventListener('click', event => { if (event.target === dialog) dialog.close(); });
@@ -585,42 +598,66 @@ function openProjectSpaces(project, trigger) {
     const current = [...document.querySelectorAll('.space-list-open')].find(button => button.getAttribute('data-scope-id') === project.id);
     (trigger?.isConnected ? trigger : current)?.focus();
   }, { once: true });
-  document.body.append(dialog); dialog.showModal();
+  document.body.append(dialog); dialog.showModal(); title.focus();
   api(`/api/projects/${encodeURIComponent(project.id)}/spaces`).then(result => { if (active) { spaces = result; renderSpaces(); } }).catch(error => {
     if (active) { body.replaceChildren(notice); showNotice(errorText(error.message), true); }
   });
 }
+function namedOption(value, name, detail) {
+  const option = el('option', joinText([name, detail], ''));
+  option.value = value;
+  attr(option, 'data-option-name', name);
+  attr(option, 'data-option-detail', detail);
+  return option;
+}
+function projectOptionKey(project) { return project.hostProjectId ?? project.workspaceKey ?? project.root; }
+function projectPickerCopy(agentType) {
+  if (agentType === 'codex-cli' || agentType === 'doubao-work')
+    return { label: t("项目"), select: t("选择项目"), empty: t("未发现项目") };
+  if (['grok-build', 'cursor-cli', 'workbuddy'].includes(agentType))
+    return { label: t("工作区"), select: t("选择工作区"), empty: t("未发现工作区") };
+  return { label: t("工作目录"), select: t("选择工作目录"), empty: t("未发现工作目录") };
+}
 function displayProjectOptions(agentType, projects) {
-  const form = $('#project-form'), root = projectSelections.get(agentType);
+  const form = $('#project-form'), selected = projectSelections.get(agentType);
   const bindings = (state.bindings ?? []).filter(scope => scope.agentType === agentType);
   projectOptions = projects.map(project => {
-    const binding = bindings.find(scope => scope.root === project.root);
-    if (!binding) return project;
+    const binding = bindings.find(scope => project.hostProjectId ? scope.projectId === project.id : scope.root === project.root);
+    if (!binding || project.workspaceFile || project.bindingUnavailable) return project;
     const bindingStatus = binding.spaceIds.length ? 'bound' : binding.bindingStatus ?? project.bindingStatus ?? 'unbound';
-    return { ...project, name: agentType === 'doubao-work' ? project.name : binding.name, spaceIds: binding.spaceIds, bindingStatus };
+    return { ...project, spaceIds: binding.spaceIds, bindingStatus };
   });
-  const options = [el('option', !agentType ? t("先选择 Agent") : projects.length ? t("选择本地项目") : projectCache.has(agentType) ? t("未发现项目") : t("正在读取项目…"))];
+  const copy = projectPickerCopy(agentType);
+  setText($('#project-picker-label'), copy.label);
+  const options = [el('option', !agentType ? t("先选择 Agent") : projects.length ? copy.select : projectCache.has(agentType) ? copy.empty : t("正在读取项目…"))];
   options[0].value = '';
   for (const project of projectOptions) {
-    const option = el('option', t('{0} · {1}{2}', project.name, project.root, project.spaceIds?.length ? t('（已绑定）') : ''));
-    option.value = project.root; options.push(option);
+    const location = project.root || t(project.bindingUnavailable === 'multiple-directories' ? "多个工作目录" : "无本地路径");
+    const detail = t(' · {0}{1}', location, project.spaceIds?.length ? t('（已绑定）') : '');
+    options.push(namedOption(projectOptionKey(project), project.name, detail));
   }
   const select = form.elements.root;
   // An ordinary redraw must not clear the list or interrupt the current selection.
   if (select.children.length !== options.length || options.some((option, index) => option.value !== select.children[index]?.value || option.textContent !== select.children[index]?.textContent))
     select.replaceChildren(...options);
   select.disabled = !projectOptions.length;
-  select.value = projectOptions.some(project => project.root === root) ? root : '';
+  setSelectValue(select, projectOptions.some(project => projectOptionKey(project) === selected) ? selected : '');
   updateProjectSelection();
 }
 async function loadProjectOptions(refresh = false) {
   const form = $('#project-form'), agentType = form.elements.agentType.value;
   if (projectAgent) projectSelections.set(projectAgent, form.elements.root.value);
-  if (agentType !== projectAgent) { form.elements.spaceId.value = ''; form.elements.spaceName.value = ''; resetProjectDomain(); }
+  const switched = agentType !== projectAgent;
+  if (switched) {
+    if (recoveredSpace) setSelectValue(form.elements.spaceId, '');
+    recoveredSpace = undefined;
+    form.elements.spaceName.value = '';
+    if (projectSpaceMode === 'bind') renderBindingSpaces();
+  }
   projectAgent = agentType;
   const request = ++projectLoad;
   displayProjectOptions(agentType, projectCache.get(agentType) ?? []);
-  if (!agentType || (!refresh && projectCache.has(agentType))) return;
+  if (!agentType || (!switched && !refresh && projectCache.has(agentType))) return;
   try {
     let loading = projectRequests.get(agentType);
     if (!loading) {
@@ -640,77 +677,88 @@ async function loadProjectOptions(refresh = false) {
     }
   }
 }
+function bindingSpaceChoices() {
+  const spaces = bindingSpaces ?? [];
+  return recoveredSpace && !spaces.some(space => space.space_id === recoveredSpace.space_id) ? [...spaces, recoveredSpace] : spaces;
+}
+function renderBindingSpaces() {
+  const select = $('#project-form').elements.spaceId, selected = select.value;
+  const spaces = bindingSpaceChoices();
+  const label = spaces.length ? t("选择 Space") : bindingSpacesRequest ? t("正在读取 Space 列表…")
+    : bindingSpacesFailed ? t("Space 列表读取失败，请点击刷新。") : !config.connectionConfigured ? t("待配置云连接")
+      : bindingSpaces ? t("暂无可用 Space") : t("选择 Space");
+  const placeholder = el('option', label); placeholder.value = '';
+  const options = spaces.map(space => namedOption(space.space_id, space.space_name || t("未命名 Space"), ` · ${space.space_id}`));
+  select.replaceChildren(placeholder, ...options);
+  setSelectValue(select, spaces.some(space => space.space_id === selected) ? selected : '');
+  updateProjectSelection();
+}
+function loadBindingSpaces() {
+  if (bindingSpacesRequest) return bindingSpacesRequest;
+  if (bindingSpaces || !config.connectionConfigured) return;
+  const request = api('/api/memories/spaces').then(({ list }) => {
+    if (bindingSpacesRequest !== request) return;
+    bindingSpaces = list;
+    bindingSpacesFailed = false;
+  }, () => {
+    if (bindingSpacesRequest === request) bindingSpacesFailed = true;
+  }).finally(() => {
+    if (bindingSpacesRequest !== request) return;
+    bindingSpacesRequest = undefined;
+    renderBindingSpaces();
+  });
+  bindingSpacesRequest = request;
+  renderBindingSpaces();
+  return request;
+}
 function setProjectSpaceMode(mode) {
   if (projectSaving) return;
   projectSpaceMode = mode;
   const create = mode === 'create';
   $('#space-create-field').hidden = !create;
   $('#space-bind-field').hidden = create;
-  $('#space-domain-field').hidden = !create;
-  $('#project-space-entry').classList.toggle('binding-existing', !create);
   for (const [id, active] of [['#space-mode-create', create], ['#space-mode-bind', !create]]) {
     attr($(id), 'aria-selected', String(active));
     $(id).tabIndex = active ? 0 : -1;
   }
   attr($('#project-space-panel'), 'aria-labelledby', create ? 'space-mode-create' : 'space-mode-bind');
   updateProjectSelection();
-}
-function projectDomain() {
-  const value = $('#project-form').elements.domain.value;
-  if (['编程', '办公'].includes(value)) return value;
-  return value === 'custom' && customProjectDomain && Array.from(customProjectDomain).length <= 24 ? customProjectDomain : '';
-}
-function resetProjectDomain() {
-  customProjectDomain = ''; projectDomainSelection = '';
-  $('#project-form').elements.domain.value = '';
-  setText($('#project-domain-custom-option'), t("自定义…"));
-}
-function updateCustomDomain() {
-  const value = $('#domain-custom-name').value.trim();
-  const error = !value ? t("请输入 Domain 名称。") : Array.from(value).length > 24 ? t("Domain 名称不能超过 24 个字符。") : '';
-  $('#domain-custom-confirm').disabled = !!error;
-  setText($('#domain-custom-error'), error);
-  $('#domain-custom-error').hidden = !error;
-  return error ? '' : value;
-}
-function openCustomDomain() {
-  if (projectSaving || projectSpaceMode !== 'create' || $('#domain-custom-dialog').open) return;
-  $('#domain-custom-name').value = customProjectDomain;
-  updateCustomDomain();
-  $('#domain-custom-dialog').showModal();
-  $('#domain-custom-name').focus();
-  updateProjectSelection();
+  if (!create) { renderBindingSpaces(); return loadBindingSpaces(); }
 }
 function projectSpaceBlocked(project) {
-  return ['creating', 'other-connection'].includes(project?.bindingStatus);
+  return !!project?.workspaceFile || !!project?.bindingUnavailable || ['creating', 'other-connection'].includes(project?.bindingStatus);
 }
 function updateProjectSelection() {
-  const form = $('#project-form'), project = projectOptions.find(project => project.root === form.elements.root.value);
+  const form = $('#project-form'), project = projectOptions.find(project => projectOptionKey(project) === form.elements.root.value);
   const blocked = projectSpaceBlocked(project);
   const create = projectSpaceMode === 'create';
   form.elements.agentType.disabled = projectSaving;
   form.elements.root.disabled = projectSaving || !projectOptions.length;
   form.elements.spaceName.disabled = projectSaving || !project || !!blocked || !create;
-  form.elements.spaceId.disabled = projectSaving || !project || !!blocked || create;
-  form.elements.domain.disabled = projectSaving || !project || !!blocked || !create;
-  form.elements.domain.required = false;
-  $('#project-domain-edit').hidden = form.elements.domain.value !== 'custom' || !customProjectDomain;
-  $('#project-domain-edit').disabled = form.elements.domain.disabled;
+  const spaces = bindingSpaceChoices();
+  form.elements.spaceId.disabled = projectSaving || create || !!blocked || !spaces.length;
   form.elements.spaceName.required = false;
   form.elements.spaceId.required = !create;
   for (const id of ['#space-mode-create', '#space-mode-bind']) $(id).disabled = projectSaving;
-  const value = create ? form.elements.spaceName.value : form.elements.spaceId.value;
-  form.querySelector('button[type="submit"]').disabled = projectSaving || !project || !!blocked || !create && !value.trim() || create && $('#domain-custom-dialog').open;
+  form.querySelector('button[type="submit"]').disabled = projectSaving || !project || !!blocked
+    || !create && !spaces.some(space => space.space_id === form.elements.spaceId.value);
   setText($('#project-submit-label'), projectSaving ? create ? t("正在创建…") : t("正在绑定…") : create ? t("新建并绑定") : t("绑定 Space"));
-  const help = project?.bindingStatus === 'other-connection' ? t("该项目关联了其他云连接，请切回原连接管理绑定。")
-    : blocked ? t("云端正在创建 Space，请稍后重试。") : '';
+  const help = project?.workspaceFile ? t("此工作区无法按单个目录绑定 Space。请在宿主里选择单目录工作区。") : {
+    'no-directory': t("此项目还没有可绑定的工作目录。"),
+    'multiple-directories': t("此项目包含多个工作目录，暂不支持整体绑定 Space。"),
+    'shared-directory': t("此项目与其他项目共用工作目录，暂不支持单独绑定 Space。"),
+    'other-connection': t("该项目关联了其他云连接，请切回原连接管理绑定。"),
+    creating: t("云端正在创建 Space，请稍后重试。"),
+  }[project?.bindingUnavailable ?? project?.bindingStatus];
   setText($('#project-space-help'), help);
   $('#project-space-help').hidden = !help;
-  $('#project-directory').hidden = !project;
-  setText($('#project-directory'), project?.root ?? '');
+  attr(form.elements.spaceName, 'placeholder', form.elements.agentType.value === 'codex-cli'
+    ? t("留空使用项目名称") : t("留空使用项目文件夹名"));
 }
 function projectSpaceLimitReached(input) {
-  const binding = state.bindings.find(scope => scope.agentType === input.agentType && scope.root === input.root);
+  const project = projectOptions.find(project => projectOptionKey(project) === (input.hostProjectId ?? input.workspaceKey ?? input.root));
+  const binding = state.bindings.find(scope => scope.agentType === input.agentType &&
+    (input.hostProjectId ? scope.projectId === project?.id : scope.root === input.root));
   if (binding?.spaceIds.length >= 20 && !binding.spaceIds.includes(input.spaceId)) {
     window.alert(String(t("单个项目绑定空间不能超过20个")));
     return true;
@@ -735,8 +783,8 @@ async function saveProjectBinding(input) {
     // Creation is already committed; a failed refresh must not offer to create again.
     if (dialog.open) dialog.close();
     const form = $('#project-form');
-    if (input.spaceName !== undefined) { form.elements.spaceName.value = ''; resetProjectDomain(); }
-    else form.elements.spaceId.value = '';
+    if (input.spaceName !== undefined) form.elements.spaceName.value = '';
+    else { recoveredSpace = undefined; setSelectValue(form.elements.spaceId, ''); renderBindingSpaces(); }
     report(input.spaceName !== undefined
       ? result.spaceName ? t("Space“{0}”已创建并绑定，项目路径：{1}。", result.spaceName, result.root || input.root) : t("Space 已创建并绑定，已保存到本地。")
       : t("项目与 Space 已绑定并保存到本地。"));
@@ -748,8 +796,9 @@ async function saveProjectBinding(input) {
     if (error.message.includes('单个项目绑定空间不能超过20个')) window.alert(String(t("单个项目绑定空间不能超过20个")));
     if (error.spaceId) {
       projectSaving = false;
-      $('#project-form').elements.spaceId.value = error.spaceId;
+      recoveredSpace = { space_id: error.spaceId, space_name: input.spaceName?.trim() };
       setProjectSpaceMode('bind');
+      setSelectValue($('#project-form').elements.spaceId, error.spaceId);
       report(t("Space 已创建，但未完成绑定：{0}。已保留 Space ID：{1}，请核对云连接后使用“绑定 Space”，不要重复创建。", errorText(error.message), error.spaceId), true);
     } else report(errorText(error.message), true);
   } finally {
@@ -760,18 +809,19 @@ async function saveProjectBinding(input) {
     setText($('#space-create-confirm'), t("确认新建并绑定"));
     updateProjectSelection();
     const form = $('#project-form'), submit = form.querySelector('button[type="submit"]');
-    (submit.disabled ? form.elements[projectSpaceMode === 'create' ? 'spaceName' : 'spaceId'] : submit).focus();
+    if (submit.disabled && projectSpaceMode === 'bind') focusSelect(form.elements.spaceId);
+    else (submit.disabled ? form.elements.spaceName : submit).focus();
   }
 }
 function traceDate(value) { return value ? formatDate(value) : t("原始时间缺失"); }
 function traceAgent() { return $('#session-filters select[name="agent"]').value; }
-function agentName(id) { return adapters.find(agent => agent.agentId === id || agent.id === id)?.name ?? id; }
+function agentName(id) { return agentDisplayName(id, adapters.find(agent => agent.agentId === id || agent.id === id)?.name); }
 function traceGroups() { return traceScopeGroups(state, traceAgent()); }
 function traceFilter() { return { project: selectedProject, query: $('#trace-search').value, ...traceDates }; }
 function clearSelectedSession(message = t("此范围暂无符合条件的会话")) {
   selectedSession = null; tracePage = 1; sessionRequest++;
   const detail = clear('#session-detail'); delete detail.dataset.loading; detail.className = 'empty'; detail.append(el('p', message));
-  detail.append(button(t("清除时间和搜索条件"), () => { traceTime = 'all'; traceDates = { from: '', to: '' }; $('#trace-time').value = 'all'; $('#trace-search').value = ''; $('#trace-date-range').hidden = true; renderSessions(); }, 'text-button'));
+  detail.append(button(t("清除时间和搜索条件"), () => { traceTime = 'all'; traceDates = { from: '', to: '' }; setSelectValue($('#trace-time'), 'all'); $('#trace-search').value = ''; $('#trace-date-range').hidden = true; renderSessions(); }, 'text-button'));
 }
 function renderTraceProjects() {
   const groups = traceGroups(), chosen = groups.find(group => group.id === selectedProject);
@@ -782,7 +832,7 @@ function renderTraceProjects() {
     const item = button('', () => {
       selectedProject = id; traceProjectMemory.set(traceAgent(), id); $('#trace-project-picker').open = false;
       clearSelectedSession(); renderSessions();
-    }, `trace-project-option${selectedProject === id ? ' selected' : ''}`);
+    }, 'dropdown-choice trace-project-option');
     attr(item, 'aria-pressed', String(selectedProject === id));
     const heading = el('span', '', 'trace-project-option-title'); heading.append(el('strong', name), el('small', t("{0} 个会话", count))); item.append(heading);
     if (root) item.append(el('small', root)); options.append(item);
@@ -797,7 +847,7 @@ function renderSessions(load = true) {
   const agents = [...new Set(traceScopeGroups(state).flatMap(group => group.sessions.map(session => session.agentType)))].sort();
   select.replaceChildren(); const all = el('option', t("全部 Agent")); all.value = ''; select.append(all);
   for (const agent of agents) { const option = el('option', agentName(agent)); option.value = agent; select.append(option); }
-  select.value = agents.includes(selectedAgent) ? selectedAgent : '';
+  setSelectValue(select, agents.includes(selectedAgent) ? selectedAgent : '');
   const groups = traceGroups();
   if (selectedProject !== undefined && !groups.some(group => group.id === selectedProject)) { selectedProject = undefined; clearSelectedSession(); }
   renderTraceProjects();
@@ -845,7 +895,7 @@ async function openSession(id, pageNumber = 1) {
     $('#session-filters select[name="agent"]').replaceChildren();
     const option = el('option', agentName(session.agentType)); option.value = session.agentType; $('#session-filters select[name="agent"]').append(option);
     selectedProject = project.id; traceProjectMemory.set(session.agentType, project.id);
-    traceTime = 'all'; traceDates = { from: '', to: '' }; $('#trace-time').value = 'all'; $('#trace-search').value = ''; $('#trace-date-range').hidden = true;
+    traceTime = 'all'; traceDates = { from: '', to: '' }; setSelectValue($('#trace-time'), 'all'); $('#trace-search').value = ''; $('#trace-date-range').hidden = true;
     selectedSession = id; showPage('sessions');
   }
   selectedSession = id; tracePage = pageNumber;
@@ -904,6 +954,7 @@ function renderSessionDetail(detail) {
     filter.addEventListener('change', applyFilter);
     applyFilter();
     header.append(filter);
+    enhanceSelect(filter);
     target.append(noMatch);
   }
   if (!detail.groups?.length) empty(target, t("此会话暂无可展示轮次。"));
@@ -916,7 +967,7 @@ function renderSessionDetail(detail) {
 
 function codexHookStatus(authorization) {
   if (authorization?.status === 'active') return { label: t("接入已生效"), tone: 'installed', message: t("MemOS Hook 已启用并受信任。") };
-  const guidance = t("请在 Codex Desktop 的 Settings → Hooks 或输入框的 Review hooks 中审核并信任 MemOS；CLI 使用 /hooks。完成后点击“重新检查授权”。");
+  const guidance = t("请在 ChatGPT 的 Settings → Hooks 或输入框的 Review hooks 中审核并信任 MemOS。使用 codex 命令行时，输入 /hooks。完成后点击“重新检查授权”。");
   return authorization?.status === 'pending'
     ? { label: t("待授权"), tone: 'pending', message: t("配置已写入，MemOS Hook 尚未全部信任或启用。{0}", guidance) }
     : { label: t("授权待核验"), tone: 'unverified', message: t("配置已写入，但无法确认 Hook 授权状态。{0}", guidance) };
@@ -924,17 +975,21 @@ function codexHookStatus(authorization) {
 function agentActionMessage(agent, operation) {
   if (agent.id === 'codex-cli' && operation !== 'uninstall') {
     const status = codexHookStatus(agent.authorization);
-    return t("{0}：{1}。{2}", agent.name ?? agent.id, status.label, status.message);
+    return t("{0}：{1}。{2}", agentDisplayName(agent.id, agent.name), status.label, status.message);
   }
-  const status = { install: t("已安装"), repair: t("已更新"), uninstall: t("已卸载") }[operation];
-  const next = operation === 'uninstall' ? t("请重启 Agent。") : agent.id === 'prime-agent'
-    ? t("请重启或执行 /reload。") : agent.id === 'deepseek-harness'
-      ? t("重启 DSH 后生效。") : t("请重新加载 Agent。");
-  return t("{0} 接入{1}。{2}", agent.name ?? agent.id, status, next);
+  const status = {
+    install: t("已完成 MemOS 接入配置"),
+    repair: t("已更新 MemOS 接入配置"),
+    uninstall: t("已移除 MemOS 接入配置"),
+  }[operation];
+  const name = agent.id === 'deepseek-harness' ? 'DSH' : agentDisplayName(agent.id, agent.name);
+  const next = operation !== 'uninstall' && agent.id === 'prime-agent'
+    ? t("重启 {0} 或执行 /reload 后生效", name) : t("重启 {0} 后生效", name);
+  return t("{0}，{1}", status, next);
 }
 function agentUsageNotes(agent) {
   const notes = {
-    'codex-cli': [t("在 Codex Desktop 的 Settings → Hooks 或 Review hooks 中信任并启用 MemOS；CLI 使用 /hooks。")],
+    'codex-cli': [t("在 ChatGPT 的 Settings → Hooks 或 Review hooks 中信任并启用 MemOS。使用 codex 命令行时，输入 /hooks。")],
     'cursor-cli': [t("需开启 transcripts；首条请求可能没有记忆概览。")],
     'copilot-cli': [t("无法自动注入时，可通过 Skill 检索记忆。")],
     'grok-build': [t("首条请求无记忆概览，可通过 Skill 检索。")],
@@ -954,17 +1009,17 @@ async function changeAdapter(agent, operation, notice, skillDirectory) {
   const generation = noticeGeneration;
   const current = () => pageName() === 'agents' && generation === noticeGeneration;
   const label = { install: t("安装"), repair: t("更新"), uninstall: t("卸载") }[operation];
-  if (current()) notifyAgent(t("{0} 接入正在{1}…", agent.name ?? agent.id, label), false, notice);
+  if (current()) notifyAgent(t("{0} 接入正在{1}…", agentDisplayName(agent.id, agent.name), label), false, notice);
   let result;
   try {
     result = await api(`/api/adapters/${encodeURIComponent(agent.id)}/${operation}`, skillDirectory === undefined ? {} : { skillDirectory });
   } catch (error) {
-    if (current()) notifyAgent(t("{0} 接入{1}失败：{2}", agent.name ?? agent.id, label, errorText(error.message)), true, notice);
+    if (current()) notifyAgent(t("{0} 接入{1}失败：{2}", agentDisplayName(agent.id, agent.name), label, errorText(error.message)), true, notice);
     return;
   }
   if (current()) notifyAgent(agentActionMessage({ ...agent, ...result }, operation));
   try { await reload(); }
-  catch (error) { if (current()) notifyAgent(t("{0} 接入{1}已完成，刷新失败：{2}", agent.name ?? agent.id, label, errorText(error.message)), true); }
+  catch (error) { if (current()) notifyAgent(t("{0} 接入{1}已完成，刷新失败：{2}", agentDisplayName(agent.id, agent.name), label, errorText(error.message)), true); }
 }
 
 async function renderAgents({ backgroundAuthorization = false } = {}) {
@@ -980,8 +1035,8 @@ async function renderAgents({ backgroundAuthorization = false } = {}) {
     const card = el('section', '', 'card'), heading = el('div', '', 'agent-title');
     const status = incompatible ? badge('blocked', agent.installed ? t("已安装") : t("不兼容"))
       : authorization ? badge('unverified', t("正在检查授权…"))
-      : badge(agent.installed ? 'installed' : 'unverified', agent.installed ? t("已适配") : t("未适配"));
-    const name = el('h2', agent.name ?? agent.id);
+      : badge(agent.installed ? 'installed' : 'unverified', agent.installed ? t("已接入") : t("未接入"));
+    const name = el('h2', agentDisplayName(agent.id, agent.name));
     heading.append(name, status); card.append(heading);
     if (authorization) {
       const message = el('p', '', 'muted');
@@ -1003,7 +1058,8 @@ async function renderAgents({ backgroundAuthorization = false } = {}) {
       'version-matched': t("版本匹配"), 'range-matched': t("符合范围"),
       'not-detected': t("未检测到宿主"), incompatible: t("不兼容"),
     };
-    info(card, [[t("宿主检测"), agent.detected ? t("已检测到") : t("未检测到")], [t("探测版本"), agent.version],
+    const version = agent.id === 'codex-cli' ? agent.version?.replace(/^codex(?:[- ]cli)?\s+/i, '') : agent.version;
+    info(card, [[t("宿主检测"), agent.detected ? t("已检测到") : t("未检测到")], [t("探测版本"), version],
       [t("适配版本"), supported], [t("兼容核对"), compatibility[agent.support] ?? t("待核实")]]);
     if (agent.id === 'cursor-cli' && incompatible) card.append(el('p', t("此版本请通过 Grok Build 接入。"), 'muted'));
     const usageNotes = agentUsageNotes(agent);
@@ -1026,7 +1082,7 @@ async function renderAgents({ backgroundAuthorization = false } = {}) {
     }
     const controls = el('div', '', 'actions'), notice = el('div', '', 'notice');
     notice.hidden = true; attr(notice, 'role', 'status'); attr(notice, 'aria-live', 'polite');
-    for (const [label, operation] of agent.installed ? [[t("更新接入配置"), 'repair'], [t("卸载 MemOS 接入"), 'uninstall']] : [[t("安装 MemOS 接入"), 'install']]) {
+    for (const [label, operation] of agent.installed ? [[t("更新接入配置"), 'repair'], [t("停止接入"), 'uninstall']] : [[t("接入 MemOS"), 'install']]) {
       const blocked = operation !== 'uninstall' && (incompatible || (agent.versionBefore && !agent.detected));
       if (blocked) {
         const control = el('button', label, 'unavailable');
@@ -1064,7 +1120,7 @@ function renderSettings() {
   const form = $('#config-form');
   form.elements.baseUrl.value = configuredBaseUrl();
   form.elements.userId.value = config.userId ?? '';
-  form.elements.historyLookbackUnit.value = config.historyLookback.unit;
+  setSelectValue(form.elements.historyLookbackUnit, config.historyLookback.unit);
   form.elements.historyLookbackCount.value = config.historyLookback.count;
   form.elements.historyLookbackCount.max = config.historyLimits[config.historyLookback.unit];
   form.elements.historyTurnLimit.value = config.historyTurnLimit;
@@ -1232,7 +1288,7 @@ $('#memory-filters').addEventListener('submit', event => {
   event.preventDefault(); if ($('#memory-time').value === 'custom') return applyMemoryDates();
 });
 $('#memory-date-cancel').addEventListener('click', () => {
-  $('#memory-time').value = memoryFilters.time;
+  setSelectValue($('#memory-time'), memoryFilters.time);
   $('#memory-date-range').hidden = memoryFilters.time !== 'custom';
   $('#memory-from').value = memoryFilters.from; $('#memory-to').value = memoryFilters.to;
   setText($('#memory-date-error'), '');
@@ -1293,7 +1349,12 @@ $('#binding-filters').addEventListener('reset', () => {
 });
 $('#project-form select[name="agentType"]').addEventListener('change', () => { const report = pageNotifier(); void loadProjectOptions().catch(error => report(errorText(error.message), true)); });
 $('#project-form select[name="root"]').addEventListener('change', () => {
-  const form = $('#project-form'); form.elements.spaceId.value = ''; form.elements.spaceName.value = ''; resetProjectDomain(); updateProjectSelection();
+  const form = $('#project-form');
+  if (recoveredSpace) setSelectValue(form.elements.spaceId, '');
+  recoveredSpace = undefined;
+  form.elements.spaceName.value = '';
+  if (projectSpaceMode === 'bind') renderBindingSpaces();
+  else updateProjectSelection();
 });
 for (const [id, mode] of [['#space-mode-create', 'create'], ['#space-mode-bind', 'bind']]) {
   $(id).addEventListener('click', () => setProjectSpaceMode(mode));
@@ -1304,44 +1365,20 @@ for (const [id, mode] of [['#space-mode-create', 'create'], ['#space-mode-bind',
     setProjectSpaceMode(next); $(next === 'create' ? '#space-mode-create' : '#space-mode-bind').focus();
   });
 }
-$('#project-form select[name="domain"]').addEventListener('change', () => {
-  const selected = $('#project-form').elements.domain.value;
-  if (selected === 'custom') openCustomDomain();
-  else { projectDomainSelection = selected; updateProjectSelection(); }
-});
-$('#project-domain-edit').addEventListener('click', openCustomDomain);
-$('#domain-custom-name').addEventListener('input', updateCustomDomain);
-$('#domain-custom-form').addEventListener('submit', event => {
-  event.preventDefault();
-  const value = updateCustomDomain();
-  if (!value || projectSaving || !$('#domain-custom-dialog').open) return;
-  customProjectDomain = value; projectDomainSelection = 'custom';
-  $('#project-form').elements.domain.value = 'custom';
-  setText($('#project-domain-custom-option'), t("自定义：{0}", value));
-  $('#domain-custom-dialog').close();
-});
-$('#domain-custom-cancel').addEventListener('click', () => $('#domain-custom-dialog').close());
-$('#domain-custom-dialog').addEventListener('close', () => {
-  $('#project-form').elements.domain.value = projectDomainSelection;
-  updateProjectSelection();
-  $('#project-form').elements.domain.focus();
-});
 $('#project-form').addEventListener('input', updateProjectSelection);
 $('#project-form').addEventListener('submit', async (event) => {
   event.preventDefault(); const form = event.currentTarget;
   const dialog = $('#space-create-dialog');
   if (projectSaving || dialog.open) return;
-  const project = projectOptions.find(project => project.root === form.elements.root.value);
+  const project = projectOptions.find(project => projectOptionKey(project) === form.elements.root.value);
   if (!project || !form.elements.agentType.value || projectSpaceBlocked(project)) return;
   const create = projectSpaceMode === 'create', value = (create ? form.elements.spaceName.value : form.elements.spaceId.value).trim();
-  const domain = create ? projectDomain() : '';
-  if (!create && !value || create && $('#domain-custom-dialog').open) return;
-  const input = { name: project.name, root: project.root, agentType: form.elements.agentType.value, ...(create ? { spaceName: value, ...(domain ? { domain } : {}) } : { spaceId: value }) };
+  if (!create && !bindingSpaceChoices().some(space => space.space_id === value)) return;
+  const input = { name: project.name, root: project.root, agentType: form.elements.agentType.value, ...(project.hostProjectId ? { hostProjectId: project.hostProjectId } : {}), ...(project.workspaceKey ? { workspaceKey: project.workspaceKey } : {}), ...(create ? { spaceName: value } : { spaceId: value }) };
   if (projectSpaceLimitReached(input)) return;
   if (!create) return saveProjectBinding(input);
   pendingProjectBinding = input;
-  setText($('#space-confirm-name'), value || project.root.replace(/[\\/]+$/, '').split(/[\\/]/).at(-1) || project.root);
-  setText($('#space-confirm-domain'), domain ? form.elements.domain.value !== 'custom' ? t(domain) : domain : t("未指定"));
+  setText($('#space-confirm-name'), value || (project.hostProjectId ? project.name : '') || project.root.replace(/[\\/]+$/, '').split(/[\\/]/).at(-1) || project.root);
   setText($('#space-confirm-agent'), agentName(input.agentType));
   setText($('#space-confirm-project'), `${project.name} · ${project.root}`);
   dialog.showModal(); $('#space-create-cancel').focus();
@@ -1377,7 +1414,7 @@ $('#trace-date-apply').addEventListener('click', () => {
   setText($('#trace-date-error'), ''); traceTime = 'custom'; traceDates = { from, to }; $('#trace-date-range').hidden = true;
   clearSelectedSession(); renderSessions();
 });
-$('#trace-date-cancel').addEventListener('click', () => { $('#trace-time').value = traceTime; $('#trace-date-range').hidden = true; setText($('#trace-date-error'), ''); });
+$('#trace-date-cancel').addEventListener('click', () => { setSelectValue($('#trace-time'), traceTime); $('#trace-date-range').hidden = true; setText($('#trace-date-error'), ''); });
 document.addEventListener('click', event => { if (!$('#trace-project-picker').contains(event.target)) $('#trace-project-picker').open = false; });
 document.addEventListener('keydown', event => { if (event.key === 'Escape') { $('#trace-project-picker').open = false; $('#trace-date-cancel').click(); } });
 $('#config-form').addEventListener('submit', (event) => {
@@ -1475,4 +1512,5 @@ $('#export-diagnostics').addEventListener('click', event => action(event.current
 }));
 
 reload().catch(connectionError);
+document.querySelectorAll('select').forEach(enhanceSelect);
 setTimeout(monitorConnection, 10000);
