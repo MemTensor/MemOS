@@ -1805,3 +1805,23 @@ def test_earlier_member_deadline_cannot_fail_other_publishers(store, project_db,
     assert result["ran"] and set(result["moved"]) == {healthy["id"]}
     assert task_status(store, project_db, expired["task_ids"][0])["status"] == "failed"
     assert task_status(store, project_db, healthy["task_ids"][0])["status"] == "completed"
+
+
+def test_formation_cannot_release_a_retry_after_its_lease_expires(store, project_db, monkeypatch):
+    from memos.project_memory import add_runtime
+
+    runtime = _settled_runtime(store, project_db, _staging_hub())
+
+    def interrupt(*args, **kwargs):
+        with store.transaction() as cur:
+            cur.execute(
+                """UPDATE add_jobs SET organize_result=jsonb_set(organize_result,
+                   '{formation_run,until}', '0') WHERE organize_result ? 'formation_run'"""
+            )
+        raise ModelError("provider timed out")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(add_runtime, "prepare_merge", interrupt)
+        result = runtime.form_space("test")
+        assert not result["ran"] and result["reason"] == "FORMATION_CONFLICT"
+    assert runtime.form_space("test")["ran"]

@@ -211,7 +211,7 @@ def insert_message_rows(cur: Any, rows: list[Message], schema: str = "") -> list
     return out
 
 
-# A job fails for good at its third failure in one stage.
+# Hard failures use fail_job. Recoverable retries only warn when crossing this threshold.
 MAX_JOB_ATTEMPTS = 3
 
 
@@ -1134,8 +1134,7 @@ class PostgresProjectDB(BaseProjectDB):
         """All state changes require an unexpired lease on this exact job and stage."""
         # A row lock alone does not change its tuple version. PostgreSQL may have
         # evaluated the UPDATE predicate before waiting, while the lease was live.
-        if job.stage in (AddStage.EXTRACT, AddStage.ORGANIZE_ENTRIES):
-            cur.execute(sql.lock_add_job(self.schema), (job.episode_id,))
+        cur.execute(sql.lock_add_job(self.schema), (job.episode_id,))
         cur.execute(statement, (*params, job.episode_id, int(job.stage), job.lease_token))
         if cur.rowcount == 0:
             raise LeaseLostError(f"Job {job.episode_id} is no longer held in stage {job.stage}")
