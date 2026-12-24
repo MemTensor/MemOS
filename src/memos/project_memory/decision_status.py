@@ -184,7 +184,14 @@ def _judge(
         }
         inputs["history_matches"] = {key: v for key, v in fixed.items() if v}
         pairs = _history_pairs(inputs["history_matches"], old)
+    # Processing can finish out of order across sessions. Only send the extra
+    # history example when a newer active rule might already be stored.
+    latest = max(
+        (time_key(r.get("chat_time")) for r in old if r.get("status") == ACTIVE),
+        default=float("-inf"),
+    )
     prompt = status_prompt(
+        late=any(float("-inf") < time_key(r.get("chat_time")) < latest for r in new),
         screened=history_matches is not None,
         partial=retained is not None,
         inline="history_candidates" in inputs,
@@ -361,6 +368,13 @@ def _actions_by_id(result: dict, known: dict, pending: set) -> dict[str, dict]:
     return actions
 
 
+def _ordered_reason(row: dict, *, retired: bool) -> str:
+    """State only the verified direction when the model explained the reverse."""
+    if any("\u4e00" <= c <= "\u9fff" for c in row.get("content", "")):
+        return "已被后续版本替代。" if retired else "替代此前版本。"
+    return "Superseded by a later revision." if retired else "Replaces the previous revision."
+
+
 def _validate_writes(changes: dict, known: dict, pending: set) -> None:
     """Only explicit, complete replacements qualify for the timestamp fast path."""
     for key in pending:
@@ -396,12 +410,22 @@ def _validate_writes(changes: dict, known: dict, pending: set) -> None:
         if parent in pending or parent not in known or known[parent].get("status") != ACTIVE:
             continue
         newer = time_key(known[key]["chat_time"]) >= time_key(known[parent]["chat_time"])
-        if item["status"] == ACTIVE and not newer:
+        if (item["status"] == ACTIVE) == newer:
+            continue
+        if newer:
+            changes[parent] = {
+                "status": ARCHIVED,
+                "reason": _ordered_reason(known[parent], retired=True),
+                "target_id": key,
+            }
+            item.update(
+                status=ACTIVE, target_id=None, reason=_ordered_reason(known[key], retired=False)
+            )
+        else:
             del changes[parent]
-            item.update(status=ARCHIVED, target_id=parent)
-        elif item["status"] == ARCHIVED and newer:
-            changes[parent] = {"status": ARCHIVED, "reason": item["reason"], "target_id": key}
-            item.update(status=ACTIVE, target_id=None)
+            item.update(
+                status=ARCHIVED, target_id=parent, reason=_ordered_reason(known[key], retired=True)
+            )
 
 
 def _validated_status(result, old, new, known, pending, pairs, retained, matches=None) -> dict:
