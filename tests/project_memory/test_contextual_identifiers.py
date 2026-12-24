@@ -278,3 +278,24 @@ def test_rollout_version_in_a_visible_project_name_preserves_a_short_pause_quote
 def test_version_label_never_supplies_an_outcome_or_ambiguous_scope(intro, content):
     quote = "当前已放量至 12%，因告警暂停"
     assert not extract([row("result", "user", intro + "。" + quote)], quote, content)["drafts"]
+
+
+@pytest.mark.parametrize(
+    ("label", "progress", "accepted"),
+    [
+        ("HX731 V2.0", "12%", True),
+        ("HX731 V2.0", "15%", False),
+        ("HX731 V2.0", "12%，失败 0 次", False),
+        ("HX732 V2.0", "12%", False),
+        ("HX731 V2.1", "12%", False),
+    ],
+)
+def test_project_code_and_version_do_not_supply_rollout_values(label, progress, accepted):
+    quote = "已暂停放量，进度 12%。"
+    messages = [
+        row("intro", "user", "HX731 V2.0 发布记录。", turn_id="intro"),
+        row("result", "user", quote),
+    ]
+    content = f"{label} 已暂停放量，进度 {progress}。"
+    drafts = extract(messages, quote, content)["drafts"]
+    assert bool(drafts) is accepted
