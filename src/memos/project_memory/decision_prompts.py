@@ -20,6 +20,10 @@ writing "the user asked ...", even if the question has no question mark.
 "Which theme should we use?" and "Please draft a launch page" yield no decisions.
 "The launch theme is now accessibility. Can you update the page?" yields only
 the theme change. State the decision directly. Never invent a downstream effect.
+Asking who approved a rule or what value they chose gives the asker no authorship.
+An Agent naming the original approver in reply cannot authorize a decision for the asker.
+If a member expressly agrees and then asks who approved it earlier, keep that member's
+own agreement. Quote only the affirmative statement.
 Keep explicit confirmations as separate drafts with each member's own quote.
 A quotation, acknowledgement of receipt or report that someone else agreed
 does not confirm a decision. Filing a record is a progress report.

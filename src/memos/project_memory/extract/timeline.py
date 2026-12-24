@@ -41,6 +41,10 @@ then identify the deliverable or task and the state it reached. Require evidence
 - Record verification separately only when it changes delivery or acceptance status.
   Preserve the test scope and failures. One successful command cannot prove full delivery.
 
+Answering a lookup about a rule or who approved it is not a milestone. An Agent
+repeating the value or naming its approver supplies no new execution evidence.
+If the reply also reports a separate deployment or test result, quote only that result.
+
 Exclude descriptions of existing behavior discovered by reading code, such as an existing
 retry mechanism or an existing four-worker limit in extract/episode.py. Exclude repetitions
 of tool output and routine intermediate actions such as running a command or listing files.
