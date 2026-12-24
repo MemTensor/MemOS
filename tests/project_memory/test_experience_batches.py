@@ -159,7 +159,9 @@ def test_invalid_experience_prefilter_setting(monkeypatch):
         prepare_merge(Hub(lambda ids: [action("X")]), plan_with("X"))
 
 
-def test_bad_batch_only_retries_itself():
+def test_bad_batch_only_retries_itself(caplog):
+    caplog.set_level("INFO")
+
     def respond(ids):
         if len(ids) == 1:
             if hub.batches.count(ids) == 1:
@@ -170,6 +172,9 @@ def test_bad_batch_only_retries_itself():
     hub = Hub(respond)
     change = prepare_merge(hub, plan_with(*map(str, range(11))))
     assert sorted(map(len, hub.batches)) == [1, 1, 10]
+    (issue,) = [r.message for r in caplog.records if "event=model_issue" in r.message]
+    assert "scope=exp.merge" in issue and "action=retry" in issue and "category=validation" in issue
+    assert "index=1" in issue and "count=1" in issue and "out-of-batch" not in caplog.text
     assert change["draft_entries"]["draft"]["entries"] == ["10"]
 
 

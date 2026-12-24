@@ -158,3 +158,13 @@ def test_embedding_does_not_reclassify_loss_of_ownership():
 
     with pytest.raises(LeaseLostError):
         summary_vector(Mock(side_effect=LeaseLostError("lost")), "private-summary", 3)
+
+
+def test_experience_relevance_failure_logs_only_the_bypass(caplog):
+    from memos.project_memory.merge_common import rejected_keys
+
+    unavailable = Mock(side_effect=ModelError("private-response"))
+    with caplog.at_level("INFO"):
+        assert rejected_keys(unavailable, "exp.relevant", {}, {"private-id": {}}) == set()
+    assert "scope=exp.relevant" in caplog.text and "action=fallback" in caplog.text
+    assert "count=1" in caplog.text and "private-" not in caplog.text
