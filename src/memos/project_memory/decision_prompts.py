@@ -258,7 +258,11 @@ Return only JSON. Use input IDs. Check that no id has two actions.
   existing active rule. A changed existing row must target a NEW active decision.
 - When retiring a rule, omit its unresolved objections. Each stays attached to
   its original parent_decision_id. Never move an existing conflict to a successor.
-  Only archive objections explicitly settled by a final decision.
+  Only archive objections explicitly settled by a final decision (select resolve).
+- Exception for a member explicitly revising their OWN objection without settling
+  the rule: archive that objection targeting the NEW conflict. Point the new
+  conflict to the SAME active parent. Keep the parent unchanged. In selection,
+  match the active parent only. Never use this for another member's disagreement.
 - Check each continuing condition against the earlier policy and its evidence.
   Keep exclusive lists explicitly exclusive unless revoked. Check each exclusion.
   Include no fields beyond those shown.

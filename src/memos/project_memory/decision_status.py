@@ -523,6 +523,19 @@ def _validated_status(result, old, new, known, pending, pairs, retained, matches
                 item.pop("scope_quote", None)
                 item.pop("scope_from", None)
                 item["scope_omitted"] = True
+        if prior.get("status") == CONFLICT and key not in pending:
+            successor = changes.get(target, {})
+            if successor.get("status") == CONFLICT:
+                # An amendment replaces *only* that member's objection. Its
+                # logical predecessor and the physical owner are different.
+                if (
+                    successor.get("target_id") == parent
+                    and parent not in changes
+                    and set(prior["user_ids"]).intersection(known[target]["user_ids"])
+                    and time_key(prior["chat_time"]) <= time_key(known[target]["chat_time"])
+                ):
+                    continue
+                raise ModelError("dec.status objection amendment must keep author and parent")
         if status == ACTIVE:
             if target is not None:
                 raise ModelError("dec.status active decision cannot have a target")
@@ -1035,9 +1048,14 @@ def apply_status(
             (c["target_id"], space, key),
         )
         metadata = _metadata(c, links.get(key))
+        owner = c["target_id"]
+        if known[key]["status"] == CONFLICT:
+            metadata["objection_to"] = known[key]["parent_decision_id"]
+            if changes.get(owner, {}).get("status") == CONFLICT:
+                owner = metadata["objection_to"]
         cur.execute(
             sql.UPDATE_DECISION_STATUS,
-            (c["status"], c["target_id"], json_value(metadata), space, key),
+            (c["status"], owner, json_value(metadata), space, key),
         )
         if cur.rowcount != 1:
             raise StaleSnapshot("dec.status lost the expected prior decision")
