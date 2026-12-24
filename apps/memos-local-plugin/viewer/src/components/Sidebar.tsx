@@ -30,6 +30,8 @@ interface NavSection {
   items: NavItem[];
 }
 
+import { canView } from "../stores/workspace";
+
 const SECTIONS: NavSection[] = [
   {
     titleKey: "nav.section.work",
@@ -82,7 +84,8 @@ export function Sidebar() {
 
   return (
     <aside class="sidebar">
-      {SECTIONS.map((section) => (
+      {SECTIONS.map(section => ({...section, items: section.items.filter(item => canView(item.path))}))
+        .filter(section => section.items.length).map((section) => (
         <div key={section.titleKey}>
           <div class="sidebar__section">{t(section.titleKey)}</div>
           {section.items.map((item) => {
@@ -91,6 +94,8 @@ export function Sidebar() {
               <a
                 key={item.path}
                 class="sidebar__item"
+                title={t(item.labelKey)}
+                aria-label={t(item.labelKey)}
                 href={`#${item.path}`}
                 aria-current={active ? "page" : undefined}
                 onClick={(e) => {

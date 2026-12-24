@@ -5,7 +5,8 @@ import { openCodeHooks } from "../../../adapters/orca/opencode.js";
 import { install, configured, uninstall } from "../../../adapters/orca/install.js";
 import { createOrcaMemory } from "../../../adapters/orca/memory.js";
 import { LocalEmbeddingProvider } from "../../../core/embedding/providers/local.js";
-import { activity } from "../../../adapters/orca/viewer.js";
+import { WorkspaceActivity } from "../../../server/workspace-activity.js";
+import { clients } from "../../../adapters/orca/viewer.js";
 import Database from "better-sqlite3";
 
 let dir: string;
@@ -155,7 +156,7 @@ it.each(["claude", "codex"] as const)(
       expect(ret?.hookSpecificOutput.additionalContext).toContain("BB-21");
       const db = new Database(join(dir, "data", "memos.db"), { readonly: true });
       try {
-        const events = activity(db, 0).events;
+        const events = new WorkspaceActivity(db, "orca", clients).summary("demo").events;
         expect(events.filter((e) => e.agent === "opencode")).toHaveLength(2);
         expect(
           events.find((e) => e.agent === "opencode" && e.kind === "recall")?.sources[0].agent,

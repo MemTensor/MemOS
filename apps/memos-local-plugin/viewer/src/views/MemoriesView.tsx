@@ -47,7 +47,9 @@
  * the batch-bar is moved ABOVE the list so it's visible as soon as
  * any row is selected.
  */
-import { useEffect, useMemo, useState } from "preact/hooks";
+import { readOnly } from "../stores/workspace";
+import { ClientSelect, Provenance, useActivityRefresh } from "../components/AgentActivity";
+import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { api } from "../api/client";
 import { t } from "../stores/i18n";
 import { Icon } from "../components/Icon";
@@ -109,7 +111,9 @@ export function MemoriesView() {
   // navigate here with a pending query.
   const [query, setQuery] = useState(() => route.value.params.q ?? "");
   const [role, setRole] = useState<RoleFilter>("");
-  const [namespaceFilter, setNamespaceFilter] = useState("");
+  const [namespaceFilter, setNamespaceFilter] = useState(readOnly ? route.value.params.client ?? "" : "");
+  const [days, setDays] = useState(readOnly ? Number(route.value.params.days || 0) : 0);
+  const request = useRef(0);
   const [page, setPage] = useState(0);
   const [pageSize, setPageSize] = useState(DEFAULT_PAGE_SIZE);
   const [loading, setLoading] = useState(false);
@@ -127,12 +131,14 @@ export function MemoriesView() {
   };
 
   useEffect(() => {
+    if (readOnly) return;
     const ctrl = new AbortController();
     void loadHubSharingEnabled({ force: true, signal: ctrl.signal });
     return () => ctrl.abort();
   }, []);
 
   const loadPage = async (opts: { q: string; page: number }) => {
+    const serial = ++request.current;
     setLoading(true);
     try {
       const qs = new URLSearchParams();
@@ -142,8 +148,12 @@ export function MemoriesView() {
       qs.set("groupByTurn", "true");
       qs.set("includeTotal", "false");
       if (opts.q) qs.set("q", opts.q);
-      appendNamespaceParams(qs, namespaceFilter);
+      if (readOnly) {
+        qs.set("client", namespaceFilter);
+        qs.set("days", String(days));
+      } else appendNamespaceParams(qs, namespaceFilter);
       const res = await api.get<ListResponse>(`/api/v1/traces?${qs.toString()}`);
+      if (serial !== request.current) return;
       const pageGroupCount = buildGroups(res.traces ?? []).length;
       setTraces(res.traces);
       setHasMore(roleFilterActive ? false : res.nextOffset != null);
@@ -156,14 +166,19 @@ export function MemoriesView() {
       setPage(opts.page);
       setLoadError(null);
     } catch (err) {
+      if (serial !== request.current) return;
       setTraces([]);
       setHasMore(false);
       setTotal(0);
       setLoadError((err as Error).message || "Failed to load memories");
     } finally {
-      setLoading(false);
+      if (serial === request.current) setLoading(false);
     }
   };
+
+  useActivityRefresh(() => {
+    if (!loading) void loadPage({ q: query.trim(), page: 0 });
+  }, !page && !detail && !route.value.params.id);
 
   // Debounced filter — reset to page 0 on query or tab change.
   useEffect(() => {
@@ -173,7 +188,7 @@ export function MemoriesView() {
     }, 200);
     return () => clearTimeout(h);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [query, pageSize, role, namespaceFilter, route.value.params.id]);
+  }, [query, pageSize, role, namespaceFilter, days, route.value.params.id]);
 
   useEffect(() => {
     const id = route.value.params.id;
@@ -194,7 +209,7 @@ export function MemoriesView() {
         `/api/v1/traces/${encodeURIComponent(id)}`,
         { signal },
       );
-      const targetPage = await findTracePage(id, pageSize, signal);
+      const targetPage = readOnly ? 0 : await findTracePage(id, pageSize, signal);
       const qs = new URLSearchParams();
       qs.set("limit", String(pageSize));
       qs.set("offset", String(targetPage * pageSize));
@@ -444,6 +459,7 @@ export function MemoriesView() {
           <button
             class="btn btn--ghost btn--sm"
             onClick={() => {
+              if (readOnly) return void loadPage({ q: query.trim(), page });
               setQuery("");
               setNamespaceFilter("");
               setSelected(new Set());
@@ -473,6 +489,10 @@ export function MemoriesView() {
 
       {/* Row 2: filter chips — own row, matches TasksView layout */}
       <div class="toolbar" style="margin-top:calc(-1 * var(--sp-2))">
+        {readOnly ? <>
+          <ClientSelect value={namespaceFilter} onChange={setNamespaceFilter} />
+          {days > 0 && <button class="chip" onClick={() => setDays(0)}>{t(("analytics.range." + days + "d") as "analytics.range.7d")} ×</button>}
+        </> : <>
         <div class="toolbar__group" role="group" aria-label={t("memories.filter.role")}>
           {[
             { v: "" as RoleFilter, k: "common.all" as const },
@@ -491,6 +511,7 @@ export function MemoriesView() {
           ))}
         </div>
         <NamespaceSelect value={namespaceFilter} onChange={setNamespaceFilter} />
+        </>}
       </div>
 
       {/*
@@ -500,7 +521,7 @@ export function MemoriesView() {
        * content area is adjusted below so the floating bar never
        * covers the pager.
        */}
-      {selected.size > 0 && (
+      {!readOnly && selected.size > 0 && (
         <div class="batch-bar" role="region" aria-label="bulk actions">
           <span class="batch-bar__count">
             {t("common.selected", { n: selectedGroupCount })}
@@ -585,7 +606,7 @@ export function MemoriesView() {
                   }
                 }}
               >
-                <label
+                {readOnly ? <Icon name="brain-circuit" size={16} /> : <label
                   class="mem-card__check-wrap"
                   onClick={(e) => e.stopPropagation()}
                 >
@@ -596,10 +617,11 @@ export function MemoriesView() {
                     onChange={() => toggleGroupSel(g)}
                     aria-label="select"
                   />
-                </label>
+                </label>}
                 <div class="mem-card__body">
                   <div class="mem-card__title">{line}</div>
                   <div class="mem-card__meta">
+                    {readOnly ? <Provenance trace={g.head} /> : <>
                     <span class={`pill pill--agent pill--agent-${agentClass(g.ownerAgentKind)}`}>
                       {namespaceLabel({
                         agentKind: g.ownerAgentKind,
@@ -607,6 +629,7 @@ export function MemoriesView() {
                       })}
                     </span>
                     <ShareScopePill scope={g.scope} />
+                    </>}
                     <span>{formatTs(g.ts)}</span>
                     <span class="mono">{groupScoreLabel(g)}</span>
                     {g.toolCount > 0 && (
@@ -983,6 +1006,7 @@ function buildGroups(traces: readonly TraceDTO[]): MemoryGroup[] {
 }
 
 function groupKey(tr: TraceDTO): string {
+  if (readOnly) return tr.id;
   // `turnId` is the stable key stamped by `step-extractor` — every
   // sub-step from the same user message shares it. Pair with episodeId
   // because turnId is just a ts (could repeat across episodes).
@@ -1163,6 +1187,7 @@ function TraceDrawer({
         <div class="drawer__body">
           {mode === "view" && (
             <>
+              {readOnly && <Provenance trace={head} detail />}
               <section class="card card--flat">
                 <h3 class="card__title" style="font-size:var(--fs-md)">
                   {t("tasks.detail.meta")}
@@ -1186,10 +1211,10 @@ function TraceDrawer({
                   )}
                   <dt class="muted">{t("memories.field.priority")}</dt>
                   <dd>{head.priority.toFixed(3)}</dd>
-                  <dt class="muted">{t("memories.field.share")}</dt>
+                  {!readOnly && <><dt class="muted">{t("memories.field.share")}</dt>
                   <dd>
                     <ShareScopePill scope={group.scope} />
-                  </dd>
+                  </dd></>}
                   {head.tags && head.tags.length > 0 && (
                     <>
                       <dt class="muted">tags</dt>
@@ -1302,7 +1327,7 @@ function TraceDrawer({
           )}
         </div>
 
-        <footer class="drawer__footer">
+        {!readOnly && <footer class="drawer__footer">
           {mode === "view" && (
             <>
               <button class="btn btn--danger btn--sm" onClick={() => onDelete()}>
@@ -1353,7 +1378,7 @@ function TraceDrawer({
               </button>
             </>
           )}
-        </footer>
+        </footer>}
       </aside>
     </div>
   );

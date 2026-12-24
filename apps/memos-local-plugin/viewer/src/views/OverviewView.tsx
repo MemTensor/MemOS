@@ -21,6 +21,8 @@
  * `views/overview/ActivityDashboard.tsx` for the renderer and
  * `views/overview/event-meta.ts` for the event-type → tile mapping.
  */
+import { readOnly } from "../stores/workspace";
+import { AgentTable, measures, drill, useAgentStats, activityLabel } from "../components/AgentActivity";
 import { useEffect, useState } from "preact/hooks";
 import { api } from "../api/client";
 import { openSse } from "../api/sse";
@@ -66,6 +68,50 @@ interface ApiLogsResponse {
 }
 
 export function OverviewView() {
+  return (
+    <>
+      <div class="view-header">
+        <div class="view-header__title">
+          <h1>{t("overview.title")}</h1>
+        </div>
+      </div>
+
+      {readOnly ? <AgentMetrics /> : <ModelMetrics />}
+    </>
+  );
+}
+
+function AgentMetrics() {
+  const { data, error } = useAgentStats();
+  if (!data) return <div class="empty">{t(error ? "agents.error" : "common.loading")}</div>;
+  return (
+    <>
+      <section class="metric-grid agent-metrics">
+        {measures.map((metric) => (
+          <QuantityCard key={metric} label={t(`agents.${metric}`)}
+            value={Object.values(data.stats).reduce((sum, stats) => sum + stats[metric], 0)}
+            onClick={() => drill(metric)} />
+        ))}
+      </section>
+      <AgentTable summary={data} />
+      <section class="card">
+        <h2 class="card__title">{t("agents.recent")}</h2>
+        {!data.events.length && <p class="muted">{t("common.empty")}</p>}
+        {data.events.map((event) => (
+          <button class="activity-row" key={event.logId} onClick={() => event.kind === "write"
+            ? navigate("/memories", { id: event.id })
+            : navigate("/logs", { client: event.agent, tool: "memos_search", event: event.id })}>
+            <span class="pill pill--info">{activityLabel(event)}</span>
+            <span class="truncate">{event.prompt}</span>
+            <time class="muted">{new Date(event.at).toLocaleString()}</time>
+          </button>
+        ))}
+      </section>
+    </>
+  );
+}
+
+function ModelMetrics() {
   const [summary, setSummary] = useState<OverviewSummary | null>(null);
   const [recent, setRecent] = useState<CoreEvent[]>([]);
   const [recentApiLogEvents, setRecentApiLogEvents] = useState<CoreEvent[]>([]);
@@ -139,12 +185,6 @@ export function OverviewView() {
 
   return (
     <>
-      <div class="view-header">
-        <div class="view-header__title">
-          <h1>{t("overview.title")}</h1>
-        </div>
-      </div>
-
       {/*
        * Row 1: layer quantities — every card is clickable and jumps to
        * the matching sidebar destination. Order matches the V7 algorithm

@@ -26,12 +26,14 @@
  *   5. (legacy) Heuristic effectiveness — omitted here because V7
  *      doesn't model "heuristics" as a distinct layer.
  */
+import { readOnly } from "../stores/workspace";
+import { AgentTable, useAgentStats } from "../components/AgentActivity";
 import { useEffect, useMemo, useState } from "preact/hooks";
 import { api } from "../api/client";
 import { t } from "../stores/i18n";
 import { Icon } from "../components/Icon";
 
-type Range = 7 | 30 | 90;
+type Range = 0 | 7 | 30 | 90;
 
 interface MetricsPayload {
   total: number;
@@ -67,7 +69,8 @@ interface MetricsPayload {
 }
 
 export function AnalyticsView() {
-  const [range, setRange] = useState<Range>(30);
+  const [range, setRange] = useState<Range>(readOnly ? 0 : 30);
+  const agents = useAgentStats(range);
   const [data, setData] = useState<MetricsPayload | null>(null);
   const [loading, setLoading] = useState(true);
 
@@ -83,7 +86,7 @@ export function AnalyticsView() {
     }
   };
   useEffect(() => {
-    void load(range);
+    if (!readOnly) void load(range);
   }, [range]);
 
   const evoRate = data?.skillStats.evolutionRate ?? 0;
@@ -97,31 +100,39 @@ export function AnalyticsView() {
       <div class="view-header">
         <div class="view-header__title">
           <h1>{t("analytics.title")}</h1>
-          <p>{t("analytics.subtitle")}</p>
+          {!readOnly && <p>{t("analytics.subtitle")}</p>}
         </div>
         <div class="view-header__actions hstack">
           <span class="muted" style="font-size:var(--fs-xs)">
             {t("analytics.range.label")}
           </span>
           <div class="segmented">
-            {([7, 30, 90] as Range[]).map((d) => (
+            {((readOnly ? [0, 7, 30, 90] : [7, 30, 90]) as Range[]).map((d) => (
               <button
                 key={d}
                 class="segmented__item"
                 aria-pressed={range === d}
                 onClick={() => setRange(d)}
               >
-                {t(`analytics.range.${d}d` as "analytics.range.7d")}
+                {d === 0 ? t("agents.all") : t(`analytics.range.${d}d` as "analytics.range.7d")}
               </button>
             ))}
           </div>
-          <button class="btn btn--ghost btn--sm" onClick={() => void load(range)}>
+          <button class="btn btn--ghost btn--sm" onClick={() => readOnly ? void agents.load() : void load(range)}>
             <Icon name="refresh-cw" size={14} />
             {t("common.refresh")}
           </button>
         </div>
       </div>
 
+      {readOnly ? (
+        agents.data ? (
+          <>
+            <AgentTable summary={agents.data} days={range} matrix />
+            <AgentTable summary={agents.data} days={range} />
+          </>
+        ) : <div class="empty">{t(agents.error ? "agents.error" : "common.loading")}</div>
+      ) : <>
       {/* Row 1: V7 headline KPIs — ported 1:1 from the legacy viewer. */}
       <section class="metric-grid">
         <Metric
@@ -240,6 +251,7 @@ export function AnalyticsView() {
       </section>
 
       <ToolLatencyCard />
+      </>}
     </>
   );
 }

@@ -47,7 +47,7 @@ export async function requestViewer(root: string, workspace: string, start?: () 
   socket.setTimeout(5000, () => socket.destroy());
   socket.end(JSON.stringify({ control: "viewer", workspace }));
   const url = await readBounded(socket);
-  if (!/^http:\/\/127\.0\.0\.1:\d+\/#[-_a-zA-Z0-9]{43}$/.test(url))
+  if (!/^http:\/\/127\.0\.0\.1:\d+\/\?workspace=1#[-_a-zA-Z0-9]{43}$/.test(url))
     throw new Error("Viewer unavailable. Restart the Orca memory worker after upgrading.");
   return url;
 }
@@ -116,7 +116,7 @@ export async function serve(root: string, managed: boolean) {
           idle?.refresh();
           viewer ??= import("./viewer.js")
             .then(({ startOrcaViewer }) =>
-              startOrcaViewer(root, input.workspace, () => idle?.refresh()),
+              startOrcaViewer(root, input.workspace, memory.core, () => idle?.refresh()),
             )
             .catch((error) => {
               viewer = undefined;

@@ -15,7 +15,11 @@
  * If a new `toolName` appears in the stream, we gracefully fall back
  * to a generic pretty-printed JSON card so it's still visible.
  */
-import { useEffect, useState } from "preact/hooks";
+import { readOnly } from "../stores/workspace";
+import { route } from "../stores/router";
+import { ActivityDetail, activityLabel, ClientSelect, useActivityRefresh } from "../components/AgentActivity";
+import type { Activity } from "../../../server/workspace-activity";
+import { useEffect, useRef, useState } from "preact/hooks";
 import { api } from "../api/client";
 import { t } from "../stores/i18n";
 import { Icon } from "../components/Icon";
@@ -128,7 +132,12 @@ function allowedToolsForTag(tag: LogTag, detailedLogs: boolean): readonly ToolFi
 
 export function LogsView() {
   const [viewMode, setViewMode] = useState<ViewMode>("chain");
-  const [tag, setTag] = useState<LogTag>("");
+  const initial = readOnly ? route.value.params : {};
+  const [tag, setTag] = useState<LogTag>(initial.tool === "memos_search" || initial.tool === "memory_add" ? initial.tool : "");
+  const [filters, setFilters] = useState<Record<string, string>>(() =>
+    Object.fromEntries(["client", "source", "status", "trace", "days", "event"]
+      .filter(k => initial[k] && initial[k] !== "0").map(k => [k, initial[k]])));
+  const request = useRef(0);
   const [query, setQuery] = useState("");
   const [failuresOnly, setFailuresOnly] = useState(false);
   const [detailedLogs, setDetailedLogs] = useState(false);
@@ -137,13 +146,14 @@ export function LogsView() {
   const [page, setPage] = useState(0);
   const [pageSize, setPageSize] = useState(DEFAULT_PAGE_SIZE);
   const [loading, setLoading] = useState(false);
-  const [expanded, setExpanded] = useState<Set<number>>(new Set());
+  const [expanded, setExpanded] = useState<Set<number>>(new Set(initial.event ? [Number(initial.event)] : []));
   // Chain cards collapse by default. The set holds the *expanded*
   // chain keys so the natural "everything closed" state needs no
   // initialisation when filters change.
   const [expandedChains, setExpandedChains] = useState<Set<string>>(new Set());
 
   useEffect(() => {
+    if (readOnly) return;
     const ctrl = new AbortController();
     api
       .get<ViewerConfig>("/api/v1/config", { signal: ctrl.signal })
@@ -170,10 +180,10 @@ export function LogsView() {
   const effectiveViewMode: ViewMode = detailedLogs ? viewMode : "list";
   const effectiveFailuresOnly = detailedLogs ? failuresOnly : false;
   const currentAllowed = allowedToolsForTag(tag, detailedLogs);
-  const clientFilterActive =
+  const clientFilterActive = !readOnly && (
     effectiveViewMode === "chain" ||
     query.trim().length > 0 ||
-    effectiveFailuresOnly;
+    effectiveFailuresOnly);
 
   const load = async (opts: {
     tag: LogTag;
@@ -183,16 +193,17 @@ export function LogsView() {
     failuresOnly: boolean;
     detailedLogs: boolean;
   }) => {
+    const serial = ++request.current;
     setLoading(true);
     try {
       const qs = new URLSearchParams();
       const allowed = allowedToolsForTag(opts.tag, opts.detailedLogs);
       const optsViewMode: ViewMode = opts.detailedLogs ? opts.viewMode : "list";
       const optsFailuresOnly = opts.detailedLogs ? opts.failuresOnly : false;
-      const needsClient =
+      const needsClient = !readOnly && (
         optsViewMode === "chain" ||
         opts.query.trim().length > 0 ||
-        optsFailuresOnly;
+        optsFailuresOnly);
       const limit =
         optsViewMode === "chain"
           ? CHAIN_FETCH_LIMIT
@@ -209,22 +220,32 @@ export function LogsView() {
       } else if (optsViewMode === "list" && allowed.length > 1) {
         qs.set("tools", allowed.join(","));
       }
+      if (readOnly) {
+        if (opts.query.trim()) qs.set("q", opts.query.trim());
+        for (const [k, v] of Object.entries(filters)) if (v) qs.set(k, v);
+      }
       const res = await api.get<ApiLogsResponse>(`/api/v1/api-logs?${qs.toString()}`);
+      if (serial !== request.current) return;
       setLogs(res.logs);
       setTotal(needsClient ? res.logs.length : res.total);
       setPage(opts.page);
     } catch {
+      if (serial !== request.current) return;
       setLogs([]);
       setTotal(0);
     } finally {
-      setLoading(false);
+      if (serial === request.current) setLoading(false);
     }
   };
 
   useEffect(() => {
     void load({ tag, page: 0, query, viewMode, failuresOnly, detailedLogs });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tag, pageSize, viewMode, failuresOnly, detailedLogs]);
+  }, [tag, pageSize, viewMode, failuresOnly, detailedLogs, filters]);
+
+  useActivityRefresh(() => {
+    if (!loading) void load({ tag, page, query, viewMode, failuresOnly, detailedLogs });
+  }, page === 0);
 
   // Debounced client-side refresh when the search query changes.
   useEffect(() => {
@@ -304,7 +325,7 @@ export function LogsView() {
       <div class="view-header">
         <div class="view-header__title">
           <h1>{t("logs.title")}</h1>
-          <p>{t("logs.subtitle")}</p>
+          <p>{t(readOnly ? "agents.events" : "logs.subtitle")}</p>
         </div>
         <div class="view-header__actions hstack">
           {detailedLogs && (
@@ -359,12 +380,32 @@ export function LogsView() {
             type="search"
             autoComplete="off"
             spellcheck={false}
-            placeholder={t("logs.search.placeholder")}
+            placeholder={t(readOnly ? "agents.search" : "logs.search.placeholder")}
             value={query}
             onInput={(e) => setQuery((e.target as HTMLInputElement).value)}
           />
         </label>
       </div>
+
+      {readOnly && (
+        <div class="toolbar">
+          <ClientSelect value={filters.client ?? ""} onChange={client => setFilters({...filters, client, event: ""})} />
+          {tag !== "memory_add" && <>
+            <ClientSelect source value={filters.source ?? ""} onChange={source => setFilters({...filters, source, event: "", trace: ""})} />
+            <label class="agent-filter">{t("agents.filter")}
+              <select class="input" value={filters.status ?? ""} onChange={e => setFilters({...filters, status: e.currentTarget.value})}>
+                <option value="">{t("common.all")}</option>
+                {(["cross", "hit", "miss", "failed"] as const).map(status =>
+                  <option key={status} value={status}>{t(("agents." + status) as "agents.hit")}</option>)}
+              </select>
+            </label>
+          </>}
+          {filters.trace && <span class="pill pill--info activity-label" title={filters.trace}>{t("agents.history")} · {filters.trace}</span>}
+          {filters.event && <span class="pill pill--info">#{filters.event}</span>}
+          {filters.days && <span class="pill">{t(("analytics.range." + filters.days + "d") as "analytics.range.7d")}</span>}
+          <button class="btn btn--sm" onClick={() => { setFilters({}); setTag(""); setQuery(""); }}>{t("agents.reset")}</button>
+        </div>
+      )}
 
       {/* Row 2: flat tag chips, same as other views. */}
       <div class="toolbar" style="margin-top:calc(-1 * var(--sp-2))">
@@ -374,7 +415,10 @@ export function LogsView() {
               key={c.v}
               class="chip"
               aria-pressed={tag === c.v}
-              onClick={() => setTag(c.v)}
+              onClick={() => {
+                if (readOnly && c.v !== "memos_search") setFilters({client: filters.client, days: filters.days});
+                setTag(c.v);
+              }}
             >
               {t(c.k as never)}
             </button>
@@ -467,6 +511,7 @@ export function LogsView() {
             <LogCard
               key={lg.id}
               log={lg}
+              filters={filters}
               expanded={expanded.has(lg.id)}
               onToggle={() => toggleExpand(lg.id)}
             />
@@ -501,14 +546,17 @@ export function LogsView() {
 // ─── One log row ─────────────────────────────────────────────────────────
 
 function LogCard({
+  filters,
   log,
   expanded,
   onToggle,
 }: {
+  filters: Record<string, string>;
   log: ApiLogDTO;
   expanded: boolean;
   onToggle: () => void;
 }) {
+  const event = readOnly ? (log as ApiLogDTO & { activity?: Activity }).activity : undefined;
   const input = parseJson(log.inputJson);
   const output = parseJson(log.outputJson);
   return (
@@ -518,12 +566,12 @@ function LogCard({
           class={`log-card__status log-card__status--${log.success ? "ok" : "fail"}`}
           aria-hidden="true"
         />
-        <span class={`pill pill--tool pill--tool-${sanitize(log.toolName)}`}>
-          {log.toolName}
+        <span class={event ? "pill pill--info activity-label" : `pill pill--tool pill--tool-${sanitize(log.toolName)}`}>
+          {event ? activityLabel(event) : log.toolName}
         </span>
-        <span class="log-card__summary">{buildSummary(log, input, output)}</span>
+        <span class="log-card__summary">{event ? event.prompt : buildSummary(log, input, output)}</span>
         <span class="muted mono" style="font-size:var(--fs-xs)">
-          {formatLogDuration(log)}
+          {event?.kind === "write" ? "—" : formatLogDuration(log)}
         </span>
         <span class="muted" style="font-size:var(--fs-xs)">
           {formatTs(log.calledAt)}
@@ -533,7 +581,7 @@ function LogCard({
 
       {expanded && (
         <div class="log-card__body">
-          <LogDetailBody log={log} input={input} output={output} />
+          {event ? <ActivityDetail event={event} filters={filters} /> : <LogDetailBody log={log} input={input} output={output} />}
         </div>
       )}
     </div>

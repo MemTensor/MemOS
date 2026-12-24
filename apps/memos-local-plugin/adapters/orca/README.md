@@ -67,11 +67,23 @@ browser tab in that worktree and starts its worker if needed. If a
 pre-Viewer worker is still running, finish its turns and let it exit
 before opening the new tab.
 
-- Select a Claude Code, Codex or OpenCode card to filter the log. Select it again
-  to show all three. Search matches visible content, session and source IDs.
-  The current page covers up to 100 events. The latest page refreshes every
-  five seconds and on focus. Background timers may be throttled by Orca.
-  Counts and filters apply to the current page.
+The worktree opens the same MemOS Local Viewer used by other hosts.
+Orca exposes four read-only views. There is no separate UI or database
+migration. Existing hooks continue capturing turns independently of the tab.
+
+- **Overview** shows all-time per-agent counts and recent activity.
+- **Memories** filters stored writes by agent. Open a memory to inspect
+  the original turn and follow its recall history for all readers or one.
+- **Logs** filters by agent, writer, outcome, session or text across pages.
+  Expand a recall to follow a retained source back to the original memory.
+  The selected source is shown first, with other matches kept for context.
+- **Analytics** shows readers in rows and writers in columns. A request
+  counts once per distinct writer, including the reader on the diagonal.
+  A request with several writers contributes to several cells but at most
+  one cross-agent hit. Select a cell to inspect requests for that pair
+  over all history or the past 7, 30 or 90 days.
+- Active dashboards and the first list page refresh every five seconds
+  and on focus. Background timers may be throttled by Orca.
 - Writes come from stored traces. Recall events come from original
   `memos_search` turn-start logs. A hit means at least one result remained
   after filtering. A cross-agent hit means at least one retained source

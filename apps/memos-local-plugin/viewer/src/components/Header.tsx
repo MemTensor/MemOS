@@ -5,6 +5,7 @@
 import { useState, useEffect, useRef, useCallback } from "preact/hooks";
 import { t } from "../stores/i18n";
 import { health } from "../stores/health";
+import { readOnly } from "../stores/workspace";
 import { peers, discoverPeers } from "../stores/peers";
 import { Icon, type IconName } from "./Icon";
 import { navigate } from "../stores/router";
@@ -37,6 +38,7 @@ export function Header() {
   };
 
   const fetchResults = useCallback(async (q: string) => {
+    if (readOnly) return;
     if (abortRef.current) abortRef.current.abort();
     const ctrl = new AbortController();
     abortRef.current = ctrl;
@@ -168,7 +170,7 @@ export function Header() {
 
   const peerList = peers.value;
   useEffect(() => {
-    if (!h?.agent) return;
+    if (readOnly || !h?.agent) return;
     void discoverPeers();
   }, [h?.agent]);
 
@@ -191,7 +193,10 @@ export function Header() {
           <span class="topbar__brand-title">{t("header.brand")}</span>
           <span class="topbar__brand-sub">{t("header.subtitle")}</span>
         </div>
-        {h?.agent && (
+        {readOnly && <span class="pill workspace-badge" title={h?.workspace}>
+          {h?.agent === "orca" ? "Orca" : h?.agent} · {h?.workspace} · {t("agents.readOnly")}
+        </span>}
+        {!readOnly && h?.agent && (
           <span
             class="topbar__agent-mark"
             title={h.agent}

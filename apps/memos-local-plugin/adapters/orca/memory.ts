@@ -69,5 +69,5 @@ export async function createOrcaMemory(root: string) {
     return undefined;
   }
 
-  return { handle, count: () => core.countTraces(), close: () => core.shutdown() };
+  return { core, handle, count: () => core.countTraces(), close: () => core.shutdown() };
 }

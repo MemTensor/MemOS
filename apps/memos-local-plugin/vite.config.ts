@@ -17,12 +17,6 @@ export default defineConfig({
   build: {
     outDir: "dist",
     emptyOutDir: true,
-    rollupOptions: {
-      input: {
-        main: path.resolve(__dirname, "viewer/index.html"),
-        orca: path.resolve(__dirname, "viewer/orca.html"),
-      },
-    },
     sourcemap: true,
     target: "es2022",
   },

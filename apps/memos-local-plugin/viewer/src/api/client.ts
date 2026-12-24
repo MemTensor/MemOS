@@ -7,6 +7,8 @@
  *   - tiny helper surface: `get`, `post`, `del`.
  */
 
+import { readOnly, workspaceToken } from "../stores/workspace";
+
 const DEFAULT_HEADERS: Record<string, string> = {
   "content-type": "application/json",
   accept: "application/json",
@@ -38,6 +40,7 @@ export function withAgentPrefix(path: string): string {
 }
 
 function apiKeyHeader(): Record<string, string> {
+  if (readOnly) return { Authorization: "Bearer " + workspaceToken };
   const key = localStorage.getItem("memos.apiKey");
   return key ? { "x-api-key": key } : {};
 }
@@ -54,18 +57,28 @@ export class ApiError extends Error {
   }
 }
 
+// Keep at most one authenticated response in tab memory for polling.
+// A 304 is reusable only for the identical query, after fresh authorization.
+let previous: { path: string; tag: string; payload: unknown } | undefined;
+
 async function request<T = unknown>(
   method: string,
   path: string,
   body?: unknown,
   opts: { signal?: AbortSignal } = {},
 ): Promise<T> {
+  if (readOnly && (method !== "GET" || !path.startsWith("/api/v1/"))) {
+    throw new ApiError("read_only", "Read-only workspace", 403);
+  }
+  const cached = readOnly && previous?.path === path ? previous : undefined;
   const res = await fetch(withAgentPrefix(path), {
     method,
-    headers: { ...DEFAULT_HEADERS, ...apiKeyHeader() },
+    redirect: readOnly ? "error" : "follow",
+    headers: { ...DEFAULT_HEADERS, ...apiKeyHeader(), ...(cached ? { "If-None-Match": cached.tag } : {}) },
     body: body !== undefined ? JSON.stringify(body) : undefined,
     signal: opts.signal,
   });
+  if (res.status === 304 && cached) return cached.payload as T;
   const text = await res.text();
   let payload: unknown = null;
   if (text) {
@@ -82,6 +95,8 @@ async function request<T = unknown>(
         : { code: "http_error", message: res.statusText };
     throw new ApiError(err.code, err.message, res.status, payload);
   }
+  const tag = readOnly && res.headers.get("etag");
+  if (tag) previous = { path, tag, payload };
   return payload as T;
 }
 
@@ -89,6 +104,7 @@ async function blobRequest(
   path: string,
   opts: { signal?: AbortSignal } = {},
 ): Promise<Blob> {
+  if (readOnly) throw new ApiError("read_only", "Read-only workspace", 403);
   const res = await fetch(withAgentPrefix(path), {
     method: "GET",
     headers: { ...apiKeyHeader() },
@@ -105,6 +121,7 @@ async function postRaw<T = unknown>(
   body: FormData | Blob,
   opts: { signal?: AbortSignal } = {},
 ): Promise<T> {
+  if (readOnly) throw new ApiError("read_only", "Read-only workspace", 403);
   // NOTE: we deliberately don't set `content-type` — the browser sets
   // the correct boundary for FormData, and a manual content-type would
   // break multipart parsing on the server side.

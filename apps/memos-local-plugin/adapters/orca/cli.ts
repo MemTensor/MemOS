@@ -43,7 +43,7 @@ async function main() {
     return;
   }
   if (action === "viewer") {
-    if (!existsSync(fileURLToPath(new URL("../../../viewer/dist/orca.html", import.meta.url))))
+    if (!existsSync(fileURLToPath(new URL("../../../viewer/dist/index.html", import.meta.url))))
       throw new Error("Run npm run build:viewer before opening the Orca Viewer");
     privateDir(base);
     if (!existsSync(join(base, "install.json"))) throw new Error("Run npm run orca:install first");

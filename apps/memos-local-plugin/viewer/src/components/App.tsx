@@ -14,11 +14,14 @@ import { ContentRouter } from "./ContentRouter";
 import { AuthGate } from "./AuthGate";
 import { RestartOverlay } from "./RestartOverlay";
 import { useEffect } from "preact/hooks";
-import { startHealthPolling } from "../stores/health";
+import { readOnly } from "../stores/workspace";
+import { t } from "../stores/i18n";
+import { health, healthStatus, startHealthPolling } from "../stores/health";
 
 export function App() {
   useEffect(() => {
     startHealthPolling();
+    if (readOnly) return;
     // Best-effort ARMS `viewer_opened` ping. Fire-and-forget on the
     // first SPA mount per browser tab. The endpoint always returns
     // 200 (even when telemetry is opted out / unbound), so failure
@@ -30,8 +33,10 @@ export function App() {
     );
   }, []);
 
-  return (
-    <AuthGate>
+  if (readOnly && !health.value?.readOnly) {
+    return <div class="empty">{healthStatus.value === "unknown" ? "…" : t("agents.disconnected")}</div>;
+  }
+  const shell = (
       <div class="shell">
         <Header />
         {/*
@@ -41,13 +46,12 @@ export function App() {
          * or when all model slots are healthy, so the row simply
          * disappears with no layout shift.
          */}
-        <ModelSetupBanner />
+        {!readOnly && <ModelSetupBanner />}
         <Sidebar />
         <main class="main">
           <ContentRouter />
         </main>
       </div>
-      <RestartOverlay />
-    </AuthGate>
   );
+  return readOnly ? shell : <AuthGate>{shell}<RestartOverlay /></AuthGate>;
 }

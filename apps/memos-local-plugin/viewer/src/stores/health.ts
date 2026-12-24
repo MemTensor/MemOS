@@ -41,6 +41,9 @@ export interface ModelCallStatus {
 }
 
 export interface HealthPayload {
+  readOnly?: boolean;
+  workspace?: string;
+  clients?: Record<string, string>;
   ok: boolean;
   /** Changes whenever the Viewer backend process is replaced. */
   instanceId?: string;

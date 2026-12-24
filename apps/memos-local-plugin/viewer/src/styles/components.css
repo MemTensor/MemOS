@@ -2011,3 +2011,78 @@
 }
 .chatgpt-fallback summary { cursor: pointer; }
 .chatgpt-fallback[open] summary { margin-bottom: var(--sp-3); }
+
+/* Multi-agent metrics and provenance in the shared viewer. */
+.workspace-badge {
+  max-width: 30vw;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.agent-table {
+  overflow-x: auto;
+  margin-bottom: var(--sp-5);
+}
+.agent-table table {
+  width: 100%;
+  font-size: var(--fs-md);
+  font-variant-numeric: tabular-nums;
+  border-spacing: 6px;
+}
+.agent-table th {
+  padding: var(--sp-2);
+  white-space: nowrap;
+}
+.agent-table th:first-child { text-align: left; }
+.agent-table td { min-width: 84px; }
+.agent-cell {
+  width: 100%;
+  min-height: 42px;
+  font-weight: var(--fw-semi);
+  background: color-mix(in srgb, var(--accent) var(--heat, 6%), transparent);
+  color: var(--fg);
+  border-radius: var(--radius-md);
+  border: 1px solid transparent;
+}
+.agent-cell--self {
+  background: var(--bg-card-hover);
+  border: 1px dashed var(--border);
+}
+.agent-cell:disabled { color: var(--fg-muted); }
+.agent-cell:enabled:hover { border-color: var(--accent); cursor: pointer; }
+.agent-metrics { grid-template-columns: repeat(auto-fit, minmax(118px, 1fr)); }
+.agent-metrics .metric { padding: var(--sp-3); }
+.agent-metrics .metric__delta { display: none; }
+.agent-metrics .metric__label, .workspace-badge, .activity-row .pill,
+.activity-label, .provenance .pill, .activity-detail .pill { text-transform: none; }
+.log-card__header .activity-label { max-width: 35%; }
+.activity-row {
+  display: flex;
+  background: transparent;
+  color: var(--fg);
+  cursor: pointer;
+  border: none;
+  width: 100%;
+  align-items: center;
+  gap: var(--sp-3);
+  padding: var(--sp-3) 0;
+  text-align: left;
+  border-top: 1px solid var(--border);
+  font-size: var(--fs-sm);
+}
+.activity-row .pill { flex-shrink: 0; max-width: 40%; }
+.activity-row:hover { color: var(--accent); }
+.activity-row time { margin-left: auto; white-space: nowrap; }
+.agent-filter, .provenance {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2);
+  font-size: var(--fs-sm);
+}
+.agent-filter select { width: auto; }
+.provenance small { width: 100%; overflow-wrap: anywhere; }
+.activity-detail { overflow-wrap: anywhere; }
+.activity-detail [data-matched="true"] { border-color: var(--accent); }
+.activity-detail p { white-space: pre-wrap; margin: var(--sp-3) 0; }
+.activity-detail section { margin-top: var(--sp-3); }
