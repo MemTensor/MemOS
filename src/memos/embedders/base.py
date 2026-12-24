@@ -3,7 +3,9 @@ import re
 import time
 
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any, TypeVar, cast
 
 from memos.configs.embedder import BaseEmbedderConfig
@@ -13,6 +15,29 @@ from memos.log import get_logger, text_hash
 
 logger = get_logger(__name__)
 EmbeddingCallable = TypeVar("EmbeddingCallable", bound=Callable[..., Any])
+
+
+_embedding_deadline: ContextVar[float | None] = ContextVar("embedding_deadline", default=None)
+
+
+@contextmanager
+def embedding_deadline(deadline: float) -> Iterator[None]:
+    """Keep query budgets local even when Add and Search share an embedder."""
+    token = _embedding_deadline.set(deadline)
+    try:
+        yield
+    finally:
+        _embedding_deadline.reset(token)
+
+
+def embedding_remaining() -> float | None:
+    deadline = _embedding_deadline.get()
+    if deadline is None:
+        return None
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("Query embedding deadline expired")
+    return remaining
 
 
 def log_embedding_call(func: EmbeddingCallable) -> EmbeddingCallable:

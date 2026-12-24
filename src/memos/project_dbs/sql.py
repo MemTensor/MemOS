@@ -1543,6 +1543,15 @@ def create_space(schema: str) -> str:
     VALUES (%s, %s, %s, %s) RETURNING {_SPACE_COLS}"""
 
 
+def search_spaces(schema: str) -> str:
+    """Unfiled entries count. A message or turn requires a covering Episode."""
+    return f"""SELECT s.id, s.project_id,
+            (EXISTS (SELECT 1 FROM {schema}.topics t WHERE t.space_id = s.id)
+             OR EXISTS (SELECT 1 FROM {schema}.project_entries e WHERE e.space_id = s.id)
+             OR EXISTS (SELECT 1 FROM {schema}.episodes ep WHERE ep.space_id = s.id))
+        FROM {schema}.spaces s WHERE s.id = ANY(%s)"""
+
+
 def spaces_by_id(schema: str) -> str:
     return f"SELECT {_SPACE_COLS} FROM {schema}.spaces WHERE id = ANY(%s)"
 

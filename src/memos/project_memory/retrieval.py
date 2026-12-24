@@ -9,8 +9,10 @@ from threading import BoundedSemaphore
 from time import monotonic
 from typing import TYPE_CHECKING
 
+from memos.embedders.base import embedding_deadline
 from memos.log import get_logger
 from memos.project_dbs.item import EntryStatus
+from memos.project_dbs.pool import db_context, db_deadline
 from memos.project_memory.index import Vector, reciprocal_rank, terms
 from memos.project_memory.store import Hit, PendingEmbedding, RetrievalUnavailableError, Scope
 from memos.project_memory.types import time_key
@@ -176,7 +178,7 @@ class ProjectRetrieval:
         self.providers.shutdown(wait=False, cancel_futures=True)
         self.store.close()
 
-    async def _provider_call(self, call: Callable, *args):
+    def _submit_provider(self, call: Callable, *args) -> Future:
         # A timed-out synchronous provider may keep running. Reserve its slot until
         # it actually finishes; leave the event loop's workers free for SQL reads.
         if not self.provider_slots.acquire(blocking=False):
@@ -187,7 +189,7 @@ class ProjectRetrieval:
             self.provider_slots.release()
             raise
         future.add_done_callback(lambda _: self.provider_slots.release())
-        return await asyncio.wrap_future(future)
+        return future
 
     async def search(
         self,
@@ -201,42 +203,87 @@ class ProjectRetrieval:
         threshold: float = 0.45,
         filters: list["TopicFilter"] | None = None,
     ) -> dict:
-        deadline = monotonic() + budget(0.46)
-        # Scope errors fail the entire request, including mixed searches.
-        scope = await asyncio.wait_for(asyncio.to_thread(self.store.validate, scope), budget(0.25))
+        started = monotonic()
+        with db_context("search_validate"), db_deadline(started + budget(0.25)):
+            scope = await asyncio.wait_for(
+                asyncio.to_thread(self.store.validate, scope), budget(0.25)
+            )
         lanes = {}
         project_ready = Future()
         accepted_project = None
+        project_requested = "project" in views
+        search_project = project_requested and not scope.empty
+        if project_requested and scope.empty:
+            # A successful empty project still participates in a mixed search.
+            lanes["project"] = []
+            project_ready.set_result([])
 
-        # Leave the end of the channel budget for fusion, detail reads and projection.
-        deadline = min(deadline, monotonic() + budget(0.30))
+        fanout = monotonic()
+        deadline = min(started + budget(0.46), fanout + budget(0.30))
         read_deadline = deadline - budget(0.02)
-        shared_vector: Future[Vector | None] = Future()
-        reads = {
-            name: PendingEmbedding(read_deadline, shared_vector)
-            for name in ("project", "evidence", "episodes")
-        }
+        vector_deadline = min(read_deadline, fanout + budget(0.23))
         failures: dict[str, type[Exception]] = {}
         degraded: set[str] = set()
+        embed = self.embed if search_project else None
+        queue_ms: dict[str, float] = {}
+        vector_error = None
 
-        async def embedding() -> None:
+        def embedding() -> Vector | None:
+            nonlocal vector_error
+            queue_ms["vector"] = (monotonic() - fanout) * 1000
             try:
-                if self.embed:
-                    result = await asyncio.wait_for(
-                        self._provider_call(self.embed, query),
-                        min(budget(0.23), read_deadline - monotonic()),
-                    )
-                    result.sql_value()
-                    shared_vector.set_result(result)
+                if monotonic() >= vector_deadline:
+                    return None
+                with embedding_deadline(vector_deadline):
+                    result = embed(query)
+                self.store.validate_vector(result)
+                if monotonic() < vector_deadline:
+                    return result
             except Exception as exc:
-                degraded.add("vector")
-                logger.warning("Project query embedding unavailable (%s)", type(exc).__name__)
+                vector_error = type(exc).__name__
+            return None
+
+        shared_vector: Future[Vector | None]
+        if embed is not None:
+            try:
+                shared_vector = self._submit_provider(embedding)
+            except TimeoutError:
+                vector_error = "ProviderBusy"
+                shared_vector = Future()
+                shared_vector.set_result(None)
+        else:
+            shared_vector = Future()
+            shared_vector.set_result(None)
+        reads = {
+            name: PendingEmbedding(read_deadline, shared_vector, vector_deadline)
+            for name in ("project", "evidence", "episodes")
+        }
+
+        async def database_call(name: str, call: Callable, *args):
+            def invoke():
+                queue_ms[name] = (monotonic() - fanout) * 1000
+                if monotonic() >= read_deadline:
+                    raise TimeoutError
+                with db_deadline(deadline):
+                    result = call(*args)
+                if monotonic() > deadline:
+                    raise TimeoutError
+                return result
+
+            # Inspect already completed results before expiring pending work when
+            # the loop wakes late. Only the worker knows when the transaction ended.
+            future = asyncio.get_running_loop().run_in_executor(None, copy_context().run, invoke)
+            try:
+                done, _ = await asyncio.wait([future], timeout=max(0, deadline - monotonic()))
+                if not done:
+                    raise TimeoutError
+                return future.result()
             finally:
-                if not shared_vector.done():
-                    shared_vector.set_result(None)
+                future.cancel()
 
         async def recall_project() -> None:
-            hits, partial = await asyncio.to_thread(
+            hits, partial = await database_call(
+                "project",
                 self.store.recall,
                 scope,
                 query,
@@ -255,7 +302,8 @@ class ProjectRetrieval:
 
         async def recall_evidence() -> None:
             evidence.extend(
-                await asyncio.to_thread(
+                await database_call(
+                    "evidence",
                     self.store.search_messages,
                     scope,
                     query,
@@ -268,7 +316,8 @@ class ProjectRetrieval:
 
         async def recall_episodes() -> None:
             episodes.extend(
-                await asyncio.to_thread(
+                await database_call(
+                    "episodes",
                     self.store.search_episodes,
                     scope,
                     query,
@@ -283,14 +332,18 @@ class ProjectRetrieval:
             if personal is None:
                 raise LookupError("Personal search is unavailable")
             nonlocal accepted_project
-            hits, accepted_project = await self._provider_call(
-                personal, project_ready if "project" in views else None
+            hits, accepted_project = await asyncio.wait_for(
+                asyncio.wrap_future(
+                    self._submit_provider(personal, project_ready if project_requested else None)
+                ),
+                max(0, deadline - monotonic()),
             )
             lanes["personal"] = hits
 
         async def run(channel: str, call: Callable) -> None:
             try:
-                await asyncio.wait_for(call(), deadline - monotonic())
+                with db_context(f"search_{channel}"):
+                    await call()
                 if channel in reads and reads[channel].partial:
                     degraded.add(channel)
             except Exception as exc:
@@ -302,17 +355,45 @@ class ProjectRetrieval:
                 )
 
         channels = []
-        if "project" in views:
+        if search_project:
             channels.append(run("project", recall_project))
             channels.append(run("evidence", recall_evidence))
             channels.append(run("episodes", recall_episodes))
         if any(v in PERSONAL_GROUPS for v in views):
             channels.append(run("personal", recall_personal))
-        calls = [embedding(), *channels] if "project" in views else channels
-        await asyncio.gather(*calls)
+        loop = asyncio.get_running_loop()
+        wake_lag_ms = 0.0
+
+        def measure_lag() -> None:
+            nonlocal wake_lag_ms
+            wake_lag_ms = max(0, monotonic() - vector_deadline) * 1000
+
+        timer = loop.call_later(max(0, vector_deadline - monotonic()), measure_lag)
+        try:
+            await asyncio.gather(*channels)
+        finally:
+            timer.cancel()
+        if embed is not None and (
+            not shared_vector.done() or shared_vector.cancelled() or shared_vector.result() is None
+        ):
+            degraded.add("vector")
+            logger.warning(
+                "Project query embedding unavailable (%s)", vector_error or "TimeoutError"
+            )
+        if failures or degraded or wake_lag_ms > 10:
+            logger.info(
+                "Project search elapsed_ms=%.2f validation_ms=%.2f loop_lag_ms=%.2f "
+                "max_queue_ms=%.2f vector_queue_ms=%.2f degraded=%s",
+                (monotonic() - started) * 1000,
+                (fanout - started) * 1000,
+                wake_lag_ms,
+                max(queue_ms.values(), default=0),
+                queue_ms.get("vector", 0),
+                sorted(degraded.union(failures)),
+            )
         # Count completed channels, including genuine misses. Embedding is only
         # an input to retrieval and cannot make an otherwise failed search succeed.
-        if failures and len(failures) == len(channels):
+        if failures and len(failures) == len(channels) and not (project_requested and scope.empty):
             if all(
                 issubclass(kind, TimeoutError | asyncio.TimeoutError) for kind in failures.values()
             ):
