@@ -35,7 +35,9 @@ export interface CloudFailure {
 }
 export function redactCloudText(text: string, apiKey: string): string {
     const key = apiKey.trim().replace(/^(?:Token|Bearer)\s+/i, '');
-    const safe = key ? text.replaceAll(key, '[REDACTED]') : text;
+    // A rejected upload may echo all or part of a data URI in its error description.
+    const redacted = text.replace(/data:[\w.+-]+\/[\w.+-]+;base64,[A-Za-z0-9+/=]+/gi, '[attachment]');
+    const safe = key ? redacted.replaceAll(key, '[REDACTED]') : redacted;
     try {
         let changed = false;
         const value = JSON.parse(safe, (key, value) => {

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { profiles } from '../../src/adapters/registry.ts';
 import { rememberHistoryDownload } from '../../src/storage/history-downloads.ts';
-import { Store } from '../helpers/configured-service.ts';
+import { Store, seedLegacyBatch } from '../helpers/configured-service.ts';
 import { messageRequest } from '../../src/cloud/upload.ts';
 import { serializeRequest } from '../../src/cloud/protocol.ts';
 
@@ -25,7 +25,7 @@ test('all registered Agents keep the original trace but exclude downloaded bodie
         assert.match(JSON.stringify(store.uploadTraces(session.id,records).map(row=>row.message)),/HISTORY_ONLY/,agentType);
         rememberHistoryDownload(store.db,owner,download);
         assert.equal(store.capture(session.id,records),2,agentType);
-        store.finalizeTurn(session.id,'turn');
+        seedLegacyBatch(store, session.id,'turn');
         const batch = store.row('SELECT messages FROM batches WHERE sessionId=?',session.id);
         assert.ok(batch,agentType);
         const wire = serializeRequest('add/message',messageRequest('fixture',session,'space',JSON.parse(String(batch.messages))));

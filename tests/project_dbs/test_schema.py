@@ -285,13 +285,19 @@ def test_add_jobs_layout(cur):
     )
     (check,) = cur.fetchone()
     assert "stage >= 0" in check and "stage <= 6" in check
-    cur.execute("SELECT indexname FROM pg_indexes WHERE schemaname = %s AND tablename = 'add_jobs'",
-                (S,))  # fmt: skip
-    assert {r[0] for r in cur.fetchall()} == {
+    cur.execute(
+        "SELECT indexname, indexdef FROM pg_indexes WHERE schemaname = %s AND tablename = 'add_jobs'",
+        (S,),
+    )
+    indexes = dict(cur.fetchall())
+    assert set(indexes) == {
         "add_jobs_pkey", "uq_add_jobs_open", "idx_add_jobs_tasks", "idx_add_jobs_close_due",
         "idx_add_jobs_retry", "idx_add_jobs_staged", "idx_add_jobs_ready",
-        "idx_add_jobs_inflight", "idx_add_jobs_previous",
+        "idx_add_jobs_inflight", "idx_add_jobs_previous", "idx_add_jobs_formation_plan",
     }  # fmt: skip
+    assert indexes["idx_add_jobs_formation_plan"].endswith(
+        "(space_id, episode_id) WHERE (organize_result ? 'formation_plan'::text)"
+    )
     # Deleting an Episode removes its job and unlinks the Episodes that followed it.
     cur.execute(
         f"""INSERT INTO {S}.episodes (id, space_id, conversation_key, message_seq_start,

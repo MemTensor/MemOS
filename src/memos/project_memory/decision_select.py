@@ -43,6 +43,7 @@ scope, object, action and condition. Mere topic overlap or applying a rule is no
 Check narrower overrides of a general rule. Include a selection object alongside actions.
 For EVERY such new ID give "matched" or "none". For each match also add
 "incomingID:parentID":"relation:clauseID" for the main affected clause. Omit unrelated pairs.
+Use "none" for a rejected draft.
 Example: "selection":{{"d1":"matched","d1:d0":"partial:d0.c1","d2":"none"}}.
 Treat these matches as additions to history_matches for this same status response.
 Limit matches to {MAX_TARGETS} distinct parents per new ID. Never truncate. If evidence
@@ -77,7 +78,7 @@ def _clauses(row: dict) -> dict[str, str]:
 
 
 def _evidence(row: dict) -> dict:
-    fields = ("id", "author_name", "author_role", "chat_time")
+    fields = ("id", "subject", "author_name", "author_role", "chat_time")
     item = {key: row[key] for key in fields if row.get(key)}
     if row.get("quote") and row["quote"] != row["content"]:
         item["quote"] = row["quote"]
@@ -105,6 +106,7 @@ def _questions(state: dict) -> dict:
         for root in row["candidates"]:
             questions[f"{key}:{root}"] = choice(
                 f"How might {key} affect {root} or its objections? Pick the main clause. "
+                "Compare subject with history_subjects to distinguish different objects. "
                 "Compare history_authors with author_name. Incompatible values from different "
                 "members conflict unless the quote changes the requirement or settles it.",
                 menus[root],
@@ -199,11 +201,18 @@ def select_decisions(
         roots = {k for row in drafts for k in row["candidates"]}
         return {
             "history": {k: v for k, v in history.items() if k in roots},
+            "history_subjects": {
+                r["id"]: r["subject"] for r in old if r["id"] in roots and r.get("subject")
+            },
             "history_authors": {
                 r["id"]: r["author_name"] for r in old if r["id"] in roots and r.get("author_name")
             },
             "objections": [
-                {"parent": r["parent_decision_id"], "content": r["content"]}
+                {
+                    "parent": r["parent_decision_id"],
+                    "content": r["content"],
+                    **({"subject": r["subject"]} if r.get("subject") else {}),
+                }
                 for r in old
                 if r["status"] == 2 and r["parent_decision_id"] in roots
             ],

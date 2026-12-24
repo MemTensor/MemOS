@@ -171,6 +171,26 @@ def insert_message(
     insert_message_rows(cursor, message_rows(message), schema)
 
 
+def review_reply(inputs):
+    """Approve synthetic experiences for tests of other stages."""
+    reviews = []
+    for draft in inputs["drafts"]:
+        reviews.append(
+            {
+                "draft_id": draft["draft_id"],
+                "has_reuse_value": True,
+                "facts_supported": True,
+                "independently_executable": True,
+                "scope_consistent": True,
+                "step_checks": [
+                    {"step": index, "status": "supported"}
+                    for index, _ in enumerate(draft["steps"], 1)
+                ],
+            }
+        )
+    return {"reviews": reviews}
+
+
 def extract_reply(scope, reply):
     """Split one legacy `episode.extract` reply into the per-kind calls.
 

@@ -158,7 +158,8 @@ test('last target revoked blocks personal fallback and old-session creation, nex
     const old = f.store.row("SELECT token FROM create_contexts WHERE current=1")!.token;
     await f.service.createContext({ ...turn, nativeSessionId:'new' });
     assert.equal((await f.service.add({ context:old, text:'must stay local' })).status, 'NOT_BOUND');
-    assert.equal(await f.service.activation(turn), false);
+    assert.equal(await f.service.activation(turn), true, 'revocation preserves local capture');
+    assert.equal(f.store.revokedSession(turn.agentType,turn.nativeSessionId),true);
     assert.equal(creates,1);
     assert.deepEqual(f.store.binding(scope)?.spaceIds,['new']);
     assert.equal(f.store.row('SELECT 1 FROM auto_history_jobs WHERE scopeId=?',scope), undefined);

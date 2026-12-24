@@ -77,7 +77,10 @@ def test_slow_then_invalid_overview_hides_persisted_entries(add_store, project_d
     assert _ids(runtime) == [topic["id"]]
     assert add_store.load_episode(eid)["outcome"] == "committed"
     (published,) = add_store.read_topics(space)
-    assert published["topic_description"] == "Connection pool sizing"
+    assert (
+        published["topic_description"]
+        == "当前做法：Use a shared pool.\n\n当前进展：Connection pool sizing"
+    )
     assert [d["id"] for d in published["decisions"]] == [topic["decisions"][0]["id"]]
 
 
@@ -100,16 +103,19 @@ def test_single_slow_failing_entry_does_not_delay_or_replay_overview(
             topic = _wait_for_topic(add_store, lambda t: t["committed_at"])
             assert not topic["decisions"]
             assert topic["topic_summary"] == "Connection pool"
-            assert topic["topic_description"] == "Connection pool sizing"
+            assert (
+                topic["topic_description"]
+                == "当前做法：Use a shared pool.\n\n当前进展：Connection pool sizing"
+            )
             assert reader.list_topics(scope, 1, 10, {})["total"] == 1
             assert reader.get(scope, topic["id"])
             hits, _ = reader.recall(scope, "pool", None, None, 10, 0)
             assert topic["id"] in {hit.data["id"] for hit in hits}
-            assert not _ids(runtime)
+            assert _ids(runtime) == [topic["id"]]
         finally:
             release.set()
         assert future.result(timeout=10)["reason"] == "MODEL_CALL_FAILED"
-    assert not _ids(runtime)
+    assert _ids(runtime) == [topic["id"]]
     assert reader.get(scope, topic["id"])
     (plan,) = pending_formation_plans(add_store, space)
     assert plan["assignments"][0]["overview_done"]
@@ -144,3 +150,92 @@ def test_concurrent_s4_transactions_leave_room_for_a_reader(add_store, space):
             with pytest.raises(TimeoutError):
                 future.result(timeout=0.1)
         assert future.result(timeout=5)
+
+
+@pytest.mark.parametrize("missing_labels", [True, False])
+def test_rewrite_publishes_only_labeled_status_and_plan(
+    add_store, project_db, space, missing_labels
+):
+    runtime, _ = _staged(add_store, project_db)
+    write = runtime.hub.write.side_effect
+    first = "当前做法：Use a shared pool.\n\n当前进展：" + "Connection pooling " * 45
+    if missing_labels:
+        first = "Use a shared pool. Staging passed."
+    final = "当前做法：Use a shared pool.\n\n当前进展：Staging passed.\n\n后续计划：Pat will roll out on Monday."
+    calls = []
+
+    def metadata(scope, prompt, inputs):
+        if scope != "episode.metadata":
+            return write(scope, prompt, inputs)
+        calls.append(inputs)
+        return {"summary": "Connection pool", "description": first if len(calls) == 1 else final}
+
+    runtime.hub.write.side_effect = metadata
+    assert runtime.form_space(space)["ran"]
+    assert len(calls) == 2
+    if missing_labels:
+        assert "approach_prefix" in calls[1]["validation_error"]
+    else:
+        assert calls[1]["previous_output"]["description"] == first.strip()
+    (topic,) = add_store.read_topics(space)
+    assert topic["committed_at"] and topic["topic_description"] == final
+    assert len(topic["decisions"]) == 1
+    assert _ids(runtime) == [topic["id"]]
+
+
+def test_original_task_tracks_published_topic_through_overview_exhaustion(
+    add_store, project_db, space
+):
+    from tests.project_memory.helpers import task_status
+
+    runtime, eid = _staged(add_store, project_db)
+    write = runtime.hub.write.side_effect
+
+    def invalid(scope, prompt, inputs):
+        if scope == "episode.metadata":
+            return {
+                "summary": "Pool sizing",
+                "description": "当前做法：Use 999 connections.\n\n当前进展：Ready.",
+            }
+        return write(scope, prompt, inputs)
+
+    def check(state, ids):
+        for result in (runtime.status("t1", "member"), task_status(add_store, project_db, "t1")):
+            assert result["status"] == state
+            assert result["memory_views"]["updated"] == len(ids)
+            project = result["memory_views"]["project"]
+            assert project["memory_ids"] == ids
+            if state == "failed":
+                assert project["error"] == {"reason": "MODEL_CALL_FAILED"}
+            else:
+                assert not project.get("error")
+
+    check("running", [])
+    runtime.hub.write.side_effect = invalid
+    assert runtime.form_space(space)["reason"] == "MODEL_CALL_FAILED"
+    (topic,) = add_store.read_topics(space)
+    tid = topic["id"]
+    assert not topic["committed_at"]
+    check("running", [])
+    # Older workers could publish entries before the overview. Reproduce that
+    # persisted state without exposing a reservation on current workers.
+    with add_store.transaction() as cur:
+        cur.execute(
+            "UPDATE topics SET extra=extra || jsonb_build_object('committed_at', now()) WHERE id=%s",
+            (tid,),
+        )
+    assert not add_store.load_episode(eid)["receipt_topic_ids"]
+    check("running", [tid])
+    for expected in ("running", "failed"):
+        assert runtime.form_space(space)["reason"] == "MODEL_CALL_FAILED"
+        check(expected, [tid])
+        partial = add_store.load_episode(eid)
+        assert partial["receipt_topic_ids"] == [tid]
+        assert "formation_entry_receipt" not in partial["organize_result"]
+    assert add_store.load_episode(eid)["stage"] == 5
+    runtime.hub.write.side_effect = write
+    assert runtime.form_space(space, force=True)["ran"]
+    check("completed", [tid])
+    assert add_store.load_episode(eid)["receipt_topic_ids"] == [tid]
+    (recovered,) = add_store.read_topics(space)
+    assert [d["id"] for d in recovered["decisions"]] == [d["id"] for d in topic["decisions"]]

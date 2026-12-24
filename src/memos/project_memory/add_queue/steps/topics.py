@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-import random
-
-from datetime import timedelta
 from functools import partial
 from typing import Any
 
@@ -14,10 +11,9 @@ from memos.project_memory.add_algorithm import organize_episode, recall_candidat
 from memos.project_memory.add_attachment import attach_plan
 from memos.project_memory.add_commit import EpisodeFenceError
 from memos.project_memory.add_index import ranked_topics, summary_key
-from memos.project_memory.add_merge import VersionConflictError
 from memos.project_memory.add_store import json_value
 
-from .common import AddResult, AddStep, RetryLaterError
+from .common import AddResult, AddStep
 
 
 def commit_key(job: AddJob) -> str:
@@ -75,16 +71,8 @@ class TopicStep(AddStep):
 
     def write(self, cur: Any, tx: Any, job: AddJob, result: AddResult) -> None:
         if plan := result.data.get("plan"):
-            try:
-                attach_plan(cur, plan, carrier_id=job.episode_id)
-            except VersionConflictError as exc:
-                # A Formation moved the Space while the plan was made: discard it and
-                # organize the Episode again from what is now stored (no attempt spent).
-                raise RetryLaterError(
-                    timedelta(seconds=random.uniform(1, 5)),
-                    count_attempt=False,
-                    reason=str(exc),
-                ) from exc
+            # Let a stale snapshot roll back the advance and all partial attachment writes.
+            attach_plan(cur, plan, carrier_id=job.episode_id)
         if projection := result.data.get("projection"):
             # The worker fenced this write with advance_job. A replan rolls it back too.
             summary, vector = projection

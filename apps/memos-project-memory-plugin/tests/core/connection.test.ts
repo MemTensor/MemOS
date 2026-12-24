@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { Configuration } from '../../src/config/config.ts';
-import { Store, PluginService } from '../helpers/configured-service.ts';
+import { Store, PluginService, reply } from '../helpers/configured-service.ts';
 import { Deliveries } from '../../src/storage/deliveries.ts';
 import { DatabaseSync } from 'node:sqlite';
 import { mkdtemp, mkdir, writeFile, appendFile, rm } from 'node:fs/promises';
@@ -147,7 +147,7 @@ DROP TABLE batch_deliveries; ALTER TABLE delivery_old RENAME TO batch_deliveries
   test('an upload finishing after a credential switch keeps its original receipt and is not polled with the new key', async t => {
       const { service, source } = setup(t);
       await service.event({ ...source, event: 'turn-start', records: [{ sourceId: 'user', raw: { role: 'user', content: 'Original account task', timestamp: new Date().toISOString() } }] });
-      await service.event({ ...source, event: 'turn-end' });
+      await service.event({ ...source, event: 'turn-end', records: reply('original') });
       const original = service.store.row('SELECT connectionId FROM batches')!.connectionId;
       const entered = deferred<void>();
       const response = deferred<{ success: boolean; task_id: string }>();

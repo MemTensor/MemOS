@@ -7,7 +7,7 @@ import type { PluginService } from './service.ts';
 
 export function contextScope(service: PluginService, identity: CreationContext) {
     if (service.store.revokedSession(identity.agentType, identity.nativeSessionId)) return;
-    return service.store.memory.resolve(identity.agentType, identity.cwd, false);
+    return service.store.memory.resolve(identity.agentType, identity.cwd, false, identity.nativeSessionId);
 }
 
 export function invalidResponse(message: string): never {

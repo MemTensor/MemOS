@@ -15,7 +15,8 @@ export async function memorySpaces(service: PluginService) {
 function currentBindings(service: PluginService) {
     return service.store.rows(`SELECT DISTINCT b.spaceId, a.agentType, p.id AS projectId, p.name, p.root
         FROM bindings b JOIN project_agents a ON a.id=b.objectId JOIN projects p ON p.id=a.projectId
-        WHERE b.connectionId=? AND b.spaceId IS NOT NULL AND NOT space_suspended(b.spaceId) ORDER BY p.root, p.id, a.agentType`, service.store.connectionId());
+        WHERE b.connectionId=? AND b.spaceId IS NOT NULL AND NOT space_suspended(b.spaceId)
+        AND (a.agentType<>'codex-cli' OR p.id LIKE 'codex-project:%') ORDER BY p.root, p.id, a.agentType`, service.store.connectionId());
 }
 
 export function memoryFilters(service: PluginService) {

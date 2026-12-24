@@ -37,6 +37,9 @@ from __future__ import annotations
 import logging
 import os
 
+from dataclasses import dataclass, fields
+from functools import lru_cache
+from math import isfinite
 from typing import TYPE_CHECKING, Any
 
 
@@ -284,3 +287,46 @@ ENTRY_TYPES = parse_entry_types(os.getenv(ENTRY_TYPES_ENV))
 def enabled_entry_types(selected: Iterable[str] | None = None) -> frozenset[str]:
     """`selected` checked, or the configured types when None (Add's default everywhere)."""
     return ENTRY_TYPES if selected is None else _checked_types(selected)
+
+
+@dataclass(frozen=True)
+class S4Settings:
+    """Process-local policy. Environment keys are PROJECT_MEMORY_ADD_S4_<FIELD>."""
+
+    retry_ratio: float = 0.10
+    window_seconds: int = 600
+    guaranteed_retries: int = 3
+    max_retries: int = 10
+    queue_size: int = 128
+    hot_seconds: int = 1200
+    wait_min_seconds: float = 1.0
+    wait_max_seconds: float = 5.0
+    model_retry_seconds: float = 5.0
+    prepare_seconds: int = 1200
+
+    @classmethod
+    def from_env(cls) -> S4Settings:
+        values = {}
+        for field in fields(cls):
+            name = f"PROJECT_MEMORY_ADD_S4_{field.name.upper()}"
+            raw = _env(name)
+            if raw is None:
+                continue
+            try:
+                value = type(field.default)(raw)
+            except ValueError as exc:
+                raise ValueError(f"Invalid number for {name}") from exc
+            if not isfinite(value) or value < 0 or (not value and field.name != "retry_ratio"):
+                raise ValueError(f"Invalid range for {name}")
+            values[field.name] = value
+        settings = cls(**values)
+        if settings.retry_ratio > 1 or settings.max_retries < settings.guaranteed_retries:
+            raise ValueError("Invalid S4 retry ratio or retry limits")
+        if settings.wait_min_seconds > settings.wait_max_seconds:
+            raise ValueError("S4 minimum wait exceeds maximum wait")
+        return settings
+
+
+@lru_cache(maxsize=1)
+def s4_settings() -> S4Settings:
+    return S4Settings.from_env()

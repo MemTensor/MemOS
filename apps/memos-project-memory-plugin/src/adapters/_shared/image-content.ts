@@ -45,10 +45,17 @@ function clean(value: unknown, parseJson = true, toolResult = false): unknown {
     if (!value || typeof value !== 'object') return value;
     if (image(value)) return { type: 'text', text: label(value, 1) };
     const row = object(value), result: Record<string, unknown> = {};
+    // Captured messages and nested tool arguments are never an active attachment submission.
+    if (row.type === 'file' && typeof object(row.file).file_data === 'string')
+        return { type: 'text', text: '[file]' };
     if (row.role === 'user' || row.role === 'assistant') toolResult = false;
     else if (row.role === 'tool' || ['tool_result', 'tool-result', 'function_call_output', 'custom_tool_call_output', 'computer_call_output', 'local_shell_call_output'].includes(String(row.type))) toolResult = true;
     for (const [key, part] of Object.entries(row)) {
-        if (key === 'image_url' || key === 'imageUrl' || key === 'b64_json' || key === 'image_base64') {
+        if (key === 'attachments' && typeof row.role === 'string' && Array.isArray(part) && part.every(item => typeof item === 'string')) {
+            result[key] = part.map(() => '[attachment]');
+        } else if (key === 'file_data' && typeof part === 'string' && /^data:[^,]+;base64,/i.test(part)) {
+            result[key] = '[file]';
+        } else if (key === 'image_url' || key === 'imageUrl' || key === 'b64_json' || key === 'image_base64') {
             result[key] = '[image]';
         } else if (['image_generation_call', 'image_generation'].includes(String(row.type)) && ['result', 'output'].includes(key)) {
             result[key] = { type: 'text', text: label(row, 1) };

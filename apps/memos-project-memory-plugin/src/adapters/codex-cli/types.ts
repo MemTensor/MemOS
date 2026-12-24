@@ -48,7 +48,8 @@ export interface CodexParserState {
     lineNumber: number;
     historyStartOrdinal?: number;
 }
-export const codexReaderVersion = 5;
+// Re-read sources previously truncated at a Space boundary. Expired IDs stay tombstoned.
+export const codexReaderVersion = 6;
 export interface CodexReaderState {
     version: typeof codexReaderVersion;
     byteOffset: number;

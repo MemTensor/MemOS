@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { profiles } from '../../src/adapters/registry.ts';
-import { Store } from '../helpers/configured-service.ts';
+import { Store, seedLegacyBatch } from '../helpers/configured-service.ts';
 import { normalizeTaskTrace } from '../../src/adapters/_shared/task-trace.ts';
 import { sanitizeStoredContent } from '../../src/storage/sanitize-content.ts';
 
@@ -47,7 +47,7 @@ for (const agent of ['pi', 'deepseek-harness', 'codex-cli']) {
         assert.equal(upload.length,3);
         assert.match(JSON.stringify(upload),/UNIQUE_RESULT/);
         assert.equal(replay(),0);
-        store.finalizeTurn(session.id, 'turn');
+        seedLegacyBatch(store, session.id, 'turn');
         // A legacy Codex session without round metadata may not resume pending uploads.
         store.db.exec("UPDATE batches SET uploaded=1,attempts=1,status='accepted',taskId='fixture-task'");
         const batches = store.rows('SELECT * FROM batches');

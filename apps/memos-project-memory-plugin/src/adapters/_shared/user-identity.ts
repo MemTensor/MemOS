@@ -1,14 +1,14 @@
 import { createReadStream } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { object, textField } from './transcript.ts';
-import { isInjected } from './task-trace.ts';
+import { isInjected, isInternalTranscriptRecord } from './task-trace.ts';
 
 export interface UserIdentity { nativeTurnId: string }
 
-function nativeUser(value: unknown): Record<string, unknown> | undefined {
+function nativeUser(value: unknown, agentType: string): Record<string, unknown> | undefined {
   const raw = object(value), message = object(raw.message), payload = object(raw.payload);
   const user = [message, raw, payload].find(row => row.role === 'user');
-  if (!user || [raw, message, payload, user].some(isInjected)) return;
+  if (!user || isInternalTranscriptRecord(agentType, raw) || [raw, message, payload, user].some(isInjected)) return;
   // A user-role envelope of tool results is execution output, not a new submission.
   if (Array.isArray(user.content) && user.content.length
     && user.content.every(part => ['tool_result', 'tool-result', 'function_call_output'].includes(String(object(part).type)))) return;
@@ -17,7 +17,7 @@ function nativeUser(value: unknown): Record<string, unknown> | undefined {
 
 /** Project IDs, role and source metadata only; task text is never normalized or returned. */
 export function userIdentity(value: unknown, agentType = 'antigravity-cli'): UserIdentity | undefined {
-  const raw = object(value), message = object(raw.message), payload = object(raw.payload), user = nativeUser(value);
+  const raw = object(value), message = object(raw.message), payload = object(raw.payload), user = nativeUser(value, agentType);
   if (!user) return;
   const id = textField(raw, 'uuid', 'id', 'message_id', 'messageId') ?? textField(message, 'id') ?? textField(payload, 'id');
   const nativeTurnId = agentType === 'qwenwork-cn'
@@ -42,7 +42,7 @@ export async function readUserIdentity(path: string, nativeSessionId: string, ag
       if (headerId && headerId !== nativeSessionId) return;
       if (agentType === 'qwenwork-cn' && raw.sessionId !== nativeSessionId) return;
       // An unidentifiable newer user invalidates older candidates; no recency guess.
-      if (nativeUser(raw)) latest = userIdentity(raw, agentType);
+      if (nativeUser(raw, agentType)) latest = userIdentity(raw, agentType);
     }
     return latest;
   } finally { lines.close(); stream.destroy(); }

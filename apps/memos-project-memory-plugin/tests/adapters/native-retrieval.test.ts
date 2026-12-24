@@ -212,6 +212,14 @@ import { createPlugin } from '../../src/adapters/cline-cli/extension/index.ts';
     assert.ok(events.flatMap(event => event.records ?? []).every(record => !JSON.stringify(record).includes('host-hook')));
   });
 
+  test('Cline ignores a compaction summary with a positive run span and no display role', async () => {
+    const {plugin,events}=fixture();
+    const summary={...user('summary','internal context'),metadata:{kind:'compaction_summary',userRunSpan:1}};
+    await plugin.hooks.beforeRun({snapshot:{agentId:'a',runId:'r',messages:[user(),summary]}});
+    assert.deepEqual(events.filter(e=>e.event==='turn-start').map(e=>e.turnKey),['u1']);
+    assert.doesNotMatch(JSON.stringify(events),/internal context/);
+  });
+
   test('Cline searches identical text again when its user message identity changes', async () => {
     const { plugin, events } = fixture();
     for (const id of ['u1', 'u2']) await plugin.hooks.beforeRun({ snapshot: { agentId: 'a', runId: `run-${id}`, messages: [user(id, 'same question')] } });

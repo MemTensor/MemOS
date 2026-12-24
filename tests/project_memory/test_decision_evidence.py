@@ -7,7 +7,7 @@ import pytest
 
 from memos.project_memory.add_commit import DraftWitnessError
 from memos.project_memory.add_extraction import extract_episode
-from memos.project_memory.add_merge import VersionConflictError, prepare_merge
+from memos.project_memory.add_merge import StaleSnapshot, prepare_merge
 from memos.project_memory.add_store import json_value
 from memos.project_memory.judge import Answer
 from tests.project_memory import test_decision_status as db
@@ -534,7 +534,7 @@ def test_prepared_sources_cannot_change_before_commit(setup):
     changes, _ = staged(setup)
     (decision,) = changes["decision_batch"]["rows"].values()
     decision["extra"]["sources"][1]["message_id"] = "other"
-    with pytest.raises(VersionConflictError):
+    with pytest.raises(StaleSnapshot):
         db.commit(setup[0], changes)
 
 

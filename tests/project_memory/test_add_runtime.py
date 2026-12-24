@@ -106,6 +106,16 @@ def _staging_hub(*, cluster=True, formation_error=False):
                     ],
                 }
             ids = [ep["id"] for ep in inputs["episodes"]]
+            if inputs["phase"] == "match":
+                return {
+                    "clusters": [
+                        {
+                            "episode_ids": ids,
+                            "topic_id": inputs["existing_topics"][0]["id"],
+                            "same_deliverable": True,
+                        }
+                    ]
+                }
             return {
                 "clusters": [
                     {
@@ -120,7 +130,10 @@ def _staging_hub(*, cluster=True, formation_error=False):
         if scope == "dec.status":
             return status_reply(inputs)
         if scope == "episode.metadata":
-            return {"summary": "Connection pool", "description": "Connection pool sizing"}
+            return {
+                "summary": "Connection pool",
+                "description": "当前做法：Use a shared pool.\n\n当前进展：Connection pool sizing",
+            }
         raise AssertionError(f"Unexpected model operation {scope}")
 
     hub.write.side_effect = write
@@ -322,6 +335,8 @@ def test_flush_bounds_staged_reads_and_leaves_concurrent_completions_for_next_sn
     result = runtime.flush("test")
     assert list(map(len, reads)) == [1, 1]
     assert set(result["formation"]["moved"]) == ready
+    (created,) = result["formation"]["created_topic_ids"]
+    assert set(result["formation"]["moved"].values()) == {created}
     assert result["staged_remaining"] == 1
     assert runtime.flush("test")["staged_remaining"] == 0
 
@@ -618,6 +633,60 @@ def test_concurrent_formation_planning_is_skipped(store, project_db):
     assert runtime.flush("test")["formation"]["ran"] is True
 
 
+def test_formation_serializes_different_planning_owners_across_runtimes(
+    store, project_db, monkeypatch
+):
+    from memos.project_memory.add_store import PostgresAddStore
+
+    hub = _staging_hub()
+    first = _settled_runtime(store, project_db, hub)
+    peer_store = PostgresAddStore(
+        {"schema_name": store.schema_name, "embedding_dimension": 3}, pool=project_db.pool
+    )
+    peer = _runtime(peer_store, project_db, _staging_hub())
+    with store.transaction() as cur:
+        cur.execute(
+            "INSERT INTO spaces (id, space_name, project_id) VALUES ('other','O','project')"
+        )
+    # Background rotation and flush can select different first Episodes.
+    staged = store.read_staged("test")
+    monkeypatch.setattr(peer, "_formation_batches", lambda *a, **kw: iter([staged[::-1]]))
+    write = hub.write.side_effect
+    observed = []
+
+    def compete(scope, prompt, inputs):
+        if scope == "episode.formation":
+            assert inputs["episodes"][0]["id"] != staged[-1]["id"]
+            observed.append(peer.flush("test")["formation"])
+            observed.append(_runtime(peer_store, project_db, hub).form_space("other"))
+        return write(scope, prompt, inputs)
+
+    hub.write.side_effect = compete
+    result = first.flush("test")["formation"]
+    assert observed[0] == {"space_id": "test", "ran": False, "reason": "FORMATION_RUNNING"}
+    assert observed[1]["reason"] == "NO_STAGED"
+    assert result["ran"] and len(store.read_topics("test")) == 1
+    assert _runtime(peer_store, project_db, hub).form_space("test")["reason"] == "NO_STAGED"
+
+
+def test_formation_holds_space_between_pages_and_releases_after_error(
+    store, project_db, monkeypatch
+):
+    first = _settled_runtime(store, project_db, _staging_hub())
+    peer = _runtime(store, project_db, _staging_hub())
+    staged = store.read_staged("test")
+
+    def pages(*args, **kwargs):
+        yield staged[:1]
+        assert peer.form_space("test", force=True)["reason"] == "FORMATION_RUNNING"
+        raise ConnectionError("interrupted between pages")
+
+    monkeypatch.setattr(first, "_formation_batches", pages)
+    with pytest.raises(ConnectionError, match="between pages"):
+        first.flush("test")
+    assert peer.flush("test")["formation"]["ran"]
+
+
 def test_quiet_scan_resumes_attached_formation_without_regrouping(store, project_db, monkeypatch):
     from memos.project_memory import add_runtime
 
@@ -663,7 +732,7 @@ def test_formation_preserves_unfiled_decision_ids(store, project_db, by_count):
             )
         )
         _drain(runtime)
-        assert runtime.status(task["task_id"], user)["status"] == "completed"
+        assert runtime.status(task["task_id"], user)["status"] == "running"
 
     def decisions():
         hits, _ = reader.recall(scope, "pool", None, None, 10, 0)
@@ -764,7 +833,10 @@ def test_formation_reuses_topic_and_preserves_conflicting_decision(store, projec
                 ],
             }
         if scope == "episode.metadata":
-            return {"summary": "Connection pool", "description": "Connection pool sizing"}
+            return {
+                "summary": "Connection pool",
+                "description": "当前做法：Use a shared pool.\n\n当前进展：Connection pool sizing",
+            }
         if scope == "dec.status":
             if inputs["new_decisions"][0]["content"] != conflict:
                 return status_reply(inputs)
@@ -781,7 +853,7 @@ def test_formation_reuses_topic_and_preserves_conflicting_decision(store, projec
                             messages=[{"message_id": user, "role": "user", "content": content}])
         )["task_id"]  # fmt: skip
         _drain(worker)
-        assert worker.status(task, user)["status"] == "completed"
+        assert worker.status(task, user)["status"] == "running"
         if worker is seed:
             assert seed.form_due_spaces()
             (topic_before,) = store.read_topics("test")
@@ -852,7 +924,10 @@ def test_stage3_only_assigns_and_stage4_updates_the_overview(store, project_db):
                 ]
             }
         if scope == "episode.metadata":
-            return {"summary": "Updated pool", "description": "Updated sizing"}
+            return {
+                "summary": "Updated pool",
+                "description": "当前做法：Use a shared pool.\n\n当前进展：Updated sizing",
+            }
         return base(scope, prompt, inputs)
 
     hub.write.side_effect = write
@@ -912,6 +987,64 @@ def test_attachments_parse_in_the_background_after_acceptance(store, project_db)
     assert accepted["status"] == "running"
     assert seen == [("https://cdn.example/p95.png", "Is this latency fine?")]
     assert _image_status(store) == "done"
+
+
+@pytest.mark.parametrize(
+    "part",
+    [
+        {"type": "image_url", "image_url": {"url": "https://cdn.example/p95.png"}},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}},
+        {
+            "type": "file",
+            "file": {"file_data": "https://cdn.example/p95.pdf", "filename": "p95.pdf"},
+        },
+    ],
+    ids=["image-url", "image-base64", "pdf-url"],
+)
+def test_multimodal_add_completes_when_recalled_topic_has_legacy_experience(
+    store, project_db, part
+):
+    from memos.project_dbs.item import TopicChangeSet
+    from memos.project_memory.add_layout import topic_create
+    from tests.project_memory.test_add_layout import AT, TOPIC
+
+    # Seed a matching Topic, then simulate a card written before the field rename.
+    topic = topic_create(
+        {"topic_name": "Connection pool sizing", "experiences": TOPIC["experiences"]}
+    )
+    with store.transaction() as cur:
+        project_db.apply_changes(
+            cur, TopicChangeSet(space_id="test", accept_time=AT, creates=[topic])
+        )
+        cur.execute(
+            """UPDATE project_entries SET extra = jsonb_set(extra, '{card}',
+                   '{"task_intent":"size pool","problem":"latency","principle":"measure p95"}'::jsonb)
+               WHERE entry_type = 'experience'"""
+        )
+        assert cur.rowcount == 1
+
+    hub = _staging_hub()
+    runtime = EpisodeAddRuntime(
+        store,
+        hub,
+        project_db,
+        RuntimeSettings(),
+        queue_settings=QueueSettings(worker=False),
+        image_parser=lambda url, context: "Latency chart",
+        file_parser=lambda url, name: ("Latency report", [{"page": 1}]),
+    )
+    request = _image_request()
+    request.messages[0]["content"] = [{"type": "text", "text": "Use eight pool connections."}, part]
+    task = runtime.accept(request)
+    runtime.attachments.close(wait=True)
+    assert _image_status(store) == "done"
+    _drain(runtime)
+
+    # Without a candidate, the worker can finish without ever loading the old card.
+    assert any(call.args[0] == "episode.assign" for call in hub.write.call_args_list)
+    assert runtime.status(task["task_id"], "member")["status"] == "running"
+    assert runtime.form_space("test", force=True)["ran"]
+    assert runtime.status(task["task_id"], "member")["status"] == "completed"
 
 
 @pytest.mark.parametrize("body", ["Is this latency fine?", "Hi"])
@@ -1025,7 +1158,7 @@ def test_greeting_with_inline_release_notes_reaches_timeline(store, project_db):
     )
     runtime.acceptance.close_open("test")
     _drain(runtime)
-    assert runtime.status(task["task_id"], "member")["status"] == "completed"
+    assert runtime.status(task["task_id"], "member")["status"] == "running"
     runtime.form_due_spaces()
     (topic,) = store.read_topics("test")
     assert [entry["content"] for entry in topic["timeline"]] == facts
@@ -1237,7 +1370,10 @@ def test_two_spaces_eighty_messages_publish_five_topics(
         if scope == "episode.assign":
             return {"attachments": []}
         if scope == "episode.metadata":
-            return {"summary": "验收规则", "description": "已确定本批验收规则。"}
+            return {
+                "summary": "验收规则",
+                "description": "当前做法：按批验收。\n\n当前进展：已确定本批验收规则。",
+            }
         raise AssertionError(scope)
 
     hub.judge.side_effect = judge
@@ -1275,12 +1411,14 @@ def test_two_spaces_eighty_messages_publish_five_topics(
     published = set()
     for space, task in tasks.items():
         state = runtime.status(task, "member")
-        assert state["status"] == "completed", state
+        assert state["status"] == "running", state
         assert not state["memory_views"]["project"]["memory_ids"]
         assert len(store.read_staged(space)) == 10
         formed = runtime.flush(space)
         assert formed["formation"]["ran"], formed
-        after = runtime.status(task, "member")["memory_views"]["project"]
+        result = runtime.status(task, "member")
+        assert result["status"] == "completed"
+        after = result["memory_views"]["project"]
         ids = set(after["memory_ids"])
         assert len(ids) == 5 and not ids.intersection(published)
         published.update(ids)
@@ -1425,7 +1563,7 @@ def test_reused_message_ids_reach_both_tasks_and_timeline_entries(store, project
     ]
     (eid,) = runtime.acceptance.close_open("test")
     _drain(runtime)
-    assert [runtime.status(task, "member")["status"] for task in tasks] == ["completed"] * 2
+    assert [runtime.status(task, "member")["status"] for task in tasks] == ["running"] * 2
     assert [d["origin_task_id"] for d in store.load_episode(eid)["drafts"]] == tasks
     runtime.form_due_spaces()
     (topic,) = store.read_topics("test")
@@ -1503,3 +1641,80 @@ def test_expired_final_planning_attempt_does_not_block_next_episode(store, proje
     assert result["ran"] and set(result["moved"]) == {healthy["id"]}
     assert not store.read_staged("test", background=True)
     assert set(runtime.flush("test")["formation"]["moved"]) == {bad["id"]}
+
+
+def test_shared_formation_reports_exhaustion_to_each_member(store, project_db, monkeypatch):
+    from memos.project_memory import add_runtime
+    from tests.project_memory.helpers import task_status
+
+    hub = _staging_hub()
+    runtime = _settled_runtime(store, project_db, hub)
+    with store.transaction(readonly=True) as cur:
+        cur.execute("SELECT task_ids FROM add_jobs")
+        tasks = [row["task_ids"][0] for row in cur.fetchall()]
+    assert len(tasks) == 2
+
+    def interrupted(*args, **kwargs):
+        # A storage outage preserves a joint checkpoint even on the last attempt.
+        raise ConnectionError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(add_runtime, "commit_formation", interrupted)
+        for state in ("running", "running", "failed"):
+            assert runtime.form_space("test")["reason"] == "STORE_UNAVAILABLE"
+            (topic,) = store.read_topics("test")
+            for task in tasks:
+                result = task_status(store, project_db, task)
+                assert result["memory_views"]["project"]["memory_ids"] == [topic["id"]]
+                assert result["status"] == state
+    assert runtime.form_space("test", force=True)["ran"]
+    assert all(task_status(store, project_db, t)["status"] == "completed" for t in tasks)
+
+
+def test_unassigned_formation_completes_without_a_topic(store, project_db):
+    runtime = _runtime(store, project_db, _staging_hub(cluster=False))
+    task = _add(runtime, "alice", "Pool size is 8 connections.", run=False)["task_id"]
+    runtime.acceptance.close_open("test")
+    _drain(runtime)
+    assert runtime.status(task, "alice")["status"] == "running"
+    assert runtime.form_space("test")["ran"]
+    result = runtime.status(task, "alice")
+    assert result["status"] == "completed"
+    assert result["memory_views"]["project"]["memory_ids"] == []
+
+
+def test_partial_topic_ids_do_not_skip_isolated_overview_retries(store, project_db):
+    from tests.project_memory.helpers import task_status
+
+    hub = _staging_hub()
+    runtime = _settled_runtime(store, project_db, hub)
+    episodes = store.read_staged("test")
+    write = hub.write.side_effect
+
+    def invalid(scope, prompt, inputs):
+        if scope == "episode.metadata":
+            return {}
+        return write(scope, prompt, inputs)
+
+    hub.write.side_effect = invalid
+    assert runtime.form_space("test")["reason"] == "MODEL_CALL_FAILED"
+    (topic,) = store.read_topics("test")
+    with store.transaction() as cur:
+        cur.execute("UPDATE topics SET extra=extra || jsonb_build_object('committed_at',now())")
+    for state in ("running", "failed"):
+        assert runtime.form_space("test")["reason"] == "MODEL_CALL_FAILED"
+        for ep in episodes:
+            job = store.load_episode(ep["id"])
+            assert job["receipt_topic_ids"] == [topic["id"]]
+            status = task_status(store, project_db, ep["task_ids"][0])
+            assert status["status"] == state
+            assert status["memory_views"]["project"]["memory_ids"] == [topic["id"]]
+    for ep in episodes:
+        run = store.load_episode(ep["id"])["organize_result"]["formation_run"]
+        assert run["failures"] == 3
+    hub.write.side_effect = write
+    assert runtime.form_space("test", force=True)["ran"]
+    for ep in episodes:
+        assert task_status(store, project_db, ep["task_ids"][0])["status"] == "completed"
+    (after,) = store.read_topics("test")
+    assert {d["id"] for d in after["decisions"]} == {d["id"] for d in topic["decisions"]}

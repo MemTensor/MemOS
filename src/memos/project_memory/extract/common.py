@@ -26,8 +26,13 @@ from memos.project_memory.add_evidence import (
     text_at,
 )
 from memos.project_memory.add_identity import MessageIndex
-from memos.project_memory.add_limits import LIMITS, cut_at_sentence
-from memos.project_memory.decision_evidence import assistant_precedes, member_support, speaker_role
+from memos.project_memory.add_limits import LIMITS, count_units, cut_at_sentence
+from memos.project_memory.decision_evidence import (
+    assistant_precedes,
+    clean_subject,
+    member_support,
+    speaker_role,
+)
 from memos.project_memory.types import EXTRACT_CARD_FIELDS, as_list, stable_uuid, time_key
 
 from . import soft
@@ -506,10 +511,79 @@ def _note(notes: list[dict] | None, raw: dict, reason: str, **extra: Any) -> Non
         )
 
 
+# Same identifier family as add_evidence.key_tokens. A path component or part
+# of a longer code cannot independently establish the subject of a draft.
+_CONTEXT_ID = re.compile(r"(?<![A-Za-z0-9_./-])[A-Z][A-Z_]+[0-9]+(?![A-Za-z0-9_/-]|\.[A-Za-z0-9])")
+
+
+def _earlier_member(source: dict, row: dict) -> bool:
+    seq, current = source.get("message_seq"), row.get("message_seq")
+    return (
+        source["role"] in _ROLE_MEMBER
+        and source.get("conversation_key") == row.get("conversation_key")
+        and (seq is None or current is None or seq < current)
+        and time_key(source.get("chat_time")) <= time_key(row.get("chat_time"))
+        and time_key(source.get("accept_time")) <= time_key(row.get("accept_time"))
+    )
+
+
+def _has_context_identifier(
+    code: str,
+    content: str,
+    row: dict,
+    ref: dict,
+    previous: dict[str, dict],
+    visible: dict[str, str],
+) -> bool:
+    """Match an unambiguous project label without expanding the authorizing quote."""
+    matches = list(_CONTEXT_ID.finditer(content))
+    if len(matches) != 1 or matches[0][0] != code:
+        return False
+    # Accept an ID on its own at the start or in a parenthetical label.
+    # Otherwise require the whole leading name through the ID, so mentioning
+    # PG17 in the background cannot by itself justify "upgrade to PG17".
+    match = matches[0]
+    label = content[: match.end()].strip()
+    before, after = content[: match.start()], content[match.end() :]
+    if any(
+        before.rfind(left) > before.rfind(right) and right in after
+        for left, right in (("(", ")"), ("（", "）"))
+    ):
+        label = code
+
+    found = False
+    for mid, excerpt in visible.items():
+        if mid == str(row["message_id"]):
+            if ref["source_path"] != "/content":
+                continue
+            source = row
+            end = ref["end"]
+        else:
+            source = previous.get(mid)
+            if not source or not _earlier_member(source, row):
+                continue
+            end = len(source.get("content") or "")
+        # Check both the model's excerpt and the original field. Clipping must
+        # neither invent a token boundary nor reveal a hidden identifier.
+        shown = set(_CONTEXT_ID.findall(excerpt))
+        if not shown:
+            continue
+        text = source.get("content") or ""
+        for occurrence in _CONTEXT_ID.finditer(text):
+            if occurrence.end() > end or occurrence[0] not in shown:
+                continue
+            if occurrence[0] != code:
+                return False
+            if label in excerpt and text.endswith(label, 0, occurrence.end()):
+                found = True
+    return found
+
+
 def _draft(
     episode: dict,
     raw: dict,
     row: dict,
+    ref: dict | None,
     member: dict,
     previous: dict[str, dict],
     anchors: list[dict],
@@ -518,7 +592,7 @@ def _draft(
     agent_notes: list[dict] | None = None,
     resolvable: dict[str, str] | None = None,
     episode_messages: dict[str, dict] | None = None,
-    clipped: bool = False,
+    visible_text: dict[str, str] | None = None,
 ) -> dict | None:
     def drop(reason: str) -> None:
         _note(notes, raw, reason)
@@ -534,11 +608,10 @@ def _draft(
         or not isinstance(field, str)
     ):
         return drop("invalid_shape")
-    found = resolve_quote(row, raw.get("quote"), field, clipped=clipped and kind == "experience")
     owner = _origin_task(member)
-    if found is None:
+    if ref is None:
         return drop("quote_not_found")
-    field, ref = found
+    field = ref["source_path"]
     if not owner:
         return drop("missing_task")
     # A member's own attachment statement is still the member's own decision.
@@ -614,12 +687,25 @@ def _draft(
             if len(witness) != 2 or not soft.inherits_duration(value, witness[1], missing):
                 return drop("unsupported_decision_edit")
             missing = []
-    if missing:
-        if kind == "decision" and re.search(
+    if (
+        missing
+        and is_decision
+        and re.search(
             r"[?？]\s*$|(?:要怎么|如何|怎么办|怎么处理)(?:做|处理)?[呢吗]?[。！]?\s*$", text.strip()
-        ):
-            # An unsupported claim cannot fall back to the question that prompted it.
-            return drop("not_a_decision_statement")
+        )
+    ):
+        # An unsupported claim cannot fall back to the question that prompted it.
+        return drop("not_a_decision_statement")
+    # A summary can name the project behind "this project". Never use the
+    # background as evidence for quantities, paths, or a member's approval.
+    if (
+        visible_text
+        and len(missing) == 1
+        and _CONTEXT_ID.fullmatch(missing[0])
+        and _has_context_identifier(missing[0], content, row, ref, previous, visible_text)
+    ):
+        missing = []
+    if missing:
         if kind == "timeline":
             return drop("timeline_unwitnessed_value")
         if origin == "adopted":
@@ -662,8 +748,18 @@ def _draft(
         reason_text = text_at(row, reason["source_path"]) or ""
         reason_quote = reason_text[reason["start"] : reason["end"]]
         evidence.append({"ref": reason, "quote": reason_quote, "kind": "reason"})
+    # The subject can come from earlier context. Only the quoted evidence supports content.
+    subject = clean_subject(raw.get("subject")) if is_decision else None
+    if subject and count_units(subject) > LIMITS.decision:
+        subject = None
+    # Preserve legacy IDs while keeping identical rules for distinct objects separate.
+    identity = f"draft:{episode['id']}:{kind}:{ref}:{content}"
+    if subject:
+        subject = relative_paths(subject)
+        identity = f"decision:{episode['id']}:{ref}:{json.dumps([subject, content])}"
     draft = {
-        "draft_id": stable_uuid(f"draft:{episode['id']}:{kind}:{ref}:{content}"),
+        "draft_id": stable_uuid(identity),
+        **({"subject": subject} if subject else {}),
         "episode_id": episode["id"],
         "origin_task_id": owner,
         "origin": origin,
@@ -819,6 +915,27 @@ def _member_anchored(item: dict, row: dict, member: dict) -> tuple[dict, dict]:
     return anchored, member
 
 
+def _unique_experience_quote(quote: Any, window: list[dict], by_id: dict[str, dict]) -> dict | None:
+    """Relocate only verbatim text visible in this window. Offsets belong to the original."""
+    if not isinstance(quote, str) or not quote.strip() or OMISSION in quote:
+        return None
+    match = None
+    for row in window:
+        fields = [("/content", row["content"])]
+        fields.extend((a["source_path"], a["text"]) for a in row.get("attachments", []))
+        for path, visible in fields:
+            if quote not in visible:
+                continue
+            if match is not None:
+                return None
+            original = text_at(by_id[row["id"]], path) or ""
+            start = original.find(quote)
+            if start < 0 or original.find(quote, start + 1) >= 0:
+                return None
+            match = source_ref(row["id"], path, start, start + len(quote))
+    return match
+
+
 def _verify_drafts(
     raw_drafts: list,
     episode: dict,
@@ -830,6 +947,8 @@ def _verify_drafts(
     aliases: dict[str, str] | None = None,
     truncations: dict[str, list[str]] | None = None,
     window_ids: set[str] | None = None,
+    visible_text: dict[str, str] | None = None,
+    experience_window: list[dict] | None = None,
 ) -> tuple[list[dict], list[dict]]:
     # Direct validation of pre-alias drafts must not pick the last occurrence by default.
     legacy = MessageIndex(messages, previous_messages)
@@ -885,6 +1004,36 @@ def _verify_drafts(
         ):
             _note(notes, item, "message_not_in_window")
             continue
+        field = item.get("source_path", "/content")
+        quote = item.get("quote")
+        experience = item.get("kind") == "experience"
+        found = resolve_quote(
+            row,
+            quote,
+            field,
+            clipped=experience
+            and isinstance(field, str)
+            and field in (truncations or {}).get(mid, ()),
+        )
+        ref = found[1] if found else None
+        if (
+            ref is None
+            and experience
+            and experience_window
+            and any(visible["id"] == mid for visible in experience_window)
+        ):
+            match = _unique_experience_quote(quote, experience_window, by_id)
+            # Do not transfer authorship to another member's turn. Derive chronology,
+            # supporting replies and all evidence below from the corrected source.
+            if (
+                match
+                and witnesses.get(match["message_id"]) is member
+                and (window_ids is None or match["message_id"] in window_ids)
+            ):
+                ref = match
+                mid = ref["message_id"]
+                row = by_id[mid]
+                item = {**item, "message_id": mid}
         turn = str(member.get("turn_id") or member["message_id"])
         support = {
             mid: later
@@ -897,6 +1046,7 @@ def _verify_drafts(
             episode,
             item,
             row,
+            ref,
             member,
             prior_to[str(row["message_id"])],
             anchors,
@@ -905,7 +1055,7 @@ def _verify_drafts(
             agent_notes,
             resolvable,
             episode_messages=by_id,
-            clipped=item.get("source_path", "/content") in (truncations or {}).get(mid, ()),
+            visible_text=visible_text,
         )
         if draft:
             valid[draft["draft_id"]] = draft

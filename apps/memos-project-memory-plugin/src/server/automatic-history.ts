@@ -100,9 +100,14 @@ export class AutomaticHistory {
         this.store.db.exec('BEGIN IMMEDIATE');
         try {
             const existing = priorScope && this.store.binding(priorScope)?.spaceIds.includes(spaceId);
+            const detached = priorScope && this.store.row('SELECT detachedFrom,connectionId FROM bindings WHERE objectId=? AND spaceId IS NULL',priorScope);
             const result = write();
-            if (!existing && backfill) {
-                const scopeId = 'scopeId' in result ? result.scopeId : result.objectId;
+            // Attaching another target alongside an existing binding follows the configured
+            // history policy. Replacing the last detached target cannot inherit its history.
+            const scope = 'scopeId' in result ? result.scopeId : result.objectId;
+            const replacement = detached && detached.detachedFrom && (detached.detachedFrom !== spaceId || detached.connectionId !== this.store.binding(scope)?.connectionId);
+            if (!existing && backfill && !replacement) {
+                const scopeId = scope;
                 const binding = this.store.row('SELECT boundAt FROM bindings WHERE objectId=? AND spaceId=?', scopeId, spaceId)!;
                 const window = this.store.config!.historyWindow(String(binding.boundAt));
                 this.store.db.prepare(`INSERT INTO auto_history_jobs(scopeId,spaceId,cutoff,windowStart,turnLimit)

@@ -1,3 +1,5 @@
+import { stageCapture } from '../../_shared/capture-inbox.ts';
+import { adapterConfigured } from '../../_shared/installation.ts';
 import { retrievalNotice } from '../../_shared/memory-guidance.ts';
 import { randomUUID } from 'node:crypto';
 import { messageMetadata } from '../../_shared/transcript.ts';
@@ -5,12 +7,13 @@ import { isMemoryActive, serviceRequest, withHookAgent } from '../../_shared/cli
 import { createIdentity, requestCreateContext, type CreateCallContext, type CreateContextRequest } from '../../_shared/create-context.ts';
 import type { AgentEvent, EventResult, Message, TraceInput } from '../../types.ts';
 import { contextWorkMs, currentBudget, throwIfExpired, withDeadline } from '../../_shared/deadline.ts';
-export type Send = ((event: AgentEvent) => Promise<EventResult>) & { activation?: typeof isMemoryActive; createContext?: CreateContextRequest; delivered?: (sessionId:string,identity:Pick<AgentEvent,'agentType'|'nativeSessionId'>)=>Promise<void> };
+export type Send = ((event: AgentEvent) => Promise<EventResult>) & { stage?: typeof stageCapture; activation?: typeof isMemoryActive; createContext?: CreateContextRequest; delivered?: (sessionId:string,identity:Pick<AgentEvent,'agentType'|'nativeSessionId'>)=>Promise<void> };
 // Native extensions can stay loaded across uninstall and reinstall. Check each
 // callback, including the activation and context probes that precede capture.
 export const sendEvent: Send = Object.assign(async (event: AgentEvent) =>
  await withHookAgent(event.agentType, () => serviceRequest<EventResult>('/api/events', event))
    ?? {sessionId:'', conversationId:null, context:'', overview:''}, {
+ stage: stageCapture,
  activation: async (...args: Parameters<typeof isMemoryActive>) =>
    await withHookAgent(args[0], () => isMemoryActive(...args)) ?? false,
  createContext: async (identity: Parameters<CreateContextRequest>[0]) =>
@@ -38,6 +41,11 @@ export class Bridge {
  constructor(agent: string, cwd: string, send: Send = sendEvent) { this.agent=agent;this.cwd=cwd;this.send=send; }
  async active(session: string) {
   try {
+   if (this.send.stage && !process.env.MEMOS_PM_URL) {
+    if (adapterConfigured(this.agent)) return true;
+    this.clear(session);
+    return false;
+   }
    // Injected transports own their activation probe; the production transport always supplies it.
    if (!this.send.activation || await this.send.activation(this.agent,this.cwd,session)) return true;
   } catch (error) { this.clear(session); throw error; }
@@ -68,6 +76,7 @@ export class Bridge {
   const deadlineAt=currentBudget().deadlineAt??Date.now()+contextWorkMs;
   const input:AgentEvent={agentType:this.agent,nativeSessionId:session,cwd:this.cwd,event,turnKey,records,deadlineAt,...(userInput !== undefined ? {userInput} : {})};
   // Hosts may fire observers without awaiting them; completion must follow prior captures.
+  const staged=this.send.stage?.(input);
   const previous=this.pending.get(session);
   const dispatch=async():Promise<EventResult>=>{
    throwIfExpired(deadlineAt);
@@ -75,6 +84,7 @@ export class Bridge {
     if(this.turns.get(session)!==turnKey){this.retrievals.delete(session);this.contexts.delete(session);}
     this.turns.set(session,turnKey);
    }
+   const acknowledge=await staged;
    if(this.send.createContext&&event!=='trace-available') {
     const startedAt = records?.map(record => messageMetadata(record.message ?? {role:'user',content:''},record.raw).chat_time).filter((time):time is string=>!!time).sort()[0];
     try { await this.prepareCreation(session,event,turnKey,startedAt); }
@@ -83,20 +93,22 @@ export class Bridge {
    const empty = {sessionId:'',conversationId:null,context:'',overview:''};
    let result: EventResult, admitted=false;
    try {
-    if (!await this.active(session)) { this.deferred.delete(session); return empty; }
+    if (!await this.active(session)) { this.clear(session); this.deferred.delete(session); return empty; }
     throwIfExpired(deadlineAt);
     admitted=true;
     const pending=this.deferred.get(session);
     if(pending?.length) input.records=[...pending,...records??[]];
     result=await this.send(input);
+    if(result.captured)await acknowledge?.();
     this.deferred.delete(session);
    } catch(error) {
+    this.clear(session);
     throwIfExpired(deadlineAt);
     if(!this.send.createContext)throw error;
     const code=(error as {code?:string})?.code;
     const oversized=code==='CAPTURE_TOO_LARGE'||code==='PAYLOAD_TOO_LARGE';
     // Only retry already-read traces. Never replay a lifecycle event or bind a trace to a later turn.
-    if(oversized||event==='session-end')this.deferred.delete(session);
+    if(acknowledge||oversized||event==='session-end')this.deferred.delete(session);
     else if(admitted&&input.records?.length&&turnKey){
      const unique=new Map<string,TraceInput>();
      for(const record of input.records){
@@ -109,6 +121,10 @@ export class Bridge {
     return {...empty,retrieval:{status:'UNAVAILABLE',content:''}};
    }
    throwIfExpired(deadlineAt);
+   if(result.recallAllowed===false) {
+    this.clear(session);
+    return result;
+   }
    // A trace response can refer to the previous stored turn when turn-start failed.
    if(event==='trace-available'&&turnKey&&!this.contexts.has(session))return result;
    const overview=this.overviews.get(session);
