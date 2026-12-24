@@ -101,7 +101,7 @@ def repair_draft(
             return draft
         if content != original and (
             fixed.get("verified_change") is not True
-            or timeline_values.unsupported_values(content, quote)
+            or not timeline_values.supported_repair(content, quote, original)
         ):
             return draft
     return repaired
