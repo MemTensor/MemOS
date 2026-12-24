@@ -973,6 +973,10 @@ function codexHookStatus(authorization) {
     : { label: t("授权待核验"), tone: 'unverified', message: t("配置已写入，但无法确认 Hook 授权状态。{0}", guidance) };
 }
 function agentActionMessage(agent, operation) {
+  if (agent.id === 'grok-build' && operation !== 'uninstall') {
+    if (agent.mcp?.route === 'conflict') return t("Grok 未加载预期的 MemOS 服务。请核对 GROK_HOME 和 grok mcp list --json，确认 memos 已启用且使用 --agent grok-build，然后更新接入并重启。请保留独立旧版 Cursor 的配置。");
+    if (agent.mcp?.route === 'unverified') return t("Grok 配置已写入，尚未核实启动身份。请在相同环境运行 grok mcp list --json，确认 memos 使用 --agent grok-build。");
+  }
   if (agent.id === 'codex-cli' && operation !== 'uninstall') {
     const status = codexHookStatus(agent.authorization);
     return t("{0}：{1}。{2}", agentDisplayName(agent.id, agent.name), status.label, status.message);
@@ -1021,7 +1025,7 @@ async function changeAdapter(agent, operation, notice, skillDirectory) {
     if (current()) notifyAgent(t("{0} 接入{1}失败：{2}", agentDisplayName(agent.id, agent.name), label, errorText(error.message)), true, notice);
     return;
   }
-  if (current()) notifyAgent(agentActionMessage({ ...agent, ...result }, operation));
+  if (current()) notifyAgent(agentActionMessage({ ...agent, ...result }, operation), result?.mcp?.route === 'conflict');
   try { await reload(); }
   catch (error) { if (current()) notifyAgent(t("{0} 接入{1}已完成，刷新失败：{2}", agentDisplayName(agent.id, agent.name), label, errorText(error.message)), true); }
 }
