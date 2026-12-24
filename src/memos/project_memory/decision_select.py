@@ -207,6 +207,35 @@ def _action_targets(inputs: dict, actions: object) -> tuple[set[str], dict[str, 
     return local, explicit
 
 
+def _report_bad_pairs(inputs: dict, answers: dict) -> None:
+    """One event per kind, with the first zero-based position, never the model's ID."""
+    new = {r["id"] for r in inputs["new_decisions"]}
+    objections = {r["id"] for r in inputs["existing_decisions"] if r["status"] == 2}
+    positions: dict[str, list[int]] = {}
+    for index, key in enumerate(answers):
+        if not isinstance(key, str) or ":" not in key:
+            continue
+        source, _, target = key.partition(":")
+        if target in inputs["history_candidates"].get(source, ()):
+            continue
+        if target in new:
+            category = "same_batch_target"
+        elif target in objections:
+            category = "objection_target"
+        else:
+            category = "unknown_target"
+        positions.setdefault(category, []).append(index)
+    for category, indexes in positions.items():
+        log_model_issue(
+            "dec.status",
+            category,
+            action="filter",
+            field="selection",
+            index=indexes[0],
+            count=len(indexes),
+        )
+
+
 def status_matches(inputs: dict, selection: object, actions: object) -> tuple[dict, set[str]]:
     """Recover independent choices. Discarding a pair never grants a historical edge."""
     if isinstance(selection, dict):
@@ -218,6 +247,7 @@ def status_matches(inputs: dict, selection: object, actions: object) -> tuple[di
     raw = selection if isinstance(selection, dict) else {}
     if "answers" in raw:
         raw = raw["answers"] if isinstance(raw["answers"], dict) and len(raw) == 1 else {}
+    _report_bad_pairs(inputs, raw)
     local, explicit = _action_targets(inputs, actions)
     matches, invalid = {}, set()
     for key, roots in candidates.items():

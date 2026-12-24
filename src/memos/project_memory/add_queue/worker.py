@@ -300,6 +300,10 @@ class Worker:
                     reason = "MODEL_CALL_FAILED"
                 detail = stage_error(job, reason, "项目记忆整理失败")
             run = getattr(error, "entry_run", {})
+            if isinstance(error, ModelError | TimeoutError):
+                # Keep the retry code consumed by recovery tools. The durable
+                # stage event distinguishes a returned invalid plan from an outage.
+                run = {**run, "category": model_failure_category(error)}
             if isinstance(error, RetryLater):
                 run = {**run, "reason": error.reason}
             if isinstance(error, StaleSnapshot):

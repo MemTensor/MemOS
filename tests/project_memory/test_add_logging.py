@@ -535,3 +535,47 @@ def test_metadata_and_segment_fallback_include_the_failed_operation(caplog):
     assert "category=request" in lines[0] and "action=retry" in lines[0]
     assert "category=validation" in lines[1] and "action=fallback" in lines[1]
     assert "private-" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("exc", "category"),
+    [
+        (ModelError, "validation"),
+        (ModelOutputError, "parse"),
+        (ModelRequestError, "request"),
+        (TimeoutError, "stage_timeout"),
+    ],
+)
+def test_s4_keeps_the_failure_category_in_the_durable_attempt(worker, job, exc, category):
+    job.stage = AddStage.ORGANIZE_ENTRIES
+    worker.step.run.side_effect = exc("sensitive")
+    worker.run_job(job)
+    call = worker.db.retry_job.call_args
+    assert call.args[2]["reason"] == "MODEL_CALL_FAILED"
+    assert call.kwargs["entry_run"]["category"] == category
+    assert "sensitive" not in str(call)
+
+
+def test_selection_diagnostic_identifies_the_pair_kind_and_position_without_payload(caplog):
+    from memos.project_memory.decision_select import status_matches
+
+    inputs = {
+        "history_candidates": {"d2": ["d0"]},
+        "history_clauses": {"d0": {"d0.c1": "private clause"}},
+        "existing_decisions": [{"id": "d0", "status": 0}, {"id": "d1", "status": 2}],
+        "new_decisions": [{"id": "d2"}, {"id": "d3"}],
+    }
+    status_matches(
+        inputs,
+        {
+            "d2": "none",
+            "d2:d1": "private choice",
+            "d2:d3": "private choice",
+            "d2:private-key": "private choice",
+        },
+        [],
+    )
+    assert "category=objection_target" in caplog.text and "index=1" in caplog.text
+    assert "category=same_batch_target" in caplog.text and "index=2" in caplog.text
+    assert "category=unknown_target" in caplog.text and "index=3" in caplog.text
+    assert "private" not in caplog.text

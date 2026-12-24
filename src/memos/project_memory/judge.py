@@ -127,6 +127,11 @@ def log_model_issue(
         "count": count,
         "error_type": type(error).__name__ if error is not None else None,
     }
+    if isinstance(error, ModelError) and error.__traceback__:
+        location = error.__traceback__
+        while location.tb_next:
+            location = location.tb_next
+        fields.update(operation=location.tb_frame.f_code.co_name, line=location.tb_lineno)
     if isinstance(error, json.JSONDecodeError):
         fields.update(line=error.lineno, column=error.colno)
     status = getattr(error, "status_code", None)
