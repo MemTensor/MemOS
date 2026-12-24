@@ -387,6 +387,7 @@ const english = {
   "本地服务": "Local Service",
   "正在连接": "Connecting",
   "云连接": "Cloud Connection",
+  "连接 MemOS": "Connect to MemOS",
   "如何获取 MemOS API Key": "How to get a MemOS API key",
   "登录控制台，复制项目的 API Key，粘贴到下方并保存": "Sign in, copy your project’s API key, then paste it below and save",
   "打开 MemOS Dashboard": "Open MemOS Dashboard",
