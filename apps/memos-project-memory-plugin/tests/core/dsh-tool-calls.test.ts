@@ -39,14 +39,15 @@ for (const reverse of [false, true]) test(`failed DSH batch layout emits one cal
   const before = structuredClone(rows), messages = project(rows);
   assert.equal(calls(messages).length, 1);
   assert.equal(messages.filter(message => message.tool_call_id === callId).length, 1);
-  for (const body of ['KEEP_QUESTION', 'KEEP_REASONING', 'KEEP_BODY', 'KEEP_RESULT', 'KEEP_FINAL_REASONING', 'KEEP_ANSWER'])
+  for (const body of ['KEEP_QUESTION', 'KEEP_BODY', 'KEEP_RESULT', 'KEEP_ANSWER'])
     assert.match(JSON.stringify(messages), new RegExp(body));
   assert.equal(messages.length, reverse ? 5 : 4);
   if (!reverse) assert.equal(messages[1]!.tool_calls?.length,1);
   const wire = messageRequest('user', { id: 'session', agentType: 'deepseek-harness' }, 'space', messages).messages;
   assert.equal(calls(wire).length, 1);
+  assert.doesNotMatch(JSON.stringify([rows,messages,wire]), /KEEP_(FINAL_)?REASONING/);
   assert.ok(wire.filter(message => Array.isArray(message.tool_calls) && message.tool_calls.length).every(message => Array.isArray(message.content)));
-  for (const body of ['KEEP_QUESTION', 'KEEP_REASONING', 'KEEP_BODY', 'KEEP_RESULT', 'KEEP_FINAL_REASONING', 'KEEP_ANSWER'])
+  for (const body of ['KEEP_QUESTION', 'KEEP_BODY', 'KEEP_RESULT', 'KEEP_ANSWER'])
     assert.match(JSON.stringify(wire), new RegExp(body));
   assert.deepEqual(rows, before, 'upload projection must not rewrite captured evidence');
   assert.deepEqual(project(rows), messages, 'projection is deterministic');
@@ -69,7 +70,7 @@ test('an assistant preserves prose, parallel calls, original ID and time through
   assert.equal(result.length,1);
   assert.equal(result[0]!.id,row.message!.id);
   assert.equal(result[0]!.chat_time,row.message!.chat_time);
-  assert.equal(result[0]!.content,'KEEP_REASONING\nKEEP_BODY');
+  assert.equal(result[0]!.content,'KEEP_BODY');
   assert.deepEqual(result[0]!.tool_calls?.map((call:any)=>call.id),[callId,'second']);
   const wire = messageRequest('user',{id:'session',agentType:'deepseek-harness'},'space',result).messages;
   assert.deepEqual(wire[0]!.content,[{type:'text',text:result[0]!.content}]);
@@ -97,7 +98,7 @@ test('interleaved calls keep execution order and separate host messages never co
   parts.push({type:'text',text:'next'},{type:'tool-call',id:'last',name:'finish',arguments:{}});
   const messages=project([row,traces()[4]!]);
   assert.deepEqual(messages.map(m=>[m.content,(m.tool_calls?.[0] as any)?.id]),[
-    ['KEEP_REASONING\nKEEP_BODY',callId],['next','last'],['KEEP_FINAL_REASONING\nKEEP_ANSWER',undefined]
+    ['KEEP_BODY',callId],['next','last'],['KEEP_ANSWER',undefined]
   ]);
   assert.equal(new Set(messages.map(m=>m.id)).size,3);
 });

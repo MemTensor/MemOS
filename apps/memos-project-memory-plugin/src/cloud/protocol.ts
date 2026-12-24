@@ -14,7 +14,7 @@ function object(value: unknown): Record<string, any> {
     return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, any> : {};
 }
 
-/** Engineering requests keep their public field names and types. */
+/** The cloud API accepts only the space name when creating a space. */
 export function requestBody(endpoint: string, body: unknown): Record<string, unknown> {
     const input = object(body);
     return endpoint === 'create/space' ? { space_name: input.space_name } : { ...input };
@@ -63,7 +63,7 @@ function scopedProjectResults(project: Record<string, unknown>, ids: string[]) {
     return filtered;
 }
 
-/** The engineering API wraps all operation data in an object. */
+/** The cloud API returns an object in the data field. */
 export function responseData(endpoint: string, data: unknown, structured = false, request?: unknown): Record<string, any> {
     if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('MemOS ' + endpoint + ' data format is invalid');
     const result = { ...object(data) };

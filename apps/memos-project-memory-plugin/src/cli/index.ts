@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { kimiShellCommand } from '../adapters/kimi-code/tools.ts';
 import { run } from './run.ts';
 import { outputOptions } from './personal.ts';
 import { cliEnvironment } from './context.ts';
@@ -14,7 +15,7 @@ if (args[0] === 'mcp') {
     }
 } else {
     const env = await cliEnvironment();
-    const result = await hostShellCommand(args, env) ?? await codexShellCommand(args, env) ?? await run(args, undefined, env);
+    const result = await kimiShellCommand(args, env) ?? await hostShellCommand(args, env) ?? await codexShellCommand(args, env) ?? await run(args, undefined, env);
     let format: 'json' | 'text' = 'json';
     try { format = outputOptions(args).format; } catch { /* run reports invalid output options. */ }
     if (result.status === 'HELP') {

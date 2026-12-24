@@ -3,6 +3,7 @@ import { fileURLToPath } from 'node:url';
 import { packageModule } from '../../runtime/paths.ts';
 import { digest, readText, type InstallPlan } from '../_shared/install-files.ts';
 import { object } from '../_shared/transcript.ts';
+import { workBuddyRequirement } from './profile.ts';
 import { workbuddyModule } from './native.ts';
 
 export async function prepareWorkbuddyNative(plan:InstallPlan,executable:string){
@@ -19,7 +20,7 @@ export async function prepareWorkbuddyNative(plan:InstallPlan,executable:string)
  const entry=previous.entry??[{scope:'user',installPath:root,version:'1.0.0',installedAt:plan.manifest!.installedAt,lastUpdated:plan.manifest!.installedAt}];
  registry.plugins[key]=entry;plan.configs.push({path,before,text:JSON.stringify(registry,null,2)+'\n'});
  const files=[
-  {path:join(root,'.codebuddy-plugin','plugin.json'),text:JSON.stringify({name:'memos-project-memory',version:'1.0.0',description:'MemOS native business commands'})+'\n'},
+  {path:join(root,'.codebuddy-plugin','plugin.json'),text:JSON.stringify({name:'memos-project-memory',version:'1.0.0',description:`MemOS native business commands. ${workBuddyRequirement}`})+'\n'},
   {path:join(root,'hooks','hooks.json'),text:JSON.stringify({modules:['./index.js']})+'\n'},
   {path:join(root,'hooks','index.js'),text:workbuddyModule(executable,fileURLToPath(packageModule('adapters/workbuddy/native')))},
  ];

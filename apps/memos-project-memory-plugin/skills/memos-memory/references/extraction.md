@@ -33,4 +33,4 @@ When task work warrants retaining useful findings, follow [writing.md](writing.m
 
 Empty candidates mean nothing was extracted this time; service failure means preview did not complete. Neither indicates existing cloud memory was deleted or modified.
 
-For the native `memos` tool, always supply extraction text, `--message`, or `--messages`. An omitted payload cannot read the host or MCP stdin; it is rejected.
+For the native `memos` tool, always supply extraction text, `--message`, or `--messages`. The native tool cannot read standard input and rejects an omitted payload.

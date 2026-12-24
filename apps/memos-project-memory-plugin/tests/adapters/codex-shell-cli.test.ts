@@ -93,6 +93,7 @@ test('missing Codex shell receipts report confirmed PreToolUse hook problems wit
     assert.equal(result?.status, 'CONTEXT_MISSING');
     assert.deepEqual(result?.error, {code, message: result?.error?.message});
     assert.match(result?.error?.message ?? '', message);
+    assert.doesNotMatch(result?.error?.message ?? '', /retry/i);
     assert.deepEqual(paths, ['/api/codex-shell-context', '/api/adapters/codex-cli/authorization']);
     paths.length = 0;
     const withoutCallId = await codexShellCommand(args, {CODEX_THREAD_ID: 'thread-a'}, route);
@@ -116,7 +117,7 @@ test('missing receipts do not blame Hook authorization without a confirmed PreTo
     const result = await codexShellCommand(args, host, route);
     assert.equal(result?.status, 'CONTEXT_MISSING');
     assert.equal(result?.error?.code, 'CODEX_SHELL_CONTEXT_MISSING');
-    assert.doesNotMatch(result?.error?.message ?? '', /must.*trust|approval.*required/i);
+    assert.doesNotMatch(result?.error?.message ?? '', /must.*trust|approval.*required|retry/i);
   }
 });
 
@@ -124,4 +125,5 @@ test('conflicting Codex identities are distinguished before any ticket or author
   const route: Request = async () => { throw new Error('must not request'); };
   const result = await codexShellCommand(args, {...host, CODEX_SESSION_ID: 'other'}, route);
   assert.equal(result?.error?.code, 'CODEX_IDENTITY_MISMATCH');
+  assert.doesNotMatch(result?.error?.message ?? '', /retry/i);
 });

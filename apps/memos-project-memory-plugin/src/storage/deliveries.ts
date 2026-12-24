@@ -341,7 +341,7 @@ ORDER BY COALESCE(CASE WHEN m.traceId IS NOT NULL THEN json_extract(t.message,'$
         const receipts = rows.flatMap(item => {
             if (held && item.acceptanceUnknown) return [];
             if (!row.replayKey) return JSON.parse(String(item.messages)) as Message[];
-            const part = projections.get(String(item.digest)) ?? (row.workBuddyAlias ? row.message : undefined);
+            const part = projections.get(String(item.digest));
             const matched = part && matchingReceipt(part,Number(item.start),Number(item.end));
             return matched ? [matched] : [];
         });
@@ -432,6 +432,8 @@ ORDER BY COALESCE(CASE WHEN m.traceId IS NOT NULL THEN json_extract(t.message,'$
         for (const batch of batches) {
             if (!this.store.matchesConnection(batch.connectionId)) continue;
             const session = this.store.session(batch.sessionId);
+            if (session?.agentType==='workbuddy' && batch.conversationId && this.store.row(
+                "SELECT 1 FROM local_turn_state WHERE conversationId=? AND (captureStatus='incomplete' OR outcome IS NOT NULL)",batch.conversationId)) continue;
             const scope = session && this.store.memory.forSession(session);
             if (this.store.row("SELECT 1 FROM batch_deliveries WHERE batchId=? AND kind='history'", batch.id)) continue;
             if (!scope || batch.connectionId !== scope.connectionId) {
@@ -571,10 +573,7 @@ ORDER BY COALESCE(CASE WHEN m.traceId IS NOT NULL THEN json_extract(t.message,'$
             if (!row && record.replay && this.store.isExpiredRecord(agentType,record.nativeSessionId,record.replay)) {
                 row = {...record.replay,sessionId,sourceId:record.sourceId,raw:readTrace({...record.replay}).raw};
                 if (agentType === 'codex-cli') row.canonicalSourceId = record.sourceId.slice('codex:v2:'.length);
-                // A WorkBuddy native final may match a deleted Stop reply only by the existing
-                // turn + compact body marker. Transport IDs and their timestamps can differ.
-                row.workBuddyAlias = agentType === 'workbuddy' && !this.store.isExpiredSource(agentType,record.nativeSessionId,record.sourceId);
-                const sourceId = row.workBuddyAlias ? 'workbuddy:'+nativeSessionId+':'+row.nativeTurnId+':answer' : row.canonicalSourceId ?? row.sourceId;
+                const sourceId = row.canonicalSourceId ?? row.sourceId;
                 row.replayKey = sourceMessageId({...row,sourceId});
             }
             if (!row && this.store.isExpiredSource(agentType, record.nativeSessionId, record.sourceId)) continue;
