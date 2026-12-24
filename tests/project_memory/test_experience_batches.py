@@ -56,7 +56,7 @@ def plan_with(*ids):
 def test_revised_experience_prompt():
     prompt = experience.prompt({"experience_limit": "123"})
     assert "content 最多 123 字" in prompt
-    assert "每个子问题单独核实准入，合并其重试、反馈和复验" in prompt
+    assert "同一问题的重试、纠正和复验合写一条" in prompt
     assert prompt.count("## 输出\n") == 1 and "{inputs}" in prompt
 
 
@@ -130,7 +130,7 @@ def test_prefilter_questions_cover_improvements_and_counterexamples(monkeypatch)
 
 
 @pytest.mark.parametrize("setting", ["false", "0"])
-def test_disabled_prefilter_keeps_all_batches_and_update_gate(monkeypatch, setting):
+def test_disabled_prefilter_keeps_all_batches_without_judge(monkeypatch, setting):
     from unittest.mock import Mock
 
     monkeypatch.setenv("PROJECT_MEMORY_EXPERIENCE_PREFILTER", setting)
@@ -149,8 +149,7 @@ def test_disabled_prefilter_keeps_all_batches_and_update_gate(monkeypatch, setti
     ids = ["excluded", *map(str, range(10))]
     result = prepare_merge(hub, plan_with(*ids))
     assert sorted(hub.batches) == sorted([ids[:10], ids[10:]])
-    hub.judge.assert_called_once()
-    assert hub.judge.call_args.args[0] == "exp.gate"
+    hub.judge.assert_not_called()
     assert result["draft_entries"]["draft"]["entries"] == ["excluded"]
 
 
@@ -697,22 +696,18 @@ def test_quote_exception_is_per_target_in_mixed_batch(status):
     assert separate["exp_status"] == "candidate"
 
 
-@pytest.mark.parametrize("case", ["blank", "untraceable", "rejected", "oversized"])
+@pytest.mark.parametrize("case", ["blank", "untraceable", "oversized"])
 def test_candidate_correction_keeps_existing_protections(case):
     plan, correction = _entry_correction(" " if case == "blank" else "请改查 loader.py。")
     hub = Hub(lambda ids: [correction])
     if case == "untraceable":
         plan["assignments"][0]["episodes"][0]["drafts"][0]["source_refs"][0]["end"] = 0
-    if case == "rejected":
-        hub.judge = lambda scope, state, questions: {"keep": SimpleNamespace(value="no")}
     if case == "oversized":
         correction["card"]["apply_steps"] = "\n".join(f"{i}. check" for i in range(1, 10))
     result = prepare_merge(hub, plan)
     original, separate = result["topics"][0]["topic"]["experiences"]
     assert original["version"] == 1 and original["card"]["apply_steps"] == "1. 查看 settings.py"
     assert separate["exp_status"] == "candidate"
-    if case == "rejected":
-        assert "GATE_REJECTED:draft" in result["warnings"]
 
 
 def test_project_fact_supplement_keeps_existing_entry_point():

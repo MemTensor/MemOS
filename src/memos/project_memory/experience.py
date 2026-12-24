@@ -107,11 +107,34 @@ def merge(
     )
 
 
+# A line/semicolon starts a list item. A space alone can also precede an operand.
+# A dot between digits belongs to a decimal or version, never a step number.
+_STEP_MARKER = re.compile(
+    r"(?:(?P<boundary>^|[\r\n;；])[ \t]*|[ \t])(?P<number>\d+)(?:[.．](?!\d)|、)"
+)
+
+
 def steps(apply_steps: str | None) -> list[str]:
     if not apply_steps:
         return []
-    parts = re.split(r"(?:^|\s|；|;)\d+[.、．]\s*", apply_steps)
-    parts = [p.strip(" ；;。") for p in parts if p and p.strip(" ；;。")]
+    markers = list(_STEP_MARKER.finditer(apply_steps))
+    parts = []
+    start = 0
+    for index, marker in enumerate(markers):
+        # Inline lists need a consecutive number and an action on the same line.
+        # In "1. Divide by 2. 2. Round." only the second "2." starts a step.
+        inline = marker["boundary"] is None
+        if inline and (not start or marker["number"] != str(len(parts) + 2)):
+            continue
+        end = markers[index + 1].start() if index + 1 < len(markers) else len(apply_steps)
+        body = apply_steps[marker.end() : end].lstrip(" \t")
+        if not body.strip() or (inline and body.startswith(("\r", "\n"))):
+            continue
+        if part := apply_steps[start : marker.start()].strip(" \t\r\n；;。"):
+            parts.append(part)
+        start = marker.end()
+    if tail := apply_steps[start:].strip(" \t\r\n；;。"):
+        parts.append(tail)
     return parts or [apply_steps.strip()]
 
 
