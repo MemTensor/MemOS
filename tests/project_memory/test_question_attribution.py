@@ -112,3 +112,36 @@ def test_approval_query_does_not_hide_a_verified_deployment():
     result = "已确认生产配置部署完成。"
     drafts = extract(question, "小李批准的。" + result, question, result)
     assert [d["quote"] for d in drafts] == [result]
+
+
+@pytest.mark.parametrize(
+    ("question", "reply", "span"),
+    [
+        (
+            "Could you tell me who approved the timeout?",
+            "Pat approved the timeout.",
+            "Pat approved the timeout.",
+        ),
+        ("Please confirm who signed off on this", "Pat signed off.", "Pat signed off."),
+        ("Who approved the 2.5s timeout?", "Pat approved the 2.5s timeout.", "2.5s timeout"),
+        ("Who approved config.yaml?", "Pat approved config.yaml.", "config.yaml"),
+        ("谁批准的？", "主题采用暗色模式，由小李批准。", "暗色模式"),
+        ("这个规则谁是决策人？", "规则是小李决定的。", "规则是小李决定的。"),
+    ],
+)
+def test_indirect_approver_and_clipped_text_answers(question, reply, span):
+    assert not extract(question, reply, question, span)
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        "Deployment v2.4 completed after tests confirmed no regressions.",
+        "回归测试由 QA 确认通过。",
+        "小李批准的配置已部署到生产环境。",
+    ],
+)
+def test_confirmed_execution_remains_a_result(result):
+    question = "谁批准了新配置？"
+    drafts = extract(question, result, question, result)
+    assert [d["quote"] for d in drafts] == [result]
