@@ -49,7 +49,7 @@ from .entry_groups import refresh_candidates
 from .entry_hot import acquire, carry_deferred, queues
 from .entry_publish import prepare_entries
 from .formation_run import FormationPlanning, FormationRun, formation_session
-from .judge import ModelError
+from .judge import ModelError, log_model_issue, model_failure_category
 
 
 if TYPE_CHECKING:
@@ -440,6 +440,7 @@ class EpisodeAddRuntime:
                     break
             return _formation_result(results)
 
+        @model_log_context(episode_id=intake.owner, attempt=str(intake.failures))
         def prepare():
             candidates, titles = self.store.read_candidate_snapshot(
                 staged, recall_formation_candidates
@@ -468,7 +469,11 @@ class EpisodeAddRuntime:
             if intake.failures < 2:
                 raise
             return {**outcome, "reason": "FORMATION_REJECTED", "exhausted": True}
-        except (ModelError, TimeoutError):
+        except (ModelError, TimeoutError) as exc:
+            with model_log_context(episode_id=intake.owner, attempt=str(intake.failures)):
+                log_model_issue(
+                    "formation.plan", model_failure_category(exc), action="defer", error=exc
+                )
             exhausted = intake.failures + 1 >= 3
             if not exhausted:
                 self._back_off(space_id)
@@ -519,7 +524,10 @@ class EpisodeAddRuntime:
                 ):
                     run.release("VERSION_CONFLICT", deferred=True)
                     return {**outcome, "reason": "FORMATION_RUNNING"}
-                with checkpoints(run.state["records"], run.persist):
+                with (
+                    model_log_context(episode_id=run.owner, attempt=str(run.state["failures"])),
+                    checkpoints(run.state["records"], run.persist),
+                ):
                     changeset = guarded(
                         lambda: prepare_entries(
                             replace(
@@ -556,7 +564,11 @@ class EpisodeAddRuntime:
             except (EpisodeFenceError, DraftWitnessError):
                 reason = "FORMATION_REJECTED"
                 terminal = True
-            except (ModelError, TimeoutError):
+            except (ModelError, TimeoutError) as exc:
+                with model_log_context(episode_id=run.owner, attempt=str(run.state["failures"])):
+                    log_model_issue(
+                        "formation.prepare", model_failure_category(exc), action="defer", error=exc
+                    )
                 reason = "MODEL_CALL_FAILED"
             except (ConnectionError, ProjectDBError):
                 reason = "STORE_UNAVAILABLE"

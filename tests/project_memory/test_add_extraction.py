@@ -1178,7 +1178,10 @@ def test_an_empty_summary_is_repaired_only_when_the_window_drafted():
         ("episode.extract.decision", "drafts", "schema"),
     ],
 )
-def test_extraction_retries_only_the_lane_that_returned_an_invalid_schema(scope, field, feedback):
+def test_extraction_retries_only_the_lane_that_returned_an_invalid_schema(
+    scope, field, feedback, caplog
+):
+    caplog.set_level("INFO")
     statement = "The team agreed to cap the connection pool at 16."
     valid = {
         "episode_summary": statement,
@@ -1203,6 +1206,8 @@ def test_extraction_retries_only_the_lane_that_returned_an_invalid_schema(scope,
     first, repaired = writer.inputs(scope)
     assert "validation_errors" not in first
     assert feedback in repaired["validation_errors"]
+    assert f"scope={scope}" in caplog.text and f"field={field}" in caplog.text
+    assert "action=retry" in caplog.text and statement not in caplog.text
     other = "episode.extract.decision" if scope == "episode.summary" else "episode.summary"
     assert len(writer.inputs(other)) == 1
 

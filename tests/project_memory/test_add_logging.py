@@ -12,12 +12,14 @@ from memos.embedders.base import log_embedding_call
 from memos.llms.openai import OpenAILLM
 from memos.project_dbs.exceptions import LeaseLostError
 from memos.project_dbs.item import AddJob, AddStage, JsonPart
+from memos.project_memory import add_merge
 from memos.project_memory.add_acceptance import AddAcceptance
 from memos.project_memory.add_commit import EpisodeFenceError
 from memos.project_memory.add_queue.steps.common import AddResult, AddStep
 from memos.project_memory.add_queue.worker import Worker
 from memos.project_memory.add_runtime import EpisodeAddRuntime
-from memos.project_memory.judge import LLMBackend, ModelError
+from memos.project_memory.entry_checkpoint import checkpoints
+from memos.project_memory.judge import LLMBackend, ModelError, ModelOutputError, ModelRequestError
 
 
 NOW = datetime(2026, 1, 1, tzinfo=timezone.utc)
@@ -245,6 +247,7 @@ def test_terminal_error_leaves_the_failed_fields_and_warns(job, caplog):
     assert result.log_fields["next_stage"] == "failed"
     assert result.log_fields["outcome"] == "failed"
     assert result.log_fields["reason"] == "SPACE_CLEARED"
+    assert "private-text" not in str(result.error)
     assert "private-text" not in caplog.text
     warnings = [r.message for r in caplog.records if r.levelname == "WARNING"]
     assert warnings == ["Project Add job ep ends failed in stage 2 (SPACE_CLEARED)"]
@@ -402,3 +405,109 @@ def test_terminal_s4_conflict_only_names_the_prd_reason(worker, job, events):
     assert worker.db.retry_job.call_args.args[2]["reason"] == "VERSION_CONFLICT_RETRY_EXHAUSTED"
     assert "StaleSnapshot" not in str(events)
     assert events[-1]["reason"] == "VERSION_CONFLICT_RETRY_EXHAUSTED"
+
+
+@pytest.mark.parametrize(
+    ("phase", "exception", "category"),
+    [
+        ("prepare", ModelError, "validation"),
+        ("prepare", ModelOutputError, "parse"),
+        ("prepare", ModelRequestError, "request"),
+        ("prepare", TimeoutError, "stage_timeout"),
+        ("prepare", add_merge.StaleSnapshot, "version_conflict"),
+        ("write", RuntimeError, "storage"),
+        ("write", ConnectionError, "storage"),
+    ],
+)
+def test_correlates_phase_and_task_without_saving_exception_text(
+    worker, job, phase, exception, category, caplog
+):
+    job.attempt = 1
+    if phase == "write":
+        worker.step.save.side_effect = exception("private-error")
+    else:
+        worker.step.run.side_effect = exception("private-error")
+    with caplog.at_level("INFO"):
+        worker.run_job(job)
+    (line,) = [r.message for r in caplog.records if "event=stage_issue" in r.message]
+    assert f"phase={phase}" in line and f"category={category}" in line
+    assert "stage=extract" in line and "episode_id=ep" in line and "attempt=1" in line
+    assert "task_id=task" in line and "private-" not in caplog.text
+    if worker.db.retry_job.called:
+        detail = worker.db.retry_job.call_args.args[2]
+        if issubclass(exception, ModelError):
+            assert detail["type"] == "ModelError"  # replay still recognizes the public reason
+    else:
+        detail = worker.db.fail_job.call_args.args[1]
+    assert "private-error" not in str(detail)
+
+
+def test_worker_context_follows_provider_and_resets(worker, job):
+    captures = []
+
+    def run(job):
+        captures.append(get_model_log_fields().copy())
+        return AddResult(target=AddStage.DONE)
+
+    worker.step.run.side_effect = run
+    job.attempt = 2
+    for stage in (
+        AddStage.SEGMENT,
+        AddStage.EXTRACT,
+        AddStage.ORGANIZE_TOPICS,
+        AddStage.ORGANIZE_ENTRIES,
+    ):
+        job.stage = stage
+        worker.run_job(job)
+    assert len(captures) == 4
+    for fields in captures:
+        assert fields["task_id"] == "task" and fields["episode_id"] == "ep"
+        assert fields["attempt"] == "2"
+    assert not get_model_log_fields()
+
+
+@pytest.mark.parametrize(
+    ("kind", "op"), [("decision", "plan_status"), ("experience", "prepare_experiences")]
+)
+def test_per_lane_diagnostics_distinguish_invalid_output_from_outage(monkeypatch, kind, op, caplog):
+    monkeypatch.setattr(add_merge, op, Mock(side_effect=ModelOutputError("private-output")))
+    episode = {
+        "space_id": "sp",
+        "id": "ep",
+        "drafts": [{"draft_id": "draft", "kind": kind, "authors": ["test"], "content": "test"}],
+    }
+    plan = {
+        "space_id": "sp",
+        "episode_id": "ep",
+        "staging": {},
+        "formation": None,
+        "assignments": [],
+        "staged_updates": [],
+        "warnings": [],
+        "staging_episode": episode,
+    }
+    with checkpoints({}, Mock()), caplog.at_level("INFO"):
+        changes = add_merge.prepare_merge(Mock(), plan)
+    assert changes["model_failures"][0]["reason"] == "model_call_failed"
+    assert f"scope=merge.{kind}" in caplog.text and "category=parse" in caplog.text
+    assert "count=1" in caplog.text and "private-output" not in caplog.text
+
+
+def test_metadata_and_segment_fallback_include_the_failed_operation(caplog):
+    from memos.project_memory.add_boundary import judge_segment
+    from tests.project_memory.test_add_metadata import Writer, _episodes, _topic
+
+    hub = Mock()
+    hub.judge.side_effect = ModelError("private-error")
+    with caplog.at_level("INFO"):
+        judge_segment(hub, [{}, {}], 0, None)
+        add_merge.topic_metadata(
+            Writer(ModelRequestError("private-http"), {"foo": "private-answer"}),
+            _topic(),
+            _episodes(),
+        )
+    assert "scope=episode.switch" in caplog.text
+    lines = [r.message for r in caplog.records if "scope=episode.metadata" in r.message]
+    assert "category=request" in lines[0] and "action=retry" in lines[0]
+    assert "category=validation" in lines[1] and "action=fallback" in lines[1]
+    assert "private-" not in caplog.text

@@ -25,7 +25,7 @@ from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
 from .add_extraction import _shorten
-from .judge import NO, YES, ModelError, log_model_issue
+from .judge import NO, YES, ModelError, log_model_issue, model_failure_category
 
 
 if TYPE_CHECKING:
@@ -197,7 +197,7 @@ def judge_switch(
         answers = hub.judge("episode.switch", switch_input(turns, previous_turn), questions)
         return parse_switch(answers, turns, previous_turn)
     except ModelError as exc:
-        log_model_issue("episode.switch", "validation", action="fallback", error=exc)
+        log_model_issue("episode.switch", model_failure_category(exc), action="fallback", error=exc)
         return Switch()
 
 
@@ -276,7 +276,8 @@ def judge_segment(
         answers = hub.judge(scope, state, questions)
         switch = parse_switch(answers, fresh, before)
         boundary = parse_continuation(answers, previous)
-    except ModelError:
+    except ModelError as exc:
+        log_model_issue(scope, model_failure_category(exc), action="fallback", error=exc)
         return Switch(), unjudged(previous)
     if previous and getattr(answers.get("continues"), "reason", "") == "jev_unavailable":
         boundary = unjudged(previous)

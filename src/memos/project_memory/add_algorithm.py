@@ -16,7 +16,7 @@ from .add_extraction import jsonable
 from .add_limits import LIMITS, count_units, cut_at_sentence
 from .config import enabled_entry_types
 from .index import reciprocal_rank
-from .judge import ModelError
+from .judge import ModelError, log_model_issue, model_failure_category
 from .prompts import TOPIC_LANGUAGE
 from .types import stable_uuid, time_key
 
@@ -773,9 +773,11 @@ def _choose_topics(
         rules = "\n".join((_space_rules(instructions, context), _ASSIGN_CRITERIA)).strip()
         try:
             return _jev_choose_topics(hub, episode, candidates, {**inputs, "rules": rules})
-        except ModelError:
+        except ModelError as exc:
             # A valid rejection is final. Only failed requests use the full assignment prompt.
-            pass
+            log_model_issue(
+                "episode.assign", model_failure_category(exc), action="fallback", error=exc
+            )
     prompt = _with_space_rules(_ASSIGN, instructions, context)
     output = hub.write("episode.assign", prompt, inputs)
     return _assignment_choices(output, candidates, episode)
@@ -1449,7 +1451,8 @@ def _form(
             warnings,
             existing_titles=existing_titles,
         )
-    except ModelError:
+    except ModelError as exc:
+        log_model_issue("episode.formation", model_failure_category(exc), action="defer", error=exc)
         plan["warnings"].append("FORMATION_MODEL_UNAVAILABLE")
         return
 

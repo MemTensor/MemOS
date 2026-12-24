@@ -94,6 +94,17 @@ class ModelOutputError(ModelError):
     """A returned model response cannot be decoded safely."""
 
 
+def model_failure_category(error: ModelError | TimeoutError) -> str:
+    """Summarize model errors across stages without relying on exception messages."""
+    if isinstance(error, TimeoutError):
+        return "stage_timeout"
+    if isinstance(error, ModelOutputError):
+        return "parse"
+    if isinstance(error, ModelRequestError):
+        return "request"
+    return "validation"
+
+
 def log_model_issue(
     scope: str,
     category: str,
@@ -316,7 +327,7 @@ class LLMBackend:
             strict = strict or scope in {"dec.status", "episode.metadata"}
             attempts = 1
         for attempt in range(1, attempts + 1):
-            remaining()
+            timeout = remaining()
             parsing = False
             try:
                 # Backends that do not meter provider usage still count as a usage-less call.
@@ -324,7 +335,7 @@ class LLMBackend:
                     model_log_context(scope=scope),
                     expect_usage(CHAT, model if isinstance(model, str) else None),
                 ):
-                    raw = _generate(self.llm, messages, remaining())
+                    raw = _generate(self.llm, messages, timeout)
                 parsing = True
                 if strict:
                     return _decision_json(raw)
@@ -397,13 +408,14 @@ class JevBackend:
         body: dict[str, Any] = {"scope": scope, "state": state, "questions": questions}
         if self.model:
             body["model"] = self.model
+        timeout = min(self.timeout, remaining() or self.timeout)
         parsing = False
         try:
             response = requests.post(
                 self.url,
                 json=body,
                 headers=headers,
-                timeout=min(self.timeout, remaining() or self.timeout),
+                timeout=timeout,
             )
             response.raise_for_status()
             parsing = True
