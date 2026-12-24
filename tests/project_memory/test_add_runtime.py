@@ -1864,3 +1864,33 @@ def test_flush_must_record_formation_timeout_before_manual_replay(
 
     assert runtime.flush("test")["formation"]["ran"]
     assert store.staged_count("test") == 0
+
+
+@pytest.mark.parametrize("expired", ["retry_clock", "formation_planning"])
+def test_unassigned_formation_rechecks_ownership_and_time_before_commit(
+    store, project_db, monkeypatch, expired
+):
+    from memos.project_memory import add_runtime
+
+    runtime = _settled_runtime(store, project_db, _staging_hub(cluster=False))
+    version = store.read_space("test")["formation_version"]
+    commit = add_runtime.commit_formation
+
+    def delayed_commit(store, changes):
+        with store.transaction() as cur:
+            cur.execute(
+                """UPDATE add_jobs SET organize_result=jsonb_set(organize_result,%s,'0')
+                   WHERE organize_result ? %s""",
+                ([expired, "until"], expired),
+            )
+        return commit(store, changes)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(add_runtime, "commit_formation", delayed_commit)
+        result = runtime.flush("test")["formation"]
+    assert not result["ran"] and result["reason"] == "FORMATION_CONFLICT"
+    assert store.read_space("test")["formation_version"] == version
+    assert all(ep["retry_clock"]["running"] == "prepare" for ep in store.read_staged("test"))
+    if expired == "retry_clock":
+        assert runtime.flush("test")["formation"]["reason"] == "ADD_STAGE_TIMEOUT"
+    assert runtime.flush("test")["formation"]["ran"]

@@ -467,8 +467,13 @@ class EpisodeAddRuntime:
             plan = guarded(prepare, lambda: None, 120, seconds=intake.seconds)
             if plan["formation"] is None:
                 raise ModelError("Formation unavailable")
-            if plan["assignments"]:
-                plan = intake.attach(plan)
+            if not plan["assignments"]:
+                # There is no detached S4 owner. Keep the planning token until
+                # the staging updates and Formation version commit together.
+                result = self._complete_formation(plan, force=force, planning=intake)
+                success = result["ran"]
+                return result
+            plan = intake.attach(plan)
             success = True
         except DraftWitnessError:
             # A missing source belongs to this input. Do not interrupt the
@@ -503,10 +508,17 @@ class EpisodeAddRuntime:
         refresh_candidates(self.store, changeset)
         return changeset
 
-    def _complete_formation(self, plan: dict, *, force: bool = False) -> dict[str, Any]:
+    def _complete_formation(
+        self, plan: dict, *, force: bool = False, planning: FormationPlanning | None = None
+    ) -> dict[str, Any]:
         outcome = {"space_id": plan["space_id"], "ran": False}
         if not plan.get("attachment"):
-            committed = commit_formation(self.store, self._prepare_formation(plan))
+            if planning is None:
+                raise StaleSnapshot("Missing Formation planning claim")
+            changeset = self._prepare_formation(plan)
+            changeset["planning_owner"] = planning.owner
+            changeset["planning_token"] = planning.token
+            committed = commit_formation(self.store, changeset)
         else:
             run = FormationRun(self.store, plan)
             plan, reason = run.claim(force)

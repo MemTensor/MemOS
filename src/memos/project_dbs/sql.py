@@ -2481,7 +2481,7 @@ WHERE episode_id=%s AND ((stage=4 AND lease_token=%s AND lease_until>clock_times
  OR (stage=5 AND organize_result->'formation_run'->>'token'=%s AND
  (organize_result->'formation_run'->>'until')::float8 > extract(epoch from clock_timestamp())))"""
 
-PLANNING_HELD = """SELECT 1 FROM add_jobs WHERE episode_id=%s AND space_id=%s
+PLANNING_HELD = """SELECT clock_timestamp() AS checked_at FROM add_jobs WHERE episode_id=%s AND space_id=%s
 AND organize_result->'formation_planning'->>'token'=%s
 AND (organize_result->'formation_planning'->>'until')::float8 > extract(epoch from clock_timestamp())"""
 
