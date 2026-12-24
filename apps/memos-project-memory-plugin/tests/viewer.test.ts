@@ -506,6 +506,24 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
     assert.equal(uninstall!.disabled, false);
   });
 
+  test('Grok distinguishes failed route checks from a successful installation', async () => {
+    for (const route of ['conflict', 'unverified']) {
+      const h = await harness();
+      h.app.setPage('agents'); h.app.agentReload();
+      const agent = { id:'grok-build', name:'Grok Build', detected:true, installed:true, versions:['2.0.21'], support:'version-matched' };
+      const loading = h.app.renderAgents();
+      h.requests.at(-1)!.finish([agent]);
+      await loading;
+      const pending = h.node('#agent-list').querySelector('button')!.click();
+      h.requests.at(-1)!.finish({installed:true,mcp:{status:'configured',route}});
+      await new Promise(resolve => setImmediate(resolve));
+      h.requests.at(-1)!.finish([agent]);
+      await pending;
+      assert.match(h.node('#agent-notice').text,/grok mcp list --json.*--agent grok-build/);
+      assert.doesNotMatch(h.node('#agent-notice').text,/已更新 MemOS/);
+    }
+  });
+
   test('Cursor shows the exclusive build range and disables only incompatible installation and repair', async () => {
     const h = await harness();
     h.app.setPage('agents');

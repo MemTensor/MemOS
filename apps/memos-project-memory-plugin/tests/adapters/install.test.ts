@@ -4,7 +4,7 @@ import fs, { mkdtemp, readFile, readdir, rm, lstat, stat, symlink, writeFile, mk
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
-import { installAdapter, uninstallAdapter, deployAdapters, adapterInstalled, listInstalledAgents, listAgents } from '../../src/adapters/installer.ts';
+import { hookNodeExecutable, installAdapter, uninstallAdapter, deployAdapters, adapterInstalled, listInstalledAgents, listAgents } from '../../src/adapters/installer.ts';
 import { profiles, getProfile, defaultAdapterIds } from '../../src/adapters/registry.ts';
 import { hookEvents } from '../../src/adapters/_shared/hooks.ts';
 import { createHash } from 'node:crypto';
@@ -248,7 +248,11 @@ import { isNativeInstalled, prepareNative } from '../../src/adapters/_shared/nat
     config.hooks.stop.push({command:'custom'});
     await writeFile(path,JSON.stringify(config));
     for(const version of ['2026.12.04-3564be9','2026.12.05-0123456','grok 2.0.21 [unified]']) {
-      await writeFile(join(home,'bin/agent'), '#!/bin/sh\necho "'+version+'"\n');
+      const route = [{name:'memos', enabled:true, command:await hookNodeExecutable(),
+        args:[fileURLToPath(new URL('../../src/mcp/server.ts',import.meta.url)),'--agent','grok-build']}];
+      await writeFile(join(home,'bin/agent'), `#!/bin/sh
+if [ "$*" = "mcp list --json" ]; then echo '${JSON.stringify(route)}'; else echo "${version}"; fi
+`);
       const results=await deployAdapters(options);
       assert.ok(['updated','unchanged'].includes(results.find(x=>x.id==='grok-build')!.status), JSON.stringify(results));
       await assert.rejects(readManifest(home,'cursor-cli'),{code:'ENOENT'});

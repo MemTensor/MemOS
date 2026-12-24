@@ -3,8 +3,8 @@ import { fileURLToPath } from 'node:url';
 import { packageModule } from '../runtime/paths.ts';
 import { primeMcpServer } from '../adapters/prime-agent/install.ts';
 import { prepareCodexMcp } from '../adapters/codex-cli/config.ts';
-import { prepareJsonMcp, prepareBlockMcp, assertMcpTomlAvailable } from './config.ts';
-import { readText, skillRoot, type InstallPlan } from '../adapters/_shared/install-files.ts';
+import { prepareJsonMcp, prepareBlockMcp, prepareMcpRemoval, assertMcpTomlAvailable, type McpConfig } from './config.ts';
+import { installPath, readText, skillRoot, type InstallPlan } from '../adapters/_shared/install-files.ts';
 
 /** Installation policy only. Existing registrations remain active when this is false. */
 export const USE_MCP = true;
@@ -52,9 +52,21 @@ export async function prepareMcpInstallation(plan: InstallPlan, options: Options
     } else if (plan.id === 'grok-build') {
         const path = options.path('.grok/config.toml');
         const text = await readText(path) ?? '';
-        const previous = plan.previous.mcpConfig as { block?: string } | undefined;
-        assertMcpTomlAvailable(previous?.block ? text.replace(previous.block, '') : text);
-        await prepareBlockMcp(plan, path, `[mcp_servers.memos]\ncommand = ${JSON.stringify(options.executable)}\nargs = ${JSON.stringify(args)}`);
+        const previous = plan.previous.mcpConfig as McpConfig | undefined;
+        let active = previous;
+        if (previous) {
+            if (previous.agentType !== plan.id || previous.format !== 'block' || !previous.block)
+                throw new Error('Invalid Grok MCP ownership record');
+            if (await installPath(previous.path) !== await installPath(path)) {
+                await prepareMcpRemoval(plan);
+                active = undefined;
+            } else if (!text.includes(previous.block) && !text.includes('memos-project-memory:mcp:grok-build')) {
+                // A missing registration can be recreated only in an unoccupied slot.
+                active = undefined;
+            } else active = { ...previous, path };
+        }
+        assertMcpTomlAvailable(active?.block ? text.replace(active.block, '') : text);
+        await prepareBlockMcp({ ...plan, previous: { ...plan.previous, mcpConfig: active } }, path, `[mcp_servers.memos]\ncommand = ${JSON.stringify(options.executable)}\nargs = ${JSON.stringify(args)}`);
     } else if (plan.id === 'deepseek-harness') {
         const native = plan.manifest!.dshConfig as { path: string } | undefined;
         const path = native?.path ?? join(options.dshHome ?? join(options.home, '.dsh'), 'cordis.patch.yml');
