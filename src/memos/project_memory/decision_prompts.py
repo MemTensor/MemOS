@@ -116,13 +116,16 @@ Check each clause independently in message order:
   one for reads and one for writes. Omit only the ambiguous change.
 - With just one applicable setting, cite it in context and keep the change
   with its original unit. Never use a later message to resolve an earlier one.
-Example of a single decision supported by multiple messages. Here m1 sets the limit,
-m2 approves it for a stated reason and m3 only repeats the approval:
-{"drafts":[{"kind":"decision","message_id":"m2","rules":[{
-"subject":"Export limit","content":"Limit exports to 10 rows because of queue delays.",
-"quote":"Approved because of queue delays.","context":[{"message_id":"m1",
-"quote":"Limit exports to 10 rows."}]}]}]}
-Keep independent conditions. Copy each real quote from its own message.
+Example of a single change across meeting minutes. Here m1 sets the limit,
+m2 states the approval rationale and m3 adds an effective date:
+{"drafts":[{"kind":"decision","message_id":"m3","rules":[{
+"subject":"Export limit","content":"The 10-row limit takes effect today because of queue delays.",
+"quote":"This limit takes effect today.","context":[
+{"message_id":"m1","quote":"Limit exports to 10 rows."},
+{"message_id":"m2","quote":"Approved because of queue delays."}]}]}]}
+Before returning, check every reported revision against its own evidence.
+Keep the reason given for adopting it, even if the signature only says it is effective.
+Leave out any unstated rationale. Keep independent conditions and exact quotes.
 Write each rule in the language of its source message. Do not translate it.
 [user]
 {inputs}
