@@ -993,7 +993,11 @@ function agentUsageNotes(agent) {
     'cursor-cli': [t("需开启 transcripts；首条请求可能没有记忆概览。")],
     'copilot-cli': [t("无法自动注入时，可通过 Skill 检索记忆。")],
     'grok-build': [t("首条请求无记忆概览，可通过 Skill 检索。")],
-    'kimi-code': [t("适用于新版 Kimi；Agent 与本地服务须同机运行。")],
+    'workbuddy': [
+      t("当前接入适用于 WorkBuddy macOS 桌面版。"),
+      t("原生 memos 命令依赖宿主的 Mods 运行环境。无界面会话还需启用进程执行权限并设置 CBC_ENABLE_FUNCTION_HOOKS=true。"),
+    ],
+    'kimi-code': [t("Kimi Code 与本地服务须在同一台电脑上运行。")],
     'trae': [t("仅支持国内桌面版；会话记录可能不完整。")],
     'antigravity-cli': [t("空间管理需要宿主提供可验证的当前轮身份。")],
     'devin-cli': [t("会话记录可能不包含完整回复。")],
@@ -1053,6 +1057,7 @@ async function renderAgents({ backgroundAuthorization = false } = {}) {
       };
     }
     const supported = agent.versionBefore ? t("早于 {0}", agent.versionBefore)
+      : agent.minimumVersion ? t("{0} 及以上", agent.minimumVersion)
       : Array.isArray(agent.versions) ? joinText(agent.versions, ', ') : JSON.stringify(agent.versions ?? null);
     const compatibility = {
       'version-matched': t("版本匹配"), 'range-matched': t("符合范围"),
@@ -1062,6 +1067,8 @@ async function renderAgents({ backgroundAuthorization = false } = {}) {
     info(card, [[t("宿主检测"), agent.detected ? t("已检测到") : t("未检测到")], [t("探测版本"), version],
       [t("适配版本"), supported], [t("兼容核对"), compatibility[agent.support] ?? t("待核实")]]);
     if (agent.id === 'cursor-cli' && incompatible) card.append(el('p', t("此版本请通过 Grok Build 接入。"), 'muted'));
+    if (agent.id === 'kimi-code' && incompatible && agent.minimumVersion) card.append(el('p', t("请将 Kimi Code 升级到 {0} 或更高版本。", agent.minimumVersion), 'muted'));
+    if (agent.id === 'workbuddy' && incompatible && agent.minimumVersion) card.append(el('p', t("请确认 WorkBuddy 桌面版已升级到 {0} 或更高版本。", agent.minimumVersion), 'muted'));
     const usageNotes = agentUsageNotes(agent);
     if (usageNotes.length) {
       const notes = el('details', '', 'detail'), items = el('ul', '', 'agent-notes');
@@ -1083,7 +1090,7 @@ async function renderAgents({ backgroundAuthorization = false } = {}) {
     const controls = el('div', '', 'actions'), notice = el('div', '', 'notice');
     notice.hidden = true; attr(notice, 'role', 'status'); attr(notice, 'aria-live', 'polite');
     for (const [label, operation] of agent.installed ? [[t("更新接入配置"), 'repair'], [t("停止接入"), 'uninstall']] : [[t("接入 MemOS"), 'install']]) {
-      const blocked = operation !== 'uninstall' && (incompatible || (agent.versionBefore && !agent.detected));
+      const blocked = operation !== 'uninstall' && (incompatible || ((agent.versionBefore || agent.minimumVersion) && !agent.detected));
       if (blocked) {
         const control = el('button', label, 'unavailable');
         control.type = 'button';

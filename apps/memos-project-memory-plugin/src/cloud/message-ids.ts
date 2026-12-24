@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 
-/** Project the engineering wire format without rewriting source messages. */
+/** Adapt messages for the cloud API without changing the local transcript. */
 export function cloudMessages<T extends Record<string, unknown>>(messages: T[]): T[] {
     return messages.map(message => {
         const wire = typeof message.id === 'string' && Buffer.byteLength(message.id, 'utf8') > 36
@@ -10,10 +10,10 @@ export function cloudMessages<T extends Record<string, unknown>>(messages: T[]):
         if (wire.role === 'tool' && (typeof content === 'string' && !content.trim()
             || Array.isArray(content) && content.every(part => part?.type === 'text'
                 && typeof part.text === 'string' && !part.text.trim()))) {
-            // Temporary engineering compatibility: restore empty returns once the API accepts them.
+            // The cloud API requires nonempty tool results.
             return { ...wire, content: [{ type: 'text', text: '**' }] };
         }
-        // Engineering drops tool_calls when assistant content is a plain string.
+        // Use content blocks so the cloud API preserves assistant tool calls.
         if (wire.role === 'assistant' && Array.isArray(wire.tool_calls) && wire.tool_calls.length
             && (typeof wire.content === 'string' || wire.content === undefined || wire.content === null))
             return { ...wire, content: typeof wire.content === 'string' && wire.content !== '' ? [{ type: 'text', text: wire.content }] : [] };

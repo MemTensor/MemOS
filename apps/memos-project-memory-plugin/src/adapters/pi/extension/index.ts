@@ -16,7 +16,6 @@ function duplicateDetails(content:unknown,details:unknown):boolean {
  try{return isDeepStrictEqual(JSON.parse(content[0].text),details);}
  catch{return false;}
 }
-/** The optional factory is the host SDK seam, also used by dependency-free adapter tests. */
 export default function extension(pi:API, send?:Send, bashFactory?:BashFactory,injectedMcp?:NativeMcp):void|Promise<void> {
  let mcp=injectedMcp??createNativeMcp('pi'),mcpClosed=false;
  const bridges=new Map<string,Bridge>(); const inputs=new Map<string,{key:string;text:string}>(); const seen=new Map<string,Set<string>>();

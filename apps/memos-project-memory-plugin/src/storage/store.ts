@@ -1,11 +1,12 @@
 import { codexProjectKey, codexProjects, type CodexProject } from '../adapters/codex-cli/projects.ts';
+import { workBuddyGap } from '../adapters/workbuddy/turn.ts';
 import { captureGap, isAnswer, orderCaptured } from './turn-capture.ts';
 import { orderTurnTraces } from './trace-order.ts';
 import { encodeTraceRaw, readTrace } from './trace-content.ts';
 import { InternalIds, internalId } from './internal-ids.ts';
 import { retentionMs, type Deliveries } from './deliveries.ts';
 import { shiftCalendarMonths, connectionIdentity, defaultUploadMaxTokens, type Configuration } from '../config/config.ts';
-import { hasTaskContent, compactUploadMessage } from '../adapters/_shared/message-content.ts';
+import { hasTaskContent } from '../adapters/_shared/message-content.ts';
 import { topicContent } from '../recall/format.ts';
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID, createHash } from 'node:crypto';
@@ -71,13 +72,6 @@ const now = () => new Date().toISOString();
 const historyRetentionMonths = 3;
 const traceRetentionDays = 7;
 const visibleTraceSql = "COALESCE(json_extract(raw,'$.type'),'') NOT IN ('memos-bind-operation','memos-skill-read')";
-// A WorkBuddy Stop notification and its native final answer have distinct source IDs.
-function workBuddyFinalIdentity(turn: string | undefined, raw: Row, message: Message) {
-    if (!turn || message.role !== 'assistant') return;
-    const hook = ['stop','sessionend'].includes(String(raw.hook_event_name).toLowerCase());
-    if (hook || raw.type === 'message' && raw.status === 'completed')
-        return { hook, key: JSON.stringify([turn, compactUploadMessage(message)]) };
-}
 export class Store {
     db: DatabaseSync;
     private ids: InternalIds;
@@ -335,10 +329,7 @@ INSERT OR IGNORE INTO project_agents(projectId,agentType) SELECT t.projectId,s.a
             agentType, nativeSessionId, createHash('sha256').update(sourceId).digest('hex'));
     }
     isExpiredRecord(agentType: string, nativeSessionId: string, record: TraceInput): boolean {
-        if (this.isExpiredSource(agentType, nativeSessionId, record.sourceId)) return true;
-        if (agentType !== 'workbuddy' || !record.message) return false;
-        const alias = workBuddyFinalIdentity(record.nativeTurnId, object(record.raw), record.message);
-        return !!alias && this.isExpiredSource(agentType, nativeSessionId, (alias.hook ? 'hook:' : 'native:') + alias.key);
+        return this.isExpiredSource(agentType, nativeSessionId, record.sourceId);
     }
     // Bound each sweep, including upgrades with a backlog of detached source aliases.
     private sourceCursor = 0;
@@ -458,14 +449,7 @@ INSERT OR IGNORE INTO project_agents(projectId,agentType) SELECT t.projectId,s.a
                 const remember = this.db.prepare('INSERT OR IGNORE INTO expired_trace_sources VALUES(?,?,?)');
                 for (const row of expired) {
                     if (!row.nativeSessionId) continue;
-                    const save = (id: string) => remember.run(String(row.agentType), String(row.nativeSessionId), createHash('sha256').update(id).digest('hex'));
-                    save(String(row.sourceId));
-                    if (row.agentType === 'workbuddy') {
-                        const trace = this.row('SELECT t.raw,t.message,u.nativeKey FROM traces t JOIN turns u ON u.id=t.conversationId WHERE t.id=?', Number(row.id));
-                        if (!trace) continue;
-                        const alias = workBuddyFinalIdentity(String(trace.nativeKey), JSON.parse(String(trace.raw)), JSON.parse(String(trace.message)));
-                        if (alias) save((alias.hook ? 'native:' : 'hook:') + alias.key);
-                    }
+                    remember.run(String(row.agentType), String(row.nativeSessionId), createHash('sha256').update(String(row.sourceId)).digest('hex'));
                 }
                 deliveries.expireTraces(ids);
                 this.codex.expireTraces(ids);
@@ -829,6 +813,13 @@ AND EXISTS(SELECT 1 FROM bindings WHERE objectId=? AND connectionId=? AND spaceI
         const own = !this.db.isTransaction;
         if (own) this.db.exec('BEGIN');
         try {
+            if (session.agentType==='workbuddy') {
+                const conflicts = this.workBuddyConflicts(sessionId,records);
+                if (conflicts.size) {
+                    this.diagnostic('WorkBuddy: conflicting request IDs in '+session.nativeSessionId);
+                    records = records.filter(r=>!conflicts.has(r.nativeTurnId));
+                }
+            }
             records = this.filterBindings(sessionId, this.admittedTraces(session.agentType, scope?.id, records));
             for (const input of records) {
                 const record = isTraceControl(input) ? input : stripImages(input);
@@ -955,49 +946,30 @@ AND EXISTS(SELECT 1 FROM bindings WHERE objectId=? AND connectionId=? AND spaceI
         this.db.prepare('UPDATE traces SET raw=?,message=? WHERE id=?').run(metadata, encoded, traceId);
         return true;
     }
-    /** Native WorkBuddy evidence may replace an unsent Hook fallback, never a sent body. */
+    /** A rewritten JSONL cannot reassign an already collected source to another request. */
+    workBuddyConflicts(sessionId: string, records: TraceInput[]) {
+        const pairs = records.filter(r=>r.nativeTurnId).map(r=>[r.sourceId,r.nativeTurnId]);
+        const rows = this.rows(`SELECT DISTINCT json_extract(j.value,'$[1]') AS requestId FROM json_each(?) j
+            JOIN traces t ON t.sessionId=? AND t.sourceId=source_key(json_extract(j.value,'$[0]'))
+            JOIN turns u ON u.id=t.conversationId WHERE u.nativeKey<>turn_key(json_extract(j.value,'$[1]'))`,
+            JSON.stringify(pairs),sessionId);
+        return new Set(rows.map(r=>r.requestId));
+    }
+    /** Update a partial native snapshot without changing its trace or delivery identity. */
     mergeWorkBuddyTrace(session: Session, record: TraceInput): boolean {
         const raw = object(record.raw), message = record.message!;
-        const projected = JSON.stringify(compactUploadMessage(message));
-        let existing = this.row('SELECT * FROM traces WHERE sessionId=? AND sourceId=source_key(?)', session.id, record.sourceId);
-        if (!existing && record.nativeTurnId && message.role === 'assistant') {
-            if (raw.type === 'message' && raw.status === 'completed' && typeof raw.id === 'string') {
-                existing = this.row('SELECT * FROM traces WHERE sessionId=? AND sourceId=source_key(?)', session.id, `workbuddy:${session.nativeSessionId}:${record.nativeTurnId}:answer`);
-            } else if (['stop', 'sessionend'].includes(String(raw.hook_event_name).toLowerCase())) {
-                const native = this.rows(`SELECT t.message FROM traces t JOIN turns u ON u.id=t.conversationId WHERE t.sessionId=? AND u.nativeKey=turn_key(?)
-AND json_extract(t.raw,'$.status')='completed' AND json_extract(t.message,'$.role')='assistant'`, session.id, record.nativeTurnId);
-                if (native.some(row => JSON.stringify(compactUploadMessage(JSON.parse(String(row.message)))) === projected)) return true;
-            }
-        }
+        const existing = this.row('SELECT id,raw,message,batchId FROM traces WHERE sessionId=? AND sourceId=source_key(?)',
+            session.id,record.sourceId);
         if (!existing) return false;
-        const oldRaw = object(JSON.parse(String(existing.raw)));
-        if (raw.hook_event_name) return true;
-        if (!oldRaw.hook_event_name && message.role === 'user' && raw.id !== oldRaw.id) {
-            record.sourceId += `:message:${String(raw.id)}`;
-            return this.isExpiredSource(session.agentType, session.nativeSessionId, record.sourceId);
-        }
-        const storedMessage = JSON.parse(String(existing.message));
-        if (record.sourceId === existing.sourceId && this.recoverChatTime(Number(existing.id),storedMessage,message)) {
-            this.refreshUnsentBatches(session.id);
-            return true;
-        }
-        const same = JSON.stringify(compactUploadMessage(storedMessage)) === projected;
-        if (!oldRaw.hook_event_name && same) return true;
-        const linked = !!this.row("SELECT 1 FROM sqlite_master WHERE type='table' AND name='batch_traces'");
-        const batches = this.rows(`SELECT * FROM batches WHERE sessionId=? AND (id=? OR conversationId=?)`, session.id, existing.batchId as string ?? null, existing.conversationId as string ?? null);
-        if (linked) for (const batch of this.rows('SELECT b.* FROM batches b JOIN batch_traces bt ON bt.batchId=b.id WHERE bt.traceId=?', Number(existing.id))) {
-            if (!batches.some(row => row.id === batch.id)) batches.push(batch);
-        }
-        if (batches.some(batch => Number(batch.attempts) > 0 || batch.uploaded) || !oldRaw.hook_event_name) {
-            if (same) return true;
-            record.sourceId += ':revision:' + createHash('sha256').update(projected).digest('hex');
-            if (this.isExpiredSource(session.agentType, session.nativeSessionId, record.sourceId)) return true;
-            if (!this.row('SELECT id FROM traces WHERE sessionId=? AND sourceId=source_key(?)', session.id, record.sourceId))
-                this.diagnostic(`WorkBuddy 同一来源出现不同正文，保留新增轨迹且不改写已有快照：${session.id} / ${record.sourceId}`);
-            return false;
-        }
-        this.db.prepare('UPDATE traces SET sourceId=source_key(?),raw=?,message=? WHERE id=?').run(this.sourceKey(record.sourceId), encodeTraceRaw(record.raw, record.message), JSON.stringify(message), Number(existing.id));
-        for (const batch of batches) if (['pending', 'blocked'].includes(String(batch.status))) this.refreshWorkBuddyBatch(batch);
+        const id = Number(existing.id), prior = object(JSON.parse(String(existing.raw)));
+        const stored = JSON.parse(String(existing.message));
+        if (this.recoverChatTime(id,stored,message)) this.refreshUnsentBatches(session.id);
+        const completing = raw.status==='completed' && prior.status!=='completed'
+            || raw.type==='function_call_result' && prior.status==='incomplete' && message.isError===true && !stored.isError;
+        if (!completing && (!raw.workBuddyEnd || prior.workBuddyEnd===raw.workBuddyEnd)) return true;
+        if (existing.batchId || this.row("SELECT 1 FROM sqlite_master WHERE name='batch_traces'") &&
+            this.row('SELECT 1 FROM batch_traces WHERE traceId=?',id)) return true;
+        this.db.prepare('UPDATE traces SET raw=?,message=? WHERE id=?').run(encodeTraceRaw(record.raw,message),JSON.stringify(message),id);
         return true;
     }
     /** Late native records can complete a frozen-but-never-sent whole-turn snapshot. */
@@ -1059,7 +1031,11 @@ AND json_extract(t.raw,'$.status')='completed' AND json_extract(t.message,'$.rol
             turn = this.startTurn(sessionId, nativeKey ?? `completed-transcript:${first.id}`, false);
             this.db.prepare('UPDATE traces SET conversationId=? WHERE sessionId=? AND conversationId IS NULL').run(String(turn.id), sessionId);
         }
-        if (turn.completedAt) return;
+        if (turn.completedAt) {
+            if (session.agentType === 'workbuddy' && this.row("SELECT 1 FROM local_turn_state WHERE conversationId=? AND captureStatus='incomplete'",String(turn.id)))
+                this.updateCaptureState(session,String(turn.id));
+            return;
+        }
         const scope = this.memory.forSession(session);
         const destinations = scope && this.rows('SELECT spaceId,boundAt FROM bindings WHERE objectId=? AND connectionId=? AND spaceId IS NOT NULL',
             session.objectId,scope.connectionId);
@@ -1085,8 +1061,17 @@ AND json_extract(t.raw,'$.status')='completed' AND json_extract(t.message,'$.rol
     updateCaptureState(session: Session, turnId: string) {
         const rows = this.turnTraces(session.id,turnId);
         const messages = rows.map(row=>row.message as Message);
-        const gap = captureGap(messages,!!session.parentNativeSessionId);
-        const hash = createHash('sha256').update(JSON.stringify(messages)).digest('hex');
+        let gap: string | null = captureGap(messages,!!session.parentNativeSessionId);
+        if (session.agentType === 'workbuddy' && rows.length) {
+            const raw = readTrace(rows.at(-1)!).raw;
+            if (['failed','cancelled','interrupted'].includes(String(raw.workBuddyEnd)))
+                this.db.prepare('UPDATE local_turn_state SET outcome=? WHERE conversationId=?').run(String(raw.workBuddyEnd),turnId);
+            if (raw.type) gap ??= workBuddyGap(messages,raw);
+        }
+        const digest = createHash('sha256').update(JSON.stringify(messages));
+        // A late terminal marker can resolve the gap without changing the message body.
+        if (session.agentType === 'workbuddy' && gap) digest.update(gap);
+        const hash = digest.digest('hex');
         this.db.prepare(`UPDATE local_turn_state SET captureStatus=?,gapReason=?,contentHash=?,revision=revision+1
             WHERE conversationId=? AND contentHash IS NOT ?`).run(gap ? 'incomplete' : 'complete',gap,hash,turnId,hash);
     }

@@ -1,6 +1,7 @@
 import { mkdirSync, writeFileSync, mkdtempSync, rmSync, existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
+import { DatabaseSync } from 'node:sqlite';
 import { PluginService as Service } from '../../src/server/service.ts';
 import { Store as Storage } from '../../src/storage/store.ts';
 import { profiles } from '../../src/adapters/registry.ts';
@@ -16,6 +17,22 @@ export function configureAgent(home: string, agentType: string) {
         if (Object.keys(current).length && current.installed !== false) return;
     }
     writeFileSync(join(directory, profile.id + '.json'), JSON.stringify({ installed: true, installedAt: new Date().toISOString() }));
+}
+
+export function codexProject(store: Storage, root: string, sessions: string[], name = 'Project', id = 'fixture') {
+    if (!store.home || store.home === homedir()) throw new Error('Codex fixtures require an isolated home');
+    const dir = join(store.home, '.codex');
+    mkdirSync(dir, { recursive: true });
+    const db = new DatabaseSync(join(dir, '.codex-global-state.sqlite'));
+    try {
+        db.exec('CREATE TABLE IF NOT EXISTS settings(scope TEXT, key TEXT, value TEXT, PRIMARY KEY(scope,key))');
+        const save = db.prepare(`INSERT INTO settings VALUES('global',?,?)
+            ON CONFLICT(scope,key) DO UPDATE SET value=json_patch(settings.value,excluded.value)`);
+        save.run('local-projects', JSON.stringify({ [id]: { name, rootPaths: [root] } }));
+        save.run('thread-project-assignments', JSON.stringify(Object.fromEntries(
+            sessions.map(session => [session, { projectKind: 'local', projectId: id }]))));
+    } finally { db.close(); }
+    return { id, name, root };
 }
 
 /** Bound-business fixtures represent an Agent whose MemOS installation already exists. */
