@@ -583,3 +583,49 @@ def test_entry_renewal_respects_stage_user_limit_and_space_clear(pg_db, space): 
     with pytest.raises(LeaseLostError):
         pg_db.advance_job(None, job, AddStage.DONE)
     assert pg_db.claim_job(stage, LEASE) is None
+
+
+def test_partial_s4_retries_back_off_at_high_rounds_without_moving_deadline(
+    pg_db,  # noqa: F811
+    space,
+    monkeypatch,
+):
+    from memos.project_memory.add_queue.steps import entries
+    from memos.project_memory.add_queue.steps.common import AddResult
+
+    eid = add_job(pg_db, space, AddStage.ORGANIZE_ENTRIES)
+    with pg_db._tx() as cur:
+        cur.execute(
+            """UPDATE project_memory.add_jobs SET organize_result='{"retry":{"round":10000}}',
+               update_time=now()-interval '7180 seconds' WHERE episode_id=%s""",
+            (eid,),
+        )
+    job = pg_db.claim_job(AddStage.ORGANIZE_ENTRIES, LEASE)
+    deadline = job.organize_result.retry_clock["until"]
+    step = EntryStep(pg_db, StepContext(Mock(schema_name=pg_db.schema), None))
+    step.work = Mock(
+        return_value=AddResult(
+            target=AddStage.DONE,
+            data={
+                "changeset": {
+                    "draft_entries": {"d": {"kind": "decision", "entries": ["decision_a"]}}
+                }
+            },
+        )
+    )
+    monkeypatch.setattr(
+        entries,
+        "commit_changeset",
+        Mock(
+            return_value={
+                "topic_ids": [],
+                "entries_failed": [{"entry_ids": ["decision_a"], "reason": "model_call_failed"}],
+            }
+        ),
+    )
+    Worker(pg_db, step, 1, LEASE).run_job(job)
+    (current,) = pg_db.get_task_jobs("t")
+    assert current.stage == AddStage.ORGANIZE_ENTRIES and current.attempt == 0
+    assert current.organize_result.retry["round"] == 10001
+    assert current.organize_result.retry_clock["until"] == deadline
+    assert current.next_retry_time.timestamp() == pytest.approx(deadline, abs=0.001)

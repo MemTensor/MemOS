@@ -1065,9 +1065,12 @@ SET organize_result = (organize_result - 'retry') || %s::jsonb
 WHERE episode_id = %s"""
 
 
-RETRY_ENTRIES = """UPDATE add_jobs
+_ADD_DEADLINE = "to_timestamp((organize_result #>> '{retry_clock,until}')::float8)"
+
+
+RETRY_ENTRIES = f"""UPDATE add_jobs
 SET stage = %s, attempt = 0, error = NULL, lease_token = NULL,
-    lease_until = NULL, next_retry_time = NULL,
+    lease_until = NULL, next_retry_time = least(clock_timestamp() + %s, {_ADD_DEADLINE}),
     organize_result = (organize_result - 'retry' - 'entries_failed')
         || %s::jsonb
 WHERE episode_id = %s AND stage = %s"""
@@ -2283,9 +2286,6 @@ SAVE_EXTRACT_CHECKPOINT = """UPDATE add_jobs SET drafts=%s,
     organize_result=coalesce(organize_result,'{}'::jsonb) || jsonb_build_object('extract',%s::jsonb),
     update_time=clock_timestamp()
     WHERE episode_id=%s AND stage=2 AND lease_token=%s AND lease_until>clock_timestamp()"""
-
-
-_ADD_DEADLINE = "to_timestamp((organize_result #>> '{retry_clock,until}')::float8)"
 
 
 def set_claim_clock(schema: str) -> str:

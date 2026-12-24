@@ -32,6 +32,7 @@ from memos.project_memory.add_index import index_changeset
 from memos.project_memory.add_merge import attach_metadata, prepare_merge
 from memos.project_memory.add_store import json_value
 from memos.project_memory.config import s4_settings
+from memos.project_memory.entry_budget import retry_delay
 from memos.project_memory.entry_checkpoint import online
 from memos.project_memory.entry_hot import acquire, carry_deferred, counts, queues, registration
 from memos.project_memory.entry_progress import _failed_drafts
@@ -58,6 +59,11 @@ SKIP_REPAIR = {"version_conflict", "entry_not_in_topic", "model_call_failed"}
 MAX_ENTRY_RETRIES = s4_settings().max_retries
 
 
+def _conflict_delay() -> timedelta:
+    settings = s4_settings()
+    return timedelta(seconds=random.uniform(settings.wait_min_seconds, settings.wait_max_seconds))
+
+
 class EntryStep(AddStep):
     """Merge the decisions and experiences of the Episode into its topics.
 
@@ -70,14 +76,7 @@ class EntryStep(AddStep):
     def _wait(self) -> AddResult:
         return AddResult(
             target=self.stage,
-            retry=RetryLater(
-                timedelta(
-                    seconds=random.uniform(
-                        s4_settings().wait_min_seconds, s4_settings().wait_max_seconds
-                    )
-                ),
-                reason="VERSION_CONFLICT",
-            ),
+            retry=RetryLater(_conflict_delay(), reason="VERSION_CONFLICT"),
         )
 
     def work(self, job: AddJob) -> AddResult:
@@ -355,10 +354,17 @@ class EntryStep(AddStep):
             "drafts": drafts,
             "at": self.ctx.clock().isoformat(),
         }
+        # Avoid a tight loop on a failing provider after the initial quick retries.
+        # Contended writers need only a short jitter so the FIFO keeps moving.
+        excess = round_ - s4_settings().guaranteed_retries
+        delay = timedelta()
+        if excess > 0:
+            delay = _conflict_delay() if reason == "VERSION_CONFLICT" else retry_delay(excess - 1)
         cur.execute(
             sql.RETRY_ENTRIES,
             (
                 int(target),
+                delay,
                 json_value(
                     {
                         "retry": retry,

@@ -22,7 +22,7 @@ from memos.project_dbs.item import AddStage
 from memos.project_memory.add_commit import StaleSnapshot
 from memos.project_memory.add_store import stage_name
 from memos.project_memory.config import s4_settings
-from memos.project_memory.entry_budget import guarded
+from memos.project_memory.entry_budget import guarded, retry_delay
 from memos.project_memory.entry_hot import queues
 from memos.project_memory.judge import ModelError
 from memos.utils import timed_stage
@@ -42,7 +42,6 @@ logger = get_logger(__name__)
 
 # Model and embedding services: back off by attempts; S4 conflicts: a few random seconds so
 # Episodes that conflicted together do not read and conflict together again.
-MODEL_RETRY_SECONDS = s4_settings().model_retry_seconds
 CONFLICT_RETRY_SECONDS = (s4_settings().wait_min_seconds, s4_settings().wait_max_seconds)
 
 
@@ -207,16 +206,14 @@ class Worker:
             delay = timedelta(seconds=random.uniform(*CONFLICT_RETRY_SECONDS))
             self._retry(job, delay, job.stage != AddStage.ORGANIZE_TOPICS, e)
         except ModelError as e:
-            delay = timedelta(
-                seconds=min(60, MODEL_RETRY_SECONDS * 2 ** min(6, max(0, job.attempt)))
-            )
+            delay = retry_delay(job.attempt)
             self._retry(job, delay, True, e)
         except Exception as e:
             # Only the type in the log: messages may carry user content. add_jobs.error keeps it.
             logger.warning("Project Add job %s failed in stage %s (%s)", job.episode_id,
                            int(job.stage), type(e).__name__)  # fmt: skip
             if job.stage == AddStage.ORGANIZE_ENTRIES or _transient(e):
-                self._retry(job, timedelta(seconds=min(60, MODEL_RETRY_SECONDS)), True, e)
+                self._retry(job, retry_delay(job.attempt), True, e)
             else:
                 self._fail(job, e)
         else:

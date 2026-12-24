@@ -7,6 +7,7 @@ import time
 
 from concurrent.futures import Future
 from contextvars import ContextVar, copy_context
+from datetime import timedelta
 from typing import TYPE_CHECKING, TypeVar
 
 from memos.project_dbs.exceptions import LeaseLostError
@@ -21,6 +22,13 @@ if TYPE_CHECKING:
 MAX_SECONDS = s4_settings().prepare_seconds
 T = TypeVar("T")
 _active: ContextVar[tuple[float, threading.Event] | None] = ContextVar("entry_run", default=None)
+
+
+def retry_delay(attempt: int) -> timedelta:
+    """Cap both exponent and delay, even for old jobs with very high retry counts."""
+    return timedelta(
+        seconds=min(60, s4_settings().model_retry_seconds * 2 ** min(6, max(0, attempt)))
+    )
 
 
 def remaining() -> float | None:

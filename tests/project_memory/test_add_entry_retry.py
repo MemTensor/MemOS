@@ -178,8 +178,9 @@ def test_entry_write_keeps_the_job_in_s4_with_the_failed_drafts(monkeypatch, rea
     sql, params = cur.execute.call_args.args
     assert "stage = %s" in sql and "organize_result - 'retry'" in sql
     assert params[0] == int(AddStage.ORGANIZE_ENTRIES)
-    assert params[2:] == ("episode", int(AddStage.DONE))
-    payload = params[1]
+    assert params[3:] == ("episode", int(AddStage.DONE))
+    assert params[1].total_seconds() == 0
+    payload = params[2]
     # json_value binds the payload as JSONB (psycopg2 Json wraps the plain value).
     data = payload.adapted
     assert data["retry"]["round"] == 1
