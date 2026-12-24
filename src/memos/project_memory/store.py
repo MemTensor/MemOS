@@ -27,6 +27,7 @@ from memos.project_dbs.item import (
     Timeline,
     TopicFilter,
 )
+from memos.project_dbs.pool import db_deadline
 from memos.project_dbs.postgres import PostgresProjectDB
 from memos.project_memory import evidence_reads
 from memos.project_memory.add_layout import entry_item
@@ -66,6 +67,7 @@ class PendingEmbedding:
 
     read_deadline: float
     future: Future[Vector | None]
+    vector_deadline: float
     partial: bool = False
 
 
@@ -76,6 +78,7 @@ _QueryVector = Vector | PendingEmbedding | None
 class Scope:
     tenant: str | None
     spaces: tuple[str, ...] | None
+    empty: bool = False
 
     def params(self) -> dict:
         return {
@@ -175,6 +178,7 @@ class _ParallelReads:
             if isinstance(vector, PendingEmbedding)
             else monotonic() + budget(0.30)
         )
+        self.deferred: set[Future] = set()
         self.snapshot = None
         if isinstance(db, PostgresProjectDB):
             # Importing transactions must start before the exporting transaction ends.
@@ -184,9 +188,9 @@ class _ParallelReads:
     def fulltext(self, read: Callable, timeout_ms: int) -> list | None:
         # Preserve the snapshot for sibling reads and fusion if this statement fails.
         try:
-            with self.db.savepoint(self.cur, budget(timeout_ms)):
+            with db_deadline(self.deadline), self.db.savepoint(self.cur, budget(timeout_ms)):
                 return read(self.cur)
-        except QueryAbortedError:
+        except (QueryAbortedError, TimeoutError):
             return None
 
     def submit(self, read: Callable, timeout_ms: int, *, semantic: bool = False) -> Future:
@@ -196,14 +200,15 @@ class _ParallelReads:
                 if semantic:
                     vector = self.vector
                     if isinstance(vector, PendingEmbedding):
-                        vector = vector.future.result(timeout=max(0, self.deadline - monotonic()))
+                        vector = vector.future.result()  # dispatched only after completion
                     if vector is None:
                         return None
                     args = (vector.values,)
                 if monotonic() >= self.deadline:
                     return None
-                with self.db.transaction(budget(timeout_ms)) as cur:
-                    if monotonic() >= self.deadline:
+                cutoff = min(self.deadline, monotonic() + budget(timeout_ms / 1000))
+                with db_deadline(cutoff), self.db.transaction(budget(timeout_ms)) as cur:
+                    if monotonic() >= cutoff:
                         return None
                     if self.snapshot is not None:
                         cur.execute(sql.IMPORT_SNAPSHOT, (self.snapshot,))
@@ -213,11 +218,47 @@ class _ParallelReads:
                 logger.warning("Project search read unavailable (%s)", type(exc).__name__)
                 return None
 
-        return self.workers.submit(copy_context().run, run)
+        context = copy_context()
+        if not semantic or not isinstance(self.vector, PendingEmbedding):
+            return self.workers.submit(context.run, run)
+
+        # Do not occupy a read worker while waiting for the provider. Register from
+        # the original context so each sibling keeps the request deadline and trace.
+        result = Future()
+        self.deferred.add(result)
+
+        def execute() -> None:
+            if result.set_running_or_notify_cancel():
+                result.set_result(run())
+
+        def dispatch(ready: Future) -> None:
+            if result.cancelled():
+                return
+            if not ready.cancelled() and ready.result() is not None and monotonic() < self.deadline:
+                try:
+                    self.workers.submit(context.run, execute)
+                    return
+                except RuntimeError:  # shutdown while a provider was still running
+                    pass
+            if result.set_running_or_notify_cancel():
+                result.set_result(None)
+
+        self.vector.future.add_done_callback(dispatch)
+        return result
 
     def collect(self, *reads: Future | None) -> list:
         # A slow sibling must not hold the exporting transaction open indefinitely.
         active = [task for task in reads if task is not None]
+        if self.deferred and isinstance(self.vector, PendingEmbedding):
+            # The event loop can be late. The channel independently releases its
+            # transaction at the vector cutoff, even if no callback has run yet.
+            ready, _ = wait(
+                [self.vector.future], timeout=max(0, self.vector.vector_deadline - monotonic())
+            )
+            if not ready:
+                for task in self.deferred:
+                    task.cancel()
+                active = [task for task in active if task not in self.deferred]
         done, pending = wait(active, timeout=max(0, self.deadline - monotonic()))
         for future in pending:
             future.cancel()
@@ -763,16 +804,29 @@ class RetrievalStore:
                     owner.get("member_ids") or owner.get("user_id") or row["sole_submitter"]
                 )
 
-    def validate(self, scope: Scope) -> Scope:
+    def validate_vector(self, vector: Vector) -> None:
+        """Reject invalid provider results once before fanning out to vector indexes."""
+        if (
+            isinstance(self.db, PostgresProjectDB)
+            and len(vector.values) != self.db.config.embedding_dimension
+        ):
+            raise ValueError("Query embedding dimension does not match the index")
+        vector.sql_value()
+
+    def validate(self, scope: Scope, *, check_empty: bool = True) -> Scope:
         if not scope.spaces:
             raise MissingSpaceError
+        empty = False
         try:
-            spaces = self.db.assert_spaces(list(scope.spaces))
+            if check_empty and isinstance(self.db, PostgresProjectDB):
+                projects, empty = self.db.search_spaces(list(scope.spaces))
+            else:
+                spaces = self.db.assert_spaces(list(scope.spaces))
+                projects = {space.project_id for space in spaces}
         except SpaceNotFoundError as exc:
             raise MissingSpaceError from exc
-        projects = {space.project_id for space in spaces}
         project_id = next(iter(projects)) if len(projects) == 1 else None
-        return Scope(project_id, scope.spaces)
+        return Scope(project_id, scope.spaces, empty)
 
     def recall(
         self,
@@ -1163,7 +1217,7 @@ class RetrievalStore:
         }
 
     def list_topics(self, scope: Scope, page: int, size: int, filters: dict) -> dict:
-        scope = self.validate(scope)
+        scope = self.validate(scope, check_empty=False)
         groups = [parse_time_filter(filters)] if filters else None
         (space,) = scope.spaces
         listed = self.db.list_topics(space, groups, page, size, preview_size=5, published_only=True)

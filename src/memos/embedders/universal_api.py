@@ -5,7 +5,7 @@ from openai import BadRequestError
 from openai import OpenAI as OpenAIClient
 
 from memos.configs.embedder import UniversalAPIEmbedderConfig
-from memos.embedders.base import BaseEmbedder, log_embedding_call
+from memos.embedders.base import BaseEmbedder, embedding_remaining, log_embedding_call
 from memos.llms.usage import EMBEDDING, record_usage
 from memos.log import get_logger
 
@@ -98,8 +98,17 @@ class UniversalAPIEmbedder(BaseEmbedder):
         embedding_dims = getattr(self.config, "embedding_dims", None)
         kwargs = self._build_embedding_kwargs(model, texts, embedding_dims)
 
+        if embedding_remaining() is not None:
+            client = client.with_options(max_retries=0)
+
+        def request(params: dict):
+            left = embedding_remaining()
+            return client.embeddings.create(
+                **params, timeout=timeout if left is None else min(timeout, left)
+            )
+
         try:
-            response = client.embeddings.create(**kwargs, timeout=timeout)
+            response = request(kwargs)
         except BadRequestError as error:
             if embedding_dims is None or not self._is_dimensions_unsupported(error):
                 record_usage(EMBEDDING, model, failed=True)
@@ -111,7 +120,7 @@ class UniversalAPIEmbedder(BaseEmbedder):
             )
             fallback_kwargs = self._build_embedding_kwargs(model, texts, None)
             try:
-                response = client.embeddings.create(**fallback_kwargs, timeout=timeout)
+                response = request(fallback_kwargs)
             except Exception:
                 record_usage(EMBEDDING, model, failed=True)
                 raise

@@ -345,3 +345,17 @@ def test_message_attachment_items():
     assert (
         SourceMessage.model_validate({**message.model_dump(), "attachments": []}).attachments == []
     )
+
+
+@pytest.mark.parametrize(
+    ("minimum", "maximum", "expected"), [(None, 20, 4), (None, 2, 2), (1, 20, 1)]
+)
+def test_api_pool_prewarm_respects_explicit_configuration(monkeypatch, minimum, maximum, expected):
+    from memos.api.config import APIConfig
+
+    monkeypatch.setenv("PROJECT_DB_HOST", "pg")
+    monkeypatch.setenv("PROJECT_DB_MAX_CONN", str(maximum))
+    monkeypatch.delenv("PROJECT_DB_MIN_CONN", raising=False)
+    if minimum is not None:
+        monkeypatch.setenv("PROJECT_DB_MIN_CONN", str(minimum))
+    assert APIConfig.get_project_postgres_config()["minconn"] == expected
