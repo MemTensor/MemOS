@@ -145,3 +145,39 @@ def test_confirmed_execution_remains_a_result(result):
     question = "谁批准了新配置？"
     drafts = extract(question, result, question, result)
     assert [d["quote"] for d in drafts] == [result]
+
+
+@pytest.mark.parametrize("result", ["新配置已暂停发布。", "回滚脚本已写好。", "部署已恢复。"])
+@pytest.mark.parametrize("first", [True, False])
+def test_approver_in_neighboring_clause_does_not_erase_other_progress(result, first):
+    question = "谁批准了新配置？"
+    result = result.rstrip("。")
+    answer = ("小李批准的，" + result if first else result + "，小李批准的") + "。"
+    drafts = extract(question, answer, question, result)
+    assert [(d["kind"], d["quote"]) for d in drafts] == [("timeline", result)]
+
+
+@pytest.mark.parametrize("question", ["请问谁批准的", "Can you confirm who approved the release."])
+def test_explicit_lookup_without_question_mark(question):
+    answer = "Pat approved the release."
+    assert not extract(question, answer, question, answer)
+
+
+@pytest.mark.parametrize("question", ["谁定位了该问题？", "谁定制的接口？", "谁定义的字段？"])
+def test_unrelated_questions_do_not_trigger_the_approval_filter(question):
+    from memos.project_memory.extract.soft import approver_lookup
+
+    assert not approver_lookup(question)
+
+
+def test_agreement_before_unpunctuated_followup_is_still_a_decision():
+    rule = "我同意上限40秒"
+    drafts = extract(rule + " 之前谁确认的？", "小李确认的。", rule, "小李确认的。")
+    assert any(d["kind"] == "decision" and d["quote"] == rule for d in drafts)
+
+
+def test_complete_quote_including_a_new_pause_remains_progress():
+    question = "谁批准了新配置？"
+    reply = "小李批准的，新配置已暂停发布。"
+    drafts = extract(question, reply, question, reply)
+    assert [d["kind"] for d in drafts] == ["timeline"]

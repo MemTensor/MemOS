@@ -64,11 +64,13 @@ def _literal(token: str) -> str:
 
 # A pure lookup supplies no authority even if the model paraphrases the
 # question as a statement or quotes only the value, omitting punctuation.
+_REQUEST = re.compile(
+    r"^(?:请问|请告诉我|(?:(?:could|can|would) you |please )(?:tell me|confirm|check) )", re.I
+)
 _APPROVER = re.compile(
-    r"谁(?:来|最终|负责)?(?:确认|批准|拍板|决定|定)|谁是(?:确认人|批准人|决策人)"
+    r"谁(?:来|最终|负责)?(?:确认|批准|拍板|决定|定(?=的|$))|谁是(?:确认人|批准人|决策人)"
     r"|(?:确认人|批准人|决策人)(?:是)?谁"
-    r"|^(?:(?:(?:could|can|would) you |please )(?:tell me|confirm|check) )?"
-    r"who\s+(?:confirmed|approved|decided|signed off)\b",
+    r"|^who\s+(?:confirmed|approved|decided|signed off)\b",
     re.I,
 )
 _LOOKUP = re.compile(r"多少|几秒|多长|[吗么]\s*$|^(?:what|how|is|was)\b", re.I)
@@ -91,11 +93,15 @@ _ATTRIBUTION = re.compile(
 def approver_lookup(text: str) -> bool:
     """Require a question about authorship and no independent statement."""
     text = text.strip()
-    if not text.endswith(("?", "？")) and not re.match(
-        r"please (?:tell me|confirm|check) who ", text, re.I
+    if not text.endswith(("?", "？")) and not _REQUEST.match(text):
+        return False
+    if re.search(
+        r"(?:我|我们)(?:也|已|正式)?(?:同意|确认|采纳|批准)|\b(?:I|we) (?:agree|approve|adopt)\b",
+        text,
+        re.I,
     ):
         return False
-    clauses = re.split(_SENTENCE_END + r"|[,，]", text)
+    clauses = re.split(_SENTENCE_END + r"|[,，]", _REQUEST.sub("", text))
     parts = [c.strip() for c in clauses if c.strip()]
     return any(_APPROVER.search(c) for c in parts) and all(
         _APPROVER.search(c) or _LOOKUP.search(c) for c in parts
@@ -109,9 +115,28 @@ def repeats_approval(text: str, start: int, end: int) -> bool:
     # Only the quoted span can supply that result, never a neighboring clause.
     if _EXECUTION.search(quote):
         return False
-    before = re.split(_SENTENCE_END, text[max(0, start - 80) : start])[-1]
-    after = re.split(_SENTENCE_END, text[end : end + 80], maxsplit=1)[0]
-    return bool(_ATTRIBUTION.search(before + quote + after))
+    # A multi-clause quote can combine the answer with a separate change.
+    # Do not veto that change just because another clause names the approver.
+    if any(
+        re.search(r"已|完成|恢复|暂停|\b(?:was|were|has|have)\b", part, re.I)
+        and not _ATTRIBUTION.search(part)
+        for part in re.split(_SENTENCE_END + r"|[,，]", quote)
+    ):
+        return False
+    boundary = _SENTENCE_END + r"|[,，]"
+    before = re.split(boundary, text[max(0, start - 80) : start])[-1]
+    tail = re.split(boundary, text[end : end + 80], maxsplit=2)
+    clause = before + quote + tail[0]
+    if _ATTRIBUTION.search(clause):
+        return True
+    # Only a restated setting can borrow attribution from a following clause.
+    # An adjacent report of a pause, recovery or delivery stands on its own.
+    return bool(
+        len(tail) > 1
+        and text[end + len(tail[0]) :].startswith(("，", ","))
+        and re.search(r"(?:是|采用|为|设为)|\b(?:is|was|uses)\b", clause, re.I)
+        and _ATTRIBUTION.search(tail[1])
+    )
 
 
 def unresolved_condition(quote: str) -> bool:
