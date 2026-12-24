@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 
 from memos.log import get_logger
 from memos.project_dbs import sql
+from memos.project_dbs.exceptions import LeaseLostError
 from memos.project_dbs.postgres_writer import experience_content
 
 from .add_entry_fields import experience_retired
@@ -21,7 +22,7 @@ from .decision_evidence import decision_text
 from .entry_budget import remaining
 from .entry_checkpoint import digest
 from .index import fuse_rankings
-from .judge import ModelError
+from .judge import ModelError, ModelRequestError, log_model_issue, request_failure_category
 
 
 if TYPE_CHECKING:
@@ -50,11 +51,27 @@ def _vector_literal(vector: list[float], dimension: int) -> str:
     return "[" + ",".join(map(str, values)) + "]"
 
 
-def _vectors(embedder: Callable, texts: list[str], dimension: int) -> list[str]:
-    vectors = embedder(texts)
-    if len(vectors) != len(texts):
-        raise ValueError("Embedding provider returned the wrong batch size")
-    return [_vector_literal(vector, dimension) for vector in vectors]
+class _InvalidEmbeddingError(ValueError):
+    """A provider response failed validation. Keep ValueError for input batch isolation."""
+
+
+def _vectors(embedder: Callable, texts: list[str], dimension: int, *, scope: str) -> list[str]:
+    try:
+        vectors = embedder(texts)
+    except LeaseLostError:
+        raise
+    except Exception as exc:
+        log_model_issue(
+            scope, request_failure_category(exc), action="propagate", error=exc, count=len(texts)
+        )
+        raise
+    try:
+        if len(vectors) != len(texts):
+            raise ValueError("Embedding provider returned the wrong batch size")
+        return [_vector_literal(vector, dimension) for vector in vectors]
+    except (TypeError, ValueError, OverflowError) as exc:
+        log_model_issue(scope, "validation", action="propagate", error=exc, count=len(texts))
+        raise _InvalidEmbeddingError("Invalid embedding batch") from None
 
 
 def _stored_summary(
@@ -80,9 +97,13 @@ def summary_vector(embedder: Callable | None, summary: str | None, dimension: in
     if embedder is None or not summary:
         return None
     try:
-        return _vectors(embedder, [summary], dimension)[0]
-    except Exception as exc:
-        raise ModelError("Project evidence embedding unavailable") from exc
+        return _vectors(embedder, [summary], dimension, scope="embedding.summary")[0]
+    except LeaseLostError:
+        raise
+    except _InvalidEmbeddingError:
+        raise ModelError("Invalid summary embedding") from None
+    except Exception:
+        raise ModelRequestError("Project evidence embedding unavailable") from None
 
 
 def topic_item_content(kind: str, item: dict) -> str:
@@ -200,7 +221,7 @@ def _project(
     for start in range(0, len(pending), PROJECTION_BATCH_SIZE):
         remaining()
         batch = pending[start : start + PROJECTION_BATCH_SIZE]
-        vectors = _vectors(embedder, batch, dimension)
+        vectors = _vectors(embedder, batch, dimension, scope="embedding.projection")
         for text, vector in zip(batch, vectors, strict=True):
             ready[text] = vector
             if cache and text in keys:
@@ -307,6 +328,8 @@ def index_changeset(
         return out
     try:
         vectors = _project(out, embedder, texts, dimension, model_id, cache)
+    except LeaseLostError:
+        raise
     except Exception as exc:
         remaining()  # let cancellation and deadline failures reach the Worker
         logger.warning("Project memory projection embedding unavailable (%s)", type(exc).__name__)

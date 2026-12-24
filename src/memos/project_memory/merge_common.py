@@ -9,7 +9,7 @@ from memos.project_dbs.evidence import source_records, source_user_ids
 from memos.project_dbs.postgres_writer import merge_anchors
 
 from .add_evidence import anchor_keys
-from .judge import NO, ModelError
+from .judge import NO, ModelError, log_model_issue, model_failure_category
 from .types import as_list, time_key
 
 
@@ -21,7 +21,10 @@ def rejected_keys(judge: Callable, scope: str, state: dict, questions: dict) -> 
     """Only an explicit no excludes a merge candidate or blocks a proposal."""
     try:
         answers = judge(scope, state, questions) or {}
-    except ModelError:
+    except ModelError as exc:
+        log_model_issue(
+            scope, model_failure_category(exc), action="fallback", error=exc, count=len(questions)
+        )
         return set()
     return {key for key in questions if getattr(answers.get(key), "value", None) == NO}
 

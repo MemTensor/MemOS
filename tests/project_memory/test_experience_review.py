@@ -172,11 +172,14 @@ def test_a_negative_step_still_rejects_the_draft(change):
         lambda rows: rows[0]["step_checks"][0].update(step=2),
     ],
 )
-def test_invalid_review_is_retryable_and_reuses_window_checkpoint(change):
+def test_invalid_review_is_retryable_and_reuses_window_checkpoint(change, caplog):
+    caplog.set_level("INFO")
     hub = ReviewHub([_draft("a", "检查响应头。", "检查响应头")], change)
     saved = []
     with pytest.raises(ModelError):
         extract_episode(hub, {"id": "ep"}, _messages(), on_window=saved.append)
+    assert f"scope={SCOPE}" in caplog.text and "field=reviews" in caplog.text
+    assert "category=validation" in caplog.text and "检查响应头" not in caplog.text
     hub.change = None
     result = extract_episode(hub, {"id": "ep"}, _messages(), checkpoint=saved[-1])
     assert len(result["drafts"]) == 1

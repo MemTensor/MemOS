@@ -146,6 +146,14 @@ def log_model_issue(
     )
 
 
+def request_failure_category(error: Exception) -> str:
+    timeout = (
+        isinstance(error, TimeoutError | requests.Timeout)
+        or type(error).__name__ == "APITimeoutError"
+    )
+    return "request_timeout" if timeout else "request"
+
+
 def _backend_error(
     scope: str, err: Exception, *, parsing: bool, attempt: int = 1, retry: bool = False
 ) -> ModelError:
@@ -155,11 +163,7 @@ def _backend_error(
         detail = str(err) if isinstance(err, ModelOutputError) else type(err).__name__
         failure = ModelOutputError(f"{scope}: {detail}")
     else:
-        timeout = (
-            isinstance(err, TimeoutError | requests.Timeout)
-            or type(err).__name__ == "APITimeoutError"
-        )
-        category = "request_timeout" if timeout else "request"
+        category = request_failure_category(err)
         failure = ModelRequestError(f"{scope}: {type(err).__name__}")
     log_model_issue(
         scope, category, action="retry" if retry else "propagate", attempt=attempt, error=err

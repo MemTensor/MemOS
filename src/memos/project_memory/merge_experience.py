@@ -22,7 +22,7 @@ from .add_entry_fields import (
 from .config import experience_prefilter_enabled
 from .entry_checkpoint import active, memo
 from .entry_recall import DEFAULT_LIMIT
-from .judge import ModelError, noul
+from .judge import ModelError, log_model_issue, model_failure_category, noul
 from .merge_common import _submitters, citation_keys, cited_anchors, rejected_keys
 from .types import (
     CARD_FIELDS,
@@ -207,23 +207,43 @@ def _validate_batch(replies: object, ids: set[str], *, retry: bool = False) -> l
 
 
 def _merge_batch(
-    hub: ModelHub, card: ExperienceCard, batch: list[ExperienceCard], lang: str, quote: str | None
+    hub: ModelHub,
+    card: ExperienceCard,
+    batch: list[ExperienceCard],
+    lang: str,
+    quote: str | None,
+    index: int = 0,
 ) -> list[dict]:
     ids = {candidate.id for candidate in batch}
-    if active():
+    checkpointed = active()
+
+    def request(attempt: int = 1) -> list[dict]:
+        try:
+            return _validate_batch(
+                experience.merge(hub, card, batch, lang=lang, quote=quote), ids, retry=attempt > 1
+            )
+        except ModelError as exc:
+            log_model_issue(
+                "exp.merge",
+                model_failure_category(exc),
+                action="retry" if attempt == 1 and not checkpointed else "propagate",
+                attempt=attempt,
+                error=exc,
+                index=index,
+                count=len(batch),
+            )
+            raise
+
+    if checkpointed:
         return memo(
             "exp.merge",
             [asdict(card), [asdict(c) for c in batch], lang, quote],
-            lambda: _validate_batch(
-                experience.merge(hub, card, batch, lang=lang, quote=quote), ids
-            ),
+            request,
         )
     try:
-        return _validate_batch(experience.merge(hub, card, batch, lang=lang, quote=quote), ids)
+        return request()
     except ModelError:
-        return _validate_batch(
-            experience.merge(hub, card, batch, lang=lang, quote=quote), ids, retry=True
-        )
+        return request(2)
 
 
 def _merge_replies(
@@ -248,6 +268,7 @@ def _merge_replies(
                 candidates[i : i + _BATCH_SIZE],
                 lang,
                 quote,
+                i // _BATCH_SIZE,
             )
             for i in range(0, len(candidates), _BATCH_SIZE)
         ]
