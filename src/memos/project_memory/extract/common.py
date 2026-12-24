@@ -36,7 +36,7 @@ from memos.project_memory.decision_evidence import (
 )
 from memos.project_memory.types import EXTRACT_CARD_FIELDS, as_list, stable_uuid, time_key
 
-from . import soft
+from . import soft, timeline_values
 from .excerpts import at_boundaries, member_block
 
 
@@ -686,7 +686,10 @@ def _draft(
     joined = "\n".join(witness)
     # Full-space extraction reviews values in context. Keep the
     # independent path and identifier check, including after citation filtering.
-    missing = soft.unsupported_values(content, joined, space_decision=is_decision)
+    if kind == "timeline":
+        missing = timeline_values.unsupported_values(content, joined)
+    else:
+        missing = soft.unsupported_values(content, joined, space_decision=is_decision)
     if is_decision and len(witness) == 1 and soft.unresolved_condition(source_quote):
         return drop("unresolved_decision_condition")
     if is_decision and (value := soft.incomplete_edit(source_quote)):
@@ -705,21 +708,18 @@ def _draft(
     ):
         # An unsupported claim cannot fall back to the question that prompted it.
         return drop("not_a_decision_statement")
-    # A version like V2.0 can contribute a numeric fragment ("0"). Check
-    # the remaining values separately so the label cannot support "0 failures".
+    # Exempt only a verified version label. Its digits cannot support a quantity.
     if (
         missing
         and kind == "timeline"
         and visible_text
         and (version := _CONTEXT_VERSION.search(content))
+        and version[0] in missing
         and _has_context_identifier(
             version[0], content, row, ref, previous, visible_text, _CONTEXT_VERSION
         )
     ):
-        remainder = content[: version.start()] + " " + content[version.end() :]
-        # The remaining label may still contain a project code. Require its
-        # own evidence below without allowing it to excuse missing quantities.
-        missing = soft.unsupported_values(remainder, joined, space_decision=False)
+        missing.remove(version[0])
     # A summary can name the project behind "this project". Never use the
     # background as evidence for quantities, paths, or a member's approval.
     if (
