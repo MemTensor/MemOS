@@ -26,7 +26,7 @@ TIMEOUT = "ADD_STAGE_TIMEOUT"
 
 
 def _budgets(
-    cur: Any, space: str, members: set[str], group: str, now: float, force: bool
+    cur: Any, space: str, members: set[str], group: str, now: float, *, replay: bool
 ) -> list[float]:
     """Every member keeps its own clock even when the owner changes or the batch splits."""
     cur.execute(sql.FORMATION_CLOCKS, (space, sorted(members)))
@@ -37,7 +37,7 @@ def _budgets(
     for row in rows:
         prior = row["clock"] or {}
         current = add_deadline.resume(prior, group, now)
-        if force and not add_deadline.remaining(current, now):
+        if replay and not add_deadline.remaining(current, now):
             # A manual replay can reopen a timed-out operation. Ordinary force
             # scans, claims and lease takeovers never buy a fresh time budget.
             current = add_deadline.resume(
@@ -196,7 +196,8 @@ class FormationRun:
             members = {ep["id"] for a in plan["assignments"] for ep in a["episodes"]} or {
                 self.owner
             }
-            budgets = _budgets(cur, self.space, members, "entries", now, force)
+            replay = force and state.get("terminal") is True and state.get("reason") == TIMEOUT
+            budgets = _budgets(cur, self.space, members, "entries", now, replay=replay)
             self.seconds = min(budgets)
             if not self.seconds:
                 # Time out only the depleted members. Siblings can still publish.
@@ -296,7 +297,12 @@ class FormationPlanning:
                     self.owner,
                     self.failures,
                 )
-            self.seconds = min(_budgets(cur, self.space, self.members, "prepare", now, force))
+            replay = (
+                force and progress.get("terminal") is True and progress.get("reason") == TIMEOUT
+            )
+            self.seconds = min(
+                _budgets(cur, self.space, self.members, "prepare", now, replay=replay)
+            )
             if not self.seconds:
                 if len(self.members) > 1:
                     return "FORMATION_SPLIT"
