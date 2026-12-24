@@ -626,6 +626,15 @@ def _draft(
     text = text_at(row, field) or ""
     source_quote = text[ref["start"] : ref["end"]]
     is_decision = kind == "decision"
+    if (
+        field == "/content"
+        and (is_decision or (kind == "timeline" and row["role"] in _ROLE_AGENT))
+        and soft.approver_lookup(member.get("content") or "")
+    ):
+        if is_decision:
+            return drop("not_a_decision_statement")
+        if soft.repeats_approval(text, ref["start"], ref["end"]):
+            return drop("timeline_repeats_decision")
     contexts = _context_refs(raw.get("context"), previous)
     member_sources = []
     contextual_text = []
