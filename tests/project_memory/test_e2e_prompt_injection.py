@@ -48,9 +48,9 @@ EXPERIENCE_CARD = {
     "failed_attempt": None,
     "why": None,
     "apply_steps": "1. 查看连接数\n2. 调大上限",
-    "validation": "Pool tests passed after tuning the limit.",
-    "signal": "test",
-    "status": "verified",
+    "validation": None,
+    "signal": "none",
+    "status": "candidate",
 }
 
 
@@ -69,13 +69,8 @@ def _reply(scope, inputs, *, with_experience=False, attach_topic=None):
             }
         ]
         if with_experience:
-            result = inputs["episode"][-1]["id"]
             drafts.append(
                 {
-                    "admission_basis": (
-                        f"type:feedback｜feedback_id:{message['id']}｜action_id:{result}｜"
-                        f"success_id:{result}｜reason:Pool tests passed"
-                    ),
                     "kind": "experience",
                     "message_id": message["id"],
                     "quote": message["content"],
@@ -163,7 +158,7 @@ class RecordingHub:
         self.records.append(
             {"scope": scope, "prompt": None, "inputs": state, "questions": questions}
         )
-        keep = {"episode.boundary", "exp.relevant", "exp.gate"}
+        keep = {"episode.boundary", "exp.relevant"}
         return {q: Answer(q, "yes" if scope in keep else "no") for q in questions}
 
 
@@ -255,33 +250,15 @@ def test_e2e_assignment_and_experience_merge_prompt_injection(add_store, project
     )
     acceptance = AddAcceptance(add_store, db=project_db)
     steps = _steps(project_db, add_store, hub)
-    _add(
-        acceptance,
-        "t1",
-        "Pool size is 8 connections. The limit is too low. Tune it and retest.",
-        reply="I tuned the pool limit. Pool tests passed after tuning the limit.",
-        conversation="a",
-    )
+    _add(acceptance, "t1", "Pool size is 8 connections.", conversation="a")
     drain(project_db, steps)
-    _add(
-        acceptance,
-        "t2",
-        "Keep the pool at 8 per worker. The limit is too low. Tune it and retest.",
-        reply="I tuned the pool limit. Pool tests passed after tuning the limit.",
-        conversation="b",
-    )
+    _add(acceptance, "t2", "Keep the pool at 8 per worker.", conversation="b")
     drain(project_db, steps)
     from tests.project_memory.test_add_runtime import _runtime
 
     assert _runtime(add_store, project_db, hub, formation_count=2).form_space("s")["ran"]
     (topic["id"],) = [row["id"] for row in add_store.read_topics("s")]
-    _add(
-        acceptance,
-        "t3",
-        "We raised the limit to 16. The limit is too low. Tune it and retest.",
-        reply="I tuned the pool limit. Pool tests passed after tuning the limit.",
-        conversation="c",
-    )
+    _add(acceptance, "t3", "We raised the limit to 16.", conversation="c")
     drain(project_db, steps)
     _check(
         hub,

@@ -48,7 +48,7 @@ def test_entry_types_are_read_once_and_overridable(monkeypatch):
 # ---------- extraction ----------
 _DECISION_RULE = "Extract lasting project decisions"
 _TIMELINE_RULE = "Record only significant state changes"
-_EXPERIENCE_RULE = "从本窗口的 episode 中抽取有原文依据、可长期复用的 experience 草稿"
+_EXPERIENCE_RULE = "从本窗口的 episode 中抽取值得长期保留的 experience 草稿"
 _RULES = {"decision": _DECISION_RULE, "timeline": _TIMELINE_RULE, "experience": _EXPERIENCE_RULE}
 
 
@@ -112,7 +112,6 @@ def _row(mid, role, content):
 _MESSAGES = [
     _row("ask", "user", "Keep the pool at 8 connections."),
     _row("reply", "assistant", "Set the pool to 8 connections after the timeout tests failed."),
-    _row("run", "tool", "Timeout tests passed."),
 ]
 _DRAFTS = {
     "decision": {
@@ -128,19 +127,11 @@ _DRAFTS = {
         "quote": "Set the pool to 8 connections",
     },
     "experience": {
-        "admission_basis": "type:feedback｜feedback_id:ask｜action_id:reply｜success_id:run｜reason:Timeout tests passed",
         "kind": "experience",
         "content": "Pool size 8 after the timeout tests failed.",
         "message_id": "reply",
         "quote": "after the timeout tests failed",
-        "card": {
-            "task": "pool",
-            "problem": "timeouts",
-            "apply_steps": "use 8",
-            "validation": "Timeout tests passed.",
-            "signal": "test",
-            "status": "verified",
-        },
+        "card": {"task": "pool", "problem": "timeouts", "apply_steps": "use 8"},
     },
 }
 

@@ -304,16 +304,19 @@ import { defaultAdapterIds } from '../../src/adapters/registry.ts';
       t.after(async () => { await service.stop(); rmSync(directory, { recursive: true, force: true }); });
       const base = 'https://mock.invalid';
       service.configure({ baseUrl: base, apiKey: 'old' });
-      service.store.bindProject('Previous', '/previous', 'b', base, 'codex-cli');
+      service.store.bindProject('Previous', '/previous', 'b', base, 'codex-cli', '', false, { id: 'previous', name: 'Previous', root: '/previous' });
       service.configure({ apiKey: 'current' });
-      const current = service.store.bindProject('Current', '/current', 'b', base, 'codex-cli');
-      service.store.bindProject('Current', '/current', 'b', base, 'qwen-code');
-      const secondProject = service.store.bindProject('Second', '/second', 'b', base, 'codex-cli');
-      assert.deepEqual(memoryFilters(service), {
-          agents: ['codex-cli', 'qwen-code'], agent_names: { 'codex-cli': 'Codex CLI', 'qwen-code': 'Qwen Code' },
-          projects: [{ id: current.id, name: 'Current', root: '/current', agent_types: ['codex-cli', 'qwen-code'] },
-              { id: secondProject.id, name: 'Second', root: '/second', agent_types: ['codex-cli'] }],
-      });
+      const chatgpt = service.store.bindProject('Current', '/current', 'b', base, 'codex-cli', '', false, { id: 'current', name: 'Current', root: '/current' });
+      const current = service.store.bindProject('Current', '/current', 'b', base, 'qwen-code');
+      const secondProject = service.store.bindProject('Second', '/second', 'b', base, 'codex-cli', '', false, { id: 'second', name: 'Second', root: '/second' });
+      const filters = memoryFilters(service);
+      assert.deepEqual(filters.agents, ['codex-cli', 'qwen-code']);
+      assert.deepEqual(filters.agent_names, { 'codex-cli': 'ChatGPT', 'qwen-code': 'Qwen Code' });
+      assert.deepEqual(new Map(filters.projects.map(project => [project.id, project])), new Map([
+          [chatgpt.id, { id: chatgpt.id, name: 'Current', root: '/current', agent_types: ['codex-cli'] }],
+          [current.id, { id: current.id, name: 'Current', root: '/current', agent_types: ['qwen-code'] }],
+          [secondProject.id, { id: secondProject.id, name: 'Second', root: '/second', agent_types: ['codex-cli'] }],
+      ]));
 
       const counts: Record<string, number> = { a: 4, b: 12, c: 1 };
       let reads: string[] = [];

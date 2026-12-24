@@ -105,7 +105,7 @@ def test_experience_hits_keep_the_public_summary_and_fields(
     (hit,) = search_data(db, lambda _: VECTOR, query="fullscan")["project_mem"]["experiences"]
     assert method.call_args.args[2] == ("fullscan" if lane == "fulltext" else VECTOR.values)
     assert hit["relativity"] == pytest.approx(relativity)
-    assert hit["content"] == "export｜timeout｜nightly｜paginate"
+    assert hit["content"] == "export｜timeout｜paginate"
     assert hit["task_intent"] == "export"
     assert ProjectExperienceHit.model_validate(hit).model_dump() == hit
 
@@ -131,7 +131,7 @@ def test_experience_details_and_lists_only_show_context_in_the_card(db, experien
         detail = store.get(SCOPE, experience.id)
         (listed,) = store.list_entries(SCOPE, topic.id, "experience", 1, 10)["entry_detail_list"]
     for item in (detail, listed):
-        assert item["content"] == "export｜timeout｜nightly｜paginate"
+        assert item["content"] == "export｜timeout｜paginate"
         assert item["card"]["failed_attempt"] == "fullscan"
     snapshot = entry_snapshot("experience", experience.model_dump() | experience.extra.model_dump())
     assert snapshot.content == detail["content"]
@@ -150,9 +150,9 @@ def test_legacy_experience_snapshot_and_embedding_use_current_card_names():
     }
     snapshot = entry_snapshot("experience", item)
     assert snapshot.task_intent == "test"
-    assert snapshot.content == "test｜build｜CI｜cache"
+    assert snapshot.content == "test｜build｜cache"
     assert snapshot.card["apply_steps"] == "cache"
-    assert topic_item_content("experience", item) == "test｜build｜CI｜cache\nrebuild"
+    assert topic_item_content("experience", item) == "test｜build｜cache\nCI\nrebuild"
 
 
 def test_legacy_experience_in_mixed_topic_is_visible_in_overview_detail_and_search(db, experience):
@@ -200,7 +200,7 @@ def test_legacy_experience_in_mixed_topic_is_visible_in_overview_detail_and_sear
         (preview,) = store.list_topics(SCOPE, 1, 20, {})["topic_detail_list"]
         detail = store.get(SCOPE, older.id)
     assert {item["id"] for item in preview["experiences"]} == {experience.id, older.id}
-    assert detail["content"] == by_id[older.id]["content"] == "test｜build｜CI｜cache"
+    assert detail["content"] == by_id[older.id]["content"] == "test｜build｜cache"
     assert detail["card"]["apply_conditions"] == "CI"
     assert detail["card"]["failed_attempt"] == "rebuild"
     assert "principle" not in detail["card"]
@@ -325,3 +325,56 @@ def test_slow_vector_read_does_not_consume_the_entire_channel_budget(db, episode
         assert [ep["id"] for ep in project["episodes"]] == ["ep"]
     finally:
         release.set()
+
+
+def test_no_read_worker_is_reserved_for_an_unavailable_vector(db, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    monkeypatch.setenv("MEMOS_PROJECT_RETRIEVAL_TIME_SCALE", "1")
+    started = Event()
+    release = Event()
+
+    def embed(_):
+        started.set()
+        release.wait(2)
+        return VECTOR
+
+    async def run():
+        with closing(ProjectRetrieval(RetrievalStore(db), embed)) as service:
+            service.store._workers.shutdown()
+            service.store._workers = ThreadPoolExecutor(2)
+            task = asyncio.create_task(service.search(SCOPE, "sample", None, ["project"], 3))
+            try:
+                assert await asyncio.to_thread(started.wait, 1)
+                await asyncio.sleep(0.04)
+                assert service.store._workers.submit(lambda: True).result(timeout=0.08)
+                assert (await task)["degraded"] == ["vector"]
+            finally:
+                release.set()
+                await task
+        for kind in (*TEXT, "turns"):
+            getattr(db, f"search_{kind}_by_embedding").assert_not_called()
+
+    asyncio.run(run())
+
+
+def test_text_channels_can_finish_while_event_loop_is_blocked(db, monkeypatch):
+    import time
+
+    monkeypatch.setenv("MEMOS_PROJECT_RETRIEVAL_TIME_SCALE", "1")
+    release = Event()
+
+    def embed(_):
+        release.wait(2)
+        return VECTOR
+
+    async def run():
+        with closing(ProjectRetrieval(RetrievalStore(db), embed)) as service:
+            asyncio.get_running_loop().call_later(0.10, time.sleep, 0.26)
+            try:
+                data = await service.search(SCOPE, "sample", None, ["project"], 3)
+                assert data["degraded"] == ["vector"]
+            finally:
+                release.set()
+
+    asyncio.run(run())

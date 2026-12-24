@@ -19,6 +19,8 @@ from memos.api.product_models import (
 )
 from memos.exceptions import ConfigurationError
 from memos.log import get_logger
+from memos.project_dbs.lookup import lookup_budget, lookup_stage
+from memos.project_dbs.pool import remaining_seconds
 from memos.project_memory.index import Vector
 from memos.project_memory.retrieval import PERSONAL_GROUPS, ProjectRetrieval, RetrievalTimeoutError
 from memos.project_memory.store import (
@@ -27,7 +29,7 @@ from memos.project_memory.store import (
     RetrievalStore,
     Scope,
 )
-from memos.project_memory.views import budget, parse_time_filter
+from memos.project_memory.views import budget, lookup_timeout, parse_time_filter
 
 
 logger = get_logger(__name__)
@@ -223,14 +225,21 @@ async def get_project(
         except ValueError as exc:
             raise ProjectReadError(400, "INVALID_FILTER", str(exc)) from exc
     service = _service(request)
-    try:
-        data = await asyncio.wait_for(
-            asyncio.to_thread(service.store.get, Scope(None, None), memory_id, time_filter),
-            budget(0.45),
-        )
-    except Exception as exc:
-        logger.warning("Project lookup failed (%s)", type(exc).__name__)
-        raise HTTPException(500, "Project retrieval unavailable") from exc
+
+    def read() -> dict | None:
+        lookup_stage("checkout")
+        data = service.store.get(Scope(None, None), memory_id, time_filter)
+        lookup_stage("resume")
+        return data
+
+    with lookup_budget(lookup_timeout()) as timing:
+        try:
+            timeout = remaining_seconds()
+            data = await asyncio.wait_for(asyncio.to_thread(read), timeout)
+        except Exception as exc:
+            logger.warning("Project lookup failed (%s) %s", type(exc).__name__, timing.summary())
+            raise HTTPException(500, "Project retrieval unavailable") from exc
+        logger.info("Project lookup completed %s", timing.summary())
     if data is None:
         if raw_filter is not None:
             raise ProjectReadError(404, "MEMORY_NOT_FOUND", "Memory not found")

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, writeFile, rename, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { PluginService } from '../helpers/configured-service.ts';
 import { normalizeHook } from '../../src/adapters/_shared/hooks.ts';
 
@@ -17,8 +18,14 @@ async function fixture(t: any) {
     const dir = await mkdtemp(join(tmpdir(), 'pm-codex-capture-'));
     const sources = join(dir, 'sessions'), project = join(dir, 'project');
     await mkdir(sources); await mkdir(project);
-    const service = new PluginService(join(dir, 'data'), { codexRoots: [sources] });
-    service.store.bindProject('Fixture', project, 'space', service.config.value.baseUrl, 'codex-cli');
+    await mkdir(join(dir, '.codex'));
+    const native = new DatabaseSync(join(dir, '.codex/.codex-global-state.sqlite'));
+    native.exec(`CREATE TABLE settings(scope TEXT,key TEXT,value TEXT);
+        INSERT INTO settings VALUES('global','thread-project-assignments','{"parent":{"projectKind":"local","projectId":"fixture"},"session":{"projectKind":"local","projectId":"fixture"}}');`);
+    native.prepare("INSERT INTO settings VALUES('global','local-projects',?)").run(JSON.stringify({fixture:{name:'Fixture',rootPaths:[project]}}));
+    native.close();
+    const service = new PluginService(join(dir, 'data'), { home: dir, codexRoots: [sources] });
+    service.store.bindProject('Fixture', project, 'space', service.config.value.baseUrl, 'codex-cli', '', false, service.store.codexProjects.project('fixture'));
     service.store.db.exec("UPDATE agent_capture_periods SET startedAt='2025-01-01T00:00:00.000Z'; UPDATE capture_windows SET startedAt='2025-01-01T00:00:00.000Z'");
     t.after(async () => { if (service.store.db.isOpen) service.close(); await rm(dir, { recursive: true, force: true }); });
     return { dir, sources, project, service };
@@ -118,7 +125,7 @@ test('closing while a rollout read is in flight leaves the incomplete batch unco
     await service.stop();
     assert.equal(service.store.db.isOpen, false);
 
-    const reopened = new PluginService(join(dir, 'data'), { codexRoots: [sources] });
+    const reopened = new PluginService(join(dir, 'data'), { home: dir, codexRoots: [sources] });
     try {
         assert.equal(reopened.store.row('SELECT 1 FROM codex_sources WHERE path=?', path), undefined);
         assert.equal(reopened.store.rows('SELECT id FROM traces').length, 0);

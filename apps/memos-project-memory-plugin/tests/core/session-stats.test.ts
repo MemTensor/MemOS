@@ -1,6 +1,6 @@
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { Store } from '../helpers/configured-service.ts';
+import { codexProject, Store } from '../helpers/configured-service.ts';
 import type { Session } from '../../src/storage/store.ts';
 
 type Row = Record<string, unknown>;
@@ -36,7 +36,9 @@ function priorSessions(store: Store): Row[] {
 function fixture(t: TestContext) {
     const store = new Store(':memory:');
     t.after(() => store.close());
-    const project = store.bindProject('Mixed', '/session-stats', 'space', 'http://fixture', 'pi');
+    const pi = store.bindProject('Mixed', '/session-stats', 'space', 'http://fixture', 'pi');
+    const native = codexProject(store, pi.root, ['user']);
+    const project = store.bindProject(native.name, native.root, 'space', 'http://fixture', 'codex-cli', '', false, native);
     const sessions = new Map<string, Session>();
     const add = (nativeSessionId: string, agentType = 'codex-cli', kind = 'user', startedAt: string | null = null) => {
         let session = store.registerSession({ agentType, nativeSessionId, cwd: '/session-stats' });
@@ -117,6 +119,10 @@ test('session list statistics preserve mixed-agent visibility, clocks, round eli
 
 test('session statistics retain projects after unbinding and discard deleted or expired round bodies', t => {
     const { store, project, prior } = fixture(t);
+    const projectOf = (id: string) => store.orderedSessions().find(s => s.nativeSessionId === id)!.projectId;
+    assert.equal(projectOf('user'), project.id);
+    assert.notEqual(projectOf('normal'), project.id);
+    assert.equal(projectOf('empty'), null);
     store.unbind(project.scopeId, 'space');
     assert.deepEqual(store.orderedSessions(), prior());
     assert.equal(store.orderedSessions().find(session => session.nativeSessionId === 'user')!.projectId, project.id);

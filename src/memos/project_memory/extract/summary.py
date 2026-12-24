@@ -44,21 +44,7 @@ or original order, the proposer's role, the original message ID and a short, con
 verbatim quote identifying that proposal. Quote proposals separately even within one message.
 Preserve earlier IDs and quotes unchanged. If the original wording is unavailable, describe
 only the open issue without inventing IDs or quotes. Do not list resolved issues as pending.
-If an action has
-been taken but its outcome is pending, record what was done, under which conditions and what
-remains to be verified.
-For each member correction and each action awaiting verification, keep the original message ID
-and a short, contiguous verbatim quote from that message’s content. Keep the correction and the
-action separate, linked to the same problem. Preserve each ID and quote together across windows
-until the outcome is known.
-Track failures separately for each unresolved subproblem. Group attempts that address the same specific obstacle and seek the same immediate outcome, even if different approaches produce different errors. Never combine independent problems just because they share a task, feature or file.
-Count one failed attempt when the Agent actually tries a solution and a role=tool result shows that the attempt did not meet its goal. Expected errors do not count. Reading code, searching, analyzing the cause, editing a solution and the final successful attempt do not count.
-Count repeated failures of the same solution under unchanged conditions only once, even across windows or with different message IDs. Count another failure only after a material change to the solution or its execution conditions.
-For each counted failure, mark the result as role=tool and keep the original tool message id (message_id), a brief description of the failure, the approach and the relevant conditions. Keep the first result for identical retries. Exclude attempts without an identifiable failure result. Do not substitute a tool_call_id, a call request ID or an Agent’s account of the result.
-Carry forward these records in order. Add only new, distinct failures from this window and report the cumulative count for each subproblem. Do not count a repeated reference or add the previous total to records already counted.
-If all previous items are resolved and nothing new is pending, return "carry": "" to clear them.
-Omit carry when there are no previous or new items. Never repeat the summary or treat carry as a
-conclusion.
+Omit carry when empty. Never repeat the summary or treat carry as a conclusion.
 
 Return only one JSON object without explanations or code fences.
 {"episode_summary": "<entire Episode>", "carry": "<optional context for later windows>"}

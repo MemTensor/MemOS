@@ -17,11 +17,15 @@ test('discover uses the latest complete native project list including renames an
   const project = {name:'New title',root:'/work/original-directory'};
   await save('000009.log',projectSnapshot([{...project,name:'Old title'}, {name:'Archived',root:'/archive'}]), 3n);
   await save('000002.log',projectSnapshot([project]), 6n);
-  assert.deepEqual(await discover(),[project]);
+  assert.deepEqual(await discover(),[{...project,workspaceKey:'1'}]);
   await save('000002.log',projectSnapshot([project],true), 7n);
   await assert.rejects(discover);
-  await save('000002.log',projectSnapshot([]), 8n);
+  await save('000002.log',projectSnapshot([{...project}, {...project, name:'Same folder'}, {name:'New project',root:''}]), 8n);
+  assert.deepEqual((await discover()).map(({name,bindingUnavailable}) => [name,bindingUnavailable]), [
+    ['New title','shared-directory'], ['Same folder','shared-directory'], ['New project','no-directory'],
+  ]);
+  await save('000002.log',projectSnapshot([]), 9n);
   assert.deepEqual(await discover(),[]);
-  await save('000002.log',undefined, 9n);
+  await save('000002.log',undefined, 10n);
   await assert.rejects(discover);
 });

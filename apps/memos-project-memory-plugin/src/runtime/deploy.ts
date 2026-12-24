@@ -16,12 +16,12 @@ async function configureAgents() {
 
   const codex = results.find(result => result.id === 'codex-cli');
   if (codex?.status === 'failed') {
-    process.stderr.write('[failed] codex-cli: See service.log for details.\n');
+    process.stderr.write('[failed] ChatGPT: See service.log for details.\n');
   } else if (codex?.status === 'updated' || codex?.status === 'unchanged') {
     const { status } = await codexAuthorization.check();
     const message = status === 'active' ? 'MemOS integration is active: Hooks are enabled and trusted.'
-      : `${status === 'pending' ? 'approval pending' : 'approval unverified'}: Review and trust MemOS in Codex Desktop Settings → Hooks or Review hooks; use /hooks in the CLI. Then recheck authorization in the Viewer.`;
-    process.stdout.write(`[${codex.status}] codex-cli: ${message}\n`);
+      : `${status === 'pending' ? 'approval pending' : 'approval unverified'}: Review and trust MemOS in ChatGPT under Settings → Hooks or Review hooks. In the codex command line, use /hooks. Then recheck authorization in the Viewer.`;
+    process.stdout.write(`[${codex.status}] ChatGPT: ${message}\n`);
   }
 }
 

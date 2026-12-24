@@ -63,7 +63,7 @@ process.on('SIGTERM',()=>{server.close(()=>{for(const file of ['service.lock','s
     const env = { HOME: home, PATH: bin, MEMOS_PM_DATA_DIR: directory };
     const deploy = fileURLToPath(new URL('../../src/runtime/deploy.ts', import.meta.url));
     const first = await run(process.execPath, [deploy], { env });
-    assert.match(first.stdout, /^\[updated\] codex-cli: approval unverified.*\/hooks.*\n$/);
+    assert.match(first.stdout, /^\[updated\] ChatGPT: approval unverified.*\/hooks.*\n$/);
     assert.equal(first.stderr, '');
     assert.ok(existsSync(join(home, '.memos-project-memory/adapters/deepseek-harness.json')));
     const log = join(directory, 'service.log');

@@ -7,6 +7,182 @@ export function el(tag, text = '', className = '') {
   if (className) element.className = className;
   return element;
 }
+
+const selectMenus = new WeakMap();
+let selectMenuId = 0;
+
+export function setSelectValue(select, value) {
+  select.value = value;
+  selectMenus.get(select)?.refresh();
+}
+
+export function focusSelect(select) {
+  (selectMenus.get(select)?.trigger ?? select).focus();
+}
+
+function renderSelectLabel(target, option) {
+  const name = option?.getAttribute('data-option-name');
+  if (!name) { setText(target, option?.label ?? ''); return; }
+  const label = el('span');
+  label.append(el('span', name, 'dropdown-option-name'), el('small', option.getAttribute('data-option-detail'), 'dropdown-option-detail'));
+  target.replaceChildren(label);
+}
+
+export function enhanceSelect(select) {
+  if (typeof HTMLSelectElement === 'undefined' || !(select instanceof HTMLSelectElement) || selectMenus.has(select)) return;
+  const labels = [...select.labels];
+  const wrapper = el('span', '', 'viewer-select');
+  const trigger = el('button', '', 'dropdown-trigger');
+  const text = el('span', '', 'dropdown-value');
+  const menu = el('div', '', 'dropdown-surface dropdown-menu');
+  menu.id = `viewer-select-options-${++selectMenuId}`;
+  menu.setAttribute('role', 'listbox');
+  menu.setAttribute('popover', 'auto');
+  trigger.type = 'button';
+  trigger.setAttribute('role', 'combobox');
+  trigger.setAttribute('aria-controls', menu.id);
+  trigger.setAttribute('aria-expanded', 'false');
+  trigger.append(text);
+  wrapper.append(trigger, menu);
+  select.before(wrapper);
+  select.hidden = true;
+
+  let entries = [], active = -1, search = '', lastKey = 0;
+  const isOpen = () => menu.matches(':popover-open');
+  const enabled = option => !option.hidden && !option.disabled && !option.closest('optgroup')?.disabled;
+
+  function position() {
+    const bounds = trigger.getBoundingClientRect();
+    if (!bounds.width || bounds.bottom <= 0 || bounds.top >= window.innerHeight) { menu.hidePopover(); return; }
+    const inset = 8, gap = 6;
+    const width = Math.min(Math.max(bounds.width, 160), window.innerWidth - inset * 2);
+    const above = bounds.top - gap - inset, below = window.innerHeight - bounds.bottom - gap - inset;
+    const opensAbove = below < Math.min(menu.scrollHeight, 280) && above > below;
+    menu.style.width = `${width}px`;
+    menu.style.left = `${Math.max(inset, Math.min(bounds.left, window.innerWidth - width - inset))}px`;
+    menu.style.maxHeight = `${Math.max(0, Math.min(280, opensAbove ? above : below))}px`;
+    menu.style.top = `${opensAbove ? bounds.top - gap - menu.offsetHeight : bounds.bottom + gap}px`;
+  }
+
+  function highlight(index) {
+    entries[active]?.node.removeAttribute('data-active');
+    active = index;
+    const entry = entries[active];
+    if (!entry) { trigger.removeAttribute('aria-activedescendant'); return; }
+    entry.node.setAttribute('data-active', '');
+    trigger.setAttribute('aria-activedescendant', entry.node.id);
+    entry.node.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }
+
+  function refresh() {
+    const selected = select.selectedOptions[0];
+    const name = select.getAttribute('aria-label') || labels.flatMap(label => Array.from(label.childNodes)
+      .filter(node => node.nodeType === 3 || node.id === 'project-picker-label').map(node => node.textContent.trim())).filter(Boolean).join(' ') || select.name;
+    trigger.setAttribute('aria-label', name);
+    menu.setAttribute('aria-label', name);
+    trigger.setAttribute('aria-required', String(select.required));
+    const description = select.getAttribute('aria-describedby');
+    if (description) trigger.setAttribute('aria-describedby', description);
+    trigger.disabled = select.matches(':disabled') || !Array.from(select.options).some(enabled);
+    renderSelectLabel(text, selected);
+    trigger.title = selected?.getAttribute('data-option-detail')?.trim().replace(/^·\s*/, '') ?? '';
+    if (select.validity.valid) trigger.removeAttribute('aria-invalid');
+    if (!isOpen()) return;
+    if (trigger.disabled) { menu.hidePopover(); return; }
+    const previous = entries[active]?.option;
+    entries = [...select.options].filter(option => !option.hidden).map(option => {
+      const node = el('div', '', 'dropdown-choice');
+      renderSelectLabel(node, option);
+      node.id = `${menu.id}-${option.index}`;
+      node.setAttribute('role', 'option');
+      node.setAttribute('aria-selected', String(option.selected));
+      if (!enabled(option)) node.setAttribute('aria-disabled', 'true');
+      node.addEventListener('click', () => commit(option));
+      return { option, node };
+    });
+    menu.replaceChildren(...entries.map(entry => entry.node));
+    const available = option => option && enabled(option);
+    const target = available(previous) && entries.some(entry => entry.option === previous) ? previous
+      : available(selected) ? selected : entries.find(entry => available(entry.option))?.option;
+    position();
+    if (isOpen()) highlight(entries.findIndex(entry => entry.option === target));
+  }
+
+  function commit(option) {
+    if (!option || !enabled(option) || trigger.disabled) return;
+    const changed = select.selectedIndex !== option.index;
+    select.selectedIndex = option.index;
+    menu.hidePopover();
+    trigger.focus();
+    refresh();
+    if (changed) {
+      select.dispatchEvent(new Event('input', { bubbles: true }));
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+  }
+
+  function open() {
+    search = '';
+    entries = [];
+    active = -1;
+    menu.showPopover();
+    refresh();
+  }
+
+  trigger.addEventListener('click', () => { if (isOpen()) menu.hidePopover(); else open(); });
+  trigger.addEventListener('keydown', event => {
+    const { key } = event;
+    const wasOpen = isOpen();
+    if (wasOpen && key === 'Tab') { menu.hidePopover(); return; }
+    if (wasOpen && key === 'Escape') {
+      event.preventDefault(); event.stopPropagation(); menu.hidePopover(); return;
+    }
+    if (wasOpen && (key === 'Enter' || key === ' ')) {
+      event.preventDefault(); commit(entries[active]?.option); return;
+    }
+    if (['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(key)) {
+      event.preventDefault();
+      if (!wasOpen) open();
+      const choices = entries.flatMap(({ option }, index) => enabled(option) ? [index] : []);
+      const offset = choices.indexOf(active);
+      if (key === 'Home') highlight(choices[0] ?? -1);
+      else if (key === 'End') highlight(choices.at(-1) ?? -1);
+      else if (wasOpen) highlight(choices[Math.max(0, Math.min(choices.length - 1, offset + (key === 'ArrowDown' ? 1 : -1)))] ?? -1);
+      return;
+    }
+    if (key.length !== 1 || key === ' ' || event.altKey || event.ctrlKey || event.metaKey || event.isComposing) return;
+    event.preventDefault();
+    if (!wasOpen) open();
+    const time = Date.now();
+    search = (time - lastKey < 650 ? search : '') + key.toLocaleLowerCase();
+    lastKey = time;
+    const index = entries.findIndex(({ option }) => enabled(option) && option.label.toLocaleLowerCase().startsWith(search));
+    if (index >= 0) highlight(index);
+  });
+  menu.addEventListener('mousedown', event => event.preventDefault());
+  menu.addEventListener('toggle', () => {
+    const open = isOpen();
+    trigger.setAttribute('aria-expanded', String(open));
+    if (open) {
+      window.addEventListener('resize', position);
+      window.addEventListener('scroll', position, true);
+    } else {
+      trigger.removeAttribute('aria-activedescendant');
+      window.removeEventListener('resize', position);
+      window.removeEventListener('scroll', position, true);
+    }
+  });
+  select.addEventListener('input', refresh);
+  select.addEventListener('change', refresh);
+  select.addEventListener('invalid', event => {
+    event.preventDefault(); trigger.setAttribute('aria-invalid', 'true'); trigger.focus();
+  });
+  select.form?.addEventListener('reset', () => queueMicrotask(refresh));
+  new MutationObserver(refresh).observe(select, { childList: true, subtree: true, characterData: true, attributes: true });
+  selectMenus.set(select, { refresh, trigger });
+  refresh();
+}
+
 export function statusLabel(value) {
   return ({ deferred: t("等待入队"), local_only: t("仅本地保留"), skipped: t("已处理"), blocked: t("上传受阻"), accepted: t("已接收"), 'processing-failed': t("云端处理失败"), prepared: t("已准备上下文"), returned: t("已返回检索结果"), pending: t("等待上传"), expired: t("已过期"), waiting_space: t("等待空间"), creating: t("创建空间中"), uploading: t("上传中"), received: t("已接收"), uploaded: t("已接收"), running: t("云端处理中"), processing: t("云端处理中"), completed: t("已完成"), failed: t("失败"), stopped: t("已停止重试"), installed: t("已安装"), unavailable: t("不可用"), FOUND: t("检索命中"), EMPTY: t("无匹配结果"), UNAVAILABLE: t("记忆暂不可用"), injected: t("已交付上下文"), CONTEXT_MISSING: t("当前轮标识无效") })[value] ?? value ?? '—';
 }
@@ -74,6 +250,10 @@ export function sessionTitle(session) {
   const id = String(session.nativeSessionId || session.id || '');
   return t("未命名会话 · {0}", (id.startsWith('session-') ? id.slice(8) : id).slice(0, 8));
 }
+export function agentDisplayName(id, name) {
+  return id === 'codex-cli' ? 'ChatGPT' : name ?? id;
+}
+
 export function projectBindingTable(projects, agents, openSpaces) {
   const table = el('table', '', 'binding-table'), head = el('thead'), heading = el('tr'), body = el('tbody');
   for (const title of ['Agent', t("项目名称"), t("已绑定 Space")]) { const cell = el('th', title); attr(cell, 'scope', 'col'); heading.append(cell); }
@@ -83,7 +263,7 @@ export function projectBindingTable(projects, agents, openSpaces) {
     const row = el('tr'), agent = el('td'), name = el('td', project.name, 'binding-project-name'), spaces = el('td');
     if (project.root) name.append(el('small', project.root, 'mono binding-project-directory'));
     attr(agent, 'data-label', 'Agent'); attr(name, 'data-label', t("项目名称")); attr(spaces, 'data-label', t("已绑定 Space"));
-    agent.append(el('span', names.get(project.agentType) ?? project.agentType ?? t("待识别"), 'binding-agent'));
+    agent.append(el('span', agentDisplayName(project.agentType, names.get(project.agentType)) ?? t("待识别"), 'binding-agent'));
     const count = project.spaceIds?.length ?? 0;
     const open = el('button', count ? t("{0} 个 Space", count) : t("未绑定 Space"), 'text-button space-list-open');
     open.type = 'button'; attr(open, 'title', t("查看绑定的 Space 名称与 ID")); attr(open, 'data-scope-id', project.id); attr(open, 'aria-label', t("查看 {0} 的 Space 列表", project.name));
@@ -113,11 +293,13 @@ function spaceAction(kind, label, callback) {
 }
 
 export function spaceBindingItem(space, copy, unbind) {
-  const item = el('li', '', 'space-binding-item'), code = el('div', '', 'space-binding-code');
-  code.append(el('code', space.spaceId, 'mono'),
+  const item = el('li', '', 'space-binding-item'), identity = el('div', '', 'space-binding-identity');
+  identity.append(el('strong', space.name || t("未命名 Space"), 'space-binding-name'), el('code', space.spaceId, 'mono'));
+  const actions = el('div', '', 'space-binding-actions');
+  actions.append(
     spaceAction('copy', t("复制 Space ID {0}", space.spaceId), () => copy(space.spaceId)),
     spaceAction('unbind', t("解绑 Space {0}", space.name || space.spaceId), () => unbind(space.spaceId)));
-  item.append(el('strong', space.name || t("未命名 Space"), 'space-binding-name'), code);
+  item.append(identity, actions);
   return item;
 }
 

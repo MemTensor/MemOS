@@ -30,7 +30,7 @@ from uuid import uuid4
 
 from memos.api.project_fields import PROJECT_MAX_SPACES, normalize_str_list
 from memos.project_dbs import sql
-from memos.project_dbs.item import AddStage, Message, add_status
+from memos.project_dbs.item import AddStage, Message
 from memos.project_dbs.postgres import insert_message_rows, lock_add_key
 from memos.utils import timed_stage
 
@@ -40,6 +40,7 @@ from .add_ingestion import AddRequestError as AddRequestError
 from .add_ingestion import normalize_turns, turn_source
 from .add_metrics import task_metrics
 from .add_rows import message_rows, produces_rows
+from .add_status import task_result
 from .add_store import json_value, record_event, stage_name, turn_id
 
 
@@ -54,8 +55,6 @@ if TYPE_CHECKING:
 
 OPEN = int(AddStage.EPISODE_OPEN)
 SEGMENT = int(AddStage.SEGMENT)
-# 整个任务取最急的一个：还在跑优先于失败，两者都优先于完成。
-_STATUS_PRIORITY = ("running", "failed", "completed")
 
 
 @dataclass(frozen=True)
@@ -511,9 +510,8 @@ class AddAcceptance:
         with self.store.transaction(readonly=True) as cursor:
             cursor.execute(sql.SPACE_PROJECT, (jobs[0].space_id,))
             space = cursor.fetchone()
+            status, memory_ids, error = task_result(cursor, jobs)
             metrics = task_metrics(cursor, space and space["project_id"], task_id, user_id)
-        status = min((add_status(job.stage) for job in jobs), key=_STATUS_PRIORITY.index)
-        memory_ids = sorted({topic for job in jobs for topic in job.topic_ids})
         # A message accepted into several Spaces counts once.
         open_messages = {
             (job.conversation_key, seq)
@@ -527,10 +525,8 @@ class AddAcceptance:
             # Timing and attributed model usage; completed_at stays null while an Episode is open.
             "metrics": metrics,
         }
-        if status == "failed":
-            first_error = next((job.error for job in jobs if job.error is not None), None)
-            if first_error is not None:
-                project["error"] = first_error.model_dump(mode="json")
+        if error:
+            project["error"] = error
         return {
             "task_id": task_id,
             "status": status,

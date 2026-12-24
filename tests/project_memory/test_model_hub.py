@@ -57,7 +57,7 @@ def _judge_llm(answers):
 
 @pytest.mark.parametrize(
     "scope",
-    ["episode.assign", "dec.select", "dec.gate", "episode.gate.timeline", "unknown"],
+    ["episode.assign", "dec.select", "dec.gate", "exp.gate", "episode.gate.timeline", "unknown"],
 )
 def test_no_implicit_llm_judgment_for_unavailable_or_retired_scopes(scope):
     llm = _judge_llm(["a"])
@@ -345,7 +345,7 @@ def test_topic_jev_http_is_one_strict_batch(monkeypatch, answers, valid):
     assert len(llm.calls) == int(not valid)
 
 
-def test_jev_scopes_include_experience_reviews():
+def test_only_optional_jev_scopes_remain():
     from memos.project_memory.config import JEV_GROUPS
     from memos.project_memory.judge import SCOPE_GROUP
 
@@ -356,18 +356,5 @@ def test_jev_scopes_include_experience_reviews():
         "episode.assign",
         "dec.select",
         "exp.relevant",
-        "exp.gate",
-        "episode.quote.semantic.experience",
-        "episode.content.witnessed.experience",
-        "episode.experience.validation",
     }
-    assert set(SCOPE_GROUP.values()) == set(JEV_GROUPS) and len(JEV_GROUPS) == 6
-
-
-@pytest.mark.parametrize("scope", ["episode.experience.validation", "exp.gate"])
-def test_experience_review_uses_llm_when_jev_is_unavailable(scope):
-    llm = _judge_llm(["a"])
-    hub = ModelHub(llm=llm, jev={})
-    answers = hub.judge(scope, {}, {"a": {"type": "noul", "question": "Keep?"}})
-    assert answers["a"].is_yes
-    assert len(llm.calls) == 1
+    assert set(SCOPE_GROUP.values()) == set(JEV_GROUPS) and len(JEV_GROUPS) == 5

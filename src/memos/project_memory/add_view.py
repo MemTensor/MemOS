@@ -79,14 +79,15 @@ class RelationalProjectView:
 
     def clear_space_topics(self, space_id: str) -> list[str]:
         with self.store.transaction() as cursor:
-            cursor.execute(
-                sql.LOCK_SPACE_FOR_CLEAR,
-                (space_id,),
-            )
-            row = cursor.fetchone()
-            if row is None:
+            schema = self.store.schema_name
+            cursor.execute(sql.lock_space(schema, exclusive=True), (space_id,))
+            if cursor.fetchone() is None:
                 raise LookupError("Space 不存在")
-            return self._clear_topics(cursor, space_id, row["cleared_at"])
+            # Match clear_space's lock order. A timestamp in the SELECT ... FOR UPDATE
+            # list can be evaluated before the wait, missing failures during it.
+            cursor.execute(sql.lock_space_jobs(schema), (space_id,))
+            cursor.execute(sql.CURRENT_TIME)
+            return self._clear_topics(cursor, space_id, cursor.fetchone()["current_time"])
 
     def delete_topics_by_id(self, topic_ids: list[str]) -> list[str]:
         """Delete topics by ID in whichever space they are; entries cascade and detached
