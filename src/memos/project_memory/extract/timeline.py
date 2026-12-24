@@ -38,6 +38,11 @@ then identify the deliverable or task and the state it reached. Require evidence
   merge and release are distinct. Never infer one from another.
 - When work is paused, resumed, withdrawn or blocked, retain the affected scope.
   Never expand a partial pause to the whole task.
+- Record an explicitly reported open investigation of a concrete incident as its own
+  status, even when a different issue in the same report was fixed. Preserve "still
+  under investigation" and the affected behavior. Do not infer a cause, a new start
+  time or a fix. Skip routine activity like "still looking" without an identified issue.
+  "Login was fixed. Duplicate invoices are still being investigated" gives two events.
 - Record verification separately only when it changes delivery or acceptance status.
   Preserve the test scope and failures. One successful command cannot prove full delivery.
 
