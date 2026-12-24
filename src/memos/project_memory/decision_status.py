@@ -139,12 +139,8 @@ def judge_batch(
         for row in history:
             if row["status"] == CONFLICT and row["parent_decision_id"] not in live:
                 live.pop(row["id"], None)
-    # Collapse supersession chains so every newly written child points at a final parent.
-    for change in updates.values():
-        target = change.get("target_id")
-        while target in updates and updates[target].get("status") == ARCHIVED:
-            target = updates[target]["target_id"]
-            change["target_id"] = target
+    # Each window has validated the immediate predecessor. Keep it for
+    # evidence, confirmations and objections. Flatten ownership only at INSERT.
     if retained is not None:
         retained.update(parts)
     return updates
@@ -1129,7 +1125,7 @@ def apply_status(
                 c["status"],
                 r["extra"].get("historical_target", c["target_id"])
                 if c["status"] == CONFLICT
-                else c["target_id"],
+                else decision_history.owner_of(c, changes),
                 r["content"],
                 r["chat_time"],
                 r["user_ids"],
@@ -1142,12 +1138,12 @@ def apply_status(
             continue
         # Only old versions follow the new owner. Unresolved objections stay
         # attached to the disputed row, including across later replacements.
+        owner = decision_history.owner_of(c, changes)
         cur.execute(
             sql.REPARENT_DECISION_HISTORY,
-            (c["target_id"], space, key),
+            (owner, space, key),
         )
         metadata = _metadata(c, links.get(key))
-        owner = c["target_id"]
         if known[key]["status"] == CONFLICT:
             metadata["objection_to"] = known[key]["parent_decision_id"]
             if changes.get(owner, {}).get("status") == CONFLICT:

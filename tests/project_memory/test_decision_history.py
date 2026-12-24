@@ -140,3 +140,48 @@ def test_replacing_a_rule_does_not_by_itself_settle_a_dispute(relation):
     )
     assert changes["d2"]["status"] == 0 and changes["d0"]["target_id"] == "d2"
     assert ("d1" in changes) == (relation == "resolve")
+
+
+@pytest.mark.parametrize("kind", ["join", "conflict", "overwrite"])
+def test_earlier_window_keeps_its_logical_target_when_a_later_window_replaces_it(
+    setup, monkeypatch, kind
+):
+    from unittest.mock import Mock
+
+    from memos.project_memory import entry_checkpoint
+    from memos.project_memory.decision_status import apply_status, plan_status
+
+    store, _, _, _, space, _ = setup
+    write(store, space, "A", 1, active)
+    episodes = [
+        stage(store, space, text, i, text)["staging_episode"] for i, text in enumerate("XD", 2)
+    ]
+    monkeypatch.setattr(entry_checkpoint, "windows", lambda rows: [[r] for r in rows])
+
+    def answer(scope, prompt, inputs):
+        parent = next(row for row in inputs["existing_decisions"] if row["status"] == 0)
+        (new,) = inputs["new_decisions"]
+        if new["content"] == "X" and kind != "overwrite":
+            return {"actions": [change(new["id"], kind, parent["id"])]}
+        return {"actions": replace([parent], new["id"])}
+
+    hub = Mock()
+    hub.write.side_effect = answer
+    with entry_checkpoint.checkpoints({}, lambda _: None):
+        batch = plan_status(store, hub, space, [{"topicless": True, "episodes": episodes}])
+    with store.transaction() as cur:
+        apply_status(cur, space, batch, {}, {ep["id"]: ep for ep in episodes})
+        cur.execute(
+            "SELECT id,content,status,parent_decision_id,extra FROM project_entries WHERE space_id=%s",
+            (space,),
+        )
+        items = {r["content"]: r for r in cur.fetchall()}
+    assert items["D"]["status"] == 0 and items["A"]["parent_decision_id"] == items["D"]["id"]
+    if kind == "join":
+        assert len(items["A"]["extra"]["sources"]) == 2 and len(items) == 2
+    elif kind == "conflict":
+        assert items["X"]["status"] == 2 and items["X"]["parent_decision_id"] == items["A"]["id"]
+    else:
+        assert items["D"]["extra"]["supersedes"] == [items["X"]["id"]]
+        assert items["X"]["extra"]["supersedes"] == [items["A"]["id"]]
+        assert items["X"]["parent_decision_id"] == items["D"]["id"]

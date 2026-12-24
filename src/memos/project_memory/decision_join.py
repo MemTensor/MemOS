@@ -138,7 +138,11 @@ def apply_joins(
             raise StaleSnapshot("dec.status invalid joined draft")
         grouped[target].append(pending.pop(key))
     existing = grouped.keys() - pending.keys()
-    if existing - active or existing.intersection(changes):
+    # A later validated window may archive the very rule confirmed earlier.
+    # Append before the retirement, never transfer the vote to its successor.
+    if existing - active or any(
+        changes[k]["status"] != EntryStatus.ARCHIVED for k in existing.intersection(changes)
+    ):
         raise StaleSnapshot("dec.status join target no longer active")
     parents = {}
     if existing:
@@ -147,7 +151,7 @@ def apply_joins(
     affected = set()
     for target, confirmations in grouped.items():
         if target in pending:
-            if changes[target]["status"] != EntryStatus.ACTIVE:
+            if changes[target]["status"] not in (EntryStatus.ACTIVE, EntryStatus.ARCHIVED):
                 raise StaleSnapshot("dec.status joined an inactive draft")
             root = pending[target]
             combined = _combine(root, confirmations)

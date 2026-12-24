@@ -103,6 +103,21 @@ def _splice(family: dict, root: str, key: str, anchor: str | None) -> None:
     raise StaleSnapshot("dec.status circular predecessor path")
 
 
+def owner_of(change: dict, changes: dict) -> str | None:
+    """Only archived versions follow later swaps. An objection never does."""
+    from .add_merge import StaleSnapshot
+
+    owner = change["target_id"]
+    if change["status"] == EntryStatus.ARCHIVED:
+        seen = set()
+        while owner in changes and changes[owner]["status"] == EntryStatus.ARCHIVED:
+            if owner in seen:
+                raise StaleSnapshot("dec.status circular ownership")
+            seen.add(owner)
+            owner = changes[owner]["target_id"]
+    return owner
+
+
 def link_history(cur: Any, space: str, pending: dict, changes: dict) -> set[str]:
     """Recheck ancestry under the Space gate and write only the changed edges."""
     from .add_merge import StaleSnapshot
@@ -114,7 +129,11 @@ def link_history(cur: Any, space: str, pending: dict, changes: dict) -> set[str]
         if target or (
             change["status"] == EntryStatus.ARCHIVED and change["target_id"] not in pending
         ):
-            additions.setdefault(change["target_id"], []).append(key)
+            root = change["target_id"]
+            if changes.get(root, {}).get("status") == EntryStatus.ARCHIVED:
+                # This amendment precedes another window's change of owner.
+                root = owner_of(changes[root], changes)
+            additions.setdefault(root, []).append(key)
     if not additions:
         return set()
     cur.execute(sql.DECISION_LINEAGES, (space, list(additions), list(additions)))
