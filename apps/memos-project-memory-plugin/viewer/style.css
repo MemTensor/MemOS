@@ -1115,7 +1115,14 @@ html[lang="en"] .binding-table th { white-space:normal; }
 .memory-topic-link:hover { text-decoration:underline; }
 .memory-table-footer,.memory-detail-controls { display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; }
 .memory-table-footer { margin-top:12px; }
-.memory-table-footer .pagination { margin:0; }
+#memory-topic-pages .pagination { margin:0; gap:10px; flex-wrap:wrap; justify-content:flex-end; }
+#memory-topic-pages .pagination button { min-height:34px; padding:5px 11px; font-size:12px; }
+#memory-topic-pages .pagination button:disabled { cursor:default; }
+#memory-topic-pages .pagination span { min-width:72px; text-align:center; font-variant-numeric:tabular-nums; }
+#memory-filters .dropdown-choice .dropdown-option-label { display:grid; gap:2px; }
+#memory-filters .dropdown-choice .dropdown-option-name { font-weight:650; }
+#memory-filters .dropdown-value .dropdown-option-detail:not(:empty) { margin-inline-start:6px; }
+#memory-filters .dropdown-option-detail:empty { display:none; }
 .memory-drawer { width:min(680px,100vw); }
 .memory-drawer .viewer-drawer-header h2 { overflow-wrap:anywhere; }
 .memory-topic-times { margin:7px 0 0; display:grid; gap:3px; font-size:12px; color:#657186; }

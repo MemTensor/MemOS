@@ -23,7 +23,7 @@ export function focusSelect(select) {
 function renderSelectLabel(target, option) {
   const name = option?.getAttribute('data-option-name');
   if (!name) { setText(target, option?.label ?? ''); return; }
-  const label = el('span');
+  const label = el('span', '', 'dropdown-option-label');
   label.append(el('span', name, 'dropdown-option-name'), el('small', option.getAttribute('data-option-detail'), 'dropdown-option-detail'));
   target.replaceChildren(label);
 }

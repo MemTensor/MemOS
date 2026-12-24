@@ -234,10 +234,13 @@ async function memoryPage(kind, params, page) {
 }
 function setFilterOptions(select, allLabel, choices, selected) {
   // Keep an active filter visible until the user clears it, even if its binding was removed.
-  if (selected && !choices.some(([id]) => id === selected)) choices.push([selected, select.selectedOptions?.[0]?.textContent || selected]);
+  if (selected && !choices.some(([id]) => id === selected)) {
+    const previous = select.selectedOptions?.[0], name = previous?.getAttribute('data-option-name');
+    choices.push([selected, name || previous?.textContent || selected, name ? previous.getAttribute('data-option-detail') ?? '' : undefined]);
+  }
   select.replaceChildren();
-  for (const [id, label] of [['', allLabel], ...choices]) {
-    const option = el('option', label);
+  for (const [id, label, detail] of [['', allLabel], ...choices]) {
+    const option = detail === undefined ? el('option', label) : namedOption(id, label, detail, ' · ');
     option.value = id; select.append(option);
   }
   setSelectValue(select, selected);
@@ -247,7 +250,7 @@ function renderMemoryFilters() {
   setFilterOptions($('#memory-agent'), t("全部 Agent"), agents.map(id => [id, agentDisplayName(id, memoryFilters.options.agent_names?.[id] ?? agentName(id))]), memoryFilters.agent);
   const available = projects.filter(project => !memoryFilters.agent || project.agent_types.includes(memoryFilters.agent));
   setFilterOptions($('#memory-project'), t("全部项目"), available.map(project =>
-    [project.id, project.root ? project.name + ' · ' + project.root : project.name]), memoryFilters.project);
+    [project.id, project.name, project.root ?? '']), memoryFilters.project);
 }
 function memoryQuery(now = Date.now()) {
   const { agent, project, time } = memoryFilters, params = {};
@@ -603,8 +606,8 @@ function openProjectSpaces(project, trigger) {
     if (active) { body.replaceChildren(notice); showNotice(errorText(error.message), true); }
   });
 }
-function namedOption(value, name, detail) {
-  const option = el('option', joinText([name, detail], ''));
+function namedOption(value, name, detail, separator = '') {
+  const option = el('option', detail ? joinText([name, detail], separator) : name);
   option.value = value;
   attr(option, 'data-option-name', name);
   attr(option, 'data-option-detail', detail);
