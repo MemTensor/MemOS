@@ -85,6 +85,10 @@ def test_historical_amendment_splices_by_chat_time_below_the_active_root(setup, 
         assert items[b]["parent_decision_id"] == items["A"]["id"]
         assert items[b]["status"] == 1
     assert not items["C"]["extra"].get("supersedes")
+    current = setup[-1].get_entry(items["A"]["id"])
+    edges = {r.id: r.supersedes for r in current.history}
+    edges[current.id] = current.extra.supersedes
+    assert all(edges[items[a]["id"]] == [items[b]["id"]] for a, b in pairwise(expected))
     assert all(row["extra"]["sources"][0]["quote"] == k for k, row in items.items())
 
 

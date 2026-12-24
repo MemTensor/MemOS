@@ -354,6 +354,8 @@ def test_displaced_conflict_stays_with_historical_version(setup, explicit):
     detail = entry_view("decision", entry_item(root), True)
     assert detail["history"][0]["conflicts"][0]["content"] == "pool size 2"
     assert "conflicts" not in detail
+    assert detail["history"][0]["sources"][0]["quote"] == "pool size 1"
+    assert detail["history"][0]["conflicts"][0]["sources"][0]["quote"] == "pool size 2"
     reader = ProjectRetrieval(retrieval)
     try:
         result = asyncio.run(
