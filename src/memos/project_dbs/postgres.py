@@ -455,13 +455,12 @@ class PostgresProjectDB(BaseProjectDB):
             total, rows = self._page(cur, queries, page, size)
             topics = {row[0]: topic_from_row(row) for row in rows}
             if topics and preview_size > 0:
-                topic_ids = list(topics)
                 # The latest modified entries per type, newest first (timeline too).
                 cur.execute(
                     # An entry may belong to several Topics: fan it out once per Topic so the
                     # newest N are picked per Topic, then append it to each Topic of the page.
                     sql.preview_entries(self.schema),
-                    (topic_ids, topic_ids, int(EntryStatus.ACTIVE), preview_size),
+                    (space_id, list(topics), int(EntryStatus.ACTIVE), preview_size),
                 )
                 attach_entries(
                     topics, entries_from_rows(cur, cur.fetchall(), False, schema=self.schema)

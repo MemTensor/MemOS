@@ -601,6 +601,22 @@ def test_list_topics_previews_shared_decision_once_per_topic(pg_db):
     ]
 
 
+def test_list_topics_preview_ignores_stale_cross_space_membership(pg_db):
+    space = pg_db.create_space("p", "s")
+    other = pg_db.create_space("p", "other")
+    local = create(pg_db, space, entries=[decision("local", 10)])
+    remote = create(pg_db, other, entries=[decision("other", 20)])
+    # A newer entry from another space must not take the local preview slot.
+    with pg_db._tx() as cur:
+        cur.execute(
+            "UPDATE project_memory.project_entries SET topic_ids = %s WHERE topic_ids = %s",
+            ([remote, local], [remote]),
+        )
+
+    page = pg_db.list_topics(space.id, preview_size=1)
+    assert [d.content for d in page.items[0].decisions] == ["local"]
+
+
 def test_list_topics_filters_compare_stored_timestamps(db, space):
     a = create(db, space, name="a", updated=600)
     b = create(db, space, name="b", updated=10)
