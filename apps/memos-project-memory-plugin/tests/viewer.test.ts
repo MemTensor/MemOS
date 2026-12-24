@@ -96,7 +96,7 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
       let opened: unknown;
       const scope = { id: 'scope', agentType: 'codex-cli', name: '当前项目', root: '/project', spaceIds: ['space'],
         history: { status: 'ready', pending: 101, canUpload: true, automatic: [{ spaceId: 'space', phase: 'upload' }] } };
-      const table = view.projectBindingTable([scope], [{ agentId: 'codex-cli', name: 'Codex CLI' }], (project: unknown) => { opened = project; }) as Node;
+      const table = view.projectBindingTable([scope], [{ agentId: 'codex-cli', name: 'ChatGPT' }], (project: unknown) => { opened = project; }) as Node;
       const rows = all(table).filter(node => node.tagName === 'tr');
       assert.deepEqual(rows[0]!.children.map(node => node.text), ['Agent', '项目名称', '已绑定 Space']);
       assert.equal(rows[1]!.children.length, 3);
@@ -168,7 +168,7 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
     {id:'topic_2', space_id:'b', space_name:'运营', project_roots:[], topic_name:'上线通知', topic_summary:'上线摘要'},
   ]);
   const entry = (label: string) => page('entry_detail_list', [{id:'entry',content:label,time:'2026-01-01T00:00:00Z'}]);
-  const filterOptions = {agents:['codex','claude'],agent_names:{codex:'Codex CLI'},projects:[
+  const filterOptions = {agents:['codex','claude'],agent_names:{codex:'ChatGPT'},projects:[
     {id:'p1',name:'工程',root:'/dev/one',agent_types:['codex']}, {id:'p2',name:'工程',root:'/dev/two',agent_types:['claude']},
   ]};
   async function harness(handler: (path: string) => unknown, health = {apiVersion:LOCAL_API_VERSION, spaceAccessRevision:0}) {
@@ -241,7 +241,7 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
     const change = (id: string, value: string) => { const field=h.node(id); field.value=value; return field.listeners.change!({target:field}); };
     const params = () => new URL(h.requests.filter(path=>path.includes('topics?')).at(-1)!, 'http://viewer').searchParams;
     await h.start(); await h.click('#memory-topic-pages','下一页');
-    assert.match(h.node('#memory-agent').textContent,/Codex CLI/);
+    assert.match(h.node('#memory-agent').textContent,/ChatGPT/);
     await change('#memory-agent','codex');
     assert.equal(params().get('page'),'1'); assert.equal(params().get('agent'),'codex');
     assert.deepEqual(h.node('#memory-project').children.map(node=>node.value),['','p1']);
@@ -489,7 +489,7 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
     const newer = await render('2026.12.04-3564be9', 'incompatible', false);
     assert.match(newer.text, /不兼容.*Grok Build/);
     const install = newer.querySelector('button')!;
-    assert.match(install.text, /安装 MemOS 接入/);
+    assert.equal(install.text, '接入 MemOS');
     assert.equal(install.disabled, true);
     const before = h.requests.length;
     install.click();
@@ -497,7 +497,7 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
     const stale = await render('grok 2.0.21 [unified]', 'incompatible', true);
     const [update, uninstall] = stale.querySelectorAll('button');
     assert.equal(update!.disabled, true);
-    assert.match(uninstall!.text, /卸载/);
+    assert.equal(uninstall!.text, '停止接入');
     assert.equal(uninstall!.disabled, false);
   });
 
@@ -541,6 +541,7 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
     const agent = { id: 'qwenwork-cn', name: '千问办公', installed: false, detected: true, versions: ['2.3.4'] };
     const loading = h.app.renderAgents(); h.requests.at(-1)!.finish([agent]); await loading;
     const card = h.node('#agent-list').children[0]!;
+    assert.match(card.text, /未接入/);
     const directory = card.querySelector('input');
     assert.ok(directory, 'first installation must accept the host-provided directory before it exists');
     assert.doesNotMatch(card.text, /需手动指定/);
@@ -568,7 +569,8 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
     await new Promise(resolve => setImmediate(resolve));
     h.requests.at(-1)!.finish([{ ...agent, installed: true }]);
     await retry;
-    assert.match(h.node('#agent-list').text, /已适配/);
-    assert.doesNotMatch(h.node('#agent-list').text, /安装 MemOS 接入/);
+    assert.equal(h.node('#agent-notice').text, '已完成 MemOS 接入配置，重启 千问办公 后生效');
+    assert.match(h.node('#agent-list').text, /已接入/);
+    assert.doesNotMatch(h.node('#agent-list').text, /接入 MemOS/);
   });
 }

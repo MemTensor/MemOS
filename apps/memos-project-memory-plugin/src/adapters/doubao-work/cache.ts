@@ -6,6 +6,7 @@ import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { deserialize } from 'node:v8';
 import { object } from '../_shared/transcript.ts';
+import type { Project } from '../projects.ts';
 import type { DoubaoTurn } from './host.ts';
 
 export const doubaoChatCachePath = (home = homedir()) =>
@@ -242,16 +243,15 @@ export async function cachedDoubaoReply(directory: string, turn: DoubaoTurn): Pr
 function projectRows(snapshot: unknown) {
   const record = object(snapshot), data = object(record.data);
   if (record.schema !== 'conversation-list-data-project-v4' || data.hasMore !== false || !Array.isArray(data.projects)) invalid();
-  const projects = new Map<string, {name: string; root: string} | null>();
+  const projects: { id: string; name: string; roots: string[] }[] = [], owners = new Map<string, number>();
   const ids = new Set<string>();
   for (const item of data.projects) {
     const {projectId, name, conversations} = object(item);
     if (typeof projectId !== 'string' || !projectId || ids.has(projectId) || typeof name !== 'string' || !name.trim()) invalid();
     ids.add(projectId);
-    if (conversations === undefined) continue;
-    if (!Array.isArray(conversations)) invalid();
+    if (conversations !== undefined && !Array.isArray(conversations)) invalid();
     const roots = new Set<string>();
-    for (const item of conversations) {
+    for (const item of conversations ?? []) {
       const member = object(item);
       if (object(member.project_reference).project_id !== projectId) continue;
       const extra = typeof member.extra === 'string' ? object(JSON.parse(member.extra)) : object(member.extra);
@@ -260,12 +260,15 @@ function projectRows(snapshot: unknown) {
       if (typeof workspace !== 'string' || !isAbsolute(workspace) || workspace.includes('\0')) continue;
       roots.add(resolve(workspace));
     }
-    for (const root of roots) {
-      // A single root must identify exactly one native project in both directions.
-      projects.set(root, roots.size === 1 && !projects.has(root) ? {name, root} : null);
-    }
+    for (const root of roots) owners.set(root, (owners.get(root) ?? 0) + 1);
+    projects.push({ id: projectId, name: name.trim(), roots: [...roots] });
   }
-  return [...projects.values()].filter(project => project !== null);
+  return projects.map(({ id, name, roots }): Project => {
+    const root = roots.length === 1 ? roots[0]! : '';
+    const bindingUnavailable = !roots.length ? 'no-directory' : roots.length > 1 ? 'multiple-directories'
+      : (owners.get(root) ?? 0) > 1 ? 'shared-directory' : undefined;
+    return { name, root, workspaceKey: id, ...(bindingUnavailable ? { bindingUnavailable } : {}) };
+  });
 }
 
 export async function discoverDoubaoProjects({home}: {home?: string} = {}) {

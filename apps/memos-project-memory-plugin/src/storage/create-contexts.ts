@@ -105,7 +105,7 @@ CREATE TABLE IF NOT EXISTS creation_upload_grants(
         if (known) return known.completedAt ? undefined : { sessionId: String(known.sessionId), conversationId: String(known.conversationId) };
         // A host-verified native answer runs without a turn-start hook. Register it only when project memory is used.
         if (!context.nativeAnswerId) return;
-        const scope = this.store.memory.resolve(context.agentType, context.cwd);
+        const scope = this.store.memory.resolve(context.agentType, context.cwd, true, context.nativeSessionId);
         if (!scope) return;
         const session = this.store.registerSession(context);
         if (session.objectId !== scope.id || session.cwd !== scope.root) return;
