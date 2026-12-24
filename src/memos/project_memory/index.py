@@ -40,6 +40,7 @@ def terms(text: str) -> Iterator[str]:
 
 
 class Statement(BaseModel):
+    id: str | None = None
     content: str
     time: str
     user_ids: list[str]

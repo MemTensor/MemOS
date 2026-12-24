@@ -62,7 +62,7 @@ def entry_snapshot(kind: str, item: dict) -> Entry | None:
                     }
                     for h in item.get("history") or []
                 ],
-                "conflicts": [_statement(c) for c in item.get("conflicts") or []],
+                "conflicts": [_statement(c, "id") for c in item.get("conflicts") or []],
             }
         )
     if kind == "experience":
