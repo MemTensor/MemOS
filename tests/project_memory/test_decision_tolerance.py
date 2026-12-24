@@ -128,3 +128,45 @@ def test_decoding_failure_is_skippable_but_provider_and_programming_failures_are
         hub.write.side_effect = failure("provider or code fault")
         with pytest.raises(failure):
             judge_batch(hub, [], [event("x", 3)])
+
+
+@pytest.mark.parametrize("first_ref", ["R1", "next"])
+def test_retained_references_cannot_shadow_later_drafts_or_other_windows(first_ref):
+    from memos.project_memory.entry_checkpoint import checkpoints
+    from tests.project_memory import test_decision_retained as partial
+
+    old, new, updates, split = partial._case()
+    first = dict(split, retained=[dict(split["retained"][0], ref=first_ref)])
+    quote = dict(split["retained"][0]["change_quotes"][0], id="next")
+    second = {
+        "old_id": "other",
+        "replaced_by": ["next"],
+        "retained": [dict(split["retained"][0], change_quotes=[quote])],
+    }
+    hub = Mock()
+    fillers = [event(f"f{i}", 3) for i in range(11)]
+    hub.write.side_effect = [
+        {
+            "actions": [*partial._actions(updates), *[change(d["id"], "active") for d in fillers]],
+            "partial_replacements": [first],
+            "retained_verified": {"D1": True},
+        },
+        {
+            "actions": [change("other", "archived", "next"), change("next", "active")],
+            "partial_replacements": [second],
+            "retained_verified": {"other": True},
+        },
+    ]
+    saved = {}
+    for _ in range(2):
+        parts = {}
+        with checkpoints(saved, saved.update):
+            changes = judge_batch(
+                hub,
+                [old, dict(old, id="other")],
+                [new, *fillers, dict(new, id="next")],
+                retained=parts,
+            )
+        assert len(parts) == 2 and not changes.keys() & parts.keys()
+        assert {p["old_id"] for p in parts.values()} == {"D1", "other"}
+    assert hub.write.call_count == 2
