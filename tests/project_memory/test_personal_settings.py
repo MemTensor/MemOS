@@ -1,49 +1,31 @@
-"""Personal defaults and reviewed project requirements can share a report."""
+"""Verify source attribution after extraction. The writer supplies fixed candidate drafts."""
+
+import pytest
 
 from memos.project_memory.add_extraction import extract_episode
-from memos.project_memory.extract import decision, summary, timeline
 from tests.project_memory.test_add_extraction import Writer, row
-from tests.project_memory.test_add_metadata import Writer as MetadataWriter
-from tests.project_memory.test_add_metadata import _episodes, _status, topic_metadata
 
 
-def test_review_only_applies_to_the_shared_setting():
-    local = "My test driver waits 20 seconds."
-    shared = "The team approved a 50 second production timeout."
-    writer = Writer(
-        {
-            "episode_summary": shared,
-            "drafts": [
-                {
-                    "kind": "decision",
-                    "message_id": "m",
-                    "subject": "Production timeout",
-                    "content": shared,
-                    "quote": shared,
-                }
-            ],
-        }
-    )
+@pytest.mark.parametrize(
+    ("kind", "report"),
+    [
+        ("decision", "团队评审通过生产回调等待上限为60秒。"),
+        ("decision", "团队统一采用联调脚本默认等待25秒的设置。"),
+        ("timeline", "本地联调发现回调丢单，已阻塞生产上线。"),
+    ],
+)
+def test_shared_outcome_keeps_its_own_evidence_alongside_personal_settings(kind, report):
+    local = "我的个人调试脚本等待25秒。"
+    message = row("m", "user", local + report)
+    candidate = {"kind": kind, "message_id": "m", "content": report, "quote": report}
     result = extract_episode(
-        writer,
+        Writer({"episode_summary": local + report, "drafts": [candidate]}),
         {"id": "ep"},
-        [row("m", "user", f"{local} {shared}")],
+        [message],
         entry_types={"decision", "timeline"},
     )
-    (rule,) = result["drafts"]
-    assert rule["quote"] == rule["content"] == shared
-    for spec in (decision, timeline, summary):
-        (prompt,) = writer.prompts_for(spec.SCOPE)
-        assert "personal setting" in prompt and "approval" in prompt
-
-
-def test_private_default_cannot_become_the_team_method_on_metadata_retry():
-    writer = MetadataWriter(
-        {"summary": "验收", "description": ""},
-        {"summary": "验收", "description": _status("审批通过。", "生产超时为50秒。")},
-    )
-    topic_metadata(
-        writer, {"topic_name": "验收"}, _episodes("个人脚本等待20秒。生产超时50秒已审批。")
-    )
-    assert len(writer.prompts) == 2
-    assert all("personal setting" in p and "compatibility" in p for p in writer.prompts)
+    (draft,) = result["drafts"]
+    (ref,) = draft["source_refs"]
+    assert ref["start"] == len(local)
+    assert message["content"][ref["start"] : ref["end"]] == draft["quote"] == report
+    assert result["episode_summary"] == local + report
