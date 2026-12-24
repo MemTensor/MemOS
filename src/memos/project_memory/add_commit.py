@@ -1059,6 +1059,19 @@ def commit_formation(store: PostgresAddStore, changeset: dict) -> dict:
             if scope["formation_version"] != formation["version"]:
                 raise StaleSnapshot("Default Topic Formation changed during preparation")
             scoped = _staged_episodes(cursor, changeset)
+            if planning_owner := changeset.get("planning_owner"):
+                # Recheck after obtaining all row locks. The transaction may
+                # have waited past the lease or an individual member deadline.
+                cursor.execute(
+                    sql.PLANNING_HELD, (planning_owner, space, changeset["planning_token"])
+                )
+                held = cursor.fetchone()
+                if not held or any(
+                    row["retry_clock"].get("running") != "prepare"
+                    or row["retry_clock"]["until"] <= held["checked_at"].timestamp()
+                    for row in scoped.values()
+                ):
+                    raise StaleSnapshot("Formation planning lost ownership")
         now = scope["commit_clock"]
         for row in scoped.values():
             _fence(scope, row["accept_time"])
