@@ -566,7 +566,12 @@ def test_grep_and_read_source_authorization_pagination_and_unicode(service):
 @pytest.mark.parametrize("embedding", [None, lambda _: Vector(model="fixture", values=[1, 0])])
 def test_lexical_survives_unavailable_or_wrong_dimension_embedding(client, service, embedding):
     service.embed = embedding
-    data = search(client).json()["data"]["project_mem"]
+    with patch.object(service.store.db, "search_episodes_by_embedding") as vector_sql:
+        response = search(client).json()
+    vector_sql.assert_not_called()
+    if embedding is not None:
+        assert response["degraded"] == ["vector"]
+    data = response["data"]["project_mem"]
     assert data["topics"]
     # Message rows are matched lexically even when the query vector cannot be used.
     assert {hit["message_id"] for hit in data["messages"]} == {"u"}
@@ -1271,3 +1276,20 @@ def test_legacy_timeline_ties_keep_id_order_without_source_positions(client, ser
         """)
     timeline = get(client, "topic_db").json()["data"]["timeline"]
     assert [r["id"] for r in timeline if r["id"].startswith("old-")] == ["old-1", "old-2"]
+
+
+def test_empty_project_skips_embedding_but_validates_every_space(client, service):
+    embed = Mock(return_value=VECTOR)
+    service.embed = embed
+    result = search(client, space_ids=["empty", "empty"]).json()["data"]
+    assert not any(result["project_mem"].values())
+    assert "degraded" not in result
+    assert search(client, space_ids=["empty", "missing"]).status_code == 404
+    embed.assert_not_called()
+    assert search(client, space_ids=["empty", "B"]).json()["data"]["project_mem"]["messages"]
+    embed.assert_called_once()
+    with sql(service.store) as cur:
+        cur.execute("""INSERT INTO project_entries(id,topic_ids,space_id,entry_type,content,chat_time,extra)
+          VALUES ('solo','{}','empty','decision','release now',now(),'{}')""")
+    assert search(client, space_ids=["empty"]).json()["data"]["project_mem"]["decisions"]
+    assert embed.call_count == 2

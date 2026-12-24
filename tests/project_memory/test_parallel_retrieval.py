@@ -325,3 +325,56 @@ def test_slow_vector_read_does_not_consume_the_entire_channel_budget(db, episode
         assert [ep["id"] for ep in project["episodes"]] == ["ep"]
     finally:
         release.set()
+
+
+def test_no_read_worker_is_reserved_for_an_unavailable_vector(db, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    monkeypatch.setenv("MEMOS_PROJECT_RETRIEVAL_TIME_SCALE", "1")
+    started = Event()
+    release = Event()
+
+    def embed(_):
+        started.set()
+        release.wait(2)
+        return VECTOR
+
+    async def run():
+        with closing(ProjectRetrieval(RetrievalStore(db), embed)) as service:
+            service.store._workers.shutdown()
+            service.store._workers = ThreadPoolExecutor(2)
+            task = asyncio.create_task(service.search(SCOPE, "sample", None, ["project"], 3))
+            try:
+                assert await asyncio.to_thread(started.wait, 1)
+                await asyncio.sleep(0.04)
+                assert service.store._workers.submit(lambda: True).result(timeout=0.08)
+                assert (await task)["degraded"] == ["vector"]
+            finally:
+                release.set()
+                await task
+        for kind in (*TEXT, "turns"):
+            getattr(db, f"search_{kind}_by_embedding").assert_not_called()
+
+    asyncio.run(run())
+
+
+def test_text_channels_can_finish_while_event_loop_is_blocked(db, monkeypatch):
+    import time
+
+    monkeypatch.setenv("MEMOS_PROJECT_RETRIEVAL_TIME_SCALE", "1")
+    release = Event()
+
+    def embed(_):
+        release.wait(2)
+        return VECTOR
+
+    async def run():
+        with closing(ProjectRetrieval(RetrievalStore(db), embed)) as service:
+            asyncio.get_running_loop().call_later(0.10, time.sleep, 0.26)
+            try:
+                data = await service.search(SCOPE, "sample", None, ["project"], 3)
+                assert data["degraded"] == ["vector"]
+            finally:
+                release.set()
+
+    asyncio.run(run())
