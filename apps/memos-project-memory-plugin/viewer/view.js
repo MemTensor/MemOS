@@ -213,6 +213,10 @@ function compareTime(a, b) {
   const left = Date.parse(a), right = Date.parse(b);
   return Number.isFinite(left) && Number.isFinite(right) ? left - right : String(a).localeCompare(String(b));
 }
+export function workingDirectoryName(root) {
+  if (!root) return '';
+  return root.split(root.startsWith('/') ? '/' : /[\\/]/).filter(Boolean).at(-1) || root;
+}
 export function projectSessionGroups(state) {
   const groups = (state.projects ?? []).map(project => ({ ...project, sessions: [] }));
   const byId = new Map(groups.map(group => [group.id, group]));
@@ -229,7 +233,7 @@ export function projectSessionGroups(state) {
     if (!group && !projectId && typeof root === 'string' && /^(\/|[A-Za-z]:[\\/]|\\\\)/.test(root)) {
       group = byDirectory.get(root);
       if (!group) {
-        const name = root.split(root.startsWith('/') ? '/' : /[\\/]/).filter(Boolean).at(-1) || root;
+        const name = workingDirectoryName(root);
         group = { id: `local-directory:${root}`, name, root, sessions: [] };
         byDirectory.set(root, group);
         groups.push(group);
@@ -256,13 +260,14 @@ export function agentDisplayName(id, name) {
 
 export function projectBindingTable(projects, agents, openSpaces) {
   const table = el('table', '', 'binding-table'), head = el('thead'), heading = el('tr'), body = el('tbody');
-  for (const title of ['Agent', t("项目名称"), t("已绑定 Space")]) { const cell = el('th', title); attr(cell, 'scope', 'col'); heading.append(cell); }
+  const directoryLabel = t("工作目录");
+  for (const title of ['Agent', directoryLabel, t("已绑定 Space")]) { const cell = el('th', title); attr(cell, 'scope', 'col'); heading.append(cell); }
   head.append(heading);
   const names = new Map(agents.map(agent => [agent.agentId, agent.name]));
   for (const project of projects) {
     const row = el('tr'), agent = el('td'), name = el('td', project.name, 'binding-project-name'), spaces = el('td');
     if (project.root) name.append(el('small', project.root, 'mono binding-project-directory'));
-    attr(agent, 'data-label', 'Agent'); attr(name, 'data-label', t("项目名称")); attr(spaces, 'data-label', t("已绑定 Space"));
+    attr(agent, 'data-label', 'Agent'); attr(name, 'data-label', directoryLabel); attr(spaces, 'data-label', t("已绑定 Space"));
     agent.append(el('span', agentDisplayName(project.agentType, names.get(project.agentType)) ?? t("待识别"), 'binding-agent'));
     const count = project.spaceIds?.length ?? 0;
     const open = el('button', count ? t("{0} 个 Space", count) : t("未绑定 Space"), 'text-button action-forward space-list-open');

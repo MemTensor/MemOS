@@ -281,9 +281,8 @@ main {
   height:6px;
   border:solid currentColor;
   border-width:1.5px 1.5px 0 0;
-  transform:rotate(45deg);
   flex:none}
-.action-forward::after { margin-inline-end:2px; }
+.action-forward::after { margin-inline-end:2px; transform:rotate(45deg); }
 .action-back::before { margin-inline-start:2px; transform:rotate(-135deg); }
 .text-button.drawer-close {
   align-self:flex-start;
@@ -356,6 +355,18 @@ main {
   color:var(--accent)}
 .metric .metric-help-text {
   margin-top:6px}
+.inline-help-heading { display:flex; align-items:center; gap:5px; }
+.inline-help-heading :is(h2,h3) { margin:0; }
+.inline-help-heading .metric-help-toggle { color:#61728b; }
+.inline-help-heading .metric-help-toggle:hover,.inline-help-heading .metric-help-toggle:focus-visible { color:var(--accent); }
+.inline-help-popover { position:fixed; inset:116px 24px auto auto; width:min(284px,calc(100vw - 48px)); margin:0; padding:12px 15px; }
+.inline-help-popover h4 { margin:0 0 5px; color:#202632; font-size:13px; }
+.inline-help-popover p { margin:0 0 8px; color:#53637b; font-size:12px; }
+.inline-help-popover p:last-child { margin-bottom:0; }
+.inline-help-popover a { font-size:12px; font-weight:600; }
+@supports(position-area:bottom span-right) {
+  .inline-help-popover { inset:auto; margin-top:8px; position-area:bottom span-right; position-try-fallbacks:flip-inline,flip-block; }
+}
 .card {
   background:white;
   border:1px solid var(--line);
@@ -612,8 +623,9 @@ footer {
   overflow:hidden}
 .project-card-heading {
   padding:22px 25px 0}
-.project-card-heading h2 {
+.project-card-heading .inline-help-heading {
   margin-bottom:5px}
+#project-binding-help { width:min(320px,calc(100vw - 48px)); }
 .project-card-heading .hint {
   margin:0}
 .project-form-body {
@@ -667,25 +679,11 @@ footer {
   height:44px}
 #project-space-help {
   margin:8px 0 0}
-.project-relations-title {
-  display:flex;
-  align-items:center;
-  gap:10px}
-.project-relations-title h2 {
-  margin:0}
-.project-binding-count {
-  min-width:22px;
-  border-radius:5px;
-  padding:1px 6px;
-  text-align:center;
-  background:#f0f1f7;
-  color:var(--muted);
-  font-size:11px}
-.binding-relations > .card-heading {
-  margin-bottom:20px}
+.binding-relations > h2 {
+  margin:0 0 20px}
 #binding-filters {
   display:grid;
-  grid-template-columns:minmax(140px,200px) minmax(0,1fr) auto auto;
+  grid-template-columns:minmax(140px,200px) minmax(0,320px);
   gap:10px;
   margin-bottom:16px}
 .binding-relations .binding-table th {
@@ -758,10 +756,7 @@ footer {
   .project-space-entry > button { width:100%; }
   .project-space-tabs { display:flex; }
   .project-space-tab { flex:1; justify-content:center; padding-inline:9px; }
-  .binding-relations > .card-heading { align-items:flex-start; }
-  #binding-filters { grid-template-columns:1fr 1fr; }
-  #binding-filters .viewer-select,#binding-filters input { grid-column:1 / -1; }
-  .binding-relations > .card-heading small { max-width:105px; text-align:right; }
+  #binding-filters { grid-template-columns:minmax(0,1fr); }
 }
 .space-detail-dialog {
   width:520px;
@@ -885,7 +880,7 @@ footer {
 #sessions .trace-project-option small { display:block; font-size:11px; color:#918a9f; overflow-wrap:anywhere; }
 :is(#sessions,#memories) .trace-date-range { display:flex; align-items:end; flex-wrap:wrap; gap:10px; width:100%; padding-top:6px; }
 :is(#sessions,#memories) .trace-date-range label { font-weight:400; }
-#trace-date-error,#memory-date-error { color:#ad5d64; font-size:12px; }
+#trace-date-error { color:#ad5d64; font-size:12px; }
 /* Keep session styles local. Other pages share the scope filter controls. */
 main:has(#sessions:not([hidden])) { padding:24px 30px; }
 main:has(#sessions:not([hidden])) .topbar { margin-bottom:0; }
@@ -1051,17 +1046,6 @@ main:has(#sessions:not([hidden])) .topbar { margin-bottom:0; }
 .viewer-drawer-body { padding:26px 28px; }
 .viewer-drawer .stack-form { margin-top:25px; gap:20px; }
 .viewer-drawer .stack-form button { justify-self:end; }
-.settings-cloud-heading { display:flex; align-items:center; gap:5px; }
-.settings-cloud-heading h3 { margin:0; }
-.settings-cloud-heading .metric-help-toggle { color:#61728b; }
-.settings-cloud-heading .metric-help-toggle:hover,.settings-cloud-heading .metric-help-toggle:focus-visible { color:var(--accent); }
-.settings-key-help { position:fixed; inset:116px 24px auto auto; width:min(284px,calc(100vw - 48px)); margin:0; padding:12px 15px; }
-.settings-key-help h4 { margin:0 0 5px; color:#202632; font-size:13px; }
-.settings-key-help p { margin:0 0 8px; color:#53637b; font-size:12px; }
-.settings-key-help a { font-size:12px; font-weight:600; }
-@supports(position-area:bottom span-right) {
-  .settings-key-help { inset:auto; margin-top:8px; position-area:bottom span-right; position-try-fallbacks:flip-inline,flip-block; }
-}
 .api-key-field > div { display:flex; align-items:center; gap:8px; }
 .api-key-field input { flex:1; min-width:0; }
 .api-key-field button { flex:none; }
@@ -1146,8 +1130,14 @@ html[lang="en"] .binding-table th { white-space:normal; }
 /* Browse Spaces and Topics as cards. Category records open in the Topic drawer. */
 #memories { scroll-margin-top:100vh; }
 #memories .trace-scopebar { margin-bottom:16px; }
-.memory-space-heading { padding-top:8px; }
-.memory-space-heading h2 { margin:5px 0 0; font-size:22px; overflow-wrap:anywhere; }
+main:has(#memories:not([hidden]) #memory-topic-view:not([hidden])) .topbar { margin-bottom:24px; }
+.memory-space-heading { display:flex; flex-direction:column; align-items:flex-start; gap:16px; }
+.memory-space-heading h2 { margin:0; font-size:22px; line-height:1.3; overflow-wrap:anywhere; }
+#memory-back { padding-inline:0; border:0; background:transparent; color:#5e6a7e; }
+#memory-back:hover { color:#37475e; text-decoration:underline; }
+#memory-back:is(:focus,:active) { outline:2px solid #928bff; outline-offset:4px; }
+#memories #memory-filters { padding-block:16px; }
+#memory-topic-search { width:min(320px,100%); min-height:36px; }
 .memory-space-heading h2:focus { outline:none; }
 .memory-card-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(min(270px,100%),1fr)); gap:16px; }
 .memory-card-grid > .empty { grid-column:1 / -1; }

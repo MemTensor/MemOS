@@ -89,7 +89,7 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
     assert.equal(byClass(card, 'trace-user').length, 1);
   });
 
-  test('binding relationships render only Agent, project and Space columns', () => {
+  test('binding relationships render only Agent, working directory and Space columns', () => {
     const previous = (globalThis as any).document;
     (globalThis as any).document = { createElement: (tag: string) => new Node(tag) };
     try {
@@ -98,7 +98,7 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
         history: { status: 'ready', pending: 101, canUpload: true, automatic: [{ spaceId: 'space', phase: 'upload' }] } };
       const table = view.projectBindingTable([scope], [{ agentId: 'codex-cli', name: 'ChatGPT' }], (project: unknown) => { opened = project; }) as Node;
       const rows = all(table).filter(node => node.tagName === 'tr');
-      assert.deepEqual(rows[0]!.children.map(node => node.text), ['Agent', '项目名称', '已绑定 Space']);
+      assert.deepEqual(rows[0]!.children.map(node => node.text), ['Agent', '工作目录', '已绑定 Space']);
       assert.equal(rows[1]!.children.length, 3);
       assert.doesNotMatch(table.text, /历史会话上传|自动补传|上传历史|扫描历史/);
       const buttons = all(table).filter(node => node.tagName === 'button');
@@ -199,12 +199,12 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
           : path === '/api/memories/filters' ? filterOptions : await handler(path);
         return {ok: true, json: async () => data};
       }};
-    runInNewContext(source + '\nglobalThis.start = reload; globalThis.queryAt = memoryQuery; globalThis.review = () => { overviewTab="diagnostics"; return loadReviews(); };', context);
+    runInNewContext(source + '\nglobalThis.start = reload; globalThis.review = () => { overviewTab="diagnostics"; return loadReviews(); };', context);
     const click = (selector: string, label: string) => {
       const target = node(selector).querySelectorAll('button').find(item => item.textContent.includes(label));
       assert.ok(target, label); return target.click();
     };
-    return {start: context.start, review: context.review, queryAt: context.queryAt, node, requests, click, window: context.window, windowListeners};
+    return {start: context.start, review: context.review, node, requests, click, window: context.window, windowListeners};
   }
   test('review actions stay local until the user confirms the exact batch', async () => {
     const h = await harness(path => path === '/api/upload-reviews' ? {queued:2} : {
@@ -250,10 +250,25 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
     assert.equal(h.node('#memory-updated').textContent,'—');
   });
 
-  test('Agent and project filter Space cards, while Topic date filters and pagination stay scoped', async () => {
-    const h = await harness(path => page('topic_detail_list',[{id:'a',topic_name:path}],Number(new URL(path, 'http://viewer').searchParams.get('page')),25));
+  test('Topic title search scans the selected Space, updates on input and paginates the matches', async () => {
+    const records = Array.from({length: 66}, (_, i) => ({
+      id: String(i), topic_name: i >= 52 ? `Release ${i}` : `Topic ${i}`,
+      topic_summary: i === 0 ? 'Release in the summary only' : '',
+    }));
+    const h = await harness(path => {
+      const params = new URL(path, 'http://viewer').searchParams;
+      const current = Number(params.get('page')), size = Number(params.get('size'));
+      return { ...page('topic_detail_list', records.slice((current - 1) * size, current * size), current, records.length),
+        size, pages: Math.ceil(records.length / size) };
+    });
     const change = (id: string, value: string) => { const field=h.node(id); field.value=value; return field.listeners.change!({target:field}); };
-    const params = () => new URL(h.requests.filter(path=>path.includes('topics?')).at(-1)!, 'http://viewer').searchParams;
+    const search = h.node('#memory-topic-search');
+    const type = (value: string, isComposing = false) => {
+      search.value = value;
+      return search.listeners.input!({currentTarget:search, isComposing});
+    };
+    const topicRequests = () => h.requests.filter(path => path.includes('topics?')).map(path => new URL(path, 'http://viewer').searchParams);
+    const cards = () => h.node('#memory-topics');
     await h.start();
     assert.match(h.node('#memory-agent').textContent,/ChatGPT/);
     await change('#memory-agent','codex');
@@ -264,30 +279,50 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
     assert.equal(projectOption.getAttribute('data-option-detail'), '/dev/one');
     await change('#memory-project','p1');
     await h.click('#memory-spaces','研发');
-    assert.equal(params().get('page'),'1'); assert.equal(params().get('agent'),'codex');
-    assert.equal(params().get('project'),'p1'); assert.equal(params().get('space_id'),'space/a');
+    assert.equal(topicRequests().at(-1)!.get('size'), '12');
+    assert.equal(cards().children.length, 12);
     await h.click('#memory-topic-pages','下一页');
-    assert.equal(params().get('page'),'2'); assert.equal(params().get('space_id'),'space/a');
-    await change('#memory-time','week');
-    const today = new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai'}).format(new Date());
-    assert.equal(params().get('to'), today);
-    assert.equal(Date.parse(today)-Date.parse(params().get('from')!), 6*86400000);
-    assert.equal(h.queryAt(Date.parse('2026-12-09T16:01:00Z')).to, '2026-12-10');
-    assert.equal(h.queryAt(Date.parse('2026-12-09T15:59:00Z')).from, '2026-12-03');
-    await change('#memory-time','custom');
-    h.node('#memory-from').value='2026-01-02'; h.node('#memory-to').value='2026-01-01';
-    const before=h.requests.length; await h.node('#memory-date-apply').click();
-    assert.equal(before,h.requests.length);
-    h.node('#memory-to').value='2026-01-11'; await h.node('#memory-date-apply').click();
-    await h.node('#refresh').click(); assert.equal(params().get('from'),'2026-01-02'); assert.equal(params().get('to'),'2026-01-11');
-    assert.equal(params().get('agent'),'codex'); assert.equal(params().get('project'),'p1');
+    assert.equal(topicRequests().at(-1)!.get('page'), '2');
+    assert.match(cards().children[0]!.textContent, /Topic 12/);
+
+    await type('  reLEase  ');
+    assert.equal(h.node('#memory-topic-count').textContent, '共 14 个 Topic');
+    assert.equal(cards().children.length, 12);
+    assert.match(cards().children[0]!.textContent, /Release 52/);
+    const indexRequests = topicRequests().slice(2);
+    assert.deepEqual(indexRequests.map(params => params.get('page')), ['1','2']);
+    for (const params of indexRequests) {
+      assert.equal(params.get('space_id'), 'space/a');
+      assert.equal(params.get('agent'), 'codex');
+      assert.equal(params.get('project'), 'p1');
+    }
+    await h.click('#memory-topic-pages','下一页');
+    assert.equal(cards().children.length, 2);
+    assert.match(cards().children[0]!.textContent, /Release 64/);
+    await type('Release 5');
+    assert.equal(h.node('#memory-topic-count').textContent, '共 8 个 Topic');
+    assert.equal(topicRequests().length, 4);
+    await type('typing', true);
+    assert.equal(h.node('#memory-topic-count').textContent, '共 8 个 Topic');
+    search.value = '不存在';
+    await search.listeners.compositionend!({currentTarget:search});
+    assert.match(cards().textContent, /没有匹配的 Topic/);
+    await type('');
+    assert.equal(topicRequests().at(-1)!.get('page'), '1');
+    assert.match(cards().children[0]!.textContent, /Topic 0/);
+
+    await type('Release 5');
+    await h.node('#refresh').click();
+    assert.deepEqual(topicRequests().slice(-2).map(params => params.get('page')), ['1','2']);
+    assert.equal(h.node('#memory-topic-count').textContent, '共 8 个 Topic');
     await h.node('#memory-back').click();
     assert.equal(h.node('#memory-space-view').hidden, false);
-    assert.equal(h.node('#memory-project').value, 'p1');
     await change('#memory-agent','claude');
     await h.click('#memory-spaces','运营');
-    assert.equal(params().has('project'),false);
-    assert.equal(params().has('from'),false);
+    assert.equal(search.value, '');
+    assert.equal(topicRequests().at(-1)!.get('space_id'), 'b');
+    assert.equal(topicRequests().at(-1)!.has('project'), false);
+    assert.match(cards().children[0]!.textContent, /Topic 0/);
   });
   test('a slow Topic page cannot replace cards from another Space', async () => {
     let finish!: (body: unknown) => void;

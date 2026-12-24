@@ -1,4 +1,4 @@
-import { el, statusLabel, sessionTitle, projectBindingTable, spaceBindingItem, projectSessionGroups, sessionStartedAt, sessionUpdatedAt, traceChatTime, taskTurnInline, traceScopeGroups, traceScopeSessions, cloudOperations, cloudDiagnosticDetail, t, setText, attr, joinText, dateText, errorText, initTranslations, enhanceSelect, setSelectValue, focusSelect, agentDisplayName } from './view.js';
+import { el, statusLabel, sessionTitle, projectBindingTable, workingDirectoryName, spaceBindingItem, projectSessionGroups, sessionStartedAt, sessionUpdatedAt, traceChatTime, taskTurnInline, traceScopeGroups, traceScopeSessions, cloudOperations, cloudDiagnosticDetail, t, setText, attr, joinText, dateText, errorText, initTranslations, enhanceSelect, setSelectValue, focusSelect, agentDisplayName } from './view.js';
 
 const $ = (selector) => document.querySelector(selector);
 initTranslations();
@@ -7,15 +7,16 @@ let config = {}, adapters = [], selectedSession = null, tracePage = 1;
 let reloadRequest = 0;
 const memory = { spaces: null, space: null, topics: null, topic: null, type: 'decision', entries: null, pages: {} };
 const memoryTypes = { decision: t("决策"), experience: t("经验"), timeline: t("时间线") };
-const memoryFilters = { options: {agents: [], projects: []}, agent: '', project: '', time: 'all', from: '', to: '' };
-const shanghaiDay = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai' });
+const memoryFilters = { options: {agents: [], projects: []}, agent: '', project: '', query: '' };
+const memoryTopicPageSize = 12;
+let memoryTopicIndex;
 let memoryListRequest = 0, memoryDetailRequest = 0, memoryTrigger;
 let projectOptions = [], projectLoad = 0;
 let bindingSpaces, bindingSpacesRequest, recoveredSpace;
 let bindingSpacesFailed = false;
 const projectCache = new Map(), projectSelections = new Map(), projectRequests = new Map();
 let projectAgent = '';
-const bindingFilters = { agent: '', path: '' };
+let bindingQuery = '';
 const bindingPageSize = 10;
 let bindingPage = 1;
 let projectSpaceMode = 'create', projectSaving = false, pendingProjectBinding;
@@ -39,9 +40,10 @@ function connectionError(error) {
   $('#connection').className = 'badge error'; notify(errorText(error.message), true);
   if (!serviceError) queueReconnect();
 }
-let accessRevision, accessPid, accessCheckedAt;
+let accessRevision, accessPid;
 function clearSpaceViews(keepTopic = false) {
   memoryListRequest++; projectLoad++;
+  memoryTopicIndex = undefined;
   projectCache.clear(); projectRequests.clear(); projectOptions = [];
   bindingSpaces = bindingSpacesRequest = recoveredSpace = undefined;
   bindingSpacesFailed = false;
@@ -78,7 +80,6 @@ async function acceptSpaceAccess(health) {
   }
   accessRevision = next;
   accessPid = health.pid;
-  accessCheckedAt = health.spaceAccessCheckedAt;
   if (changed) clearSpaceViews(keepTopic);
   return changed;
 }
@@ -192,7 +193,10 @@ async function reload() {
   if (noticePage !== name) clearNotices();
   if (name !== 'sessions') sessionRequest++;
   memoryListRequest++;
-  if (name !== 'memories') memoryDetailRequest++;
+  if (name !== 'memories') {
+    memoryDetailRequest++;
+    memoryTopicIndex = undefined;
+  }
   if (name !== 'memories' && $('#memory-dialog').open) $('#memory-dialog').close();
   document.querySelectorAll('.page').forEach(node => { node.hidden = node.id !== name; });
   document.querySelectorAll('.nav').forEach(node => { node.classList.toggle('active', node.dataset.page === name); attr(node, 'aria-current', node.dataset.page === name ? 'page' : 'false'); });
@@ -228,8 +232,8 @@ async function reload() {
   }
 }
 function topicId(topic) { return topic?.id || topic?.topic_id; }
-async function memoryPage(kind, params, page) {
-  const read = number => api('/api/memories/' + kind + '?' + new URLSearchParams({ ...params, page: number, size: 10 }));
+async function memoryPage(kind, params, page, size = 10) {
+  const read = number => api('/api/memories/' + kind + '?' + new URLSearchParams({ ...params, page: number, size }));
   const result = await read(page);
   // A refresh can remove the last records from a page.
   return page > 1 && page > result.pages ? read(Math.max(1, result.pages)) : result;
@@ -254,20 +258,12 @@ function renderMemoryFilters() {
   setFilterOptions($('#memory-project'), t("全部项目"), available.map(project =>
     [project.id, project.name, project.root ?? '']), memoryFilters.project);
 }
-function memoryQuery(now = Date.now()) {
-  const { agent, project, time } = memoryFilters, params = {};
-  if (agent) params.agent = agent;
-  if (project) params.project = project;
-  if (time === 'custom') return {...params, from: memoryFilters.from, to: memoryFilters.to};
-  if (time !== 'all') {
-    params.to = shanghaiDay.format(now);
-    params.from = time === 'week' ? shanghaiDay.format(now - 6 * 86400000) : params.to;
-  }
-  return params;
-}
-function applyMemoryFilters() {
-  memory.topics = null;
-  return loadMemoryTopics(1);
+function memoryQuery() {
+  const { agent, project } = memoryFilters;
+  return {
+    ...(agent ? { agent } : {}),
+    ...(project ? { project } : {}),
+  };
 }
 function spaceBindingsForFilters() {
   const { agent, project, options } = memoryFilters;
@@ -282,6 +278,7 @@ function visibleMemorySpaces() {
 }
 async function loadMemorySpaces(spaceList) {
   const request = ++memoryListRequest;
+  memoryTopicIndex = undefined;
   const current = () => request === memoryListRequest && pageName() === 'memories';
   clearNotices();
   if (!memory.spaces) renderMemoryBrowser(t("正在读取…"));
@@ -317,10 +314,9 @@ async function loadMemorySpaces(spaceList) {
 function openMemorySpace(space) {
   memory.space = space;
   memory.topics = null;
-  Object.assign(memoryFilters, { time: 'all', from: '', to: '' });
-  setSelectValue($('#memory-time'), 'all');
-  $('#memory-date-range').hidden = true;
-  setText($('#memory-date-error'), '');
+  memoryFilters.query = '';
+  memoryTopicIndex = undefined;
+  $('#memory-topic-search').value = '';
   renderMemoryBrowser(t("正在读取…"));
   window.scrollTo?.({ top: 0 });
   $('#memory-space-title').focus();
@@ -330,11 +326,45 @@ function backToMemorySpaces() {
   const previous = memory.space?.space_id;
   memoryListRequest++;
   memory.space = memory.topics = null;
+  memoryTopicIndex = undefined;
   renderMemoryBrowser();
   window.scrollTo?.({ top: 0 });
   [...$('#memory-spaces').querySelectorAll('button')].find(card => card.dataset.memoryKey === 'space-' + previous)?.focus();
 }
 async function loadMemoryTopics(page = memory.topics?.current ?? 1) {
+function loadMemoryTopicIndex(params) {
+  if (memoryTopicIndex) return memoryTopicIndex;
+  // The Space API paginates Topics but has no title filter. Reuse one read across keystrokes and search pages.
+  const size = 50;
+  const request = (async () => {
+    const topics = [];
+    let total;
+    for (let page = 1; total === undefined || topics.length < total; page++) {
+      const result = await memoryPage('topics', params, page, size);
+      if (request !== memoryTopicIndex) return [];
+      total ??= result.total;
+      if (result.total !== total || result.topic_detail_list.length !== Math.min(size, total - topics.length))
+        throw new Error(t("Topic 列表已变化，请刷新后重试。"));
+      topics.push(...result.topic_detail_list);
+    }
+    return topics;
+  })();
+  memoryTopicIndex = request;
+  void request.catch(() => {
+    if (memoryTopicIndex === request) memoryTopicIndex = undefined;
+  });
+  return request;
+}
+
+async function searchMemoryTopics(params, query, page) {
+  const topics = await loadMemoryTopicIndex(params);
+  const matches = topics.filter(topic => typeof topic.topic_name === 'string' && topic.topic_name.toLowerCase().includes(query));
+  const size = memoryTopicPageSize, total = matches.length, pages = Math.ceil(total / size);
+  const current = Math.min(page, Math.max(1, pages));
+  const start = (current - 1) * size;
+  return { topic_detail_list: matches.slice(start, start + size), total, current, size, pages };
+}
+
   const space = memory.space;
   if (!space) return;
   const request = ++memoryListRequest;
@@ -343,7 +373,9 @@ async function loadMemoryTopics(page = memory.topics?.current ?? 1) {
   if (!memory.topics) renderMemoryTopics(t("正在读取…"));
   attr($('#memory-topics'), 'aria-busy', 'true');
   try {
-    const result = await memoryPage('topics', { ...memoryQuery(), space_id: space.space_id }, page);
+    const params = { ...memoryQuery(), space_id: space.space_id }, query = memoryFilters.query;
+    const result = query ? await searchMemoryTopics(params, query, page)
+      : await memoryPage('topics', params, page, memoryTopicPageSize);
     if (!current()) return;
     memory.topics = result; renderMemoryTopics();
     setText($('#updated-at'), t("更新于 {0}", dateText(new Date(), true)));
@@ -429,7 +461,7 @@ function renderMemorySpaces(placeholder) {
   if (!spaces.length) empty(list, placeholder ?? t(memoryFilters.agent || memoryFilters.project ? "没有符合筛选条件的 Space" : "暂无可查看的 Space"));
 }
 
-function renderMemoryTopics(placeholder = t("暂无云端 Topic")) {
+function renderMemoryTopics(placeholder = t(memoryFilters.query ? "没有匹配的 Topic" : "暂无云端 Topic")) {
   const focusKey = document.activeElement?.dataset?.memoryKey;
   const list = clear('#memory-topics');
   for (const item of memory.topics?.topic_detail_list ?? []) {
@@ -706,7 +738,6 @@ function renderOverview() {
   if (overviewTab === 'diagnostics') return loadDiagnostics(diagnosticPage);
 }
 function renderProjects() {
-  setText($('#space-checked-at'), accessCheckedAt ? t("权限校验于 {0}", dateText(new Date(accessCheckedAt), true)) : '');
   const select = $('#project-form select[name="agentType"]'), selected = select.value;
   select.replaceChildren();
   const placeholder = el('option', t("选择 Agent")); placeholder.value = ''; select.append(placeholder);
@@ -723,11 +754,12 @@ function renderBindings(page = bindingPage) {
   const list = clear('#project-list'), agent = $('#binding-agent');
   const available = (state.bindings ?? []).filter(scope => scope.configured !== false && scope.spaceIds?.length);
   const agents = new Set(available.map(scope => scope.agentType).filter(Boolean));
-  setFilterOptions(agent, t("全部 Agent"), Array.from(agents, id => [id, agentName(id)]), agent.value);
+  const agentType = agent.value;
+  setFilterOptions(agent, t("全部 Agent"), Array.from(agents, id => [id, agentName(id)]), agentType);
   const bindings = available.filter(scope =>
-    (!bindingFilters.agent || scope.agentType === bindingFilters.agent) &&
-    (!bindingFilters.path || scope.root?.toLowerCase().includes(bindingFilters.path)));
-  setText($('#binding-count'), bindings.length);
+    (!agentType || scope.agentType === agentType) &&
+    (!bindingQuery || scope.name?.toLowerCase().includes(bindingQuery) ||
+      workingDirectoryName(scope.root).toLowerCase().includes(bindingQuery)));
   const pages = Math.max(1, Math.ceil(bindings.length / bindingPageSize));
   bindingPage = Math.min(page, pages);
   const start = (bindingPage - 1) * bindingPageSize;
@@ -1458,38 +1490,17 @@ $('#memory-agent').addEventListener('change', () => {
 });
 $('#memory-project').addEventListener('change', () => { memoryFilters.project = $('#memory-project').value; renderMemorySpaces(); });
 $('#memory-back').addEventListener('click', backToMemorySpaces);
-$('#memory-time').addEventListener('change', () => {
-  const value = $('#memory-time').value;
-  $('#memory-date-range').hidden = value !== 'custom';
-  setText($('#memory-date-error'), '');
-  if (value === 'custom') {
-    const dates = memoryQuery(), today = shanghaiDay.format(Date.now());
-    $('#memory-from').max = today; $('#memory-to').max = today;
-    $('#memory-from').value = dates.from ?? ''; $('#memory-to').value = dates.to ?? '';
-    return;
-  }
-  memoryFilters.time = value;
-  return applyMemoryFilters();
-});
-function applyMemoryDates() {
-  const from = $('#memory-from').value, to = $('#memory-to').value;
-  if (!from || !to || from > to || to > shanghaiDay.format(Date.now())) {
-    setText($('#memory-date-error'), t("请选择有效的起止日期")); return;
-  }
-  setText($('#memory-date-error'), '');
-  Object.assign(memoryFilters, {time: 'custom', from, to});
-  return applyMemoryFilters();
+const memoryTopicSearch = $('#memory-topic-search');
+function updateMemoryTopicSearch(event) {
+  if (event.isComposing) return;
+  const query = event.currentTarget.value.trim().toLowerCase();
+  if (query === memoryFilters.query) return;
+  memoryFilters.query = query;
+  memory.topics = null;
+  return loadMemoryTopics(1);
 }
-$('#memory-date-apply').addEventListener('click', applyMemoryDates);
-$('#memory-filters').addEventListener('submit', event => {
-  event.preventDefault(); if ($('#memory-time').value === 'custom') return applyMemoryDates();
-});
-$('#memory-date-cancel').addEventListener('click', () => {
-  setSelectValue($('#memory-time'), memoryFilters.time);
-  $('#memory-date-range').hidden = memoryFilters.time !== 'custom';
-  $('#memory-from').value = memoryFilters.from; $('#memory-to').value = memoryFilters.to;
-  setText($('#memory-date-error'), '');
-});
+memoryTopicSearch.addEventListener('input', updateMemoryTopicSearch);
+memoryTopicSearch.addEventListener('compositionend', updateMemoryTopicSearch);
 const memoryDialog = $('#memory-dialog');
 let memoryBackdropPress = false;
 function onMemoryBackdrop(event) {
@@ -1552,16 +1563,17 @@ $('#refresh').addEventListener('click', (event) => {
   });
 });
 $('#pause-overview').addEventListener('click', (event) => action(event.currentTarget, toggleUpload));
-$('#binding-filters').addEventListener('submit', event => {
-  event.preventDefault();
-  bindingFilters.agent = $('#binding-agent').value;
-  bindingFilters.path = $('#binding-path').value.trim().toLowerCase();
+$('#binding-agent').addEventListener('change', () => renderBindings(1));
+const bindingSearch = $('#binding-directory-name');
+function updateBindingSearch(event) {
+  if (event.isComposing) return;
+  const query = event.currentTarget.value.trim().toLowerCase();
+  if (query === bindingQuery) return;
+  bindingQuery = query;
   renderBindings(1);
-});
-$('#binding-filters').addEventListener('reset', () => {
-  bindingFilters.agent = bindingFilters.path = '';
-  renderBindings(1);
-});
+}
+bindingSearch.addEventListener('input', updateBindingSearch);
+bindingSearch.addEventListener('compositionend', updateBindingSearch);
 $('#project-form select[name="agentType"]').addEventListener('change', () => { const report = pageNotifier(); void loadProjectOptions().catch(error => report(errorText(error.message), true)); });
 $('#project-form select[name="root"]').addEventListener('change', () => {
   const form = $('#project-form');

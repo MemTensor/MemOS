@@ -49,7 +49,16 @@
     </section>
     <section id="projects" class="page" hidden>
       <section class="card project-binding-card" aria-labelledby="project-binding-title">
-        <div class="project-card-heading"><h2 id="project-binding-title">绑定项目与 Space</h2></div>
+        <div class="project-card-heading">
+          <div class="inline-help-heading">
+            <h2 id="project-binding-title">绑定项目与 Space</h2>
+            <button type="button" class="metric-help-toggle" aria-label="Space 绑定说明" popovertarget="project-binding-help">?</button>
+            <div id="project-binding-help" class="dropdown-surface inline-help-popover" popover>
+              <p>Agent 接入并配置云连接后，系统会为尚未绑定的工作目录自动创建并绑定 Space</p>
+              <p>如果希望不同 Agent 的工作目录在同一个 Space 中沉淀记忆、开展协作，可以选择「绑定已有 Space」</p>
+            </div>
+          </div>
+        </div>
         <form id="project-form">
           <div class="project-form-body">
             <div class="project-selection">
@@ -75,13 +84,11 @@
         </form>
       </section>
       <section class="card binding-relations">
-        <div class="card-heading"><div class="project-relations-title"><h2>绑定关系</h2><span id="binding-count" class="project-binding-count" aria-live="polite">0</span><span class="hint" id="space-checked-at"></span></div></div>
-        <form id="binding-filters" aria-label="筛选绑定关系">
+        <h2>绑定关系</h2>
+        <div id="binding-filters" role="search" aria-label="筛选绑定关系">
           <select id="binding-agent" aria-label="选择 Agent"><option value="">全部 Agent</option></select>
-          <input id="binding-path" type="search" aria-label="项目路径关键字" placeholder="输入项目路径关键字" autocomplete="off" spellcheck="false">
-          <button type="submit">确定</button>
-          <button type="reset" class="secondary">重置</button>
-        </form>
+          <input id="binding-directory-name" type="search" aria-label="搜索工作目录或项目名称" placeholder="搜索工作目录或项目名称" autocomplete="off" spellcheck="false">
+        </div>
         <div id="project-list"></div>
         <div id="binding-pages"></div>
       </section>
@@ -103,14 +110,9 @@
           <button id="memory-back" type="button" class="text-button action-back">返回 Space 列表</button>
           <h2 id="memory-space-title" tabindex="-1"></h2>
         </div>
-        <form id="memory-filters" class="trace-scopebar" aria-label="Topic 筛选">
-          <label class="trace-scope-field" title="按 Topic 更新时间筛选（上海时间）">时间<select id="memory-time" aria-label="Topic 更新时间"><option value="all">全部时间</option><option value="today">今天</option><option value="week">最近 7 天</option><option value="custom">自定义</option></select></label>
-          <div id="memory-date-range" class="trace-date-range" hidden>
-            <label>开始日期<input id="memory-from" type="date"></label><label>结束日期<input id="memory-to" type="date"></label>
-            <button id="memory-date-apply" type="button">应用</button><button id="memory-date-cancel" type="button" class="text-button">取消</button>
-            <span id="memory-date-error" role="alert"></span>
-          </div>
-        </form>
+        <div id="memory-filters" class="trace-scopebar" role="search" aria-label="Topic 搜索">
+          <input id="memory-topic-search" type="search" aria-label="搜索 Topic 标题" placeholder="搜索 Topic 标题" autocomplete="off" spellcheck="false">
+        </div>
         <div id="memory-topics" class="memory-card-grid" role="group" aria-label="Topic 列表"></div>
         <div class="memory-card-footer"><span id="memory-topic-count" class="hint" aria-live="polite"></span><div id="memory-topic-pages"></div></div>
       </div>
@@ -150,10 +152,10 @@
   <dialog id="settings-dialog" class="viewer-drawer" aria-labelledby="settings-title">
     <div class="viewer-drawer-header"><h2 id="settings-title" tabindex="-1">设置</h2><button id="close-settings" class="text-button drawer-close" type="button" aria-label="关闭设置">×</button></div>
     <div class="viewer-drawer-body">
-      <div class="settings-cloud-heading">
+      <div class="inline-help-heading">
         <h3>云连接</h3>
         <button type="button" class="metric-help-toggle" aria-label="如何获取 MemOS API Key" popovertarget="settings-api-key-help">?</button>
-        <div id="settings-api-key-help" class="dropdown-surface settings-key-help" popover>
+        <div id="settings-api-key-help" class="dropdown-surface inline-help-popover" popover>
           <h4>如何获取 MemOS API Key</h4>
           <p>登录控制台，复制项目的 API Key，粘贴到下方并保存</p>
           <a href="https://memos-dashboard.openmem.net/cn/apikeys/" target="_blank" rel="noopener noreferrer">打开 MemOS Dashboard</a>

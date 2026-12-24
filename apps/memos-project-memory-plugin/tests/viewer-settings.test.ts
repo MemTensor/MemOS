@@ -263,30 +263,40 @@ test('the automatic history settings heading switches between Chinese and Englis
     await submitted;
   });
 
-  test('binding filters apply locally to eligible rows and leave the project form alone', async () => {
+  test('binding filters match displayed names and directory names as the user types', async () => {
     const { app, node, form, requests } = await harness();
-    const filters = node('#binding-filters'), agent = node('#binding-agent'), path = node('#binding-path');
-    const submit = () => filters.listeners.submit!({ preventDefault() {} });
-    const count = () => node('#binding-count').textContent;
+    const agent = node('#binding-agent'), directory = node('#binding-directory-name');
+    const selectAgent = (value: string) => {
+      agent.value = value;
+      agent.listeners.change!();
+    };
+    const type = (value: string, isComposing = false) => {
+      directory.value = value;
+      directory.listeners.input!({ currentTarget: directory, isComposing });
+    };
+    const count = () => node('#project-list').children[0]?.children[1]?.children.length ?? 0;
     app.setBindings([
       { agentType: 'codex-cli', root: '/Team/Alpha', spaceIds: ['a','b'] },
-      { agentType: 'codex-cli', root: '/Other/Alpha', spaceIds: ['c'], name: 'Team' },
-      { agentType: 'workbuddy', root: '/Team/Beta', spaceIds: ['d'] },
+      { agentType: 'codex-cli', root: '/Other/Alpha', spaceIds: ['c'], name: 'MemOS项目记忆' },
+      { agentType: 'workbuddy', root: 'D:\\Team\\Beta\\', spaceIds: ['d'] },
       { agentType: 'hidden', root: '/Team/Gamma', spaceIds: ['e'], configured: false },
       { agentType: 'empty', root: '/Team/Delta', spaceIds: [] },
     ]);
     app.renderBindings();
     assert.deepEqual(agent.children.map(option => option.value), ['', 'codex-cli', 'workbuddy']);
-    agent.value = 'codex-cli';
-    assert.equal(count(), '3');
-    submit(); assert.equal(count(), '2');
-    path.value = '  eAm/  ';
-    app.renderBindings(); assert.equal(count(), '2');
-    submit(); assert.equal(count(), '1');
-    agent.value = ''; submit(); assert.equal(count(), '2');
-    agent.value = 'workbuddy'; path.value = 'Alpha'; submit(); assert.equal(count(), '0');
+    assert.equal(count(), 3);
+    selectAgent('codex-cli'); assert.equal(count(), 2);
+    type('  lPh  '); assert.equal(count(), 2);
+    type('xiang', true); assert.equal(count(), 2);
+    directory.value = '项目';
+    directory.listeners.compositionend!({ currentTarget: directory });
+    assert.equal(count(), 1);
+    assert.equal(node('#project-list').children[0]!.children[1]!.children[0]!.children[1]!.textContent, 'MemOS项目记忆');
+    selectAgent('workbuddy'); assert.equal(count(), 0);
+    type('beta'); assert.equal(count(), 1);
+    selectAgent(''); type('Team'); assert.equal(count(), 0);
     assert.equal(node('#project-list').children[0]?.textContent, '没有匹配的绑定关系');
-    filters.listeners.reset!(); assert.equal(count(), '3');
+    type(''); assert.equal(count(), 3);
     assert.equal(form.elements.agentType.value, 'codex-cli');
     assert.equal(form.elements.root.value, '/first');
     assert.equal(requests.length, 0);
@@ -295,7 +305,7 @@ test('the automatic history settings heading switches between Chinese and Englis
   test('binding pages show ten filtered projects, reset on search and clamp after removal', async () => {
     const { app, node, requests } = await harness();
     const bindings = Array.from({length: 28}, (_, i) => ({
-      id: String(i), agentType: i % 2 ? 'workbuddy' : 'codex-cli', root: '/team/' + i, spaceIds: ['a'],
+      id: String(i), agentType: i % 2 ? 'workbuddy' : 'codex-cli', root: '/team/' + i, name: 'Project ' + i, spaceIds: ['a'],
     }));
     const rows = () => node('#project-list').children[0]!.children[1]!.children;
     const firstId = () => rows()[0]!.children[2]!.children[0]!.attributes['data-scope-id'];
@@ -306,11 +316,17 @@ test('the automatic history settings heading switches between Chinese and Englis
     await next(); assert.equal(firstId(), '10');
     await next(); assert.equal(rows().length, 8); assert.equal(pager()[2]!.disabled, true);
     node('#binding-agent').value = 'workbuddy';
-    node('#binding-filters').listeners.submit!({ preventDefault() {} });
-    assert.equal(node('#binding-count').textContent, '14');
+    node('#binding-agent').listeners.change!();
     assert.equal(firstId(), '1'); assert.equal(rows().length, 10);
     await next(); assert.equal(firstId(), '21'); assert.equal(rows().length, 4);
-    node('#binding-filters').listeners.reset!();
+    const directory = node('#binding-directory-name');
+    directory.value = 'Project';
+    directory.listeners.input!({ currentTarget: directory });
+    assert.equal(firstId(), '1');
+    directory.value = '';
+    directory.listeners.input!({ currentTarget: directory });
+    node('#binding-agent').value = '';
+    node('#binding-agent').listeners.change!();
     assert.equal(firstId(), '0');
     await next(); await next();
     app.setBindings(bindings.slice(0, 20)); app.renderBindings();
