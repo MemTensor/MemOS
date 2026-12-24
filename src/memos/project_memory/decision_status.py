@@ -184,7 +184,14 @@ def _judge(
         }
         inputs["history_matches"] = {key: v for key, v in fixed.items() if v}
         pairs = _history_pairs(inputs["history_matches"], old)
+    # Processing can finish out of order across sessions. Only send the extra
+    # history example when a newer active rule might already be stored.
+    latest = max(
+        (time_key(r.get("chat_time")) for r in old if r.get("status") == ACTIVE),
+        default=float("-inf"),
+    )
     prompt = status_prompt(
+        late=any(float("-inf") < time_key(r.get("chat_time")) < latest for r in new),
         screened=history_matches is not None,
         partial=retained is not None,
         inline="history_candidates" in inputs,
