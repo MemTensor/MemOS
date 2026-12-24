@@ -3,6 +3,7 @@ import { readFile, readdir, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { grokHome } from './install.ts';
 import { object } from '../_shared/transcript.ts';
 import type { Project } from '../projects.ts';
 
@@ -60,7 +61,7 @@ export function grokDesktopProjects(home = homedir()): Project[] | undefined {
 
 /** Directory-only Grok installs record workspace paths on each session, even before MemOS capture. */
 export async function grokSessionDirectories(options: { home?: string } = {}): Promise<Project[]> {
-    const grok = options.home ? join(options.home, '.grok') : process.env.GROK_HOME || join(homedir(), '.grok');
+    const grok = grokHome(options.home);
     const paths = new Set<string>();
     for (const host of ['agent-host-daemon', 'agent-host']) {
         const sessions = join(grok, host, 'sessions');

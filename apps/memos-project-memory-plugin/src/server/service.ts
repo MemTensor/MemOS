@@ -935,6 +935,12 @@ export class PluginService {
         const {userInput,deadlineAt,...event} = input;
         const empty = {sessionId:'',conversationId:null,context:'',overview:''};
         if (this.closed || event.agentType==='doubao-work' || !await this.activation(event)) return empty;
+        // Grok registers lifecycle identity via createContext. Only explicit tool calls read memory.
+        if (event.agentType === 'grok-build') {
+            if (event.event === 'session-start') return empty;
+            const capture = await this.persistCapture(event, true, deadlineAt);
+            return capture ? { ...empty, ...capture, captured: true } : empty;
+        }
         if (event.event==='session-start') return this.sessionStarted(event,deadlineAt);
         if (event.event==='session-end') {
             const known = this.store.row('SELECT id FROM sessions WHERE agentType=? AND nativeSessionId=?',event.agentType,event.nativeSessionId);

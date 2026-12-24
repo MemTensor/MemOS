@@ -1,5 +1,7 @@
 // Viewer-owned copy only. Project names, transcripts and raw responses stay literal.
 const english = {
+  "Grok 未加载预期的 MemOS 服务。请核对 GROK_HOME 和 grok mcp list --json，确认 memos 已启用且使用 --agent grok-build，然后更新接入并重启。请保留独立旧版 Cursor 的配置。": "Grok did not load the expected MemOS server. Check GROK_HOME and grok mcp list --json. Confirm memos is enabled with --agent grok-build, then update the integration and restart. Keep the settings for a separate legacy Cursor CLI.",
+  "Grok 配置已写入，尚未核实启动身份。请在相同环境运行 grok mcp list --json，确认 memos 使用 --agent grok-build。": "Grok settings were saved but the active server could not be verified. Run grok mcp list --json in the same environment and confirm memos uses --agent grok-build.",
   "查看消息 ID 和原始时间": "Show message IDs and original timestamps",
   "待核对批次": "Uploads awaiting review",
   "请先核对目标 Space 中的会话。结果不确定时可暂不处理，插件会保留原快照并暂停该批次重传。": "Check the conversation in the destination Space first. If unsure, leave the batch on hold. Its snapshot will be kept and retries will stay paused.",
