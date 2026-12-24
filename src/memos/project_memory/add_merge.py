@@ -168,9 +168,10 @@ say nothing about implementation. A proposal is not a decision. An explicit revo
 by a new choice does not prove deployment. Partial success does not prove completion. Correct
 overstatements in old text. Omit past development and testing once released.
 
-Apply approval only to the reviewed object. A personal default does not establish a team
-method or imply compatibility with a shared requirement. Preserve a verified impact on
-the project, such as a release blocked by a defect found in local testing.
+Apply approval only to the reviewed object. Omit personal tool defaults that have
+no effect on shared work. Never compare them with an approved limit or infer a need
+to align them. If local testing reveals a release blocker, report the blocker and
+its scope. Include a setting only if the team adopted it or it explains that impact.
 
 Final edit: Read each clause on its own. Remove any clause that names a former method,
 a discarded option or an expired plan, including the fact of its cancellation. Lead with
@@ -186,7 +187,7 @@ Description: "<approach_prefix>The method is unspecified.\\n\\n<progress_prefix>
 
 # Put the style cue after long evidence, keeping the entire user message a JSON object.
 _BRIEF_REMINDER = (
-    "Keep approval scoped to what was reviewed. Preserve blockers found in local tests. "
+    "Leave incidental personal settings out of all paragraphs. Keep shared impact, including blockers found locally. "
     "Write an executive brief, about 100 Chinese characters or 40 English words TOTAL. "
     "Use plain sentences of about 15-35 Chinese characters. No semicolons. Avoid a second comma. "
     "Approach: name the current method, honoring the latest applicable decision. "
