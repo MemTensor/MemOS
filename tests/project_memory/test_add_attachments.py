@@ -316,3 +316,33 @@ def test_a_last_attempt_that_died_ends_failed(add_store):
     (item,), _ = _attachments(add_store)
     assert (item["status"], item["error"]) == ("failed", "exhausted")
     assert calls == []
+
+
+@pytest.mark.parametrize("reply", ['{"private-answer"', ValueError("private-provider-message")])
+def test_vision_attachment_failures_have_a_scoped_redacted_log(reply, caplog):
+    from memos.context.context import get_model_log_fields
+
+    seen = []
+
+    class Vision(_VisionLLM):
+        def generate(self, messages, **kwargs):
+            seen.append(get_model_log_fields().copy())
+            return super().generate(messages, **kwargs)
+
+    with caplog.at_level("INFO"), pytest.raises(AttachmentParseError):
+        vision_image_parser(Vision(reply))("https://example.org/private-image", "private-context")
+    assert "private-" not in caplog.text and "ImageParser" in caplog.text
+    assert seen[0]["scope"] == "attachment.image" and not get_model_log_fields()
+
+
+def test_file_download_does_not_log_signed_url(monkeypatch, caplog):
+    from memos.context.context import get_model_log_fields
+
+    def fail(url, **kwargs):
+        raise ConnectionError(url)
+
+    monkeypatch.setattr("requests.get", fail)
+    with caplog.at_level("INFO"), pytest.raises(AttachmentParseError):
+        markdown_file_parser()("https://example.org/data?query=private-url", "sample.md")
+    assert "private-" not in caplog.text and "ConnectionError" in caplog.text
+    assert not get_model_log_fields()

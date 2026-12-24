@@ -4,22 +4,26 @@ import multiprocessing
 import os
 import time
 
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from dataclasses import replace
 from datetime import timedelta
+from queue import Queue
 from unittest.mock import patch
 
 import pytest
 
+from memos.project_dbs import sql
 from memos.project_dbs.exceptions import LeaseLostError
 from memos.project_dbs.item import AddStage
-from memos.project_memory import entry_publish
+from memos.project_memory import entry_hot, entry_publish
 from memos.project_memory.add_acceptance import AddAcceptance
 from memos.project_memory.add_queue import Worker
 from memos.project_memory.add_queue.steps import EntryStep, StepContext
-from memos.project_memory.add_store import PostgresAddStore, json_value
+from memos.project_memory.add_store import PostgresAddStore, json_value, read_space
 from memos.project_memory.entry_hot import acquire, queues
+from memos.project_memory.formation_run import FormationRun
 from tests.project_memory import test_add_entries as entries
+from tests.project_memory import test_decision_status as decisions
 from tests.project_memory.helpers import drain, project_db_on
 from tests.project_memory.test_experience_batches import Hub, action
 
@@ -216,3 +220,148 @@ def test_hot_wait_order_survives_process_and_lease_changes(add_store, project_db
             queues.release(space, owner.lease_token)
         assert allowed(second, key)
         assert add_store.load_episode(second.episode_id)["attempt"] == 0
+
+
+def _register(store, eid, keys, **fields):
+    with store.transaction() as cur:
+        cur.execute(
+            "UPDATE add_jobs SET organize_result=organize_result || %s WHERE episode_id=%s",
+            (json_value({"s4_hot": {"keys": keys, **fields}}), eid),
+        )
+        assert cur.rowcount == 1
+
+
+@pytest.mark.parametrize("formation_first", [True, False])
+def test_formation_and_s4_share_the_hot_queue_but_not_across_spaces(
+    add_store, project_db, space, formation_first
+):
+    key = "decision:pool"
+    other = project_db.create_space("p", "Other").id
+    order = ["detached", "normal"] if formation_first else ["normal", "detached"]
+    for eid in order:
+        decisions.stage(add_store, space, eid, 2, "pool")
+        _register(add_store, eid, [key])
+    plan = {"space_id": space, "attachment": {"owner": "detached", "key": "assigned"}}
+    with add_store.transaction() as cur:
+        cur.execute(
+            "UPDATE add_jobs SET stage=5,organize_result=organize_result || %s WHERE episode_id='detached'",
+            (json_value({"formation_plan": plan}),),
+        )
+    run = FormationRun(add_store, plan)
+    assert run.claim(False) == (plan, None)
+    job = project_db.claim_job(STAGE, LEASE)
+    assert job.episode_id == "normal"
+    decisions.stage(add_store, other, "separate", 3, "pool")
+    _register(add_store, "separate", [key])
+    isolated = project_db.claim_job(STAGE, LEASE)
+    assert isolated.space_id == other
+    # Observe the coordinator waiting on the Space lock before it can elect a holder.
+    pids = Queue()
+
+    def observe(cur, *args, **kwargs):
+        cur.execute("SELECT pg_backend_pid() AS pid")
+        pids.put(cur.fetchone()["pid"])
+        return read_space(cur, *args, **kwargs)
+
+    def forming():
+        return acquire(add_store, space, run.owner, run.token, run.hot, plan=plan, deferred=[])
+
+    def normal():
+        return _take(add_store, job, key)
+
+    head, next_in_line = (forming, normal) if formation_first else (normal, forming)
+    try:
+        with ThreadPoolExecutor(2) as pool:
+            with add_store.transaction() as cur:
+                read_space(cur, space, lock=True)
+                cur.execute("SELECT pg_backend_pid() AS pid")
+                holder = cur.fetchone()["pid"]
+                with patch.object(entry_hot, "read_space", observe):
+                    future = pool.submit(head)
+                    assert _blocked(add_store, pids.get(timeout=5), holder)
+                # A different Space with the very same key must make progress now.
+                assert pool.submit(_take, add_store, isolated, key).result(timeout=5)
+            assert future.result(timeout=5)
+        assert not next_in_line()
+        if formation_first:
+            with add_store.transaction() as cur:
+                run._check(cur)
+                cur.execute(sql.FORMATION_RECEIPT, (json_value({}), run.owner))
+            queues.release(space, run.token)
+        else:
+            project_db.advance_job(None, job, AddStage.DONE)
+            queues.release(space, job.lease_token)
+        assert next_in_line()
+    finally:
+        queues.release(space, job.lease_token)
+        queues.release(space, run.token)
+        queues.release(other, isolated.lease_token)
+
+
+def test_twice_superseded_key_fences_current_parent_and_defers_only_linked_groups(
+    add_store, project_db, space, monkeypatch
+):
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_SELECT", "false")
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_PARTIAL", "false")
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_STATUS_TOP_K", "0")
+
+    def replace_rule(old, new):
+        return [decisions.change(new, "active"), decisions.change(old[0]["id"], "archived", new)]
+
+    versions = []
+    for day in (1, 2, 3):
+        plan = decisions.stage(add_store, space, f"version-{day}", day, f"pool size {day}")
+        changes = decisions.prepare(add_store, plan, decisions.active if day == 1 else replace_rule)
+        decisions.commit(add_store, changes)
+        versions.extend(changes["decision_batch"]["rows"])
+    assert len(set(versions)) == 3
+    for eid in ("old-waiter", "new-waiter"):
+        decisions.stage(add_store, space, eid, 4, "pool")
+    original, middle, live = [f"decision:{i}" for i in versions]
+    _register(add_store, "old-waiter", [original])
+    changes = {
+        "draft_entries": {
+            k: {"kind": "decision", "entries": [k]} for k in ("first", "second", "sibling", "free")
+        }
+    }
+    failures = [
+        {
+            "entry_type": "decision",
+            "entry_ids": [did],
+            "roots": roots,
+            "reason": "version_conflict",
+        }
+        for did, roots in [
+            ("first", [versions[1], "shared"]),
+            ("second", [versions[2]]),
+            ("sibling", ["shared"]),
+            ("free", ["free"]),
+        ]
+    ]
+    hot = entry_hot.registration(changes, failures, 0)
+    _register(add_store, "new-waiter", **hot)
+    first, second = (project_db.claim_job(STAGE, LEASE) for _ in range(2))
+    assert _take(add_store, first, original)
+    try:
+        assert queues.held(space, first.lease_token) == [live]
+        deferred = []
+        drafts = [{"draft_id": k} for k in changes["draft_entries"]]
+        plan = {"staging_episode": {"drafts": drafts}}
+        assert acquire(
+            add_store,
+            space,
+            second.episode_id,
+            second.lease_token,
+            hot["keys"],
+            plan=plan,
+            deferred=deferred,
+        )
+        assert queues.held(space, second.lease_token) == ["decision:free"]
+        assert [d.get("committed", False) for d in drafts] == [True, True, True, False]
+        assert {g["failure"]["entry_ids"][0] for g in deferred} == {"first", "second", "sibling"}
+        with add_store.transaction() as cur:
+            busy = entry_hot.reserved(cur, space, second.episode_id, [])
+        assert busy == {original, middle, live}
+    finally:
+        queues.release(space, first.lease_token)
+        queues.release(space, second.lease_token)
