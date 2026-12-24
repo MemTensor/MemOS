@@ -122,3 +122,32 @@ def test_correcting_an_inverted_overwrite_also_corrects_its_explanation(late):
         assert changes["second"]["reason"]
         assert changes["second"]["reason"] != later["content"]
         assert changes["second"]["reason"] != "The 10 second rule replaces 20."
+
+
+def test_approval_and_scope_are_evidence_when_signature_sets_effective_date():
+    from memos.project_memory.add_extraction import extract_episode
+    from tests.project_memory.test_add_extraction import Writer, row
+
+    texts = [
+        "Limit exports to 40 rows.",
+        "Approved because of queue delays.",
+        "This takes effect today.",
+    ]
+    messages = [row(f"m{i}", "user", text, message_seq=i) for i, text in enumerate(texts, 1)]
+    rule = {
+        "subject": "Export limit",
+        "content": "The 40-row limit takes effect today because of queue delays.",
+        "quote": texts[-1],
+        "context": [{"message_id": f"m{i}", "quote": text} for i, text in enumerate(texts[:2], 1)],
+    }
+    group = {"kind": "decision", "message_id": "m3", "rules": [rule]}
+    result = extract_episode(
+        Writer({"episode_summary": "Export limits", "drafts": [group]}),
+        {"id": "ep"},
+        messages,
+        entry_types={"decision"},
+    )
+    (draft,) = result["drafts"]
+    assert draft["content"] == rule["content"]
+    assert draft["quote"] == texts[-1]
+    assert {s["quote"] for s in draft["supporting_sources"]} == set(texts[:2])
