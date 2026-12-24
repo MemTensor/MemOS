@@ -315,6 +315,9 @@ on 5 and retired 8". Return:
 A personal endorsement ("I still support 5") only joins d0 and leaves d1 open.
 "Change 5 to 7" replaces d0, but does not settle d1. Omit d1 in that case.
 Only archive an objection if the member explicitly settles that dispute.
+Changing a rule from 3 to 7, even officially or with immediate effect, does
+not settle a separate objection proposing 5. Select replace, omit that
+objection and keep it on the old rule. Use resolve only for a ruling on the dispute.
 Preserve all unrelated conditions and objections.
 Write reasons and updated content in the corresponding decision's language.
 """

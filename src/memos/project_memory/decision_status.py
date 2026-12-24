@@ -505,6 +505,26 @@ def _validated_status(result, old, new, known, pending, pairs, retained, matches
         change = item.copy()
         change["status"] = _ACTION_STATUS[change.pop("action")]
         changes[key] = change
+    # Replacing a rule alone cannot close a dispute. In screened mode require
+    # the explicit resolution relation as well as the archive action. A member
+    # revising their own objection is checked separately below.
+    if matches is not None:
+        for key, item in list(changes.items()):
+            target = item.get("target_id")
+            if (
+                known[key].get("status") == CONFLICT
+                and isinstance(target, str)
+                and changes.get(target, {}).get("status") == ACTIVE
+                and not any(
+                    m["id"] == known[key]["parent_decision_id"]
+                    and m.get("relation") == "possible_resolution"
+                    for m in matches.get(target, [])
+                )
+            ):
+                del changes[key]
+                log_model_issue(
+                    "dec.status", "unsettled_objection", action="preserve", field="actions", count=1
+                )
     _validate_writes(changes, known, pending)
     # A join may target an active row that appears later in the response.
     validate_joins(joins, changes, known, pending, pairs)

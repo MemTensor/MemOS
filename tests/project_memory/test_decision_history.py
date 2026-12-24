@@ -112,3 +112,31 @@ def test_backdated_overwrite_is_inserted_instead_of_orphaned(setup):
     items = write(store, space, "D", 2, replace)
     assert items["B"]["extra"]["supersedes"] == [items["D"]["id"]]
     assert items["D"]["extra"]["supersedes"] == [items["C"]["id"]]
+
+
+@pytest.mark.parametrize("relation", ["resolve", "replace"])
+def test_replacing_a_rule_does_not_by_itself_settle_a_dispute(relation):
+    from unittest.mock import Mock
+
+    from memos.project_memory.decision_status import judge_batch
+    from tests.project_memory.test_decision_status import event
+
+    hub = Mock()
+    current = event("d0", 1)
+    objection = dict(event("d1", 2, 2), parent_decision_id="d0")
+    hub.write.return_value = {
+        "selection": {"d2": "matched", "d2:d0": f"{relation}:d0.c1"},
+        "actions": [
+            change("d0", "archived", "d2"),
+            change("d1", "archived", "d2"),
+            dict(change("d2", "active"), write_type="overwrite"),
+        ],
+    }
+    changes = judge_batch(
+        hub,
+        [current, objection],
+        [event("d2", 3)],
+        history_matches={"d2": [{"id": "d0", "pending": True}]},
+    )
+    assert changes["d2"]["status"] == 0 and changes["d0"]["target_id"] == "d2"
+    assert ("d1" in changes) == (relation == "resolve")
