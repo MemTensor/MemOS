@@ -932,6 +932,7 @@ class APIConfig:
         host = os.getenv("PROJECT_DB_HOST")
         if not host:
             raise ValueError("PROJECT_DB_HOST is required for the postgres project DB backend")
+        maxconn = int(os.getenv("PROJECT_DB_MAX_CONN", "20"))
         return {
             "host": host,
             "port": int(os.getenv("PROJECT_DB_PORT", "5432")),
@@ -940,8 +941,8 @@ class APIConfig:
             "db_name": os.getenv("PROJECT_DB_NAME", "memos_project"),
             # Same schema as the Add plugin's store: both read and write the same tables.
             "schema_name": os.getenv("PROJECT_MEMORY_POSTGRES_SCHEMA") or "project_memory",
-            "minconn": int(os.getenv("PROJECT_DB_MIN_CONN", "1")),
-            "maxconn": int(os.getenv("PROJECT_DB_MAX_CONN", "20")),
+            "minconn": int(os.getenv("PROJECT_DB_MIN_CONN", str(min(4, maxconn)))),
+            "maxconn": maxconn,
             "connection_wait_timeout": int(os.getenv("PROJECT_DB_WAIT_TIMEOUT", "30")),
             "embedding_dimension": int(os.getenv("EMBEDDING_DIMENSION", "1024")),
             "text_search_parser": (os.getenv("PROJECT_DB_TEXT_SEARCH_PARSER") or "zhparser")

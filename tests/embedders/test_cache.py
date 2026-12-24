@@ -237,3 +237,33 @@ def test_cache_hit_is_metered_as_a_zero_token_call(monkeypatch):
         embedder.embed(["same"])
     (row,) = meter.summary()
     assert (row["calls"], row["calls_without_usage"], row["total_tokens"]) == (1, 0, 0)
+
+
+def test_write_does_not_inherit_short_query_timeout(monkeypatch):
+    from memos.embedders.base import embedding_deadline, embedding_remaining
+
+    _enable_optimization(monkeypatch)
+    started, release = threading.Event(), threading.Event()
+
+    def compute(texts):
+        if embedding_remaining() is not None:
+            started.set()
+            release.wait(2)
+            raise TimeoutError
+        return [[1.0, 2.0]]
+
+    embedder = CachingEmbedder(_backend(compute))
+
+    def query():
+        with embedding_deadline(time.monotonic() + 0.23), pytest.raises(TimeoutError):
+            embedder.embed(["same"])
+
+    with ThreadPoolExecutor(2) as workers:
+        pending = workers.submit(query)
+        try:
+            assert started.wait(1)
+            assert workers.submit(embedder.embed, ["same"]).result(0.5) == [[1.0, 2.0]]
+        finally:
+            release.set()
+        pending.result(timeout=1)
+    assert embedder.cache_info()["inflight"] == 0
