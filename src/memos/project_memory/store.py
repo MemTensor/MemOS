@@ -1164,8 +1164,6 @@ class RetrievalStore:
     def get(
         self, scope: Scope, memory_id: str, time_filter: TopicFilter | None = None
     ) -> dict | None:
-        # Topic ids carry the topic_ prefix; any other id is an entry (a decision child-row id
-        # reads as its decision).
         if memory_id.startswith("topic_"):
             topics = self.db.get_topics_detail(None, [memory_id])
             if not topics or not _in_scope(scope, topics[0]):
@@ -1200,6 +1198,8 @@ class RetrievalStore:
             return None
         # Staged entries have no Topic. A dangling Topic ID still fails closed.
         context = {"space_id": entry.space_id, "topic_ids": []}
+        if isinstance(entry, Decision) and entry.status == EntryStatus.CONFLICT:
+            context.update(status="conflict", parent_decision_id=entry.parent_decision_id)
         if entry.topic_ids:
             topics = self.db.get_topics_detail(None, list(entry.topic_ids), with_entries=False)
             if not topics or topics[0].space_id != entry.space_id:
