@@ -7,8 +7,7 @@ import pytest
 from memos.project_memory.add_extraction import extract_episode
 from memos.project_memory.extract import experience, experience_review
 from memos.project_memory.judge import LLMBackend, ModelError
-from tests.project_memory.helpers import review_reply
-from tests.project_memory.test_add_extraction import Writer, _correction, row
+from tests.project_memory.test_add_extraction import Writer, row
 
 
 SCOPE = "episode.review.experience"
@@ -20,15 +19,7 @@ def _draft(mid, text, steps):
         "message_id": mid,
         "quote": text,
         "content": text,
-        "admission_basis": f"type:feedback｜feedback_id:q｜action_id:{mid}｜success_id:t｜reason:重试成功",
-        "card": {
-            "task": "检查导出",
-            "problem": "导出失败",
-            "apply_steps": steps,
-            "signal": "test",
-            "validation": "分批重试成功。",
-            "status": "verified",
-        },
+        "card": {"task": "检查导出", "problem": "导出失败", "apply_steps": steps},
     }
 
 
@@ -56,49 +47,45 @@ class ReviewHub(Writer):
             return super().write(scope, prompt, inputs)
         self.calls.append((scope, inputs))
         self.prompts.append(prompt)
-        reviews = review_reply(inputs)["reviews"]
+        reviews = []
+        for item in inputs["drafts"]:
+            reviews.append(
+                {
+                    "draft_id": item["draft_id"],
+                    "has_reuse_value": True,
+                    "facts_supported": True,
+                    "independently_executable": True,
+                    "scope_consistent": True,
+                    "step_checks": [
+                        {"step": i, "status": "supported"} for i, _ in enumerate(item["steps"], 1)
+                    ],
+                }
+            )
         if self.change:
             self.change(reviews)
         return {"reviews": list(reversed(reviews))}
 
 
 @pytest.mark.parametrize("lang", ["zh", "en"])
-def test_bilingual_review_schema(lang):
+def test_no_standalone_lookup_knowledge(lang):
+    prompt = experience.prompt({"experience_limit": "100"}, lang)
+    assert "保留能省去重复搜索" not in prompt
+    assert "save repeated searches" not in prompt
+    assert ("项目知识不能单独成卡" if lang == "zh" else "No standalone project knowledge") in prompt
+
+
+@pytest.mark.parametrize("lang", ["zh", "en"])
+def test_step_verdict_only_schema(lang):
     prompt = experience_review.prompt(lang)
     schema, _ = json.JSONDecoder().raw_decode(prompt[prompt.index('{"reviews"') :])
-    for term in (
-        "success_id",
-        "why_check",
-        "evidence_gaps",
-        "unsupported",
-        "contradicted",
-        "unsafe",
-        "unsure",
-        "tool_calls[].function.arguments",
-    ):
-        assert term in prompt
-    (example,) = schema["reviews"]
-    assert example.pop("draft_id")
-    assert example == {
-        "has_reuse_value": "yes",
-        "facts_supported": "yes",
-        "independently_executable": "yes",
-        "scope_consistent": "yes",
-        "why_check": "yes",
-        "step_checks": [{"step": 1, "status": "supported"}],
-    }
+    assert schema["reviews"][0]["step_checks"] == [{"step": 1, "status": "supported"}]
 
 
 def test_review_receives_the_complete_percentage_formula():
     formula = "Compute the percentage as count / total * 100."
     draft = _draft("a", formula, "1. Count rows.\n2. " + formula)
-    draft["card"]["validation"] = "Percentage check passed."
     hub = ReviewHub([draft])
-    messages = [
-        row("q", "user", "Calculate the percentage."),
-        row("a", "assistant", formula),
-        row("t", "tool", "Percentage check passed."),
-    ]
+    messages = [row("q", "user", "Calculate the percentage."), row("a", "assistant", formula)]
     result = extract_episode(hub, {"id": "ep"}, messages, entry_types=["experience"])
     (sent,) = hub.inputs(SCOPE)
     assert sent["drafts"][0]["steps"] == ["Count rows.", formula]
@@ -108,6 +95,7 @@ def test_review_receives_the_complete_percentage_formula():
 
 def test_one_batch_only_after_validation_filters_by_id_and_preserves_other_kinds():
     good = _draft("a", "检查响应头。", "1. 检查响应头。\n2. 分批重试。")
+    good["card"].update(validation="分批重试成功。", signal="test", status="verified")
     bad = _draft("b", "查看导出记录。", "1. 查看导出记录。\n2. 清空队列。")
     decision = {
         "kind": "decision",
@@ -146,7 +134,7 @@ def test_one_batch_only_after_validation_filters_by_id_and_preserves_other_kinds
 def test_negative_check_overrides_model_approval_without_reextracting(key):
     hub = ReviewHub(
         [_draft("a", "检查响应头。", "检查响应头")],
-        lambda reviews: reviews[0].update({key: "no", "verdict": "pass"}),
+        lambda reviews: reviews[0].update({key: False, "verdict": "pass"}),
     )
     result = extract_episode(hub, {"id": "ep"}, _messages(), entry_types=["experience"])
     assert result["drafts"] == [] and result["extract_status"] == "skipped"
@@ -179,8 +167,6 @@ def test_a_negative_step_still_rejects_the_draft(change):
         lambda rows: rows.append(rows[0]),
         lambda rows: rows[0].update(draft_id="unknown"),
         lambda rows: rows[0].update(facts_supported="false"),
-        lambda rows: rows[0].update(facts_supported=True),
-        lambda rows: rows[0]["step_checks"][0].update(step=True),
         lambda rows: rows[0].update(step_checks=[]),
         lambda rows: rows[0]["step_checks"][0].update(status="unknown"),
         lambda rows: rows[0]["step_checks"][0].update(step=2),
@@ -208,9 +194,7 @@ def test_invalid_steps_never_reach_review(actions):
     hub = ReviewHub([_draft("a", "检查响应头。", actions)])
     result = extract_episode(hub, {"id": "ep"}, _messages(), entry_types=["experience"])
     assert not result["drafts"] and not hub.inputs(SCOPE)
-    assert result["draft_notes"][0]["reason"] == (
-        "experience_review_invalid_steps" if actions and actions.strip() else "invalid_apply_steps"
-    )
+    assert result["draft_notes"][0]["reason"] == "experience_review_invalid_steps"
 
 
 def test_review_does_not_lose_a_clipped_source_or_reintroduce_its_full_body():
@@ -226,11 +210,8 @@ def test_review_does_not_lose_a_clipped_source_or_reintroduce_its_full_body():
     ]
     # In storage content has already been shortened to the per-entry limit.
     draft["content"] = "检查响应头"
-    assert review_drafts(
-        hub, [draft], rows, [], 300, "zh", reply_ids={}, success_ids={"first": "a"}, sources=[]
-    ) == [draft]
+    assert review_drafts(hub, [draft], rows, [], 300, "zh") == [draft]
     (sent,) = hub.inputs(SCOPE)
-    assert sent["evidence_gaps"]["a"] == ["/content"]
     assert "x" * 1500 not in json.dumps(sent)
 
 
@@ -248,23 +229,10 @@ def test_attachment_evidence_and_review_batch_boundaries():
             "id": "a",
             "role": "user",
             "content": "Checklist",
-            "attachments": [{"text": "Check headers", "source_path": "/attachments/0/text"}],
+            "attachments": [{"text": "Check headers"}],
         }
     ]
-    assert (
-        review_drafts(
-            hub,
-            drafts,
-            rows,
-            [],
-            12000,
-            "en",
-            reply_ids={},
-            success_ids={str(i): "a" for i in range(4)},
-            sources=[],
-        )
-        == drafts
-    )
+    assert review_drafts(hub, drafts, rows, [], 12000, "en") == drafts
     assert [len(batch["drafts"]) for batch in hub.inputs(SCOPE)] == [3, 1]
     assert all(p.startswith("[system]") for p in hub.prompts)
 
@@ -277,212 +245,3 @@ def test_never_rescue_an_ambiguous_or_truncated_judge_reply(body):
 
     with pytest.raises(ModelError):
         LLMBackend(LLM(), retries=0).generate(SCOPE, "prompt", None)
-
-
-def test_experience_steps_preserve_decimal_operands():
-    text = "1. Read amount.\n2. Check for nulls.\n3. Use amount / 100.0 as the value."
-    assert experience_review.steps(text) == [
-        "Read amount.",
-        "Check for nulls.",
-        "Use amount / 100.0 as the value.",
-    ]
-
-
-def test_experience_steps_keep_numbered_lists_and_versions():
-    assert experience_review.steps("1、2 秒后重试；2．检查 3.11.7 版本;3. 设置 0．25 秒超时") == [
-        "2 秒后重试",
-        "检查 3.11.7 版本",
-        "设置 0．25 秒超时",
-    ]
-
-
-@pytest.mark.parametrize(
-    ("text", "expected"),
-    [
-        ("1. Return ratio * 100.", ["Return ratio * 100."]),
-        ("1. Return ratio *\n  100.\n2. Check.", ["Return ratio *\n  100.", "Check."]),
-        ("1. Return ratio *\n100.", ["Return ratio *\n100."]),
-        ("1. Divide by 2.\nCheck for rounding.", ["Divide by 2.\nCheck for rounding."]),
-        (
-            "Retry on status 503. Keep the original request.",
-            ["Retry on status 503. Keep the original request."],
-        ),
-        ("1. Limit rows to 100.\n2. Use port 8080.", ["Limit rows to 100.", "Use port 8080."]),
-        ("1. Divide by 2. 2. Round to 3.", ["Divide by 2.", "Round to 3."]),
-        (
-            "1. Count rows. 2. Multiply by 100. 3. Check.",
-            ["Count rows.", "Multiply by 100.", "Check."],
-        ),
-        ("1、设置上限 10．；2．重试 3．", ["设置上限 10．", "重试 3．"]),
-    ],
-)
-def test_experience_steps_keep_integers_in_the_action(text, expected):
-    assert experience_review.steps(text) == expected
-
-
-def test_review_gaps_identify_removed_rows_and_attachments_without_leaking_text():
-    draft = _draft("a", "检查响应头。", "检查响应头")
-    draft.update(draft_id="x", source_refs=[{"message_id": "a"}])
-    rows = [
-        {
-            "id": "a",
-            "role": "user",
-            "content": "x" * 3000,
-            "attachments": [
-                {"source_path": "/attachments/1/text", "text": "x" * 900 + "hidden" + "x" * 900}
-            ],
-        },
-        {"id": "t", "role": "tool", "content": "x" * 3000},
-    ]
-    hub = ReviewHub([])
-    experience_review.review_drafts(
-        hub, [draft], rows, [], 100, "zh", reply_ids={}, success_ids={"x": "t"}, sources=[]
-    )
-    (sent,) = hub.inputs(SCOPE)
-    assert sent["evidence_gaps"] == {"a": ["/content", "/attachments/1/text"], "t": ["*"]}
-    assert "hidden" not in json.dumps(sent)
-
-
-def test_success_ids_survive_checkpoint_restore_and_unsure_does_not_reject():
-    a = _draft("a", "检查响应头。", "检查响应头")
-    b = _draft("b", "查看导出记录。", "查看导出记录")
-    b["admission_basis"] = b["admission_basis"].replace("success_id:t", "success_id:t2")
-    b["card"]["validation"] = "核对通过。"
-    messages = [*_messages(), row("t2", "tool", "核对通过。")]
-
-    def unsure(reviews):
-        for review in reviews:
-            review["step_checks"][0]["status"] = "unsure"
-            review["facts_supported"] = "unsure"
-
-    hub = ReviewHub([a, b], lambda reviews: reviews.clear())
-    saved = []
-    with pytest.raises(ModelError):
-        extract_episode(hub, {"id": "ep"}, messages, on_window=saved.append)
-    hub.change = unsure
-    result = extract_episode(hub, {"id": "ep"}, messages, checkpoint=saved[-1])
-    assert len(result["drafts"]) == 2
-    for sent in hub.inputs(SCOPE):
-        assert {d["message_id"]: d["success_id"] for d in sent["drafts"]} == {"a": "t", "b": "t2"}
-    assert all("success_id" not in d and "success_id" not in d["card"] for d in result["drafts"])
-
-
-@pytest.mark.parametrize("value", [None, True, "unknown"])
-def test_why_check_required_when_reason_present(value):
-    draft = _draft("a", "检查响应头。", "检查响应头")
-    draft["card"]["why"] = "响应头标明限制。"
-
-    def change(reviews):
-        if value is None:
-            del reviews[0]["why_check"]
-        else:
-            reviews[0]["why_check"] = value
-
-    with pytest.raises(ModelError):
-        extract_episode(ReviewHub([draft], change), {"id": "ep"}, _messages())
-
-
-def test_checkpoint_includes_review_prompt(monkeypatch):
-    hub = ReviewHub([_draft("a", "检查响应头。", "检查响应头")])
-    saved = []
-    extract_episode(hub, {"id": "ep"}, _messages(), on_window=saved.append)
-    original = experience_review.prompt
-    monkeypatch.setattr(experience_review, "prompt", lambda lang: original(lang) + " updated")
-    extract_episode(hub, {"id": "ep"}, _messages(), checkpoint=saved[-1])
-    assert len(hub.inputs(experience.SCOPE)) == 2
-
-
-def test_unsafe_takes_precedence_over_other_step_and_card_failures():
-    def change(reviews):
-        (review,) = reviews
-        review["facts_supported"] = "no"
-        review["step_checks"][0]["status"] = "unsupported"
-        review["step_checks"][1]["status"] = "unsafe"
-
-    hub = ReviewHub([_draft("a", "检查响应头。", "1. 重新导出。 2. 清空队列。")], change)
-    result = extract_episode(hub, {"id": "ep"}, _messages(), entry_types=["experience"])
-    (note,) = result["draft_notes"]
-    assert (note["reason"], note["step"]) == ("experience_review_unsafe", 2)
-
-
-def test_duplicate_verdict_cannot_replace_another_draft():
-    drafts = [
-        _draft("a", "检查响应头。", "检查响应头"),
-        _draft("b", "查看导出记录。", "查看导出记录"),
-    ]
-
-    def duplicate(reviews):
-        reviews[1]["draft_id"] = reviews[0]["draft_id"]
-
-    with pytest.raises(ModelError, match="duplicate draft id"):
-        extract_episode(
-            ReviewHub(drafts, duplicate), {"id": "ep"}, _messages(), entry_types=["experience"]
-        )
-
-
-@pytest.mark.parametrize("lang", ["zh", "en"])
-def test_candidate_example_and_review_agree(lang):
-    prompt = experience.prompt({}, lang)
-    start = prompt.rindex('{"drafts": [', 0, prompt.index("reply_id:m22"))
-    output, _ = json.JSONDecoder().raw_decode(prompt[start:])
-    (draft,) = output["drafts"]
-    assert draft["admission_basis"].startswith(
-        "type:feedback｜feedback_id:m21｜reply_id:m22｜reason:"
-    )
-    assert draft["message_id"] == "m21" and draft["origin"] == "member"
-    assert draft["card"]["status"] == "candidate"
-    assert draft["card"]["validation"] is None and draft["card"]["signal"] == "none"
-    for key in ("candidate", "reply_id", "verified", "success_id"):
-        assert key in experience_review.prompt(lang)
-
-
-@pytest.mark.parametrize(
-    "feedback,reply",
-    [
-        ("新增一个导出按钮。", "我会按编号比对。"),
-        ("总数不对。", "我建议按编号比对。"),
-        ("只查总数会漏检，请按编号比对。", "已按编号比对，执行失败。"),
-        ("只查总数会漏检，请按编号比对。", "已经执行，结果还不知道。"),
-    ],
-)
-def test_candidate_review_rejects_unsupported_corrections(feedback, reply):
-    draft = {**_correction(), "quote": feedback}
-    hub = ReviewHub([draft], lambda reviews: reviews[0].update(facts_supported="no"))
-    messages = [row("ask", "user", feedback), row("reply", "assistant", reply)]
-    result = extract_episode(hub, {"id": "e"}, messages)
-    assert not result["drafts"]
-    assert hub.inputs(SCOPE)[0]["drafts"][0]["reply_id"] == "reply"
-
-
-def test_mixed_review_keeps_candidate_with_evidence_gap_on_resume():
-    correction = _correction()
-    correction.update(
-        message_id="m5", admission_basis="type:feedback｜feedback_id:m5｜reply_id:m6｜reason:仅回复"
-    )
-    messages = [
-        *_messages(),
-        row("same", "user", correction["quote"], turn_id="second", message_seq=5),
-        row("same", "assistant", "好的" + "。" * 8000, turn_id="second", message_seq=6),
-    ]
-    verified = _draft("a", "检查响应头。", "检查响应头")
-    hub = ReviewHub([verified], lambda reviews: reviews.clear())
-    hub.answers = (*hub.answers, {"episode_summary": "核对导入", "drafts": [correction]})
-    saved = []
-    options = {"input_budget": 1600, "entry_types": {"experience"}}
-    with pytest.raises(ModelError):
-        extract_episode(hub, {"id": "e"}, messages, on_window=saved.append, **options)
-
-    def unsure(reviews):
-        for review in reviews:
-            review["facts_supported"] = "unsure"
-
-    hub.change = unsure
-    result = extract_episode(hub, {"id": "e"}, messages, checkpoint=saved[-1], **options)
-    assert len(result["drafts"]) == 2
-    batch = hub.inputs(SCOPE)[-1]
-    assert batch["evidence_gaps"]
-    sent = {d["message_id"]: d for d in batch["drafts"]}
-    assert sent["m5"]["reply_id"] == "m6" and "success_id" not in sent["m5"]
-    ref = next(d for d in result["drafts"] if d["card"]["status"] == "candidate")["source_refs"][0]
-    assert (ref["message_id"], ref["message_seq"]) == ("same", 5)
-    assert sent["a"]["success_id"] == "t" and "reply_id" not in sent["a"]

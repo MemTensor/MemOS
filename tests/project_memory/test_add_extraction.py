@@ -13,8 +13,6 @@ class Writer:
     a kind call takes the drafts of that kind. `retries` answer later calls of any scope, in
     order, so a summary repair does not consume the drafts' answers."""
 
-    review = staticmethod(review_reply)
-
     def __init__(self, output, *retries):
         self.answers = (output, *retries)
         self.calls = []
@@ -39,7 +37,7 @@ class Writer:
         self.calls.append((scope, inputs))
         self.prompts.append(prompt)
         if scope == "episode.review.experience":
-            return self.review(inputs)
+            return review_reply(inputs)
         index = self.served.get(scope, 0)
         self.served[scope] = index + 1
         return self._answer(scope, index)
@@ -48,11 +46,7 @@ class Writer:
         return [inputs for mine, inputs in self.calls if mine == scope]
 
     def prompts_for(self, scope):
-        return [
-            prompt
-            for (mine, _), prompt in zip(self.calls, self.prompts, strict=True)
-            if mine == scope
-        ]
+        return [prompt for mine, prompt in self.calls if mine == scope]
 
 
 def row(mid, role, content, task="task-current", **extra):
@@ -284,14 +278,24 @@ def test_only_a_missing_value_uses_the_original_quote(duration):
     assert not any("witnessed" in scope for scope, *_ in judge.asked)
 
 
-def test_validation_witnessed_goes_to_the_model_when_the_words_differ():
-    output = _experience_output()
-    output["drafts"][0]["card"]["validation"] = "导出用例全部通过"
+def test_validation_requires_source_span_even_when_a_judge_would_accept():
+    ask = row("ask", "user", "导出偶尔超时，先查连接池再改", role_id="alice")
+    reply = row("fix", "assistant", "连接池上限调到 16 后不再超时")
+    tool = row("run", "tool", "pytest tests/export ... 12 passed in 0.8s")
+    output = {
+        "episode_summary": "导出超时排查",
+        "drafts": [{
+            "kind": "experience", "content": "导出超时先查连接池上限", "message_id": "fix",
+            "quote": "连接池上限调到 16 后不再超时", "origin": "delegated",
+            "card": {"apply_steps": "先查连接池上限", "validation": "导出用例全部通过", "signal": "test"},
+        }],
+    }  # fmt: skip
     judge = SoftJudge(output, {"episode.experience.validation": {"witnessed": Answer("w", "yes")}})
 
-    (draft,) = extract_episode(judge, {"id": "e"}, _experience_rows())["drafts"]
+    (draft,) = extract_episode(judge, {"id": "e"}, [ask, reply, tool])["drafts"]
 
-    assert draft["card"]["validation_witnessed"] is True
+    assert draft["card"]["validation_witnessed"] is False
+    assert not any("validation" in scope for scope, *_ in judge.asked)
 
 
 @pytest.mark.parametrize("role", ["user", "tool"])
@@ -390,7 +394,7 @@ def test_extraction_prompt_keeps_stated_reasons_and_guides_timeline_and_experien
     prompt = decision_instructions
     assert ("stated rationale in content") in prompt
     assert "withdrawn" in prompt
-    assert "检查条件、步骤和验收标准能否指导下次执行" in prompt
+    assert "保留可执行的判断、排查顺序、有效做法和有证据的反例" in prompt
 
 
 def _restated_decision(context):
@@ -641,14 +645,29 @@ def test_extraction_prompt_splits_only_independent_matters_and_keeps_reports(dec
     ids=["in-tool-output", "invented"],
 )
 def test_experience_validation_is_witnessed_by_the_whole_episode(validation, witnessed):
-    output = _experience_output()
-    output["drafts"][0]["card"]["validation"] = validation
-    result = extract_episode(Writer(output), {"id": "episode"}, _experience_rows())
-    if witnessed:
-        assert result["drafts"][0]["card"]["validation_witnessed"] is True
-    else:
-        assert not result["drafts"]
-        assert result["draft_notes"][0]["reason"] == "validation_unwitnessed"
+    ask = row("ask", "user", "导出偶尔超时，先查连接池再改", role_id="alice")
+    reply = row("fix", "assistant", "连接池上限调到 16 后不再超时")
+    tool = row("run", "tool", "pytest tests/export ... 12 passed in 0.8s")
+    output = {
+        "episode_summary": "导出超时排查",
+        "drafts": [
+            {
+                "kind": "experience",
+                "content": "导出超时先查连接池上限",
+                "message_id": "fix",
+                "quote": "连接池上限调到 16 后不再超时",
+                "origin": "delegated",
+                "card": {
+                    "apply_steps": "先查连接池上限",
+                    "validation": validation,
+                    "signal": "test",
+                },
+            }
+        ],
+    }
+    result = extract_episode(Writer(output), {"id": "episode"}, [ask, reply, tool])
+    (draft,) = result["drafts"]
+    assert draft["card"]["validation_witnessed"] is witnessed
 
 
 def test_example_value_from_the_same_turn_reply_keeps_the_decision():
@@ -958,7 +977,7 @@ def test_the_extraction_prompts_explain_every_card_field_and_render_their_limits
         "status",
     ):
         assert f"- {name}（" in prompt, name
-    for value in ("test、build、review", "才用 user", "固定为 verified", "failed_attempt"):
+    for value in ("test / build / review / user / none", "verified", "failed_attempt", "candidate"):
         assert value in prompt
     assert f"content 最多 {LIMITS.experience} 字" in prompt
     assert f"Content limit for timeline is {LIMITS.timeline} units" in prompt
@@ -993,7 +1012,6 @@ def _three_drafts():
                 "quote": "导出用 CSV",
             },
             {
-                "admission_basis": "type:feedback｜feedback_id:m1｜action_id:m2｜success_id:m2｜reason:导出测试通过",
                 "kind": "experience",
                 "content": "先跑测试再提交",
                 "message_id": "m2",
@@ -1002,9 +1020,6 @@ def _three_drafts():
                     "task": "提交前检查",
                     "problem": "没跑测试就提交",
                     "apply_steps": "1. 先跑测试",
-                    "validation": "导出测试通过",
-                    "signal": "test",
-                    "status": "verified",
                 },
             },
             {
@@ -1028,19 +1043,17 @@ def test_the_window_kinds_and_summary_run_concurrently():
     result = extract_episode(
         writer,
         {"id": "episode"},
-        [
-            row("m1", "user", "导出用 CSV"),
-            row("m2", "assistant", "先跑测试再提交，导出测试通过，已完成导出"),
-        ],
+        [row("m1", "user", "导出用 CSV"), row("m2", "assistant", "先跑测试再提交，已完成导出")],
     )
 
-    assert writer.calls[-1][0] == "episode.review.experience"
-    assert {kind for kind, _ in writer.calls[:-1]} == {
+    assert {kind for kind, _ in writer.calls} == {
         "episode.summary",
         "episode.extract.decision",
         "episode.extract.experience",
         "episode.extract.timeline",
+        "episode.review.experience",
     }
+    assert writer.calls[-1][0] == "episode.review.experience"
     assert result["windows_done"] == 1
 
 
@@ -1056,10 +1069,7 @@ def test_window_drafts_keep_kind_order_when_calls_finish_out_of_order():
     result = extract_episode(
         writer,
         {"id": "episode"},
-        [
-            row("m1", "user", "导出用 CSV"),
-            row("m2", "assistant", "先跑测试再提交，导出测试通过，已完成导出"),
-        ],
+        [row("m1", "user", "导出用 CSV"), row("m2", "assistant", "先跑测试再提交，已完成导出")],
     )
 
     assert [draft["kind"] for draft in result["drafts"]] == [
@@ -1083,10 +1093,7 @@ def test_a_failed_kind_keeps_the_other_kinds_checkpointed():
         extract_episode(
             writer,
             {"id": "episode"},
-            [
-                row("m1", "user", "导出用 CSV"),
-                row("m2", "assistant", "先跑测试再提交，导出测试通过，已完成导出"),
-            ],
+            [row("m1", "user", "导出用 CSV"), row("m2", "assistant", "先跑测试再提交，已完成导出")],
             on_window=states.append,
         )
 
@@ -1121,10 +1128,7 @@ def test_a_resumed_window_reasks_only_the_unfinished_kinds():
     result = extract_episode(
         writer,
         {"id": "episode"},
-        [
-            row("m1", "user", "导出用 CSV"),
-            row("m2", "assistant", "先跑测试再提交，导出测试通过，已完成导出"),
-        ],
+        [row("m1", "user", "导出用 CSV"), row("m2", "assistant", "先跑测试再提交，已完成导出")],
         checkpoint=checkpoint,
     )
 
@@ -1447,27 +1451,19 @@ def test_a_read_only_observation_is_not_a_timeline():
     assert all(scope == "episode.chatter" for scope, *_ in hub.asked)
 
 
-_TRIAL = "type:trial｜subproblem:导出超时｜failure_count:3｜failure_ids:f1,f2,f3｜success_id:run｜reason:修复后测试通过"
-_FEEDBACK = "type:feedback｜feedback_id:ask｜action_id:fix｜success_id:run｜reason:调整后通过测试"
-
-
 def _experience_output():
     return {
         "episode_summary": "导出超时排查",
         "drafts": [
             {
-                "admission_basis": _FEEDBACK,
                 "kind": "experience",
                 "content": "导出超时先查连接池上限",
                 "message_id": "fix",
                 "quote": "连接池上限调到 16 后不再超时",
                 "origin": "delegated",
                 "card": {
-                    "task": "排查导出超时",
-                    "problem": "连接池上限不足",
                     "apply_steps": "先查连接池上限",
-                    "status": "verified",
-                    "validation": "12 passed in 0.8s",
+                    "validation": "导出用例全部通过",
                     "signal": "test",
                 },
             }
@@ -1483,214 +1479,13 @@ def _experience_rows():
     ]
 
 
-def _trial_rows():
-    ask, fix, run = _experience_rows()
-    return [
-        ask,
-        row("f1", "tool", "重启后仍超时"),
-        row("f2", "tool", "调整队列后仍超时"),
-        row("f3", "tool", "改为分批后仍超时"),
-        fix,
-        run,
-    ]
-
-
-@pytest.mark.parametrize(
-    "basis",
-    [
-        None,
-        {},
-        "",
-        "type:trial",
-        _TRIAL.replace("subproblem:导出超时｜", ""),
-        _TRIAL.replace("导出超时", " "),
-        _TRIAL.replace("type:trial｜subproblem:导出超时", "subproblem:导出超时｜type:trial"),
-        _TRIAL.replace("f1,f2,f3", "f2,f1,f3"),
-        _TRIAL.replace("success_id:run", "success_id:f3"),
-        _TRIAL.replace("success_id:run", "success_id:f2"),
-        _FEEDBACK.replace("action_id:fix", "action_id:f1"),
-        _FEEDBACK.replace("success_id:run", "success_id:f1"),
-        _TRIAL.replace("trial", "other"),
-        _TRIAL.replace("｜", "|"),
-        _TRIAL.replace("reason:", "type:"),
-        _TRIAL.split("reason:")[0] + "reason:  ",
-        _TRIAL + "\nmore",
-        _TRIAL.replace("count:3", "count:2").replace(",f3", ""),
-        _TRIAL.replace("count:3", "count:3.0"),
-        _TRIAL.replace("count:3", "count:4"),
-        _TRIAL.replace("f2,f3", "f2,f2"),
-        _TRIAL.replace("f3", "previous"),
-        _TRIAL.replace("run", "previous"),
-        _FEEDBACK.replace("ask", "fix"),
-        _FEEDBACK.replace("ask", "previous"),
-        _FEEDBACK.replace("fix", "previous"),
-        _FEEDBACK.replace("run", "previous"),
-        _FEEDBACK.replace("action_id:fix｜", ""),
-    ],
-)
-def test_invalid_admission_is_filtered_without_retry(basis):
-    output = _experience_output()
-    draft = output["drafts"][0]
-    if basis is None:
-        draft.pop("admission_basis", None)
-    else:
-        draft["admission_basis"] = basis
-    writer = Writer(output)
-    result = extract_episode(
-        writer,
-        {"id": "e"},
-        _trial_rows(),
-        [row("previous", "user", "上一个 Episode")],
-        entry_types={"experience"},
-    )
-    assert not result["drafts"]
-    assert result["dropped_drafts"] == 1
-    assert result["draft_notes"][0]["reason"].startswith("admission_")
-    assert len(writer.inputs("episode.extract.experience")) == 1
-
-
-@pytest.mark.parametrize(
-    ("basis", "role"), [(_TRIAL, "user"), (_FEEDBACK, "user"), (_FEEDBACK, "member")]
-)
-def test_admission_evidence_is_checked_but_not_stored(basis, role):
-    output = _experience_output()
-    output["drafts"][0]["admission_basis"] = basis + ": OK"
-    messages = _trial_rows() if basis == _TRIAL else _experience_rows()
-    messages[0]["role"] = role
-    result = extract_episode(Writer(output), {"id": "e"}, messages, entry_types={"experience"})
-    (draft,) = result["drafts"]
-    assert "admission_basis" not in draft and "admission_basis" not in draft["card"]
-    assert result["dropped_drafts"] == 0
-
-
-def test_admission_keeps_qualifying_siblings_without_retry():
-    output = _experience_output()
-    draft = output["drafts"][0]
-    output["drafts"] = [
-        {**draft, "admission_basis": _TRIAL.replace("count:3", "count:2").replace(",f3", "")},
-        {**draft, "admission_basis": _TRIAL.replace("count:3", "count:4").replace("f3", "f3,f4")},
-    ]
-    messages = _trial_rows()
-    messages.insert(-2, row("f4", "tool", "延长等待时间后仍超时"))
-    writer = Writer(output)
-    result = extract_episode(writer, {"id": "e"}, messages, entry_types={"experience"})
-    assert len(result["drafts"]) == result["dropped_drafts"] == 1
-    assert result["draft_notes"][0]["reason"] == "admission_insufficient_failures"
-    assert len(writer.inputs("episode.extract.experience")) == 1
-
-
-@pytest.mark.parametrize("non_tool", ["ask", "fix"])
-def test_trial_rejects_non_tool_failure_even_with_three_tool_results(non_tool):
-    output = _experience_output()
-    draft = output["drafts"][0]
-    ids = "ask,f1,f2,f3" if non_tool == "ask" else "f1,f2,f3,fix"
-    mixed = _TRIAL.replace("count:3", "count:4").replace("f1,f2,f3", ids)
-    output["drafts"] = [
-        {**draft, "admission_basis": mixed},
-        {**draft, "admission_basis": _TRIAL},
-    ]
-    writer = Writer(output)
-    result = extract_episode(writer, {"id": "e"}, _trial_rows(), entry_types={"experience"})
-    assert len(result["drafts"]) == result["dropped_drafts"] == 1
-    assert result["draft_notes"][0]["reason"] == "admission_invalid_failure_role"
-    assert len(writer.inputs("episode.extract.experience")) == 1
-
-
-def test_admission_failure_is_excluded_from_other_retry_feedback():
-    output = _experience_output()
-    draft = output["drafts"][0]
-    initial = {
-        **output,
-        "drafts": [
-            {**draft, "admission_basis": _FEEDBACK.replace("ask", "fix")},
-            {**draft, "quote": "不在原文里的引文"},
-        ],
-    }
-    writer = Writer(initial, output)
-    result = extract_episode(writer, {"id": "e"}, _experience_rows(), entry_types={"experience"})
-    _, retry = writer.inputs("episode.extract.experience")
-    assert retry["validation_errors"]["drafts"] == [
-        {"reason": "quote_not_found", "message_id": "fix"}
-    ]
-    assert len(result["drafts"]) == result["dropped_drafts"] == 1
-    assert result["draft_notes"][0]["reason"].startswith("admission_")
-
-
-@pytest.mark.parametrize(
-    ("field", "value"),
-    [
-        ("task", None),
-        ("problem", "  "),
-        ("apply_steps", ["step"]),
-        ("validation", "  "),
-        ("signal", "none"),
-        ("signal", "tool"),
-        ("signal", ["test"]),
-        ("signal", None),
-        ("status", "candidate"),
-        ("status", "failed_attempt"),
-        ("status", None),
-        ("validation", "unsupported result"),
-    ],
-)
-def test_invalid_experience_is_filtered_before_reuse_check(field, value):
-    output = _experience_output()
-    card = output["drafts"][0]["card"]
-    if value is None:
-        del card[field]
-    else:
-        card[field] = value
-    hub = GateJudge(output, lambda *_: {})
-    result = extract_episode(hub, {"id": "e"}, _experience_rows(), entry_types={"experience"})
-    assert not result["drafts"]
-    assert result["dropped_drafts"] == 1
-    assert result["draft_notes"][0]["kind"] == "experience"
-    reason = "validation_unwitnessed" if value == "unsupported result" else f"invalid_{field}"
-    if value == "candidate":
-        reason = "admission_invalid_format"
-    assert result["draft_notes"][0]["reason"] == reason
-    assert not hub.inputs("episode.review.experience")
-
-
-def test_verified_experience_filter_keeps_other_drafts_in_the_batch():
-    output = _experience_output()
-    output["drafts"].append(
-        {
-            "kind": "decision",
-            "message_id": "ask",
-            "quote": "先查连接池再改",
-            "content": "先查连接池再改",
-        }
-    )
-    invalid = _experience_output()["drafts"][0]
-    invalid["content"] = "另一项建议"
-    invalid["card"]["status"] = "candidate"
-    output["drafts"].append(invalid)
-    hub = GateJudge(output, lambda *_: {})
-    result = extract_episode(hub, {"id": "e"}, _experience_rows())
-    assert sorted(d["kind"] for d in result["drafts"]) == ["decision", "experience"]
-    assert result["dropped_drafts"] == 1
-    (batch,) = hub.inputs("episode.review.experience")
-    assert len(batch["drafts"]) == 1
-    assert batch["drafts"][0]["card"]["status"] == "verified"
-
-
-@pytest.mark.parametrize("answer", ["yes", "unsure", "no"])
-def test_experience_review_keeps_the_verified_card_unless_rejected(answer):
-    def review(inputs):
-        result = review_reply(inputs)
-        result["reviews"][0]["has_reuse_value"] = answer
-        return result
-
-    hub = Writer(_experience_output())
-    hub.review = review
-    result = extract_episode(hub, {"id": "e"}, _experience_rows())
-    if answer == "no":
-        assert not result["drafts"]
-        assert result["draft_notes"][0]["reason"] == "experience_review_has_reuse_value"
-    else:
-        assert [draft["content"] for draft in result["drafts"]] == ["导出超时先查连接池上限"]
-        assert result["drafts"][0]["card"]["status"] == "verified"
+def test_candidate_experience_is_extracted_and_reviewed_once_without_jev():
+    hub = GateJudge(_experience_output(), lambda *_: {})
+    result = extract_episode(hub, {"id": "e"}, _experience_rows(), entry_types=["experience"])
+    assert [d["content"] for d in result["drafts"]] == ["导出超时先查连接池上限"]
+    assert not result["drafts"][0]["card"]["validation_witnessed"]
+    assert len(hub.inputs("episode.extract.experience")) == 1 and not hub.asked
+    assert len(hub.inputs("episode.review.experience")) == 1
 
 
 def test_timeline_prompt_separates_milestones_and_requires_reported_evidence():
@@ -1739,7 +1534,6 @@ def test_experience_why_and_failed_attempt_with_later_success_in_one_window(supp
         "validation": "导出测试通过",
     }
     raw = {
-        "admission_basis": "type:feedback｜feedback_id:ask｜action_id:fix｜success_id:test｜reason:分批导出通过测试",
         "kind": "experience",
         "content": "分批导出",
         "quote": quote,
@@ -1748,13 +1542,6 @@ def test_experience_why_and_failed_attempt_with_later_success_in_one_window(supp
         "card": card,
     }
     hub = Writer({"drafts": [raw], "episode_summary": "导出订单"})
-
-    def review(inputs):
-        result = review_reply(inputs)
-        result["reviews"][0]["why_check"] = "yes" if supported else "no"
-        return result
-
-    hub.review = review
     (draft,) = extract_episode(hub, {"id": "e"}, messages, entry_types={"experience"})["drafts"]
     assert "reason_quote" not in draft
     assert draft["card"]["why"] == (reason if supported else None)
@@ -1763,30 +1550,18 @@ def test_experience_why_and_failed_attempt_with_later_success_in_one_window(supp
     assert draft["card"]["validation_witnessed"] is True
 
 
-@pytest.mark.parametrize("verdict", ["yes", "no", "unsure"])
-def test_why_uses_only_verified_context_in_the_experience_review(verdict):
+def test_why_must_appear_in_verified_context():
     cause = "慢查询长期占用池中连接"
-    output = _experience_output()
-    raw = output["drafts"][0]
-    raw["context"] = [{"message_id": "ask", "quote": cause}]
-    raw["card"]["why"] = "慢查询使可用连接不足"
     rows = _experience_rows()
     rows[0]["content"] += "。" + cause + "。"
-
-    def review(inputs):
-        (item,) = inputs["drafts"]
-        assert item["context"] == [cause]
-        assert item["quote"] == raw["quote"]
-        assert item["card"]["why"] == raw["card"]["why"]
-        result = review_reply(inputs)
-        result["reviews"][0]["why_check"] = verdict
-        return result
-
-    hub = Writer(output)
-    hub.review = review
-    (draft,) = extract_episode(hub, {"id": "e"}, rows, entry_types={"experience"})["drafts"]
-    assert draft["card"]["why"] == (raw["card"]["why"] if verdict == "yes" else None)
-    assert len(hub.inputs("episode.review.experience")) == 1
+    for reason in [cause, "慢查询使可用连接不足"]:
+        output = _experience_output()
+        raw = output["drafts"][0]
+        raw["context"] = [{"message_id": "ask", "quote": cause}]
+        raw["card"]["why"] = reason
+        hub = Writer(output)
+        (draft,) = extract_episode(hub, {"id": "e"}, rows, entry_types={"experience"})["drafts"]
+        assert draft["card"]["why"] == (cause if reason == cause else None)
 
 
 def test_shortened_experience_quotes_restore_only_the_main_quote():
@@ -1814,21 +1589,18 @@ def test_shortened_experience_quotes_restore_only_the_main_quote():
     )
 
 
-def test_extraction_reviews_long_experience_without_chatter():
+def test_extraction_keeps_long_source_without_chatter():
     output = _experience_output()
     output["drafts"][0]["context"] = [{"message_id": "ask", "quote": "先查连接池"}]
     messages = _experience_rows()
     messages[1]["content"] += "x" * 900
     hub = GateJudge(output, lambda *_: {})
     extract_episode(hub, {"id": "e"}, messages, entry_types={"experience"})
-    (batch,) = hub.inputs("episode.review.experience")
-    (item,) = batch["drafts"]
-    assert batch["episode"][1]["content"] == messages[1]["content"]
-    assert item["context"] == ["先查连接池"]
-    assert item["quote"] == output["drafts"][0]["quote"]
-    (question,) = hub.prompts_for("episode.review.experience")
-    assert "信号错误" in question and "不重判准入或重算失败次数" in question
-    assert "无法判断卡片是否可复用时，答 unsure" in question
+    assert not hub.asked
+    assert (
+        hub.inputs("episode.extract.experience")[0]["episode"][1]["content"]
+        == messages[1]["content"]
+    )
 
 
 @pytest.mark.parametrize("role", ["tool", "assistant", "user"])
@@ -1837,17 +1609,10 @@ def test_user_confirmation_requires_member_source(role):
     output["drafts"][0]["card"].update(
         signal="user", validation="我确认修复有效", status="verified"
     )
-    output["drafts"][0]["admission_basis"] = _FEEDBACK.replace(
-        "success_id:run", "success_id:confirmation"
-    )
     messages = [*_experience_rows(), row("confirmation", role, "我确认修复有效")]
     hub = GateJudge(output, lambda *_: {})
-    result = extract_episode(hub, {"id": "e"}, messages, entry_types={"experience"})
-    if role == "user":
-        assert result["drafts"][0]["card"]["validation_witnessed"] is True
-    else:
-        assert not result["drafts"]
-        assert result["draft_notes"][0]["reason"] == "validation_unwitnessed"
+    (draft,) = extract_episode(hub, {"id": "e"}, messages, entry_types={"experience"})["drafts"]
+    assert draft["card"]["validation_witnessed"] is (role == "user")
     assert not any(s == "episode.experience.validation" for s, *_ in hub.asked)
 
 
@@ -1862,7 +1627,7 @@ def test_omission_match_requires_one_pair_in_a_single_clipped_field():
     assert not omitted_spans("a+b c?", "a+ …[省略]…")
 
 
-def test_validation_does_not_join_messages_and_uses_only_selected_clipped_source():
+def test_validation_does_not_join_messages_or_guess_between_clipped_sources():
     from memos.project_memory.extract.common import _witness_validations
 
     ms = [
@@ -1875,18 +1640,13 @@ def test_validation_does_not_join_messages_and_uses_only_selected_clipped_source
         {"kind": "experience", "draft_id": str(i), "card": {"validation": s, "signal": "test"}}
         for i, s in enumerate(["left right", "start …[省略]… end", "start 1 end"])
     ]
-    _witness_validations(
-        cards,
-        ms,
-        success_ids={"0": "l", "1": "b", "2": "a"},
-        truncated={"a": ["/content"], "b": ["/content"]},
-    )
-    assert [d["card"]["validation_witnessed"] for d in cards] == [False, True, True]
-    _witness_validations(cards, ms, success_ids={"0": "l", "1": "b", "2": "a"}, truncated={})
+    _witness_validations(cards, ms, truncated={"a": ["/content"], "b": ["/content"]})
+    assert [d["card"]["validation_witnessed"] for d in cards] == [False, False, True]
+    _witness_validations(cards, ms, truncated={})
     assert not cards[1]["card"]["validation_witnessed"]
 
 
-def test_validation_fallback_uses_late_evidence_and_one_shared_budget():
+def test_validation_matches_late_evidence_without_joining_unrelated_spans():
     from memos.project_memory.extract.common import _witness_validations
 
     left = "passed test_connection_one"
@@ -1906,40 +1666,8 @@ def test_validation_fallback_uses_late_evidence_and_one_shared_budget():
             [left, left + " …[省略]… " + right, "no match", "second result " + right + " extra"]
         )
     ]
-    calls = []
-
-    def judge(scope, state, questions):
-        calls.append((scope, state, questions))
-        return {k: Answer(k, "yes") for k in questions}
-
-    _witness_validations(
-        cards, messages, judge, success_ids={"0": "one", "1": "one", "2": "head", "3": "two"}
-    )
-    (call,) = calls
-    assert call[0] == "episode.experience.validation"
-    assert set(call[2]) == {"witnessed:1", "witnessed:2", "witnessed:3"}
-    snippets = call[1]["episode"]
-    assert sum(len(s["text"]) for s in snippets) <= 6000
-    text = " ".join(s["text"] for s in snippets)
-    assert left in text and right in text and "early context" in text
-    assert text.count(right) == 1
-    for snippet in snippets:
-        assert len(snippet["draft_ids"]) == 1
-        if "1" in snippet["draft_ids"]:
-            assert right not in snippet["text"] and "early context" not in snippet["text"]
-    assert "check pool" in str(call)
-    assert all(d["card"]["validation_witnessed"] for d in cards)
-
-
-def test_validation_context_preserves_distant_hits_in_one_tool_result():
-    from memos.project_memory.extract.soft import _validation_context
-
-    left, right = "run integration suite", "integration suite passed"
-    sources = [("a", "tool", left + "x" * 12000 + right)]
-    excerpts = _validation_context({"d": {"validation": f"{left} …[省略]… {right}!"}}, sources)
-    text = " ".join(item["text"] for item in excerpts)
-    assert left in text and right in text
-    assert len(text) <= 6001
+    _witness_validations(cards, messages)
+    assert [d["card"]["validation_witnessed"] for d in cards] == [True, False, False, False]
 
 
 def _tool_explanation(mid, content, role="assistant", **kwargs):
@@ -2062,7 +1790,6 @@ def test_experience_budget_checkpoint_uses_actual_clipped_sources(length, budget
         row("tail", "assistant", "y" * 1000),
     ]
     item = output["drafts"][0]
-    item["admission_basis"] = _FEEDBACK.replace("success_id:run", "success_id:fix")
     item["quote"] = text if length == 200 else short
     item["card"]["validation"] = short
     states = []
@@ -2075,13 +1802,9 @@ def test_experience_budget_checkpoint_uses_actual_clipped_sources(length, budget
         entry_types={"experience"},
         on_window=states.append,
     )
-    if length > 512:
-        (draft,) = result["drafts"]
-        assert draft["quote"] == text
-        assert draft["card"]["validation_witnessed"] is True
-    else:
-        assert not result["drafts"]
-        assert result["draft_notes"][0]["reason"] == "validation_unwitnessed"
+    (draft,) = result["drafts"]
+    assert draft["quote"] == text
+    assert draft["card"]["validation_witnessed"] is (length > 512)
     assert "fix" in states[-1]["input_truncations"]
     paths = states[-1]["experience_truncations"].get("fix", [])
     # At 330 the upstream clipper drops the attachment. At 390 it keeps an excerpt.
@@ -2096,313 +1819,5 @@ def test_experience_budget_checkpoint_uses_actual_clipped_sources(length, budget
         entry_types={"experience"},
         checkpoint=states[-1],
     )
-    assert [scope for scope, _ in resume.calls] == (
-        ["episode.review.experience"] if result["drafts"] else []
-    )
-    assert restored["drafts"] == result["drafts"]
-    assert restored["dropped_drafts"] == result["dropped_drafts"]
-
-
-@pytest.mark.parametrize("case", ["empty", "call", "same_call", "same_output", "attachment"])
-def test_trial_counts_executions_not_similar_text(case):
-    output = _experience_output()
-    output["drafts"][0]["admission_basis"] = _TRIAL
-    rows = _trial_rows()
-    for i in range(1, 4):
-        rows[i].update(tool_call_id=str(i), content="timeout")
-    if case == "empty":
-        rows[2]["content"] = " "
-    elif case == "call":
-        rows[2].update(
-            role="assistant", content="", tool_calls=[{"id": "t", "function": {"name": "test"}}]
-        )
-    elif case == "same_call":
-        rows[2]["tool_call_id"] = "1"
-    elif case == "attachment":
-        rows[2].update(content="", attachments=[{"status": "done", "text": "timeout"}])
-    hub = Writer(output)
-    result = extract_episode(hub, {"id": "e"}, rows, entry_types={"experience"})
-    assert bool(result["drafts"]) == (case in {"same_output", "attachment"})
-    assert len(hub.inputs("episode.extract.experience")) == 1
-
-
-@pytest.mark.parametrize("signal", ["user", "test"])
-def test_success_id_cannot_borrow_a_validation_from_another_message(signal):
-    output = _experience_output()
-    output["drafts"][0]["card"]["signal"] = signal
-    rows = _experience_rows()
-    rows[0]["content"] += " 12 passed in 0.8s"
-    if signal == "test":
-        rows[-1]["content"] = "still failing"
-    hub = GateJudge(output, lambda *_: {})
-    result = extract_episode(hub, {"id": "e"}, rows, entry_types={"experience"})
-    assert not result["drafts"]
-    reviews = [state for scope, state, _ in hub.asked if scope == "episode.experience.validation"]
-    assert len(reviews) == (signal == "test")
-    if reviews:
-        assert "still failing" in str(reviews) and "12 passed" not in str(reviews)
-
-
-@pytest.mark.parametrize(
-    "invalid", ["feedback", "action", "mismatch", "old_success", "old_quote", None]
-)
-def test_feedback_across_late_uploaded_turns_requires_each_context(invalid):
-    ask, fix, run = _experience_rows()
-    ask.update(turn_id="early")
-    fix.update(turn_id="early")
-    run.update(turn_id="late", chat_time="2026-11-19T09:10:00+08:00")
-    later = row(
-        "continue", "user", "继续验证" + "x" * 640, turn_id="late", chat_time=run["chat_time"]
-    )
-    output = _experience_output()
-    d = output["drafts"][0]
-    refs = [{"message_id": m["message_id"], "quote": m["content"]} for m in (ask, fix)]
-    d.update(message_id="run", quote=run["content"], context=refs)
-    if invalid == "feedback":
-        refs.pop(0)
-    elif invalid == "action":
-        refs.pop()
-    elif invalid == "mismatch":
-        refs[1]["quote"] = "错误引文"
-    elif invalid == "old_success":
-        d["admission_basis"] = _FEEDBACK.replace("success_id:run", "success_id:fix")
-        d["card"]["validation"] = fix["content"]
-    elif invalid == "old_quote":
-        d.update(message_id="fix", quote=fix["content"])
-    hub = Writer({"episode_summary": "导出超时", "drafts": [], "carry": str(refs)}, output)
-    out = extract_episode(
-        hub, {"id": "e"}, [later, run, ask, fix], entry_types={"experience"}, input_budget=250
-    )
-    assert out["windows_done"] == 2
-    assert len(hub.inputs("episode.extract.experience")) == 2
-    if invalid:
-        assert not out["drafts"] and out["draft_notes"][0]["reason"].startswith("admission_")
-    else:
-        assert [ref["message_id"] for ref in out["drafts"][0]["context_refs"]] == ["ask", "fix"]
-
-
-def test_success_binding_survives_partial_and_complete_window_resume():
-    states = []
-    messages = _experience_rows()
-    result = extract_episode(
-        Writer(_experience_output()),
-        {"id": "e"},
-        messages,
-        entry_types={"experience"},
-        on_window=states.append,
-    )
-    (draft,) = result["drafts"]
-    assert "success_id" not in json.dumps(result)
-    for state in (next(s for s in states if s["window"]["drafts"]), states[-1]):
-        assert state["experience_success_ids"] == {draft["draft_id"]: "run"}
-        resumed = extract_episode(
-            Writer(_experience_output()),
-            {"id": "e"},
-            messages,
-            entry_types={"experience"},
-            checkpoint=json.loads(json.dumps(state)),
-        )
-        assert resumed["drafts"] == result["drafts"]
-
-
-@pytest.mark.parametrize("include_report", [False, True])
-def test_late_trial_counts_earlier_failures_without_context_and_uses_success_attachment(
-    include_report,
-):
-    ask, first, second, third, fix, run = _trial_rows()
-    report = row("report", "assistant", "调整队列后仍超时")
-    first["content"] += "x" * 600
-    later = row("next", "user", "继续复验")
-    for message in (later, third, fix, run):
-        message.update(turn_id="next", chat_time="2026-11-19T09:10:00+08:00")
-    run.update(content="", attachments=[{"status": "done", "text": "12 passed in 0.8s"}])
-    output = _experience_output()
-    basis = _TRIAL
-    carry = "role=tool f1 重启、f2 调整队列仍超时"
-    if include_report:
-        basis = basis.replace("count:3", "count:4").replace("f2,f3", "f2,report,f3")
-        carry += "，report 转述超时"
-    output["drafts"][0]["admission_basis"] = basis
-    writer = Writer({"episode_summary": "导出超时", "carry": carry, "drafts": []}, output)
-    result = extract_episode(
-        writer,
-        {"id": "e"},
-        [later, third, fix, run, ask, first, second, report],
-        entry_types={"experience"},
-        input_budget=285,
-    )
-    assert result["windows_done"] == 2
-    assert len(writer.inputs("episode.extract.experience")) == 2
-    if include_report:
-        assert not result["drafts"]
-        assert result["dropped_drafts"] == 1
-        assert result["draft_notes"][0]["reason"] == "admission_invalid_failure_role"
-        return
-    (draft,) = result["drafts"]
-    assert draft["context_refs"] == []
-    assert draft["card"]["validation_witnessed"] is True
-
-
-def _correction():
-    quote = "只比总数会漏检，请逐个比较编号的出现次数。"
-    return {
-        "kind": "experience",
-        "origin": "member",
-        "message_id": "ask",
-        "quote": quote,
-        "content": "核对导入时逐个比较编号的出现次数。",
-        "admission_basis": "type:feedback｜feedback_id:ask｜reply_id:reply｜reason:成员纠正后仅收到回复",
-        "card": {
-            "task": "核对导入",
-            "problem": "只比总数会漏检",
-            "apply_conditions": "编号允许重复",
-            "apply_steps": "逐个比较编号的出现次数。",
-            "validation": None,
-            "signal": "none",
-            "status": "candidate",
-        },
-    }
-
-
-@pytest.mark.parametrize("member,agent", [("user", "assistant"), ("member", "agent")])
-def test_candidate_binds_reply_without_claiming_success(member, agent):
-    draft = _correction()
-    draft["card"]["validation_witnessed"] = True
-    writer = Writer({"episode_summary": "纠正核对方法", "drafts": [draft]})
-    messages = [row("ask", member, draft["quote"]), row("reply", agent, "明白了。")]
-    result = extract_episode(writer, {"id": "e"}, messages)
-    (stored,) = result["drafts"]
-    assert stored["card"] == {**draft["card"], "why": None, "validation_witnessed": False}
-    assert stored["origin"] == "member"
-    assert not {"reply_id", "feedback_id", "success_id", "admission_basis"} & stored.keys()
-    (sent,) = writer.inputs("episode.review.experience")[0]["drafts"]
-    assert sent["reply_id"] == "reply" and "success_id" not in sent
-    assert sent["message_id"] == "ask" and sent["quote"] == draft["quote"]
-
-
-def _assert_candidate_rejected(draft, messages):
-    writer = Writer({"episode_summary": "核对", "drafts": [draft]})
-    result = extract_episode(writer, {"id": "e"}, messages, entry_types={"experience"})
-    assert not result["drafts"]
-    assert not writer.inputs("episode.review.experience")
-
-
-@pytest.mark.parametrize(
-    "before,after",
-    [
-        ([], []),
-        ([], [row("reply", "assistant", " ", tool_calls=[{"function": {"name": "check"}}])]),
-        ([], [row("reply", "tool", "明白了。")]),
-        ([], [row("reply", "assistant", "明白了。", turn_id="other")]),
-        ([row("reply", "assistant", "明白了。")], []),
-    ],
-    ids=["absent", "tool-call-only", "wrong-role", "other-turn", "before-feedback"],
-)
-def test_candidate_needs_later_reply_in_same_turn(before, after):
-    draft = _correction()
-    messages = [*before, row("ask", "user", draft["quote"]), *after]
-    _assert_candidate_rejected(draft, messages)
-
-
-@pytest.mark.parametrize(
-    "fields,card",
-    [
-        ({"origin": None}, {}),
-        ({"message_id": "reply", "quote": "明白了。"}, {}),
-        ({"admission_basis": "type:feedback｜reply_id:reply｜feedback_id:ask｜reason:仅回复"}, {}),
-        ({}, {"validation": "明白了。"}),
-        ({}, {"signal": "user"}),
-        ({}, {"apply_steps": " "}),
-        ({}, {"status": "verified", "validation": "明白了。", "signal": "review"}),
-    ],
-)
-def test_invalid_candidate_never_reaches_review(fields, card):
-    draft = {**_correction(), **fields}
-    draft["card"].update(card)
-    _assert_candidate_rejected(
-        draft, [row("ask", "user", _correction()["quote"]), row("reply", "assistant", "明白了。")]
-    )
-
-
-def test_candidate_requires_explicit_null_validation():
-    draft = _correction()
-    del draft["card"]["validation"]
-    _assert_candidate_rejected(
-        draft, [row("ask", "user", draft["quote"]), row("reply", "assistant", "明白了。")]
-    )
-
-
-def test_trial_cannot_be_downgraded_to_candidate():
-    draft = _correction()
-    draft["admission_basis"] = _TRIAL
-    messages = _trial_rows()
-    messages[0]["content"] = draft["quote"]
-    _assert_candidate_rejected(draft, messages)
-
-
-@pytest.mark.parametrize("change", [None, "problem", "apply_conditions", "apply_steps", "rejected"])
-def test_later_verified_feedback_supersedes_only_matching_reviewed_candidate(change):
-    candidate = _correction()
-    verified = {
-        **candidate,
-        "admission_basis": "type:feedback｜feedback_id:ask｜action_id:fix｜success_id:run｜reason:已核对",
-        "message_id": "fix",
-        "quote": "逐个比较编号的出现次数。",
-        "origin": "delegated",
-        "context": [{"message_id": "ask", "quote": candidate["quote"]}],
-        "card": {
-            **candidate["card"],
-            "status": "verified",
-            "validation": "核对通过",
-            "signal": "test",
-        },
-    }
-    if change and change != "rejected":
-        verified["card"][change] += "另查缺失编号。"
-    later = {"turn_id": "later", "chat_time": "2026-11-19T09:10:00+08:00"}
-    messages = [
-        row("ask", "user", candidate["quote"]),
-        row("reply", "assistant", "明白。" + " " * 600),
-        row("go", "user", "开始核对", **later),
-        row("fix", "assistant", verified["quote"], **later),
-        row("run", "tool", "核对通过", **later),
-    ]
-    writer = Writer(
-        {"episode_summary": "成员纠正", "drafts": [candidate]},
-        {"episode_summary": "执行通过", "drafts": [verified]},
-    )
-
-    def review(inputs):
-        output = review_reply(inputs)
-        for sent, verdict in zip(inputs["drafts"], output["reviews"], strict=True):
-            if change == "rejected" and "success_id" in sent:
-                verdict["facts_supported"] = "no"
-        return output
-
-    writer.review = review
-    saved = []
-    options = {"input_budget": 285, "entry_types": {"experience"}}
-    result = extract_episode(writer, {"id": "e"}, messages, on_window=saved.append, **options)
-    assert result["windows_done"] == 2
-    assert sum(len(batch["drafts"]) for batch in writer.inputs("episode.review.experience")) == 2
-    expected = {"verified", "candidate"}
-    if change is None:
-        expected.remove("candidate")
-    elif change == "rejected":
-        expected.remove("verified")
-    assert {d["card"]["status"] for d in result["drafts"]} == expected
-    assert result["dropped_drafts"] == 2 - len(expected)
-    resumed = extract_episode(writer, {"id": "e"}, messages, checkpoint=saved[-1], **options)
-    assert resumed["drafts"] == result["drafts"]
-
-
-def test_candidate_keeps_member_evidence_when_reply_has_an_agent_note():
-    draft = {**_correction(), "note": "n1"}
-    messages = [
-        row("ask", "user", draft["quote"]),
-        row("reply", "assistant", "明白。<experience_note>以后注意核对。</experience_note>"),
-    ]
-    hub = Writer({"episode_summary": "核对导入", "drafts": [draft]})
-    (stored,) = extract_episode(hub, {"id": "e"}, messages)["drafts"]
-    assert "experience_note" not in stored
-    assert "signal" not in stored and stored["card"]["signal"] == "none"
+    assert [scope for scope, _ in resume.calls] == ["episode.review.experience"]
+    assert restored["drafts"][0]["card"]["validation_witnessed"] is (length > 512)

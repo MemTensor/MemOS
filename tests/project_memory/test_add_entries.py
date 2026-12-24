@@ -46,7 +46,7 @@ def test_formation_episodes_commit_their_entries_and_receipts(add_store, project
                        embedding_model_id="m")  # fmt: skip
     first = _add(acceptance, "t1", "Pool size is 8 connections.", conversation="a")
     drain(project_db, steps)
-    assert acceptance.status("t1", "member")["status"] == "completed"  # staged for now
+    assert acceptance.status("t1", "member")["status"] == "running"  # staged for now
     second = _add(acceptance, "t2", "Keep the pool at 8 per worker.", conversation="b")
     drain(project_db, steps)
 
@@ -101,7 +101,7 @@ def _lane_hub():
         if scope == "episode.review.experience":
             return review_reply(inputs)
         if scope == "episode.summary" or scope.startswith("episode.extract."):
-            message = inputs["episode"][-1]
+            message = inputs["episode"][0]
             text = message["content"]
             draft = {"message_id": message["id"], "quote": text, "content": text}
             drafts = (
@@ -109,11 +109,7 @@ def _lane_hub():
                 if text.startswith("Pool size")
                 else [{**draft, "kind": "timeline"},
                       {**draft, "kind": "experience",
-                       "admission_basis": (f"type:feedback｜feedback_id:{inputs['episode'][0]['id']}｜"
-                                           f"action_id:{message['id']}｜success_id:{message['id']}｜"
-                                           "reason:Pool tuning confirmed"),
-                       "card": {"task": "pool", "problem": text, "apply_steps": text,
-                                "validation": text, "signal": "test", "status": "verified"}}]
+                       "card": {"task": "pool", "problem": text, "apply_steps": text}}]
             )  # fmt: skip
             return extract_reply(
                 scope, {"episode_summary": "connection pool sizing " + text, "drafts": drafts}
@@ -147,7 +143,7 @@ def _lane_hub():
 
     hub.write.side_effect = write
     # Each Episode continues the previous one, and a recalled card is relevant.
-    keep = {"episode.boundary", "exp.relevant", "exp.gate"}
+    keep = {"episode.boundary", "exp.relevant"}
     hub.judge.side_effect = lambda scope, state, questions: {
         q: Answer(q, "yes" if scope in keep else "no") for q in questions
     }
@@ -158,7 +154,7 @@ def _lane_hub():
     "status,with_timeline",
     [("failed_attempt", False), ("failed_attempt", True), ("candidate", True), ("verified", True)],
 )
-def test_experience_storage_requires_verified_success(
+def test_experience_storage_filters_by_status_only(
     add_store, project_db, space, status, with_timeline
 ):
     hub = _lane_hub()
@@ -177,13 +173,13 @@ def test_experience_storage_requires_verified_success(
             draft["card"].update(
                 status=status,
                 failed_attempt=failure,
-                signal="none" if status == "candidate" else "test",
+                signal="none" if status == "candidate" else "user",
                 validation=None if status == "candidate" else text,
             )
         return result
 
     hub.write.side_effect = write
-    eid = _add(AddAcceptance(add_store, db=project_db), "export", "Retry export.", reply=text)
+    eid = _add(AddAcceptance(add_store, db=project_db), "export", text)
     drain(project_db, _all_steps(project_db, add_store, hub))
     episode = add_store.load_episode(eid)
     assert episode["stage"] == 5
@@ -195,11 +191,12 @@ def test_experience_storage_requires_verified_success(
         assert episode["outcome"] == "skipped"
         assert not episode["drafts"] and not rows
     cards = [row["extra"] for row in rows if row["entry_type"] == "experience"]
-    if status != "verified":
+    if status == "failed_attempt":
         assert not cards
         assert not any(
             call.args[0] == "episode.review.experience" for call in hub.write.call_args_list
         )
+        assert "DRAFT_EXPERIENCE_REVIEW_FAILED_ATTEMPT" in episode["warnings"]
     else:
         (card,) = cards
         assert card["exp_status"] == status
@@ -216,20 +213,8 @@ def _two_attached(add_store, project_db, hub, first, second):
     _add(acceptance, "t0", "Pool size is 8 connections.", conversation="seed")
     drain(project_db, steps)
     assert _runtime(add_store, project_db, hub, formation_count=1).form_space("s")["ran"]
-    ids = []
-    for task, text, chat in (("t1", first, "a"), ("t2", second, "b")):
-        if text.startswith("Pool size"):
-            ids.append(_add(acceptance, task, text, conversation=chat))
-        else:
-            ids.append(
-                _add(
-                    acceptance,
-                    task,
-                    "The pool settings still cause timeouts. Adjust them and retest.",
-                    conversation=chat,
-                    reply=text,
-                )
-            )
+    ids = [_add(acceptance, "t1", first, conversation="a"),
+           _add(acceptance, "t2", second, conversation="b")]  # fmt: skip
     drain(project_db, steps[:3])
     assert [add_store.load_episode(eid)["stage"] for eid in ids] == [4, 4]
     (topic,) = add_store.read_topics("s")
@@ -286,10 +271,7 @@ def _lanes(add_store, episode_id):
 
 
 def test_entry_commits_on_one_topic_do_not_conflict(add_store, project_db, space, monkeypatch):
-    first, second = (
-        "Raised the pool after timeouts. Pool tests passed.",
-        "Lowered the idle timeout. Pool tests passed.",
-    )
+    first, second = "Raised the pool after timeouts.", "Lowered the idle timeout."
     ctx, ids, before = _two_attached(add_store, project_db, _lane_hub(), first, second)
     runs = _race(monkeypatch, project_db, ctx)
     assert sorted(runs) == sorted((eid, 0) for eid in ids)  # no retry: no version failure
@@ -503,7 +485,7 @@ def test_partial_staging_repair_preserves_completed_drafts():
 def test_concurrent_same_experience_refreshes_only_new_candidate(
     add_store, project_db, space, monkeypatch
 ):
-    text = "Raised the pool after timeouts. Pool tests passed."
+    text = "Raised the pool after timeouts."
     ctx, _, _ = _two_attached(add_store, project_db, _lane_hub(), text, text)
     runs = _race(monkeypatch, project_db, ctx)
     late = add_store.load_episode(runs[0][0])
@@ -551,13 +533,7 @@ def test_s4_publishes_ready_entries_before_slow_kind(
     if detached:
         acceptance = AddAcceptance(add_store, db=project_db)
         _add(acceptance, "t0", "Pool size is 8 connections.", conversation="seed")
-        eid = _add(
-            acceptance,
-            "t1",
-            "The pool settings still cause timeouts. Adjust them and retest.",
-            conversation="a",
-            reply=text,
-        )
+        eid = _add(acceptance, "t1", text, conversation="a")
         drain(project_db, _all_steps(project_db, add_store, hub))
         runtime = _runtime(add_store, project_db, hub, formation_count=2)
         if slow == "plan_status":
@@ -763,44 +739,3 @@ def _restart_after_publications(add_store, project_db, hub):
         job
     )
     return stored
-
-
-def test_unexecuted_member_correction_stores_candidate_alone(add_store, project_db, space):
-    hub = _lane_hub()
-    original = hub.write.side_effect
-    correction = "Comparing totals misses duplicates. Compare counts per ID instead."
-
-    def write(scope, prompt, inputs):
-        if scope == "episode.extract.timeline":
-            return {"drafts": []}
-        result = original(scope, prompt, inputs)
-        if scope == "episode.extract.experience":
-            member, reply = inputs["episode"]
-            (draft,) = result["drafts"]
-            draft.update(
-                message_id=member["id"],
-                quote=correction,
-                origin="member",
-                content=correction,
-                admission_basis=f"type:feedback｜feedback_id:{member['id']}｜reply_id:{reply['id']}｜reason:Correction acknowledged",
-            )
-            draft["card"].update(
-                task="Check import",
-                problem="Totals miss duplicates",
-                apply_steps="Compare counts per ID.",
-                status="candidate",
-                signal="none",
-                validation=None,
-            )
-        return result
-
-    hub.write.side_effect = write
-    _add(AddAcceptance(add_store, db=project_db), "import", correction, reply="Understood.")
-    drain(project_db, _all_steps(project_db, add_store, hub))
-    with add_store.transaction(readonly=True) as cur:
-        cur.execute("SELECT entry_type, extra FROM project_entries")
-        (entry,) = cur.fetchall()
-    assert entry["entry_type"] == "experience"
-    extra = entry["extra"]
-    assert extra["exp_status"] == "candidate"
-    assert extra["signal"] == "none" and extra["card"]["validation"] is None

@@ -1,10 +1,9 @@
-"""Shared chatter screening and post-extraction experience checks."""
+"""Optional chatter screening shared by all extraction tasks in a window."""
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from memos.project_memory.add_evidence import text_at
 from memos.project_memory.judge import noul
 
 
@@ -40,14 +39,3 @@ def chatter(judge: Callable | None, rows: list[dict]) -> bool:
     answers = judge(CHATTER_SCOPE, state, {"chatter": noul(CHATTER_QUESTION)})
     answer = answers.get("chatter")
     return answer is not None and answer.is_yes
-
-
-def experience_context(draft: dict, messages: dict[str, dict]) -> list[str]:
-    """Return only the original spans that passed context verification for this draft."""
-    context = []
-    for ref in draft.get("context_refs", []):
-        source = messages.get(ref["message_id"])
-        if source:
-            text = text_at(source, ref["source_path"]) or ""
-            context.append(text[ref["start"] : ref["end"]])
-    return context

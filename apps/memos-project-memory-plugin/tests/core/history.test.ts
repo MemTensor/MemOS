@@ -1,6 +1,6 @@
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { accountSpaces, Store, PluginService } from '../helpers/configured-service.ts';
+import { accountSpaces, codexProject, Store, PluginService } from '../helpers/configured-service.ts';
 import { Deliveries, type HistoryRecord } from '../../src/storage/deliveries.ts';
 import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -145,7 +145,8 @@ import { captureUploads } from '../helpers/capture-uploads.ts';
       const home = await mkdtemp(join(tmpdir(),'pm-auto-history-codex-')), root='/project';
       const store = new Store(':memory:'), history = new HistoryService(store,{codexRoots:[home]});
       t.after(async()=>{history.close();store.close();await rm(home,{recursive:true,force:true});});
-      const {scopeId} = store.bindProject('P',root,'space','http://fixture','codex-cli');
+      const native = codexProject(store, root, ['parent'], 'P');
+      const {scopeId} = store.bindProject('P',root,'space','http://fixture','codex-cli','',false,native);
       const stamp=(n:number)=>'2026-12-01T00:00:'+String(n).padStart(2,'0')+'.000Z';
       const row=(type:string,payload:object,n:number)=>JSON.stringify({type,payload,ordinal:n,timestamp:stamp(n)})+'\n';
       const msg=(role:string,text:string,n:number)=>row('response_item',{type:'message',id:text,role,content:text},n);
@@ -316,8 +317,9 @@ import { captureUploads } from '../helpers/capture-uploads.ts';
           }
           await writeFile(join(roots,'rollout-'+id+'.jsonl'),rows.map(row=>JSON.stringify(row)).join('\n')+'\n');
       }
-      return {get service(){return service;},root,roots,time,sent,
-          bind: (id:string) => service.bindProject({root,agentType:'codex-cli',spaceId:id}),
+      const { id: hostProjectId } = codexProject(service.store, root, ['A', 'B']);
+      return {get service(){return service;},hostProjectId,roots,time,sent,
+          bind: (id:string) => service.bindProject({hostProjectId,agentType:'codex-cli',spaceId:id}),
           failNext(){failOnce=true;},async reopen(){await service.stop();service=open();mockCloud();}};
   }
 
@@ -388,7 +390,7 @@ import { captureUploads } from '../helpers/capture-uploads.ts';
       const local = await listen(createLocalServer(f.service));
       f.service.start();
       const response = await fetch(local+'/api/projects',{method:'POST',headers:{'Content-Type':'application/json'},
-          body:JSON.stringify({root:f.root,agentType:'codex-cli',spaceId:'fixture'})});
+          body:JSON.stringify({hostProjectId:f.hostProjectId,agentType:'codex-cli',spaceId:'fixture'})});
       assert.equal(response.status,200,await response.text());
       await t.waitFor(() => assert.equal(f.service.store.row('SELECT phase FROM auto_history_jobs')?.phase,'done'),{timeout:10000});
       assert.deepEqual(batches.flatMap(b => b.messages.map(m=>m.chat_time)),
@@ -461,7 +463,8 @@ import { captureUploads } from '../helpers/capture-uploads.ts';
    const data=join(dir,'data');let service=new PluginService(data,{home:dir,codexRoots:[sources]});
    t.after(async()=>{await service.stop();await rm(dir,{recursive:true,force:true});});
    service.configure({apiKey:'fixture-key',uploadMaxTokens:800}); accountSpaces(service, 'A','B');
-   const project=await service.bindProject({root,spaceId:'A',agentType:'codex-cli'});
+   const { id: hostProjectId } = codexProject(service.store, root, ['old', 'new']);
+   const project=await service.bindProject({hostProjectId,spaceId:'A',agentType:'codex-cli'});
    assert.equal(service.store.row('SELECT phase FROM auto_history_jobs')?.phase,'scan');
    assert.equal(service.store.rows('SELECT id FROM traces').length,0);
    let pauseAfterFirst = true;
@@ -508,7 +511,7 @@ import { captureUploads } from '../helpers/capture-uploads.ts';
    assert.ok(messages.every(message=>message.chat_time===originals.find(original=>original.content.startsWith(String(message.content).slice(0,4)))?.chat_time));
    await service.sync();assert.equal(uploads.length,4);
    service.unbind(project.scopeId,'B');
-   await service.bindProject({root,spaceId:'B',agentType:'codex-cli'});
+   await service.bindProject({hostProjectId,spaceId:'B',agentType:'codex-cli'});
    await service.sync();assert.equal(uploads.length,8);
    assert.ok(uploads.slice(4).every(body=>body.space_ids[0]==='B'));
    const frozen=service.store.rows("SELECT id,messages,attempts,status FROM batches WHERE uploaded=1 ORDER BY id");

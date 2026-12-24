@@ -87,7 +87,7 @@ def hub_for(*, cluster=True, assign=None, continues="yes"):
     def judge(scope, _state, questions):
         if scope == "episode.boundary":
             return {q: Answer(q, continues) for q in questions}
-        if scope in {"exp.relevant", "exp.gate"}:
+        if scope == "exp.relevant":
             return {q: Answer(q, "yes") for q in questions}
         return {q: Answer(q, "no") for q in questions}
 
@@ -101,14 +101,11 @@ def _steps(project_db, store, hub, **settings):
     return [SegmentStep(project_db, ctx), ExtractStep(project_db, ctx), TopicStep(project_db, ctx)]
 
 
-def _add(acceptance, task, text, conversation="chat", *, reply=None):
-    messages = [{"message_id": task, "role": "user", "content": text}]
-    if reply is not None:
-        messages.append({"message_id": f"{task}-reply", "role": "assistant", "content": reply})
+def _add(acceptance, task, text, conversation="chat"):
     acceptance.accept(
         SimpleNamespace(task_id=task, user_id="member", space_ids=["s"],
                         session_id=conversation,
-                        messages=messages)
+                        messages=[{"message_id": task, "role": "user", "content": text}])
     )  # fmt: skip
     (episode_id,) = acceptance.close_open("s")
     return episode_id
@@ -138,7 +135,7 @@ def test_an_unassigned_episode_is_staged(add_store, project_db, space):
     assert episode["result"]["outcome"] == "staged"
     assert [row["id"] for row in add_store.read_staged("s")] == [episode_id]
     assert not add_store.read_topics("s")
-    assert acceptance.status("t1", "member")["status"] == "completed"
+    assert acceptance.status("t1", "member")["status"] == "running"
 
 
 def test_s3_does_not_wait_for_prior_entries_or_form_pending_episodes(add_store, project_db, space):

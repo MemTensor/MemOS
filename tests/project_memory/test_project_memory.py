@@ -44,6 +44,47 @@ def test_invariant_current_conclusion_keeps_a_supporter():
 # ── 经验 ───────────────────────────────────────────────────────────────────
 
 
+def test_experience_steps_preserve_decimal_operands():
+    text = "1. Read amount.\n2. Check for nulls.\n3. Use amount / 100.0 as the value."
+    assert exp.steps(text) == [
+        "Read amount.",
+        "Check for nulls.",
+        "Use amount / 100.0 as the value.",
+    ]
+
+
+def test_experience_steps_keep_numbered_lists_and_versions():
+    assert exp.steps("1、2 秒后重试；2．检查 3.11.7 版本;3. 设置 0．25 秒超时") == [
+        "2 秒后重试",
+        "检查 3.11.7 版本",
+        "设置 0．25 秒超时",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("1. Return ratio * 100.", ["Return ratio * 100."]),
+        ("1. Return ratio *\n  100.\n2. Check.", ["Return ratio *\n  100.", "Check."]),
+        ("1. Return ratio *\n100.", ["Return ratio *\n100."]),
+        ("1. Divide by 2.\nCheck for rounding.", ["Divide by 2.\nCheck for rounding."]),
+        (
+            "Retry on status 503. Keep the original request.",
+            ["Retry on status 503. Keep the original request."],
+        ),
+        ("1. Limit rows to 100.\n2. Use port 8080.", ["Limit rows to 100.", "Use port 8080."]),
+        ("1. Divide by 2. 2. Round to 3.", ["Divide by 2.", "Round to 3."]),
+        (
+            "1. Count rows. 2. Multiply by 100. 3. Check.",
+            ["Count rows.", "Multiply by 100.", "Check."],
+        ),
+        ("1、设置上限 10．；2．重试 3．", ["设置上限 10．", "重试 3．"]),
+    ],
+)
+def test_experience_steps_keep_integers_in_the_action(text, expected):
+    assert exp.steps(text) == expected
+
+
 def test_experience_guard():
     target = ExperienceCard(
         id="k", apply_steps="1. 串行执行", exp_status=EXP_VERIFIED, signal="test"

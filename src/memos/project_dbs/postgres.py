@@ -12,7 +12,7 @@ import threading
 import uuid
 
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta
 from typing import Any, Literal
 
@@ -51,7 +51,9 @@ from memos.project_dbs.item import (
     TopicChangeSet,
     TopicFilter,
 )
+from memos.project_dbs.lookup import execute_lookup, lookup_stage
 from memos.project_dbs.message_rows import rebuild_messages
+from memos.project_dbs.pool import ProjectConnectionPool, statement_ms
 from memos.project_dbs.postgres_rows import (
     attach_entries,
     entries_from_rows,
@@ -244,8 +246,6 @@ class PostgresProjectDB(BaseProjectDB):
         install_link="https://pypi.org/project/psycopg2-binary/",
     )
     def __init__(self, config: PostgresProjectDBConfig):
-        import psycopg2.pool
-
         self.config = config
         self.schema = config.schema_name
         self._ts_config = f"{self.schema}.zh"
@@ -253,7 +253,8 @@ class PostgresProjectDB(BaseProjectDB):
             f"Connecting project memory PostgreSQL: {config.host}:{config.port}/{config.db_name}"
             f" (schema {self.schema})"
         )
-        self.pool = psycopg2.pool.ThreadedConnectionPool(
+        self.pool = ProjectConnectionPool(
+            wait_timeout=config.connection_wait_timeout,
             minconn=config.minconn,
             maxconn=config.maxconn,
             host=config.host,
@@ -266,9 +267,7 @@ class PostgresProjectDB(BaseProjectDB):
             keepalives_interval=10,
             keepalives_count=5,
         )
-        # ThreadedConnectionPool.getconn() raises when maxconn is reached instead of
-        # waiting; the semaphore makes a caller wait for a slot (as polardb does).
-        self._semaphore = threading.BoundedSemaphore(config.maxconn)
+        self._limited_claims = threading.Lock()
         try:
             self._check_extensions()
             if config.auto_init:
@@ -278,35 +277,15 @@ class PostgresProjectDB(BaseProjectDB):
             raise
 
     # ---------- connection and init ----------
-    def _acquire(self) -> Any:
-        """A pooled connection, waiting for a slot up to connection_wait_timeout."""
-        timeout = self.config.connection_wait_timeout
-        if timeout > 0 and not self._semaphore.acquire(timeout=timeout):
-            raise RuntimeError("Project DB connection pool busy")
-        if timeout <= 0:
-            self._semaphore.acquire()
-        try:
-            return self.pool.getconn()
-        except BaseException:
-            self._semaphore.release()
-            raise
-
-    def _release(self, conn: Any) -> None:
-        try:
-            # The pool discards connections that were lost, e.g. after a DB restart.
-            self.pool.putconn(conn)
-        finally:
-            self._semaphore.release()
-
     @contextmanager
     def _tx(self) -> Generator[Any, None, None]:
         """One transaction per block: commit on success, rollback on error."""
-        conn = self._acquire()
+        conn = self.pool.getconn()
         try:
             with conn, conn.cursor() as cur:
                 yield cur
         finally:
-            self._release(conn)
+            self.pool.putconn(conn)
 
     @contextmanager
     def _cursor(self, cur: Any) -> Generator[Any, None, None]:
@@ -323,16 +302,17 @@ class PostgresProjectDB(BaseProjectDB):
     def transaction(
         self, timeout_ms: float | None = None, *, snapshot: bool = True
     ) -> Generator[Any, None, None]:
-        conn = self._acquire()
+        conn = self.pool.getconn()
         try:
             with conn, conn.cursor() as cur:
+                lookup_stage("setup")
                 if snapshot:  # one snapshot for every statement of the block
                     cur.execute(sql.REPEATABLE_READ)
-                if timeout_ms is not None:
-                    cur.execute(sql.SET_TIMEOUT, (f"{round(timeout_ms)}ms",))
+                if (timeout := statement_ms(timeout_ms)) is not None:
+                    cur.execute(sql.SET_TIMEOUT, (f"{timeout}ms",))
                 yield cur
         finally:
-            self._release(conn)
+            self.pool.putconn(conn)
 
     @contextmanager
     def savepoint(self, cur: Any, timeout_ms: float) -> Generator[None, None, None]:
@@ -341,8 +321,9 @@ class PostgresProjectDB(BaseProjectDB):
         with tuple_cursor(cur) as cur:
             cur.execute(sql.READ_TIMEOUT)
             (previous,) = cur.fetchone()
+            timeout = statement_ms(timeout_ms)
             cur.execute(sql.savepoint(sql.DB_SAVEPOINT))
-            cur.execute(sql.SET_TIMEOUT, (f"{round(timeout_ms)}ms",))
+            cur.execute(sql.SET_TIMEOUT, (f"{timeout}ms",))
             try:
                 yield
             except (DataError, OperationalError) as e:
@@ -418,6 +399,15 @@ class PostgresProjectDB(BaseProjectDB):
             raise SpaceNotFoundError(f"Space not found: {missing}")
         return [found[space_id] for space_id in ordered]
 
+    def search_spaces(self, space_ids: list[str]) -> tuple[set[str], bool]:
+        """Validate every space and check content in one statement snapshot."""
+        with self.transaction(snapshot=False) as cur:
+            cur.execute(sql.search_spaces(self.schema), (space_ids,))
+            rows = cur.fetchall()
+        if not space_ids or {row[0] for row in rows} != set(space_ids):
+            raise SpaceNotFoundError("Space not found")
+        return {row[1] for row in rows}, not any(row[2] for row in rows)
+
     def update_space(
         self, space_id: str, space_name: str | None = None, instructions: str | None = None
     ) -> None:
@@ -492,10 +482,12 @@ class PostgresProjectDB(BaseProjectDB):
         return Page[AnyEntry](items=items, total=total, page=page, size=size)
 
     def _topics_by_id(self, cur: Any, topic_ids: list[str], with_entries: bool) -> dict:
-        cur.execute(sql.topics_by_id(self.schema), (list(topic_ids),))
+        execute_lookup(cur, sql.topics_by_id(self.schema), (list(topic_ids),))
         topics = {row[0]: topic_from_row(row) for row in cur.fetchall()}
         if topics and with_entries:
-            cur.execute(sql.topic_entries(self.schema), (list(topics), int(EntryStatus.ACTIVE)))
+            execute_lookup(
+                cur, sql.topic_entries(self.schema), (list(topics), int(EntryStatus.ACTIVE))
+            )
             attach_entries(
                 topics,
                 entries_from_rows(cur, cur.fetchall(), with_children=True, schema=self.schema),
@@ -511,15 +503,16 @@ class PostgresProjectDB(BaseProjectDB):
             topics = self._topics_by_id(cur, topic_ids, with_entries)
         return [topics[i] for i in dict.fromkeys(topic_ids) if i in topics]
 
-    def get_entry(self, entry_id: str) -> AnyEntry | None:
-        with self._tx() as cur:
+    def get_entry(self, entry_id: str, *, cur: Any | None = None) -> AnyEntry | None:
+        with self._cursor(cur) as cur:
             # A child row id resolves to its decision in the same statement.
-            cur.execute(sql.get_entry(self.schema), (entry_id, int(EntryStatus.ACTIVE)))
+            execute_lookup(cur, sql.get_entry(self.schema), (entry_id, int(EntryStatus.ACTIVE)))
             rows = cur.fetchall()
             if not rows and entry_id.startswith("decision_"):
                 # Formation can fold a previously public, unfiled Decision into another
                 # conclusion. Direct IDs and child rows always take precedence.
-                cur.execute(
+                execute_lookup(
+                    cur,
                     sql.get_merged_decision(self.schema),
                     (int(EntryStatus.ACTIVE), entry_id),
                 )
@@ -945,10 +938,12 @@ class PostgresProjectDB(BaseProjectDB):
         memory_id: str,
         space_ids: list[str] | None,
         conversation_key: str | None = None,
+        *,
+        cur: Any | None = None,
     ) -> list[Episode]:
         visible, params = sql.visible_episodes(space_ids, conversation_key)
-        with self._tx() as cur:
-            cur.execute(sql.find_episode(self.schema, visible), [memory_id, *params])
+        with self._cursor(cur) as cur:
+            execute_lookup(cur, sql.find_episode(self.schema, visible), [memory_id, *params])
             return [_episode(row) for row in cur.fetchall()]
 
     # ---------- Add: Episodes, messages, Turns ----------
@@ -1095,7 +1090,10 @@ class PostgresProjectDB(BaseProjectDB):
         params: dict[str, Any] = {"token": token, "lease": lease, "label": label}
         if user_inflight_limit is not None:
             params["inflight_limit"] = user_inflight_limit
-        with self._tx() as cur:
+        # Parallel checkouts can observe the same pre-claim count. Only capped
+        # claims need serialization, before they borrow a database connection.
+        guard = self._limited_claims if user_inflight_limit is not None else nullcontext()
+        with guard, self._tx() as cur:
             cur.execute(
                 sql.claim_job(self.schema, stage, limit_inflight=user_inflight_limit is not None),
                 params,

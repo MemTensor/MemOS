@@ -4,7 +4,7 @@ import json
 import os
 import time
 
-from contextlib import contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime
 from unittest.mock import Mock, patch
 from uuid import uuid4
@@ -19,7 +19,7 @@ from memos.project_memory.index import Vector
 from memos.project_memory.retrieval import ProjectRetrieval
 from memos.project_memory.store import RetrievalStore, Scope
 from memos.project_memory.views import budget
-from tests.project_memory.helpers import add_store_on, project_db_on
+from tests.project_memory.helpers import install_project_schema, project_db_on
 
 
 VECTOR = Vector(model="fixture", values=[1, 0, 0])
@@ -38,12 +38,32 @@ def service():
     dsn = os.getenv("PG_TEST_DSN") or os.getenv("MEMOS_TEST_PROJECT_DSN")
     if not dsn:
         pytest.skip("Set PG_TEST_DSN to a PostgreSQL database with vector and btree_gist")
-    # Imported after the skip: CI installs the main dependencies only, without psycopg2.
+    schema = "read_" + uuid4().hex
+    with ExitStack() as cleanup:
+        # Schema installation commits independently. Even opening the first pool can fail.
+        cleanup.callback(_drop_schema, dsn, schema)
+        install_project_schema({"dsn": dsn, "schema_name": schema, "embedding_dimension": 3})
+        project_db = project_db_on(dsn, schema)
+        cleanup.callback(project_db.close)
+        store = RetrievalStore(project_db)
+        _seed(store)
+        retrieval = ProjectRetrieval(store, lambda _: VECTOR)
+        cleanup.callback(retrieval.close)
+        yield retrieval
+
+
+def _drop_schema(dsn, schema):
+    import psycopg2
+
     from psycopg2 import sql as pg_sql
 
-    db = add_store_on({"dsn": dsn, "schema_name": "read_" + uuid4().hex, "embedding_dimension": 3})
-    project_db = project_db_on(dsn, db.schema_name)
-    store = RetrievalStore(project_db)
+    with closing(psycopg2.connect(dsn)) as conn, conn, conn.cursor() as cur:
+        cur.execute(
+            pg_sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(pg_sql.Identifier(schema))
+        )
+
+
+def _seed(store):
     with sql(store) as cur:
         # Topic inserts below omit the conversation times; give them the default the
         # upstream fixture had when it added these columns.
@@ -92,17 +112,6 @@ def service():
                  ('other-ep','C','builder',1,1,'{}','foreign summary','[1,0,0]',now(),now()),
                  ('partial','B','builder',2,4,'{}',NULL,NULL,now(),now());
         """)
-    retrieval = ProjectRetrieval(store, lambda _: VECTOR)
-    try:
-        yield retrieval
-    finally:
-        retrieval.close()
-        with sql(store) as cur:
-            cur.execute(
-                pg_sql.SQL("DROP SCHEMA {} CASCADE").format(pg_sql.Identifier(db.schema_name))
-            )
-        project_db.close()
-        db.pool.closeall()
 
 
 @pytest.fixture
@@ -345,6 +354,120 @@ def test_search_topic_sources_preserve_known_message_ids(client, service):
     ]
 
 
+def test_large_topic_lookup_uses_one_connection_and_returns_all_sources(client, service):
+    from memos.api.handlers import project_retrieval as handler
+
+    with sql(service.store) as cur:
+        cur.execute("""
+            INSERT INTO project_entries (id, topic_ids, space_id, entry_type, content, chat_time, extra)
+            SELECT kind || '_more_' || n, ARRAY['topic_db'], 'A', kind,
+                   kind || n, now(), seed.extra
+            FROM (VALUES ('decision',70),('experience',6),('timeline',154)) AS counts(kind, total)
+            CROSS JOIN LATERAL generate_series(1, total) n
+            JOIN project_entries seed ON seed.entry_type = kind AND seed.status=0 AND seed.topic_ids=ARRAY['topic_db'];
+            UPDATE project_entries SET extra = extra || '{"sources":[{"conversation_id":"builder","message_id":"u"}]}'::jsonb
+                WHERE id='decision-1';
+            INSERT INTO add_jobs (episode_id, space_id, conversation_key, user_id,
+                                  task_ids, stage, accept_time)
+                VALUES ('ep','A','builder','member','{job}',5,now());
+        """)
+    pool = service.store.db.pool
+    with (
+        patch.object(pool, "getconn", wraps=pool.getconn) as checkout,
+        patch.object(handler.logger, "info") as info,
+    ):
+        data = get(client, "topic_db").json()["data"]
+    assert [len(data[key]) for key in ("decisions", "experiences", "timeline")] == [71, 7, 155]
+    decision = next(item for item in data["decisions"] if item["id"] == "decision-1")
+    assert decision["sources"][0]["user_ids"] == ["member"]
+    assert decision["history"]
+    checkout.assert_called_once()
+    log = " ".join(str(call) for call in info.call_args_list)
+    for stage in ("queue_ms", "checkout_ms", "main_ms", "submitters_ms", "assemble_ms"):
+        assert stage in log
+    assert "release now" not in log
+
+
+@pytest.mark.parametrize("memory_id", ["decision-1", "ep"])
+def test_single_entry_and_episode_lookup_reuse_transaction(client, service, memory_id):
+    pool = service.store.db.pool
+    with patch.object(pool, "getconn", wraps=pool.getconn) as checkout:
+        assert get(client, memory_id).json()["data"]["id"] == memory_id
+    checkout.assert_called_once()
+
+
+def test_lookup_releases_connection_while_table_is_still_locked(client, service, monkeypatch):
+    from threading import Event
+
+    from memos.api.handlers import project_retrieval as handler
+
+    monkeypatch.setenv("PROJECT_MEMORY_GET_TIMEOUT_MS", "150")
+    monkeypatch.setenv("MEMOS_PROJECT_RETRIEVAL_TIME_SCALE", "1")
+    pool = service.store.db.pool
+    returned = Event()
+    putconn = pool.putconn
+
+    def release(conn):
+        putconn(conn)
+        returned.set()
+
+    with sql(service.store) as cur:
+        cur.execute("LOCK TABLE project_entries IN ACCESS EXCLUSIVE MODE")
+        with (
+            patch.object(pool, "putconn", release),
+            patch.object(handler.logger, "warning") as warn,
+        ):
+            assert get(client, "topic_db").status_code == 500
+            assert returned.wait(1), "database still blocked after the HTTP timeout"
+        assert "main" in str(warn.call_args_list)
+    monkeypatch.setenv("PROJECT_MEMORY_GET_TIMEOUT_MS", "1500")
+    assert get(client, "topic_db").status_code == 200
+
+
+def test_lookup_abandons_slow_connect_before_it_can_issue_sql(client, service, monkeypatch):
+    from threading import Event
+
+    import psycopg2
+
+    from memos.api.handlers import project_retrieval as handler
+
+    monkeypatch.setenv("PROJECT_MEMORY_GET_TIMEOUT_MS", "120")
+    monkeypatch.setenv("MEMOS_PROJECT_RETRIEVAL_TIME_SCALE", "1")
+    db = service.store.db
+    connect = psycopg2.connect
+    opening, allow, exited = Event(), Event(), Event()
+    original = service.store.get
+
+    def slow_connect(**kwargs):
+        opening.set()
+        allow.wait(3)
+        return connect(**kwargs)
+
+    def read(*args, **kwargs):
+        try:
+            return original(*args, **kwargs)
+        finally:
+            exited.set()
+
+    with (
+        sql(service.store),
+        patch.object(psycopg2, "connect", slow_connect),
+        patch.object(service.store, "get", read),
+        patch.object(db, "_topics_by_id", wraps=db._topics_by_id) as query,
+        patch.object(handler.logger, "warning") as warn,
+    ):
+        try:
+            assert get(client, "topic_db").status_code == 500
+            assert opening.is_set()
+            assert exited.wait(1)
+            query.assert_not_called()
+            assert "checkout" in str(warn.call_args_list)
+        finally:
+            allow.set()
+    monkeypatch.setenv("PROJECT_MEMORY_GET_TIMEOUT_MS", "1500")
+    assert get(client, "topic_db").status_code == 200
+
+
 def test_experience_source_submitters_across_queries(client, service):
     with sql(service.store) as cur:
         cur.execute("""
@@ -566,7 +689,12 @@ def test_grep_and_read_source_authorization_pagination_and_unicode(service):
 @pytest.mark.parametrize("embedding", [None, lambda _: Vector(model="fixture", values=[1, 0])])
 def test_lexical_survives_unavailable_or_wrong_dimension_embedding(client, service, embedding):
     service.embed = embedding
-    data = search(client).json()["data"]["project_mem"]
+    with patch.object(service.store.db, "search_episodes_by_embedding") as vector_sql:
+        response = search(client).json()
+    vector_sql.assert_not_called()
+    if embedding is not None:
+        assert response["degraded"] == ["vector"]
+    data = response["data"]["project_mem"]
     assert data["topics"]
     # Message rows are matched lexically even when the query vector cannot be used.
     assert {hit["message_id"] for hit in data["messages"]} == {"u"}
@@ -1271,3 +1399,38 @@ def test_legacy_timeline_ties_keep_id_order_without_source_positions(client, ser
         """)
     timeline = get(client, "topic_db").json()["data"]["timeline"]
     assert [r["id"] for r in timeline if r["id"].startswith("old-")] == ["old-1", "old-2"]
+
+
+def test_schema_removed_if_retrieval_setup_fails():
+    dsn = os.getenv("PG_TEST_DSN") or os.getenv("MEMOS_TEST_PROJECT_DSN")
+    if not dsn:
+        pytest.skip("Set PG_TEST_DSN to test schema cleanup")
+    import psycopg2
+
+    schema_id = uuid4()
+    with (
+        patch(__name__ + ".uuid4", return_value=schema_id),
+        patch(__name__ + ".project_db_on", side_effect=ValueError("connection setup")),
+        pytest.raises(ValueError, match="connection setup"),
+    ):
+        next(service.__wrapped__())
+    with closing(psycopg2.connect(dsn)) as conn, conn.cursor() as cur:
+        cur.execute("SELECT to_regnamespace(%s)", ("read_" + schema_id.hex,))
+        assert cur.fetchone()[0] is None
+
+
+def test_empty_project_skips_embedding_but_validates_every_space(client, service):
+    embed = Mock(return_value=VECTOR)
+    service.embed = embed
+    result = search(client, space_ids=["empty", "empty"]).json()["data"]
+    assert not any(result["project_mem"].values())
+    assert "degraded" not in result
+    assert search(client, space_ids=["empty", "missing"]).status_code == 404
+    embed.assert_not_called()
+    assert search(client, space_ids=["empty", "B"]).json()["data"]["project_mem"]["messages"]
+    embed.assert_called_once()
+    with sql(service.store) as cur:
+        cur.execute("""INSERT INTO project_entries(id,topic_ids,space_id,entry_type,content,chat_time,extra)
+          VALUES ('solo','{}','empty','decision','release now',now(),'{}')""")
+    assert search(client, space_ids=["empty"]).json()["data"]["project_mem"]["decisions"]
+    assert embed.call_count == 2

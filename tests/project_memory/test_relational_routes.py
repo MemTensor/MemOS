@@ -689,3 +689,51 @@ def test_project_add_member_contract(http, members, status):
         },
     )
     assert response.status_code == status, response.text
+
+
+def test_scheduler_status_recovers_only_published_bindings_of_failed_formation(http):
+    space = create(http)["space_id"]
+    eid = open_task(http, space, stage=5, drafts=[{"kind": "decision"}])
+    public, reserved, sibling = "topic_public", "topic_reserved", "topic_sibling"
+    for tid in (public, reserved, sibling):
+        add_topic(http, tid, space)
+    plan = {
+        "attachment": {"owner": eid, "created_topic_ids": [public, reserved, sibling]},
+        "assignments": [
+            {"topic": {"id": tid}, "episodes": [{"id": member}]}
+            for tid, member in ((public, eid), (reserved, eid), (sibling, "other"))
+        ],
+    }
+    with http.store.transaction() as cur:
+        cur.execute("UPDATE episodes SET topic_ids=%s WHERE id=%s", ([public, reserved], eid))
+        cur.execute(
+            "UPDATE topics SET extra=jsonb_build_object('created_by_episode_id', %s::text)",
+            (eid,),
+        )
+        cur.execute(
+            "UPDATE topics SET extra=extra || jsonb_build_object('committed_at', now()) WHERE id<>%s",
+            (reserved,),
+        )
+        cur.execute(
+            "UPDATE add_jobs SET organize_result=organize_result || %s WHERE episode_id=%s",
+            (
+                json_value(
+                    {
+                        "formation_plan": plan,
+                        "formation_run": {
+                            "failures": 3,
+                            "reason": "MODEL_CALL_FAILED",
+                            "records": {"private": True},
+                        },
+                    }
+                ),
+                eid,
+            ),
+        )
+    response = http.client.get("/product/scheduler/status", params={"task_id": "task"})
+    assert response.status_code == 200
+    (result,) = response.json()["data"]
+    assert result["status"] == "failed"
+    project = result["memory_views"]["project"]
+    assert project["memory_ids"] == [public]
+    assert project["error"] == {"reason": "MODEL_CALL_FAILED"}

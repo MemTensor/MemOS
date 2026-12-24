@@ -1,3 +1,4 @@
+import { codexProjectKey, codexProjects, type CodexProject } from '../adapters/codex-cli/projects.ts';
 import { workBuddyGap } from '../adapters/workbuddy/turn.ts';
 import { captureGap, isAnswer, orderCaptured } from './turn-capture.ts';
 import { orderTurnTraces } from './trace-order.ts';
@@ -82,6 +83,7 @@ export class Store {
     creation: CreateContexts;
     config?: Configuration;
     readonly home?: string;
+    readonly codexProjects: ReturnType<typeof codexProjects>;
     private lastBoundAt = 0;
     // Transient holds do not rewrite the binding snapshot or consume upload attempts.
     readonly suspendedSpaces = new Set<string>();
@@ -93,6 +95,7 @@ export class Store {
     constructor(path: string | DatabaseSync, config?: Configuration, home?: string) {
         this.config = config;
         this.home = home;
+        this.codexProjects = codexProjects(home);
         // A history reader attaches to the already-migrated database with a read-only SQLite handle.
         if (typeof path !== 'string') {
             this.db = path;
@@ -477,22 +480,61 @@ INSERT OR IGNORE INTO project_agents(projectId,agentType) SELECT t.projectId,s.a
         return project;
     }
     projectForDirectory(root: string): Project | undefined {
-        return this.row('SELECT * FROM projects WHERE root=? ORDER BY createdAt,rowid LIMIT 1', resolve(root)) as unknown as Project | undefined;
+        return this.row(`SELECT * FROM projects WHERE root=? AND id NOT LIKE 'codex-project:%' ORDER BY createdAt,rowid LIMIT 1`, resolve(root)) as unknown as Project | undefined;
     }
-    bindProject(name: string, root: string, spaceId: string, baseUrl: string, agentType?: string, spaceName = '', nextTurnOnly = false): Project & { scopeId: string } {
-        if (!name.trim() || !isAbsolute(root) || !spaceId.trim() || !agentType?.trim())
+    codexProjectForSession(nativeSessionId: string, parent?: string): CodexProject | undefined {
+        const seen = new Set<string>();
+        let id: string | undefined = parent ?? nativeSessionId;
+        while (id && !seen.has(id)) {
+            seen.add(id);
+            const links = this.rows(`SELECT parentNativeSessionId AS parent FROM codex_source_meta
+                WHERE nativeSessionId=? AND sourceKind='subagent' AND parentNativeSessionId IS NOT NULL
+                UNION SELECT parentNativeSessionId FROM sessions WHERE agentType='codex-cli'
+                    AND nativeSessionId=? AND parentNativeSessionId IS NOT NULL`, id, id);
+            if (links.length > 1) return;
+            if (!links.length) return this.codexProjects.session(id);
+            id = String(links[0]!.parent);
+        }
+    }
+    ensureCodexProject(native: CodexProject): Project {
+        const project = { id: codexProjectKey(native.id), name: native.name, root: native.root, createdAt: now() };
+        this.db.prepare(`INSERT INTO projects VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,root=excluded.root
+            WHERE projects.name<>excluded.name OR projects.root<>excluded.root`).run(project.id, project.name, project.root, project.createdAt);
+        return project;
+    }
+    private assignCodexSession(session: Session, native: CodexProject | undefined) {
+        const projectId = native ? this.ensureCodexProject(native).id : null;
+        const scopeId = projectId ? this.memory.ensure(projectId, 'codex-cli') : session.taskId;
+        if (scopeId === session.objectId) return;
+        this.db.exec('SAVEPOINT codex_assignment');
+        try {
+            this.db.prepare('UPDATE tasks SET projectId=?,objectId=?,name=? WHERE id=?').run(projectId, scopeId, native?.name ?? (basename(session.cwd) || '独立任务'), session.taskId);
+            this.db.prepare('UPDATE sessions SET objectId=?,overview=NULL,overviewDelivered=0 WHERE id=?').run(scopeId, session.id);
+            this.db.exec('RELEASE codex_assignment');
+        } catch (error) { this.db.exec('ROLLBACK TO codex_assignment; RELEASE codex_assignment'); throw error; }
+    }
+    syncCodexAssignments() {
+        if (!this.codexProjects.available()) return;
+        for (const row of this.rows("SELECT * FROM sessions WHERE agentType='codex-cli'")) {
+            const session = row as unknown as Session;
+            this.assignCodexSession(session, this.codexProjectForSession(session.nativeSessionId, session.parentNativeSessionId ?? undefined));
+        }
+    }
+    bindProject(name: string, root: string, spaceId: string, baseUrl: string, agentType?: string, spaceName = '', nextTurnOnly = false, native?: CodexProject): Project & { scopeId: string } {
+        if (!name.trim() || !spaceId.trim() || !agentType?.trim() || (agentType === 'codex-cli' ? !native : !isAbsolute(root)))
             throw new Error('Select an Agent and provide a project name, absolute directory, and Space ID');
-        root = resolve(root);
+        root = native ? native.root : resolve(root);
         spaceId = spaceId.trim();
         this.db.exec('SAVEPOINT bind_project');
         try {
-            const project = this.projectForDirectory(root) ?? this.createProject(agentType === 'doubao-work' ? basename(root) || root : name, root);
+            const project = native ? this.ensureCodexProject(native) : this.projectForDirectory(root) ?? this.createProject(agentType === 'doubao-work' ? basename(root) || root : name, root);
             const scopeId = this.memory.ensure(project.id, agentType);
             if (agentType === 'doubao-work') {
                 const association = this.db.prepare('UPDATE project_agents SET localName=COALESCE(localName, ?) WHERE id=? RETURNING localName').get(name.trim(), scopeId);
                 project.name = String(association!.localName);
             }
-            const sessions = this.rows('SELECT * FROM sessions WHERE agentType=? AND cwd=? AND (parentNativeSessionId IS NULL OR objectId=?)', agentType, root, scopeId);
+            if (native) this.syncCodexAssignments();
+            const sessions = native ? [] : this.rows('SELECT * FROM sessions WHERE agentType=? AND cwd=? AND (parentNativeSessionId IS NULL OR objectId=?)', agentType, root, scopeId);
             this.memory.captureStart(agentType);
             this.bind(scopeId, spaceId, baseUrl, spaceName, nextTurnOnly);
             for (const session of sessions) {
@@ -512,7 +554,10 @@ INSERT OR IGNORE INTO project_agents(projectId,agentType) SELECT t.projectId,s.a
         if (!event.agentType || !event.nativeSessionId || !event.cwd)
             throw new Error('Reliable session identity or working directory is missing');
         const known = this.row('SELECT * FROM sessions WHERE agentType=? AND nativeSessionId=?', event.agentType, event.nativeSessionId);
+        const native = event.agentType === 'codex-cli' ? this.codexProjectForSession(event.nativeSessionId, event.parentNativeSessionId) : undefined;
         if (known) {
+            if (event.agentType === 'codex-cli' && this.codexProjects.available())
+                this.assignCodexSession(known as unknown as Session, native);
             const task = this.row('SELECT projectId FROM tasks WHERE id=?', String(known.taskId));
             if (task?.projectId) this.associateProject(String(task.projectId), event.agentType);
             this.setSessionTitle(String(known.id), event.title, event.titleRevision);
@@ -520,9 +565,10 @@ INSERT OR IGNORE INTO project_agents(projectId,agentType) SELECT t.projectId,s.a
         }
         const cwd = resolve(event.cwd);
         const parent = event.parentNativeSessionId ? this.row('SELECT * FROM sessions WHERE agentType=? AND nativeSessionId=?', event.agentType, event.parentNativeSessionId) as unknown as Session | undefined : undefined;
-        const scope = (parent && this.memory.localSession(parent)) || (this.home || this.config ? this.memory.local(event.agentType, cwd) : undefined) || this.memory.resolve(event.agentType, cwd);
-        const project = scope ? this.row('SELECT * FROM projects WHERE id=?', scope.projectId) as unknown as Project : this.projectForDirectory(cwd);
-        const taskId = randomUUID(), objectId = String(scope?.id ?? project?.id ?? taskId), id = randomUUID(), createdAt = now();
+        const scope = event.agentType === 'codex-cli' ? undefined : (parent && this.memory.localSession(parent)) || (this.home || this.config ? this.memory.local(event.agentType, cwd) : undefined) || this.memory.resolve(event.agentType, cwd);
+        const project = event.agentType === 'codex-cli' ? native && this.ensureCodexProject(native)
+            : scope ? this.row('SELECT * FROM projects WHERE id=?', scope.projectId) as unknown as Project : this.projectForDirectory(cwd);
+        const taskId = randomUUID(), objectId = String(native && project ? this.memory.ensure(project.id, event.agentType) : scope?.id ?? project?.id ?? taskId), id = randomUUID(), createdAt = now();
         const ownTransaction = !this.db.isTransaction;
         if (ownTransaction) this.db.exec('BEGIN');
         try {
@@ -704,7 +750,7 @@ AND EXISTS(SELECT 1 FROM bindings WHERE objectId=? AND connectionId=? AND spaceI
         this.db.prepare(`INSERT OR IGNORE INTO create_hosts(agentType,nativeSessionId,cwd,parentNativeSessionId)
             SELECT agentType,nativeSessionId,cwd,parentNativeSessionId FROM sessions WHERE objectId=?`).run(scopeId);
         this.db.prepare(`UPDATE create_hosts SET accessRevoked=1 WHERE (agentType,cwd) IN (
-            SELECT a.agentType,p.root FROM project_agents a JOIN projects p ON p.id=a.projectId WHERE a.id=?)
+            SELECT a.agentType,p.root FROM project_agents a JOIN projects p ON p.id=a.projectId WHERE a.id=? AND a.agentType<>'codex-cli')
             OR (agentType,nativeSessionId) IN (SELECT agentType,nativeSessionId FROM sessions WHERE objectId=?)`)
             .run(scopeId, scopeId);
     }
@@ -712,7 +758,12 @@ AND EXISTS(SELECT 1 FROM bindings WHERE objectId=? AND connectionId=? AND spaceI
         return !!this.row('SELECT 1 FROM create_hosts WHERE agentType=? AND nativeSessionId=? AND accessRevoked=1',
             agentType, nativeSessionId);
     }
-    revokedProject(agentType: string, cwd: string) {
+    revokedProject(agentType: string, cwd: string, nativeSessionId?: string) {
+        if (agentType === 'codex-cli') {
+            const project = nativeSessionId && this.codexProjectForSession(nativeSessionId);
+            return !!project && !!this.row('SELECT 1 FROM project_agents WHERE agentType=? AND projectId=? AND revokedConnection IS NOT NULL',
+                agentType, codexProjectKey(project.id));
+        }
         return !!this.row(`SELECT 1 FROM project_agents a JOIN projects p ON p.id=a.projectId
             WHERE a.agentType=? AND p.root=? AND a.revokedConnection IS NOT NULL`, agentType, resolve(cwd));
     }
