@@ -52,6 +52,7 @@ from memos.project_dbs.item import (
     TopicChangeSet,
     TopicFilter,
 )
+from memos.project_dbs.lookup import execute_lookup, lookup_stage
 from memos.project_dbs.message_rows import rebuild_messages
 from memos.project_dbs.pool import ProjectConnectionPool, statement_ms
 from memos.project_dbs.postgres_rows import (
@@ -305,6 +306,7 @@ class PostgresProjectDB(BaseProjectDB):
         conn = self.pool.getconn()
         try:
             with conn, conn.cursor() as cur:
+                lookup_stage("setup")
                 if snapshot:  # one snapshot for every statement of the block
                     cur.execute(sql.REPEATABLE_READ)
                 if (timeout := statement_ms(timeout_ms)) is not None:
@@ -481,10 +483,12 @@ class PostgresProjectDB(BaseProjectDB):
         return Page[AnyEntry](items=items, total=total, page=page, size=size)
 
     def _topics_by_id(self, cur: Any, topic_ids: list[str], with_entries: bool) -> dict:
-        cur.execute(sql.topics_by_id(self.schema), (list(topic_ids),))
+        execute_lookup(cur, sql.topics_by_id(self.schema), (list(topic_ids),))
         topics = {row[0]: topic_from_row(row) for row in cur.fetchall()}
         if topics and with_entries:
-            cur.execute(sql.topic_entries(self.schema), (list(topics), int(EntryStatus.ACTIVE)))
+            execute_lookup(
+                cur, sql.topic_entries(self.schema), (list(topics), int(EntryStatus.ACTIVE))
+            )
             attach_entries(
                 topics,
                 entries_from_rows(cur, cur.fetchall(), with_children=True, schema=self.schema),
@@ -500,15 +504,16 @@ class PostgresProjectDB(BaseProjectDB):
             topics = self._topics_by_id(cur, topic_ids, with_entries)
         return [topics[i] for i in dict.fromkeys(topic_ids) if i in topics]
 
-    def get_entry(self, entry_id: str) -> AnyEntry | None:
-        with self._tx() as cur:
+    def get_entry(self, entry_id: str, *, cur: Any | None = None) -> AnyEntry | None:
+        with self._cursor(cur) as cur:
             # A child row id resolves to its decision in the same statement.
-            cur.execute(sql.get_entry(self.schema), (entry_id, int(EntryStatus.ACTIVE)))
+            execute_lookup(cur, sql.get_entry(self.schema), (entry_id, int(EntryStatus.ACTIVE)))
             rows = cur.fetchall()
             if not rows and entry_id.startswith("decision_"):
                 # Formation can fold a previously public, unfiled Decision into another
                 # conclusion. Direct IDs and child rows always take precedence.
-                cur.execute(
+                execute_lookup(
+                    cur,
                     sql.get_merged_decision(self.schema),
                     (int(EntryStatus.ACTIVE), entry_id),
                 )
@@ -934,10 +939,12 @@ class PostgresProjectDB(BaseProjectDB):
         memory_id: str,
         space_ids: list[str] | None,
         conversation_key: str | None = None,
+        *,
+        cur: Any | None = None,
     ) -> list[Episode]:
         visible, params = sql.visible_episodes(space_ids, conversation_key)
-        with self._tx() as cur:
-            cur.execute(sql.find_episode(self.schema, visible), [memory_id, *params])
+        with self._cursor(cur) as cur:
+            execute_lookup(cur, sql.find_episode(self.schema, visible), [memory_id, *params])
             return [_episode(row) for row in cur.fetchall()]
 
     # ---------- Add: Episodes, messages, Turns ----------

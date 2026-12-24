@@ -27,7 +27,8 @@ from memos.project_dbs.item import (
     Timeline,
     TopicFilter,
 )
-from memos.project_dbs.pool import db_deadline
+from memos.project_dbs.lookup import execute_lookup, lookup_stage
+from memos.project_dbs.pool import db_context, db_deadline
 from memos.project_dbs.postgres import PostgresProjectDB
 from memos.project_memory import evidence_reads
 from memos.project_memory.add_layout import entry_item
@@ -793,7 +794,8 @@ class RetrievalStore:
         if not missing:
             return
         with self._evidence_cursor(cursor) as cur:
-            cur.execute(
+            execute_lookup(
+                cur,
                 sql.EVIDENCE_SUBMITTERS,
                 (
                     [sid for sid, _ in missing],
@@ -1166,25 +1168,55 @@ class RetrievalStore:
                 limit=20,
             )
 
+    @contextmanager
+    def _lookup_cursor(self) -> Iterator:
+        # Hold one snapshot through source resolution, then release it before rendering.
+        with self.db.transaction() as cur:
+            lookup_stage("main")
+            yield cur
+            lookup_stage("release")
+        lookup_stage("assemble")
+
+    @db_context("get_memory_by_id")
     def get(
         self, scope: Scope, memory_id: str, time_filter: TopicFilter | None = None
     ) -> dict | None:
         # Topic ids carry the topic_ prefix; any other id is an entry (a decision child-row id
         # reads as its decision).
         if memory_id.startswith("topic_"):
-            topics = self.db.get_topics_detail(None, [memory_id])
-            if not topics or not _in_scope(scope, topics[0]):
-                return None
-            topic = topics[0]
-            if time_filter and not time_filter.matches(topic.create_time, topic.update_time):
-                return None
-            self._fill_submitters(_entries(topic))
+            with self._lookup_cursor() as cur:
+                topics = self.db.get_topics_detail(cur, [memory_id])
+                if not topics or not _in_scope(scope, topics[0]):
+                    return None
+                topic = topics[0]
+                if time_filter and not time_filter.matches(topic.create_time, topic.update_time):
+                    return None
+                lookup_stage("submitters")
+                self._fill_submitters(_entries(topic), cur)
             snap = _snapshot(topic)
             header = _header(snap)
             return {**topic_detail(header, topic.space_id, _items(snap), True), "kind": "topic"}
-        entry = self.db.get_entry(memory_id)
+        with self._lookup_cursor() as cur:
+            entry = self.db.get_entry(memory_id, cur=cur)
+            if entry is None:
+                episodes = self.db.find_episode(memory_id, scope.params()["spaces"], cur=cur)
+            else:
+                if time_filter and not time_filter.matches(entry.create_time, entry.update_time):
+                    return None
+                if not _in_scope(scope, entry):
+                    return None
+                # Staged entries have no Topic. A dangling Topic ID still fails closed.
+                context = {"space_id": entry.space_id, "topic_ids": []}
+                if entry.topic_ids:
+                    topics = self.db.get_topics_detail(
+                        cur, list(entry.topic_ids), with_entries=False
+                    )
+                    if not topics or topics[0].space_id != entry.space_id:
+                        return None
+                    context.update(topic_ids=[topics[0].id], topic_name=topics[0].topic_name)
+                lookup_stage("submitters")
+                self._fill_submitters([entry], cur)
         if entry is None:
-            episodes = self.db.find_episode(memory_id, scope.params()["spaces"])
             if not episodes:
                 return None
             episode = episodes[0]
@@ -1199,18 +1231,6 @@ class RetrievalStore:
                 "update_time": updated.isoformat(),
                 "episode_text": episode.content,
             }
-        if time_filter and not time_filter.matches(entry.create_time, entry.update_time):
-            return None
-        if not _in_scope(scope, entry):
-            return None
-        # Staged entries have no Topic. A dangling Topic ID still fails closed.
-        context = {"space_id": entry.space_id, "topic_ids": []}
-        if entry.topic_ids:
-            topics = self.db.get_topics_detail(None, list(entry.topic_ids), with_entries=False)
-            if not topics or topics[0].space_id != entry.space_id:
-                return None
-            context.update(topic_ids=[topics[0].id], topic_name=topics[0].topic_name)
-        self._fill_submitters([entry])
         kind = entry.entry_type
         item = entry_snapshot(kind, _entry_payload(entry))
         if item is None:

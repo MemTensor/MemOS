@@ -16,6 +16,7 @@ from memos.project_dbs.item import (
     Timeline,
     Topic,
 )
+from memos.project_dbs.lookup import execute_lookup
 from memos.project_dbs.sql import _ENTRY_COLS as _ENTRY_COLS
 from memos.project_dbs.sql import _ENTRY_NAMES, _TOPIC_NAMES
 from memos.project_dbs.sql import _TOPIC_COLS as _TOPIC_COLS
@@ -55,7 +56,7 @@ def load_children(
     children: dict[str, tuple[list, list]] = {d: ([], []) for d in decision_ids}
     if not decision_ids:
         return children
-    cur.execute(sql.decision_children(schema), (list(decision_ids),))
+    execute_lookup(cur, sql.decision_children(schema), (list(decision_ids),))
 
     def child(row):
         data = _entry_data(row)
@@ -81,7 +82,7 @@ def load_children(
     if archived:
         # History points directly to the current owner, even after another swap.
         # Objections therefore require just one more batched lookup.
-        cur.execute(sql.decision_children(schema), (list(archived),))
+        execute_lookup(cur, sql.decision_children(schema), (list(archived),))
         for row in cur.fetchall():
             data, card = child(row)
             if data["status"] == EntryStatus.CONFLICT:
