@@ -51,10 +51,13 @@ def test_two_spaces_keep_valid_decisions_despite_repeated_invalid_sibling(store,
                 return normal(scope, prompt, inputs)
             calls.append(inputs)
             reply = status_reply(inputs)
-            # This model never repairs its last action. Valid siblings must
+            # This model never repairs the deadline action. Valid siblings must
             # survive, including re-filing in the later Formation pass.
             if space == "test":
-                reply["actions"][-1]["id"] = "d9"
+                bad = next(
+                    row["id"] for row in inputs["new_decisions"] if row["content"] == reports[1]
+                )
+                next(a for a in reply["actions"] if a["id"] == bad)["id"] = "d9"
             return reply
 
         hub.write.side_effect = write
