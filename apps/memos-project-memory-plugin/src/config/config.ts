@@ -17,9 +17,10 @@ export interface Config {
     historyLookback: HistoryLookback;
     historyTurnLimit: number;
 }
-const defaultDomain = 'https://memos.example.invalid/api';
+const defaultDomain = 'https://memos.memtensor.cn/api';
 const defaultPrefix = '/openmem/v1';
 const defaultBaseUrl = defaultDomain + defaultPrefix;
+const legacySetupBaseUrl = 'https://memos.example.invalid/api/openmem/v1';
 export const defaultUploadMaxTokens = 17500;
 // Up to 92 days can fit into three calendar months. Binding time determines the exact cap.
 const historyLimits = { days: 92, months: 3, turns: 50_000 } as const;
@@ -83,10 +84,11 @@ export class Configuration {
         this.env = options.env ?? process.env;
         mkdirSync(directory, { recursive: true, mode: 0o700 });
         this.path = join(directory, 'config.json');
-        const saved: SavedConfig & { personalBaseUrl?: string; apiMode?: unknown; cloudProjectId?: unknown; uploadMaxBytes?: unknown; historyUploadConfirmCount?: unknown } = existsSync(this.path) ? JSON.parse(readFileSync(this.path, 'utf8')) : { userId: 'memos-cli', installationId: randomUUID(), baseUrl: defaultBaseUrl, apiKey: '', paused: false };
+        const hasSavedConfig = existsSync(this.path);
+        const saved: SavedConfig & { personalBaseUrl?: string; apiMode?: unknown; cloudProjectId?: unknown; uploadMaxBytes?: unknown; historyUploadConfirmCount?: unknown } = hasSavedConfig ? JSON.parse(readFileSync(this.path, 'utf8')) : { userId: 'memos-cli', installationId: randomUUID(), baseUrl: defaultBaseUrl, apiKey: '', paused: false };
         const hadSplitAddress = Object.hasOwn(saved, 'personalBaseUrl');
         if (hadSplitAddress) {
-            saved.baseUrl = defaultBaseUrl;
+            saved.baseUrl = legacySetupBaseUrl;
         }
         delete saved.personalBaseUrl;
         delete saved.apiMode;
@@ -101,7 +103,11 @@ export class Configuration {
         this.value.installationId ||= randomUUID();
         this.value.authMode ??= 'token';
         this.value.apiKey ??= '';
-        if (migrateCloudCli && !this.value.apiKey) this.value.apiKey = legacy.apiKey ?? '';
+        if (migrateCloudCli && !this.value.apiKey && legacy.apiKey) {
+            this.value.apiKey = legacy.apiKey;
+            // Keep the setup address for an imported Key whose cloud endpoint was not verified.
+            if (!hasSavedConfig) this.value.baseUrl = legacySetupBaseUrl;
+        }
         this.value.cloudCliImported = true;
         this.value.personalDefaults = { ...legacy.defaults, ...this.value.personalDefaults };
         this.value.uploadMaxTokens ??= defaultUploadMaxTokens;

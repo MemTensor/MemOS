@@ -278,7 +278,10 @@ test('a local rollback pauses denied destinations only and successful resync rel
     f.set('A');
     assert.equal((await f.access.refresh()).ok, false);
     const calls:string[]=[];
-    f.service.cloud.call = async <T>(path:string) => {calls.push(path);return {total:0,task_id:'wrong'} as T;};
+    f.service.cloud.call = async <T>(path: string) => {
+        calls.push(path);
+        return (path === 'get/memory' ? { total: 0, topic_detail_list: [] } : { task_id: 'wrong' }) as T;
+    };
     assert.equal((await f.service.add({context,text:'private'})).ok,false);
     assert.deepEqual(calls,[]);
     await memoryPage(f.service,new URLSearchParams({space_id:'A'}),'topics');
