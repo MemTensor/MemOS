@@ -1,21 +1,22 @@
-import { el, statusLabel, sessionTitle, projectBindingTable, spaceBindingItem, projectSessionGroups, sessionStartedAt, sessionUpdatedAt, traceChatTime, taskTurnInline, traceScopeGroups, traceScopeSessions, cloudOperations, cloudDiagnosticDetail, t, setText, attr, joinText, dateText, errorText, initTranslations, enhanceSelect, setSelectValue, focusSelect, agentDisplayName } from './view.js';
+import { el, statusLabel, sessionTitle, projectBindingTable, workingDirectoryName, spaceBindingItem, projectSessionGroups, sessionStartedAt, sessionUpdatedAt, traceChatTime, taskTurnInline, traceScopeGroups, traceScopeSessions, cloudOperations, cloudDiagnosticDetail, t, setText, attr, joinText, dateText, errorText, initTranslations, enhanceSelect, setSelectValue, focusSelect, agentDisplayName } from './view.js';
 
 const $ = (selector) => document.querySelector(selector);
 initTranslations();
 let state = { bindings: [], projects: [], tasks: [], sessions: [], batches: [], recalls: [], diagnostics: [] };
 let config = {}, adapters = [], selectedSession = null, tracePage = 1;
 let reloadRequest = 0;
-const memory = { topics: null, topic: null, type: 'decision', entries: null, pages: {} };
+const memory = { spaces: null, space: null, topics: null, topic: null, type: 'decision', entries: null, pages: {} };
 const memoryTypes = { decision: t("决策"), experience: t("经验"), timeline: t("时间线") };
-const memoryFilters = { options: {agents: [], projects: []}, agent: '', project: '', time: 'all', from: '', to: '' };
-const shanghaiDay = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai' });
+const memoryFilters = { options: {agents: [], projects: []}, agent: '', project: '', query: '' };
+const memoryTopicPageSize = 12;
+let memoryTopicIndex;
 let memoryListRequest = 0, memoryDetailRequest = 0, memoryTrigger;
 let projectOptions = [], projectLoad = 0;
 let bindingSpaces, bindingSpacesRequest, recoveredSpace;
 let bindingSpacesFailed = false;
 const projectCache = new Map(), projectSelections = new Map(), projectRequests = new Map();
 let projectAgent = '';
-const bindingFilters = { agent: '', path: '' };
+let bindingQuery = '';
 const bindingPageSize = 10;
 let bindingPage = 1;
 let projectSpaceMode = 'create', projectSaving = false, pendingProjectBinding;
@@ -39,9 +40,10 @@ function connectionError(error) {
   $('#connection').className = 'badge error'; notify(errorText(error.message), true);
   if (!serviceError) queueReconnect();
 }
-let accessRevision, accessPid, accessCheckedAt;
+let accessRevision, accessPid;
 function clearSpaceViews(keepTopic = false) {
   memoryListRequest++; projectLoad++;
+  memoryTopicIndex = undefined;
   projectCache.clear(); projectRequests.clear(); projectOptions = [];
   bindingSpaces = bindingSpacesRequest = recoveredSpace = undefined;
   bindingSpacesFailed = false;
@@ -49,8 +51,10 @@ function clearSpaceViews(keepTopic = false) {
   for (const dialog of document.querySelectorAll('.space-detail-dialog[open]')) dialog.close();
   clear('#project-list');
   clear('#binding-pages');
+  memory.spaces = null;
   memory.topics = null;
   if (!keepTopic) {
+    memory.space = null;
     memoryDetailRequest++;
     if ($('#memory-dialog').open) $('#memory-dialog').close();
     Object.assign(memory, { topic: null, entries: null, pages: {} });
@@ -60,7 +64,7 @@ function clearSpaceViews(keepTopic = false) {
   memoryFilters.agent = ''; memoryFilters.project = '';
   memoryFilters.options = { agents: [], projects: [] };
   renderMemoryFilters();
-  renderMemoryTable(t("正在读取…"));
+  renderMemoryBrowser(t("正在读取…"));
 }
 async function acceptSpaceAccess(health) {
   const next = health.spaceAccessRevision, prior = accessRevision, pid = accessPid;
@@ -76,7 +80,6 @@ async function acceptSpaceAccess(health) {
   }
   accessRevision = next;
   accessPid = health.pid;
-  accessCheckedAt = health.spaceAccessCheckedAt;
   if (changed) clearSpaceViews(keepTopic);
   return changed;
 }
@@ -89,7 +92,7 @@ async function refreshSpaceAccess() {
     bindingSpacesFailed = false;
     if (projectSpaceMode === 'bind') renderBindingSpaces();
   }
-  return changed;
+  return { changed, list };
 }
 async function monitorConnection() {
   try {
@@ -105,12 +108,13 @@ async function monitorConnection() {
 }
 let overviewTab = 'summary', diagnosticPage = 1, diagnosticListRequest = 0, diagnosticRequest = 0;
 let selectedDiagnostic, diagnosticTrigger, settingsTrigger;
+const defaultPage = 'projects';
 const pageInfo = {
-  overview: t("运行概览"),
   projects: t("项目与空间"),
   memories: t("记忆列表"),
   sessions: t("会话轨迹"),
   agents: t("Agent 接入"),
+  overview: t("运行概览"),
 };
 let noticeGeneration = 0, noticePage = pageName();
 function clearNotices() {
@@ -168,11 +172,11 @@ function info(target, rows) {
 function formatDate(value) { return dateText(value); }
 function pageName() {
   const name = window.location.hash.slice(1);
-  return Object.hasOwn(pageInfo, name) ? name : 'overview';
+  return Object.hasOwn(pageInfo, name) ? name : defaultPage;
 }
 function showPage(name) {
   if (serviceError) { notify(serviceError, true); return; }
-  if (!Object.hasOwn(pageInfo, name)) name = 'overview';
+  if (!Object.hasOwn(pageInfo, name)) name = defaultPage;
   if (window.location.hash !== `#${name}`) window.location.hash = `#${name}`;
   else { const report = pageNotifier(); return reload().catch(error => report(errorText(error.message), true)); }
 }
@@ -190,7 +194,10 @@ async function reload() {
   if (noticePage !== name) clearNotices();
   if (name !== 'sessions') sessionRequest++;
   memoryListRequest++;
-  if (name !== 'memories') memoryDetailRequest++;
+  if (name !== 'memories') {
+    memoryDetailRequest++;
+    memoryTopicIndex = undefined;
+  }
   if (name !== 'memories' && $('#memory-dialog').open) $('#memory-dialog').close();
   document.querySelectorAll('.page').forEach(node => { node.hidden = node.id !== name; });
   document.querySelectorAll('.nav').forEach(node => { node.classList.toggle('active', node.dataset.page === name); attr(node, 'aria-current', node.dataset.page === name ? 'page' : 'false'); });
@@ -206,7 +213,7 @@ async function reload() {
     if (health.state && health.state !== 'ready') throw new Error('Local service is upgrading');
     await acceptSpaceAccess(health);
     if (request !== reloadRequest || name !== pageName()) return;
-    if (name === 'memories') return loadMemoryTopics(memory.topics?.current ?? 1, true);
+    if (name === 'memories') return loadMemorySpaces();
     const [nextState, nextConfig, nextAdapters] = await Promise.all([
       name === 'projects' ? api('/api/bind').then(bindings => ({ bindings }))
         : name === 'agents' ? null : api(name === 'sessions' ? '/api/session-index' : '/api/overview'),
@@ -226,18 +233,21 @@ async function reload() {
   }
 }
 function topicId(topic) { return topic?.id || topic?.topic_id; }
-async function memoryPage(kind, params, page) {
-  const read = number => api('/api/memories/' + kind + '?' + new URLSearchParams({ ...params, page: number, size: 10 }));
+async function memoryPage(kind, params, page, size = 10) {
+  const read = number => api('/api/memories/' + kind + '?' + new URLSearchParams({ ...params, page: number, size }));
   const result = await read(page);
   // A refresh can remove the last records from a page.
   return page > 1 && page > result.pages ? read(Math.max(1, result.pages)) : result;
 }
 function setFilterOptions(select, allLabel, choices, selected) {
   // Keep an active filter visible until the user clears it, even if its binding was removed.
-  if (selected && !choices.some(([id]) => id === selected)) choices.push([selected, select.selectedOptions?.[0]?.textContent || selected]);
+  if (selected && !choices.some(([id]) => id === selected)) {
+    const previous = select.selectedOptions?.[0], name = previous?.getAttribute('data-option-name');
+    choices.push([selected, name || previous?.textContent || selected, name ? previous.getAttribute('data-option-detail') ?? '' : undefined]);
+  }
   select.replaceChildren();
-  for (const [id, label] of [['', allLabel], ...choices]) {
-    const option = el('option', label);
+  for (const [id, label, detail] of [['', allLabel], ...choices]) {
+    const option = detail === undefined ? el('option', label) : namedOption(id, label, detail, ' · ');
     option.value = id; select.append(option);
   }
   setSelectValue(select, selected);
@@ -247,43 +257,132 @@ function renderMemoryFilters() {
   setFilterOptions($('#memory-agent'), t("全部 Agent"), agents.map(id => [id, agentDisplayName(id, memoryFilters.options.agent_names?.[id] ?? agentName(id))]), memoryFilters.agent);
   const available = projects.filter(project => !memoryFilters.agent || project.agent_types.includes(memoryFilters.agent));
   setFilterOptions($('#memory-project'), t("全部项目"), available.map(project =>
-    [project.id, project.root ? project.name + ' · ' + project.root : project.name]), memoryFilters.project);
+    [project.id, project.name, project.root ?? '']), memoryFilters.project);
 }
-function memoryQuery(now = Date.now()) {
-  const { agent, project, time } = memoryFilters, params = {};
-  if (agent) params.agent = agent;
-  if (project) params.project = project;
-  if (time === 'custom') return {...params, from: memoryFilters.from, to: memoryFilters.to};
-  if (time !== 'all') {
-    params.to = shanghaiDay.format(now);
-    params.from = time === 'week' ? shanghaiDay.format(now - 6 * 86400000) : params.to;
-  }
-  return params;
+function memoryQuery() {
+  const { agent, project } = memoryFilters;
+  return {
+    ...(agent ? { agent } : {}),
+    ...(project ? { project } : {}),
+  };
 }
-function applyMemoryFilters() {
-  memory.topics = null;
-  return loadMemoryTopics(1);
+function spaceBindingsForFilters() {
+  const { agent, project, options } = memoryFilters;
+  return (options.space_bindings ?? []).filter(binding => (!agent || binding.agent_type === agent)
+    && (!project || binding.project_id === project));
 }
-async function loadMemoryTopics(page = memory.topics?.current ?? 1, refreshOptions = false) {
+function visibleMemorySpaces() {
+  const spaces = memory.spaces ?? [];
+  if (!memoryFilters.agent && !memoryFilters.project) return spaces;
+  const ids = new Set(spaceBindingsForFilters().map(binding => binding.space_id));
+  return spaces.filter(space => ids.has(space.space_id));
+}
+async function loadMemorySpaces(spaceList) {
+  memoryTopicIndex = undefined;
   const request = ++memoryListRequest;
   const current = () => request === memoryListRequest && pageName() === 'memories';
   clearNotices();
-  if (!memory.topics) renderMemoryTable(t("正在读取…"));
-  attr($('#memory-topics'), 'aria-busy', 'true');
+  if (!memory.spaces) renderMemoryBrowser(t("正在读取…"));
+  attr($('#memory-spaces'), 'aria-busy', 'true');
   try {
-    if (refreshOptions) {
-      const options = await api('/api/memories/filters');
-      if (!current()) return;
-      memoryFilters.options = options;
-      renderMemoryFilters();
-    }
-    const result = await memoryPage('topics', memoryQuery(), page);
+    const list = spaceList ?? (await api('/api/memories/spaces')).list;
     if (!current()) return;
-    memory.topics = result; renderMemoryTable();
+    const options = await api('/api/memories/filters');
+    if (!current()) return;
+    memory.spaces = [...new Map(list.filter(space => space?.space_id).map(space => [space.space_id, space])).values()];
+    memoryFilters.options = options;
+    renderMemoryFilters();
+    if (memory.space) {
+      memory.space = visibleMemorySpaces().find(space => space.space_id === memory.space.space_id) ?? null;
+      if (!memory.space) {
+        memory.topics = null;
+        if ($('#memory-dialog').open) $('#memory-dialog').close();
+      }
+    }
+    renderMemoryBrowser();
     setText($('#updated-at'), t("更新于 {0}", dateText(new Date(), true)));
   } catch (error) {
     if (current()) {
-      if (!memory.topics) renderMemoryTable(t("读取失败，请刷新重试。"));
+      if (!memory.spaces) renderMemoryBrowser(t("读取失败，请刷新重试。"));
+      notify(errorText(error.message), true);
+    }
+    return;
+  } finally {
+    if (current()) attr($('#memory-spaces'), 'aria-busy', 'false');
+  }
+  if (current() && memory.space) return loadMemoryTopics();
+}
+function openMemorySpace(space) {
+  memory.space = space;
+  memory.topics = null;
+  memoryFilters.query = '';
+  memoryTopicIndex = undefined;
+  $('#memory-topic-search').value = '';
+  renderMemoryBrowser(t("正在读取…"));
+  window.scrollTo?.({ top: 0 });
+  $('#memory-space-title').focus();
+  return loadMemoryTopics(1);
+}
+function backToMemorySpaces() {
+  const previous = memory.space?.space_id;
+  memoryListRequest++;
+  memoryTopicIndex = undefined;
+  memory.space = memory.topics = null;
+  renderMemoryBrowser();
+  window.scrollTo?.({ top: 0 });
+  [...$('#memory-spaces').querySelectorAll('button')].find(card => card.dataset.memoryKey === 'space-' + previous)?.focus();
+}
+function loadMemoryTopicIndex(params) {
+  if (memoryTopicIndex) return memoryTopicIndex;
+  // The Space API paginates Topics but has no title filter. Reuse one read across keystrokes and search pages.
+  const size = 50;
+  const request = (async () => {
+    const topics = [];
+    let total;
+    for (let page = 1; total === undefined || topics.length < total; page++) {
+      const result = await memoryPage('topics', params, page, size);
+      if (request !== memoryTopicIndex) return [];
+      total ??= result.total;
+      if (result.total !== total || result.topic_detail_list.length !== Math.min(size, total - topics.length))
+        throw new Error(t("Topic 列表已变化，请刷新后重试。"));
+      topics.push(...result.topic_detail_list);
+    }
+    return topics;
+  })();
+  memoryTopicIndex = request;
+  void request.catch(() => {
+    if (memoryTopicIndex === request) memoryTopicIndex = undefined;
+  });
+  return request;
+}
+
+async function searchMemoryTopics(params, query, page) {
+  const topics = await loadMemoryTopicIndex(params);
+  const matches = topics.filter(topic => typeof topic.topic_name === 'string' && topic.topic_name.toLowerCase().includes(query));
+  const size = memoryTopicPageSize, total = matches.length, pages = Math.ceil(total / size);
+  const current = Math.min(page, Math.max(1, pages));
+  const start = (current - 1) * size;
+  return { topic_detail_list: matches.slice(start, start + size), total, current, size, pages };
+}
+
+async function loadMemoryTopics(page = memory.topics?.current ?? 1) {
+  const space = memory.space;
+  if (!space) return;
+  const request = ++memoryListRequest;
+  const current = () => request === memoryListRequest && pageName() === 'memories' && memory.space === space;
+  clearNotices();
+  if (!memory.topics) renderMemoryTopics(t("正在读取…"));
+  attr($('#memory-topics'), 'aria-busy', 'true');
+  try {
+    const params = { ...memoryQuery(), space_id: space.space_id }, query = memoryFilters.query;
+    const result = query ? await searchMemoryTopics(params, query, page)
+      : await memoryPage('topics', params, page, memoryTopicPageSize);
+    if (!current()) return;
+    memory.topics = result; renderMemoryTopics();
+    setText($('#updated-at'), t("更新于 {0}", dateText(new Date(), true)));
+  } catch (error) {
+    if (current()) {
+      if (!memory.topics) renderMemoryTopics(t("读取失败，请刷新重试。"));
       notify(errorText(error.message), true);
     }
   } finally {
@@ -300,7 +399,7 @@ function openMemoryTopic(topic, trigger) {
     setText($(selector), value && Number.isFinite(Date.parse(value)) ? formatDate(value) : '—');
   }
   setText($('#memory-summary'), topic.topic_description || topic.topic_summary || '');
-  $('#memory-dialog').showModal(); $('#close-memory').focus();
+  $('#memory-dialog').showModal(); $('#memory-entry-title').focus();
   return loadMemoryEntries();
 }
 async function loadMemoryEntries(page = memory.pages[memory.type] ?? 1) {
@@ -330,35 +429,56 @@ function memoryPagination(selector, data, callback) {
   attr(prev, 'data-memory-key', selector + '-prev'); attr(next, 'data-memory-key', selector + '-next');
   bar.append(prev, el('span', t("第 {0} / {1} 页", data.current, data.pages)), next); container.append(bar);
 }
-function renderMemoryTable(placeholder = t("暂无云端 Topic")) {
+function renderMemoryBrowser(placeholder) {
+  $('#memory-space-view').hidden = !!memory.space;
+  $('#memory-topic-view').hidden = !memory.space;
+  if (memory.space) {
+    setText($('#memory-space-title'), memory.space.space_name || memory.space.space_id);
+    renderMemoryTopics(placeholder);
+  } else {
+    clear('#memory-topics');
+    renderMemorySpaces(placeholder);
+  }
+}
+
+function renderMemorySpaces(placeholder) {
+  const list = clear('#memory-spaces'), spaces = visibleMemorySpaces();
+  const projects = new Map(memoryFilters.options.projects.map(project => [project.id, project]));
+  const roots = new Map();
+  for (const binding of spaceBindingsForFilters()) {
+    const project = projects.get(binding.project_id);
+    if (!project?.root) continue;
+    if (!roots.has(binding.space_id)) roots.set(binding.space_id, new Set());
+    roots.get(binding.space_id).add(project.root);
+  }
+  for (const space of spaces) {
+    const card = button('', () => openMemorySpace(space), 'memory-card');
+    const arrow = el('span', '→', 'memory-card-arrow'); attr(arrow, 'aria-hidden', 'true');
+    card.append(el('strong', space.space_name || space.space_id, 'memory-card-name'), arrow);
+    for (const root of roots.get(space.space_id) ?? []) card.append(el('small', root, 'memory-project-root'));
+    attr(card, 'data-memory-key', 'space-' + space.space_id);
+    list.append(card);
+  }
+  if (!spaces.length) empty(list, placeholder ?? t(memoryFilters.agent || memoryFilters.project ? "没有符合筛选条件的 Space" : "暂无可查看的 Space"));
+}
+
+function renderMemoryTopics(placeholder = t(memoryFilters.query ? "没有匹配的 Topic" : "暂无云端 Topic")) {
   const focusKey = document.activeElement?.dataset?.memoryKey;
   const list = clear('#memory-topics');
-  const groups = new Map();
   for (const item of memory.topics?.topic_detail_list ?? []) {
-    const spaceId = item.space_id || item;
-    if (!groups.has(spaceId)) groups.set(spaceId, []);
-    groups.get(spaceId).push(item);
+    const topic = { ...item, space_id: memory.space.space_id, space_name: memory.space.space_name };
+    const card = el('button', '', 'memory-card memory-topic-card');
+    card.type = 'button'; attr(card, 'aria-haspopup', 'dialog');
+    attr(card, 'data-memory-key', 'topic-' + topic.space_id + '/' + topicId(topic));
+    card.addEventListener('click', () => openMemoryTopic(topic, card));
+    card.append(el('strong', topic.topic_name || topicId(topic), 'memory-card-name'));
+    if (typeof topic.topic_summary === 'string' && topic.topic_summary.trim())
+      card.append(el('span', topic.topic_summary, 'memory-card-summary'));
+    if (topic.update_time && Number.isFinite(Date.parse(topic.update_time)))
+      card.append(el('small', t("更新于 {0}", formatDate(topic.update_time)), 'memory-card-updated'));
+    list.append(card);
   }
-  for (const group of groups.values()) {
-    const first = group[0], space = el('td');
-    attr(space, 'rowspan', String(group.length));
-    space.append(el('strong', first.space_name || first.space_id || '—'));
-    for (const root of first.project_roots ?? []) space.append(el('small', root, 'memory-project-root'));
-    if (!first.project_roots?.length) space.append(el('small', t("未绑定项目"), 'memory-project-root'));
-    for (const item of group) {
-      const row = el('tr'), title = el('td');
-      if (item === first) row.append(space);
-      const opener = el('button', item.topic_name || topicId(item), 'text-button memory-topic-link');
-      opener.type = 'button'; attr(opener, 'aria-haspopup', 'dialog');
-      attr(opener, 'data-memory-key', 'topic-' + item.space_id + '/' + topicId(item));
-      opener.addEventListener('click', () => openMemoryTopic(item, opener));
-      title.append(opener); row.append(title, el('td', typeof item.topic_summary === 'string' && item.topic_summary.trim() ? item.topic_summary : '—')); list.append(row);
-    }
-  }
-  if (!list.children.length) {
-    const row = el('tr'), cell = el('td', placeholder, 'empty');
-    attr(cell, 'colspan', '3'); row.append(cell); list.append(row);
-  }
+  if (!list.children.length) empty(list, placeholder);
   setText($('#memory-topic-count'), memory.topics ? t("共 {0} 个 Topic", memory.topics.total) : '');
   memoryPagination('#memory-topic-pages', memory.topics, loadMemoryTopics);
   if (focusKey) [...document.querySelectorAll('[data-memory-key]')].find(item => item.dataset.memoryKey === focusKey)?.focus({preventScroll:true});
@@ -416,13 +536,113 @@ function decisionVersion(part, record) {
   memoryEvidence(part, t("原始来源"), record.source ?? record.sources);
   memoryEvidence(part, t("变更来源"), record.change_source);
 }
+
+function experienceSteps(method) {
+  if (Array.isArray(method)) return method.map(memoryValueText).filter(step => step.trim());
+  const lines = memoryValueText(method).trim().split(/\r?\n/).filter(line => line.trim());
+  if (lines.length < 2) return [];
+  const steps = lines.map(line => /^(\d+)(?:[.)][ \t]+|[、）][ \t]*)(\S.*)$/.exec(line.trim()));
+  return steps.every((step, index) => step?.[1] === String(index + 1)) ? steps.map(step => step[2]) : [];
+}
+
+let experienceValidationId = 0;
+function experienceValidation(text) {
+  const section = el('section', '', 'experience-section experience-validation-section');
+  const heading = el('div', '', 'experience-validation-heading');
+  const quote = el('blockquote', '', 'experience-validation');
+  const content = el('div', text, 'experience-validation-text');
+  content.id = `experience-validation-${++experienceValidationId}`;
+  attr(content, 'data-expanded', 'false');
+  const toggle = el('button', t("展开全文"), 'text-button experience-validation-toggle');
+  toggle.type = 'button'; toggle.hidden = true;
+  attr(toggle, 'aria-expanded', 'false'); attr(toggle, 'aria-controls', content.id);
+  toggle.addEventListener('click', () => {
+    const expanded = toggle.getAttribute('aria-expanded') !== 'true';
+    attr(toggle, 'aria-expanded', String(expanded)); attr(content, 'data-expanded', String(expanded));
+    setText(toggle, expanded ? t("收起") : t("展开全文"));
+  });
+  heading.append(el('h4', t("验证原话")), toggle); quote.append(content); section.append(heading, quote);
+  return section;
+}
+function updateExperienceValidationToggles() {
+  for (const section of $('#memory-entries').querySelectorAll('.experience-validation-section')) {
+    const text = section.querySelector('.experience-validation-text'), toggle = section.querySelector('.experience-validation-toggle');
+    toggle.hidden = toggle.getAttribute('aria-expanded') !== 'true' && text.scrollHeight <= text.clientHeight;
+  }
+}
+
+function renderMemoryExperience(article, record) {
+  const fields = { ...record, ...record.card };
+  const first = (...values) => values.find(value => memoryValueText(value).trim());
+  const title = memoryValueText(first(fields.task_intent, record.task_intent, fields.task));
+  const statuses = {
+    verified: ['verified', t("已验证")],
+    candidate: ['unverified', t("待验证")],
+    failed_attempt: ['failed', t("尝试失败")],
+  };
+  const status = Object.hasOwn(statuses, record.exp_status) ? statuses[record.exp_status] : undefined;
+  const context = el('div', '', 'experience-context');
+  if (title || status) {
+    const heading = el('div', '', 'experience-heading');
+    if (title) heading.append(el('h3', title));
+    if (status) heading.append(badge(...status));
+    context.append(heading);
+  }
+  const contextRows = [
+    [t("问题"), fields.problem],
+    [t("适用条件"), first(fields.technical_context, fields.apply_conditions)],
+    [t("失败尝试"), first(fields.failed_shape, fields.failed_attempt)],
+  ].map(([label, value]) => [label, memoryValueText(value)]).filter(([, text]) => text.trim());
+  if (contextRows.length) info(context, contextRows);
+  if (context.children.length) article.append(context);
+
+  const appendSection = (title, content) => {
+    const section = el('section', '', 'experience-section');
+    section.append(el('h4', title), content);
+    article.append(section);
+  };
+  const method = first(fields.principle, fields.apply_steps);
+  if (method) {
+    const steps = experienceSteps(method);
+    if (steps.length) {
+      const list = el('ol', '', 'experience-steps');
+      for (const step of steps) list.append(el('li', step));
+      appendSection(t("应用步骤"), list);
+    } else appendSection(t("做法"), el('p', memoryValueText(method)));
+  } else {
+    const content = memoryValueText(record.content);
+    if (content.trim() && content !== title) article.append(el('p', content, 'memory-entry-content'));
+  }
+  const rationale = memoryValueText(fields.why);
+  if (rationale.trim()) appendSection(t("原因或取舍"), el('p', rationale));
+  const validation = memoryValueText(fields.validation);
+  if (validation.trim()) article.append(experienceValidation(validation));
+
+  const anchors = (Array.isArray(fields.anchors) ? fields.anchors : [fields.anchors]).map(memoryValueText).filter(anchor => anchor.trim());
+  if (anchors.length) {
+    const list = el('ul', '', 'experience-anchors');
+    for (const anchor of anchors) list.append(el('li', anchor, 'mono'));
+    appendSection(t("关联位置"), list);
+  }
+
+  memoryEvidence(article, t("证据来源"), record.sources ?? record.source);
+  const metadata = el('details', '', 'memory-section experience-metadata');
+  metadata.append(el('summary', t("记录信息")));
+  memoryFields(metadata, record, ['id','time','user_ids','lifecycle', ...(status ? [] : ['exp_status']), 'confidence','version']);
+  if (metadata.children.length > 1) article.append(metadata);
+}
+
 function memoryEntryDetail(item, kind) {
-  const article = el('article', '', 'memory-entry');
+  const article = el('article', '', kind === 'experience' ? 'memory-entry memory-experience' : 'memory-entry');
   if (item == null || typeof item !== 'object' || Array.isArray(item)) {
     article.append(el('p', memoryValueText(item)));
     return article;
   }
   const record = { ...item.extra, ...item, time:item.time ?? item.chat_time, user_ids:item.user_ids ?? item.user_id };
+  if (kind === 'experience') {
+    renderMemoryExperience(article, record);
+    return article;
+  }
   const content = memoryValueText(record.content);
   if (content) article.append(el('p', content, 'memory-entry-content'));
   const common = ['id','time','user_ids'];
@@ -431,13 +651,6 @@ function memoryEntryDetail(item, kind) {
     memoryEvidence(article, t("原始来源"), record.source ?? record.sources);
     memorySection(article, t("决策历史"), record.history, decisionVersion);
     memorySection(article, t("冲突记录"), record.conflicts, decisionVersion);
-  } else if (kind === 'experience') {
-    memoryFields(article, record, [...common,'task_intent','lifecycle','exp_status','confidence','version']);
-    const cardKeys = ['task','problem','apply_conditions','failed_attempt','why','apply_steps','validation','anchors'];
-    const fields = record.card ?? record;
-    const card = Object.fromEntries(cardKeys.filter(key => key !== 'task' || !record.task_intent).map(key => [key, fields[key]]));
-    memorySection(article, t("经验卡片"), card, (part, fields) => memoryFields(part, fields, Object.keys(fields)));
-    memoryEvidence(article, t("证据来源"), record.sources ?? record.source);
   } else {
     memoryFields(article, record, common);
   }
@@ -458,6 +671,7 @@ function renderMemoryEntries(placeholder = t("该分类暂无记录")) {
   }
   if (!memory.entries?.entry_detail_list.length) empty(entries, placeholder);
   memoryPagination('#memory-entry-pages', memory.entries, loadMemoryEntries);
+  updateExperienceValidationToggles();
   if (focusKey) [...document.querySelectorAll('[data-memory-key]')].find(item => item.dataset.memoryKey === focusKey)?.focus({preventScroll:true});
 }
 
@@ -509,7 +723,7 @@ function renderOverview() {
     if (batch.status === 'expired') content.append(el('small', t("入队已满 7 天，已停止上传；本地轨迹仍保留。")));
     else if (batch.status !== 'blocked') content.append(el('small', errorText(batch.error) || t("云端处理失败，详情见诊断记录。")));
     row.append(content);
-    if (session) row.append(button(t("查看会话 →"), () => openSession(session.id), 'text-button'));
+    if (session) row.append(button(t("查看会话"), () => openSession(session.id), 'text-button action-forward'));
     attention.append(row);
   }
   if (!failed) empty(attention, t("暂无需要处理的上传批次。"));
@@ -518,14 +732,13 @@ function renderOverview() {
     const session = sessions.find(item => item.id === id);
     const row = el('div', '', 'row'), label = el('div', '', 'row-main');
     label.append(el('strong', sessionTitle(session)), el('small', agentName(session.agentType) + ' · ' + session.cwd));
-    row.append(label, button(t("查看 →"), () => openSession(session.id), 'text-button')); recent.append(row);
+    row.append(label, button(t("查看"), () => openSession(session.id), 'text-button action-forward')); recent.append(row);
   }
   if (!sessions.length) empty(recent, t("暂无会话"));
   selectOverviewTab(overviewTab, false);
   if (overviewTab === 'diagnostics') return loadDiagnostics(diagnosticPage);
 }
 function renderProjects() {
-  setText($('#space-checked-at'), accessCheckedAt ? t("权限校验于 {0}", dateText(new Date(accessCheckedAt), true)) : '');
   const select = $('#project-form select[name="agentType"]'), selected = select.value;
   select.replaceChildren();
   const placeholder = el('option', t("选择 Agent")); placeholder.value = ''; select.append(placeholder);
@@ -542,11 +755,12 @@ function renderBindings(page = bindingPage) {
   const list = clear('#project-list'), agent = $('#binding-agent');
   const available = (state.bindings ?? []).filter(scope => scope.configured !== false && scope.spaceIds?.length);
   const agents = new Set(available.map(scope => scope.agentType).filter(Boolean));
-  setFilterOptions(agent, t("全部 Agent"), Array.from(agents, id => [id, agentName(id)]), agent.value);
+  const agentType = agent.value;
+  setFilterOptions(agent, t("全部 Agent"), Array.from(agents, id => [id, agentName(id)]), agentType);
   const bindings = available.filter(scope =>
-    (!bindingFilters.agent || scope.agentType === bindingFilters.agent) &&
-    (!bindingFilters.path || scope.root?.toLowerCase().includes(bindingFilters.path)));
-  setText($('#binding-count'), bindings.length);
+    (!agentType || scope.agentType === agentType) &&
+    (!bindingQuery || scope.name?.toLowerCase().includes(bindingQuery) ||
+      workingDirectoryName(scope.root).toLowerCase().includes(bindingQuery)));
   const pages = Math.max(1, Math.ceil(bindings.length / bindingPageSize));
   bindingPage = Math.min(page, pages);
   const start = (bindingPage - 1) * bindingPageSize;
@@ -563,7 +777,7 @@ function openProjectSpaces(project, trigger) {
   const heading = el('div'), title = el('h2', t("已绑定 Space"));
   title.id = 'space-detail-title'; title.tabIndex = -1;
   heading.append(title, el('p', `${project.name} · ${agentName(project.agentType)}`, 'hint'));
-  const close = button('×', () => dialog.close(), 'space-icon-button space-detail-close');
+  const close = button('×', () => dialog.close(), 'text-button drawer-close');
   attr(close, 'aria-label', t("关闭")); attr(close, 'title', t("关闭"));
   const body = el('div', '', 'space-detail-body'), notice = el('p', '', 'notice'); notice.hidden = true; attr(notice, 'role', 'status'); attr(notice, 'aria-live', 'polite');
   header.append(heading, close); dialog.append(header, body);
@@ -603,8 +817,8 @@ function openProjectSpaces(project, trigger) {
     if (active) { body.replaceChildren(notice); showNotice(errorText(error.message), true); }
   });
 }
-function namedOption(value, name, detail) {
-  const option = el('option', joinText([name, detail], ''));
+function namedOption(value, name, detail, separator = '') {
+  const option = el('option', detail ? joinText([name, detail], separator) : name);
   option.value = value;
   attr(option, 'data-option-name', name);
   attr(option, 'data-option-detail', detail);
@@ -1124,12 +1338,9 @@ function updateApiKeyVisibility(visible = false) {
   attr(toggle, 'aria-pressed', String(visible));
   toggle.disabled = !key.value && (!config.keyConfigured || clearSavedKey);
 }
-function configuredBaseUrl() {
-  return (config.baseUrl ?? '').replace(/\/api\/openmem\/v1\/?$/, '');
-}
 function renderSettings() {
   const form = $('#config-form');
-  form.elements.baseUrl.value = configuredBaseUrl();
+  form.elements.baseUrl.value = config.baseUrl ?? '';
   form.elements.userId.value = config.userId ?? '';
   setSelectValue(form.elements.historyLookbackUnit, config.historyLookback.unit);
   form.elements.historyLookbackCount.value = config.historyLookback.count;
@@ -1150,7 +1361,10 @@ function openSettings(trigger = $('#open-settings')) {
     if (!config.historyLimits) throw new Error('后台服务版本已过期，请重新打开 Viewer 更新服务。');
     settingsTrigger = trigger;
     renderSettings(); setText($('#config-notice'), '');
-    if (!$('#settings-dialog').open) $('#settings-dialog').showModal();
+    if (!$('#settings-dialog').open) {
+      $('#settings-dialog').showModal();
+      $('#settings-title').focus();
+    }
   });
 }
 function selectOverviewTab(name, load = true) {
@@ -1223,7 +1437,7 @@ async function loadDiagnostics(page = 1) {
       summary.append(el('strong', errorText(record.message)), el('small', [record.context?.agentType, record.context?.projectName].filter(Boolean).join(' · ') || t("空间管理操作")));
       row.append(operation, summary, el('td', String(record.occurrences)));
       const actionCell = el('td');
-      actionCell.append(button(t("查看 →"), () => openDiagnostic(record.id), 'text-button'));
+      actionCell.append(button(t("查看"), () => openDiagnostic(record.id), 'text-button action-forward'));
       row.append(actionCell); table.append(row);
     }
     if (!result.items.length) { const row = el('tr'), td = el('td', t("暂无云服务调用失败记录。"), 'empty'); attr(td, 'colspan', '5'); row.append(td); table.append(row); }
@@ -1244,7 +1458,10 @@ async function openDiagnostic(id) {
   const dialog = $('#diagnostic-dialog'), target = clear('#diagnostic-detail'), request = ++diagnosticRequest;
   selectedDiagnostic = null; $('#copy-diagnostic').hidden = true;
   target.append(el('p', t("正在读取错误详情…"), 'hint'));
-  if (!dialog.open) dialog.showModal();
+  if (!dialog.open) {
+    dialog.showModal();
+    $('#diagnostic-title').focus();
+  }
   try {
     const record = await api('/api/diagnostics/' + encodeURIComponent(id));
     if (request !== diagnosticRequest || !dialog.open) return;
@@ -1263,50 +1480,48 @@ window.addEventListener('hashchange', () => {
   clearNotices(); const report = pageNotifier();
   window.scrollTo({ top: 0 }); return reload().catch(error => report(errorText(error.message), true));
 });
+window.addEventListener('resize', updateExperienceValidationToggles);
 document.querySelectorAll('[data-page]').forEach((node) => node.addEventListener('click', () => showPage(node.dataset.page)));
 $('#memory-agent').addEventListener('change', () => {
   memoryFilters.agent = $('#memory-agent').value;
   if (memoryFilters.agent && !memoryFilters.options.projects.some(project =>
       project.id === memoryFilters.project && project.agent_types.includes(memoryFilters.agent))) memoryFilters.project = '';
   renderMemoryFilters();
-  return applyMemoryFilters();
+  renderMemorySpaces();
 });
-$('#memory-project').addEventListener('change', () => { memoryFilters.project = $('#memory-project').value; return applyMemoryFilters(); });
-$('#memory-time').addEventListener('change', () => {
-  const value = $('#memory-time').value;
-  $('#memory-date-range').hidden = value !== 'custom';
-  setText($('#memory-date-error'), '');
-  if (value === 'custom') {
-    const dates = memoryQuery(), today = shanghaiDay.format(Date.now());
-    $('#memory-from').max = today; $('#memory-to').max = today;
-    $('#memory-from').value = dates.from ?? ''; $('#memory-to').value = dates.to ?? '';
-    return;
-  }
-  memoryFilters.time = value;
-  return applyMemoryFilters();
-});
-function applyMemoryDates() {
-  const from = $('#memory-from').value, to = $('#memory-to').value;
-  if (!from || !to || from > to || to > shanghaiDay.format(Date.now())) {
-    setText($('#memory-date-error'), t("请选择有效的起止日期")); return;
-  }
-  setText($('#memory-date-error'), '');
-  Object.assign(memoryFilters, {time: 'custom', from, to});
-  return applyMemoryFilters();
+$('#memory-project').addEventListener('change', () => { memoryFilters.project = $('#memory-project').value; renderMemorySpaces(); });
+$('#memory-back').addEventListener('click', backToMemorySpaces);
+const memoryTopicSearch = $('#memory-topic-search');
+function updateMemoryTopicSearch(event) {
+  if (event.isComposing) return;
+  const query = event.currentTarget.value.trim().toLowerCase();
+  if (query === memoryFilters.query) return;
+  memoryFilters.query = query;
+  memory.topics = null;
+  return loadMemoryTopics(1);
 }
-$('#memory-date-apply').addEventListener('click', applyMemoryDates);
-$('#memory-filters').addEventListener('submit', event => {
-  event.preventDefault(); if ($('#memory-time').value === 'custom') return applyMemoryDates();
+memoryTopicSearch.addEventListener('input', updateMemoryTopicSearch);
+memoryTopicSearch.addEventListener('compositionend', updateMemoryTopicSearch);
+const memoryDialog = $('#memory-dialog');
+let memoryBackdropPress = false;
+function onMemoryBackdrop(event) {
+  if (event.target !== memoryDialog) return false;
+  const { left, right, top, bottom } = memoryDialog.getBoundingClientRect();
+  return event.clientX < left || event.clientX >= right || event.clientY < top || event.clientY >= bottom;
+}
+memoryDialog.addEventListener('pointerdown', event => {
+  memoryBackdropPress = event.isPrimary && event.button === 0 && onMemoryBackdrop(event);
 });
-$('#memory-date-cancel').addEventListener('click', () => {
-  setSelectValue($('#memory-time'), memoryFilters.time);
-  $('#memory-date-range').hidden = memoryFilters.time !== 'custom';
-  $('#memory-from').value = memoryFilters.from; $('#memory-to').value = memoryFilters.to;
-  setText($('#memory-date-error'), '');
+memoryDialog.addEventListener('pointercancel', () => { memoryBackdropPress = false; });
+memoryDialog.addEventListener('click', event => {
+  const dismiss = memoryBackdropPress && event.detail > 0 && onMemoryBackdrop(event);
+  memoryBackdropPress = false;
+  if (dismiss) memoryDialog.close();
 });
-$('#close-memory').addEventListener('click', () => $('#memory-dialog').close());
-$('#memory-dialog').addEventListener('close', () => {
-  if ($('#memory-dialog').open) return;
+$('#close-memory').addEventListener('click', () => memoryDialog.close());
+memoryDialog.addEventListener('close', () => {
+  if (memoryDialog.open) return;
+  memoryBackdropPress = false;
   memoryDetailRequest++;
   memory.topic = null; memory.entries = null; memory.pages = {};
   clear('#memory-entries');
@@ -1316,8 +1531,9 @@ $('#memory-dialog').addEventListener('close', () => {
 $('#refresh-memory-entries').addEventListener('click', event => action(event.currentTarget, async () => {
   const topic = memory.topic;
   try {
-    if (await refreshSpaceAccess()) {
-      await reload();
+    const { changed, list } = await refreshSpaceAccess();
+    if (changed && pageName() === 'memories') {
+      await loadMemorySpaces(list);
       notify(t("Space 访问权限或云连接已变更，已更新本地绑定。"));
     }
     if (topic && topic === memory.topic) await loadMemoryEntries();
@@ -1332,15 +1548,15 @@ $('#refresh').addEventListener('click', (event) => {
     if (pageName() === 'memories') {
       setText($('#refresh-label'), t("刷新中…"));
       try {
-        const changed = await refreshSpaceAccess();
+        const { changed, list } = await refreshSpaceAccess();
         if (pageName() !== 'memories') return;
-        await loadMemoryTopics(memory.topics?.current ?? 1, true);
+        await loadMemorySpaces(list);
         if (changed) notify(t("Space 访问权限或云连接已变更，已更新本地绑定。"));
       }
       finally { setText($('#refresh-label'), t("刷新")); }
       return;
     }
-    const changed = pageName() === 'projects' && config.connectionConfigured && await refreshSpaceAccess();
+    const changed = pageName() === 'projects' && config.connectionConfigured && (await refreshSpaceAccess()).changed;
     if (pageName() === 'projects') await loadProjectOptions(true);
     await reload();
     if (changed) notify(t("Space 访问权限或云连接已变更，已更新本地绑定。"));
@@ -1348,16 +1564,17 @@ $('#refresh').addEventListener('click', (event) => {
   });
 });
 $('#pause-overview').addEventListener('click', (event) => action(event.currentTarget, toggleUpload));
-$('#binding-filters').addEventListener('submit', event => {
-  event.preventDefault();
-  bindingFilters.agent = $('#binding-agent').value;
-  bindingFilters.path = $('#binding-path').value.trim().toLowerCase();
+$('#binding-agent').addEventListener('change', () => renderBindings(1));
+const bindingSearch = $('#binding-directory-name');
+function updateBindingSearch(event) {
+  if (event.isComposing) return;
+  const query = event.currentTarget.value.trim().toLowerCase();
+  if (query === bindingQuery) return;
+  bindingQuery = query;
   renderBindings(1);
-});
-$('#binding-filters').addEventListener('reset', () => {
-  bindingFilters.agent = bindingFilters.path = '';
-  renderBindings(1);
-});
+}
+bindingSearch.addEventListener('input', updateBindingSearch);
+bindingSearch.addEventListener('compositionend', updateBindingSearch);
 $('#project-form select[name="agentType"]').addEventListener('change', () => { const report = pageNotifier(); void loadProjectOptions().catch(error => report(errorText(error.message), true)); });
 $('#project-form select[name="root"]').addEventListener('change', () => {
   const form = $('#project-form');
@@ -1437,7 +1654,7 @@ $('#config-form').addEventListener('submit', (event) => {
         historyTurnLimit: Number(form.elements.historyTurnLimit.value),
       };
       const baseUrl = form.elements.baseUrl.value.trim();
-      if (baseUrl !== configuredBaseUrl()) body.baseUrl = baseUrl;
+      if (baseUrl !== (config.baseUrl ?? '')) body.baseUrl = baseUrl;
       if (form.elements.apiKey.value && form.elements.apiKey.value !== revealedSavedKey || clearSavedKey) {
         body.apiKey = form.elements.apiKey.value;
         body.authMode = 'token';
@@ -1496,6 +1713,7 @@ $('#open-settings').addEventListener('click', event => openSettings(event.curren
 $('#connection-settings').addEventListener('click', event => openSettings(event.currentTarget));
 $('#close-settings').addEventListener('click', () => $('#settings-dialog').close());
 $('#settings-dialog').addEventListener('close', () => {
+  $('#settings-api-key-help').hidePopover?.();
   keyVisibilityRequest++; revealedSavedKey = null;
   $('#config-form').elements.apiKey.value = ''; updateApiKeyVisibility();
   settingsTrigger?.focus();
