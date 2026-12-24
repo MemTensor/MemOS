@@ -23,7 +23,7 @@ from .decision_join import apply_joins, joined_replays, validate_joins
 from .decision_prompts import RESOLUTION_RETRY, SPLIT_RETRY, status_prompt
 from .decision_recall import prepare_vectors, retrieve, retrieve_candidates, status_guard
 from .decision_retained import materialize_retained, validate_partials
-from .decision_select import inline_inputs, inline_instructions, inline_matches, select_decisions
+from .decision_select import inline_inputs, inline_instructions, select_decisions, status_matches
 from .decision_update import attach_sources, validate_updates
 from .entry_recall import _draft_anchor_keys
 from .judge import ModelError, ModelHub
@@ -227,7 +227,14 @@ def _judge(
                 if not isinstance(result, dict):
                     raise ModelError("dec.status requires an object")
                 result = dict(result)
-                matched = inline_matches(inputs, result.pop("selection", None))
+                matched, invalid = status_matches(
+                    inputs, result.pop("selection", None), result.get("actions")
+                )
+                if invalid:
+                    raise ModelError(
+                        f"dec.select incomplete or invalid choices for {sorted(invalid)}. "
+                        "Use history_candidates for these IDs and clauses from history_clauses."
+                    )
                 resolved = dict(resolved)
                 for key, items in matched.items():
                     resolved[key] = [*resolved.get(key, []), *items]
