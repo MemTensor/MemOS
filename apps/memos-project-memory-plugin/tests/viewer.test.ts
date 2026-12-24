@@ -536,7 +536,7 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
     const source = (await readFile(new URL('../viewer/app.js', import.meta.url), 'utf8')).replace(/^import .*?;\n/, '').replace(/\nreload\(\)\.catch\([\s\S]*$/, '');
     const context: any = { ...view, document, fetch, Date, window: { location: { hash: '' }, scrollTo() {}, addEventListener() {} } };
     runInNewContext(source + `\nglobalThis.testApp = {
-    setState(next) { state = next; }, setPage(next) { window.location.hash = '#' + next; }, openSession, renderSessions, renderAgents,
+    setState(next) { state = next; }, setPage(next) { window.location.hash = '#' + next; }, pageName, openSession, renderSessions, renderAgents,
     agentReload() { reload = renderAgents; },
     selection() { return {project: selectedProject,session: selectedSession,page: tracePage}; }
   };`, context);
@@ -553,11 +553,25 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
         {id:'other',objectId:'codex-two',projectId:'p2',agentType:'codex-cli',title:'另一个项目任务',sourceStartedAt:'2026-11-18T10:00:00Z',cwd:'/two',turnCount:1},
       ],
     };
+    const initialPage = context.testApp.pageName();
     context.testApp.setState(state); context.testApp.setPage('sessions'); context.testApp.renderSessions(false);
     const changeAgent = (value: string) => { node(agentSelector).value=value; node(agentSelector).listeners.change(); };
     const chooseProject = (root: string) => { const button=node('#trace-project-options').children.find(option=>option.text.includes(root)); assert.ok(button, `project option ${root}`); button.click(); };
-    return { app: context.testApp, node, requests, state, changeAgent, chooseProject };
+    return { app: context.testApp, initialPage, node, requests, state, changeAgent, chooseProject };
   }
+
+  test('Viewer opens Projects & Spaces first and keeps the Overview route accessible', async () => {
+    const html = await readFile(new URL('../viewer/index.html', import.meta.url), 'utf8');
+    assert.deepEqual(Array.from(html.matchAll(/class="nav(?: active)?" data-page="([a-z]+)"/g), match => match[1]),
+      ['projects', 'memories', 'sessions', 'agents', 'overview']);
+    assert.match(html, /class="nav active" data-page="projects"/);
+    const { app, initialPage } = await harness();
+    assert.equal(initialPage, 'projects');
+    app.setPage('missing');
+    assert.equal(app.pageName(), 'projects');
+    app.setPage('overview');
+    assert.equal(app.pageName(), 'overview');
+  });
 
   test('session groups use update dates and late pages cannot overwrite a newer selection', async () => {
     const h = await harness();

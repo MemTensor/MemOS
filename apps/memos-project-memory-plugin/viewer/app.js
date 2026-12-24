@@ -108,12 +108,13 @@ async function monitorConnection() {
 }
 let overviewTab = 'summary', diagnosticPage = 1, diagnosticListRequest = 0, diagnosticRequest = 0;
 let selectedDiagnostic, diagnosticTrigger, settingsTrigger;
+const defaultPage = 'projects';
 const pageInfo = {
-  overview: t("运行概览"),
   projects: t("项目与空间"),
   memories: t("记忆列表"),
   sessions: t("会话轨迹"),
   agents: t("Agent 接入"),
+  overview: t("运行概览"),
 };
 let noticeGeneration = 0, noticePage = pageName();
 function clearNotices() {
@@ -171,11 +172,11 @@ function info(target, rows) {
 function formatDate(value) { return dateText(value); }
 function pageName() {
   const name = window.location.hash.slice(1);
-  return Object.hasOwn(pageInfo, name) ? name : 'overview';
+  return Object.hasOwn(pageInfo, name) ? name : defaultPage;
 }
 function showPage(name) {
   if (serviceError) { notify(serviceError, true); return; }
-  if (!Object.hasOwn(pageInfo, name)) name = 'overview';
+  if (!Object.hasOwn(pageInfo, name)) name = defaultPage;
   if (window.location.hash !== `#${name}`) window.location.hash = `#${name}`;
   else { const report = pageNotifier(); return reload().catch(error => report(errorText(error.message), true)); }
 }
@@ -277,8 +278,8 @@ function visibleMemorySpaces() {
   return spaces.filter(space => ids.has(space.space_id));
 }
 async function loadMemorySpaces(spaceList) {
-  const request = ++memoryListRequest;
   memoryTopicIndex = undefined;
+  const request = ++memoryListRequest;
   const current = () => request === memoryListRequest && pageName() === 'memories';
   clearNotices();
   if (!memory.spaces) renderMemoryBrowser(t("正在读取…"));
@@ -325,13 +326,12 @@ function openMemorySpace(space) {
 function backToMemorySpaces() {
   const previous = memory.space?.space_id;
   memoryListRequest++;
-  memory.space = memory.topics = null;
   memoryTopicIndex = undefined;
+  memory.space = memory.topics = null;
   renderMemoryBrowser();
   window.scrollTo?.({ top: 0 });
   [...$('#memory-spaces').querySelectorAll('button')].find(card => card.dataset.memoryKey === 'space-' + previous)?.focus();
 }
-async function loadMemoryTopics(page = memory.topics?.current ?? 1) {
 function loadMemoryTopicIndex(params) {
   if (memoryTopicIndex) return memoryTopicIndex;
   // The Space API paginates Topics but has no title filter. Reuse one read across keystrokes and search pages.
@@ -365,6 +365,7 @@ async function searchMemoryTopics(params, query, page) {
   return { topic_detail_list: matches.slice(start, start + size), total, current, size, pages };
 }
 
+async function loadMemoryTopics(page = memory.topics?.current ?? 1) {
   const space = memory.space;
   if (!space) return;
   const request = ++memoryListRequest;
