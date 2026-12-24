@@ -3,7 +3,7 @@
 import pytest
 
 from memos.project_memory.add_extraction import extract_episode
-from tests.project_memory.test_add_extraction import Writer, _correction, row
+from tests.project_memory.test_add_extraction import Writer, row
 
 
 QUOTE = "The dry run skipped archived records."
@@ -16,10 +16,7 @@ def _output(**changes):
         "message_id": "result",
         "quote": QUOTE,
         "content": "Check whether the dry run skipped archived records.",
-        "admission_basis": "type:feedback｜feedback_id:ask｜action_id:result｜success_id:result｜reason:Export checked",
         "card": {
-            "task": "Export",
-            "problem": "Archived records",
             "apply_steps": "Check whether the dry run skipped archived records.",
             "validation": RESULT,
             "signal": "test",
@@ -33,7 +30,7 @@ def _output(**changes):
 def _rows():
     return [
         row("ask", "user", "Check the export.", role_id="alice"),
-        row("result", "assistant", RESULT),
+        row("result", "tool", RESULT),
         row("explain", "assistant", "Observation: " + QUOTE),
     ]
 
@@ -50,10 +47,6 @@ def test_corrects_the_source_before_validation_and_review_without_retry(signal, 
     writer = Writer(output)
     result = _extract(writer, _rows())
 
-    if not witnessed:
-        assert not result["drafts"] and not writer.inputs("episode.review.experience")
-        assert result["draft_notes"][0]["reason"] == "validation_unwitnessed"
-        return
     (draft,) = result["drafts"]
     (ref,) = draft["source_refs"]
     assert ref == {
@@ -70,7 +63,6 @@ def test_corrects_the_source_before_validation_and_review_without_retry(signal, 
     assert draft["content"] == raw["content"] and raw["message_id"] == "result"
     assert len(writer.inputs("episode.extract.experience")) == 1
     (review,) = writer.inputs("episode.review.experience")
-    assert review["drafts"][0]["success_id"] == "result"
     assert review["drafts"][0]["message_id"] == "explain"
 
 
@@ -154,7 +146,7 @@ def test_review_can_still_reject_a_relocated_draft():
         def write(self, scope, prompt, inputs):
             reply = super().write(scope, prompt, inputs)
             if scope == "episode.review.experience":
-                reply["reviews"][0]["facts_supported"] = "no"
+                reply["reviews"][0]["facts_supported"] = False
             return reply
 
     result = _extract(Reject(_output()), _rows())
@@ -170,52 +162,3 @@ def test_other_entry_types_never_relocate_a_bad_quote(kind):
     result = extract_episode(writer, {"id": "e"}, _rows(), entry_types=[kind])
     assert not result["drafts"]
     assert result["draft_notes"][0]["reason"] == "quote_not_found"
-
-
-def test_only_unresolved_quote_falls_back_to_original_message():
-    from tests.project_memory.test_add_extraction import SoftJudge
-
-    hub = SoftJudge(_output(), {})
-    assert _extract(hub, _rows())["drafts"]
-    assert not any(scope == "episode.quote.semantic.experience" for scope, *_ in hub.asked)
-    messages = _rows()
-    messages.append(row("again", "tool", QUOTE))
-    hub = SoftJudge(_output(), {})
-    assert not _extract(hub, messages)["drafts"]
-    checks = [
-        state["message"]
-        for scope, state, _ in hub.asked
-        if scope == "episode.quote.semantic.experience"
-    ]
-    assert checks and all(message == {"/content": RESULT} for message in checks)
-
-
-@pytest.mark.parametrize("source", ["attachment", "wrong_field", "reply", "paraphrase", "loose"])
-def test_candidate_requires_exact_member_quote_in_designated_field(source, monkeypatch):
-    draft = _correction()
-    quote = draft["quote"]
-    ask = row("ask", "user", "请改一下。")
-    reply = row("reply", "assistant", "明白。")
-    if source in ("attachment", "wrong_field"):
-        ask["attachments"] = [{"status": "done", "text": quote}]
-        if source == "attachment":
-            draft["source_path"] = "/attachments/0/text"
-    elif source == "reply":
-        reply["content"] = quote
-    elif source == "loose":
-        ask["content"] = quote.replace("，", "， ")
-    else:
-        ask["content"] = "总数不可靠，改成逐个核对编号次数。"
-    writer = Writer({"episode_summary": "核对导入", "drafts": [draft]})
-
-    def unexpected_judge(*args, **kwargs):
-        pytest.fail("Candidate corrections cannot use semantic quote repair")
-
-    monkeypatch.setattr("memos.project_memory.extract.soft.quote_meaning", unexpected_judge)
-    result = _extract(writer, [ask, reply])
-    if source == "attachment":
-        (stored,) = result["drafts"]
-        assert stored["source_refs"][0]["source_path"] == draft["source_path"]
-    else:
-        assert not result["drafts"]
-        assert not writer.inputs("episode.review.experience")

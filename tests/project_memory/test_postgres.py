@@ -4,7 +4,7 @@ import json
 import os
 import time
 
-from contextlib import contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime
 from unittest.mock import Mock, patch
 from uuid import uuid4
@@ -19,7 +19,7 @@ from memos.project_memory.index import Vector
 from memos.project_memory.retrieval import ProjectRetrieval
 from memos.project_memory.store import RetrievalStore, Scope
 from memos.project_memory.views import budget
-from tests.project_memory.helpers import add_store_on, project_db_on
+from tests.project_memory.helpers import install_project_schema, project_db_on
 
 
 VECTOR = Vector(model="fixture", values=[1, 0, 0])
@@ -38,12 +38,32 @@ def service():
     dsn = os.getenv("PG_TEST_DSN") or os.getenv("MEMOS_TEST_PROJECT_DSN")
     if not dsn:
         pytest.skip("Set PG_TEST_DSN to a PostgreSQL database with vector and btree_gist")
-    # Imported after the skip: CI installs the main dependencies only, without psycopg2.
+    schema = "read_" + uuid4().hex
+    with ExitStack() as cleanup:
+        # Schema installation commits independently. Even opening the first pool can fail.
+        cleanup.callback(_drop_schema, dsn, schema)
+        install_project_schema({"dsn": dsn, "schema_name": schema, "embedding_dimension": 3})
+        project_db = project_db_on(dsn, schema)
+        cleanup.callback(project_db.close)
+        store = RetrievalStore(project_db)
+        _seed(store)
+        retrieval = ProjectRetrieval(store, lambda _: VECTOR)
+        cleanup.callback(retrieval.close)
+        yield retrieval
+
+
+def _drop_schema(dsn, schema):
+    import psycopg2
+
     from psycopg2 import sql as pg_sql
 
-    db = add_store_on({"dsn": dsn, "schema_name": "read_" + uuid4().hex, "embedding_dimension": 3})
-    project_db = project_db_on(dsn, db.schema_name)
-    store = RetrievalStore(project_db)
+    with closing(psycopg2.connect(dsn)) as conn, conn, conn.cursor() as cur:
+        cur.execute(
+            pg_sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(pg_sql.Identifier(schema))
+        )
+
+
+def _seed(store):
     with sql(store) as cur:
         # Topic inserts below omit the conversation times; give them the default the
         # upstream fixture had when it added these columns.
@@ -92,17 +112,6 @@ def service():
                  ('other-ep','C','builder',1,1,'{}','foreign summary','[1,0,0]',now(),now()),
                  ('partial','B','builder',2,4,'{}',NULL,NULL,now(),now());
         """)
-    retrieval = ProjectRetrieval(store, lambda _: VECTOR)
-    try:
-        yield retrieval
-    finally:
-        retrieval.close()
-        with sql(store) as cur:
-            cur.execute(
-                pg_sql.SQL("DROP SCHEMA {} CASCADE").format(pg_sql.Identifier(db.schema_name))
-            )
-        project_db.close()
-        db.pool.closeall()
 
 
 @pytest.fixture
@@ -566,7 +575,12 @@ def test_grep_and_read_source_authorization_pagination_and_unicode(service):
 @pytest.mark.parametrize("embedding", [None, lambda _: Vector(model="fixture", values=[1, 0])])
 def test_lexical_survives_unavailable_or_wrong_dimension_embedding(client, service, embedding):
     service.embed = embedding
-    data = search(client).json()["data"]["project_mem"]
+    with patch.object(service.store.db, "search_episodes_by_embedding") as vector_sql:
+        response = search(client).json()
+    vector_sql.assert_not_called()
+    if embedding is not None:
+        assert response["degraded"] == ["vector"]
+    data = response["data"]["project_mem"]
     assert data["topics"]
     # Message rows are matched lexically even when the query vector cannot be used.
     assert {hit["message_id"] for hit in data["messages"]} == {"u"}
@@ -1271,3 +1285,38 @@ def test_legacy_timeline_ties_keep_id_order_without_source_positions(client, ser
         """)
     timeline = get(client, "topic_db").json()["data"]["timeline"]
     assert [r["id"] for r in timeline if r["id"].startswith("old-")] == ["old-1", "old-2"]
+
+
+def test_schema_removed_if_retrieval_setup_fails():
+    dsn = os.getenv("PG_TEST_DSN") or os.getenv("MEMOS_TEST_PROJECT_DSN")
+    if not dsn:
+        pytest.skip("Set PG_TEST_DSN to test schema cleanup")
+    import psycopg2
+
+    schema_id = uuid4()
+    with (
+        patch(__name__ + ".uuid4", return_value=schema_id),
+        patch(__name__ + ".project_db_on", side_effect=ValueError("connection setup")),
+        pytest.raises(ValueError, match="connection setup"),
+    ):
+        next(service.__wrapped__())
+    with closing(psycopg2.connect(dsn)) as conn, conn.cursor() as cur:
+        cur.execute("SELECT to_regnamespace(%s)", ("read_" + schema_id.hex,))
+        assert cur.fetchone()[0] is None
+
+
+def test_empty_project_skips_embedding_but_validates_every_space(client, service):
+    embed = Mock(return_value=VECTOR)
+    service.embed = embed
+    result = search(client, space_ids=["empty", "empty"]).json()["data"]
+    assert not any(result["project_mem"].values())
+    assert "degraded" not in result
+    assert search(client, space_ids=["empty", "missing"]).status_code == 404
+    embed.assert_not_called()
+    assert search(client, space_ids=["empty", "B"]).json()["data"]["project_mem"]["messages"]
+    embed.assert_called_once()
+    with sql(service.store) as cur:
+        cur.execute("""INSERT INTO project_entries(id,topic_ids,space_id,entry_type,content,chat_time,extra)
+          VALUES ('solo','{}','empty','decision','release now',now(),'{}')""")
+    assert search(client, space_ids=["empty"]).json()["data"]["project_mem"]["decisions"]
+    assert embed.call_count == 2

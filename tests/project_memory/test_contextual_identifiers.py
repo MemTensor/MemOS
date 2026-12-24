@@ -11,23 +11,8 @@ from tests.project_memory.test_add_extraction import Writer, row
 def extract(messages, quote, content, kind="timeline"):
     item = {"kind": kind, "message_id": "result", "quote": quote, "content": content}
     if kind == "experience":
-        messages = [
-            *messages[:-1],
-            row("feedback", "user", "导出超时，请改为分批回放。"),
-            row("action", "assistant", "已改为分批回放。"),
-            messages[-1],
-        ]
-        item["admission_basis"] = (
-            "type:feedback｜feedback_id:feedback｜action_id:action｜success_id:result｜reason:成员确认"
-        )
-        item["card"] = {
-            "task": "导出",
-            "problem": "导出超时",
-            "apply_steps": "分批回放",
-            "validation": quote,
-            "signal": "user",
-            "status": "verified",
-        }
+        # Keep the synthetic lesson eligible for review so this exercises identifier checks.
+        item["card"] = {"apply_steps": quote}
     writer = Writer({"episode_summary": "导出项目进展", "drafts": [item]})
     return extract_episode(writer, {"id": "ep"}, messages, entry_types=[kind])
 

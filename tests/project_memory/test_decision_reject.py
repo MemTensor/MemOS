@@ -184,12 +184,7 @@ def test_staged_rejection_survives_another_entry_retry(add_store, project_db, sp
 
     monkeypatch.setattr(add_merge, "prepare_experiences", retry_once)
     runtime = _runtime(add_store, project_db, hub, formation_count=1)
-    eid = _add(
-        runtime.acceptance,
-        "retry",
-        RULE + PROGRESS + QUESTION + "？",
-        reply="按排班表核对，结果通过。",
-    )
+    eid = _add(runtime.acceptance, "retry", RULE + PROGRESS + QUESTION + "？")
     drain(project_db, runtime.steps)
     assert attempts == 2
     episode = add_store.load_episode(eid)
