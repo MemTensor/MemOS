@@ -26,6 +26,10 @@ does not confirm a decision. Filing a record is a progress report.
 Preserve firm objections and endorsements even without consensus. Quote the stance
 and disputed terms together. Preserve who supports or opposes what in content.
 Never turn a member's position into a team resolution.
+A personal setting on a local tool is private even when it is a lasting default.
+Skip it unless members explicitly adopt it for shared work. Apply approval only
+to its stated object. A reviewed production limit in the same report does not
+authorize a personal default. Keep an expressly adopted team tool default.
 
 Group by message_id. Split only independent matters. Keep all terms of the same
 operation together: permissions, limits, conditions, exclusions and the outcome.
