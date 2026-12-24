@@ -4,7 +4,6 @@ import pytest
 
 from memos.project_memory.decision_status import judge_batch
 from memos.project_memory.entry_groups import refresh_candidates
-from memos.project_memory.judge import ModelError
 from tests.project_memory.test_decision_status import (
     active,
     change,
@@ -38,15 +37,15 @@ def test_write_type_contract(kind):
     assert judge_batch(hub, [before], [new])["b"]["write_type"] == kind
     assert "write_type" in hub.write.call_args.args[1]
     action["write_type"] = "invalid"
-    with pytest.raises(ModelError):
-        judge_batch(hub, [before], [new])
+    changes = judge_batch(hub, [before], [new])
+    assert changes and all("reject" in change for change in changes.values())
 
 
 def test_overwrite_cannot_replace_without_a_target():
     hub = Mock()
     hub.write.return_value = {"actions": [dict(change("b", "active"), write_type="overwrite")]}
-    with pytest.raises(ModelError):
-        judge_batch(hub, [], [event("b", 2)])
+    changes = judge_batch(hub, [], [event("b", 2)])
+    assert changes and all("reject" in change for change in changes.values())
 
 
 @pytest.mark.parametrize("first", ["overwrite", "modify"])

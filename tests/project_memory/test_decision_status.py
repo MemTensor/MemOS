@@ -73,8 +73,8 @@ def test_one_call_all_old_and_multiple_new():
 def test_reject_invalid_or_backdated_changes(updates):
     hub = Mock()
     hub.write.return_value = {"actions": updates}
-    with pytest.raises(ModelError):
-        judge_batch(hub, [event("old", 5)], [event("n", 3)])
+    changes = judge_batch(hub, [event("old", 5)], [event("n", 3)])
+    assert changes and all("reject" in change for change in changes.values())
 
 
 def stage(store, space, eid, day, text):
@@ -258,8 +258,10 @@ def test_other_space_and_replay_are_excluded(setup):
 
 def test_invalid_judgment_cannot_publish_default_active(setup):
     store, _, _, _, space, _ = setup
-    with pytest.raises(ModelError):
-        prepare(store, stage(store, space, "bad", 2, "pool"), lambda *_: [])
+    hub = Mock()
+    hub.write.return_value = {"actions": []}
+    commit(store, prepare_merge(hub, stage(store, space, "bad", 2, "pool"), store=store))
+    assert hub.write.call_count == 2
     with store.transaction(readonly=True) as cur:
         cur.execute("SELECT count(*) AS n FROM project_entries")
         assert cur.fetchone()["n"] == 0
@@ -888,13 +890,7 @@ def test_twenty_concurrent_replacements_commit_with_one_active_parent(setup, rec
 
 
 @pytest.mark.parametrize("recover", [True, False])
-def test_s4_reclaim_after_bad_json_keeps_validated_window(setup, recover, monkeypatch):
-    from memos.project_memory.config import S4Settings
-    from memos.project_memory.entry_quota import RetryQuota
-
-    monkeypatch.setattr(
-        "memos.project_memory.add_queue.steps.entries.quota", RetryQuota(S4Settings(retry_ratio=0))
-    )
+def test_s4_reclaim_after_provider_failure_keeps_validated_window(setup, recover):
     from datetime import timedelta
 
     from memos.project_dbs.item import AddStage
@@ -922,7 +918,7 @@ def test_s4_reclaim_after_bad_json_keeps_validated_window(setup, recover, monkey
             raise ModelError("private-model-payload")
         return {"actions": [change(row["id"], "active") for row in rows]}
 
-    for i in range(2 if recover else 5):
+    for i in range(2 if recover else 3):
         hub = Mock()
         hub.write.side_effect = write
         runtime = queue._runtime(store, project, hub)
@@ -941,13 +937,13 @@ def test_s4_reclaim_after_bad_json_keeps_validated_window(setup, recover, monkey
                 events[-1].detail["reason"] == "MODEL_CALL_FAILED" and events[-1].detail["applied"]
             )
     result = store.load_episode("batch")
-    assert result["stage"] == (5 if recover else 6)
+    assert result["stage"] == (5 if recover else 4)
     assert "private-model-payload" not in str(result)
     if recover:
         assert "s4_checkpoint" not in result["organize_result"]
     else:
-        assert result["error"]["reason"] == "MODEL_CALL_FAILED"
-    assert calls == ([12, 7, 7] if recover else [12, 7, 7, 7, 7])
+        assert result["organize_result"]["retry"]["reason"] == "MODEL_CALL_FAILED"
+    assert calls == ([12, 7, 7] if recover else [12, 7, 7, 7])
     with store.transaction() as cur:
         cur.execute("SELECT count(*) AS n FROM project_entries")
         assert cur.fetchone()["n"] == (19 if recover else 0)
@@ -1078,8 +1074,9 @@ def test_updates_inherit_only_the_cited_sources_and_keep_latest_first(setup, mon
 def test_rewrite_rejects_unverified_sources(refs):
     hub = Mock()
     hub.write.return_value = {"actions": revised("a", "b", "Use the pool.", refs)}
-    with pytest.raises(ModelError, match="inherit_from"):
-        judge_batch(hub, [event("a", 1), event("other", 1)], [event("b", 2)])
+    changes = judge_batch(hub, [event("a", 1), event("other", 1)], [event("b", 2)])
+    assert changes and all("reject" in change for change in changes.values())
+    assert "inherit_from" in hub.write.call_args.args[2]["validation_error"]
 
 
 def test_same_batch_rewrite_requires_verified_replacement():
@@ -1090,14 +1087,14 @@ def test_same_batch_rewrite_requires_verified_replacement():
         judge_batch(hub, [], [event("a", 1), event("b", 2)])["b"]["updated_content"]
         == "Use the pool."
     )
-    with pytest.raises(ModelError):
-        judge_batch(hub, [event("a", 1, 2)], [event("b", 2)])
+    changes = judge_batch(hub, [event("a", 1, 2)], [event("b", 2)])
+    assert changes and all("reject" in change for change in changes.values())
     hub.write.return_value = {"actions": [actions[1]]}
-    with pytest.raises(ModelError):
-        judge_batch(hub, [event("a", 1)], [event("b", 2)])
+    changes = judge_batch(hub, [event("a", 1)], [event("b", 2)])
+    assert changes and all("reject" in change for change in changes.values())
     hub.write.return_value = {"actions": [dict(actions[1], action="join", target_id="a")]}
-    with pytest.raises(ModelError):
-        judge_batch(hub, [event("a", 1)], [event("b", 2)])
+    changes = judge_batch(hub, [event("a", 1)], [event("b", 2)])
+    assert changes and all("reject" in change for change in changes.values())
 
 
 def test_screened_update_retries_omitted_body_without_another_selector_call():

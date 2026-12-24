@@ -50,3 +50,81 @@ def test_redundant_bad_selection_does_not_undo_valid_parent_match():
     )
     hub.write.assert_called_once()
     assert changes == {"d14": {"join": "d4"}}
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        [change("x", "active"), change("x", "reject")],
+        [change("x", "join", [])],
+        [change("x", "archived", ["b"])],
+        [dict(change("x", "active"), reason="nul\x00byte")],
+        [dict(change("x", "active"), reason="bad\ud800")],
+        [change("x", [])],
+        [],
+    ],
+)
+def test_invalid_successor_drops_its_entire_component_but_keeps_a_valid_overwrite(invalid):
+    hub = Mock()
+    hub.write.return_value = {
+        "actions": [
+            change("a", "archived", "x"),
+            *invalid,
+            change("y", "join", "x"),
+            change("b", "archived", "z"),
+            dict(change("z", " ACTIVE "), write_type=" CREATE ", scope_quote=None),
+        ]
+    }
+    changes = judge_batch(hub, [event("a", 1), event("b", 1)], [event(k, 3) for k in "xyz"])
+    hub.write.assert_called_once()
+    assert "a" not in changes and "reject" in changes["x"] and "reject" in changes["y"]
+    assert changes["b"]["target_id"] == "z" and changes["z"]["write_type"] == "overwrite"
+
+
+def test_unverified_split_keeps_old_rule_and_independent_create():
+    from tests.project_memory import test_decision_retained as partial
+
+    old, new, updates, split = partial._case()
+    hub, parts = Mock(), {}
+    hub.write.return_value = {
+        "actions": [*partial._actions(updates), change("x", "active")],
+        "partial_replacements": [split],
+        "retained_verified": {"D1": False},
+    }
+    changes = judge_batch(hub, [old], [new, event("x", 3)], retained=parts)
+    assert not parts and "D1" not in changes and "reject" in changes["D2"]
+    assert changes["x"]["status"] == 0
+
+
+@pytest.mark.parametrize("payload", [None, {}, {"needs_evidence": True}, {"actions": [None]}])
+def test_bounded_correction_then_reject(payload):
+    hub = Mock()
+    hub.write.return_value = payload
+    changes = judge_batch(hub, [], [event("x", 3)])
+    assert "reject" in changes["x"] and hub.write.call_count == 2
+
+
+def test_bad_selection_prevents_an_unsupported_create_but_keeps_an_independent_join():
+    hub = Mock()
+    old = [event("d4", 1), dict(event("d1", 2, 2), parent_decision_id="d4")]
+    incoming = [event("x", 3), event("y", 3)]
+    hub.write.return_value = {
+        "selection": {"x": "matched", "x:d1": "join:d1.c1", "y": "matched", "y:d4": "join:d4.c1"},
+        "actions": [change("x", "active"), change("y", "join", "d4")],
+    }
+    candidates = {r["id"]: [{"id": "d4", "pending": True}] for r in incoming}
+    changes = judge_batch(hub, old, incoming, history_matches=candidates)
+    assert "reject" in changes["x"] and changes["y"] == {"join": "d4"}
+    hub.write.assert_called_once()
+
+
+def test_decoding_failure_is_skippable_but_provider_and_programming_failures_are_not():
+    from memos.project_memory.judge import ModelOutputError, ModelRequestError
+
+    hub = Mock()
+    hub.write.side_effect = ModelOutputError("invalid JSON")
+    assert "reject" in judge_batch(hub, [], [event("x", 3)])["x"]
+    for failure in (ModelRequestError, TypeError):
+        hub.write.side_effect = failure("provider or code fault")
+        with pytest.raises(failure):
+            judge_batch(hub, [], [event("x", 3)])
