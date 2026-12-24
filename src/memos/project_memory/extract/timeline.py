@@ -69,6 +69,10 @@ For example, a pause, a resumption and another pause are three changes.
 If one sentence reports independent results, emit a draft for each object and state.
 Use distinct contiguous passages from the same message where possible.
 Keep partial percentages and actions as stated. Never infer completion or causality from proximity.
+A personal setting alone does not establish a project milestone. Keep a reported change
+in project status even when discovered locally. For example, if a local test exposed a
+defect that blocked the release, report the release blocker. Do not infer that the
+team approved the tester's configuration.
 Return {"drafts":[]} when no change qualifies.
 """
 
