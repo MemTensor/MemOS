@@ -11,7 +11,7 @@ store = queue.store
 add_store = queue.add_store
 
 
-def test_two_spaces_recover_the_same_two_decisions_across_worker_claims(store, project_db):
+def test_two_spaces_keep_valid_decisions_despite_repeated_invalid_sibling(store, project_db):
     with store.transaction() as cur:
         cur.execute(
             "INSERT INTO spaces (id, space_name, project_id) VALUES ('other','T','project')"
@@ -51,13 +51,10 @@ def test_two_spaces_recover_the_same_two_decisions_across_worker_claims(store, p
                 return normal(scope, prompt, inputs)
             calls.append(inputs)
             reply = status_reply(inputs)
-            # Each correction needs the preceding failed plan. Only the third
-            # call (in a new claim) can see the second rejection.
+            # This model never repairs its last action. Valid siblings must
+            # survive, including re-filing in the later Formation pass.
             if space == "test":
-                previous = inputs.get("previous_actions", [])
-                last = previous[-1]["id"] if previous else None
-                if last != "d8":
-                    reply["actions"][-1]["id"] = "d8" if last == "d9" else "d9"
+                reply["actions"][-1]["id"] = "d9"
             return reply
 
         hub.write.side_effect = write
@@ -76,10 +73,20 @@ def test_two_spaces_recover_the_same_two_decisions_across_worker_claims(store, p
         runtime.form_space(space)
         result = runtime.status(task["task_id"], "member")
         assert result["status"] == "completed"
-        assert len(calls) == (3 if space == "test" else 1)
+        assert len(calls) == 1
         assert "previous_actions" not in calls[0]
         (topic,) = store.read_topics(space)
-        assert sorted(d["content"] for d in topic["decisions"]) == sorted(reports[:2])
+        expected = reports[:1] if space == "test" else reports[:2]
+        assert sorted(d["content"] for d in topic["decisions"]) == sorted(expected)
+        with store.transaction(readonly=True) as cur:
+            cur.execute(
+                "SELECT content,status FROM project_entries WHERE space_id=%s "
+                "AND entry_type='decision' ORDER BY content",
+                (space,),
+            )
+            assert [(r["content"], r["status"]) for r in cur.fetchall()] == [
+                (t, 0) for t in sorted(expected)
+            ]
         assert [e["content"] for e in topic["timeline"]] == reports[2:]
 
     run("test")
