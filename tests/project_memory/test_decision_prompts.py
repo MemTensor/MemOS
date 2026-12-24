@@ -217,7 +217,7 @@ def test_status_example_is_valid_and_carries_only_the_missing_condition():
 def test_action_examples_share_one_contract(partial, screened):
     prompt = decision_prompts.status_prompt(partial=partial, screened=screened)
     examples = _status_examples(prompt)
-    assert len(examples) == (5 if partial else 4)
+    assert len(examples) == (6 if partial else 5)
     mixed = next(item for item in examples if item["actions"][0]["action"] == "reject")
     assert [row["action"] for row in mixed["actions"]] == ["reject", "reject", "active"]
     assert all(row["target_id"] is None and row["reason"] for row in mixed["actions"])

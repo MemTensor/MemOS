@@ -26,7 +26,7 @@ export const profiles = [p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, 
 export const defaultAdapterIds = [
  'codex-cli', 'deepseek-harness', 'claude-code', 'cursor-cli', 'copilot-cli',
  'grok-build', 'workbuddy', 'opencode-v1', 'opencode-v2', 'pi', 'prime-agent',
- 'doubao-work', 'qwenwork-cn',
+ 'doubao-work', 'qwenwork-cn', 'kimi-code',
 ];
 export function getProfile(id: string) {
  const profile=profiles.find(item=>item.id===id);

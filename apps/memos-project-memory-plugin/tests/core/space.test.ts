@@ -98,6 +98,30 @@ import { createServer, type Server } from 'node:http';
     assert.equal(f.service.store.memory.resolve('codex-cli', f.root, true, 'one')?.root, f.root);
   });
 
+  test('Codex keeps complete turns local before binding and after automatic Space creation fails', async t => {
+    const f = await fixture(t);
+    const { store } = f.service;
+    const first = f.time(100);
+    const path = await f.session('one', f.root, f.turn('first', first));
+    await f.service.captureCodex(true, false);
+    assert.equal(store.batches().length, 0);
+    assert.equal(f.creations, 0);
+
+    f.setCreate(async () => { throw new Error('fixture creation rejected'); });
+    await f.service.createContext(f.identity('one', 'second'));
+    assert.equal(f.creations, 1);
+    assert.equal(f.service.bindingState()[0]?.bindingStatus, 'unbound');
+    const second = f.time(200);
+    await appendFile(path, f.turn('second', second));
+    await f.service.captureCodex(true, false);
+    await f.drain();
+    const times = store.rows('SELECT message FROM traces ORDER BY id').map(row => JSON.parse(String(row.message)).chat_time);
+    assert.deepEqual(times, [first, first, second, second]);
+    assert.equal(store.batches().length, 0);
+    assert.equal(store.rows('SELECT 1 FROM batch_deliveries').length, 0);
+    assert.deepEqual(f.uploads, []);
+  });
+
   test('a known created Space survives local binding failure and restart without another creation', async t => {
     const f = await fixture(t);
     await f.session('one', f.root, f.turn('one', f.time(-1000), false));

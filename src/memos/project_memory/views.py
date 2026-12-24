@@ -17,6 +17,22 @@ def budget(seconds: float) -> float:
     return seconds * float(os.getenv("MEMOS_PROJECT_RETRIEVAL_TIME_SCALE") or 1)
 
 
+def lookup_timeout() -> float:
+    """The project GET budget in seconds, scaled like the other retrieval budgets."""
+    # A bad setting must never disable PostgreSQL's signed 32-bit statement_timeout.
+    max_ms = 2**31 - 1
+    try:
+        milliseconds = int(os.getenv("PROJECT_MEMORY_GET_TIMEOUT_MS") or 1500)
+    except ValueError:
+        milliseconds = 1500
+    seconds = (milliseconds if 0 < milliseconds <= max_ms else 1500) / 1000
+    try:
+        scaled = budget(seconds)
+    except ValueError:
+        return seconds
+    return scaled if 0 < scaled <= max_ms / 1000 else seconds
+
+
 def default_timezone() -> tzinfo:
     configured = (os.getenv("PROJECT_MEMORY_NAIVE_TZ") or "UTC").strip() or "UTC"
     if configured.startswith(("+", "-")):

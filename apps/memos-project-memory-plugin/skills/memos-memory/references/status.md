@@ -8,9 +8,9 @@ memos status '<task_id from the submission response>'
 
 ## Project task receipts
 
-Use the exact `taskId` from an accepted delivery with either `memos status` or MCP `get_task_status` (parameter `task_id`). Both check the current Agent, project, cloud connection, and Space binding against local receipts, including automatic uploads. A missing or out-of-scope receipt cannot establish ownership. Do not change bindings to work around a refusal.
+Pass the exact `taskId` from an accepted delivery to `memos status`. The command checks the current Agent, project, cloud connection, and Space binding against local receipts, including automatic uploads. A missing or out-of-scope receipt cannot establish ownership. Do not change bindings to work around a refusal.
 
-- Personal CLI and project CLI/MCP JSON results use `SUCCESS` for a successful query. Check `data.data.status` for `running` or `completed`. Project receipts also return `data.data.task_id`, `data.data.space_id` and `data.data.accepted`.
+- Personal and project CLI JSON results use `SUCCESS` for a successful query. Check `data.data.status` for `running` or `completed`. Project receipts also return `data.data.task_id`, `data.data.space_id` and `data.data.accepted`.
 - `TASK_FAILED` with `data.data.status=failed` means the service reported a processing failure, even when the CLI exits with code 0.
 - A project query error such as `UNAVAILABLE` or `INVALID_RESPONSE` can include `data.data.accepted=true` and `data.data.status=unknown` without a cloud success code. Check the outer status first. Permission or binding failures may return `data=null`. Retain the receipt and avoid duplicate writes.
 

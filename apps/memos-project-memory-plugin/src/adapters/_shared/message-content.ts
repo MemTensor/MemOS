@@ -1,4 +1,5 @@
 import type { Message } from '../types.ts';
+import { withoutReasoning } from './reasoning.ts';
 import { object } from './transcript.ts';
 
 function toolMessage(message: Message): boolean {
@@ -13,20 +14,16 @@ function text(value: unknown): string {
   if (part.type === 'redacted_thinking') return '';
   return text(part.thinking ?? part.text ?? part.summary ?? part.content ?? '');
 }
-function prose(message: Message): string {
-  return [text(message.reasoning_content ?? message.thinking ?? message.reasoning), text(message.content)]
-    .filter(part => part.trim()).join('\n');
-}
 
 /** Empty prose is not a task record; tool operations remain meaningful even with empty output. */
 export function hasTaskContent(message: Message): boolean {
-  return toolMessage(message) || !!prose(message).trim();
+  return toolMessage(message) || !!text(withoutReasoning(message).content).trim();
 }
 
 /** Legacy one-to-one body comparison for native reconciliation; uploadMessages owns transport projection. */
 export function compactUploadMessage(message: Message): Message | undefined {
   if (toolMessage(message)) return message;
-  const content = prose(message);
+  const content = text(withoutReasoning(message).content);
   return content.trim() ? { role: message.role, content } : undefined;
 }
 
@@ -65,16 +62,17 @@ function uploadResult(value: Record<string, unknown>, fallbackId: unknown, legac
 
 /** Normalize one source message without deleting task operations or changing its source evidence. */
 export function uploadMessages(message: Message, legacy = false): Message[] {
+  message = withoutReasoning(message);
   const metadata = uploadMeta(message), messages: Message[] = [];
   if (message.tool_calls !== undefined && !Array.isArray(message.tool_calls))
-    return [{ role: message.role, content: prose(message), tool_calls: message.tool_calls, ...metadata }];
+    return [{ role: message.role, content: text(message.content), tool_calls: message.tool_calls, ...metadata }];
   const calls = message.tool_calls?.map(uploadCall) ?? [];
   const parts = Array.isArray(message.content) ? message.content : undefined;
   if (parts?.some(part => callBlock(part) || resultBlock(part))) {
     const consumed = new Set<number>(), resultCount = parts.filter(resultBlock).length;
     let pending: unknown[] = [];
     const flush = () => {
-      const content = prose({ ...message, content: pending, thinking: undefined, reasoning: undefined, reasoning_content: undefined });
+      const content = text(pending);
       if (content.trim()) messages.push(message.role === 'tool' ? uploadResult({ ...message, content }, undefined, legacy) : { role: message.role, content });
       pending = [];
     };
@@ -85,8 +83,6 @@ export function uploadMessages(message: Message, legacy = false): Message[] {
       if (!legacy && previous?.role === 'assistant') (previous.tool_calls ??= []).push(...next);
       else messages.push({ role: 'assistant', content: '', tool_calls: next });
     };
-    const outside = prose({ ...message, content: '' });
-    if (outside.trim()) pending.push(outside);
     for (const part of parts) {
       if (callBlock(part)) {
         flush();
@@ -105,7 +101,7 @@ export function uploadMessages(message: Message, legacy = false): Message[] {
   } else if (['tool', 'toolResult'].includes(message.role)) {
     messages.push(uploadResult(message, undefined, legacy));
   } else {
-    const content = prose(message);
+    const content = text(message.content);
     if (content.trim() || calls.length) messages.push({ role: message.role, content, ...(calls.length ? { tool_calls: calls } : {}) });
   }
   return messages.map((value, index) => ({ ...value, ...metadata,

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, writeFile, appendFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { PluginService, configureAgent } from '../helpers/configured-service.ts';
+import { codexProject, PluginService, configureAgent } from '../helpers/configured-service.ts';
 import { run, type Request } from '../../src/cli/run.ts';
 
 async function fixture(t: TestContext) {
@@ -113,7 +113,8 @@ test('all token consumers reject completed turns while unbound space creation re
 
 test('Codex hidden resolver admits only an exact current unfinished rollout turn', async t => {
     const f = await fixture(t);
-    f.service.store.bindProject('Project', f.cwd, 'space', f.service.config.value.baseUrl, 'codex-cli');
+    const nativeProject = codexProject(f.service.store, f.cwd, ['codex-native']);
+    f.service.store.bindProject('Project', f.cwd, 'space', f.service.config.value.baseUrl, 'codex-cli', '', false, nativeProject);
     f.service.store.db.exec("UPDATE agent_capture_periods SET startedAt='2025-01-01T00:00:00.000Z'; UPDATE capture_windows SET startedAt='2025-01-01T00:00:00.000Z'");
     const timestamp = new Date().toISOString();
     const rows = (values: object[]) => values.map(payload => JSON.stringify({ ...payload, timestamp })).join('\n') + '\n';
@@ -182,7 +183,8 @@ test('Codex shell searches redeem one exact call in its originating live rollout
     };
     const rows = (events: object[]) => events.map(event => JSON.stringify({timestamp: new Date().toISOString(), ...event})).join('\n') + '\n';
     const track = (session: string) => join(f.roots, 'rollout-' + session + '.jsonl');
-    f.service.store.bindProject('Project', f.cwd, 'space', f.service.config.value.baseUrl, 'codex-cli');
+    const nativeProject = codexProject(f.service.store, f.cwd, ['a', 'b']);
+    f.service.store.bindProject('Project', f.cwd, 'space', f.service.config.value.baseUrl, 'codex-cli', '', false, nativeProject);
     for (const session of ['a', 'b']) {
         await writeFile(track(session), rows([
             {type: 'session_meta', payload: {id: session, cwd: f.cwd, source: 'cli'}},

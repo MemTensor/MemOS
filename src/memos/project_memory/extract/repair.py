@@ -15,7 +15,7 @@ from memos.project_memory.decision_prompts import REPAIR
 from memos.project_memory.prompts import DRAFT_REPAIR
 from memos.project_memory.types import EXTRACT_CARD_FIELDS
 
-from . import soft, timeline, timeline_checks
+from . import timeline, timeline_checks, timeline_values
 
 
 if TYPE_CHECKING:
@@ -81,7 +81,7 @@ def repair_draft(
             return draft
         if content != original and (
             fixed.get("verified_change") is not True
-            or soft.unsupported_values(content, quote, space_decision=False)
+            or not timeline_values.supported_repair(content, quote, original)
         ):
             return draft
     return repaired

@@ -300,10 +300,10 @@ function beginTurn(event: AgentEvent, row: NativeRow, submission?: Submission): 
 
 function applyTurnEvent(turn: CopilotTurn, sessionId: string, row: NativeRow) {
   const data = object(row.data);
-  const addRecord = (message: Message, suffix = '') => {
+  const addRecord = (message: Message) => {
     message = messageMetadata(message, row);
-    if (row.type === 'assistant.message') message = messagePart(message, suffix === ':reasoning' ? 'reasoning' : 'body');
-    turn.records.push({ sourceId: `copilot:${sessionId}:${row.id}${suffix}`, nativeTurnId: turn.key, raw: row, message });
+    if (row.type === 'assistant.message') message = messagePart(message, 'body');
+    turn.records.push({ sourceId: `copilot:${sessionId}:${row.id}`, nativeTurnId: turn.key, raw: row, message });
   };
   if (row.type === 'assistant.turn_start') { turn.openSteps.add(String(data.turnId)); return; }
   if (row.type === 'assistant.turn_end') {
@@ -318,7 +318,6 @@ function applyTurnEvent(turn: CopilotTurn, sessionId: string, row: NativeRow) {
       return { id: call.toolCallId, type: 'function', function: { name: call.name, arguments: typeof call.arguments === 'string' ? call.arguments : JSON.stringify(call.arguments) } };
     }) : [];
     for (const call of calls) turn.toolCalls.set(call.id, 'pending');
-    if (typeof data.reasoningText === 'string' && data.reasoningText.trim()) addRecord({ role: 'assistant', content: data.reasoningText, phase: 'analysis' }, ':reasoning');
     if (data.content.trim() || calls.length) addRecord({ role: 'assistant', content: data.content, ...(calls.length ? { tool_calls: calls } : {}) });
     if (data.content.trim() && !calls.length) turn.hasAnswer = true;
   } else if (row.type === 'tool.execution_start') {

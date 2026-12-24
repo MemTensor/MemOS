@@ -354,6 +354,120 @@ def test_search_topic_sources_preserve_known_message_ids(client, service):
     ]
 
 
+def test_large_topic_lookup_uses_one_connection_and_returns_all_sources(client, service):
+    from memos.api.handlers import project_retrieval as handler
+
+    with sql(service.store) as cur:
+        cur.execute("""
+            INSERT INTO project_entries (id, topic_ids, space_id, entry_type, content, chat_time, extra)
+            SELECT kind || '_more_' || n, ARRAY['topic_db'], 'A', kind,
+                   kind || n, now(), seed.extra
+            FROM (VALUES ('decision',70),('experience',6),('timeline',154)) AS counts(kind, total)
+            CROSS JOIN LATERAL generate_series(1, total) n
+            JOIN project_entries seed ON seed.entry_type = kind AND seed.status=0 AND seed.topic_ids=ARRAY['topic_db'];
+            UPDATE project_entries SET extra = extra || '{"sources":[{"conversation_id":"builder","message_id":"u"}]}'::jsonb
+                WHERE id='decision-1';
+            INSERT INTO add_jobs (episode_id, space_id, conversation_key, user_id,
+                                  task_ids, stage, accept_time)
+                VALUES ('ep','A','builder','member','{job}',5,now());
+        """)
+    pool = service.store.db.pool
+    with (
+        patch.object(pool, "getconn", wraps=pool.getconn) as checkout,
+        patch.object(handler.logger, "info") as info,
+    ):
+        data = get(client, "topic_db").json()["data"]
+    assert [len(data[key]) for key in ("decisions", "experiences", "timeline")] == [71, 7, 155]
+    decision = next(item for item in data["decisions"] if item["id"] == "decision-1")
+    assert decision["sources"][0]["user_ids"] == ["member"]
+    assert decision["history"]
+    checkout.assert_called_once()
+    log = " ".join(str(call) for call in info.call_args_list)
+    for stage in ("queue_ms", "checkout_ms", "main_ms", "submitters_ms", "assemble_ms"):
+        assert stage in log
+    assert "release now" not in log
+
+
+@pytest.mark.parametrize("memory_id", ["decision-1", "ep"])
+def test_single_entry_and_episode_lookup_reuse_transaction(client, service, memory_id):
+    pool = service.store.db.pool
+    with patch.object(pool, "getconn", wraps=pool.getconn) as checkout:
+        assert get(client, memory_id).json()["data"]["id"] == memory_id
+    checkout.assert_called_once()
+
+
+def test_lookup_releases_connection_while_table_is_still_locked(client, service, monkeypatch):
+    from threading import Event
+
+    from memos.api.handlers import project_retrieval as handler
+
+    monkeypatch.setenv("PROJECT_MEMORY_GET_TIMEOUT_MS", "150")
+    monkeypatch.setenv("MEMOS_PROJECT_RETRIEVAL_TIME_SCALE", "1")
+    pool = service.store.db.pool
+    returned = Event()
+    putconn = pool.putconn
+
+    def release(conn):
+        putconn(conn)
+        returned.set()
+
+    with sql(service.store) as cur:
+        cur.execute("LOCK TABLE project_entries IN ACCESS EXCLUSIVE MODE")
+        with (
+            patch.object(pool, "putconn", release),
+            patch.object(handler.logger, "warning") as warn,
+        ):
+            assert get(client, "topic_db").status_code == 500
+            assert returned.wait(1), "database still blocked after the HTTP timeout"
+        assert "main" in str(warn.call_args_list)
+    monkeypatch.setenv("PROJECT_MEMORY_GET_TIMEOUT_MS", "1500")
+    assert get(client, "topic_db").status_code == 200
+
+
+def test_lookup_abandons_slow_connect_before_it_can_issue_sql(client, service, monkeypatch):
+    from threading import Event
+
+    import psycopg2
+
+    from memos.api.handlers import project_retrieval as handler
+
+    monkeypatch.setenv("PROJECT_MEMORY_GET_TIMEOUT_MS", "120")
+    monkeypatch.setenv("MEMOS_PROJECT_RETRIEVAL_TIME_SCALE", "1")
+    db = service.store.db
+    connect = psycopg2.connect
+    opening, allow, exited = Event(), Event(), Event()
+    original = service.store.get
+
+    def slow_connect(**kwargs):
+        opening.set()
+        allow.wait(3)
+        return connect(**kwargs)
+
+    def read(*args, **kwargs):
+        try:
+            return original(*args, **kwargs)
+        finally:
+            exited.set()
+
+    with (
+        sql(service.store),
+        patch.object(psycopg2, "connect", slow_connect),
+        patch.object(service.store, "get", read),
+        patch.object(db, "_topics_by_id", wraps=db._topics_by_id) as query,
+        patch.object(handler.logger, "warning") as warn,
+    ):
+        try:
+            assert get(client, "topic_db").status_code == 500
+            assert opening.is_set()
+            assert exited.wait(1)
+            query.assert_not_called()
+            assert "checkout" in str(warn.call_args_list)
+        finally:
+            allow.set()
+    monkeypatch.setenv("PROJECT_MEMORY_GET_TIMEOUT_MS", "1500")
+    assert get(client, "topic_db").status_code == 200
+
+
 def test_experience_source_submitters_across_queries(client, service):
     with sql(service.store) as cur:
         cur.execute("""
