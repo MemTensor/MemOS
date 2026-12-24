@@ -25,6 +25,14 @@ def validate_updates(changes: dict, known: dict, pending: set, splits: dict, mat
     for key, item in changes.items():
         prior = parents.get(key, {})
         if item.get("write_type") == "overwrite":
+            if any(
+                match["id"] in prior and match.get("relation") == "possible_partial_replace"
+                for match in matches.get(key, [])
+            ):
+                raise ModelError(
+                    f"dec.status partial change for {key} needs an evidenced modify "
+                    "or verified retained terms, never a standalone overwrite"
+                )
             if key in split_targets:
                 raise ModelError("dec.status overwrite cannot split an existing decision")
             continue
