@@ -240,6 +240,11 @@ def select_decisions(
         roots = {k for row in drafts for k in row["candidates"]}
         return {
             "history": {k: v for k, v in history.items() if k in roots},
+            "historical_versions": {
+                r["id"]: r["historical_versions"]
+                for r in old
+                if r["id"] in roots and r.get("historical_versions")
+            },
             "history_subjects": {
                 r["id"]: r["subject"] for r in old if r["id"] in roots and r.get("subject")
             },

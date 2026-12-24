@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from itertools import pairwise
+
 import pytest
 
 from tests.project_memory.test_decision_status import active, change, commit, db, prepare, stage
@@ -50,3 +52,63 @@ def test_amended_objection_points_back_to_its_predecessor(setup):
     assert items["second"]["extra"]["supersedes"] == [items["first"]["id"]]
     assert items["first"]["extra"]["objection_to"] == items["rule"]["id"]
     assert items["first"]["extra"]["status_updated_by"] == items["second"]["id"]
+
+
+def replace(old, new):
+    return [
+        change(old[0]["id"], "archived", new),
+        dict(change(new, "active"), write_type="overwrite"),
+    ]
+
+
+def seed(store, space):
+    write(store, space, "C", 1, active)
+    write(store, space, "B", 3, replace)
+    return write(store, space, "A", 5, replace)
+
+
+@pytest.mark.parametrize(("day", "expected"), [(2, "ABDC"), (4, "ADBC"), (6, "ADBC")])
+def test_historical_amendment_splices_by_chat_time_below_the_active_root(setup, day, expected):
+    store, _, _, _, space, _ = setup
+    seed(store, space)
+
+    def amend(old, new):
+        (root,) = old
+        version = next(v for v in root["historical_versions"] if v["content"] == "C")
+        return [change(new, "historical", version["id"])]
+
+    items = write(store, space, "D", day, amend)
+    assert items["A"]["status"] == 0
+    assert items["D"]["extra"]["historical_target"] == items["C"]["id"]
+    for a, b in pairwise(expected):
+        assert items[a]["extra"]["supersedes"] == [items[b]["id"]]
+        assert items[b]["parent_decision_id"] == items["A"]["id"]
+        assert items[b]["status"] == 1
+    assert not items["C"]["extra"].get("supersedes")
+    assert all(row["extra"]["sources"][0]["quote"] == k for k, row in items.items())
+
+
+def test_historical_conflict_and_later_replacement_remain_reachable(setup):
+    store, _, retrieval, _, space, _ = setup
+    seed(store, space)
+
+    def dispute(old, new):
+        (root,) = old
+        version = next(v for v in root["historical_versions"] if v["content"] == "C")
+        return [change(new, "conflict", version["id"])]
+
+    write(store, space, "X", 6, dispute)
+    items = write(store, space, "D", 7, replace)
+    assert items["X"]["parent_decision_id"] == items["C"]["id"]
+    assert items["D"]["extra"]["supersedes"] == [items["A"]["id"]]
+    assert items["D"]["status"] == 0
+    assert all(items[k]["parent_decision_id"] == items["D"]["id"] for k in "ABC")
+    assert items["X"]["status"] == 2
+
+
+def test_backdated_overwrite_is_inserted_instead_of_orphaned(setup):
+    store, _, _, _, space, _ = setup
+    seed(store, space)
+    items = write(store, space, "D", 2, replace)
+    assert items["B"]["extra"]["supersedes"] == [items["D"]["id"]]
+    assert items["D"]["extra"]["supersedes"] == [items["C"]["id"]]

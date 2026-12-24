@@ -14,7 +14,7 @@ from memos.log import get_logger
 from memos.project_dbs import sql
 from memos.project_dbs.postgres_writer import stable_entry_id
 
-from . import entry_checkpoint
+from . import decision_history, entry_checkpoint
 from .add_limits import LIMITS, count_units
 from .add_store import json_value
 from .config import decision_partial_enabled, decision_selection_enabled, decision_status_top_k
@@ -196,6 +196,8 @@ def _judge(
     )
     if "history_candidates" in inputs:
         prompt = prompt.replace("[user]", inline_instructions() + "[user]")
+    if any(r.get("historical_versions") for r in old):
+        prompt = prompt.replace("[user]", decision_history.INSTRUCTIONS + "[user]")
     retry = {} if retry is None else retry
     disputed_splits = set(retry.get("disputed_splits", []))
     for attempt in range(2):
@@ -351,7 +353,7 @@ def _actions_by_id(result: dict, known: dict, pending: set) -> dict[str, dict]:
                 f"Use only new IDs {sorted(pending)} and historical IDs {sorted(known.keys() - pending)}."
             )
         if not isinstance(action, str) or (
-            action not in ("join", "reject") and action not in _ACTION_STATUS
+            action not in ("join", "reject", "historical") and action not in _ACTION_STATUS
         ):
             raise ModelError(
                 f"dec.status choose active, archived, conflict, join or reject for {key}"
@@ -424,6 +426,7 @@ def _validated_status(result, old, new, known, pending, pairs, retained, matches
     changes = {}
     joins = {}
     rejected = {}
+    amendments = {}
     for key, item in _actions_by_id(result, known, pending).items():
         if key not in pending and known[key]["status"] == CONFLICT and item["action"] == "conflict":
             # An unresolved objection always belongs to the version it disputes.
@@ -443,6 +446,11 @@ def _validated_status(result, old, new, known, pending, pairs, retained, matches
         reason = item.get("reason")
         if not isinstance(reason, str) or not reason.strip() or len(reason) > 500:
             raise ModelError(f"dec.status missing or invalid reason for {key}")
+        if item["action"] == "historical" or (
+            item["action"] == "conflict" and ".h" in str(item.get("target_id"))
+        ):
+            amendments[key] = decision_history.amendment(item, known, pending, pairs)
+            continue
         if item["action"] == "reject":
             if (
                 key not in pending
@@ -482,7 +490,10 @@ def _validated_status(result, old, new, known, pending, pairs, retained, matches
     for key, item in changes.items():
         target, status = item.get("target_id"), item["status"]
         if target is not None and (
-            not isinstance(target, str) or target in joins or target in rejected
+            not isinstance(target, str)
+            or target in joins
+            or target in rejected
+            or target in amendments
         ):
             raise ModelError("dec.status invalid target id")
         prior = known[key]
@@ -561,7 +572,14 @@ def _validated_status(result, old, new, known, pending, pairs, retained, matches
     validate_updates(changes, known, pending, replacements, matches or {})
     if retained is not None:
         retained.update(parts)
-    return {**changes, **rejected, **{key: {"join": target} for key, target in joins.items()}}
+    if any(c["target_id"] in changes for c in amendments.values()):
+        raise ModelError("dec.status historical amendment requires an unchanged owner")
+    return {
+        **amendments,
+        **changes,
+        **rejected,
+        **{key: {"join": target} for key, target in joins.items()},
+    }
 
 
 def _scoped(content: str, quote: str | None) -> str:
@@ -774,6 +792,9 @@ def plan_status(
                 if key not in (guard["replay"] or []):
                     row["extra"]["status_recall"] = stats
         prior = _read(cur, space, list(rows) + list(replays.values()), selected=selection)
+        versions = decision_history.versions(
+            cur, space, [r["id"] for r in prior if r["status"] == ACTIVE]
+        )
     extra["membership"] = {r["id"]: sorted(r.get("topic_ids") or []) for r in prior}
     snapshot = _snapshot(prior)
     # The first validated edge survives waiting behind a hot writer. Always rebuild
@@ -811,7 +832,14 @@ def plan_status(
     labels = {k: f"d{i}" for i, k in enumerate(keys)}
     by_label = {v: k for k, v in labels.items()}
     for r in old + new:
+        history = versions.get(r["id"])
         r["id"] = labels[r["id"]]
+        if history:
+            for i, version in enumerate(history, 1):
+                label = f"{r['id']}.h{i}"
+                by_label[label] = version["id"]
+                version["id"] = label
+            r["historical_versions"] = history
         for index, source in enumerate(r.get("supporting_sources", []), 1):
             source["ref"] = f"{r['id']}.s{index}"
         r["parent_decision_id"] = labels.get(r["parent_decision_id"])
@@ -870,6 +898,8 @@ def plan_status(
     updates.update({key: edge["action"] for key, edge in queued.items()})
     new_ids = {r["id"] for r in new}
     for label, change in changes.items():
+        if target := change.get("historical_target"):
+            rows[by_label[label]]["extra"]["historical_target"] = by_label[target]
         if change["status"] == ARCHIVED and change["target_id"] in new_ids:
             successor = rows[by_label[change["target_id"]]]
             successor["extra"].setdefault("supersedes", []).append(by_label[label])
@@ -1030,7 +1060,9 @@ def apply_status(
                 space,
                 r["topic_ids"],
                 c["status"],
-                c["target_id"],
+                r["extra"].get("historical_target", c["target_id"])
+                if c["status"] == CONFLICT
+                else c["target_id"],
                 r["content"],
                 r["chat_time"],
                 r["user_ids"],
@@ -1067,6 +1099,7 @@ def apply_status(
         for row in prior
         if row["status"] == CONFLICT and row["id"] in changes
     )
+    parents.update(decision_history.link_history(cur, space, pending, changes))
     surviving = (parents & active) - changes.keys()
     if surviving:
         cur.execute(sql.TOUCH_DISPUTED_DECISIONS, (space, sorted(surviving)))

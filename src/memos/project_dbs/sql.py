@@ -1264,6 +1264,21 @@ UPDATE project_entries SET extra=CASE WHEN cardinality(topic_ids)=0
     update_time=clock_timestamp()
 WHERE id IN (SELECT id FROM lineage) AND NOT topic_ids @> %s::text[]"""
 
+DECISION_VERSIONS = """SELECT id,parent_decision_id,content,chat_time
+FROM project_entries WHERE space_id=%s AND entry_type='decision' AND status=1
+AND parent_decision_id=ANY(%s::text[]) AND NOT (extra ? 'objection_to')
+ORDER BY parent_decision_id,chat_time DESC,id"""
+
+DECISION_LINEAGES = """SELECT id,parent_decision_id,chat_time,extra->'supersedes' AS predecessors
+FROM project_entries WHERE space_id=%s AND entry_type='decision'
+AND ((status=0 AND id=ANY(%s::text[])) OR (status=1 AND parent_decision_id=ANY(%s::text[])
+AND NOT (extra ? 'objection_to'))) FOR UPDATE"""
+
+SET_DECISION_PREDECESSORS = """UPDATE project_entries SET
+extra=jsonb_set(extra,'{supersedes}',%s::jsonb),version=version+1,
+update_time=GREATEST(clock_timestamp(),update_time + interval '1 microsecond')
+WHERE space_id=%s AND id=%s AND entry_type='decision'"""
+
 TOUCH_DISPUTED_DECISIONS = """UPDATE project_entries SET version=version+1,
 update_time=GREATEST(clock_timestamp(), update_time + interval '1 microsecond')
 WHERE space_id=%s AND entry_type='decision' AND status=0 AND id=ANY(%s::text[])"""
