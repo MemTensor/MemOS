@@ -187,6 +187,7 @@ that proposed the winning value too. Never keep it as a conflict with itself.
 For each NEW decision that is active or superseded, include write_type:
 - create: independent requirement, including weakly related information. A general
   daily backup rule is separate from a database choice. Both remain active.
+  Never use create if any old rule is archived in favor of this ID.
 - overwrite: the usual case for an explicit change. A complete replacement such
   as switching from MySQL to PostgreSQL retires conditions specific to MySQL.
   Use the incoming text as-is. Omit updated_content, inherit_from and scope_from.
@@ -196,6 +197,16 @@ For each NEW decision that is active or superseded, include write_type:
 - modify: rare. The user explicitly adjusts a constraint or inseparable detail
   of an existing decision. For example adding a MySQL-specific version limit is
   a modification. Preserve the other applicable constraints and their evidence.
+A member can revise another member's decision. Check the original quote first.
+"Change the retry limit from 3 to 5" replaces the whole limit even if an
+earlier objection proposed 5. A new default for the same scope replaces the old
+one. When d0 was the limit of 3 and d1 explicitly changes it to 5, return:
+{"actions":[{"id":"d0","action":"archived","target_id":"d1","reason":"Changed from 3 to 5."},
+{"id":"d1","action":"active","target_id":null,"write_type":"overwrite",
+"reason":"New retry limit."}]{empty_partials}}
+A different value alone does not establish a change. Use conflict for an
+unresolved disagreement and modify to carry forward unaffected constraints.
+
 Only explicit user change intent permits modify or overwrite. Never infer intent
 from similarity. Keep join and conflict separate and omit write_type on them and
 on existing IDs. A change of implementation does not revoke independent rules.
@@ -245,10 +256,9 @@ Return only JSON. Use input IDs. Check that no id has two actions.
 - Use a null target_id for active and reject. Every other row points directly to a different
   final active ID. No cycles or intermediate targets. A new objection can target an
   existing active rule. A changed existing row must target a NEW active decision.
-- When retiring an existing active rule, include every existing conflict whose
-  parent_decision_id points to it. Link each to its new active replacement, using archived
-  for a settled objection or conflict if still unresolved. Only displaced conflicts may
-  remain unresolved with a new parent. Never redirect unrelated history.
+- When retiring a rule, omit its unresolved objections. Each stays attached to
+  its original parent_decision_id. Never move an existing conflict to a successor.
+  Only archive objections explicitly settled by a final decision.
 - Check each continuing condition against the earlier policy and its evidence.
   Keep exclusive lists explicitly exclusive unless revoked. Check each exclusion.
   Include no fields beyond those shown.
@@ -262,7 +272,7 @@ RESOLUTION_RETRY = (
     "action and selection. Use its clause from history_clauses, never the objection ID. "
     "Only a new confirmation can join. When a final decision settles an objection, "
     "use archived for the existing objection and target the final active ID, even "
-    "when the objection proposed the winning value. Use conflict only if still open."
+    "when the objection proposed the winning value. Omit unresolved historical objections."
 )
 
 SPLIT_RETRY = (
@@ -329,8 +339,8 @@ Copy old_quote from the old quote or one of its supporting_sources quotes.
 Copy each change quote from the corresponding new quote. Use exact substrings
 in the source language. Use a unique R1, R2, ... per retained item. List all
 replacements in replaced_by and use one of them as the archive target.
-For an objection to that old decision only, target the replacement or retained
-ref that actually settles it or that it still disputes.
+Only explicitly settled objections may target the replacement or retained
+ref that settles them. Omit unresolved historical objections.
 Suppose two new decisions arrive together. The first says "All reports are due on Monday".
 The second cites the first and says "Finance reports are now due on Friday".
 In the same response, verify that all remainders together cover exactly the unchanged
