@@ -567,7 +567,12 @@ class EpisodeAddRuntime:
             finally:
                 queues.release(run.space, run.token)
             if reason:
-                run.release(reason, terminal=terminal, deferred=deferred_only)
+                try:
+                    run.release(reason, terminal=terminal, deferred=deferred_only)
+                except LeaseLostError:
+                    # A timeout may coincide with lease expiry. Only the next
+                    # owner can decide whether to retry or close the stage.
+                    return {**outcome, "reason": "FORMATION_CONFLICT"}
                 logger.warning(
                     "Formation failed reason=%s attempt=%d", reason, run.state["failures"]
                 )
