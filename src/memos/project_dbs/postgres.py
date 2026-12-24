@@ -501,7 +501,7 @@ class PostgresProjectDB(BaseProjectDB):
 
     def get_entry(self, entry_id: str) -> AnyEntry | None:
         with self._tx() as cur:
-            # A child row id resolves to its decision in the same statement.
+            # Only archived IDs redirect. Search exposes conflicts as individual decisions.
             cur.execute(sql.get_entry(self.schema), (entry_id, int(EntryStatus.ACTIVE)))
             rows = cur.fetchall()
             if not rows and entry_id.startswith("decision_"):

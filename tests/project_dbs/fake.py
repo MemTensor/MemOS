@@ -29,7 +29,7 @@ from memos.project_dbs.item import (
     Topic,
     TopicChangeResult,
 )
-from memos.project_dbs.postgres_rows import ENTRY_TYPES, TOPIC_FIELDS
+from memos.project_dbs.postgres_rows import TOPIC_FIELDS, entry_from_data
 from memos.project_dbs.postgres_writer import (
     anchor_keys,
     conversation_ids,
@@ -136,11 +136,10 @@ class FakeProjectDB(BaseProjectDB):
         return history, conflicts
 
     def _entry(self, row: dict, with_children: bool = True):
-        data = {k: copy.deepcopy(v) for k, v in row.items() if k != "parent_decision_id"}
-        entry_type = data.pop("entry_type")
-        if entry_type == "decision" and with_children:
-            data["history"], data["conflicts"] = self._children(row["id"])
-        return ENTRY_TYPES[entry_type].model_validate(data)
+        children = (
+            self._children(row["id"]) if row["entry_type"] == "decision" and with_children else None
+        )
+        return entry_from_data(copy.deepcopy(row), children)
 
     def _has_conflict(self, decision_id: str) -> bool:
         return any(
@@ -228,7 +227,9 @@ class FakeProjectDB(BaseProjectDB):
             row = self._rows.get(entry_id)
             if row is None or (row["status"] != ACTIVE and row["parent_decision_id"] is None):
                 return None
-            return self._entry(self._rows[row["parent_decision_id"] or entry_id])
+            if row["status"] == ARCHIVED:
+                row = self._rows[row["parent_decision_id"]]
+            return self._entry(row)
 
     # ---------- writes ----------
     @staticmethod
