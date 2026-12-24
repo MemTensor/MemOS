@@ -2,6 +2,12 @@
 
 from types import SimpleNamespace
 
+import pytest
+
+from memos.project_memory.add_queue.steps import entries
+from memos.project_memory.config import S4Settings
+from memos.project_memory.entry_quota import RetryQuota
+from memos.project_memory.judge import ModelRequestError
 from tests.project_memory import test_add_runtime as queue
 from tests.project_memory.helpers import drain, extract_reply, status_reply
 from tests.project_memory.test_add_topics import hub_for
@@ -11,7 +17,11 @@ store = queue.store
 add_store = queue.add_store
 
 
-def test_two_spaces_keep_valid_decisions_despite_repeated_invalid_sibling(store, project_db):
+@pytest.mark.parametrize("outages", [0, 4, 11], ids=["bad-action", "over-ratio", "over-limit"])
+def test_two_spaces_isolate_bad_actions_and_recover_from_outages(
+    store, project_db, outages, caplog, monkeypatch
+):
+    monkeypatch.setattr(entries, "quota", RetryQuota(S4Settings()))
     with store.transaction() as cur:
         cur.execute(
             "INSERT INTO spaces (id, space_name, project_id) VALUES ('other','T','project')"
@@ -50,10 +60,12 @@ def test_two_spaces_keep_valid_decisions_despite_repeated_invalid_sibling(store,
             if scope != "dec.status":
                 return normal(scope, prompt, inputs)
             calls.append(inputs)
+            if space == "test" and len(calls) <= outages:
+                raise ModelRequestError("synthetic outage")
             reply = status_reply(inputs)
             # This model never repairs the deadline action. Valid siblings must
             # survive, including re-filing in the later Formation pass.
-            if space == "test":
+            if space == "test" and not outages:
                 bad = next(
                     row["id"] for row in inputs["new_decisions"] if row["content"] == reports[1]
                 )
@@ -76,10 +88,14 @@ def test_two_spaces_keep_valid_decisions_despite_repeated_invalid_sibling(store,
         runtime.form_space(space)
         result = runtime.status(task["task_id"], "member")
         assert result["status"] == "completed"
-        assert len(calls) == 1
+        assert len(calls) == (outages + 1 if space == "test" else 1)
+        if space == "test" and outages:
+            assert "event=s4_retry_ratio" in caplog.text
+            if outages == 11:
+                assert "event=s4_retry_limit" in caplog.text
         assert "previous_actions" not in calls[0]
         (topic,) = store.read_topics(space)
-        expected = reports[:1] if space == "test" else reports[:2]
+        expected = reports[:1] if space == "test" and not outages else reports[:2]
         assert sorted(d["content"] for d in topic["decisions"]) == sorted(expected)
         with store.transaction(readonly=True) as cur:
             cur.execute(
