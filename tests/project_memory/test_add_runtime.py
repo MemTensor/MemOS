@@ -1248,14 +1248,14 @@ def test_formation_isolates_poison_episode_and_continues_in_same_scan(
     assert not store.load_episode(bad)["receipt_topic_ids"]
     assert sum(bad in ids for ids in seen) == 3
 
-    # An exhausted item cannot take the only slot in a later batch or block a new plan.
+    # A retrying item cannot take the only slot in a later batch or block a new plan.
     monkeypatch.setattr(add_runtime, "FORMATION_BATCH_SIZE", 1)
     _add(runtime, "third", "Set a timeout for new connections.", run=False)
     (third,) = runtime.acceptance.close_open("test")
     _drain(runtime)
     result = _runtime(store, project_db, hub, formation_count=1).form_space("test")
     assert result["ran"] and set(result["moved"]) == {third}
-    assert sum(bad in ids for ids in seen) == 3
+    assert sum(bad in ids for ids in seen) == (4 if failure in {"merge", "prepare"} else 3)
     assert store.load_episode(bad)["stage"] == 5
 
 
@@ -1276,31 +1276,31 @@ def test_formation_budget_survives_restarts_and_force_can_resume(store, project_
         for i in range(5):
             result = _runtime(store, project_db, hub).form_space("test", force=i == 0)
             assert not result["ran"] and result["reason"] == "MODEL_CALL_FAILED"
-        # Two joint attempts, then one isolated final attempt per member.
-        assert len(calls) == 4
+        # Two joint attempts, then three isolated retries per member.
+        assert len(calls) == 8
         plans = add_runtime.pending_formation_plans(store, "test")
         assert len(plans) == 2
         for plan in plans:
             owner = store.load_episode(plan["attachment"]["owner"])
             assert owner["stage"] == 5
             progress = owner["organize_result"]["formation_run"]
-            assert progress["failures"] == 3 and "provider payload" not in str(progress)
+            assert progress["failures"] == 5 and "provider payload" not in str(progress)
     assert len(runtime.flush("test")["formation"]["moved"]) == 2
     assert not add_runtime.pending_formation_plans(store, "test")
 
 
-def test_formation_planning_failure_cannot_loop_across_scans(store, project_db):
+def test_formation_planning_failure_keeps_retrying_across_scans(store, project_db):
     hub = _staging_hub(formation_error=True)
     runtime = _settled_runtime(store, project_db, hub, formation_count=2)
-    for i in range(5):
+    for _ in range(5):
         runtime = _runtime(store, project_db, hub, formation_count=2)
         result = runtime.form_space("test")
-        assert result["reason"] == ("FORMATION_MODEL_UNAVAILABLE" if i < 3 else "NO_STAGED")
+        assert result["reason"] == "FORMATION_MODEL_UNAVAILABLE"
     batches = [
         c.args[2]["episodes"] for c in hub.write.call_args_list if c.args[0] == "episode.formation"
     ]
-    assert [len(batch) for batch in batches] == [2, 2, 1, 1]
-    assert not store.read_staged("test", background=True)
+    assert [len(batch) for batch in batches] == [2, 2, 1, 1, 1, 1, 1, 1]
+    assert len(store.read_staged("test", background=True)) == 2
     assert _runtime(store, project_db, _staging_hub()).flush("test")["formation"]["ran"]
 
 
@@ -1505,7 +1505,7 @@ def test_formation_expirations_preserve_checkpoint_and_online_receipt(
                 (owner,),
             )
         _, reason = new.claim(False)
-        assert reason == ("PREPARE_FAILED" if failures == 3 else None)
+        assert reason is None
         assert new.state["failures"] == failures and new.state["records"] == {"checked": True}
         with pytest.raises(LeaseLostError):
             run.persist({"late": True})
@@ -1513,7 +1513,8 @@ def test_formation_expirations_preserve_checkpoint_and_online_receipt(
             run.release("MODEL_CALL_FAILED")
         assert receipt() == initial
         run = new
-    assert runtime.form_space("test")["reason"] == "PREPARE_FAILED"
+    assert runtime.form_space("test")["reason"] == "FORMATION_RUNNING"
+    run.release("STORE_UNAVAILABLE")
     assert store.staged_count("test") == 2
     assert runtime.flush("test")["formation"]["ran"]
     assert store.staged_count("test") == 0
@@ -1639,7 +1640,7 @@ def test_expired_final_planning_attempt_does_not_block_next_episode(store, proje
     monkeypatch.setattr(add_runtime, "FORMATION_BATCH_SIZE", 1)
     result = runtime.form_space("test")
     assert result["ran"] and set(result["moved"]) == {healthy["id"]}
-    assert not store.read_staged("test", background=True)
+    assert [ep["id"] for ep in store.read_staged("test", background=True)] == [bad["id"]]
     assert set(runtime.flush("test")["formation"]["moved"]) == {bad["id"]}
 
 
@@ -1660,13 +1661,22 @@ def test_shared_formation_reports_exhaustion_to_each_member(store, project_db, m
 
     with monkeypatch.context() as patch:
         patch.setattr(add_runtime, "commit_formation", interrupted)
-        for state in ("running", "running", "failed"):
+        for state in ("running", "running", "running"):
             assert runtime.form_space("test")["reason"] == "STORE_UNAVAILABLE"
             (topic,) = store.read_topics("test")
             for task in tasks:
                 result = task_status(store, project_db, task)
                 assert result["memory_views"]["project"]["memory_ids"] == [topic["id"]]
                 assert result["status"] == state
+        with store.transaction() as cur:
+            cur.execute(
+                "UPDATE add_jobs SET organize_result=jsonb_set(organize_result, '{retry_clock,until}', '0')"
+            )
+        assert runtime.form_space("test")["reason"] == "ADD_STAGE_TIMEOUT"
+        for task in tasks:
+            result = task_status(store, project_db, task)
+            assert result["status"] == "failed"
+            assert result["memory_views"]["project"]["error"]["reason"] == "ADD_STAGE_TIMEOUT"
     assert runtime.form_space("test", force=True)["ran"]
     assert all(task_status(store, project_db, t)["status"] == "completed" for t in tasks)
 
@@ -1701,7 +1711,7 @@ def test_partial_topic_ids_do_not_skip_isolated_overview_retries(store, project_
     (topic,) = store.read_topics("test")
     with store.transaction() as cur:
         cur.execute("UPDATE topics SET extra=extra || jsonb_build_object('committed_at',now())")
-    for state in ("running", "failed"):
+    for state in ("running", "running"):
         assert runtime.form_space("test")["reason"] == "MODEL_CALL_FAILED"
         for ep in episodes:
             job = store.load_episode(ep["id"])
@@ -1718,3 +1728,60 @@ def test_partial_topic_ids_do_not_skip_isolated_overview_retries(store, project_
         assert task_status(store, project_db, ep["task_ids"][0])["status"] == "completed"
     (after,) = store.read_topics("test")
     assert {d["id"] for d in after["decisions"]} == {d["id"] for d in topic["decisions"]}
+
+
+def test_staging_pauses_both_budgets_and_planning_keeps_the_prepare_deadline(store, project_db):
+    from memos.project_memory.formation_run import FormationPlanning
+
+    _settled_runtime(store, project_db, _staging_hub())
+    with store.transaction() as cur:
+        cur.execute("UPDATE add_jobs SET update_time=now()-interval '4 hours'")
+    staged = store.read_staged("test")
+    assert len(staged) == 2
+    for ep in staged:
+        assert set(ep["retry_clock"]) == {"prepare", "entries"}
+    version = store.read_space("test")["formation_version"]
+    claim = FormationPlanning(store, "test", staged, version)
+    assert claim.claim(False) is None
+    claim.finish(False)
+    clocks = {ep["id"]: ep["retry_clock"] for ep in store.read_staged("test")}
+    assert all(c["running"] == "prepare" for c in clocks.values())
+    for ep in staged:
+        retry = FormationPlanning(store, "test", [ep], version)
+        assert retry.claim(False, prior=2) is None
+        assert store.load_episode(ep["id"])["retry_clock"] == clocks[ep["id"]]
+        retry.finish(False)
+    with store.transaction() as cur:
+        cur.execute(
+            "UPDATE add_jobs SET organize_result=jsonb_set(organize_result,'{retry_clock,until}','0')"
+        )
+    for ep in staged:
+        exhausted = FormationPlanning(store, "test", [ep], version)
+        assert exhausted.claim(False) == "ADD_STAGE_TIMEOUT"
+    assert not store.read_staged("test", background=True)
+
+
+def test_formation_publish_budget_starts_at_attachment_and_survives_split(
+    store, project_db, monkeypatch
+):
+    from memos.project_memory import add_runtime
+    from memos.project_memory.formation_run import FormationRun
+
+    runtime = _settled_runtime(store, project_db, _staging_hub())
+    staged = store.read_staged("test")
+    monkeypatch.setattr(runtime, "_complete_formation", lambda plan, **kw: {"ran": False})
+    runtime.flush("test")
+    clocks = {ep["id"]: store.load_episode(ep["id"])["retry_clock"] for ep in staged}
+    assert all(c["running"] == "entries" and c["prepare"] > 0 for c in clocks.values())
+    (plan,) = add_runtime.pending_formation_plans(store, "test")
+    for _ in range(2):
+        run = FormationRun(store, plan)
+        assert run.claim(False)[1] is None
+        run.release("MODEL_CALL_FAILED")
+    batch = FormationRun(store, plan)
+    assert batch.claim(False)[1] == "FORMATION_SPLIT"
+    for part in batch.split:
+        run = FormationRun(store, part)
+        assert run.claim(False)[1] is None
+        assert store.load_episode(run.owner)["retry_clock"] == clocks[run.owner]
+        run.release("MODEL_CALL_FAILED")

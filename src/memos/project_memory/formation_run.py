@@ -7,7 +7,8 @@ from hashlib import blake2b
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
-from memos.project_dbs import sql
+from memos.log import get_logger
+from memos.project_dbs import add_deadline, sql
 from memos.project_dbs.exceptions import LeaseLostError
 
 from .add_store import json_value, load_episode, read_space
@@ -18,6 +19,34 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
 
     from memos.configs.project_db import PostgresProjectDBConfig
+
+
+logger = get_logger(__name__)
+TIMEOUT = "ADD_STAGE_TIMEOUT"
+
+
+def _budget(cur: Any, space: str, members: set[str], group: str, now: float, force: bool) -> float:
+    """Every member keeps its own clock even when the owner changes or the batch splits."""
+    cur.execute(sql.FORMATION_CLOCKS, (space, sorted(members)))
+    rows = cur.fetchall()
+    if len(rows) != len(members):
+        raise LeaseLostError("Formation member disappeared")
+    left = add_deadline.BUDGET_SECONDS
+    for row in rows:
+        prior = row["clock"] or {}
+        current = add_deadline.resume(prior, group, now)
+        if force and not add_deadline.remaining(current, now):
+            # A manual replay can reopen a timed-out operation. Ordinary force
+            # scans, claims and lease takeovers never buy a fresh time budget.
+            current = add_deadline.resume(
+                {k: v for k, v in prior.items() if k not in ("running", "until", group)}, group, now
+            )
+        if current != prior:
+            cur.execute(
+                sql.MERGE_ORGANIZE_RESULT, (json_value({"retry_clock": current}), row["episode_id"])
+            )
+        left = min(left, add_deadline.remaining(current, now))
+    return left
 
 
 @contextmanager
@@ -76,7 +105,7 @@ class FormationRun:
         )
 
     def _isolate(self, cur: Any, plan: dict) -> list[dict]:
-        """Give each assigned Episode its last attempt under its own durable claim.
+        """Retry each assigned Episode under its own durable claim.
 
         The original owner only carried the batch. It need not be the failing Episode.
         Keep the original assignments, progress and evidence, without repeating S3.
@@ -120,7 +149,7 @@ class FormationRun:
         cur.execute(sql.FORMATION_RECEIPT, (json_value({}), self.owner))
         for part in parts:
             attachment = part["attachment"]
-            state = {"key": attachment["key"], "failures": 2, "records": {}}
+            state = {"key": attachment["key"], "failures": self.state["failures"], "records": {}}
             cur.execute(
                 sql.MERGE_ORGANIZE_RESULT,
                 (json_value({"formation_plan": part, "formation_run": state}), attachment["owner"]),
@@ -154,6 +183,26 @@ class FormationRun:
                     token=None,
                     expired=True,
                 )
+                if state["failures"] >= 3:
+                    logger.warning(
+                        "Formation lease expired episode_id=%s failures=%d",
+                        self.owner,
+                        state["failures"],
+                    )
+            if state.get("terminal") and not force:
+                return None, state["reason"]
+            members = {ep["id"] for a in plan["assignments"] for ep in a["episodes"]} or {
+                self.owner
+            }
+            self.seconds = _budget(cur, self.space, members, "entries", now, force)
+            if not self.seconds:
+                state.update(reason=TIMEOUT, token=None, terminal=True)
+                self._write(cur)
+                logger.error(
+                    "Project Add event=stage_timeout episode_id=%s stage=formation_entries",
+                    self.owner,
+                )
+                return None, TIMEOUT
             # Lease expiry and storage outages say nothing about individual
             # inputs. Preserve their shared recovery checkpoint for manual retry.
             if (
@@ -170,14 +219,10 @@ class FormationRun:
                 self.split = self._isolate(cur, plan)
                 if self.split:
                     return None, "FORMATION_SPLIT"
-            if state["failures"] >= 3:
-                if not force:
-                    if expired:
-                        self._write(cur)
-                    return None, state["reason"]
-                state.update(failures=2)
             state.pop("expired", None)
-            state.update(token=self.token, until=now + MAX_SECONDS + 15)
+            state.update(
+                token=self.token, terminal=False, until=now + min(self.seconds, MAX_SECONDS + 15)
+            )
             self._write(cur)
             return plan, None
 
@@ -199,7 +244,7 @@ class FormationRun:
         with self.store.transaction() as cur:
             self._check(cur)
             count = self.state["failures"] + int(not deferred)
-            self.state.update(reason=reason, token=None, failures=3 if terminal else count)
+            self.state.update(reason=reason, token=None, failures=count, terminal=terminal)
             self._write(cur)
 
 
@@ -212,6 +257,7 @@ class FormationPlanning:
         self.store = store
         self.space = space
         self.version = version
+        self.members = {ep["id"] for ep in staged}
         self.owner = staged[0]["id"]
         self.key = digest([version, sorted(ep["id"] for ep in staged)])
         self.token = str(uuid4())
@@ -234,10 +280,28 @@ class FormationPlanning:
             # A changed batch must not reset this owner's exhausted budget.
             self.failures = progress.get("failures", 0) + int(bool(progress.get("token")))
             self.failures = max(prior, self.failures)
-            if self.failures >= 3:
-                if not force:
-                    return "FORMATION_MODEL_UNAVAILABLE"
-                self.failures = 2
+            if progress.get("terminal") and not force:
+                return progress["reason"]
+            if self.failures >= 3 and progress.get("token"):
+                logger.warning(
+                    "Formation planning lease expired episode_id=%s failures=%d",
+                    self.owner,
+                    self.failures,
+                )
+            self.seconds = _budget(cur, self.space, self.members, "prepare", now, force)
+            if not self.seconds:
+                if len(self.members) > 1:
+                    return "FORMATION_SPLIT"
+                state = {"terminal": True, "reason": TIMEOUT, "failures": self.failures}
+                cur.execute(
+                    sql.MERGE_ORGANIZE_RESULT,
+                    (json_value({"formation_planning": state}), self.owner),
+                )
+                logger.error(
+                    "Project Add event=stage_timeout episode_id=%s stage=formation_planning",
+                    self.owner,
+                )
+                return TIMEOUT
             cur.execute(
                 sql.MERGE_ORGANIZE_RESULT,
                 (
@@ -246,7 +310,7 @@ class FormationPlanning:
                             "formation_planning": {
                                 "key": self.key,
                                 "token": self.token,
-                                "until": now + MAX_SECONDS + 15,
+                                "until": now + min(self.seconds, MAX_SECONDS + 15),
                                 "failures": self.failures,
                             }
                         }
@@ -269,14 +333,15 @@ class FormationPlanning:
                 raise StaleSnapshot("Formation planning lost ownership")
             return attach_plan(cur, plan)
 
-    def finish(self, success: bool) -> None:
+    def finish(self, success: bool, *, terminal: bool = False) -> None:
         state = (
             {}
             if success
             else {
                 "formation_planning": {
                     "key": self.key,
-                    "reason": "MODEL_CALL_FAILED",
+                    "terminal": terminal,
+                    "reason": "FORMATION_REJECTED" if terminal else "MODEL_CALL_FAILED",
                     "failures": self.failures + 1,
                 }
             }

@@ -48,7 +48,7 @@ from .entry_checkpoint import checkpoints
 from .entry_groups import refresh_candidates
 from .entry_hot import acquire, carry_deferred, queues
 from .entry_publish import prepare_entries
-from .formation_run import FormationPlanning, FormationRun, formation_session
+from .formation_run import TIMEOUT, FormationPlanning, FormationRun, formation_session
 from .judge import ModelError
 
 
@@ -72,8 +72,8 @@ def _formation_result(results: list[dict]) -> dict[str, Any]:
     completed = [r for r in results if r["ran"]]
     if not completed:
         return results[-1]
-    # A quarantined member does not invalidate committed siblings.
-    last = next((r for r in reversed(results) if not r.get("exhausted")), completed[-1])
+    # A retrying member does not invalidate committed siblings.
+    last = completed[-1]
     return {
         **last,
         "formation_version": completed[-1]["formation_version"],
@@ -309,7 +309,7 @@ class EpisodeAddRuntime:
         # A Formation that cannot commit would fail the same way on the next scan.
         with self._guard:
             self._backoff[space_id] = time.monotonic() + (
-                seconds or self.settings.formation_interval
+                seconds or min(60, self.settings.formation_interval)
             )
 
     def _backing_off(self, space_id: str) -> bool:
@@ -354,7 +354,7 @@ class EpisodeAddRuntime:
             for plan in pending_formation_plans(self.store, space_id):
                 result = self._complete_formation(plan, force=force)
                 results.append(result)
-                if not result["ran"] and not result.get("exhausted"):
+                if result.get("reason") == "FORMATION_RUNNING":
                     return _formation_result(results)
                 resumed.update(u["episode_id"] for u in plan["staged_updates"])
             if not force and any(r["ran"] for r in results):
@@ -399,7 +399,7 @@ class EpisodeAddRuntime:
             held = [
                 ep
                 for ep in staged
-                if ep["organize_result"].get("formation_planning", {}).get("failures", 0) >= 3
+                if ep["organize_result"].get("formation_planning", {}).get("terminal")
             ]
             if ready := [ep for ep in staged if ep not in held]:
                 yield ready
@@ -415,6 +415,7 @@ class EpisodeAddRuntime:
         if (
             not force
             and not isolated
+            and not any(ep.get("retry_clock", {}).get("running") == "prepare" for ep in staged)
             and not formation_due(
                 space,
                 staged,
@@ -426,18 +427,18 @@ class EpisodeAddRuntime:
         ):
             return {**outcome, "reason": "NOT_DUE"}
         intake = FormationPlanning(self.store, space_id, staged, space["formation_version"])
-        if reason := intake.claim(force, prior=2 if isolated else 0):
-            return {**outcome, "reason": reason}
-        if intake.failures >= 2 and len(staged) > 1:
-            intake.finish(True)
+        reason = intake.claim(force, prior=2 if isolated else 0)
+        if reason and reason != "FORMATION_SPLIT":
+            return {**outcome, "reason": reason, "exhausted": reason == TIMEOUT}
+        if reason == "FORMATION_SPLIT" or (intake.failures >= 2 and len(staged) > 1):
+            if not reason:
+                intake.finish(True)
             results = []
             for episode in staged:
                 result = self._form_batch(space, [episode], force=force, isolated=True)
                 results.append(result)
                 if result["ran"]:
                     space = {**space, "formation_version": result["formation_version"]}
-                elif not result.get("exhausted"):
-                    break
             return _formation_result(results)
 
         def prepare():
@@ -454,9 +455,9 @@ class EpisodeAddRuntime:
                 count_attempt=not force,
             )
 
-        success = False
+        success = terminal = False
         try:
-            plan = guarded(prepare, lambda: None, 120)
+            plan = guarded(prepare, lambda: None, 120, seconds=intake.seconds)
             if plan["formation"] is None:
                 raise ModelError("Formation unavailable")
             if plan["assignments"]:
@@ -467,15 +468,14 @@ class EpisodeAddRuntime:
             # remaining isolated attempts or the next page at the retry limit.
             if intake.failures < 2:
                 raise
+            terminal = True
             return {**outcome, "reason": "FORMATION_REJECTED", "exhausted": True}
         except (ModelError, TimeoutError):
-            exhausted = intake.failures + 1 >= 3
-            if not exhausted:
-                self._back_off(space_id)
+            self._back_off(space_id)
             logger.warning("Formation planning failed attempt=%d", intake.failures + 1)
-            return {**outcome, "reason": "FORMATION_MODEL_UNAVAILABLE", "exhausted": exhausted}
+            return {**outcome, "reason": "FORMATION_MODEL_UNAVAILABLE"}
         finally:
-            intake.finish(success)
+            intake.finish(success, terminal=terminal)
         return self._complete_formation(plan, force=force)
 
     def _prepare_formation(self, plan: dict) -> dict:
@@ -504,7 +504,7 @@ class EpisodeAddRuntime:
                     [self._complete_formation(p, force=force) for p in run.split]
                 )
             if reason:
-                return {**outcome, "reason": reason, "exhausted": run.state.get("failures", 0) >= 3}
+                return {**outcome, "reason": reason, "exhausted": bool(run.state.get("terminal"))}
             terminal = deferred_only = False
             deferred = []
             try:
@@ -533,6 +533,7 @@ class EpisodeAddRuntime:
                         ),
                         lambda: None,
                         120,
+                        seconds=run.seconds,
                     )
                 changeset["formation_token"] = run.token
                 changeset["hot_until"] = run.hot_until
@@ -570,7 +571,7 @@ class EpisodeAddRuntime:
                 logger.warning(
                     "Formation failed reason=%s attempt=%d", reason, run.state["failures"]
                 )
-                return {**outcome, "reason": reason, "exhausted": run.state["failures"] >= 3}
+                return {**outcome, "reason": reason, "exhausted": bool(run.state.get("terminal"))}
         return {
             **outcome,
             "ran": True,

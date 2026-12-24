@@ -265,11 +265,7 @@ WHERE j.episode_id = %s AND (%s::text IS NULL OR EXISTS (
 # available for operator flush, but cannot occupy a slot in another automatic batch.
 _AUTO_FORMATION = """NOT (COALESCE(j.organize_result, '{}'::jsonb) ? 'formation_plan')
     AND j.organize_result->'staged'->>'status' IS DISTINCT FROM 'moved'
-    AND COALESCE((j.organize_result->'formation_planning'->>'failures')::int, 0)
-        + CASE WHEN j.organize_result->'formation_planning'->>'token' IS NOT NULL
-               AND (j.organize_result->'formation_planning'->>'until')::float8
-                   <= extract(epoch FROM statement_timestamp())
-               THEN 1 ELSE 0 END < 3"""
+    AND COALESCE((j.organize_result->'formation_planning'->>'terminal')::bool,false) IS FALSE"""
 
 
 def read_space(lock: bool) -> str:
@@ -336,7 +332,8 @@ READ_STAGED = _STAGED_ROWS + "ORDER BY e.last_chat_time DESC, e.id LIMIT %s"
 
 # Interleave first attempts and retries, borrowing unused slots from either queue.
 # A flush is not an attempt and must not reset the wait of an older retry.
-_RETRY = "COALESCE((j.organize_result->'staged'->>'attempts')::int, 0) > 0"
+_RETRY = """(COALESCE((j.organize_result->'staged'->>'attempts')::int, 0) > 0
+    OR COALESCE(j.organize_result->'retry_clock'->>'running'='prepare',false))"""
 READ_FORMATION_BATCH = (
     _STAGED_ROWS
     + f"""
@@ -1033,6 +1030,10 @@ WHERE episode_id = ANY(%s::text[])
 
 ADVANCE_FORMATION = """UPDATE spaces SET formation_version = formation_version + 1, last_formation_time = %s
 WHERE id = %s"""
+
+
+FORMATION_CLOCKS = """SELECT episode_id, organize_result->'retry_clock' AS clock FROM add_jobs
+WHERE space_id=%s AND episode_id=ANY(%s::text[]) AND stage=5 ORDER BY episode_id FOR UPDATE"""
 
 
 FORMATION_HELD = """SELECT 1 FROM add_jobs WHERE episode_id=%s AND space_id=%s
@@ -2440,7 +2441,7 @@ HOT_WAITERS = """SELECT episode_id, organize_result->'s4_hot' AS hot,
     END AS token
 FROM add_jobs WHERE space_id=%s AND organize_result ? 's4_hot'
 AND (stage=4 OR (stage=5 AND organize_result ? 'formation_plan'
-    AND coalesce((organize_result->'formation_run'->>'failures')::int,0)<3))
+    AND NOT coalesce((organize_result->'formation_run'->>'terminal')::bool,false)))
 ORDER BY accept_time,episode_id"""
 
 HOT_HOLD = """UPDATE add_jobs SET organize_result=organize_result || %s::jsonb
