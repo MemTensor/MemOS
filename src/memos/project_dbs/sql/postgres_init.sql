@@ -248,3 +248,5 @@ CREATE INDEX IF NOT EXISTS idx_add_jobs_previous          ON project_memory.add_
 CREATE INDEX IF NOT EXISTS idx_add_jobs_ready             ON project_memory.add_jobs (stage, accept_time, episode_id) WHERE stage BETWEEN 1 AND 4;
 -- 每用户在途上限：领取时按 user_id 分组统计正在跑的段数；两列都在索引里，分组不必回表
 CREATE INDEX IF NOT EXISTS idx_add_jobs_inflight          ON project_memory.add_jobs (user_id, lease_until) WHERE lease_until IS NOT NULL;
+-- Formation 发现待恢复的空间，并按 episode_id 顺序读取空间内的计划
+CREATE INDEX IF NOT EXISTS idx_add_jobs_formation_plan    ON project_memory.add_jobs (space_id, episode_id) WHERE organize_result ? 'formation_plan';
