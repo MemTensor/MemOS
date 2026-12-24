@@ -34,7 +34,9 @@ def normalize_plan(output: Any) -> Any:
     return plan
 
 
-def independent_plans(plan: Any, pending: set[str]) -> Iterator[tuple[dict, set[str]]]:
+def independent_plans(
+    plan: Any, pending: set[str], old: list[dict]
+) -> Iterator[tuple[dict, set[str]]]:
     """Include both ends of each write and every retained fragment in one component."""
     if not isinstance(plan, dict) or not isinstance(plan.get("actions"), list):
         return
@@ -44,6 +46,9 @@ def independent_plans(plan: Any, pending: set[str]) -> Iterator[tuple[dict, set[
     if not isinstance(splits, list):
         return
     edges = [[key] for key in pending]
+    edges.extend(
+        [row["id"], version["id"]] for row in old for version in row.get("historical_versions", [])
+    )
     actions = []
     for item in plan["actions"]:
         if not isinstance(item, dict):

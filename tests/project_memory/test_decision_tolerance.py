@@ -170,3 +170,68 @@ def test_retained_references_cannot_shadow_later_drafts_or_other_windows(first_r
         assert len(parts) == 2 and not changes.keys() & parts.keys()
         assert {p["old_id"] for p in parts.values()} == {"D1", "other"}
     assert hub.write.call_count == 2
+
+
+@pytest.mark.parametrize("retired", ["d4", "other"])
+def test_only_an_explicit_retirement_of_own_candidate_can_recover_bad_selection(retired):
+    old = [event("d4", 1), dict(event("d1", 2, 2), parent_decision_id="d4"), event("other", 1)]
+    hub, deps = Mock(), {}
+    hub.write.return_value = {
+        "selection": {"x": "matched", "x:d1": "replace:d1.c1", "y": "none"},
+        "actions": [
+            change(retired, "archived", "x"),
+            dict(change("x", "active"), write_type="create"),
+            change("y", "active"),
+        ],
+        "partial_replacements": [],
+    }
+    updates = judge_batch(
+        hub,
+        old,
+        [event("x", 3), event("y", 3)],
+        history_matches={
+            "x": [{"id": "d4", "pending": True}],
+            "y": [{"id": "other", "pending": True}],
+        },
+        retained={},
+        dependencies=deps,
+    )
+    hub.write.assert_called_once()
+    assert updates["y"]["status"] == 0
+    if retired == "d4":
+        assert updates["x"]["write_type"] == "overwrite"
+        assert updates["d4"]["target_id"] == "x" and deps["x"] == ["d4"]
+        assert "d1" not in updates
+    else:
+        assert "reject" in updates["x"] and "other" not in updates and not deps["x"]
+
+
+def test_unauthorized_pair_cannot_become_none_and_create_a_second_rule():
+    hub = Mock()
+    hub.write.return_value = {
+        "selection": {"x": "none", "x:ghost": "replace:ghost.c1"},
+        "actions": [change("x", "active")],
+    }
+    updates = judge_batch(
+        hub,
+        [event("d4", 1)],
+        [event("x", 2)],
+        history_matches={"x": [{"id": "d4", "pending": True}]},
+    )
+    assert "reject" in updates["x"]
+
+
+def test_historical_amendment_cannot_outlive_a_failed_parent_change():
+    from memos.project_memory.decision_plan import independent_plans
+
+    plan = {
+        "actions": [
+            change("x", "historical", "d4.h1"),
+            change("d4", "archived", "y"),
+            change("y", "active"),
+            change("z", "reject"),
+        ]
+    }
+    old = [dict(event("d4", 3), historical_versions=[{"id": "d4.h1"}])]
+    groups = [keys for _, keys in independent_plans(plan, {"x", "y", "z"}, old)]
+    assert len(groups) == 2 and {"x", "y"} in groups

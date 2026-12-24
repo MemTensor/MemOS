@@ -182,6 +182,31 @@ def inline_matches(inputs: dict, selection: dict) -> dict:
     return _parse(state, questions, to_answers(answers, questions))
 
 
+def _action_targets(inputs: dict, actions: object) -> tuple[set[str], dict[str, set[str]]]:
+    """Identify explicit edges independently of selection. No fuzzy ID repair."""
+    drafts = {r["id"] for r in inputs["new_decisions"]}
+    parents = {r["id"]: r for r in inputs["existing_decisions"] if r["status"] == 0}
+    owners = {
+        version["id"]: root
+        for root, row in parents.items()
+        for version in row.get("historical_versions", [])
+    }
+    rows = [a for a in actions if isinstance(a, dict)] if isinstance(actions, list) else []
+    active = {a["id"] for a in rows if a.get("action") == "active" and isinstance(a.get("id"), str)}
+    local, explicit = set(), {}
+    for action in rows:
+        key, target = action.get("id"), action.get("target_id")
+        if not isinstance(key, str) or not isinstance(target, str):
+            continue
+        if key in drafts and target in drafts:
+            local.update((key, target))
+        if action.get("action") == "archived" and key in parents and target in active:
+            explicit.setdefault(target, set()).add(key)
+        if action.get("action") in ("historical", "conflict") and target in owners:
+            explicit.setdefault(key, set()).add(owners[target])
+    return local, explicit
+
+
 def status_matches(inputs: dict, selection: object, actions: object) -> tuple[dict, set[str]]:
     """Recover independent choices. Discarding a pair never grants a historical edge."""
     if isinstance(selection, dict):
@@ -193,26 +218,35 @@ def status_matches(inputs: dict, selection: object, actions: object) -> tuple[di
     raw = selection if isinstance(selection, dict) else {}
     if "answers" in raw:
         raw = raw["answers"] if isinstance(raw["answers"], dict) and len(raw) == 1 else {}
-    # A same-batch link needs no selection. Its action still has to pass all
-    # target, scope, time and evidence checks in the joint status validator.
-    new = {row["id"] for row in inputs["new_decisions"]}
-    local = set()
-    for action in actions if isinstance(actions, list) else ():
-        if not isinstance(action, dict):
-            continue
-        key, target = action.get("id"), action.get("target_id")
-        if isinstance(key, str) and isinstance(target, str) and key in new and target in new:
-            local.update((key, target))
+    local, explicit = _action_targets(inputs, actions)
     matches, invalid = {}, set()
     for key, roots in candidates.items():
         allowed = {key, *(f"{key}:{root}" for root in roots)}
         answers = {k: raw[k] for k in allowed if k in raw}
         query = {**inputs, "history_candidates": {key: roots}}
         try:
-            matches.update(inline_matches(query, answers))
+            matched = inline_matches(query, answers)
+        except SelectionPendingError:
+            invalid.add(key)
+            continue
         except ModelError:
-            if key not in local:
-                invalid.add(key)
+            pass
+        else:
+            # A spurious pair alongside "none" is not proof that no parent
+            # was affected. Do not let filtering promote a standalone create.
+            if matched or not any(
+                isinstance(k, str) and k.startswith(f"{key}:") and k not in allowed for k in raw
+            ):
+                matches.update(matched)
+                continue
+        # Only a single explicit edge to this draft's own candidate can
+        # substitute for a malformed selection. It must still pass all
+        # chronology, evidence and final-state checks in the status validator.
+        direct = explicit.get(key, set())
+        if len(direct) == 1 and direct.issubset(roots):
+            matches[key] = [{"id": next(iter(direct)), "direct": True}]
+        elif key not in local:
+            invalid.add(key)
     log_model_issue(
         "dec.status", "invalid_choice", action="filter", field="selection", count=len(invalid)
     )

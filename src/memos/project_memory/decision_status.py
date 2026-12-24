@@ -53,6 +53,8 @@ def _history_pairs(matches: dict[str, list[dict]], old: list[dict]) -> set[froze
         for item in targets:
             parent = item["id"]
             pairs.add(frozenset((key, parent)))
+            if item.get("direct"):
+                continue
             for objection in objections.get(parent, []):
                 pairs.add(frozenset((key, objection)))
     return pairs
@@ -273,7 +275,7 @@ def _judge(
             # Keep a replacement and its predecessors atomic. Never republish
             # the good components from a second, potentially different answer.
             changes, parts = {}, {}
-            for plan, keys in independent_plans(result, pending):
+            for plan, keys in independent_plans(result, pending, old):
                 try:
                     approved, derived = validate(plan, keys)
                 except ModelError:
