@@ -299,6 +299,19 @@ is set to 8". No revision or agreement is stated. Return:
 even if 8 was previously an objection. Before replacing another member's value,
 find words in the new quote expressing a change or agreement. If the only
 difference is the value, use conflict even for a possible_update candidate.
+An explicit final settlement changes the dispute even if the settlement keeps the active value.
+If the new quote settles the entire disputed rule, make it the new active version. Archive
+the old parent AND each settled objection directly to that version. Never join a settlement.
+Example: d0 requires 5, d1 disputes it with 8, and d2 says "The team finally agreed
+on 5 and retired 8". Return:
+{"actions":[
+  {"id":"d2","action":"active","target_id":null,"write_type":"overwrite","reason":"Final agreement."},
+  {"id":"d0","action":"archived","target_id":"d2","reason":"Replaced by the ruling."},
+  {"id":"d1","action":"archived","target_id":"d2","reason":"Objection settled."}]{empty_partials}}
+A personal endorsement ("I still support 5") only joins d0 and leaves d1 open.
+"Change 5 to 7" replaces d0, but does not settle d1. Omit d1 in that case.
+Only archive an objection if the member explicitly settles that dispute.
+Preserve all unrelated conditions and objections.
 Write reasons and updated content in the corresponding decision's language.
 """
 

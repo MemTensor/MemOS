@@ -18,7 +18,6 @@ default applies and no model is called.
 
 from __future__ import annotations
 
-import logging
 import os
 
 from dataclasses import dataclass
@@ -26,7 +25,7 @@ from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
 from .add_extraction import _shorten
-from .judge import NO, YES, ModelError
+from .judge import NO, YES, ModelError, log_model_issue
 
 
 if TYPE_CHECKING:
@@ -34,8 +33,6 @@ if TYPE_CHECKING:
 
     from .judge import ModelHub
 
-
-logger = logging.getLogger(__name__)
 
 # Stated once in the material; each question only names the Turn it asks about.
 _RULE = """A work item is a feature, API, setting, rule, document or analysis deliverable.
@@ -200,7 +197,7 @@ def judge_switch(
         answers = hub.judge("episode.switch", switch_input(turns, previous_turn), questions)
         return parse_switch(answers, turns, previous_turn)
     except ModelError as exc:
-        logger.warning("Project Episode switch judgment failed (%s); keeping one Episode", exc)
+        log_model_issue("episode.switch", "validation", action="fallback", error=exc)
         return Switch()
 
 

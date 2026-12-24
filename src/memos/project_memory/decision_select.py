@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 
 from .entry_checkpoint import active, memo, windows
-from .judge import ModelError, ModelHub, to_answers
+from .judge import ModelError, ModelHub, log_model_issue, to_answers
 
 
 MAX_TARGETS = 3
@@ -38,7 +38,9 @@ def inline_instructions() -> str:
     relations = "\n".join(f"{code}: {label}." for code, (_, label) in _RELATIONS.items())
     return f"""
 For each new ID in history_candidates, first identify affected historical parents from
-its own list only. Include their objections. Use history_clauses for clause IDs. Match actor,
+its own list only. Read objections as context. An objection ID or another new ID
+cannot be a selection target. For a same-batch revision use actions alone and
+mark "none" for history when no old parent is affected. Use history_clauses for clause IDs. Match actor,
 scope, object, action and condition. Mere topic overlap or applying a rule is not a match.
 Check narrower overrides of a general rule. Include a selection object alongside actions.
 For EVERY such new ID give "matched" or "none". For each match also add
@@ -178,6 +180,43 @@ def inline_matches(inputs: dict, selection: dict) -> dict:
         raise ModelError("dec.select missing selection in dec.status")
     answers = expand_selection(selection, questions)
     return _parse(state, questions, to_answers(answers, questions))
+
+
+def status_matches(inputs: dict, selection: object, actions: object) -> tuple[dict, set[str]]:
+    """Recover independent choices. Discarding a pair never grants a historical edge."""
+    if isinstance(selection, dict):
+        try:
+            return inline_matches(inputs, selection), set()
+        except ModelError:
+            pass
+    candidates = inputs["history_candidates"]
+    raw = selection if isinstance(selection, dict) else {}
+    if "answers" in raw:
+        raw = raw["answers"] if isinstance(raw["answers"], dict) and len(raw) == 1 else {}
+    # A same-batch link needs no selection. Its action still has to pass all
+    # target, scope, time and evidence checks in the joint status validator.
+    new = {row["id"] for row in inputs["new_decisions"]}
+    local = set()
+    for action in actions if isinstance(actions, list) else ():
+        if not isinstance(action, dict):
+            continue
+        key, target = action.get("id"), action.get("target_id")
+        if isinstance(key, str) and isinstance(target, str) and key in new and target in new:
+            local.update((key, target))
+    matches, invalid = {}, set()
+    for key, roots in candidates.items():
+        allowed = {key, *(f"{key}:{root}" for root in roots)}
+        answers = {k: raw[k] for k in allowed if k in raw}
+        query = {**inputs, "history_candidates": {key: roots}}
+        try:
+            matches.update(inline_matches(query, answers))
+        except ModelError:
+            if key not in local:
+                invalid.add(key)
+    log_model_issue(
+        "dec.status", "invalid_choice", action="filter", field="selection", count=len(invalid)
+    )
+    return matches, invalid
 
 
 def select_decisions(
