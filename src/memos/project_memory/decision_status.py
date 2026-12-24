@@ -397,6 +397,8 @@ def _actions_by_id(result: dict, known: dict, pending: set) -> dict[str, dict]:
             raise ModelError(
                 f"dec.status choose active, archived, conflict, join or reject for {key}"
             )
+        if item.get("target_id") is not None and not isinstance(item["target_id"], str):
+            raise ModelError(f"dec.status invalid target_id at actions[{index}]")
         if "write_type" in item and (
             key not in pending
             or action not in ("active", "archived")

@@ -53,7 +53,19 @@ def independent_plans(
     for item in plan["actions"]:
         if not isinstance(item, dict):
             continue
-        edge = [v for v in (item.get("id"), item.get("target_id")) if isinstance(v, str) and v]
+        # A malformed list/object can still name its intended successor.
+        # Keep those dependencies together for rejection, never for approval.
+        fields = (item.get("id"), item.get("target_id"))
+        edge = [v for v in fields if isinstance(v, str) and v]
+        refs = [v for v in fields if isinstance(v, list | dict)]
+        while refs:
+            ref = refs.pop()
+            if isinstance(ref, str) and ref in pending:
+                edge.append(ref)
+            elif isinstance(ref, list):
+                refs.extend(ref)
+            elif isinstance(ref, dict):
+                refs.extend(ref.values())
         if edge:
             actions.append((edge[0], item))
             edges.append(edge)
