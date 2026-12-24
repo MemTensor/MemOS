@@ -1785,3 +1785,23 @@ def test_formation_publish_budget_starts_at_attachment_and_survives_split(
         assert run.claim(False)[1] is None
         assert store.load_episode(run.owner)["retry_clock"] == clocks[run.owner]
         run.release("MODEL_CALL_FAILED")
+
+
+def test_earlier_member_deadline_cannot_fail_other_publishers(store, project_db, monkeypatch):
+    from tests.project_memory.helpers import task_status
+
+    runtime = _settled_runtime(store, project_db, _staging_hub())
+    expired, healthy = store.read_staged("test")
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime, "_complete_formation", lambda plan, **kw: {"ran": False})
+        runtime.flush("test")
+    with store.transaction() as cur:
+        cur.execute(
+            """UPDATE add_jobs SET organize_result=jsonb_set(organize_result,
+               '{retry_clock,until}','0') WHERE episode_id=%s""",
+            (expired["id"],),
+        )
+    result = runtime.form_space("test")
+    assert result["ran"] and set(result["moved"]) == {healthy["id"]}
+    assert task_status(store, project_db, expired["task_ids"][0])["status"] == "failed"
+    assert task_status(store, project_db, healthy["task_ids"][0])["status"] == "completed"

@@ -25,13 +25,15 @@ logger = get_logger(__name__)
 TIMEOUT = "ADD_STAGE_TIMEOUT"
 
 
-def _budget(cur: Any, space: str, members: set[str], group: str, now: float, force: bool) -> float:
+def _budgets(
+    cur: Any, space: str, members: set[str], group: str, now: float, force: bool
+) -> list[float]:
     """Every member keeps its own clock even when the owner changes or the batch splits."""
     cur.execute(sql.FORMATION_CLOCKS, (space, sorted(members)))
     rows = cur.fetchall()
     if len(rows) != len(members):
         raise LeaseLostError("Formation member disappeared")
-    left = add_deadline.BUDGET_SECONDS
+    left = []
     for row in rows:
         prior = row["clock"] or {}
         current = add_deadline.resume(prior, group, now)
@@ -45,7 +47,7 @@ def _budget(cur: Any, space: str, members: set[str], group: str, now: float, for
             cur.execute(
                 sql.MERGE_ORGANIZE_RESULT, (json_value({"retry_clock": current}), row["episode_id"])
             )
-        left = min(left, add_deadline.remaining(current, now))
+        left.append(add_deadline.remaining(current, now))
     return left
 
 
@@ -194,8 +196,14 @@ class FormationRun:
             members = {ep["id"] for a in plan["assignments"] for ep in a["episodes"]} or {
                 self.owner
             }
-            self.seconds = _budget(cur, self.space, members, "entries", now, force)
+            budgets = _budgets(cur, self.space, members, "entries", now, force)
+            self.seconds = min(budgets)
             if not self.seconds:
+                # Time out only the depleted members. Siblings can still publish.
+                if any(budgets):
+                    self.split = self._isolate(cur, plan)
+                    if self.split:
+                        return None, "FORMATION_SPLIT"
                 state.update(reason=TIMEOUT, token=None, terminal=True)
                 self._write(cur)
                 logger.error(
@@ -288,7 +296,7 @@ class FormationPlanning:
                     self.owner,
                     self.failures,
                 )
-            self.seconds = _budget(cur, self.space, self.members, "prepare", now, force)
+            self.seconds = min(_budgets(cur, self.space, self.members, "prepare", now, force))
             if not self.seconds:
                 if len(self.members) > 1:
                     return "FORMATION_SPLIT"
