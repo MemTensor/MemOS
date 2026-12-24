@@ -16,7 +16,7 @@
 | PROJECT_MEMORY_JEV_API_KEY | 无 | 默认 Jev 的 Bearer token |
 | PROJECT_MEMORY_JEV_MODEL | 无 | 默认 Jev 侧要选的模型名 |
 | PROJECT_MEMORY_JEV_TIMEOUT | 30 | 默认 Jev 单次请求超时（秒） |
-| PROJECT_MEMORY_JEV_<GROUP>_* | 继承默认组 | 分组 Jev 的 URL / API_KEY / MODEL / TIMEOUT；缺项逐项回退默认组，默认和分组都没有 URL 时该组未启用。`<GROUP>` 取 segment / chatter / gate_experience / topic / merge_decision / merge_experience |
+| PROJECT_MEMORY_JEV_<GROUP>_* | 继承默认组 | 分组 Jev 的 URL / API_KEY / MODEL / TIMEOUT；缺项逐项回退默认组，默认和分组都没有 URL 时该组未启用。`<GROUP>` 取 segment / chatter / topic / merge_decision / merge_experience |
 | PROJECT_MEMORY_EMBEDDER_* | 核心的 embedder（MOS_EMBEDDER_*） | BACKEND / PROVIDER / MODEL / API_BASE / API_KEY / DIMENSION / SEND_DIMENSIONS |
 | PROJECT_DB_HOST / PORT / USER / PASSWORD / NAME / MAX_CONN | 见 memos.api.config | 连接存储层 memos.project_dbs；Add 共用它的连接池 |
 | PROJECT_DB_TEXT_SEARCH_PARSER | zhparser | 共享表的中文全文配置；本地没有 zhparser 时设 simple |
@@ -144,7 +144,6 @@ JEV_GROUPS = (
     "chatter",
     "topic",
     "merge.decision",
-    "gate.experience",
     "merge.experience",
 )
 

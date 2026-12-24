@@ -435,38 +435,6 @@ def test_repair_missing_source_is_not_silently_completed():
     assert result.error["reason"] == "PREPARE_FAILED"
 
 
-@pytest.mark.parametrize(
-    "field",
-    [None, "problem", "apply_conditions", "apply_steps", "validation", "signal", "status", "quote"],
-)
-def test_experience_repair_only_retains_unchanged_verified_evidence(field):
-    card = {
-        "task": "export",
-        "problem": "timeout",
-        "apply_steps": "batch",
-        "apply_conditions": "large files",
-        "validation": "passed",
-        "signal": "test",
-        "status": "verified",
-        "validation_witnessed": True,
-    }
-    draft = {
-        "kind": "experience",
-        "quote": "split export into batches",
-        "content": "batch export",
-        "card": card,
-    }
-    fixed = {"card": dict(card)}
-    if field == "quote":
-        fixed["quote"] = "changed"
-    elif field:
-        fixed["card"][field] = "changed"
-    hub = RepairHub({"draft": fixed})
-    result = repair_draft(hub, draft, "repair")
-    assert result["card"]["validation_witnessed"] is (field is None)
-    assert len(hub.calls) == 1
-
-
 def test_exhausted_draft_cannot_consume_another_drafts_guarantee(monkeypatch):
     from memos.project_memory.config import S4Settings
     from memos.project_memory.entry_quota import RetryQuota

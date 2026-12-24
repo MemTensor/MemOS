@@ -31,8 +31,6 @@ from .types import (
     EXP_CANDIDATE,
     EXP_CONFIRM,
     EXP_FAILED,
-    EXP_REFUTE,
-    EXP_UPDATE,
     EXP_VERIFIED,
     MERGE_CARD_FIELDS,
     ROLE_MEMBER,
@@ -130,13 +128,6 @@ _SAME_PRACTICE = """`candidates` 里 id 为 `{cid}` 的经验卡，和 `new` 是
 本阶段仅负责过滤明确无关的经验，不判断具体更新动作。"""
 
 
-_MERGE_KEEP = (
-    "`new` 和 `existing` 是否在解决同一个具体问题，且"
-    " `proposal` 保留了双方仍成立的条件、关键步骤、验收标准和证据？"
-    "若只因症状相似而合并、丢失有效边界、引入无依据的做法或扩大验证范围，答 no。符合要求答 yes。"
-)
-
-
 def _card_view(card: ExperienceCard) -> dict:
     """A card as the judge reads it: the stored fields, long text shortened."""
     return {
@@ -163,21 +154,6 @@ def _relevant_cards(
     }
     rejected = rejected_keys(judge, "exp.relevant", state, questions)
     return [candidate for candidate in candidates if f"same:{candidate.id}" not in rejected]
-
-
-def _merge_gate(
-    hub: ModelHub, card: ExperienceCard, target: ExperienceCard | None, merged: dict | None
-) -> bool:
-    """Whether the merged card may replace the existing one. Only an explicit no blocks it."""
-    judge = getattr(hub, "judge", None)
-    if judge is None or target is None:
-        return True
-    state = {
-        "new": _card_view(card),
-        "existing": _card_view(target),
-        "proposal": merged if merged is not None else _card_view(target),
-    }
-    return "keep" not in rejected_keys(judge, "exp.gate", state, {"keep": noul(_MERGE_KEEP)})
 
 
 _BATCH_SIZE = 10
@@ -359,10 +335,6 @@ def _prepare_experience(
         if action == EXP_ADD and target is not None:
             # A blocked edit is not a claim that the target is wrong.
             blocked = guard_reason
-            separate = True
-            continue
-        if action in (EXP_UPDATE, EXP_REFUTE) and not _merge_gate(hub, card, target, merged):
-            warnings.append(f"GATE_REJECTED:{draft['draft_id']}")
             separate = True
             continue
         operations.append((action, target, merged, reply["reason"] or guard_reason))

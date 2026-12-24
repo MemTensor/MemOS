@@ -105,7 +105,7 @@ def test_experience_hits_keep_the_public_summary_and_fields(
     (hit,) = search_data(db, lambda _: VECTOR, query="fullscan")["project_mem"]["experiences"]
     assert method.call_args.args[2] == ("fullscan" if lane == "fulltext" else VECTOR.values)
     assert hit["relativity"] == pytest.approx(relativity)
-    assert hit["content"] == "export｜timeout｜nightly｜paginate"
+    assert hit["content"] == "export｜timeout｜paginate"
     assert hit["task_intent"] == "export"
     assert ProjectExperienceHit.model_validate(hit).model_dump() == hit
 
@@ -131,7 +131,7 @@ def test_experience_details_and_lists_only_show_context_in_the_card(db, experien
         detail = store.get(SCOPE, experience.id)
         (listed,) = store.list_entries(SCOPE, topic.id, "experience", 1, 10)["entry_detail_list"]
     for item in (detail, listed):
-        assert item["content"] == "export｜timeout｜nightly｜paginate"
+        assert item["content"] == "export｜timeout｜paginate"
         assert item["card"]["failed_attempt"] == "fullscan"
     snapshot = entry_snapshot("experience", experience.model_dump() | experience.extra.model_dump())
     assert snapshot.content == detail["content"]
@@ -150,9 +150,9 @@ def test_legacy_experience_snapshot_and_embedding_use_current_card_names():
     }
     snapshot = entry_snapshot("experience", item)
     assert snapshot.task_intent == "test"
-    assert snapshot.content == "test｜build｜CI｜cache"
+    assert snapshot.content == "test｜build｜cache"
     assert snapshot.card["apply_steps"] == "cache"
-    assert topic_item_content("experience", item) == "test｜build｜CI｜cache\nrebuild"
+    assert topic_item_content("experience", item) == "test｜build｜cache\nCI\nrebuild"
 
 
 def test_legacy_experience_in_mixed_topic_is_visible_in_overview_detail_and_search(db, experience):
@@ -200,7 +200,7 @@ def test_legacy_experience_in_mixed_topic_is_visible_in_overview_detail_and_sear
         (preview,) = store.list_topics(SCOPE, 1, 20, {})["topic_detail_list"]
         detail = store.get(SCOPE, older.id)
     assert {item["id"] for item in preview["experiences"]} == {experience.id, older.id}
-    assert detail["content"] == by_id[older.id]["content"] == "test｜build｜CI｜cache"
+    assert detail["content"] == by_id[older.id]["content"] == "test｜build｜cache"
     assert detail["card"]["apply_conditions"] == "CI"
     assert detail["card"]["failed_attempt"] == "rebuild"
     assert "principle" not in detail["card"]

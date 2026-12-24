@@ -182,7 +182,7 @@ def merge_anchors(
 
 def experience_content(card: ExperienceCard) -> str:
     """Text for both search_tsv and the entry embedding. Keep evidence quotes out."""
-    parts = (card.summary(), card.failed_attempt, card.why, *card.anchors)
+    parts = (card.summary(), card.apply_conditions, card.failed_attempt, card.why, *card.anchors)
     text = "\n".join(value.strip() for value in parts if value and value.strip())
     return cut_at_sentence(text, LIMITS.experience)[0]
 
