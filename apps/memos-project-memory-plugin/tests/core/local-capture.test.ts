@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { profiles } from '../../src/adapters/registry.ts';
 import type { AgentEvent, TraceInput } from '../../src/adapters/types.ts';
 import { stageCapture, recoverCaptures } from '../../src/adapters/_shared/capture-inbox.ts';
-import { configureAgent, PluginService, Store, accountSpaces } from '../helpers/configured-service.ts';
+import { codexProject, configureAgent, PluginService, Store, accountSpaces } from '../helpers/configured-service.ts';
 import { captureUploads } from '../helpers/capture-uploads.ts';
 
 function record(role: string, time?: string, key = 'first'): TraceInput {
@@ -27,7 +27,8 @@ for (const {agentId} of profiles) test(agentId+' local capture contract', async 
         const path = join(home,scenario+'.sqlite');
         let store = new Store(path,undefined,home);
         const identity = {agentType:agentId,nativeSessionId:'native',cwd:home};
-        const bind = () => store.bindProject('project',home,'space','https://fixture.invalid',agentId);
+        const nativeProject = agentId === 'codex-cli' ? codexProject(store, home, [identity.nativeSessionId], 'project') : undefined;
+        const bind = () => store.bindProject('project',home,'space','https://fixture.invalid',agentId, '', false, nativeProject);
         try {
             if (integrityScenarios.includes(scenario)) {
                 bind();

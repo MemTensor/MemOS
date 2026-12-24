@@ -11,14 +11,14 @@ These are the complete product-approved installation targets. Adapter IDs come f
 | 3 | Cursor CLI | `cursor-cli` |
 | 4 | GitHub Copilot CLI | `copilot-cli` |
 | 5 | Grok Build | `grok-build` |
-| 6 | WorkBuddy | `workbuddy` |
+| 6 | WorkBuddy desktop (macOS, 5.13.1 or later) | `workbuddy` |
 | 7 | opencode | `opencode-v1`, distinct from item 20 |
 | 8 | pi | `pi` |
 | 9 | Prime Agent | `prime-agent` |
 | 10 | DeepSeek Harness | `deepseek-harness` |
 | 11 | Doubao Work | `doubao-work` |
 | 12 | Qianwen Office | `qwenwork-cn` |
-| 13 | Kimi Code | `kimi-code` |
+| 13 | Kimi Code (2.8.1 or later) | `kimi-code` |
 | 14 | ZCode | `zcode` |
 | 15 | Qoder | Not in the current registry; adaptation and parameter mapping pending |
 | 16 | Trae | `trae` |

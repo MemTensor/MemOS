@@ -1,13 +1,18 @@
 import type { AdapterProfile } from '../types.ts';
+
+const minimumVersion = '5.13.1';
+export const workBuddyRequirement = `WorkBuddy desktop ${minimumVersion} or newer is required.`;
+
 export const profile: AdapterProfile = {
   "id": "workbuddy",
   "agentId": "workbuddy",
   "name": "WorkBuddy desktop",
   "kind": "hook",
   "command": "workbuddy",
-  "versions": ["5.3.14", "5.11.3"],
+  "versions": [minimumVersion],
+  minimumVersion,
   "configPath": ".workbuddy/settings.json",
   "skillPath": ".workbuddy/skills",
   "retention": "history",
-  "limitations": ["Supports the WorkBuddy macOS desktop app. Native memos uses the host Mods runtime; headless engine sessions require CBC_ENABLE_FUNCTION_HOOKS=true and process capability enabled."]
+  "limitations": [`Supports WorkBuddy desktop ${minimumVersion} or newer on macOS. Native memos uses the host Mods runtime; headless engine sessions require CBC_ENABLE_FUNCTION_HOOKS=true and process capability enabled.`]
 };

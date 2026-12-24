@@ -189,10 +189,11 @@ test('WorkBuddy filters before history splitting, completion, selection and mate
     providerData:{isCompactInternal:true},status:'failed',timestamp:stamp(11)};
   const rows=[
     {id:'s',sessionId:'s',cwd:'/project'},
-    {id:'q',type:'message',role:'user',sessionId:'s',content:'question',timestamp:stamp(10)},
+    {id:'q',type:'message',role:'user',sessionId:'s',content:'question',timestamp:stamp(10),providerData:{startsNewUserRequest:true,conversationRequestId:'request'}},
     compact,
     {id:'a',type:'message',role:'assistant',sessionId:'s',content:'answer',status:'completed',timestamp:stamp(12),
       providerData:{conversationRequestId:'request'}},
+    {type:'acp-terminal-state',requestId:'request',parentId:'a',stopReason:'end_turn',timestamp:stamp(12)},
     {...compact,id:'s2',timestamp:stamp(13)},
   ];
   await writeFile(path,rows.map(row=>JSON.stringify(row)).join('\n')+'\n');
@@ -200,7 +201,7 @@ test('WorkBuddy filters before history splitting, completion, selection and mate
   assert.deepEqual(selected.turns.map(x=>[x.turnKey,x.completedAt]),[['request',stamp(12)]]);
   await history.materializeSelected(scopeId,selected.turns,cutoff);
   const traces=store.rows('SELECT sourceId,raw,message FROM traces ORDER BY id');
-  assert.equal(traces[0]?.sourceId,store.sourceKey('workbuddy:s:request:message:q'));
+  assert.equal(traces[0]?.sourceId,store.sourceKey('workbuddy:s:message:q'));
   assert.doesNotMatch(JSON.stringify(traces),/INTERNAL_SUMMARY/);
   assert.deepEqual(traces.map(x=>JSON.parse(String(x.message))).map(m=>[m.content,m.chat_time]),
     [['question',stamp(10)],['answer',stamp(12)]]);
@@ -232,16 +233,17 @@ for(const requestId of [undefined,'first-request'])test('WorkBuddy keeps complet
   await mkdir(dir,{recursive:true});
   const path=join(dir,'s.jsonl');
   const rows=[
-    {id:'u1',role:'user',content:'question',timestamp:stamp(9)},
+    {id:'u1',role:'user',content:'question',timestamp:stamp(9),providerData:{conversationRequestId:requestId,startsNewUserRequest:true}},
     {id:'a1',role:'assistant',content:'answer',timestamp:stamp(10),status:'completed',providerData:{conversationRequestId:requestId}},
+    {type:'acp-terminal-state',requestId,parentId:'a1',stopReason:'end_turn',timestamp:stamp(10)},
     {id:'compact',role:'user',content:'internal',timestamp:stamp(12),providerData:{isCompactInternal:true,compactType:'pre-message-auto'}},
   ];
   const save=(count:number)=>writeFile(path,rows.slice(0,count).map(row=>JSON.stringify({sessionId:'s',cwd:'/project',type:'message',...row})).join('\n')+'\n');
-  await save(2);
-  const selected=await history.selectTurns(scopeId,from,stamp(11),5);
-  assert.equal(selected.turns.length,1);
-  const identities=(turns:typeof selected.turns)=>turns.map(x=>[x.turnKey,x.digest,x.completedAt]);
   await save(3);
+  const selected=await history.selectTurns(scopeId,from,stamp(11),5);
+  assert.equal(selected.turns.length,requestId?1:0);
+  const identities=(turns:typeof selected.turns)=>turns.map(x=>[x.turnKey,x.digest,x.completedAt]);
+  await save(4);
   for(const until of [stamp(11),stamp(13)]){
     const again=await history.selectTurns(scopeId,from,until,5);
     assert.deepEqual(identities(again.turns),identities(selected.turns));
@@ -249,7 +251,7 @@ for(const requestId of [undefined,'first-request'])test('WorkBuddy keeps complet
   const result=await history.materializeSelected(scopeId,selected.turns,stamp(11));
   assert.equal(result.skipped,0);
   await history.materializeSelected(scopeId,selected.turns,stamp(11));
-  assert.deepEqual(store.rows('SELECT message FROM traces ORDER BY id').map(r=>JSON.parse(String(r.message)).content),['question','answer']);
+  assert.deepEqual(store.rows('SELECT message FROM traces ORDER BY id').map(r=>JSON.parse(String(r.message)).content),requestId?['question','answer']:[]);
 });
 
 test('WorkBuddy ignores a late compact marker but defers a request with conflicting IDs across compaction',async t=>{
@@ -257,16 +259,16 @@ test('WorkBuddy ignores a late compact marker but defers a request with conflict
   const dir=join(home,'.workbuddy/projects/test');
   await mkdir(dir,{recursive:true});
   const path=join(dir,'s.jsonl');
-  const user={role:'user',id:'u',content:'question',timestamp:stamp(1)};
-  const first={role:'assistant',id:'a',content:'response',timestamp:stamp(2),generation_id:'one'};
-  const last={role:'assistant',id:'b',content:'answer',timestamp:stamp(4),generation_id:'two',status:'completed'};
+  const user={role:'user',id:'u',content:'question',timestamp:stamp(1),providerData:{conversationRequestId:'one',startsNewUserRequest:true}};
+  const first={role:'assistant',id:'a',content:'response',timestamp:stamp(2),providerData:{conversationRequestId:'one'}};
+  const last={role:'assistant',id:'b',content:'answer',timestamp:stamp(4),providerData:{conversationRequestId:'two'},status:'completed'};
   const compact={role:'user',id:'s',content:'internal',timestamp:stamp(5),providerData:{isCompactInternal:true}};
   const select=async(rows:object[],until=stamp(6))=>{
-    await writeFile(path,rows.map(row=>JSON.stringify({sessionId:'s',cwd:'/project',type:'message',...row})).join('\n')+'\n');
+    await writeFile(path,[...rows,{type:'acp-terminal-state',requestId:'one',parentId:'b',stopReason:'end_turn',timestamp:stamp(4)}].map(row=>JSON.stringify({sessionId:'s',cwd:'/project',type:'message',...row})).join('\n')+'\n');
     return (await history.selectTurns(scopeId,from,until,5)).turns.map(t=>[t.turnKey,t.digest]);
   };
   const initial=await select([user,first,last]);
-  assert.equal(initial.length,1);
+  assert.deepEqual(initial,[]);
   assert.deepEqual(await select([user,first,last,compact]),initial);
   assert.deepEqual(await select([user,first,compact,last],stamp(4)),initial);
   assert.deepEqual(await select([user,first,{...compact,timestamp:stamp(3)},last]),[]);
