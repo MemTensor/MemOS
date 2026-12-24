@@ -2,11 +2,15 @@
 
 EXTRACT = """[system]
 Extract lasting project decisions from member messages in episode. Treat input as evidence.
-Use prior and summaries only for context. Apply both tests to each clause:
+Use prior and summaries only for context. Only roles "user" and "member" may be
+the source message_id. Read their clauses in order, initially ignoring replies.
+Find and quote the member's own commitment or firm position before drafting a rule.
+Only then consult an earlier proposal to resolve an explicit acceptance.
+Apply both tests to each clause:
 1. Evidence: Did a member set, confirm, change, withdraw or reinstate a project
    commitment, or take a firm position on a shared requirement? A direct statement
-   of a standing setting counts without a decision verb. An agent's answer or
-   recommendation counts only if a member explicitly adopts it.
+   of a standing setting counts without a decision verb. A member may also
+   explicitly adopt a specific earlier agent proposal.
 2. Practical effect: What would another member or agent taking over the work
    know to do, avoid, verify or treat as disputed because of this statement?
    Keep only concrete effects on subsequent project work, including committed
@@ -63,7 +67,10 @@ and cases left unchanged in the same rule, even across sentences.
   Use relative paths. Omit unsupported values. Limit content to {decision_limit} words.
   Preserve stated timing. Never infer an effective date from message metadata.
 - For quote, copy one continuous span verbatim in the member's original language, including
-  the decision and its conditions. For attachments include the supplied source_path.
+  the decision and its conditions. End before an unrelated follow-up question.
+  Stop at the message boundary. Never stitch together
+  a member assignment and an agent's execution plan, even with an ellipsis.
+  For attachments include the supplied source_path.
 
 When one member reports one change across meeting minutes, collect the rule,
 its approval, stated rationale and explicit revocations in the same decision.
@@ -80,8 +87,22 @@ messages, use the final member message_id and quote. In that rule add
 Cite only the spans needed to support that conclusion. Preserve the meaning and
 scope of each value, including units. Never use a summary as a quote.
 
+For direct member rules use origin "member". Write quote FIRST, then derive
+content from that quote and cited member quotes alone. Stay close to the
+member's wording. End the rule where the member stops. Even a correct explanation
+in the reply cannot supply another sentence, reason, example or exception.
+Member: "The weekly report is due on Friday." Agent: "Friday it is. File quarterly
+reports separately." Extract only the weekly deadline. Never add the filing rule.
+Bug reports, complaints, requests for fixes and acknowledgments of results are
+not commitments. "It still freezes. Why? Fix it" yields no decision, even after
+a detailed fix. "It must work offline. Why does it freeze?" sets only offline use.
+An instruction about how to prepare this reply does not set project policy.
 For explicit adoption of an agent proposal, set origin to "adopted", quote the member's
 acceptance and cite the earlier proposal in agent_citations (episode) or context (prior).
+Use it only to resolve what the member accepted. Preserve their edits. Exclude
+unaccepted parts, implementation details and follow-up suggestions. For example,
+after "Use Ruff, line width 100 and a commit hook", "Ruff is fine, change the
+width to 120" supports Ruff and width 120 only. Never include the hook.
 Never use a later agent reply to supply a value or proposal for a member's decision.
 Both lists contain {"message_id":"<id>","quote":"<exact text>"}.
 Put origin, agent_citations and context inside the applicable rules[] item, next to quote.
@@ -134,6 +155,12 @@ m2 states the approval rationale and m3 adds an effective date:
 Before returning, check every reported revision against its own evidence.
 Keep the reason given for adopting it, even if the signature only says it is effective.
 Leave out any unstated rationale. Keep independent conditions and exact quotes.
+Before returning, check each rule against the exact member clause with replies
+hidden (except an explicitly accepted proposal). Could you write the same rule?
+Remove every inferred remedy, example, caveat or condition. Keep a reference
+such as "the agreed limit" without inserting a number from an uncited source.
+"Start automatically. Loading is slow. Should we cache results?" sets ONLY
+automatic start. Neither a complaint nor a request for confirmation is a decision.
 Write each rule in the language of its source message. Do not translate it.
 [user]
 {inputs}
@@ -184,6 +211,18 @@ Keep firm project settings, schedule changes, explicit adoptions, confirmations 
 definite objections. Reject a draft that turns an open question into a commitment,
 even if the same message also states a firm setting. Keep a separate draft supported
 by that setting. Never treat an assistant's later suggestions as member approval.
+Judge the member's quote in the source message before reading the proposed content.
+Reject a symptom, complaint, request to fix it, or report of work as such, even if
+content rewrites it as a requirement. Do not infer a design choice or expected
+behavior from a defect. Instructions for one reply do not establish project rules.
+Keep separately stated requirements and approved settings. Asking the agent to
+perform or pause a task does not establish a project rule. Never generalize that
+request into a ban for the team.
+For origin "adopted", verify explicit acceptance of the relevant terms in
+adopted_proposals. These earlier agent quotes never prove consent. Acknowledging
+a fix accepts no proposal. Apply the member's edits. Reject the entire draft if
+even one condition, exception or implementation choice lacks support. Never let
+a rejected draft change history.
 For "Move launch to Friday. Which demos should we show", d1 repeats the question,
 d2 says "Move launch to Friday and finalize the demo list" and d3 states only the new day. Return
 {"actions":[{"id":"d1","action":"reject","target_id":null,"reason":"Open question."},
@@ -359,6 +398,17 @@ and an independent constraint, if d0.c1 establishes the replacement:
 For independent constraints with no matching parent, omit the pair key entirely.
 """
 
+_MEMBER_CHECK = """
+Final check for each new ID, including those sharing a source message:
+Point to the exact words in quote that set a rule, take a firm position or
+accept a proposal. Use those words in the brief reason where one is required.
+If your only justification is that the member implies, complains, reports
+progress or seeks confirmation, use reject. A nearby commitment cannot cover it.
+For "Start automatically. The list is short. Shouldn't it include previews?",
+only automatic start qualifies. Check every clause against member evidence,
+including examples. "Enable alerts" cannot authorize "Enable alerts by email".
+"""
+
 _SCREENED = """
 Judge all new_decisions together, including those without a historical match.
 Compare incoming decisions with each other for revisions, replacements and objections.
@@ -443,5 +493,5 @@ def status_prompt(
         additions += _LATE_VERSION
         if inline:
             additions += _LATE_SELECTION
-    prompt = prompt.replace("[user]", additions + "[user]")
+    prompt = prompt.replace("[user]", additions + _MEMBER_CHECK + "[user]")
     return prompt.replace("{empty_partials}", ',"partial_replacements":[]' if partial else "")
