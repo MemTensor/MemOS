@@ -76,6 +76,16 @@ def test_counted_failures_record_only_the_committed_transition(
     assert events[-1]["detail"]["next_stage"] == "retry_wait"
     assert events[-1]["detail"]["token"] == job.lease_token
     assert "private diagnostic" not in str(events)
+    if where == "work":
+        with add_store.transaction() as cur:
+            cur.execute(
+                "UPDATE add_jobs SET organize_result=jsonb_set(organize_result, '{retry_clock,until}', '0')"
+            )
+        assert drain(project_db, [worker.step]) == 0
+        events = _events(add_store)
+        assert sum(e["event"] == "finished" for e in events) == 1
+        assert events[-1]["detail"]["reason"] == "ADD_STAGE_TIMEOUT"
+        return
     assert drain(project_db, [worker.step]) == 1
     events = _events(add_store)
     assert sum(e["event"] == "finished" for e in events) == 1

@@ -722,7 +722,8 @@ def test_scheduler_status_recovers_only_published_bindings_of_failed_formation(h
                         "formation_plan": plan,
                         "formation_run": {
                             "failures": 3,
-                            "reason": "MODEL_CALL_FAILED",
+                            "terminal": True,
+                            "reason": "ADD_STAGE_TIMEOUT",
                             "records": {"private": True},
                         },
                     }
@@ -736,4 +737,4 @@ def test_scheduler_status_recovers_only_published_bindings_of_failed_formation(h
     assert result["status"] == "failed"
     project = result["memory_views"]["project"]
     assert project["memory_ids"] == [public]
-    assert project["error"] == {"reason": "MODEL_CALL_FAILED"}
+    assert project["error"] == {"reason": "ADD_STAGE_TIMEOUT"}

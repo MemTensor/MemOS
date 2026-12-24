@@ -265,11 +265,7 @@ WHERE j.episode_id = %s AND (%s::text IS NULL OR EXISTS (
 # available for operator flush, but cannot occupy a slot in another automatic batch.
 _AUTO_FORMATION = """NOT (COALESCE(j.organize_result, '{}'::jsonb) ? 'formation_plan')
     AND j.organize_result->'staged'->>'status' IS DISTINCT FROM 'moved'
-    AND COALESCE((j.organize_result->'formation_planning'->>'failures')::int, 0)
-        + CASE WHEN j.organize_result->'formation_planning'->>'token' IS NOT NULL
-               AND (j.organize_result->'formation_planning'->>'until')::float8
-                   <= extract(epoch FROM statement_timestamp())
-               THEN 1 ELSE 0 END < 3"""
+    AND COALESCE((j.organize_result->'formation_planning'->>'terminal')::bool,false) IS FALSE"""
 
 
 def read_space(lock: bool) -> str:
@@ -336,7 +332,8 @@ READ_STAGED = _STAGED_ROWS + "ORDER BY e.last_chat_time DESC, e.id LIMIT %s"
 
 # Interleave first attempts and retries, borrowing unused slots from either queue.
 # A flush is not an attempt and must not reset the wait of an older retry.
-_RETRY = "COALESCE((j.organize_result->'staged'->>'attempts')::int, 0) > 0"
+_RETRY = """(COALESCE((j.organize_result->'staged'->>'attempts')::int, 0) > 0
+    OR COALESCE(j.organize_result->'retry_clock'->>'running'='prepare',false))"""
 READ_FORMATION_BATCH = (
     _STAGED_ROWS
     + f"""
@@ -1035,6 +1032,10 @@ ADVANCE_FORMATION = """UPDATE spaces SET formation_version = formation_version +
 WHERE id = %s"""
 
 
+FORMATION_CLOCKS = """SELECT episode_id, organize_result->'retry_clock' AS clock FROM add_jobs
+WHERE space_id=%s AND episode_id=ANY(%s::text[]) AND stage=5 ORDER BY episode_id FOR UPDATE"""
+
+
 FORMATION_HELD = """SELECT 1 FROM add_jobs WHERE episode_id=%s AND space_id=%s
 AND organize_result->'formation_plan'->'attachment'->>'key'=%s
 AND organize_result->'formation_run'->>'token'=%s
@@ -1064,9 +1065,12 @@ SET organize_result = (organize_result - 'retry') || %s::jsonb
 WHERE episode_id = %s"""
 
 
-RETRY_ENTRIES = """UPDATE add_jobs
+_ADD_DEADLINE = "to_timestamp((organize_result #>> '{retry_clock,until}')::float8)"
+
+
+RETRY_ENTRIES = f"""UPDATE add_jobs
 SET stage = %s, attempt = 0, error = NULL, lease_token = NULL,
-    lease_until = NULL, next_retry_time = NULL,
+    lease_until = NULL, next_retry_time = least(clock_timestamp() + %s, {_ADD_DEADLINE}),
     organize_result = (organize_result - 'retry' - 'entries_failed')
         || %s::jsonb
 WHERE episode_id = %s AND stage = %s"""
@@ -2207,7 +2211,7 @@ WHERE j.space_id=%s AND e.space_id=j.space_id AND e.conversation_key=j.conversat
 REPLAY_ADD_JOB = """
 UPDATE add_jobs SET stage=failed_stage, failed_stage=NULL, attempt=0, error=NULL,
     next_retry_time=NULL, update_time=clock_timestamp(),
-    organize_result=organize_result - 's2_expirations' - 's4_expirations'
+    organize_result=organize_result - 's2_expirations' - 's4_expirations' - 'retry_clock'
 WHERE space_id=%s AND episode_id=%s AND stage=6 AND failed_stage BETWEEN 1 AND 4
   AND lease_token IS NULL AND lease_until IS NULL AND topic_ids='{}'
   AND NOT (coalesce(organize_result,'{}') ?| array['receipt','lanes'])
@@ -2316,8 +2320,15 @@ SAVE_EXTRACT_CHECKPOINT = """UPDATE add_jobs SET drafts=%s,
     WHERE episode_id=%s AND stage=2 AND lease_token=%s AND lease_until>clock_timestamp()"""
 
 
+def set_claim_clock(schema: str) -> str:
+    return f"""UPDATE {schema}.add_jobs SET
+        organize_result=coalesce(organize_result,'{{}}'::jsonb) || %s::jsonb,
+        lease_until=least(lease_until,to_timestamp(%s))
+        WHERE episode_id=%s AND lease_token=%s RETURNING lease_until"""
+
+
 def renew_job(schema: str) -> str:
-    return f"""UPDATE {schema}.add_jobs SET lease_until=clock_timestamp()+%s
+    return f"""UPDATE {schema}.add_jobs SET lease_until=least(clock_timestamp()+%s,{_ADD_DEADLINE})
         WHERE episode_id=%s AND stage=%s AND lease_token=%s AND lease_until>clock_timestamp()"""
 
 
@@ -2328,16 +2339,14 @@ def job_event(schema: str) -> str:
 
 
 def expire_job(schema: str, stage: AddStage) -> str:
-    extracting = stage == AddStage.EXTRACT
-    reason = "LEASE_EXPIRED" if extracting else "PREPARE_FAILED"
-    message = "项目记忆抽取租约连续过期" if extracting else "项目记忆整理失败"
     return f"""UPDATE {schema}.add_jobs
         SET stage=6, failed_stage={int(stage)}, lease_token=NULL, lease_until=NULL, next_retry_time=NULL,
-            error=jsonb_build_object('code',50001,'reason','{reason}','message','{message}',
+            error=jsonb_build_object('code',50001,'reason','ADD_STAGE_TIMEOUT','message','项目记忆处理超过两小时',
+               'retry_exhausted',true,'attempt',attempt,
                'origin',jsonb_build_object('stage','{stage.name.lower()}','episode_id',episode_id)),
             stage_events=(stage_events - -1) || jsonb_build_object('event','finished',
                'stage','failed','at',clock_timestamp(),'attempt',attempt,
-               'detail',jsonb_build_object('outcome','failed','reason','LEASE_EXPIRED'))
+               'detail',jsonb_build_object('outcome','failed','reason','ADD_STAGE_TIMEOUT'))
         WHERE episode_id=%s AND stage={int(stage)} AND lease_token=%s"""
 
 
@@ -2372,14 +2381,10 @@ def fail_job(schema: str) -> str:
 def retry_job(schema: str) -> str:
     return f"""UPDATE {schema}.add_jobs
     SET attempt = CASE WHEN %s THEN attempt + 1 ELSE attempt END,
-        stage = CASE WHEN %s AND attempt + 1 >= %s
-                     THEN {int(AddStage.FAILED)} ELSE stage END,
-        failed_stage = CASE WHEN %s AND attempt + 1 >= %s THEN stage
-                            ELSE failed_stage END,
         error = %s, drafts = %s, organize_result = CASE WHEN stage=4 AND
             (organize_result ? 's4_checkpoint' OR organize_result ? 's4_hot') THEN organize_result ELSE %s::jsonb END,
         lease_token = NULL, lease_until = NULL,
-        next_retry_time = now() + %s, update_time = now()
+        next_retry_time = least(now() + %s, {_ADD_DEADLINE}), update_time = now()
     {_HELD_JOB} RETURNING stage, next_retry_time"""
 
 
@@ -2468,7 +2473,7 @@ HOT_WAITERS = """SELECT episode_id, organize_result->'s4_hot' AS hot,
     END AS token
 FROM add_jobs WHERE space_id=%s AND organize_result ? 's4_hot'
 AND (stage=4 OR (stage=5 AND organize_result ? 'formation_plan'
-    AND coalesce((organize_result->'formation_run'->>'failures')::int,0)<3))
+    AND NOT coalesce((organize_result->'formation_run'->>'terminal')::bool,false)))
 ORDER BY accept_time,episode_id"""
 
 HOT_HOLD = """UPDATE add_jobs SET organize_result=organize_result || %s::jsonb

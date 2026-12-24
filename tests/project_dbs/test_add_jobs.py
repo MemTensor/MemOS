@@ -367,16 +367,50 @@ def test_a_retry_without_counting_keeps_the_attempt(pg_db, space):
     assert error == {"reason": "PENDING"}
 
 
-def test_the_third_retry_fails_the_job(pg_db, space):
+def test_retry_limit_warns_and_preserves_the_original_deadline(pg_db, space, caplog):
     episode = add_job(pg_db, space, AddStage.EXTRACT)
-    for attempt in (1, 2, 3):
+    for attempt in range(1, 12):
         job = claim(pg_db, AddStage.EXTRACT)
-        pg_db.retry_job(job, timedelta(minutes=1), {"reason": "MODEL_UNAVAILABLE"})
-        stage, _, count, token, leased, error, _, _, _, _, failed = job_row(pg_db, episode)
-        assert (stage, count, token, leased) == (6 if attempt == 3 else 2, attempt, None, False)
-        assert failed == (2 if attempt == 3 else None)
+        pg_db.retry_job(job, timedelta(hours=8), {"reason": "MODEL_UNAVAILABLE"})
+        stage, _, count, token, leased, _, _, data, _, _, failed = job_row(pg_db, episode)
+        if attempt == 1:
+            deadline = data["retry_clock"]["until"]
+        assert (stage, count, token, leased, failed) == (2, attempt, None, False, None)
+        assert data["retry_clock"]["until"] == deadline
+        assert pg_db.get_task_jobs("t")[0].next_retry_time.timestamp() == pytest.approx(
+            deadline, abs=0.001
+        )
         make_claimable(pg_db, episode)
-    assert claim(pg_db, AddStage.EXTRACT) is None
+    assert "event=retry_threshold" in caplog.text
+    pg_db.advance_job(None, claim(pg_db, AddStage.EXTRACT), AddStage.ORGANIZE_TOPICS)
+    assert claim(pg_db, AddStage.ORGANIZE_TOPICS).organize_result.retry_clock["until"] == deadline
+
+
+def test_late_first_s4_claim_expires_without_dispatch(pg_db, space):
+    eid = add_job(pg_db, space, AddStage.ORGANIZE_ENTRIES)
+    with pg_db._tx() as cur:
+        cur.execute(
+            "UPDATE project_memory.add_jobs SET update_time=now()-interval '2 hours' WHERE episode_id=%s",
+            (eid,),
+        )
+    assert claim(pg_db, AddStage.ORGANIZE_ENTRIES) is None
+    row = job_row(pg_db, eid)
+    assert (row[0], row[10], row[5]["reason"]) == (6, 4, "ADD_STAGE_TIMEOUT")
+
+
+def test_s4_has_independent_budget_even_after_slow_s3(pg_db, space):
+    eid = add_job(pg_db, space, AddStage.ORGANIZE_TOPICS)
+    with pg_db._tx() as cur:
+        cur.execute(
+            "UPDATE project_memory.add_jobs SET update_time=now()-interval '110 minutes' WHERE episode_id=%s",
+            (eid,),
+        )
+    previous = claim(pg_db, AddStage.ORGANIZE_TOPICS)
+    pg_db.advance_job(None, previous, AddStage.ORGANIZE_ENTRIES)
+    current = claim(pg_db, AddStage.ORGANIZE_ENTRIES)
+    clock = current.organize_result.retry_clock
+    assert clock["until"] - current.update_time.timestamp() == pytest.approx(7200, abs=1)
+    assert clock["prepare"] == pytest.approx(6600, abs=1)
 
 
 def test_close_due_episodes_moves_only_due_ones_to_segmenting(pg_db, space):
@@ -580,12 +614,20 @@ def test_s4_lease_renewal_is_fenced_and_expiration_is_bounded(pg_db, space):
         with pytest.raises(LeaseLostError):
             pg_db.renew_entry_job(old, LEASE)
         assert job_row(pg_db, eid)[7]["s4_expirations"] == count
-    assert job is None
+    assert job is not None
+    with pg_db._tx() as cur:
+        cur.execute(
+            """UPDATE project_memory.add_jobs SET lease_until=now()-interval '1s',
+               organize_result=jsonb_set(organize_result,'{retry_clock,until}','0')
+               WHERE episode_id=%s""",
+            (eid,),
+        )
+    assert claim(pg_db, stage) is None
     row = job_row(pg_db, eid)
     assert (
         row[0] == 6
         and row[10] == 4
-        and row[5]["reason"] == "PREPARE_FAILED"
+        and row[5]["reason"] == "ADD_STAGE_TIMEOUT"
         and row[5]["code"] == 50001
     )
     second = add_job(pg_db, space, stage, previous=eid)
@@ -612,7 +654,7 @@ def test_s4_retry_budget_survives_conflict_then_provider_failure(pg_db, space):
         )
     job = claim(pg_db, stage)
     pg_db.retry_job(job, timedelta(), {"reason": "MODEL_CALL_FAILED"}, entry_run={})
-    assert job_row(pg_db, eid)[0] == 6
+    assert job_row(pg_db, eid)[0] == 4
 
 
 def test_s4_cannot_commit_after_waiting_past_the_lease(pg_db, space):

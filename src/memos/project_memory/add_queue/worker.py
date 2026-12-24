@@ -11,14 +11,19 @@ from typing import TYPE_CHECKING
 
 from memos.context.context import ContextThreadPoolExecutor, model_log_context
 from memos.log import get_logger
-from memos.project_dbs.exceptions import LeaseLostError, ProjectDBError
+from memos.project_dbs.exceptions import (
+    LeaseLostError,
+    ProjectDBError,
+    QueryAbortedError,
+    UpdateConflictError,
+    VersionConflictError,
+)
 from memos.project_dbs.item import AddStage
 from memos.project_memory.add_commit import StaleSnapshot
 from memos.project_memory.add_store import stage_name
 from memos.project_memory.config import s4_settings
-from memos.project_memory.entry_budget import guarded
+from memos.project_memory.entry_budget import guarded, retry_delay
 from memos.project_memory.entry_hot import queues
-from memos.project_memory.entry_quota import exhausted
 from memos.project_memory.judge import ModelError
 from memos.utils import timed_stage
 
@@ -37,8 +42,27 @@ logger = get_logger(__name__)
 
 # Model and embedding services: back off by attempts; S4 conflicts: a few random seconds so
 # Episodes that conflicted together do not read and conflict together again.
-MODEL_RETRY_SECONDS = s4_settings().model_retry_seconds
 CONFLICT_RETRY_SECONDS = (s4_settings().wait_min_seconds, s4_settings().wait_max_seconds)
+
+
+def _transient(error: Exception) -> bool:
+    if (
+        isinstance(
+            error,
+            ConnectionError
+            | TimeoutError
+            | QueryAbortedError
+            | VersionConflictError
+            | UpdateConflictError,
+        )
+        or type(error) is ProjectDBError
+    ):
+        return True
+    try:
+        from psycopg2 import InterfaceError, OperationalError
+    except ImportError:
+        return False
+    return isinstance(error, InterfaceError | OperationalError)
 
 
 class Worker:
@@ -125,6 +149,10 @@ class Worker:
         """Run one claimed job: run, then advance and save in one transaction."""
         try:
             with model_log_context(scene=stage_name(job.stage), episode_id=job.episode_id):
+                clock = getattr(getattr(job, "organize_result", None), "retry_clock", {})
+                seconds = (
+                    clock["until"] - job.update_time.timestamp() if clock.get("running") else None
+                )
                 if job.stage == AddStage.ORGANIZE_ENTRIES:
                     # Give the preparation its own copy: a late callback must not mutate
                     # the owner's retry payload after the deadline.
@@ -133,6 +161,7 @@ class Worker:
                         lambda: self.step.run(pending),
                         lambda: self.db.renew_entry_job(job, self.lease),
                         min(120.0, self.lease.total_seconds() / 5),
+                        seconds=seconds,
                     )
                     job.organize_result, job.topic_ids = pending.organize_result, pending.topic_ids
                     job.drafts = pending.drafts
@@ -143,6 +172,7 @@ class Worker:
                         lambda: self.step.run(job),
                         lambda: self.db.renew_extract_job(job, self.lease),
                         min(120.0, self.lease.total_seconds() / 5),
+                        seconds=seconds,
                     )
                 else:
                     result = self.step.run(job)
@@ -176,14 +206,14 @@ class Worker:
             delay = timedelta(seconds=random.uniform(*CONFLICT_RETRY_SECONDS))
             self._retry(job, delay, job.stage != AddStage.ORGANIZE_TOPICS, e)
         except ModelError as e:
-            delay = timedelta(seconds=MODEL_RETRY_SECONDS * 2 ** max(0, job.attempt))
+            delay = retry_delay(job.attempt)
             self._retry(job, delay, True, e)
         except Exception as e:
             # Only the type in the log: messages may carry user content. add_jobs.error keeps it.
             logger.warning("Project Add job %s failed in stage %s (%s)", job.episode_id,
                            int(job.stage), type(e).__name__)  # fmt: skip
-            if job.stage == AddStage.ORGANIZE_ENTRIES:
-                self._retry(job, timedelta(seconds=MODEL_RETRY_SECONDS), True, e)
+            if job.stage == AddStage.ORGANIZE_ENTRIES or _transient(e):
+                self._retry(job, retry_delay(job.attempt), True, e)
             else:
                 self._fail(job, e)
         else:
@@ -235,19 +265,17 @@ class Worker:
                 run = {**run, "reason": "VERSION_CONFLICT"}
                 run.pop("error", None)
                 detail = None
-            if job.stage == AddStage.ORGANIZE_ENTRIES and count_attempt:
-                # Abort-only snapshot checks roll back their whole transaction.
-                # Do not also spend the old three-attempt database budget.
-                retry = (
-                    (job.organize_result.model_dump().get("retry") or {})
-                    if job.organize_result
-                    else {}
+            if (
+                job.stage == AddStage.ORGANIZE_ENTRIES
+                and count_attempt
+                and job.attempt == s4_settings().max_retries
+            ):
+                logger.warning(
+                    "Project Add event=s4_retry_limit episode_id=%s round=%d reason=%s",
+                    job.episode_id,
+                    job.attempt + 1,
+                    reason,
                 )
-                used = min(retry.get("draft_counts", {}).values(), default=0) + job.attempt
-                last = used >= s4_settings().max_retries
-                run = {**run, "s4_attempt_limit": job.attempt + (1 if last else 2)}
-                if last:
-                    detail = exhausted(job, reason, used)
             self.db.retry_job(job, delay, detail, count_attempt=count_attempt, entry_run=run)
         except LeaseLostError:
             timed_stage.emit_now(
@@ -268,13 +296,7 @@ class Worker:
                 event="job_deferred" if not count_attempt else "job_retry",
                 episode_id=job.episode_id,
                 attempt=job.attempt,
-                **(
-                    {"reason": detail["reason"]}
-                    if detail and detail.get("retry_exhausted")
-                    else {"error_type": type(error).__name__}
-                    if detail
-                    else {}
-                ),
+                **({"error_type": type(error).__name__} if detail else {}),
             )
 
     def _fail(self, job: AddJob, error: Exception) -> None:

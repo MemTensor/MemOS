@@ -12,6 +12,7 @@ through the stages (0 open, 1 segment, 2 extract, 3 topics, 4 entries, 5 done) i
 organize_result keys kept across stage hand-offs (PERSISTENT_KEYS); every other key is the
 transient hand-off of the current stage (e.g. the Formation plan of a quiet Space):
 
+- retry_clock   elapsed prepare/entry time, with a DB deadline only while eligible for work;
 - task_ranges   {task_id: [seq_start, seq_end]}: the messages each Add request (Task) put in
                 this Episode; per-Task ownership for status, metrics, witnesses and replays;
 - task_owners   {task_id: {"user_id", "accepted_at"}}: the caller and acceptance time of each;
@@ -61,6 +62,7 @@ if TYPE_CHECKING:
 
 
 PERSISTENT_KEYS = (
+    "retry_clock",
     "task_ranges",
     "task_owners",
     "close",
@@ -140,6 +142,7 @@ def episode_view(row: dict[str, Any]) -> dict[str, Any]:
         "last_turn_at": row["last_chat_time"],
         "next_retry_at": row["next_retry_time"],
         "updated_at": row["update_time"],
+        "retry_clock": kept.get("retry_clock") or {},
         "task_ranges": kept.get("task_ranges") or {},
         "task_owners": kept.get("task_owners") or {},
         "close_reason": close.get("reason"),

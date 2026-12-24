@@ -206,7 +206,7 @@ def test_original_task_tracks_published_topic_through_overview_exhaustion(
             project = result["memory_views"]["project"]
             assert project["memory_ids"] == ids
             if state == "failed":
-                assert project["error"] == {"reason": "MODEL_CALL_FAILED"}
+                assert project["error"] == {"reason": "ADD_STAGE_TIMEOUT"}
             else:
                 assert not project.get("error")
 
@@ -226,13 +226,19 @@ def test_original_task_tracks_published_topic_through_overview_exhaustion(
         )
     assert not add_store.load_episode(eid)["receipt_topic_ids"]
     check("running", [tid])
-    for expected in ("running", "failed"):
+    for expected in ("running", "running"):
         assert runtime.form_space(space)["reason"] == "MODEL_CALL_FAILED"
         check(expected, [tid])
         partial = add_store.load_episode(eid)
         assert partial["receipt_topic_ids"] == [tid]
         assert "formation_entry_receipt" not in partial["organize_result"]
     assert add_store.load_episode(eid)["stage"] == 5
+    with add_store.transaction() as cur:
+        cur.execute(
+            "UPDATE add_jobs SET organize_result=jsonb_set(organize_result,'{retry_clock,until}','0')"
+        )
+    assert runtime.form_space(space)["reason"] == "ADD_STAGE_TIMEOUT"
+    check("failed", [tid])
     runtime.hub.write.side_effect = write
     assert runtime.form_space(space, force=True)["ran"]
     check("completed", [tid])

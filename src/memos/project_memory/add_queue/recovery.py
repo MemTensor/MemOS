@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 _RETRYABLE = {
+    "ADD_STAGE_TIMEOUT",
     "MODEL_CALL_FAILED",
     "STORE_UNAVAILABLE",
     "VERSION_CONFLICT",

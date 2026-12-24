@@ -178,8 +178,9 @@ def test_entry_write_keeps_the_job_in_s4_with_the_failed_drafts(monkeypatch, rea
     sql, params = cur.execute.call_args.args
     assert "stage = %s" in sql and "organize_result - 'retry'" in sql
     assert params[0] == int(AddStage.ORGANIZE_ENTRIES)
-    assert params[2:] == ("episode", int(AddStage.DONE))
-    payload = params[1]
+    assert params[3:] == ("episode", int(AddStage.DONE))
+    assert params[1].total_seconds() == 0
+    payload = params[2]
     # json_value binds the payload as JSONB (psycopg2 Json wraps the plain value).
     data = payload.adapted
     assert data["retry"]["round"] == 1
@@ -192,7 +193,7 @@ def test_entry_write_keeps_the_job_in_s4_with_the_failed_drafts(monkeypatch, rea
     ]
 
 
-def test_entry_write_fails_explicitly_after_the_last_round(monkeypatch):
+def test_entry_write_continues_after_the_warning_threshold(monkeypatch, caplog):
     changeset = {"draft_entries": {"d1": {"kind": "decision", "entries": ["decision_a"]}}}
     monkeypatch.setattr(
         entries_module,
@@ -212,9 +213,8 @@ def test_entry_write_fails_explicitly_after_the_last_round(monkeypatch):
 
     _step(EntryStep).write(cur, None, job, result)
 
-    assert result.error["reason"] == "VERSION_CONFLICT_RETRY_EXHAUSTED"
-    assert result.error["code"] is None and result.error["retry_exhausted"]
-    assert result.error["attempt"] == MAX_ENTRY_RETRIES + 1
+    assert result.target == AddStage.ORGANIZE_ENTRIES and result.error is None
+    assert "event=s4_retry_limit" in caplog.text
     assert "ENTRY_DROPPED" not in str(cur.execute.call_args)
 
 
@@ -435,7 +435,7 @@ def test_repair_missing_source_is_not_silently_completed():
     assert result.error["reason"] == "PREPARE_FAILED"
 
 
-def test_exhausted_draft_cannot_consume_another_drafts_guarantee(monkeypatch):
+def test_over_quota_and_fresh_drafts_both_run(monkeypatch):
     from memos.project_memory.config import S4Settings
     from memos.project_memory.entry_quota import RetryQuota
 
@@ -458,14 +458,14 @@ def test_exhausted_draft_cannot_consume_another_drafts_guarantee(monkeypatch):
     step.store.load_episode.return_value = prior
 
     def prepare(ctx, plan, finish, job):
-        assert [d["draft_id"] for d in drafts if not d.get("committed")] == ["fresh"]
-        return {"draft_entries": {"fresh": {"kind": "experience", "entries": ["fresh"]}}}
+        assert [d["draft_id"] for d in drafts if not d.get("committed")] == ["old", "fresh"]
+        return {
+            "draft_entries": {k: {"kind": "experience", "entries": [k]} for k in ("old", "fresh")}
+        }
 
     monkeypatch.setattr(entries_module, "prepare_entries", prepare)
     result = step.work(job)
     assert not result.error
     changes = result.data["changeset"]
-    assert changes["deferred_failures"] == [
-        dict(prior["entries_failed"][0], deferred=True, deferred_drafts=["old"])
-    ]
+    assert not changes.get("deferred_failures")
     assert changes["draft_entries"]["old"]["entries"] == ["old"]

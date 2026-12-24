@@ -85,7 +85,7 @@ def task_result(cursor: Any, jobs: list[AddJob]) -> tuple[str, list[str], dict |
             pending[job.space_id][job.episode_id] = data
         elif staged.get("status") == "active" and job.drafts:
             planning = data.get("formation_planning") or {}
-            if planning.get("failures", 0) >= 3:
+            if planning.get("terminal"):
                 states.add("failed")
                 error = error or {"reason": planning.get("reason") or "FORMATION_FAILED"}
             elif planning or staged.get("awaiting_formation"):
@@ -94,7 +94,7 @@ def task_result(cursor: Any, jobs: list[AddJob]) -> tuple[str, list[str], dict |
     for space, members in pending.items():
         for published, run in _formation_members(cursor, space, members):
             topics.update(published)
-            if run and run.get("failures", 0) >= 3:
+            if run and run.get("terminal"):
                 states.add("failed")
                 error = error or {"reason": run.get("reason") or "FORMATION_FAILED"}
             else:

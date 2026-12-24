@@ -392,13 +392,37 @@ def test_deferred_work_has_no_exception_or_failure_event(worker, job, caplog):
     worker.step.save.assert_not_called()
 
 
-def test_terminal_s4_conflict_only_names_the_prd_reason(worker, job, events):
+def test_repeated_s4_conflicts_keep_retrying(worker, job, events, caplog):
     from memos.project_memory.add_merge import StaleSnapshot
     from memos.project_memory.config import s4_settings
 
     job.stage = AddStage.ORGANIZE_ENTRIES
     job.attempt = s4_settings().max_retries
     worker._retry(job, timedelta(seconds=1), True, StaleSnapshot("moved"))
-    assert worker.db.retry_job.call_args.args[2]["reason"] == "VERSION_CONFLICT_RETRY_EXHAUSTED"
+    assert worker.db.retry_job.call_args.args[2] is None
+    assert "event=s4_retry_limit" in caplog.text
     assert "StaleSnapshot" not in str(events)
-    assert events[-1]["reason"] == "VERSION_CONFLICT_RETRY_EXHAUSTED"
+    assert events[-1]["event"] == "job_retry"
+
+
+@pytest.mark.parametrize("error", [ConnectionError(), ModelError(), TimeoutError()])
+def test_recoverable_errors_and_large_attempts_back_off_without_overflow(worker, job, error):
+    job.attempt = 4096
+    worker.step.run.side_effect = error
+    worker.run_job(job)
+    worker.db.fail_job.assert_not_called()
+    assert timedelta(0) < worker.db.retry_job.call_args.args[1] <= timedelta(minutes=1)
+
+
+def test_extract_provider_uses_remaining_stage_budget(worker, job):
+    from memos.project_memory.entry_budget import remaining
+
+    job.organize_result = JsonPart.model_validate(
+        {"retry_clock": {"running": "prepare", "until": NOW.timestamp() + 5}}
+    )
+    seen = []
+    worker.step.run.side_effect = lambda *_: seen.append(remaining()) or AddResult(
+        target=AddStage.DONE
+    )
+    worker.run_job(job)
+    assert 0 < seen[0] <= 5

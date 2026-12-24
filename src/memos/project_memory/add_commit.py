@@ -23,7 +23,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from memos.exceptions import MemOSError
-from memos.project_dbs import sql
+from memos.project_dbs import add_deadline, sql
 from memos.project_dbs.exceptions import (
     EntryNotFoundError,
     SpaceClearedError,
@@ -780,10 +780,26 @@ def _write_staged_updates(
         # the receipt; only then does its Topic become part of the Episode.
         end = AddOutcome.STAGED if update["status"] in ("active", "moved") else AddOutcome.SKIPPED
         _set_staged(cursor, update["episode_id"], staged, end, None, now)
+        # Assignment makes detached S4 eligible immediately. Unassigned members
+        # return to staging and consume neither time budget until the next scan.
+        clock = add_deadline.suspend(episode.get("retry_clock") or {}, now.timestamp())
+        if target and attachment:
+            clock = add_deadline.resume(clock, "entries", now.timestamp())
+        cursor.execute(
+            sql.MERGE_ORGANIZE_RESULT, (json_value({"retry_clock": clock}), episode["id"])
+        )
 
 
 def _finalize_episode(
-    cursor: Any, changes: dict, episode: dict, key: str, ids: dict[str, str], created: list, now
+    cursor: Any,
+    changes: dict,
+    episode: dict,
+    key: str,
+    ids: dict[str, str],
+    created: list,
+    now,
+    *,
+    partial: bool = False,
 ) -> dict:
     linked = [ids[topic] for topic in changes["linked_topic_ids"]]
     receipt = {
@@ -822,6 +838,10 @@ def _finalize_episode(
     ):
         receipt["outcome"] = "skipped"
     elif stage and not linked:
+        if not partial:
+            persist["retry_clock"] = add_deadline.suspend(
+                episode.get("retry_clock") or {}, now.timestamp()
+            )
         persist["staged"] = {
             "status": update.get("status", "active"),
             "reason": stage["reason"],
@@ -972,7 +992,9 @@ def commit_changeset(cursor: Any, episode_id: str, changeset: dict, *, key: str)
             for did in changeset["merged_draft_ids"]
             if failed_ids.isdisjoint(changeset["draft_entries"][did]["entries"])
         ]
-    receipt = _finalize_episode(cursor, changeset, current, key, ids, created, now)
+    receipt = _finalize_episode(
+        cursor, changeset, current, key, ids, created, now, partial=bool(failures)
+    )
     if failures:
         # The failed entries remain in Stage 4, with the rest already committed.
         receipt["entries_failed"] = failures

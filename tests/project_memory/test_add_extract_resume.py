@@ -154,11 +154,16 @@ def test_s2_consecutive_lease_expirations_are_bounded(add_store, project_db, spa
     for _ in range(3):
         assert project_db.claim_job(STAGE, LEASE)
         _expire(add_store)
+    assert project_db.claim_job(STAGE, LEASE).organize_result.s2_expirations == 3
+    _expire(add_store)
+    with add_store.transaction() as cur:
+        cur.execute(
+            "UPDATE add_jobs SET organize_result=jsonb_set(organize_result,'{retry_clock,until}','0')"
+        )
     assert project_db.claim_job(STAGE, LEASE) is None
     (job,) = project_db.get_task_jobs("task")
     assert job.stage == AddStage.FAILED and job.failed_stage == STAGE
-    assert job.error.reason == "LEASE_EXPIRED" and job.attempt == 0
-    assert job.organize_result.s2_expirations == 3
+    assert job.error.reason == "ADD_STAGE_TIMEOUT" and job.attempt == 0
     from memos.project_memory.add_queue.recovery import AddRecovery
 
     recovery = AddRecovery(add_store)
