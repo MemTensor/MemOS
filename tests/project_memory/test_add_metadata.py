@@ -182,16 +182,81 @@ def test_attach_metadata_writes_into_the_plan_and_collects_warnings():
     }
 
 
-def test_metadata_prompt_separates_goal_and_status_without_assuming_record_order():
+def test_metadata_prompt_separates_stable_goal_from_incoming_changes():
     writer = Writer({"summary": "设置重试策略", "description": _status("策略已确定。")})
     _meta(writer, episodes=_episodes("撤销固定间隔，改用退避"))
     (prompt,) = writer.prompts
     assert "goal that holds across versions" in prompt
-    assert "List order cannot establish which conclusion is in effect" in prompt
+    assert "evidence.decisions" in prompt and "newer confirmed change" in prompt
     assert "explicit revocation" in prompt and "does not prove deployment" in prompt
     assert "Shorten only fields over the limit" in prompt
     assert "80 units" not in prompt and "400 units" not in prompt
     assert "at most 10 units" in prompt and "at most 35 units" in prompt
+
+
+def test_first_attempt_and_retry_prioritize_confirmed_changes_without_a_new_entry():
+    topic = dict(
+        _topic(0),
+        topic_description=_status("已确定。", "导出最多重试 7 次。"),
+        last_chat_time="2026-11-09",
+        decisions=[{"content": "导出最多重试 7 次。"}],
+        timeline=[{"content": "重试 7 次。"}],
+    )
+    episode = dict(_episodes("正式确定导出最多重试 3 次。")[0], last_chat_time="2026-11-10")
+    writer = Writer({}, {"summary": "改进导出", "description": _status("已确定。", "重试 3 次。")})
+    topic_metadata(writer, topic, [episode])
+    first, retry = writer.inputs
+    for inputs in (first, retry):
+        assert inputs["episode_summaries"] == [episode["episode_summary"]]
+        assert inputs["evidence"]["decisions"] == ["导出最多重试 7 次。"]
+        assert inputs["evidence"]["drafts"] == []
+        assert "latest confirmed" in inputs["briefing"]
+        assert "even if stored decisions" in inputs["briefing"]
+
+
+def test_scope_check_precedes_recency_when_a_new_report_only_affects_testing():
+    topic = dict(
+        _topic(0),
+        topic_name="生产导出并发限制",
+        topic_description=_status("已确认。", "生产并发上限 30。"),
+        last_chat_time="2026-11-09",
+    )
+    episode = dict(_episodes("压测环境并发上限改为 70。")[0], last_chat_time="2026-11-10")
+    writer = Writer({"summary": "限制导出并发", "description": topic["topic_description"]})
+    topic_metadata(writer, topic, [episode])
+    (inputs,) = writer.inputs
+    assert inputs["previous_description"] == topic["topic_description"]
+    reminder = inputs["briefing"]
+    assert "keep the existing rule" in reminder
+    assert reminder.index("Check scope") < reminder.index("latest confirmed")
+
+
+def test_equal_chat_times_cannot_break_a_tie_between_conflicting_summaries():
+    episodes = [
+        {"episode_summary": "导出重试 7 次。", "last_chat_time": "2026-11-10T08:00:00+08:00"},
+        {"episode_summary": "导出重试 3 次。", "last_chat_time": "2026-11-10T00:00:00Z"},
+    ]
+    writer = Writer({"summary": "改进导出", "description": _status("次数待确认。")})
+    topic_metadata(writer, _topic(0), episodes)
+    (inputs,) = writer.inputs
+    assert inputs["episode_summaries"] == [ep["episode_summary"] for ep in episodes]
+    assert "neither value is authoritative" in inputs["briefing"]
+    assert "do not pick a winner" in writer.prompts[0]
+
+
+def test_backfill_and_empty_summaries_cannot_displace_the_newest_visible_update():
+    topic = dict(_topic(), last_chat_time="2026-11-10", topic_description="已暂停。")
+    episodes = [
+        {"episode_summary": "恢复导出。", "last_chat_time": "2026-11-12"},
+        {"episode_summary": "开始开发。", "last_chat_time": "2026-11-01"},
+        {"episode_summary": "", "last_chat_time": "2026-11-13"},
+        {"episode_summary": "开始联调。", "last_chat_time": "2026-11-11"},
+    ]
+    writer = Writer({"summary": "改进导出", "description": _status("恢复导出。")})
+    topic_metadata(writer, topic, episodes)
+    (inputs,) = writer.inputs
+    assert inputs["episode_summaries"] == ["开始联调。", "[latest] 恢复导出。"]
+    assert inputs["evidence"]["backfill"] == ["开始开发。"]
 
 
 def test_overview_orders_episodes_and_separates_history_from_status():
@@ -208,7 +273,7 @@ def test_overview_orders_episodes_and_separates_history_from_status():
     (inputs,) = writer.inputs
     assert inputs["previous_description"] == "等待联调。"
     assert inputs["previous_summary"] == topic["topic_summary"]
-    assert inputs["episode_summaries"] == ["开始联调。", "联调完成。"]
+    assert inputs["episode_summaries"] == ["开始联调。", "[latest] 联调完成。"]
     assert inputs["evidence"]["history"] == ["旧策略已废弃"]
     assert "旧策略已废弃" not in inputs["evidence"]["decisions"]
 
@@ -219,6 +284,7 @@ def test_tiny_budget_prioritizes_latest_episode_over_details():
     writer = Writer({"summary": "优化导出", "description": _status("已经暂停。")})
     _meta(writer, topic, episodes, LengthSettings(metadata_input=8))
     assert "已经暂停。" in writer.inputs[0]["episode_summaries"]
+    assert "simultaneous or undated" in writer.inputs[0]["briefing"]
 
 
 def test_failed_refresh_keeps_old_overview_without_appending_facts():
@@ -284,7 +350,10 @@ def test_late_episode_is_marked_and_history_is_not_current_evidence():
     )
     out, _ = _meta(writer, topic, episodes)
     assert out["topic_description"] == _status("已发布。")
-    assert writer.inputs[0]["episode_summaries"][0].startswith("[earlier]")
+    for inputs in writer.inputs:
+        assert inputs["episode_summaries"] == []
+        assert inputs["evidence"]["backfill"] == [episodes[0]["episode_summary"]]
+        assert "No current update" in inputs["briefing"]
 
 
 def test_only_refresh_stale_or_legacy_overviews_and_keep_the_old_plan_immutable():
@@ -601,7 +670,7 @@ def test_incoming_progress_precedes_historical_timeline_on_both_attempts():
     assert warning is None and out["topic_description"] == _status("生产已上线。")
     first, retry = writer.inputs
     for inputs, size in [(first, 5), (retry, 3)]:
-        assert inputs["episode_summaries"] == ["审批通过。", "生产已上线。"]
+        assert inputs["episode_summaries"] == ["审批通过。", "[latest] 生产已上线。"]
         assert inputs["evidence"]["timeline"] == ["审批未完成"] * size
         assert "episode_summaries" in inputs["briefing"]
     assert "historical reference" in writer.prompts[0]
