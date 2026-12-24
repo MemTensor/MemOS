@@ -54,7 +54,7 @@
           <div class="project-form-body">
             <div class="project-selection">
               <label>Agent<select name="agentType" required><option value="">选择 Agent</option></select></label>
-              <div><label>本地项目<select name="root" required disabled><option value="">先选择 Agent</option></select></label><p id="project-directory" class="project-directory mono" hidden></p></div>
+              <label><span id="project-picker-label">工作目录</span><select name="root" required disabled><option value="">先选择 Agent</option></select></label>
             </div>
             <div class="project-space-section">
               <p class="project-field-label">绑定方式</p>
@@ -63,10 +63,9 @@
                 <button id="space-mode-bind" class="project-space-tab" type="button" role="tab" aria-selected="false" aria-controls="project-space-panel" tabindex="-1"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="m10 13 4-4M8 15l-1 1a4 4 0 0 1-6-6l4-4a4 4 0 0 1 6 0m2 3 1-1a4 4 0 0 1 6 6l-4 4a4 4 0 0 1-6 0"/></svg>绑定已有 Space</button>
               </div>
               <div id="project-space-panel" role="tabpanel" aria-labelledby="space-mode-create">
-                <div class="project-space-entry" id="project-space-entry">
+                <div class="project-space-entry">
                   <label id="space-create-field">Space 名称（选填）<input name="spaceName" disabled placeholder="留空使用项目文件夹名" autocomplete="off" aria-describedby="project-space-help"></label>
-                  <label id="space-bind-field" hidden>Space ID<input name="spaceId" disabled placeholder="输入要绑定的 Space ID" spellcheck="false" autocomplete="off" aria-describedby="project-space-help"></label>
-                  <label id="space-domain-field">Domain（选填）<div class="project-domain-control"><select name="domain" disabled aria-describedby="project-space-help"><option value="">不指定 Domain</option><option value="编程">编程</option><option value="办公">办公</option><option id="project-domain-custom-option" value="custom">自定义…</option></select><button id="project-domain-edit" class="secondary" type="button" hidden aria-label="编辑自定义 Domain">编辑</button></div></label>
+                  <label id="space-bind-field" hidden>Space<select name="spaceId" disabled aria-describedby="project-space-help"><option value="">选择 Space</option></select></label>
                   <button type="submit" disabled><span id="project-submit-label">新建并绑定</span></button>
                 </div>
                 <p id="project-space-help" class="hint" role="status" hidden></p>
@@ -88,14 +87,8 @@
       </section>
     </section>
     <dialog id="space-create-dialog" class="space-create-dialog" aria-labelledby="space-create-title">
-      <div class="space-create-body"><div class="space-create-icon" aria-hidden="true">＋</div><h2 id="space-create-title">确认新建 Space</h2><dl class="space-create-summary"><dt>Space 名称</dt><dd id="space-confirm-name"></dd><dt>Domain</dt><dd id="space-confirm-domain"></dd><dt>Agent</dt><dd id="space-confirm-agent"></dd><dt>本地项目</dt><dd id="space-confirm-project"></dd></dl></div>
+      <div class="space-create-body"><div class="space-create-icon" aria-hidden="true">＋</div><h2 id="space-create-title">确认新建 Space</h2><dl class="space-create-summary"><dt>Space 名称</dt><dd id="space-confirm-name"></dd><dt>Agent</dt><dd id="space-confirm-agent"></dd><dt>本地项目</dt><dd id="space-confirm-project"></dd></dl></div>
       <div class="space-create-actions"><button id="space-create-cancel" class="secondary" type="button">取消</button><button id="space-create-confirm" type="button">确认新建并绑定</button></div>
-    </dialog>
-    <dialog id="domain-custom-dialog" class="space-create-dialog" aria-labelledby="domain-custom-title">
-      <form id="domain-custom-form">
-        <div class="space-create-body"><h2 id="domain-custom-title">自定义 Domain</h2><label for="domain-custom-name">Domain 名称（最多 24 个字符）</label><input id="domain-custom-name" name="domainName" required autocomplete="off" aria-describedby="domain-custom-error"><p id="domain-custom-error" class="notice error" role="alert" hidden></p></div>
-        <div class="space-create-actions"><button id="domain-custom-cancel" class="secondary" type="button">取消</button><button id="domain-custom-confirm" type="submit" disabled>确认选择</button></div>
-      </form>
     </dialog>
     <section id="memories" class="page" hidden>
       <form id="memory-filters" class="trace-scopebar" aria-label="Topic 筛选">
@@ -119,7 +112,7 @@
     <section id="sessions" class="page" hidden>
       <form id="session-filters" class="trace-scopebar" aria-label="会话范围筛选">
         <label class="trace-scope-field">Agent<select name="agent" aria-label="选择 Agent"><option value="">全部 Agent</option></select></label>
-        <div class="trace-scope-field"><span>项目</span><details id="trace-project-picker"><summary id="trace-project-label">全部项目</summary><div class="trace-popover"><input id="trace-project-search" type="search" placeholder="搜索项目名或路径…" aria-label="搜索项目名或路径"><div id="trace-project-options"></div></div></details></div>
+        <div class="trace-scope-field"><span>项目</span><details id="trace-project-picker"><summary id="trace-project-label" class="dropdown-trigger">全部项目</summary><div class="dropdown-surface trace-popover"><input id="trace-project-search" type="search" placeholder="搜索项目名或路径…" aria-label="搜索项目名或路径"><div id="trace-project-options"></div></div></details></div>
         <label class="trace-scope-field">时间<select id="trace-time" aria-label="时间范围"><option value="all">全部时间</option><option value="today">今天</option><option value="week">最近 7 天</option><option value="custom">自定义</option></select></label>
         <div id="trace-date-range" class="trace-date-range" hidden><label>开始日期<input name="from" type="date" aria-label="开始日期"></label><label>结束日期<input name="to" type="date" aria-label="结束日期"></label><button id="trace-date-apply" type="button">应用</button><button id="trace-date-cancel" class="text-button" type="button">取消</button><span id="trace-date-error" role="alert"></span></div>
       </form>

@@ -21,7 +21,7 @@ export async function readSourceMessages(service: PluginService, input: Record<s
     if (service.spaceAccess.inFlight && !await service.spaceAccess.settle())
         return personalFailure('UNAVAILABLE', 'Cloud connection changed during the request');
     if (identity && (service.store.revokedSession(identity.agentType, identity.nativeSessionId) ||
-        service.store.revokedProject(identity.agentType, identity.cwd)))
+        service.store.revokedProject(identity.agentType, identity.cwd, identity.nativeSessionId)))
         return personalFailure('NOT_BOUND', 'Project Space access has been revoked');
     const revision = service.config.revision, access = service.spaceAccess.revision;
     const targets = identity && contextScope(service, identity)?.spaceIds;
@@ -56,7 +56,7 @@ export async function personalMemory(service: PluginService, body: Record<string
         identity = await service.projectContext(body.context);
         if (!identity) return personalFailure('CONTEXT_MISSING', 'The current host identity has expired');
         if (body.command !== 'space list' && (service.store.revokedSession(identity.agentType, identity.nativeSessionId)
-            || (['search','add','list'].includes(body.command) && service.store.revokedProject(identity.agentType, identity.cwd))))
+            || (['search','add','list'].includes(body.command) && service.store.revokedProject(identity.agentType, identity.cwd, identity.nativeSessionId))))
             return personalFailure('NOT_BOUND', 'Project Space access has been revoked');
         if (['search', 'add'].includes(body.command) && contextScope(service, identity)?.spaceIds.length)
             return personalFailure('INVALID_INPUT', 'Use the project search or add route for a bound session');
@@ -94,7 +94,7 @@ export async function personalMemory(service: PluginService, body: Record<string
         const current = await service.projectContext(body.context);
         if (!current) throw new ReadFailure(failure('CONTEXT_MISSING', 'The current host identity has expired'));
         if (service.store.revokedSession(current.agentType, current.nativeSessionId)
-            || (body.command !== 'feedback' && (service.store.revokedProject(current.agentType, current.cwd) || contextScope(service, current)?.spaceIds.length)))
+            || (body.command !== 'feedback' && (service.store.revokedProject(current.agentType, current.cwd, current.nativeSessionId) || contextScope(service, current)?.spaceIds.length)))
             throw new ReadFailure(failure('NOT_BOUND', 'Project bindings changed'));
     };
     const result = body.command === 'space list' && !Object.keys(input).length

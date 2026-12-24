@@ -166,12 +166,14 @@ test('the automatic history settings heading switches between Chinese and Englis
         requests.push(path);
         if (unavailable && path.endsWith('/authorization')) throw new Error('offline');
         return { ok: true, json: async () => path === '/api/adapters?defaultsOnly=1'
-          ? [{ id: 'codex-cli', name: 'Codex', installed: true, limitations: ['Hook trust'] }]
+          ? [{ id: 'codex-cli', name: 'Codex CLI', version: 'codex-cli 0.177.4', installed: true, limitations: ['Hook trust'] }]
           : path.endsWith('/authorization') ? { status } : { installed: true, authorization: { status } } };
       } };
     runInNewContext(source + '\nreload = renderAgents; globalThis.app = { renderAgents, changeAdapter };', context);
     await context.app.renderAgents();
     assert.match(node('#agent-list').text, /待授权/);
+    assert.match(node('#agent-list').text, /ChatGPT.*0\.177\.4/s);
+    assert.doesNotMatch(node('#agent-list').text, /Codex CLI|codex-cli 0\./);
     assert.match(node('#agent-list').text, /Settings.*Hooks/);
     assert.doesNotMatch(node('#agent-list').text, /接入已生效/);
     status = 'active';
@@ -217,13 +219,11 @@ test('the automatic history settings heading switches between Chinese and Englis
     const nodes = new Map<string, Element>(), requests: Request[] = [], alerts: string[] = [];
     const node = (selector: string) => { if (!nodes.has(selector)) nodes.set(selector, new Element()); return nodes.get(selector)!; };
     const form = node('#project-form');
-    form.elements = { agentType: new Element('select'), root: new Element('select'), spaceId: new Element('input'), spaceName: new Element('input'), domain: new Element('select'), submit: new Element('button') };
+    form.elements = { agentType: new Element('select'), root: new Element('select'), spaceId: new Element('select'), spaceName: new Element('input'), submit: new Element('button') };
     nodes.set('#project-form select[name="agentType"]', form.elements.agentType);
     nodes.set('#project-form select[name="root"]', form.elements.root);
     nodes.set('#project-form input[name="spaceName"]', form.elements.spaceName);
-    nodes.set('#project-form input[name="spaceId"]', form.elements.spaceId);
-    nodes.set('#project-form select[name="domain"]', form.elements.domain);
-    form.elements.domain.value = '编程';
+    nodes.set('#project-form select[name="spaceId"]', form.elements.spaceId);
     const document = { querySelector: node, querySelectorAll: () => [], createElement: (tag: string) => new Element(tag), addEventListener() {} };
     (globalThis as any).document = document;
     // @ts-expect-error viewer is intentionally plain browser JavaScript
@@ -235,8 +235,8 @@ test('the automatic history settings heading switches between Chinese and Englis
     runInNewContext(source + `
     let reloadCount = 0;
     reload = async () => { reloadCount++; };
-    globalThis.app = { setProjectSpaceMode, loadProjectOptions, displayProjectOptions, renderBindings, setBindings(bindings) { state.bindings = bindings; }, get reloadCount() { return reloadCount; },
-      select(bindingStatus) { window.location.hash='#projects'; adapters=[{agentId:'codex-cli',name:'Codex CLI',installed:true}]; projectOptions=[{name:'First',root:'/first',bindingStatus}]; }
+    globalThis.app = { setProjectSpaceMode, loadProjectOptions, displayProjectOptions, renderBindings, setBindings(bindings) { state.bindings = bindings; }, setConnected() { config.connectionConfigured = true; }, get reloadCount() { return reloadCount; },
+      select(bindingStatus) { window.location.hash='#projects'; adapters=[{agentId:'codex-cli',name:'ChatGPT',installed:true}]; projectOptions=[{name:'First',root:'/first',bindingStatus}]; }
     };`, context);
     context.app.select(); form.elements.agentType.value = 'codex-cli'; form.elements.root.value = '/first';
     const event = (currentTarget: Element) => ({ currentTarget, target: currentTarget, preventDefault() {} });
@@ -245,6 +245,23 @@ test('the automatic history settings heading switches between Chinese and Englis
     return { app: context.app, form, node, requests, alerts, submit, click };
   }
   const body = (request: Request) => JSON.parse(request.options.body);
+
+  test('the existing Space picker loads names and submits the selected ID for duplicate names', async () => {
+    const h = await harness();
+    h.app.setConnected();
+    const loading = h.app.setProjectSpaceMode('bind');
+    assert.equal(h.requests[0]?.path, '/api/memories/spaces');
+    h.requests[0]!.finish({ list: [{ space_id: 'space-a', space_name: 'Shared' }, { space_id: 'space-b', space_name: 'Shared' }] });
+    await loading;
+    assert.deepEqual(h.form.elements.spaceId.children.slice(1).map(option => [option.value, option.getAttribute('data-option-name')]), [
+      ['space-a', 'Shared'], ['space-b', 'Shared'],
+    ]);
+    h.form.elements.spaceId.value = 'space-b';
+    const submitted = h.submit();
+    assert.deepEqual(body(h.requests[1]!), { name: 'First', root: '/first', agentType: 'codex-cli', spaceId: 'space-b' });
+    h.requests[1]!.finish({ id: 'project', scopeId: 'scope' });
+    await submitted;
+  });
 
   test('binding filters apply locally to eligible rows and leave the project form alone', async () => {
     const { app, node, form, requests } = await harness();
@@ -316,12 +333,16 @@ test('the automatic history settings heading switches between Chinese and Englis
 
   test('Viewer blocks active creation and re-enables both actions when unbound', async () => {
     const h = await harness();
-    h.form.elements.spaceId.value = 'existing';
     h.app.select('creating');
+    h.app.setConnected();
+    const loading = h.app.setProjectSpaceMode('bind');
+    h.requests[0]!.finish({ list: [{ space_id: 'existing', space_name: 'Existing Space' }] });
+    await loading;
+    h.form.elements.spaceId.value = 'existing';
     h.app.setProjectSpaceMode('bind');
     assert.equal(h.form.elements.submit.disabled, true);
     await h.submit();
-    assert.equal(h.requests.length, 0);
+    assert.equal(h.requests.length, 1);
     h.app.setBindings([{ agentType: 'codex-cli', name: 'First', root: '/first', spaceIds: [], bindingStatus: 'unbound' }]);
     h.app.displayProjectOptions('codex-cli', [{ name: 'First', root: '/first', bindingStatus: 'creating' }]);
     h.form.elements.root.value = '/first';
@@ -332,24 +353,47 @@ test('the automatic history settings heading switches between Chinese and Englis
     assert.equal(h.form.elements.spaceId.disabled, false);
     assert.equal(h.form.elements.submit.disabled, false);
     const binding = h.submit();
-    assert.deepEqual(body(h.requests[0]!), { name: 'First', root: '/first', agentType: 'codex-cli', spaceId: 'existing' });
-    h.requests[0]!.finish({ id: 'project', scopeId: 'scope' }); await binding;
+    assert.deepEqual(body(h.requests[1]!), { name: 'First', root: '/first', agentType: 'codex-cli', spaceId: 'existing' });
+    h.requests[1]!.finish({ id: 'project', scopeId: 'scope' }); await binding;
     assert.equal(h.app.reloadCount, 1);
+  });
+
+  test('two ChatGPT projects in the same directory can be selected and bound independently', async () => {
+    const h = await harness();
+    h.app.displayProjectOptions('codex-cli', [
+      { hostProjectId: 'one', name: 'Design', root: '/work' },
+      { hostProjectId: 'two', name: 'Research', root: '/work' },
+    ]);
+    assert.deepEqual(h.form.elements.root.children.slice(1).map(option => option.value), ['one', 'two']);
+    h.form.elements.root.value = 'two';
+    h.app.setProjectSpaceMode('create');
+    assert.equal(h.form.elements.submit.disabled, false);
+    await h.submit();
+    const confirming = h.click('#space-create-confirm');
+    assert.deepEqual(body(h.requests[0]!), { name: 'Research', root: '/work', agentType: 'codex-cli', hostProjectId: 'two', spaceName: '' });
+    h.requests[0]!.finish({ id: 'project', scopeId: 'scope' });
+    await confirming;
   });
 
   test('a known created Space ID survives binding failure and retry uses only existing binding', async () => {
     const h = await harness(); h.app.setProjectSpaceMode('create'); h.form.elements.spaceName.value = '已创建空间'; await h.submit();
+    h.app.setConnected();
     const confirming = h.click('#space-create-confirm');
+    assert.deepEqual(body(h.requests[0]!), { name: 'First', root: '/first', agentType: 'codex-cli', spaceName: '已创建空间' });
     h.requests[0]!.finish({ error: '已创建，绑定失败', spaceId: 'created-space' }, 400); await confirming;
     assert.equal(h.form.elements.spaceId.value, 'created-space');
     assert.equal(h.form.elements.spaceId.disabled, false);
     assert.equal(h.form.elements.spaceName.disabled, true);
     assert.equal(h.node('#space-create-dialog').open, false);
     assert.match(h.node('#notice').textContent, /created-space/);
+    const refreshing = h.app.setProjectSpaceMode('bind');
+    h.requests[1]!.finish({ list: [] });
+    await refreshing;
+    assert.equal(h.form.elements.spaceId.value, 'created-space');
     const retry = h.submit();
-    assert.equal(h.requests.length, 2);
-    assert.deepEqual(body(h.requests[1]!), { name: 'First', root: '/first', agentType: 'codex-cli', spaceId: 'created-space' });
-    h.requests[1]!.finish({ id: 'project', scopeId: 'scope' }); await retry;
+    assert.equal(h.requests.length, 3);
+    assert.deepEqual(body(h.requests[2]!), { name: 'First', root: '/first', agentType: 'codex-cli', spaceId: 'created-space' });
+    h.requests[2]!.finish({ id: 'project', scopeId: 'scope' }); await retry;
     assert.equal(h.app.reloadCount, 1);
   });
 }
