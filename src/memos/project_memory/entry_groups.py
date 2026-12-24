@@ -151,11 +151,8 @@ def _overwrite(
                     and judged.get("target_id") == key
                     and r["id"] in group
                 )
-                updates[r["id"]] = {
-                    "status": ARCHIVED if resolved else CONFLICT,
-                    "reason": judged.get("reason", "Pending objection"),
-                    "target_id": key,
-                }
+                if resolved:
+                    updates[r["id"]] = judged
     else:
         updates[key].update(status=ARCHIVED, target_id=root)
     part = {"rows": {key: row}, "snapshot": _snapshot(prior), "updates": updates}

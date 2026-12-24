@@ -94,7 +94,7 @@ def _single_sources(data: object, *pairs: tuple[str, str]) -> object:
 
 
 # A decision is a group of rows: the current conclusion (ACTIVE), old conclusions (ARCHIVED)
-# and conflicting conclusions (CONFLICT); child rows point to the current one through
+# and objections (CONFLICT). Each objection belongs to the disputed version through
 # parent_decision_id. history / conflicts are not stored in extra: apply_changes writes them
 # as child rows (history append-only, kept by id; conflicts replaced wholesale) and reads
 # assemble them from the child rows.
@@ -106,6 +106,8 @@ class DecisionCard(BaseModel):  # one superseded conclusion; an ARCHIVED child r
     create_time: datetime | None = Field(default=None, exclude=True)  # read-only row metadata
     reason: str | None = None  # child extra: why it was superseded
     source: EntrySource | None = None  # child extra: where the old conclusion came from
+    # Unresolved objections stay with the version they disputed.
+    conflicts: list["ConflictCard"] = Field(default_factory=list, exclude=True)
     # A formerly active row can have member confirmations in addition to its primary source.
     confirmations: list[EntrySource] = Field(default_factory=list, exclude=True)
     change_source: EntrySource | None = None  # child extra: the statement that replaced it

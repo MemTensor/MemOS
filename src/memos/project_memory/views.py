@@ -132,6 +132,10 @@ def entry_view(kind: str, payload: dict, full: bool) -> dict:
                         item["sources"] = quote_sources(version)
                     if key == "history":
                         item["reason"] = version.get("reason") or None
+                        if version.get("conflicts"):
+                            item.update(
+                                entry_view("decision", {"conflicts": version["conflicts"]}, full)
+                            )
                         if full:
                             item["change_sources"] = quote_sources(version, "change_sources")
                     rendered.append(item)

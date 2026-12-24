@@ -56,9 +56,10 @@ def load_children(
     if not decision_ids:
         return children
     cur.execute(sql.decision_children(schema), (list(decision_ids),))
-    for row in cur.fetchall():
+
+    def child(row):
         data = _entry_data(row)
-        card = {
+        return data, {
             "id": data["id"],
             "content": data["content"],
             "chat_time": data["chat_time"],
@@ -66,11 +67,27 @@ def load_children(
             **data["extra"],
             "create_time": data["create_time"],
         }
+
+    archived = {}
+    for row in cur.fetchall():
+        data, card = child(row)
         history, conflicts = children[data["parent_decision_id"]]
         if data["status"] == EntryStatus.CONFLICT:
             conflicts.append(ConflictCard.model_validate(card))
         else:
-            history.append(DecisionCard.model_validate(card))
+            version = DecisionCard.model_validate(card)
+            history.append(version)
+            archived[version.id] = version
+    if archived:
+        # History points directly to the current owner, even after another swap.
+        # Objections therefore require just one more batched lookup.
+        cur.execute(sql.decision_children(schema), (list(archived),))
+        for row in cur.fetchall():
+            data, card = child(row)
+            if data["status"] == EntryStatus.CONFLICT:
+                archived[data["parent_decision_id"]].conflicts.append(
+                    ConflictCard.model_validate(card)
+                )
     return children
 
 

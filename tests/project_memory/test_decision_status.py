@@ -313,47 +313,55 @@ def test_attached_and_staged_workers_preserve_ids(setup):
     assert not any(c.args[0] == "dec.update" for c in hub.write.call_args_list)
 
 
-def test_superseding_a_disputed_rule_requires_explicit_resolution():
-    hub = Mock()
-    old = [event("a", 1), {**event("b", 2, 2), "parent_decision_id": "a"}]
-    new = [event("c", 3)]
-    updates = [change("a", "archived", "c"), change("c", "active")]
-    hub.write.return_value = {"actions": updates}
-    with pytest.raises(ModelError):
-        judge_batch(hub, old, new)
-    updates.append(change("b", "conflict", "c"))
-    assert judge_batch(hub, old, new)["b"]["status"] == 2
+@pytest.mark.parametrize("explicit", [True, False])
+def test_displaced_conflict_stays_with_historical_version(setup, explicit):
+    from memos.project_memory.add_layout import entry_item
+    from memos.project_memory.decision_recall import status_guard
+    from memos.project_memory.entry_groups import refresh_candidates
+    from memos.project_memory.views import entry_view
 
-
-def test_conflict_survives_replace_then_resolves_without_losing_sources(setup):
-    store, _, _, _, space, _ = setup
+    store, _, retrieval, tenant, space, project = setup
 
     def conflict(old, new):
         return [change(new, "conflict", old[0]["id"])]
 
     def replace(old, new):
-        return [
-            change(new, "active"),
-            change(old[0]["id"], "archived", new),
-            change(old[1]["id"], "conflict", new),
-        ]
+        actions = [change(new, "active"), change(old[0]["id"], "archived", new)]
+        if explicit and len(old) == 2:
+            actions.append(change(old[1]["id"], "conflict", new))
+        return actions
 
-    def resolve(old, new):
-        assert [x["content"] for x in old] == ["pool 32", "pool 24"]
-        assert old[0]["parent_decision_id"] == old[1]["id"]
-        return [change(new, "active"), *(change(x["id"], "archived", new) for x in old)]
+    for day, answer in enumerate([active, conflict, replace, replace], 1):
+        plan = stage(store, space, str(day), day, f"pool size {day}")
+        changes = prepare(store, plan, answer)
+        refresh_candidates(store, changes)
+        assert not commit(store, changes).get("entries_failed")
+        if day == 3:
+            with store.transaction(readonly=True) as cur:
+                assert status_guard(cur, space, [])["eligible"] == 1
 
-    for day, (answer, n) in enumerate(
-        [(active, 16), (conflict, 32), (replace, 24), (resolve, 32)], 1
-    ):
-        commit(store, prepare(store, stage(store, space, str(day), day, f"pool {n}"), answer))
     with store.transaction(readonly=True) as cur:
         cur.execute("SELECT * FROM project_entries WHERE space_id=%s ORDER BY chat_time", (space,))
-        rows = cur.fetchall()
-    assert [r["status"] for r in rows] == [1, 1, 1, 0]
-    assert {r["parent_decision_id"] for r in rows[:-1]} == {rows[-1]["id"]}
-    assert rows[0]["extra"]["status_updated_by"] == rows[2]["id"]
-    assert [r["extra"]["sources"][0]["quote"] for r in rows] == [r["content"] for r in rows]
+        first, objection, second, current = cur.fetchall()
+    assert objection["parent_decision_id"] == first["id"]
+    assert objection["status"] == 2
+    assert first["parent_decision_id"] == second["parent_decision_id"] == current["id"]
+    root = project.get_entry(objection["id"])
+    assert root.id == current["id"] and root.conflicts == []
+    assert root.history[0].conflicts[0].id == objection["id"]
+    detail = entry_view("decision", entry_item(root), True)
+    assert detail["history"][0]["conflicts"][0]["content"] == "pool size 2"
+    assert "conflicts" not in detail
+    reader = ProjectRetrieval(retrieval)
+    try:
+        result = asyncio.run(
+            reader.search(Scope(tenant, (space,)), "pool", None, ["project"], 10, threshold=0)
+        )
+    finally:
+        reader.close()
+    (hit,) = result["project_mem"]["decisions"]
+    assert hit["id"] == current["id"]
+    assert hit["history"][0]["conflicts"][0]["id"] == objection["id"]
 
 
 def test_decision_extraction_includes_scope_and_authority_checks():

@@ -1021,8 +1021,8 @@ def apply_status(
     for key, c in changes.items():
         if key not in batch["snapshot"]:
             continue
-        # Preserve archived history when replacing the parent. Each open conflict
-        # has an explicit judgment, applied by its own update below.
+        # Only old versions follow the new owner. Unresolved objections stay
+        # attached to the disputed row, including across later replacements.
         cur.execute(
             sql.REPARENT_DECISION_HISTORY,
             (c["target_id"], space, key),
