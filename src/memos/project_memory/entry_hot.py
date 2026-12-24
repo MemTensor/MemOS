@@ -11,6 +11,7 @@ from memos.project_dbs.exceptions import LeaseLostError
 
 from .add_store import json_value, read_space
 from .config import s4_settings
+from .entry_groups import components
 
 
 class HotQueues:
@@ -138,21 +139,29 @@ def registration(changes: dict, failures: list[dict], until: float) -> dict:
     return {"keys": targets(failures), "groups": groups, "until": until}
 
 
-def defer_groups(plan: dict, hot: dict, blocked: set[str]) -> list[dict]:
-    """Only mute drafts in the in-memory work copy. Disk still has the open operations."""
+def defer_groups(
+    plan: dict, hot: dict, blocked: set[str], aliases: dict[str, str] | None = None
+) -> list[dict]:
+    """Defer a connected group together. Only mute drafts in the in-memory work copy."""
     groups = hot.get("groups", [])
-    waiting = set()
-    while True:
-        pending = [
-            g
-            for g in groups
-            if not blocked.isdisjoint(targets([g["failure"]]))
-            or not waiting.isdisjoint(g["drafts"])
+    aliases = aliases or {}
+    # Two separate failures may now refer to the same root after another replacement.
+    # An operation linked to a deferred root must not run without acquiring that root.
+    links = [
+        [
+            *(aliases.get(key, key) for key in targets([group["failure"]])),
+            *(f"draft:{did}" for did in group["drafts"]),
         ]
-        linked = {did for g in pending for did in g["drafts"]}
-        if linked == waiting:
-            break
-        waiting = linked
+        for group in groups
+    ]
+    busy = {aliases.get(key, key) for key in blocked}
+    for related in components(links):
+        if not busy.isdisjoint(related):
+            busy.update(related)
+    pending = [
+        group for group, keys in zip(groups, links, strict=True) if not busy.isdisjoint(keys)
+    ]
+    waiting = {did for group in pending for did in group["drafts"]}
     if not waiting:
         return []
     episodes = (
@@ -224,7 +233,7 @@ def acquire(
                 blocked.update(aliases.get(k, k) for k in other.get("held", other["keys"]))
         blocked = {k for k in keys if aliases.get(k, k) in blocked}
         if blocked and plan is not None and deferred is not None:
-            deferred.extend(defer_groups(plan, hot, blocked))
+            deferred.extend(defer_groups(plan, hot, blocked, aliases))
             for group in deferred:
                 blocked.update(targets([group["failure"]]))
         allowed = not blocked or bool(deferred)

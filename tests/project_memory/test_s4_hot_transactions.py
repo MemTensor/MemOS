@@ -321,17 +321,22 @@ def test_twice_superseded_key_fences_current_parent_and_defers_only_linked_group
     _register(add_store, "old-waiter", [original])
     changes = {
         "draft_entries": {
-            k: {"kind": "decision", "entries": [k]} for k in ("first", "second", "free")
+            k: {"kind": "decision", "entries": [k]} for k in ("first", "second", "sibling", "free")
         }
     }
     failures = [
         {
             "entry_type": "decision",
             "entry_ids": [did],
-            "roots": [root],
+            "roots": roots,
             "reason": "version_conflict",
         }
-        for did, root in [("first", versions[1]), ("second", versions[2]), ("free", "free")]
+        for did, roots in [
+            ("first", [versions[1], "shared"]),
+            ("second", [versions[2]]),
+            ("sibling", ["shared"]),
+            ("free", ["free"]),
+        ]
     ]
     hot = entry_hot.registration(changes, failures, 0)
     _register(add_store, "new-waiter", **hot)
@@ -352,8 +357,8 @@ def test_twice_superseded_key_fences_current_parent_and_defers_only_linked_group
             deferred=deferred,
         )
         assert queues.held(space, second.lease_token) == ["decision:free"]
-        assert [d.get("committed", False) for d in drafts] == [True, True, False]
-        assert {g["failure"]["entry_ids"][0] for g in deferred} == {"first", "second"}
+        assert [d.get("committed", False) for d in drafts] == [True, True, True, False]
+        assert {g["failure"]["entry_ids"][0] for g in deferred} == {"first", "second", "sibling"}
         with add_store.transaction() as cur:
             busy = entry_hot.reserved(cur, space, second.episode_id, [])
         assert busy == {original, middle, live}
