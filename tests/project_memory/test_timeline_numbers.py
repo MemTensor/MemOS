@@ -16,6 +16,8 @@ from tests.project_memory.test_contextual_identifiers import extract, row
         ("百分之十二", "百分之十三"),
         ("百分之十二", "12%"),
         ("twelve point five percent", "five percent"),
+        ("十二パーセント", "十一パーセント"),
+        ("twelve percent", "minus twelve percent"),
         ("twelve percent", "thirteen percent"),
         ("12%", "treize pour cent"),
         ("١٢٫٥٪", "١٢٫٦٪"),
