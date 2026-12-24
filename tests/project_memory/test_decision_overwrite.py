@@ -136,3 +136,26 @@ def test_queued_overwrite_survives_new_parent_without_rejudging(setup):  # noqa:
             ("other", 1),
             ("new", 0),
         ]
+
+
+@pytest.mark.parametrize("older", [True, False])
+def test_create_with_explicit_retirement_is_one_overwrite(older):
+    hub = Mock()
+    hub.write.return_value = {
+        "actions": [
+            dict(change("new", "active"), write_type="create"),
+            change("prior", "archived", "new"),
+            dict(change("independent", "active"), write_type="create"),
+        ]
+    }
+    incoming = [event("new", 1 if older else 3), event("independent", 4)]
+    result = judge_batch(hub, [event("prior", 2)], incoming)
+    hub.write.assert_called_once()
+    assert result["independent"]["write_type"] == "create"
+    assert result["new"]["write_type"] == "overwrite"
+    if older:
+        assert "prior" not in result
+        assert (result["new"]["status"], result["new"]["target_id"]) == (1, "prior")
+    else:
+        assert result["new"]["status"] == 0
+        assert (result["prior"]["status"], result["prior"]["target_id"]) == (1, "new")

@@ -377,9 +377,13 @@ def _validate_writes(changes: dict, known: dict, pending: set) -> None:
             and known[k].get("status") != CONFLICT
         ]
         if kind == "create":
-            if parents or item["status"] != ACTIVE:
-                raise ModelError("dec.status create cannot retire another decision")
-            continue
+            if item["status"] != ACTIVE:
+                raise ModelError("dec.status create must be active")
+            if not parents:
+                continue
+            # An explicit O -> N retirement supplies the predecessor. Never infer
+            # a link from co-occurrence, a selection hint or an unrelated archive.
+            item["write_type"] = "overwrite"
         if kind == "modify":
             if item["status"] == ACTIVE and not parents:
                 raise ModelError("dec.status modify requires a predecessor")

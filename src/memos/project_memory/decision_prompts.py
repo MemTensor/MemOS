@@ -187,6 +187,7 @@ that proposed the winning value too. Never keep it as a conflict with itself.
 For each NEW decision that is active or superseded, include write_type:
 - create: independent requirement, including weakly related information. A general
   daily backup rule is separate from a database choice. Both remain active.
+  Never use create if any old rule is archived in favor of this ID.
 - overwrite: the usual case for an explicit change. A complete replacement such
   as switching from MySQL to PostgreSQL retires conditions specific to MySQL.
   Use the incoming text as-is. Omit updated_content, inherit_from and scope_from.
@@ -196,6 +197,16 @@ For each NEW decision that is active or superseded, include write_type:
 - modify: rare. The user explicitly adjusts a constraint or inseparable detail
   of an existing decision. For example adding a MySQL-specific version limit is
   a modification. Preserve the other applicable constraints and their evidence.
+A member can revise another member's decision. Check the original quote first.
+"Change the retry limit from 3 to 5" replaces the whole limit even if an
+earlier objection proposed 5. A new default for the same scope replaces the old
+one. When d0 was the limit of 3 and d1 explicitly changes it to 5, return:
+{"actions":[{"id":"d0","action":"archived","target_id":"d1","reason":"Changed from 3 to 5."},
+{"id":"d1","action":"active","target_id":null,"write_type":"overwrite",
+"reason":"New retry limit."}]{empty_partials}}
+A different value alone does not establish a change. Use conflict for an
+unresolved disagreement and modify to carry forward unaffected constraints.
+
 Only explicit user change intent permits modify or overwrite. Never infer intent
 from similarity. Keep join and conflict separate and omit write_type on them and
 on existing IDs. A change of implementation does not revoke independent rules.
