@@ -657,8 +657,11 @@ def test_s4_retry_budget_survives_conflict_then_provider_failure(pg_db, space):
     assert job_row(pg_db, eid)[0] == 4
 
 
-def test_s4_cannot_commit_after_waiting_past_the_lease(pg_db, space):
-    stage = AddStage.ORGANIZE_ENTRIES
+@pytest.mark.parametrize(
+    "stage",
+    [AddStage.SEGMENT, AddStage.EXTRACT, AddStage.ORGANIZE_TOPICS, AddStage.ORGANIZE_ENTRIES],
+)
+def test_cannot_commit_after_waiting_past_the_lease(pg_db, space, stage):
     add_job(pg_db, space, stage)
     job = claim(pg_db, stage)
     with pg_db._tx() as cur:

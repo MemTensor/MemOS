@@ -2279,7 +2279,7 @@ def claim_job(schema: str, stage: AddStage, *, limit_inflight: bool) -> str:
 
 
 _HELD_JOB = """WHERE episode_id = %s AND stage = %s AND lease_token = %s
-    AND lease_until > CASE WHEN stage IN (2,4) THEN clock_timestamp() ELSE now() END"""
+    AND lease_until > clock_timestamp()"""
 
 
 SAVE_EXTRACT_CHECKPOINT = """UPDATE add_jobs SET drafts=%s,
@@ -2330,7 +2330,7 @@ def advance_job(schema: str, stage: AddStage) -> str:
     SET {refresh}stage = %s, user_id = %s, task_ids = %s, drafts = %s,
         organize_result = %s, topic_ids = %s, attempt = 0, error = NULL,
         failed_stage = NULL, lease_token = NULL, lease_until = NULL,
-        next_retry_time = NULL, update_time = now()
+        next_retry_time = NULL, update_time = clock_timestamp()
     {_HELD_JOB}"""
 
 
