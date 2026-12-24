@@ -3,7 +3,9 @@
     "target": "ES2022",
     "module": "ES2022",
     "moduleResolution": "Bundler",
-    "lib": ["ES2022"],
+    "lib": [
+      "ES2022"
+    ],
     "outDir": "dist",
     "rootDir": ".",
     "strict": true,
@@ -21,7 +23,10 @@
     "noImplicitReturns": true,
     "noFallthroughCasesInSwitch": true,
     "isolatedModules": true,
-    "types": ["node", "vitest/globals"]
+    "types": [
+      "node",
+      "vitest/globals"
+    ]
   },
   "include": [
     "core/**/*.ts",
@@ -29,6 +34,7 @@
     "server/**/*.ts",
     "bridge/**/*.ts",
     "adapters/openclaw/**/*.ts",
+    "adapters/orca/**/*.ts",
     "adapters/deepseek-harness/**/*.ts",
     "scripts/**/*.ts",
     "bridge.cts",
