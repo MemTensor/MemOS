@@ -56,13 +56,10 @@ For example, a pause, a resumption and another pause are three changes.
 If one sentence reports independent results, emit a draft for each object and state.
 Use distinct contiguous passages from the same message where possible.
 Keep partial percentages and actions as stated. Never infer completion or causality from proximity.
-Exclude a personal setting or local experiment even when its value changed. Changing one's
-own test tool is not a shared milestone. A change to the team's tool qualifies. Attribute team
-approval only to the object members actually reviewed. An assistant's restatement
-cannot prove approval or compatibility of a personal tool with a shared rule.
-Keep explicitly reported shared deployments and verified execution results.
-Before emitting a draft check its scope again: "I changed my local timeout. The team
-approved a production limit" gives no event for the local timeout.
+A personal setting alone does not establish a project milestone. Keep a reported change
+in project status even when discovered locally. For example, if a local test exposed a
+defect that blocked the release, report the release blocker. Do not infer that the
+team approved the tester's configuration.
 Return {"drafts":[]} when no change qualifies.
 """
 
