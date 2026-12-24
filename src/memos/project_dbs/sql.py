@@ -1667,11 +1667,17 @@ def _entry_visible(schema: str, alias: str) -> str:
 
 def get_entry(schema: str) -> str:
     return f"""SELECT {_public_entry(schema)} FROM {schema}.project_entries e
-    WHERE e.id = (SELECT COALESCE(c.parent_decision_id, c.id)
+    WHERE e.id = (SELECT CASE WHEN c.status = {int(EntryStatus.ARCHIVED)}
+                              THEN c.parent_decision_id ELSE c.id END
                   FROM {schema}.project_entries c
                   WHERE c.id = %s
                     AND (c.status = %s OR c.parent_decision_id IS NOT NULL))
-      AND {_entry_visible(schema, "e")}"""
+      AND {_entry_visible(schema, "e")}
+      AND (e.parent_decision_id IS NULL OR EXISTS (
+          SELECT 1 FROM {schema}.project_entries p
+          WHERE p.id = e.parent_decision_id AND p.space_id = e.space_id
+            AND p.entry_type = 'decision' AND p.status = {int(EntryStatus.ACTIVE)}
+            AND {_entry_visible(schema, "p")}))"""
 
 
 def get_merged_decision(schema: str) -> str:
