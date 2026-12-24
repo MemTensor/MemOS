@@ -705,6 +705,20 @@ def _draft(
     ):
         # An unsupported claim cannot fall back to the question that prompted it.
         return drop("not_a_decision_statement")
+    # A version like V2.0 can contribute a numeric fragment ("0"). Check
+    # the remaining values separately so the label cannot support "0 failures".
+    if (
+        missing
+        and kind == "timeline"
+        and visible_text
+        and (version := _CONTEXT_VERSION.search(content))
+        and _has_context_identifier(
+            version[0], content, row, ref, previous, visible_text, _CONTEXT_VERSION
+        )
+    ):
+        remainder = content[: version.start()] + " " + content[version.end() :]
+        if not soft.unsupported_values(remainder, joined, space_decision=False):
+            missing = []
     # A summary can name the project behind "this project". Never use the
     # background as evidence for quantities, paths, or a member's approval.
     if (
@@ -714,16 +728,6 @@ def _draft(
         and _has_context_identifier(missing[0], content, row, ref, previous, visible_text)
     ):
         missing = []
-    if missing and visible_text and kind == "timeline":
-        # A leading project version like V2.0 contributes a numeric fragment ("0").
-        # Check the whole version against its visible label, then verify every other
-        # number again. A second "0" in the result still requires its own evidence.
-        version = _CONTEXT_VERSION.search(content)
-        if version and _has_context_identifier(
-            version[0], content, row, ref, previous, visible_text, _CONTEXT_VERSION
-        ):
-            remainder = content[: version.start()] + " " + content[version.end() :]
-            missing = soft.unsupported_values(remainder, joined, space_decision=False)
     if (
         missing
         and kind == "experience"
