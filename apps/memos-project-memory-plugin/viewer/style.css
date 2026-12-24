@@ -1165,7 +1165,11 @@ html[lang="en"] .binding-table th { white-space:normal; }
 .experience-steps li { padding-inline-start:4px; white-space:pre-wrap; overflow-wrap:anywhere; }
 .experience-steps li + li { margin-top:5px; }
 .experience-steps li::marker { color:var(--accent); font-weight:650; }
+.experience-validation-heading { display:flex; justify-content:space-between; align-items:baseline; gap:8px; margin-bottom:5px; }
+.experience-validation-heading h4 { margin:0; }
+.experience-validation-toggle { padding:0; font-size:12px; }
 .experience-validation { margin:0; padding:9px 12px; border-inline-start:3px solid #c6c4f7; border-radius:0 6px 6px 0; background:#f6f7fc; white-space:pre-wrap; overflow-wrap:anywhere; }
+.experience-validation-text[data-expanded="false"] { max-height:3lh; overflow:hidden; }
 .experience-anchors { display:flex; flex-wrap:wrap; gap:5px; margin:0; padding:0; list-style:none; }
 .experience-anchors li { max-width:100%; padding:2px 7px; border-radius:5px; background:#f2f4f9; color:#53637b; font-size:11px; overflow-wrap:anywhere; }
 .memory-section { margin-top:8px; }

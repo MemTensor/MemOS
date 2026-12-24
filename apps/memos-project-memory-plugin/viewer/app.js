@@ -512,6 +512,32 @@ function experienceSteps(method) {
   return steps.every((step, index) => step?.[1] === String(index + 1)) ? steps.map(step => step[2]) : [];
 }
 
+let experienceValidationId = 0;
+function experienceValidation(text) {
+  const section = el('section', '', 'experience-section experience-validation-section');
+  const heading = el('div', '', 'experience-validation-heading');
+  const quote = el('blockquote', '', 'experience-validation');
+  const content = el('div', text, 'experience-validation-text');
+  content.id = `experience-validation-${++experienceValidationId}`;
+  attr(content, 'data-expanded', 'false');
+  const toggle = el('button', t("展开全文"), 'text-button experience-validation-toggle');
+  toggle.type = 'button'; toggle.hidden = true;
+  attr(toggle, 'aria-expanded', 'false'); attr(toggle, 'aria-controls', content.id);
+  toggle.addEventListener('click', () => {
+    const expanded = toggle.getAttribute('aria-expanded') !== 'true';
+    attr(toggle, 'aria-expanded', String(expanded)); attr(content, 'data-expanded', String(expanded));
+    setText(toggle, expanded ? t("收起") : t("展开全文"));
+  });
+  heading.append(el('h4', t("验证原话")), toggle); quote.append(content); section.append(heading, quote);
+  return section;
+}
+function updateExperienceValidationToggles() {
+  for (const section of $('#memory-entries').querySelectorAll('.experience-validation-section')) {
+    const text = section.querySelector('.experience-validation-text'), toggle = section.querySelector('.experience-validation-toggle');
+    toggle.hidden = toggle.getAttribute('aria-expanded') !== 'true' && text.scrollHeight <= text.clientHeight;
+  }
+}
+
 function renderMemoryExperience(article, record) {
   const fields = { ...record, ...record.card };
   const first = (...values) => values.find(value => memoryValueText(value).trim());
@@ -557,7 +583,7 @@ function renderMemoryExperience(article, record) {
   const rationale = memoryValueText(fields.why);
   if (rationale.trim()) appendSection(t("原因或取舍"), el('p', rationale));
   const validation = memoryValueText(fields.validation);
-  if (validation.trim()) appendSection(t("验证原话"), el('blockquote', validation, 'experience-validation'));
+  if (validation.trim()) article.append(experienceValidation(validation));
 
   const anchors = (Array.isArray(fields.anchors) ? fields.anchors : [fields.anchors]).map(memoryValueText).filter(anchor => anchor.trim());
   if (anchors.length) {
@@ -612,6 +638,7 @@ function renderMemoryEntries(placeholder = t("该分类暂无记录")) {
   }
   if (!memory.entries?.entry_detail_list.length) empty(entries, placeholder);
   memoryPagination('#memory-entry-pages', memory.entries, loadMemoryEntries);
+  updateExperienceValidationToggles();
   if (focusKey) [...document.querySelectorAll('[data-memory-key]')].find(item => item.dataset.memoryKey === focusKey)?.focus({preventScroll:true});
 }
 
@@ -1414,6 +1441,7 @@ window.addEventListener('hashchange', () => {
   clearNotices(); const report = pageNotifier();
   window.scrollTo({ top: 0 }); return reload().catch(error => report(errorText(error.message), true));
 });
+window.addEventListener('resize', updateExperienceValidationToggles);
 document.querySelectorAll('[data-page]').forEach((node) => node.addEventListener('click', () => showPage(node.dataset.page)));
 $('#memory-agent').addEventListener('change', () => {
   memoryFilters.agent = $('#memory-agent').value;

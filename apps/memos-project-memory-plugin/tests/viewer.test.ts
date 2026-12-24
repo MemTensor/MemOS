@@ -129,7 +129,7 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
     children: Element[] = []; value = ''; className = ''; hidden = false; disabled = false; open = false; focused = false; isConnected = true;
     attributes: Record<string, string> = {}; dataset: Record<string, string> = {}; elements: Record<string, Element> = {};
     listeners: Record<string, (...args: any[]) => any> = {}; classList = { toggle() {} }; private content = '';
-    tagName: string;
+    tagName: string; scrollHeight = 0; clientHeight = 0;
     constructor(tagName = 'div') { this.tagName = tagName; }
     set textContent(value: string) { this.content = value; this.children = []; }
     get textContent(): string { return this.content + this.children.map(child => child.textContent).join(''); }
@@ -189,7 +189,9 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
     const view = await import('../viewer/view.js');
     const source = (await readFile(new URL('../viewer/app.js', import.meta.url), 'utf8'))
       .replace(/^import .*?;\n/, '').replace(/\nreload\(\)\.catch\([\s\S]*$/, '');
-    const context: any = {...view, document, Date, URLSearchParams, window:{location:{hash:'#memories'}, addEventListener(){}},
+    const windowListeners: Record<string, () => void> = {};
+    const context: any = {...view, document, Date, URLSearchParams, window:{location:{hash:'#memories'},
+      addEventListener(name: string, callback: () => void) { windowListeners[name] = callback; }},
       fetch: async (path: string) => {
         requests.push(path);
         const data = path === '/api/config' ? {connectionConfigured:true} : path === '/api/health' ? health
@@ -202,7 +204,7 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
       const target = node(selector).querySelectorAll('button').find(item => item.textContent.includes(label));
       assert.ok(target, label); return target.click();
     };
-    return {start: context.start, review: context.review, queryAt: context.queryAt, node, requests, click, window: context.window};
+    return {start: context.start, review: context.review, queryAt: context.queryAt, node, requests, click, window: context.window, windowListeners};
   }
   test('review actions stay local until the user confirms the exact batch', async () => {
     const h = await harness(path => path === '/api/upload-reviews' ? {queued:2} : {
@@ -421,6 +423,21 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
     assert.equal(metadata.open, false);
     assert.match(metadata.textContent, /xp-1/);
     assert.match(plain!.textContent, /旧记录只有一段正文/);
+    const validation = structured!.querySelector('.experience-validation-text')!;
+    const expand = structured!.querySelector('.experience-validation-toggle')!;
+    assert.equal(expand.hidden, true);
+    assert.equal(expand.getAttribute('aria-expanded'), 'false');
+    assert.equal(validation.getAttribute('data-expanded'), 'false');
+    validation.clientHeight = 60;
+    validation.scrollHeight = 100;
+    h.windowListeners.resize!();
+    assert.equal(expand.hidden, false);
+    await expand.click();
+    assert.equal(validation.getAttribute('data-expanded'), 'true');
+    assert.equal(expand.textContent, '收起');
+    await expand.click();
+    assert.equal(validation.getAttribute('data-expanded'), 'false');
+    assert.equal(expand.textContent, '展开全文');
   });
 }
 

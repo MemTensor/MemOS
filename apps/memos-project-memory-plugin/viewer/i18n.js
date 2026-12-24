@@ -78,6 +78,8 @@ const english = {
   "做法": "Approach",
   "原因或取舍": "Rationale",
   "验证原话": "Validation quote",
+  "展开全文": "Show full quote",
+  "收起": "Show less",
   "关联位置": "References",
   "片段 ID": "Segment ID",
   "角色 ID": "Role ID",
