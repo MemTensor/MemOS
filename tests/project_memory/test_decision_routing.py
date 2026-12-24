@@ -53,8 +53,10 @@ def test_reject_history_selected_only_for_a_different_draft():
     }
     old = [db.event(i, 1) for i in "ab"]
     new = [db.event(i, 2) for i in "xy"]
-    with pytest.raises(ModelError, match="unselected"):
-        status.judge_batch(hub, old, new, history_matches={"x": [{"id": "a"}], "y": [{"id": "b"}]})
+    changes = status.judge_batch(
+        hub, old, new, history_matches={"x": [{"id": "a"}], "y": [{"id": "b"}]}
+    )
+    assert changes["x"]["status"] == 0 and "reject" in changes["y"] and "a" not in changes
 
 
 def test_displaced_conflict_stays_with_archived_rule_after_a_split():
@@ -147,8 +149,9 @@ def test_late_event_cannot_restore_previously_retired_scope():
         "partial_replacements": [],
         "actions": [db.change("a", "archived", "x"), db.change("x", "active")],
     }
-    with pytest.raises(ModelError, match="older event"):
-        status.judge_batch(hub, [old], [db.event("x", 2)], retained={})
+    changes = status.judge_batch(hub, [old], [db.event("x", 2)], retained={})
+    assert changes and all("reject" in change for change in changes.values())
+    assert "older event" in hub.write.call_args.args[2]["validation_error"]
 
 
 def test_real_store_judges_first_add_then_selects_history_and_skips_replay(setup, monkeypatch):
@@ -362,8 +365,9 @@ def test_same_batch_split_persists_both_sides_and_replays(setup, monkeypatch, se
 def test_split_needs_a_later_incoming_replacement(day):
     hub = Mock()
     hub.write.return_value = _partial("a", "b")
-    with pytest.raises(ModelError, match="later"):
-        status.judge_batch(hub, [], [_event("a", 2, OLD), _event("b", day, NEW)], retained={})
+    changes = status.judge_batch(hub, [], [_event("a", 2, OLD), _event("b", day, NEW)], retained={})
+    assert changes and all("reject" in change for change in changes.values())
+    assert "later" in hub.write.call_args.args[2]["validation_error"]
 
 
 @pytest.mark.parametrize("mode", ["missing", "partial", "timeout", "malformed", "open"])
@@ -400,14 +404,14 @@ def test_inline_selection_cannot_grant_other_candidates():
         "selection": {"x": "matched", "x:b": "replace:b.c1"},
         "actions": [db.change("b", "archived", "x"), db.change("x", "active")],
     }
-    with pytest.raises(ModelError, match="dec.select"):
-        status._route(
-            hub,
-            [_event("a", 1, OLD), _event("b", 1, OLD)],
-            [_event("x", 2, NEW)],
-            {"x": ["a"]},
-            None,
-        )
+    updates = status._route(
+        hub,
+        [_event("a", 1, OLD), _event("b", 1, OLD)],
+        [_event("x", 2, NEW)],
+        {"x": ["a"]},
+        None,
+    )
+    assert "reject" in updates["x"] and "b" not in updates
     hub.judge.assert_called_once()
     assert hub.write.call_count == 2
 
@@ -429,5 +433,6 @@ def test_inline_status_checkpoint_preserves_matches_and_draft_boundaries():
             status._route(hub, old, [_event("x", 2, NEW)], {"x": ["a", "b"]}, None, deps)
         assert deps == {"x": ["a"]}
     hub.write.assert_called_once()
-    with checkpoints(saved, saved.update), pytest.raises(ModelError, match="dec.select"):
-        status._route(hub, old, [_event("x", 2, NEW)], {"x": ["b"]}, None, {})
+    with checkpoints(saved, saved.update):
+        updates = status._route(hub, old, [_event("x", 2, NEW)], {"x": ["b"]}, None, {})
+        assert "reject" in updates["x"]

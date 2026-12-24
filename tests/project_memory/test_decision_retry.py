@@ -11,13 +11,10 @@ from memos.project_dbs.item import AddStage
 from memos.project_memory import decision_status
 from memos.project_memory.add_extraction import jsonable
 from memos.project_memory.add_queue import Worker
-from memos.project_memory.add_queue.steps import entries
 from memos.project_memory.add_store import json_value
-from memos.project_memory.config import S4Settings
 from memos.project_memory.decision_status import judge_batch
 from memos.project_memory.entry_checkpoint import checkpoints, decision_versions
-from memos.project_memory.entry_quota import RetryQuota
-from memos.project_memory.judge import Answer, ModelError
+from memos.project_memory.judge import Answer, ModelError, ModelRequestError
 from tests.project_memory import test_add_runtime as queue
 from tests.project_memory import test_decision_retained as partial
 from tests.project_memory import test_decision_status as status
@@ -39,16 +36,18 @@ def test_only_latest_output_and_error_follow_the_same_window():
         {"actions": [change("d3", "active")]},
     ]
     hub = Mock()
-    hub.write.side_effect = replies
+    hub.write.side_effect = [
+        reply for plan in replies[:-2] for reply in (plan, ModelRequestError("offline"))
+    ] + replies[-2:]
     saved = {}
-    for _ in range(2):
-        with checkpoints(saved, saved.update), pytest.raises(ModelError):
+    for _ in replies[:-2]:
+        with checkpoints(saved, saved.update), pytest.raises(ModelRequestError):
             judge_batch(hub, old, new)
         saved = json.loads(json.dumps(saved))
     with checkpoints(saved, saved.update):
         assert set(judge_batch(hub, old, new)) == {"d3"}
-    assert hub.write.call_count == 6
-    first, *later = hub.write.call_args_list
+    assert hub.write.call_count == 10
+    first, *later = [hub.write.call_args_list[0], *hub.write.call_args_list[1::2]]
     assert "validation_error" not in first.args[2]
     for call, previous in zip(later, replies[:-1], strict=True):
         _, prompt, inputs = call.args
@@ -67,7 +66,7 @@ def test_changed_inputs_restart_without_feedback(changed):
     saved = {}
     matches = {"d1": [{"id": "d0"}]}
     hub = Mock()
-    hub.write.return_value = {"actions": []}
+    hub.write.side_effect = [{"actions": []}, ModelRequestError("offline")]
     labels = {"old": "d0", "draft": "d1"}
     versions = {"old": (0, None, 1)}
     with (
@@ -86,6 +85,7 @@ def test_changed_inputs_restart_without_feedback(changed):
         labels = {"old": "d0", "other": "d1"}
     elif changed == "matches":
         matches["d1"][0]["relation"] = "possible_update"
+    hub.write.side_effect = None
     hub.write.return_value = {"actions": [change("d1", "active")], "partial_replacements": []}
     with checkpoints(saved, saved.update), decision_versions(labels, versions):
         judge_batch(
@@ -99,26 +99,34 @@ def test_retry_carries_disputed_scope_across_claims():
     old, new, updates, split = partial._case()
     full = {"actions": partial._actions(updates), "partial_replacements": []}
     hub, saved = Mock(), {}
-    hub.write.side_effect = [{**full, "partial_replacements": [split]}, full, full, full]
-    for _ in range(2):
-        with checkpoints(saved, saved.update), pytest.raises(ModelError, match="unverified"):
-            judge_batch(hub, [old], [new], retained={})
+    hub.write.side_effect = [
+        {**full, "partial_replacements": [split]},
+        ModelRequestError("offline"),
+        full,
+        full,
+    ]
+    with checkpoints(saved, saved.update), pytest.raises(ModelRequestError):
+        judge_batch(hub, [old], [new], retained={})
+    with checkpoints(saved, saved.update):
+        changes = judge_batch(hub, [old], [new], retained={})
+        assert set(changes) == {"D2"} and "reject" in changes["D2"]
+    assert "unverified" in hub.write.call_args.args[2]["validation_error"]
     assert hub.write.call_args_list[1].args[2]["previous_partial_replacements"] == [split]
-    assert hub.write.call_args_list[2].args[2]["previous_partial_replacements"] == []
+    assert hub.write.call_args_list[3].args[2]["previous_partial_replacements"] == []
 
 
 def test_inline_selection_is_feedback_only():
     hub, saved = Mock(), {}
     hub.write.return_value = {"selection": {"bad": []}, "actions": [], "debug": "private"}
-    for _ in range(2):
-        with checkpoints(saved, saved.update), pytest.raises(ModelError):
-            judge_batch(
-                hub,
-                [event("d0", 1)],
-                [event("d1", 2)],
-                history_matches={"d1": [{"id": "d0", "pending": True}]},
-            )
-    assert hub.write.call_args_list[2].args[2]["previous_selection"] == {"bad": []}
+    with checkpoints(saved, saved.update):
+        changes = judge_batch(
+            hub,
+            [event("d0", 1)],
+            [event("d1", 2)],
+            history_matches={"d1": [{"id": "d0", "pending": True}]},
+        )
+    assert "reject" in changes["d1"]
+    assert hub.write.call_args_list[1].args[2]["previous_selection"] == {"bad": []}
     assert "private" not in str(saved)
 
 
@@ -128,8 +136,8 @@ def test_validated_window_is_skipped_without_losing_later_feedback():
     hub, saved = Mock(), {}
     hub.write.side_effect = [
         first,
-        {"actions": []},
         {"actions": [change("d13", "active")]},
+        ModelRequestError("offline"),
         {"actions": [change("d12", "active")]},
     ]
     with checkpoints(saved, saved.update), pytest.raises(ModelError):
@@ -142,10 +150,14 @@ def test_validated_window_is_skipped_without_losing_later_feedback():
 
 def test_malformed_field_cannot_poison_checkpoint():
     hub, saved = Mock(), {}
-    hub.write.return_value = {"actions": [change("bad\x00id", "active")]}
+    hub.write.side_effect = [
+        {"actions": [change("bad\x00id", "active")]},
+        ModelRequestError("offline"),
+    ]
     with checkpoints(saved, saved.update), pytest.raises(ModelError):
         judge_batch(hub, [], [event("d0", 1)])
     assert "\\u0000" not in json.dumps(saved)
+    hub.write.side_effect = None
     hub.write.return_value = {"actions": [change("d0", "active")]}
     with checkpoints(saved, saved.update):
         judge_batch(hub, [], [event("d0", 1)])
@@ -153,16 +165,12 @@ def test_malformed_field_cannot_poison_checkpoint():
 
 
 @pytest.mark.parametrize(("recover", "bump_version"), [(True, False), (False, False), (True, True)])
-def test_claims_refresh_recall_and_carry_feedback_until_recovery_or_quota_exhaustion(
+def test_claims_refresh_recall_and_carry_feedback_after_request_interruption(
     setup, monkeypatch, recover, bump_version
 ):
     monkeypatch.setenv("PROJECT_MEMORY_DECISION_STATUS_TOP_K", "16")
     monkeypatch.setenv("PROJECT_MEMORY_DECISION_SELECT", "true")
     monkeypatch.setenv("PROJECT_MEMORY_DECISION_PARTIAL", "true")
-    # Keep the guaranteed retries and disable optional retries, independent of
-    # quota accumulated by unrelated tests in the same process.
-    policy = S4Settings(retry_ratio=0.0)
-    monkeypatch.setattr(entries, "quota", RetryQuota(policy))
     store, _, _, _, space, project = setup
     prior = status.stage(store, space, "prior", 1, "pool size")
     status.commit(store, status.prepare(store, prior, status.active))
@@ -179,17 +187,16 @@ def test_claims_refresh_recall_and_carry_feedback_until_recovery_or_quota_exhaus
     def write(scope, prompt, inputs):
         assert scope == "dec.status"
         calls.append(inputs)
+        if len(calls) == 2:
+            raise ModelRequestError("offline")
         key = (
             inputs["new_decisions"][0]["id"]
-            if recover and len(calls) == 6
+            if recover and len(calls) == 4
             else f"d{10 + len(calls)}"
         )
         return {"actions": [change(key, "active")], "partial_replacements": []}
 
-    # Recover on call six or consume all guaranteed rounds, then claim once
-    # more to verify the budget gate runs before recall and model calls.
-    rounds = 3 if recover else 1 + policy.guaranteed_retries
-    for index in range(rounds + int(not recover)):
+    for index in range(2):
         hub = Mock()
         hub.judge.return_value = {
             "d1": Answer("d1", "matched"),
@@ -207,35 +214,18 @@ def test_claims_refresh_recall_and_carry_feedback_until_recovery_or_quota_exhaus
                 )
         Worker(project, step, 1, lease).run_job(project.claim_job(step.stage, lease))
         episode = store.load_episode("batch")
-        if index == rounds:
-            hub.write.assert_not_called()
-            assert recall.call_count == rounds
-            assert episode["error"]["retry_exhausted"]
-        else:
-            assert hub.write.call_count == 2
-            assert recall.call_count == index + 1
-            if not recover or index < rounds - 1:
-                assert episode["stage"] == 4
-    assert len(calls) == 2 * rounds
-    assert episode["stage"] == (5 if recover else 6)
-    if recover:
-        assert "s4_checkpoint" not in episode["organize_result"]
-    else:
-        # The quota gate fails the job before the next write. The checkpoint
-        # still contains the final rejected plan, never a validated result.
-        assert episode["error"]["reason"] == "MODEL_CALL_FAILED"
-        records = episode["organize_result"]["s4_checkpoint"]["records"]
-        feedback = records["dec.status.retry"]["state"]["feedback"]
-        last_id = f"d{10 + len(calls)}"
-        assert feedback["previous_actions"] == [change(last_id, "active")]
-        assert last_id in feedback["validation_error"]
+        assert hub.write.call_count == 2
+        assert recall.call_count == index + 1
+        assert episode["stage"] == (4 if index == 0 else 5)
+    assert "s4_checkpoint" not in episode["organize_result"]
     for index, inputs in enumerate(calls[1:], 1):
         assert inputs["existing_decisions"][0]["content"] == "pool size"
         if index == 2 and bump_version:
             assert "previous_actions" not in inputs and "validation_error" not in inputs
             continue
-        assert inputs["previous_actions"] == [change(f"d{10 + index}", "active")]
-        assert f"d{10 + index}" in inputs["validation_error"]
+        previous = "d11" if index in (1, 2) else "d13"
+        assert inputs["previous_actions"] == [change(previous, "active")]
+        assert previous in inputs["validation_error"]
     with store.transaction() as cur:
         cur.execute("SELECT count(*) AS n FROM project_entries")
         assert cur.fetchone()["n"] == 1 + int(recover)

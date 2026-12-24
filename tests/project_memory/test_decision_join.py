@@ -8,7 +8,7 @@ from memos.project_memory.add_index import index_changeset
 from memos.project_memory.add_merge import StaleSnapshot, prepare_merge
 from memos.project_memory.add_store import json_value
 from memos.project_memory.decision_status import judge_batch
-from memos.project_memory.judge import Answer, ModelError
+from memos.project_memory.judge import Answer
 from memos.project_memory.store import Scope
 from tests.project_memory import test_decision_status as db
 from tests.project_memory.test_decision_routing import _same_batch_plan
@@ -168,8 +168,8 @@ def test_reject_invalid_joins(actions):
         db.event("unselected", 1),
         dict(db.event("c", 1, 2), parent_decision_id="a"),
     ]
-    with pytest.raises(ModelError):
-        judge_batch(hub, old, [db.event("n", 2)], history_matches={"n": [{"id": "a"}]})
+    changes = judge_batch(hub, old, [db.event("n", 2)], history_matches={"n": [{"id": "a"}]})
+    assert changes and all("reject" in change for change in changes.values())
 
 
 def test_join_cannot_target_a_join_or_a_later_version():
@@ -177,15 +177,20 @@ def test_join_cannot_target_a_join_or_a_later_version():
     hub.write.return_value = {
         "actions": [db.change("first", "active"), join("second", "first"), join("third", "second")],
     }
-    with pytest.raises(ModelError, match="final active"):
-        judge_batch(hub, [], [db.event("first", 1), db.event("second", 2), db.event("third", 3)])
+    changes = judge_batch(
+        hub, [], [db.event("first", 1), db.event("second", 2), db.event("third", 3)]
+    )
+    assert changes and all("reject" in change for change in changes.values())
+    assert "final active" in hub.write.call_args.args[2]["validation_error"]
     hub.write.return_value = {"actions": [join("early", "later")]}
     root = dict(db.event("later", 1), effective_time=db.event("split", 3)["chat_time"])
-    with pytest.raises(ModelError, match="earlier or concurrent"):
-        judge_batch(hub, [root], [db.event("early", 2)])
+    changes = judge_batch(hub, [root], [db.event("early", 2)])
+    assert changes and all("reject" in change for change in changes.values())
+    assert "earlier or concurrent" in hub.write.call_args.args[2]["validation_error"]
     hub.write.return_value = {"actions": [db.change("later", "active"), join("early", "later")]}
-    with pytest.raises(ModelError, match="earlier or concurrent"):
-        judge_batch(hub, [], [db.event("early", 1), db.event("later", 2)])
+    changes = judge_batch(hub, [], [db.event("early", 1), db.event("later", 2)])
+    assert changes and all("reject" in change for change in changes.values())
+    assert "earlier or concurrent" in hub.write.call_args.args[2]["validation_error"]
 
 
 def test_out_of_order_confirmation_cannot_retire_a_newer_decision():
@@ -193,8 +198,9 @@ def test_out_of_order_confirmation_cannot_retire_a_newer_decision():
     hub.write.return_value = {
         "actions": [db.change("later", "archived", "early"), db.change("early", "active")]
     }
-    with pytest.raises(ModelError, match="older event cannot retire"):
-        judge_batch(hub, [db.event("later", 2)], [db.event("early", 1)])
+    changes = judge_batch(hub, [db.event("later", 2)], [db.event("early", 1)])
+    assert changes and all("reject" in change for change in changes.values())
+    assert "older event cannot retire" in hub.write.call_args.args[2]["validation_error"]
 
 
 def test_multiple_confirmations_and_a_different_scope_in_one_status_call():
@@ -255,8 +261,8 @@ def test_reject_ambiguous_legacy_and_mixed_responses():
     ):
         hub.reset_mock()
         hub.write.return_value = bad
-        with pytest.raises(ModelError):
-            judge_batch(hub, [db.event("d0", 1)], [db.event("d1", 2)])
+        changes = judge_batch(hub, [db.event("d0", 1)], [db.event("d1", 2)])
+        assert changes and all("reject" in change for change in changes.values())
         assert hub.write.call_count == 2
 
 

@@ -59,15 +59,19 @@ def test_rejected_drafts_do_not_become_history_or_repeat_on_resume():
 def test_invalid_rejection_cannot_change_history(actions):
     hub = Mock()
     hub.write.return_value = {"actions": actions}
-    with pytest.raises(ModelError):
-        judge_batch(hub, [event("old", 1)], [event("x", 2)])
+    changes = judge_batch(hub, [event("old", 1)], [event("x", 2)])
+    assert set(changes) == {"x"}
+    if actions[0]["id"] == "old":
+        assert changes["x"]["status"] == 0
+    else:
+        assert "reject" in changes["x"]
 
 
 def test_rejected_question_cannot_be_a_confirmation_target():
     hub = Mock()
     hub.write.return_value = {"actions": [reject("x"), change("y", "join", "x")]}
-    with pytest.raises(ModelError):
-        judge_batch(hub, [], [event("x", 1), event("y", 2)])
+    changes = judge_batch(hub, [], [event("x", 1), event("y", 2)])
+    assert changes and all("reject" in change for change in changes.values())
 
 
 def test_inline_selection_rejects_question_and_keeps_confirmation_in_one_call():

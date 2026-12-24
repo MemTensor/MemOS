@@ -69,8 +69,9 @@ def _reject_retained(old, new, updates, split):
     }
     hub.write.return_value["retained_verified"] = {"D1": False}
     parts = {}
-    with pytest.raises(ModelError, match="verify retained scope"):
-        judge_batch(hub, [old], [new], retained=parts)
+    changes = judge_batch(hub, [old], [new], retained=parts)
+    assert changes and all("reject" in change for change in changes.values())
+    assert "verify retained scope" in hub.write.call_args.args[2]["validation_error"]
     assert not parts and hub.write.call_count == 2
     hub.judge.assert_not_called()
     _, prompt, inputs = hub.write.call_args.args
@@ -562,8 +563,9 @@ def test_unconfirmed_scope_never_publishes_even_on_retry(verdict):
     if verdict:
         hub.write.return_value["retained_verified"] = {"D1": verdict}
     parts = {}
-    with pytest.raises(ModelError, match="scope"):
-        judge_batch(hub, [old], [new], retained=parts)
+    changes = judge_batch(hub, [old], [new], retained=parts)
+    assert changes and all("reject" in change for change in changes.values())
+    assert "scope" in hub.write.call_args.args[2]["validation_error"]
     assert not parts
     assert hub.write.call_count == 2
     assert "scope" in hub.write.call_args.args[2]["validation_error"]
@@ -596,6 +598,7 @@ def test_retry_cannot_discard_an_unverified_remainder():
         {"actions": _actions(updates), "partial_replacements": groups} for groups in ([split], [])
     ]
     parts = {}
-    with pytest.raises(ModelError, match="scope"):
-        judge_batch(hub, [old], [new], retained=parts)
+    changes = judge_batch(hub, [old], [new], retained=parts)
+    assert changes and all("reject" in change for change in changes.values())
+    assert "scope" in hub.write.call_args.args[2]["validation_error"]
     assert parts == {}
