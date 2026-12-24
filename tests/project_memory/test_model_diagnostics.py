@@ -89,3 +89,36 @@ def test_switch_fallback_never_includes_exception_text(caplog):
         assert not judge_switch(hub, [{}, {}], None).starts
     assert "private-text" not in caplog.text
     assert "scope=episode.switch" in caplog.text and "action=fallback" in caplog.text
+
+
+@pytest.mark.parametrize("mode", ["success", "error", "backup"])
+def test_project_model_timer_and_adapter_never_log_payloads(caplog, mode):
+    from memos.llms.openai import OpenAILLM
+
+    llm = Mock()
+    llm.generate = OpenAILLM.generate.__get__(llm)
+    llm.use_backup_client = mode == "backup"
+    llm._build_request_body.return_value = {"model": "test", "messages": ["private-prompt"]}
+    llm._parse_response.return_value = '{"ok":true}'
+    response = Mock(usage=None)
+    response.model_dump_json.return_value = "private-response"
+    with (
+        patch("memos.llms.openai.rate_limit.create_completion") as request,
+        caplog.at_level("INFO"),
+    ):
+        request.side_effect = (
+            [response] if mode == "success" else [ConnectionError("private-error"), response]
+        )
+        with model_log_context(scene="organize_entries", episode_id="ep", token="private-token"):
+            backend = LLMBackend(llm, retries=0)
+            if mode == "error":
+                with pytest.raises(ModelError):
+                    backend.generate("dec.status", "private-prompt", None)
+            else:
+                assert backend.generate("dec.status", "private-prompt", None) == {"ok": True}
+    assert "private-" not in caplog.text
+    assert "scope=dec.status" in caplog.text and "episode_id=ep" in caplog.text
+    assert "[TIMER_WITH_STATUS]" in caplog.text
+    if mode == "error":
+        assert "ConnectionError" in caplog.text
+    response.model_dump_json.assert_not_called()
