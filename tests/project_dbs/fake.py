@@ -223,7 +223,7 @@ class FakeProjectDB(BaseProjectDB):
                 if k in self._topics
             ]
 
-    def get_entry(self, entry_id):
+    def get_entry(self, entry_id, *, cur=None):
         with self._lock:
             row = self._rows.get(entry_id)
             if row is None or (row["status"] != ACTIVE and row["parent_decision_id"] is None):
@@ -483,7 +483,7 @@ class FakeProjectDB(BaseProjectDB):
     def search_turns_by_embedding(self, cur, space_ids, query_vec, top_k=20):
         raise NotImplementedError
 
-    def find_episode(self, memory_id, space_ids, conversation_key=None):
+    def find_episode(self, memory_id, space_ids, conversation_key=None, *, cur=None):
         raise NotImplementedError
 
     # ---------- Add: not implemented (the fake keeps no Episodes or messages) ----------
