@@ -46,7 +46,11 @@ class Writer:
         return [inputs for mine, inputs in self.calls if mine == scope]
 
     def prompts_for(self, scope):
-        return [prompt for mine, prompt in self.calls if mine == scope]
+        return [
+            prompt
+            for (mine, _), prompt in zip(self.calls, self.prompts, strict=True)
+            if mine == scope
+        ]
 
 
 def row(mid, role, content, task="task-current", **extra):

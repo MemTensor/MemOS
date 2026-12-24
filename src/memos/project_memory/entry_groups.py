@@ -82,7 +82,11 @@ def refresh_candidates(store: Any, changes: dict) -> None:
             dirty = {
                 key for key in batch["rows"] if batch["candidates"].get(key) != candidates.get(key)
             }
-        batch.update(guard=guard, dirty=dirty, refreshed=selected)
+        # A concurrent delivery can create an objection outside the ranked candidates.
+        from .decision_status import _redelivered_ids
+
+        refreshed = selected + _redelivered_ids(cur, space, batch["rows"])
+        batch.update(guard=guard, dirty=dirty, refreshed=refreshed)
 
 
 def _overwrite_edge(batch: dict, incoming: list[str]) -> dict | None:
@@ -175,12 +179,13 @@ def apply_groups(
             # Another commit after the last read. No query or model work under the lock.
             dirty.update(rows.keys() - snapshot.keys())
         selected = list(snapshot) + batch.get("refreshed", [])
-    from .decision_join import joined_replays
+    from .decision_join import joined_replays, objection_replays
 
     replays = batch.get("joined_replays", {})
     actual = joined_replays(cur, space, rows)
-    dirty.update(key for key in rows if replays.get(key) != actual.get(key))
     prior = _read(cur, space, list(rows) + list(replays.values()), lock=True, selected=selected)
+    actual = {**objection_replays(rows, prior), **actual}
+    dirty.update(key for key in rows if replays.get(key) != actual.get(key))
     current = _snapshot(prior)
     changed = {k for k in snapshot.keys() | current.keys() if snapshot.get(k) != current.get(k)}
     changed.update(

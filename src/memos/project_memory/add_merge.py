@@ -103,19 +103,12 @@ verbatim reuse. If uncertain, retain the language of the existing overview. Pres
 - Extract still-valid goals, context and state from previous_summary and previous_description,
   which may be empty or cluttered with entry details. Discard temporary measures from the
   old description unless explicitly confirmed as the current approach.
-- Start with the incoming episode_summaries, in chronological order. Apply their confirmed
-  changes to this Topic first, even if they contradict or never appear in evidence.timeline.
-  Backfilled items marked [earlier] predate the previous overview. Never roll it back for them.
-- evidence.timeline is historical reference only (up to five prior events, newest first).
-  It predates the current Add. Use it only to prune stale detail from the previous overview.
-  Never use it as a checklist, a prerequisite for reporting progress or a veto on new facts.
-  When cleaning old text, keep only the current impact of recent events, essential conclusions,
-  the governing approach, unresolved blockers and active plans. Drop anything superseded.
-  A timeline decision can specify a method or request work. Use the adopted method in the
-  approach. A request belongs in the plan until evidence confirms that same work was done.
-  Never transfer completion from one deliverable to another. Verify against decisions.
-  Experiences describe lessons. History is superseded.
-  List order cannot establish which conclusion is in effect. Drafts alone cannot prove adoption.
+- episode_summaries are incoming reports, oldest to newest by chat time. They can establish
+  a new rule or outcome on their own. Decisions and timeline entries are written in parallel.
+- evidence.decisions is the stored baseline. evidence.timeline is historical reference only
+  (up to five prior events, newest first). Use it only to prune old detail. Neither can veto
+  a newer confirmed change. Experiences are lessons. History is retired.
+  Drafts alone cannot prove adoption.
 - Address validation_error on retry. Only use previous_output and previous_length for
   compression. Shorten only fields over the limit indicated by validation_error. Keep the
   other field unchanged. The previous output and its length supply no factual evidence.
@@ -126,6 +119,21 @@ Keep only clauses that directly affect this Topic's goal, background, approach o
 Remove unrelated work from the old overview. Check the subject of each clause before output.
 For "Export paused, search launched", write only "Export is paused" for export. Co-occurrence
 does not imply dependency. Never copy unrelated clauses. Keep the filtering process private.
+
+## Resolve the current state before writing
+For each rule, method or milestone, match the same deliverable, environment and scope.
+Read episode_summaries from the end. Use the latest confirmed statement for that fact,
+even without words like "changed" or "replaced". Within a report follow the final choice.
+Keep still-valid facts and outstanding plans. A changed rule alone does not complete the work.
+If only a proposal, personal trial or different environment is new, omit it completely.
+Example: Production requires approval. A sandbox skips approval. For the production Topic,
+both paragraphs must describe production only. Do not report sandbox progress.
+evidence.backfill predates the previous overview. Ignore it for current state. When the
+order is unknown, do not pick a winner by position. If the text cannot resolve a conflict,
+say that confirmation is needed.
+Example: The old brief, decision and timeline all require four reviewers. A later report
+confirms two reviewers for the same release. Write only the two-reviewer rule and say the
+requirement is confirmed. If two was only suggested, keep four. Never claim the review passed.
 
 ## summary
 Start with an action and state the goal that holds across versions in one sentence.
@@ -168,6 +176,11 @@ say nothing about implementation. A proposal is not a decision. An explicit revo
 by a new choice does not prove deployment. Partial success does not prove completion. Correct
 overstatements in old text. Omit past development and testing once released.
 
+Apply approval only to the reviewed object. Omit personal tool defaults that have
+no effect on shared work. Never compare them with an approved limit or infer a need
+to align them. If local testing reveals a release blocker, report the blocker and
+its scope. Include a setting only if the team adopted it or it explains that impact.
+
 Final edit: Read each clause on its own. Remove any clause that names a former method,
 a discarded option or an expired plan, including the fact of its cancellation. Lead with
 the surviving approach directly. State a blocker once. Do not mention a replaced value
@@ -182,14 +195,14 @@ Description: "<approach_prefix>The method is unspecified.\\n\\n<progress_prefix>
 
 # Put the style cue after long evidence, keeping the entire user message a JSON object.
 _BRIEF_REMINDER = (
+    "Leave incidental personal settings out of all paragraphs. Keep shared impact, including blockers found locally. "
     "Write an executive brief, about 100 Chinese characters or 40 English words TOTAL. "
     "Use plain sentences of about 15-35 Chinese characters. No semicolons. Avoid a second comma. "
-    "Approach: name the current method, honoring the latest applicable decision. "
-    "Progress: lead with one outcome from the latest applicable episode_summaries. "
-    "Use evidence.timeline only to trim old context. If nothing changed, keep the current state. "
-    "What can the team do now? Add one sentence only for a blocker or scope limit. "
-    "Leave features, parameters, test results and procedural details in the timeline. "
-    "Plan: keep pending confirmations and explicit next steps with dates and owners if given. "
+    "Summary: stable goal only. Exclude values and progress. "
+    "Use evidence.timeline only to trim old context. "
+    "Approach: include the exact governing value and unit when they define acceptance. "
+    "Progress: lead with one outcome. Add one sentence only for a blocker or scope limit. "
+    "Plan: keep explicit next actions with owners and dates. Drop obsolete conditions. "
     "Omit if none. Distinguish work requested from work actually delivered."
 )
 
@@ -555,7 +568,7 @@ def _metadata_inputs(
     limit: int,
     *,
     pending: list[dict] | None = None,
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], str]:
     """Give the newest Episode and recent progress priority over a verbose prior description."""
     remaining = limit
 
@@ -568,12 +581,14 @@ def _metadata_inputs(
         remaining -= size
         return text if size else ""
 
-    # For ties (including missing timestamps), preserve the caller's chronological order.
+    # Reverse again after budgeting to preserve caller order on ties.
     ordered = sorted(episodes, key=lambda ep: time_key(ep.get("last_chat_time")))[::-1]
-    last = time_key(topic.get("last_chat_time"))
+    # Formation reserves a Topic with this batch's end time before it has an overview.
+    # Only a previous description gives us a current state to protect from backfill.
+    last = time_key(topic.get("last_chat_time") if topic.get("topic_description") else None)
 
     def is_backfill(ep: dict) -> bool:
-        return bool(ep.get("last_chat_time")) and time_key(ep["last_chat_time"]) < last
+        return float("-inf") < time_key(ep.get("last_chat_time")) < last
 
     def recent(kind: str, field: str) -> list[dict]:
         return sorted(
@@ -593,7 +608,12 @@ def _metadata_inputs(
 
     # This Add has not published its events yet. Reserve space for the incoming
     # summaries before spending the remaining budget on historical context.
-    summaries = collect(ep.get("episode_summary") for ep in ordered if not is_backfill(ep))
+    current: list[tuple[float, str]] = []
+    for ep in ordered:
+        if not remaining:
+            break
+        if not is_backfill(ep) and (text := take(ep.get("episode_summary"))):
+            current.append((time_key(ep.get("last_chat_time")), text))
     timeline = collect(row.get("content") for row in recent("timeline", "timeline")[:5])
     inputs: dict[str, Any] = {
         "name": topic["topic_name"],
@@ -643,9 +663,42 @@ def _metadata_inputs(
         ),
         "timeline": timeline,
     }
-    earlier = [f"[earlier] {text}" for text in reversed(backfill)]
-    inputs["episode_summaries"] = earlier + summaries[::-1]
-    return inputs
+    if backfill:
+        inputs["evidence"]["backfill"] = backfill[::-1]
+    inputs["episode_summaries"], briefing = _summary_briefing(current)
+    return inputs, briefing
+
+
+def _summary_briefing(current: list[tuple[float, str]]) -> tuple[list[str], str]:
+    """Present budgeted reports oldest first. Only flag a uniquely newest report."""
+    summaries = [text for _, text in reversed(current)]
+    if not current:
+        priority = (
+            "No current update. Preserve the state in previous_description. Ignore older values."
+        )
+    elif len(current) > 1 and (current[0][0] == current[1][0] or current[-1][0] == float("-inf")):
+        priority = (
+            "The final reports in episode_summaries are simultaneous or undated. "
+            "Check whether they specify DIFFERENT values for the same rule. If so, "
+            "without an explicit resolution, neither value is authoritative. "
+            "Write that the rule is pending confirmation and give NO value."
+        )
+    else:
+        if len(current) > 1:
+            summaries[-1] = f"[latest] {summaries[-1]}"
+        priority = (
+            "Check scope BEFORE time. Match each report to the Topic name and existing scope. "
+            "For a production Topic, a change confined to testing leaves production unchanged. "
+            "If no report applies, keep the existing rule and progress, omitting unrelated facts. "
+            "Read applicable episode_summaries from LAST to FIRST. [latest] marks time only. "
+            "Apply the latest confirmed change to the same scope even if stored decisions "
+            "disagree or no timeline event exists. It supersedes even an older 'final' decision "
+            "or cancellation. Exclude other environments, proposals and superseded values "
+            "from ALL paragraphs. If the rule is confirmed, that alone is progress. "
+            "Before returning, delete every obsolete value even in plans and remove "
+            "all details outside the scope named by the Topic."
+        )
+    return summaries, f"{_BRIEF_REMINDER} {priority}"
 
 
 def _active_entries(topic: dict, enabled: frozenset[str]) -> int:
@@ -898,7 +951,9 @@ def topic_metadata(
     never trigger a retry and the compression pass cannot change a scored assignment.
     """
     enabled = enabled_entry_types(entry_types)
-    material = _metadata_inputs(topic, episodes, enabled, limits.metadata_input, pending=pending)
+    material, briefing = _metadata_inputs(
+        topic, episodes, enabled, limits.metadata_input, pending=pending
+    )
     drafted = sum(
         draft.get("kind") in {"decision", "experience"} & enabled
         for episode in episodes
@@ -919,9 +974,7 @@ def topic_metadata(
     inputs = dict(material)
     for _ in range(2):
         try:
-            metadata = hub.write(
-                "episode.metadata", prompt, {**inputs, "briefing": _BRIEF_REMINDER}
-            )
+            metadata = hub.write("episode.metadata", prompt, {**inputs, "briefing": briefing})
         except ModelError:
             continue
         if error := _metadata_error(metadata, material):

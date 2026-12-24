@@ -7,7 +7,9 @@ description: Install or remove MemOS integration for an Agent, and inspect or ch
 
 This project-memory plugin manages installation, updates, and removal through the Viewer's Agent integrations page, and cloud connections through its settings drawer. Commands below target a separately available MemOS CLI with those capabilities. With only this plugin installed, use the Viewer routes.
 
-In Codex, Claude Code and WorkBuddy Desktop, run each operation as a standalone Shell command with literal arguments, for example `memos config show`. The Bash hook binds it to the originating user turn. Avoid pipes, substitutions and compound commands.
+Run each `memos` CLI command as a standalone shell command without chaining, pipes, redirection, variable expansion or command substitution.
+
+In Codex, Claude Code, Kimi Code and WorkBuddy Desktop, run each operation with literal Shell arguments, for example `memos config show`. The Bash hook binds it to the originating user turn.
 
 On other hosts, prefer the native `memos` tool if it explicitly supports the operation, passing only business `args`; otherwise use the supported CLI or Viewer. Report missing capabilities without supplying session identities or environment prefixes. Installation `--agent` remains a business target parameter.
 

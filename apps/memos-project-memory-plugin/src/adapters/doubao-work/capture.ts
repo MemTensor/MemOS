@@ -2,6 +2,7 @@ import { readFile, readdir, realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { Store } from '../../storage/store.ts';
+import { isReasoningPart } from '../_shared/reasoning.ts';
 import { object, messageMetadata, sourceRow } from '../_shared/transcript.ts';
 import type { Message, TraceInput } from '../types.ts';
 import { cachedDoubaoReply, doubaoChatCachePath } from './cache.ts';
@@ -49,12 +50,13 @@ function turnRows(assignment: string, trajectory: string, startedAt: number, end
     if (row.role === 'tool' && (typeof row.content !== 'string' || typeof row.tool_call_id !== 'string')) return;
     if (row.tool_calls !== undefined && (!Array.isArray(row.tool_calls) || row.role !== 'assistant')) return;
     const message: Message = { role: row.role, content: typeof row.content === 'string' ? row.content : '' };
+    if (row.role === 'assistant' && isReasoningPart(row)) message.content = '';
+    if (row.phase === 'commentary') message.phase = row.phase;
     if (row.role === 'tool') message.tool_call_id = row.tool_call_id;
     if (Array.isArray(row.tool_calls)) message.tool_calls = row.tool_calls.map(value => {
       const call = object(value), fn = object(call.function);
       return { id: call.id, type: call.type, function: { name: fn.name, ...(Object.hasOwn(fn, 'arguments') ? { arguments: fn.arguments } : {}) } };
     });
-    if (row.role === 'assistant' && typeof row.reasoning_content === 'string') message.reasoning_content = row.reasoning_content;
     selected.push(messageMetadata(message, row));
   }
   return group >= index ? selected : undefined;
@@ -99,9 +101,14 @@ export async function readDoubaoTurn(turn: DoubaoTurn & { endedAt?: number }, ho
       const trajectory = join(system, 'trajectory.jsonl');
       if (await realpath(trajectory) !== trajectory) return;
       selected = turnRows(assignment, await readFile(trajectory, 'utf8'), turn.startedAt, turn.endedAt);
-      if (!selected || !pairedTools(selected)) return;
+      if (!selected) return;
     }
     if (!selected) return;
+    // Standalone reasoning is empty after projection. Keep native positions for
+    // later messages, but never let those empty rows break a tool/result pair.
+    const positions = new Map(selected.map((message, index) => [message, index]));
+    selected = selected.filter(m => m.role !== 'assistant' || m.tool_calls?.length || String(m.content).trim());
+    if (!pairedTools(selected)) return;
     const last = selected.at(-1)!;
     if (last.role !== 'assistant' || !String(last.content).trim() || last.tool_calls?.length) {
       if (last.role !== 'tool' && last.role !== 'user') return;
@@ -113,8 +120,8 @@ export async function readDoubaoTurn(turn: DoubaoTurn & { endedAt?: number }, ho
     selected.at(-1)!.id = turn.answerId;
     if (turn.endedAt !== undefined) selected.at(-1)!.chat_time ??= new Date(turn.endedAt).toISOString();
     selected[0].chat_time ??= new Date(turn.startedAt).toISOString();
-    const records = selected.map((message, i) => ({
-      sourceId: 'doubao:' + turn.questionId + ':' + i, nativeTurnId: turn.questionId,
+    const records = selected.map(message => ({
+      sourceId: 'doubao:' + turn.questionId + ':' + (positions.get(message) ?? positions.size), nativeTurnId: turn.questionId,
       raw: { type: 'doubao-work.trajectory' }, message,
     }));
     return records;

@@ -2,6 +2,7 @@ import { createInterface } from 'node:readline';
 import { serviceRequest } from '../adapters/_shared/client.ts';
 import { object } from '../adapters/_shared/transcript.ts';
 import { qwenworkMcpRequest } from '../adapters/qwenwork-cn/tools.ts';
+import { kimiMcpRequest } from '../adapters/kimi-code/tools.ts';
 import { cursorMcpRequest } from '../adapters/cursor-cli/mcp.ts';
 import { grokMcpRequest } from '../adapters/grok-build/mcp.ts';
 import { resolveMcpContext } from './context.ts';
@@ -77,7 +78,8 @@ export async function serveMcp(agentType = 'codex-cli') {
     const dispatch = async (input: unknown) => {
         let reply: Reply | undefined;
         try {
-            const adapted = agentType === 'cursor-cli' ? cursorMcpRequest(input)
+            const adapted = agentType === 'kimi-code' ? kimiMcpRequest(input)
+                : agentType === 'cursor-cli' ? cursorMcpRequest(input)
                 : agentType === 'qwenwork-cn' ? qwenworkMcpRequest(input)
                 : agentType === 'grok-build' ? grokMcpRequest(input) : undefined;
             reply = adapted ? await handleMcp(adapted.input, { ...dependencies, context: adapted.context }) : await handleMcp(input, dependencies);

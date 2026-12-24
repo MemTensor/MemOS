@@ -1,5 +1,7 @@
 import type { Message, TraceInput } from '../types.ts';
 import { asMessage, messageMetadata, object } from './transcript.ts';
+import { withoutReasoning } from './reasoning.ts';
+import { internalKimiRecord, normalizeKimiRecord } from '../kimi-code/wire.ts';
 import { normalizeWorkBuddyRecord } from '../workbuddy/normalize.ts';
 
 /** Host-generated context is not evidence of a prompt, answer or turn boundary. */
@@ -21,12 +23,7 @@ export function isInternalTranscriptRecord(agentType: string, raw: Record<string
       return raw.isCompactSummary === true || raw.type === 'system' && raw.subtype === 'compact_boundary'
         || ['compaction_update','compaction_summary_chunk'].includes(String(update.sessionUpdate ?? raw.type));
     }
-    case 'kimi-code': {
-      const origin = object(object(raw.message).origin ?? raw.origin);
-      return ['context.apply_compaction','compaction.started','compaction.completed','full_compaction.begin','full_compaction.cancel'].includes(String(raw.type))
-        || origin.kind === 'compaction_summary' || origin.kind === 'injection'
-          && (origin.variant === 'compaction_elision' || origin.variant === 'compaction_continuation');
-    }
+    case 'kimi-code': return internalKimiRecord(raw);
     case 'qwen-code': return raw.type === 'system' && raw.subtype === 'chat_compression';
     case 'grok-build': return raw.type === 'system' && raw.subtype === 'compact_boundary';
     case 'factory-droid': return raw.type === 'compaction_state' || raw.type === 'session_compacted';
@@ -39,6 +36,7 @@ export function isInternalTranscriptRecord(agentType: string, raw: Record<string
 export function normalizeTaskTrace(agentType: string, record: TraceInput): TraceInput | undefined {
   if (isInternalTranscriptRecord(agentType, object(record.raw))) return;
   if (agentType === 'workbuddy') record = normalizeWorkBuddyRecord(record);
+  if (agentType === 'kimi-code') record = normalizeKimiRecord(record);
   const raw = object(record.raw), data = object(raw.data);
   let message: Message | undefined;
   let sourceId = record.sourceId;
@@ -69,9 +67,10 @@ export function normalizeTaskTrace(agentType: string, record: TraceInput): Trace
   message = { ...message, role: message.role === 'toolResult' ? 'tool' : message.role };
   if (!['user', 'assistant', 'tool'].includes(message.role)) return undefined;
   message = Object.fromEntries(Object.entries(message).filter(([key]) => !['model', 'usage', 'signature', 'tools', 'tool_definitions', 'tool_catalog', 'skill_catalog', 'skills', 'system', 'system_prompt', 'systemPrompt', 'instructions', 'stop_reason', 'stop_sequence', 'stop_details', 'diagnostics', 'context_management', 'container', 'user_email', 'cursor_version', 'workspace_roots', 'transcript_path', 'hook_event_name', 'session_id', 'conversation_id', 'generation_id', 'duration'].includes(key))) as Message;
+  message = withoutReasoning(message, raw);
   if (message.role !== 'tool' && Array.isArray(message.content)) message.content = taskContent(message.content);
-  if (message.tool_calls === undefined && (message.content === '' || Array.isArray(message.content) && !message.content.length)
-      && !message.thinking && !message.reasoning && !message.reasoning_content && message.role !== 'tool') return undefined;
+  if (!message.tool_calls?.length && (message.content === '' || Array.isArray(message.content) && !message.content.length)
+      && message.role !== 'tool') return undefined;
   // Claude-style transcript tool results use the user role but are execution output.
   if (message.role === 'user' && Array.isArray(message.content) && message.content.length && message.content.every(part => object(part).type === 'tool_result')) {
     const blocks = message.content;
@@ -108,7 +107,10 @@ export function normalizeTaskTrace(agentType: string, record: TraceInput): Trace
   }
   retainedRaw.message = message;
   if (agentType === 'workbuddy' && typeof raw.parentId === 'string') retainedRaw.parentId = raw.parentId;
-  if (agentType === 'workbuddy' && typeof raw.status === 'string') retainedRaw.status = raw.status;
+  if (agentType === 'workbuddy') {
+    if (typeof raw.status === 'string') retainedRaw.status = raw.status;
+    if (typeof raw.workBuddyEnd === 'string') retainedRaw.workBuddyEnd = raw.workBuddyEnd;
+  }
   return { ...record, sourceId, raw: retainedRaw, message };
 }
 

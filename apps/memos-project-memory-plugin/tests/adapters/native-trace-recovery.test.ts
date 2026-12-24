@@ -5,9 +5,9 @@ import {createPlugin} from '../../src/adapters/opencode-v2/extension/index.ts';
 import {captureRecords} from '../../src/adapters/opencode-v1/extension/capture.ts';
 import type {AgentEvent} from '../../src/adapters/types.ts';
 
-test('WorkBuddy 5.11 native user and submit hook share an ID without startsNewUserRequest',()=>{
+test('WorkBuddy source identity uses the session and native message ID independently of request ownership',()=>{
  const native=normalizeWorkBuddyRecord({sourceId:'row',raw:{type:'message',role:'user',id:'u',content:'hello',sessionId:'s',providerData:{conversationRequestId:'t'}}});
- assert.equal(native.sourceId,'workbuddy:s:t:user');
+ assert.equal(native.sourceId,'workbuddy:s:message:u');
 });
 test('WorkBuddy split reminders leave only the original query and attachments',()=>{
  const text=(text:string)=>({type:'input_text',text});

@@ -8,6 +8,7 @@ import { dirname, join, delimiter } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { warn } from '../runtime/deploy-log.ts';
 import { cursorCutoverDate } from './cursor-cli/profile.ts';
 import { profiles, getProfile, defaultAdapterIds } from './registry.ts';
 import { skillBundle } from './_shared/skill-bundle.ts';
@@ -176,6 +177,26 @@ async function withInstallLock<T>(home:string,action:()=>Promise<T>):Promise<T>{
  finally{await lock.close();await rm(path,{force:true});}
 }
 
+function hostVersion(version: string | null) {
+  return version?.match(/(?:^|\s)v?(\d+\.\d+\.\d+)(?=$|\s|\+)/)?.[1];
+}
+
+function meetsMinimumVersion(version: string | null, minimumVersion: string): boolean {
+  const actual = hostVersion(version)?.split('.').map(Number);
+  if (!actual) return false;
+  for (const [index,minimum] of minimumVersion.split('.').map(Number).entries()) {
+    if (actual[index]!==minimum) return actual[index]!>minimum;
+  }
+  return true;
+}
+
+async function warnHostVersion(profile: AdapterProfile, version: string | null) {
+ const detected=hostVersion(version)??'unknown';
+ const message=`${profile.name} ${profile.minimumVersion} or newer is required. Detected version: ${detected}. Integration left unchanged.`;
+ await warn(`${profile.id}: ${message}`);
+ return message;
+}
+
 export async function installAdapter(id:string,options:Options={}):Promise<InstallResult>{
  const home=options.home??homedir();
  return withInstallLock(home,async()=>{
@@ -183,6 +204,11 @@ export async function installAdapter(id:string,options:Options={}):Promise<Insta
   if(id==='cursor-cli'&&!hosts?.legacy)throw new Error(hosts?.unified
    ?'This CLI uses Grok Build. Install grok-build instead.'
    :`Legacy Cursor CLI requires a verified build before ${cursorCutoverDate}.`);
+  const profile=getProfile(id);
+  if(profile.minimumVersion){
+   const {version}=await detectAgent(profile);
+   if(!meetsMinimumVersion(version,profile.minimumVersion))throw new Error(await warnHostVersion(profile,version));
+  }
   const plan=await prepareAdapter(id,options);
   const others=await Promise.all(profiles.filter(profile=>profile.id!==id).map(profile=>json(manifestPath(profile,home))));
   await commitInstallPlans([plan],others);
@@ -218,6 +244,10 @@ export async function deployAdapters(options:Options={}){
      results.push({id,status:'skipped',instructions:[id==='cursor-cli'&&hosts.unified
       ?'Unified CLI detected. Grok Build owns this integration.'
       :'Host command not found; existing integration was left unchanged.']});
+     continue;
+    }
+    if(profile.minimumVersion&&!meetsMinimumVersion(host.version,profile.minimumVersion)){
+     results.push({id,status:'skipped',instructions:[await warnHostVersion(profile,host.version)]});
      continue;
     }
     // Both OpenCode profiles share configuration and must never be enabled together.
@@ -357,9 +387,9 @@ async function detectCursorHosts(){
  }
  return {legacy,unified,grok:grok??unified,cursorUnified};
 }
-async function detectAgent(profile:AdapterProfile,hosts:Awaited<ReturnType<typeof detectCursorHosts>> | ReturnType<typeof detectCursorHosts>):Promise<{detected:boolean;version:string|null}>{
+async function detectAgent(profile:AdapterProfile,hosts?:Awaited<ReturnType<typeof detectCursorHosts>> | ReturnType<typeof detectCursorHosts>):Promise<{detected:boolean;version:string|null}>{
   if(profile.id==='cursor-cli'||profile.id==='grok-build'){
-   const {legacy,grok}=await hosts;
+   const {legacy,grok}=await (hosts??detectCursorHosts());
    const version=(profile.id==='cursor-cli'?legacy:grok)??null;
    return {detected:!!version,version};
   }
@@ -388,6 +418,8 @@ export async function listAgents(options:Options & {defaultsOnly?:boolean}={}):P
    return {...profile,route:profile.kind,installed,detected:!!cursorVersion,version:cursorVersion,versionBefore:cursorCutoverDate,
     support:legacy?'range-matched':cursorUnified?'incompatible':'not-detected'};
   }
+  if(profile.minimumVersion)return {...profile,route:profile.kind,detected,version,installed,
+    support:!detected?'not-detected':meetsMinimumVersion(version,profile.minimumVersion)?'range-matched':'incompatible'};
   const matched=version!==null&&profile.versions.some(candidate=>version!.split(/\s+/).includes(candidate)||version!.split(/\s+/).includes(`v${candidate}`));
   return {...profile,route:profile.kind,detected,version,installed,support:!detected?'not-detected':matched?'version-matched':'unverified'};
  }));

@@ -196,3 +196,91 @@ def test_decision_can_expand_a_reference_with_a_parenthetical_description():
     ]
     (draft,) = extract(messages, quote, content, "decision")["drafts"]
     assert (draft["content"], draft["quote"]) == (content, quote)
+
+
+@pytest.mark.parametrize(("pause", "retained"), [(12, True), (13, False)])
+def test_rollout_history_checks_the_project_label_separately_from_the_percentage(pause, retained):
+    intro = "The project code is QT812."
+    stopped = "This project paused rollout at 12%."
+    resumed = "This project resumed rollout to 25%."
+    messages = [
+        row(mid, "user", text, turn_id=mid, message_seq=index)
+        for index, (mid, text) in enumerate(
+            [("intro", intro), ("pause", stopped), ("resume", resumed)], 1
+        )
+    ]
+    drafts = [
+        {
+            "kind": "timeline",
+            "message_id": "pause",
+            "quote": stopped,
+            "content": f"QT812 paused rollout at {pause}%.",
+        },
+        {
+            "kind": "timeline",
+            "message_id": "resume",
+            "quote": resumed,
+            "content": "QT812 resumed rollout to 25%.",
+        },
+    ]
+    writer = Writer({"episode_summary": "Rollout", "drafts": drafts})
+    result = extract_episode(writer, {"id": "ep"}, messages, entry_types={"timeline"})
+    expected = drafts if retained else drafts[1:]
+    assert [(d["content"], d["quote"]) for d in result["drafts"]] == [
+        (d["content"], d["quote"]) for d in expected
+    ]
+    assert [n["reason"] for n in result["draft_notes"]] == (
+        [] if retained else ["timeline_unwitnessed_value"]
+    )
+
+
+@pytest.mark.parametrize("separate", [False, True])
+def test_rollout_version_in_a_visible_project_name_preserves_a_short_pause_quote(separate):
+    intro = "云桥服务 V2.0 发布记录。"
+    quote = "当前已放量至 12%，因告警暂停"
+    messages = [row("result", "user", intro + quote)]
+    if separate:
+        messages = [row("intro", "user", intro, turn_id="intro"), row("result", "user", quote)]
+    content = "云桥服务 V2.0 因告警暂停放量，当前进度 12%。"
+    (draft,) = extract(messages, quote, content)["drafts"]
+    assert draft["content"] == content
+    assert draft["quote"] == quote
+    (ref,) = draft["source_refs"]
+    assert messages[-1]["content"][ref["start"] : ref["end"]] == quote
+
+
+@pytest.mark.parametrize(
+    ("intro", "content"),
+    [
+        ("云桥服务 V2.0", "云桥服务 V3.0 在 12% 暂停。"),
+        ("云桥服务 V2.0", "云桥服务 V2.0 在 15% 暂停。"),
+        ("云桥服务 V2.0", "云桥服务 V2.0 在 12% 暂停，失败 0 次。"),
+        ("云桥服务 V2.0", "迁移到 V2.0，已暂停。"),
+        ("云桥服务 V2.0 和 V3.1", "云桥服务 V2.0 在 12% 暂停。"),
+        ("云桥服务 V2.0.1", "云桥服务 V2.0 在 12% 暂停。"),
+    ],
+)
+def test_version_label_never_supplies_an_outcome_or_ambiguous_scope(intro, content):
+    quote = "当前已放量至 12%，因告警暂停"
+    assert not extract([row("result", "user", intro + "。" + quote)], quote, content)["drafts"]
+
+
+@pytest.mark.parametrize(
+    ("label", "progress", "accepted"),
+    [
+        ("HX731 V2.0", "12%", True),
+        ("HX731 V2.0", "15%", False),
+        ("HX731 V2.0", "12%，失败 0 次", False),
+        ("HX732 V2.0", "12%", False),
+        ("HX731 V2.1", "12%", False),
+    ],
+)
+def test_project_code_and_version_do_not_supply_rollout_values(label, progress, accepted):
+    quote = "已暂停放量，进度 12%。"
+    messages = [
+        row("intro", "user", "HX731 V2.0 发布记录。", turn_id="intro"),
+        row("result", "user", quote),
+    ]
+    content = f"{label} 已暂停放量，进度 {progress}。"
+    drafts = extract(messages, quote, content)["drafts"]
+    assert bool(drafts) is accepted

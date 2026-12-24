@@ -4,6 +4,7 @@ import { readFile,mkdtemp,mkdir,rm,writeFile } from 'node:fs/promises';
 import { stripTypeScriptTypes } from 'node:module';
 import { join } from 'node:path';
 import { prepareMcpInstallation,USE_MCP } from '../../src/mcp/install.ts';
+import { mcpTools } from '../../src/mcp/tools.ts';
 import { installAdapter,uninstallAdapter } from '../../src/adapters/installer.ts';
 import { profiles } from '../../src/adapters/registry.ts';
 import type { InstallPlan } from '../../src/adapters/_shared/install-files.ts';
@@ -48,16 +49,33 @@ test('Qwen Office follows every supported account Skill root and DSH retains its
  const p=plan('deepseek-harness');p.manifest!.dshConfig={path:join(home,'original-dsh/cordis.patch.yml')};
  await prepareMcpInstallation(p,{...options(home),dshHome:join(home,'different-dsh')});assert.equal(p.configs[0]!.path,join(home,'original-dsh/cordis.patch.yml'));
 });
-test('each complete installation persists its own MCP owner and reports unavailable destinations',async t=>{
+test('each Agent installs CLI Skills without MCP instructions and retains its own MCP configuration',async t=>{
+ const mcpGuidance=new RegExp('\\bMCP\\b|'+mcpTools.map(tool=>tool.name).join('|'),'i');
  const root=await mkdtemp('/tmp/memos-complete-install-');t.after(()=>rm(root,{recursive:true,force:true}));
  const original=process.env.PATH;
  t.after(()=>{process.env.PATH=original;});
  await writeFile(join(root,'agent'),"#!/bin/sh\necho 2026.12.03-abcdef0\n",{mode:0o755});
+ await writeFile(join(root,'kimi'),"#!/bin/sh\necho 2.8.1\n",{mode:0o755});
+ await writeFile(join(root,'workbuddy'),"#!/bin/sh\necho 5.13.1\n",{mode:0o755});
  process.env.PATH=root;
  for(const profile of profiles){
-  const home=join(root,profile.id);
+  const home=join(root,'homes',profile.id);
   const skillDirectory=profile.id==='qwenwork-cn'?join(home,'.qwenworkcn/identities','a'.repeat(64),'skills'):undefined;
   const result=await installAdapter(profile.id,{home,cwd:home,...(skillDirectory?{skillDirectory}:{})});
+  const docs=result.files.filter(path=>path.endsWith('.md'));
+  assert.equal(docs.filter(path=>path.endsWith('/SKILL.md')).length,4,profile.id);
+  assert.equal(docs.filter(path=>path.includes('/references/')).length,13,profile.id);
+  for(const path of docs){
+   const text=await readFile(path,'utf8');
+   assert.doesNotMatch(text,mcpGuidance,profile.id+' '+path);
+   if(path.endsWith('/SKILL.md')){
+    assert.match(text,/standalone shell command without chaining/,profile.id+' '+path);
+    assert.doesNotMatch(text,/In Kimi Code,|retry once|retry hint/i,profile.id+' '+path);
+   }
+   if(path.endsWith('/memos-memory/SKILL.md')){
+    for(const example of ['memos search','memos add','--attach','data.deliveries'])assert.ok(text.includes(example),profile.id+' '+example);
+   }
+  }
   const record=JSON.parse(await readFile(join(home,'.memos-project-memory/adapters',profile.id+'.json'),'utf8'));
   if(profile.id==='doubao-work'){
    assert.equal(result.mcp,undefined);

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { accountSpaces, PluginService, Store, reply, seedLegacyBatch } from '../helpers/configured-service.ts';
+import { accountSpaces, codexProject, PluginService, Store, reply, seedLegacyBatch } from '../helpers/configured-service.ts';
 import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import { Deliveries } from '../../src/storage/deliveries.ts';
 import { Configuration } from '../../src/config/config.ts';
@@ -218,10 +218,11 @@ import { Configuration } from '../../src/config/config.ts';
           throw new Error('unexpected '+endpoint);
       };
       service.cloud.call = cloud; accountSpaces(service, 'one');
+      const { id: hostProjectId } = codexProject(service.store, root, ['A', 'B', 'live']);
       return { get service() { return service; }, root, uploads, polls,
           pauseAfterNextUpload() { pauseNext = true; },
           setStatus(next: typeof status) { status = next; },
-          bind: () => service.bindProject({ root, agentType: 'codex-cli', spaceId: 'one' }),
+          bind: () => service.bindProject({ hostProjectId, agentType: 'codex-cli', spaceId: 'one' }),
           async reopen() { await service.stop(); service = new PluginService(data, { home, codexRoots: [roots] }); service.cloud.call = cloud; accountSpaces(service, 'one'); },
           live(agentType = 'codex-cli') {
               const session = service.store.registerSession({ agentType, nativeSessionId: 'live', cwd: root });

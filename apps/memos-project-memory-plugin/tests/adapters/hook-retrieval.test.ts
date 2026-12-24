@@ -33,6 +33,8 @@ import { createLocalServer } from '../../src/server/http.ts';
       { request: f.request, env: { HOME: '/nonexistent' }, emit: () => {} });
       assert.equal((f.events[0] as any).userInput, '  original input\nsecond line  ', agent);
       assert.match(typeof output === 'string' ? output : output.hookSpecificOutput.additionalContext, /MATCHED MEMORY/, agent);
+      assert.match(JSON.stringify(output), /standalone shell command without chaining/, agent);
+      assert.doesNotMatch(JSON.stringify(output), /retry once|retry hint/i, agent);
     }
   });
 
@@ -94,6 +96,41 @@ import { createLocalServer } from '../../src/server/http.ts';
       await processHook('qwen-code', { session_id: 'native', cwd: '/project', hook_event_name: 'UserPromptSubmit', ...input }, { request: f.request });
       assert.equal((f.events[0] as any).userInput, undefined);
     }
+  });
+
+  test('WorkBuddy 5.13.1 can deliver the startup overview with only CODEBUDDY_PROJECT_DIR', async () => {
+    const input = { session_id: 'native', hook_event_name: 'SessionStart', source: 'startup', client: 'WorkBuddy', version: '5.13.1' };
+    const env = { CODEBUDDY_PROJECT_DIR: '/project' };
+    const calls: string[] = [];
+    const request = Object.assign(async (event: AgentEvent) => {
+      calls.push(event.event, event.cwd);
+      return { sessionId: '', conversationId: null, overview: 'STARTUP OVERVIEW', context: '' };
+    }, {
+      activation: async (_agent: string, cwd: string) => cwd === env.CODEBUDDY_PROJECT_DIR,
+      delivered: async () => { calls.push('delivered'); },
+    });
+    await processHook('workbuddy', input, { env, request, emit: output => {
+      assert.match(JSON.stringify(output), /STARTUP OVERVIEW/);
+      calls.push('emitted');
+    } });
+    assert.deepEqual(calls, ['session-start', '/project', 'emitted', 'delivered']);
+  });
+
+  test('WorkBuddy project directory fallback is limited to unambiguous startup events', async () => {
+    const f = fixture();
+    const input = { session_id: 'native', hook_event_name: 'SessionStart' };
+    const options = { request: f.request, env: { CODEBUDDY_PROJECT_DIR: '/fallback' } };
+    for (const fields of [{ cwd: '/explicit' }, { workspaceRoot: '/explicit' }, { workspace_roots: ['/explicit'] }]) {
+      await processHook('workbuddy', { ...input, ...fields }, options);
+      assert.equal(f.events.at(-1)?.cwd, '/explicit');
+    }
+    const missing = /unambiguous workspace path required/;
+    for (const env of [{}, { CODEBUDDY_PROJECT_DIR: 'relative' }, { CLAUDE_PROJECT_DIR: '/other' }])
+      await assert.rejects(processHook('workbuddy', input, { ...options, env }), missing);
+    await assert.rejects(processHook('workbuddy', { ...input, workspacePaths: ['/one', '/two'] }, options), missing);
+    await assert.rejects(processHook('workbuddy', { ...input, hook_event_name: 'UserPromptSubmit' }, options), missing);
+    await assert.rejects(processHook('codebuddy-cli', input, options), missing);
+    assert.equal(f.events.length, 3);
   });
 
   test('WorkBuddy search input excludes its native user envelope', async () => {

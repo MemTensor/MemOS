@@ -57,6 +57,10 @@ test('WorkBuddy native installation owns only its plugin entry and preserves oth
  const home=await mkdtemp('/tmp/memos-workbuddy-install-');t.after(()=>rm(home,{recursive:true,force:true}));
  await mkdir(join(home,'.workbuddy/plugins'),{recursive:true});
  await writeFile(join(home,'.workbuddy/plugins/installed_plugins.json'),JSON.stringify({version:2,plugins:{'other@local':[{installPath:'/other'}]}}));
+ const previousPath = process.env.PATH;
+ await writeFile(join(home,'workbuddy'),'#!/bin/sh\necho 5.13.1\n',{mode:0o755});
+ process.env.PATH = home+':'+previousPath;
+ t.after(()=>{process.env.PATH=previousPath;});
  await installAdapter('workbuddy',{home,cwd:home});
  const registry=JSON.parse(await readFile(join(home,'.workbuddy/plugins/installed_plugins.json'),'utf8'));
  assert.equal(registry.plugins['memos-project-memory@local'][0].scope,'user');
