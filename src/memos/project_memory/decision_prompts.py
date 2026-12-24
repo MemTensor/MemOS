@@ -256,10 +256,9 @@ Return only JSON. Use input IDs. Check that no id has two actions.
 - Use a null target_id for active and reject. Every other row points directly to a different
   final active ID. No cycles or intermediate targets. A new objection can target an
   existing active rule. A changed existing row must target a NEW active decision.
-- When retiring an existing active rule, include every existing conflict whose
-  parent_decision_id points to it. Link each to its new active replacement, using archived
-  for a settled objection or conflict if still unresolved. Only displaced conflicts may
-  remain unresolved with a new parent. Never redirect unrelated history.
+- When retiring a rule, omit its unresolved objections. Each stays attached to
+  its original parent_decision_id. Never move an existing conflict to a successor.
+  Only archive objections explicitly settled by a final decision.
 - Check each continuing condition against the earlier policy and its evidence.
   Keep exclusive lists explicitly exclusive unless revoked. Check each exclusion.
   Include no fields beyond those shown.
@@ -273,7 +272,7 @@ RESOLUTION_RETRY = (
     "action and selection. Use its clause from history_clauses, never the objection ID. "
     "Only a new confirmation can join. When a final decision settles an objection, "
     "use archived for the existing objection and target the final active ID, even "
-    "when the objection proposed the winning value. Use conflict only if still open."
+    "when the objection proposed the winning value. Omit unresolved historical objections."
 )
 
 SPLIT_RETRY = (
@@ -340,8 +339,8 @@ Copy old_quote from the old quote or one of its supporting_sources quotes.
 Copy each change quote from the corresponding new quote. Use exact substrings
 in the source language. Use a unique R1, R2, ... per retained item. List all
 replacements in replaced_by and use one of them as the archive target.
-For an objection to that old decision only, target the replacement or retained
-ref that actually settles it or that it still disputes.
+Only explicitly settled objections may target the replacement or retained
+ref that settles them. Omit unresolved historical objections.
 Suppose two new decisions arrive together. The first says "All reports are due on Monday".
 The second cites the first and says "Finance reports are now due on Friday".
 In the same response, verify that all remainders together cover exactly the unchanged

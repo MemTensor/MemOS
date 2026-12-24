@@ -159,3 +159,33 @@ def test_create_with_explicit_retirement_is_one_overwrite(older):
     else:
         assert result["new"]["status"] == 0
         assert (result["prior"]["status"], result["prior"]["target_id"]) == (1, "new")
+
+
+@pytest.mark.parametrize("redirect", [True, False])
+def test_replacement_does_not_require_or_migrate_objections(redirect):
+    hub = Mock()
+    old = [event("root", 1), dict(event("objection", 2, 2), parent_decision_id="root")]
+    actions = overwrite(old, "new")
+    if redirect:
+        actions.append(change("objection", "conflict", "new"))
+    hub.write.return_value = {"actions": actions}
+    result = judge_batch(hub, old, [event("new", 3)])
+    hub.write.assert_called_once()
+    assert set(result) == {"root", "new"}
+    assert result["root"]["target_id"] == "new" and result["new"]["status"] == 0
+
+
+def test_displaced_objection_is_not_carried_to_the_next_window():
+    from memos.project_memory.entry_checkpoint import checkpoints
+
+    old = [event("root", 1), dict(event("objection", 2, 2), parent_decision_id="root")]
+    batch = [event(f"d{i}", 3) for i in range(13)]
+    hub = Mock()
+    hub.write.side_effect = [
+        {"actions": [*overwrite(old, "d0"), *(change(f"d{i}", "active") for i in range(1, 12))]},
+        {"actions": [change("d12", "active")]},
+    ]
+    with checkpoints({}, lambda _: None):
+        judge_batch(hub, old, batch)
+    later = hub.write.call_args.args[2]["existing_decisions"]
+    assert {row["id"] for row in later} == {f"d{i}" for i in range(12)}
