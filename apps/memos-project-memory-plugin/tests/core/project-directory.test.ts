@@ -1,10 +1,11 @@
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, rmSync, symlinkSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { profiles } from '../../src/adapters/registry.ts';
-import { PluginService } from '../helpers/configured-service.ts';
+import { PluginService, seedLegacyBatch, configureAgent } from '../helpers/configured-service.ts';
 import { HistoryService } from '../../src/server/history.ts';
 import { addMemory } from '../../src/server/add.ts';
 import { contextScope } from '../../src/server/personal.ts';
@@ -20,7 +21,7 @@ function fixture(t: TestContext) {
 
 test('every Agent matches only the registered project directory and binding a parent leaves child sessions independent', async t => {
     const { service, bind } = fixture(t);
-    for (const { agentId } of profiles) await t.test(agentId, () => {
+    for (const { agentId } of profiles.filter(profile => profile.agentId !== 'codex-cli')) await t.test(agentId, () => {
         const root = '/projects/' + agentId, cwd = root + '/child';
         const session = service.store.registerSession({ agentType: agentId, nativeSessionId: agentId, cwd });
         const parent = bind(root, agentId, 'parent');
@@ -57,8 +58,108 @@ test('project discovery and Space dialogs keep a child directory separate from a
     assert.equal(result.data?.root, cwd);
     assert.deepEqual(result.data?.spaces, []);
     const projects = await service.projects(agentType);
-    assert.ok(projects.some(project => project.root === cwd && !project.id));
+    assert.ok(projects.some(project => project.root === cwd && project.id && project.id !== parent.id));
     assert.ok(projects.some(project => project.root === root && project.id === parent.id));
+});
+
+test('Grok Build uses the local sidebar, retaining workspace names and excluding removed or remote entries', async t => {
+    const { home, service } = fixture(t);
+    configureAgent(home, 'grok-build');
+    service.store.registerSession({ agentType: 'grok-build', nativeSessionId: 'stale', cwd: '/historical' });
+    const config = join(home, 'design.code-workspace');
+    writeFileSync(config, JSON.stringify({folders:[{path:'/design'},{path:'/research'}]}));
+    const directory = join(home, 'Library/Application Support/Cursor/User/globalStorage');
+    mkdirSync(directory, { recursive: true });
+    const db = new DatabaseSync(join(directory, 'state.vscdb'));
+    const uri = (fsPath: string) => ({ scheme: 'file', fsPath });
+    try {
+        db.exec('CREATE TABLE ItemTable(key TEXT PRIMARY KEY, value TEXT)');
+        const save = db.prepare('INSERT INTO ItemTable VALUES(?,?)');
+        save.run('cursor/glass.additionalProjects', JSON.stringify([
+            { id:'team', type:'workspace', name:'Team workspace', workspaceIdentifier:{configPath:uri(config)} },
+            { id:'doc', type:'workspace', name:'Documents', workspaceIdentifier:{uri:uri('/doc')} },
+            { id:'doc2', type:'workspace', name:'Document review', workspaceIdentifier:{uri:uri('/doc')} },
+            { id:'gone', type:'workspace', name:'Removed', workspaceIdentifier:{uri:uri('/gone')} },
+            { id:'cloud', type:'repo', name:'Remote repository' },
+        ]));
+        save.run('cursor/glass.removedProjects', JSON.stringify([{id:'gone'}]));
+    } finally { db.close(); }
+    assert.deepEqual(await service.projects('grok-build'), [
+        { name:'Team workspace', root:config, workspaceKey:'team', workspaceFile:true },
+        { name:'Documents', root:'/doc', workspaceKey:'doc', bindingUnavailable:'shared-directory' },
+        { name:'Document review', root:'/doc', workspaceKey:'doc2', bindingUnavailable:'shared-directory' },
+    ]);
+    await assert.rejects(service.bindProject({ agentType:'grok-build', root:config, spaceName:'fixture' }), /single-folder workspace/);
+    await assert.rejects(service.bindProject({ agentType:'grok-build', workspaceKey:'doc2', root:'/doc', spaceName:'fixture' }), /verified working directory/);
+});
+
+test('WorkBuddy follows active named workspaces instead of offering one-off task directories', async t => {
+    const { home, service } = fixture(t);
+    configureAgent(home, 'workbuddy');
+    service.store.registerSession({ agentType:'workbuddy', nativeSessionId:'temporary', cwd:join(home, 'WorkBuddy/2026-12-24-12-01-02') });
+    const directory = join(home, '.workbuddy');
+    mkdirSync(directory);
+    const db = new DatabaseSync(join(directory, 'workbuddy.db'));
+    try {
+        db.exec(`CREATE TABLE spaces(name TEXT,primary_folder_path TEXT,create_folder_path TEXT,status TEXT,deleted_at INTEGER,transport TEXT);
+            INSERT INTO spaces VALUES('Team workspace','/work',NULL,'active',-1,'local'),('Deleted','/old',NULL,'active',1,'local');`);
+    } finally { db.close(); }
+    assert.deepEqual(await service.projects('workbuddy'), [{name:'Team workspace',root:'/work'}]);
+});
+
+test('Qianwen Office discovers the working folder in native session metadata before capture', async t => {
+    const { home, service } = fixture(t);
+    configureAgent(home, 'qwenwork-cn');
+    const directory = join(home, '.qwenworkcn/projects/native-folder');
+    mkdirSync(directory, { recursive:true });
+    writeFileSync(join(directory, 'session.jsonl'), JSON.stringify({type:'workspace-directories', directories:['/work']}) + '\n'
+        + JSON.stringify({type:'user', cwd:'/work', sessionId:'session'}) + '\n');
+    assert.deepEqual(await service.projects('qwenwork-cn'), [{ name:'work', root:'/work' }]);
+});
+
+test('OpenCode offers native projects and retains working folders for global sessions', async t => {
+    const { home, service } = fixture(t);
+    configureAgent(home, 'opencode-v2');
+    const directory = join(home, '.local/share/opencode');
+    mkdirSync(directory, { recursive:true });
+    const db = new DatabaseSync(join(directory, 'opencode.db'));
+    try {
+        db.exec(`CREATE TABLE project(id TEXT,name TEXT,worktree TEXT,time_updated INTEGER);
+          CREATE TABLE session(project_id TEXT,directory TEXT,parent_id TEXT);
+          INSERT INTO project VALUES('global',NULL,'/',3),('repo','Team repo','/repo',2),('solo','Solo','/solo',1);
+          INSERT INTO session VALUES('repo','/repo',NULL),('repo','/worktree',NULL),('global','/notes',NULL),('global','/subagent-temp','parent');`);
+    } finally { db.close(); }
+    assert.deepEqual(await service.projects('opencode-v2'), [
+        { name:'Team repo', root:'/repo', workspaceKey:'repo', bindingUnavailable:'multiple-directories' },
+        { name:'Solo', root:'/solo', workspaceKey:'solo' },
+        { name:'notes', root:'/notes' },
+    ]);
+});
+test('Codex project choices follow the desktop sidebar even when projects share a directory', async t => {
+    const { home, service } = fixture(t);
+    configureAgent(home, 'codex-cli');
+    const legacy = service.store.bindProject('Legacy directory', '/work', 'legacy-space', service.config.value.baseUrl, 'claude-code');
+    service.store.db.prepare("UPDATE project_agents SET agentType='codex-cli' WHERE id=?").run(legacy.scopeId);
+    service.store.registerSession({ agentType: 'codex-cli', nativeSessionId: 'old-session', cwd: '/old' });
+    const codexHome = join(home, '.codex');
+    mkdirSync(codexHome, { recursive: true });
+    const db = new DatabaseSync(join(codexHome, '.codex-global-state.sqlite'));
+    t.after(() => db.close());
+    db.exec('CREATE TABLE settings(scope TEXT, key TEXT, value TEXT, PRIMARY KEY(scope,key))');
+    const put = db.prepare("INSERT OR REPLACE INTO settings VALUES('global',?,?)");
+    put.run('local-projects', JSON.stringify({
+        a: { id: 'a', name: 'Research', rootPaths: ['/work'] },
+        b: { id: 'b', name: 'Design', rootPaths: ['/work'] },
+        c: { id: 'c', name: 'New Project', rootPaths: ['/new'] },
+    }));
+    put.run('project-order', JSON.stringify(['b', 'c', 'a']));
+    assert.deepEqual(await service.projects('codex-cli'), [
+        { hostProjectId: 'b', name: 'Design', root: '/work' },
+        { hostProjectId: 'c', name: 'New Project', root: '/new' },
+        { hostProjectId: 'a', name: 'Research', root: '/work' },
+    ]);
+    put.run('local-projects', '{}');
+    assert.deepEqual(await service.projects('codex-cli', true), []);
 });
 
 for (const alreadyBound of [false, true]) test(`resuming a legacy child session ${alreadyBound ? 'reuses' : 'initializes'} its exact project and preserves accepted parent batches`, async t => {
@@ -101,7 +202,7 @@ test('a legacy queued upload cannot send a child session to its old parent proje
     service.store.startTurn(session.id, 'old');
     const time = new Date(Date.now() + 1000).toISOString();
     assert.equal(service.store.capture(session.id, [{ sourceId: 'user', raw: { role: 'user', content: 'child-only fact', timestamp: time }, message: { role: 'user', content: 'child-only fact' } }]), 1);
-    service.store.finalizeTurn(session.id, 'old');
+    seedLegacyBatch(service.store, session.id, 'old');
     service.deliveries.queueLive();
     const pending = service.deliveries.nextPending();
     assert.ok(pending);

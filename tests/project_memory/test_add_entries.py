@@ -21,6 +21,7 @@ from tests.project_memory.helpers import (
     drain,
     extract_reply,
     model_hub,
+    review_reply,
     status_reply,
 )
 from tests.project_memory.test_add_runtime import _runtime
@@ -45,7 +46,7 @@ def test_formation_episodes_commit_their_entries_and_receipts(add_store, project
                        embedding_model_id="m")  # fmt: skip
     first = _add(acceptance, "t1", "Pool size is 8 connections.", conversation="a")
     drain(project_db, steps)
-    assert acceptance.status("t1", "member")["status"] == "completed"  # staged for now
+    assert acceptance.status("t1", "member")["status"] == "running"  # staged for now
     second = _add(acceptance, "t2", "Keep the pool at 8 per worker.", conversation="b")
     drain(project_db, steps)
 
@@ -97,6 +98,8 @@ def _lane_hub():
     hub = model_hub()
 
     def write(scope, _prompt, inputs):
+        if scope == "episode.review.experience":
+            return review_reply(inputs)
         if scope == "episode.summary" or scope.startswith("episode.extract."):
             message = inputs["episode"][0]
             text = message["content"]
@@ -132,7 +135,10 @@ def _lane_hub():
         if scope == "draft.repair":
             return {"draft": inputs["draft"]}
         if scope == "episode.metadata":
-            return {"summary": "Connection pool", "description": "Connection pool sizing"}
+            return {
+                "summary": "Connection pool",
+                "description": "当前做法：Use a shared pool.\n\n当前进展：Connection pool sizing",
+            }
         raise AssertionError(f"Unexpected model operation {scope}")
 
     hub.write.side_effect = write
@@ -142,6 +148,59 @@ def _lane_hub():
         q: Answer(q, "yes" if scope in keep else "no") for q in questions
     }
     return hub
+
+
+@pytest.mark.parametrize(
+    "status,with_timeline",
+    [("failed_attempt", False), ("failed_attempt", True), ("candidate", True), ("verified", True)],
+)
+def test_experience_storage_filters_by_status_only(
+    add_store, project_db, space, status, with_timeline
+):
+    hub = _lane_hub()
+    original = hub.write.side_effect
+    failure = "A single export timed out."
+    text = failure if status == "failed_attempt" else failure + " Export in batches."
+    if status == "verified":
+        text += " The batched export passed."
+
+    def write(scope, prompt, inputs):
+        if scope == "episode.extract.timeline" and not with_timeline:
+            return {"drafts": []}
+        result = original(scope, prompt, inputs)
+        if scope == "episode.extract.experience":
+            (draft,) = result["drafts"]
+            draft["card"].update(
+                status=status,
+                failed_attempt=failure,
+                signal="none" if status == "candidate" else "user",
+                validation=None if status == "candidate" else text,
+            )
+        return result
+
+    hub.write.side_effect = write
+    eid = _add(AddAcceptance(add_store, db=project_db), "export", text)
+    drain(project_db, _all_steps(project_db, add_store, hub))
+    episode = add_store.load_episode(eid)
+    assert episode["stage"] == 5
+    with add_store.transaction(readonly=True) as cur:
+        cur.execute("SELECT entry_type, extra FROM project_entries")
+        rows = cur.fetchall()
+    assert any(row["entry_type"] == "timeline" for row in rows) == with_timeline
+    if not with_timeline:
+        assert episode["outcome"] == "skipped"
+        assert not episode["drafts"] and not rows
+    cards = [row["extra"] for row in rows if row["entry_type"] == "experience"]
+    if status == "failed_attempt":
+        assert not cards
+        assert not any(
+            call.args[0] == "episode.review.experience" for call in hub.write.call_args_list
+        )
+        assert "DRAFT_EXPERIENCE_REVIEW_FAILED_ATTEMPT" in episode["warnings"]
+    else:
+        (card,) = cards
+        assert card["exp_status"] == status
+        assert card["card"]["failed_attempt"] == failure
 
 
 def _two_attached(add_store, project_db, hub, first, second):
@@ -497,7 +556,10 @@ def test_s4_publishes_ready_entries_before_slow_kind(
 
         def update(scope, prompt, inputs):
             if scope == "episode.metadata":
-                return {"summary": "Updated pool", "description": "Updated pool sizing"}
+                return {
+                    "summary": "Updated pool",
+                    "description": "当前做法：Use a shared pool.\n\n当前进展：Updated pool sizing",
+                }
             return write(scope, prompt, inputs)
 
         hub.write.side_effect = update
@@ -539,7 +601,10 @@ def test_s4_publishes_ready_entries_before_slow_kind(
             assert not topic[pending[slow]]
             assert topic["committed_at"]
             assert topic["topic_summary"] == summary
-            assert topic["topic_description"] == summary + " sizing"
+            assert (
+                topic["topic_description"]
+                == f"当前做法：Use a shared pool.\n\n当前进展：{summary} sizing"
+            )
             assert reader.get(scope, topic["id"])
             hits, _ = reader.recall(scope, "pool", None, None, 10, 0)
             found = {h.data["id"] for hit in hits for h in (hit, *hit.entries)}
@@ -632,7 +697,10 @@ def test_s4_model_failure_retries_only_unpublished_kind(add_store, project_db, s
 
     def update(scope, prompt, inputs):
         if scope == "episode.metadata":
-            return {"summary": "Updated pool", "description": "Updated pool sizing"}
+            return {
+                "summary": "Updated pool",
+                "description": "当前做法：Use a shared pool.\n\n当前进展：Updated pool sizing",
+            }
         return write(scope, prompt, inputs)
 
     ctx.hub.write.side_effect = update

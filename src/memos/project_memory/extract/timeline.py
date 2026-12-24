@@ -66,6 +66,10 @@ kind is timeline (verifiable progress). Include kind, message_id, content and qu
   deliverables, preserve paths, filenames and formats, versions or values. Use repository-relative
   or ~/ paths for private absolute paths in prose. Preserve API names, error codes, quantities
   and units exactly, including the original numeral system.
+- When "this project" has one clear referent in the preceding member text, start content
+  with its project identifier or the verbatim project name containing it. Keep quote unchanged.
+  Quote the executed change. If the quote says "we changed the limit to 2", report the new
+  limit and omit the previous setting unless it is also supported by cited evidence.
 - quote must be a contiguous verbatim passage sufficient to prove the result. Keep qualifiers
   such as "only" and "not yet". Never paraphrase, splice, omit or translate. Typographic
   differences in quotation marks, punctuation or whitespace are tolerated. Avoid copying an

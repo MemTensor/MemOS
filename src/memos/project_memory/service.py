@@ -6,9 +6,10 @@ from typing import TYPE_CHECKING, Any
 
 from memos.project_dbs import sql
 from memos.project_dbs.exceptions import SpaceNotFoundError
-from memos.project_dbs.item import AddStage, add_status
+from memos.project_dbs.item import AddStage
 
 from .add_metrics import task_metrics
+from .add_status import task_result
 from .types import EvalEpisodeStatus, EvalTaskStatus, Space
 
 
@@ -104,8 +105,6 @@ class ProjectMemoryService:
         jobs = self.project_db.get_task_jobs(task_id)
         if not jobs:
             return None
-        status = min((add_status(job.stage) for job in jobs), key=_STATUS_PRIORITY.index)
-        memory_ids = sorted({topic for job in jobs for topic in job.topic_ids or []})
         # The Task's still-open messages, counted from the stored rows: message_seq may have
         # holes (system messages take no row), so an integer span would overcount.
         open_spans = [
@@ -115,6 +114,7 @@ class ProjectMemoryService:
         ]
         with self.store.transaction(readonly=True) as cursor:
             open_messages = _open_message_count(cursor, open_spans)
+            status, memory_ids, error = task_result(cursor, jobs)
             metrics = task_metrics(cursor, None, task_id, None)
         project: dict[str, Any] = {
             "memory_ids": memory_ids,
@@ -122,19 +122,8 @@ class ProjectMemoryService:
             # Timing and attributed model usage; completed_at stays null while an Episode is open.
             "metrics": metrics,
         }
-        if status == "failed":
-            # Synchronous Add replay uses the stored error; the status API only exposes IDs.
-            # An empty error object (JsonPart() is truthy) is not an error.
-            error = next(
-                (
-                    dumped
-                    for job in jobs
-                    if job.error is not None and (dumped := job.error.model_dump(mode="json"))
-                ),
-                None,
-            )
-            if error is not None:
-                project["error"] = error
+        if error:
+            project["error"] = error
         # This Task's receipt: every committed Topic is an update of the project view (Add never
         # creates a personal-memory counter here, and deleting is a Space-level action).
         views = {"added": 0, "updated": len(memory_ids), "deleted": 0, "project": project}
@@ -155,9 +144,6 @@ def _space_name(space_name: str) -> str:
 
 
 # ═════════════════════════════════ 任务状态读取 ══════════════════════════════
-
-# 整个任务取最急的一个：还在跑优先于失败，两者都优先于完成。
-_STATUS_PRIORITY = ("running", "failed", "completed")
 
 
 def _task_range(job: Any, task_id: str) -> list[int] | None:

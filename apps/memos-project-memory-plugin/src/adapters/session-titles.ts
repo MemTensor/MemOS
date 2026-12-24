@@ -3,6 +3,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { object } from './_shared/transcript.ts';
+import { readClaudeSessionTitles } from './claude-code/titles.ts';
 
 function parse(value: string): Record<string, unknown> {
   try { return object(JSON.parse(value)); } catch { return {}; }
@@ -10,6 +11,7 @@ function parse(value: string): Record<string, unknown> {
 
 /** Read names from known host metadata; message bodies are never title sources. */
 export async function readSessionTitles(agentType: string, directory?: string, sessions: {nativeSessionId: string; cwd: string}[] = []): Promise<Map<string, { title: string; titleRevision: number }>> {
+  if (agentType === 'claude-code') return readClaudeSessionTitles(directory, sessions);
   const titles = new Map<string, { title: string; titleRevision: number }>();
   if (agentType === 'codex-cli') {
     const index = join(directory ?? process.env.CODEX_HOME ?? join(homedir(), '.codex'), 'session_index.jsonl');

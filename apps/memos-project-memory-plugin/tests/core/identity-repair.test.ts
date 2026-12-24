@@ -92,7 +92,7 @@ test('external search accepts a token and rejects raw IDs while internal search 
 test('Codex exact tool context tolerates consistent prefix copies but rejects conflicting source evidence', async t => {
     const f = await fixture(t);
     f.service.store.bindProject('fixture', f.home, 'codex-space', f.service.config.value.baseUrl, 'codex-cli');
-    f.service.store.db.exec("UPDATE capture_windows SET startedAt='2025-01-01T00:00:00.000Z'");
+    f.service.store.db.exec("UPDATE agent_capture_periods SET startedAt='2025-01-01T00:00:00.000Z'; UPDATE capture_windows SET startedAt='2025-01-01T00:00:00.000Z'");
     const at = Date.now(), rows = [
         { type: 'session_meta', payload: { id: 'native', cwd: f.home, source: 'cli' } },
         { type: 'event_msg', payload: { type: 'task_started', turn_id: 'one' } },

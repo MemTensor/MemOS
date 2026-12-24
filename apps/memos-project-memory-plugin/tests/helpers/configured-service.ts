@@ -58,3 +58,15 @@ export function accountSpaces(service: Service, ...ids: string[]) {
         ? { ok: true, status: 'SUCCESS', data: { code: 0, data: { list: ids.map(space_id => ({ space_id })) } }, error: null }
         : execute(command, input);
 }
+
+// Transport and migration fixtures deliberately exercise arbitrary pre-upgrade
+// payloads (including isolated tool calls). Seed the old snapshot shape directly.
+export function seedLegacyBatch(store: Storage, sessionId: string, key: string, completedAt = new Date().toISOString()) {
+    const turn = store.startTurn(sessionId,key,false);
+    store.db.prepare('UPDATE turns SET completedAt=? WHERE id=?').run(completedAt,turn.id);
+    store['prepareTurnUpload'](store.session(sessionId)!,turn.id);
+}
+
+export function reply(key: string, timestamp = new Date().toISOString()) {
+    return [{sourceId:key+'-answer',raw:{role:'assistant',content:'answer',timestamp}}];
+}

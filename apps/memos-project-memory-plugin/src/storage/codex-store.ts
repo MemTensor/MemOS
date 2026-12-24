@@ -1,3 +1,4 @@
+import { isAnswer } from './turn-capture.ts';
 import { encodeTraceRaw, readTrace } from './trace-content.ts';
 import { filterBindRecords, isTraceControl } from '../adapters/_shared/bind-records.ts';
 import { hasTaskContent } from '../adapters/_shared/message-content.ts';
@@ -184,7 +185,7 @@ AND NOT EXISTS (SELECT 1 FROM codex_rounds r WHERE r.conversationId=batches.conv
                         if (Array.isArray((record.raw as Record<string, unknown>).bindCallIds)) normalized.raw = { ...(normalized.raw as Record<string, unknown>), bindCallIds: (record.raw as Record<string, unknown>).bindCallIds };
                         let meta = this.store.row('SELECT traceId FROM codex_event_meta WHERE sourceId=source_key(?)', sourceId);
                         if (!meta) {
-                            const isLive = scopeId && this.store.memory.allows(scopeId, record.message.chat_time);
+                            const isLive = scopeId && !options.historical && this.store.memory.accepts(scopeId, record.message.chat_time);
                             const inserted = this.store.db.prepare('INSERT INTO traces(sessionId,conversationId,sourceId,raw,message,createdAt,isLive) VALUES(NULL,NULL,?,?,?,?,?)').run(this.store.sourceKey(`codex:v2:${sourceId}`), encodeTraceRaw(normalized.raw, normalized.message), JSON.stringify(normalized.message), now(), isLive ? 1 : 0);
                             meta = { traceId: Number(inserted.lastInsertRowid) };
                         } else if ((isTraceControl(record) || hasTaskContent(record.message))
@@ -282,27 +283,25 @@ AND NOT EXISTS (SELECT 1 FROM codex_rounds r WHERE r.conversationId=batches.conv
             : this.store.rows("SELECT * FROM sessions WHERE agentType='codex-cli'");
         const local = new Map<string, Session>();
         const frozen = new Set(sessions.filter(row => {
-            const scope = this.store.memory.get(String(row.objectId)); return scope ? !scope.spaceIds.length : requireBinding;
+            const scope = this.store.memory.get(String(row.objectId)); return !scope && requireBinding ? !this.store.memory.configured('codex-cli') : !!scope && !this.store.memory.configured(scope.agentType);
         }).map(row => String(row.id)));
         const frozenIds = [...frozen], placeholders = frozenIds.map(() => '?').join(',') || "''";
         // Establish main identities first. Child execution directories never change root project routing.
         for (const source of metadata.values()) if (source.sourceKind === 'user' && isAbsolute(source.cwd)) {
             const cwd = resolve(source.cwd);
             let session = this.store.row("SELECT * FROM sessions WHERE agentType='codex-cli' AND nativeSessionId=?", source.nativeSessionId) as unknown as Session | undefined;
-            if (requireBinding && !session && !this.store.memory.resolve('codex-cli', cwd)) continue;
+            if (requireBinding && !session && !this.store.memory.local('codex-cli', cwd, false, source.nativeSessionId)) continue;
             if (!session && !source.gaps.length && !executions.some(execution => execution.nativeSessionId === source.nativeSessionId)
                 && !this.store.row('SELECT 1 FROM codex_event_meta WHERE originSessionId=? LIMIT 1', source.nativeSessionId)
                 && !this.store.row('SELECT 1 FROM codex_context_reservations WHERE nativeSessionId=? LIMIT 1', source.nativeSessionId)) continue;
             if (session && frozen.has(session.id)) { local.set(source.nativeSessionId, session); continue; }
-            const task = session && this.store.row('SELECT t.projectId,p.root FROM tasks t LEFT JOIN projects p ON p.id=t.projectId WHERE t.id=?', session.taskId);
-            const conflict = source.gaps.includes('source_directory_conflict') ? '多个原始轨迹的目录不一致'
-                : task?.projectId && cwd !== resolve(String(task.root)) ? '原始目录与已登记项目不一致' : undefined;
+            const conflict = source.gaps.includes('source_directory_conflict') ? '多个原始轨迹的目录不一致' : undefined;
             if (conflict) {
                 const message = `Codex 会话目录冲突，保留原归属: ${source.nativeSessionId} (${conflict})`;
                 if (!this.store.row('SELECT id FROM diagnostics WHERE message=?', message)) this.store.diagnostic(message);
                 if (!source.gaps.includes('source_directory_conflict')) source.gaps.push('project_directory_conflict');
             } else {
-                session ??= this.store.registerSession({ agentType: 'codex-cli', nativeSessionId: source.nativeSessionId, cwd });
+                session = this.store.registerSession({ agentType: 'codex-cli', nativeSessionId: source.nativeSessionId, cwd });
                 if (!source.gaps.length && session.cwd !== cwd) {
                     // Correct local identity only; tasks, spaces and upload scopes retain their IDs.
                     this.store.db.prepare('UPDATE sessions SET cwd=? WHERE id=?').run(cwd, session.id);
@@ -361,10 +360,10 @@ AND NOT EXISTS (SELECT 1 FROM codex_rounds r WHERE r.conversationId=batches.conv
             const completedAt = maximum(group.map(execution => execution.completedAt));
             const gaps = new Set<string>();
             for (const execution of group) {
-                for (const gap of execution.gaps) if (gap !== 'binding_boundary' && gap !== 'expired_user') gaps.add(gap);
+                for (const gap of execution.gaps) if (gap !== 'expired_user') gaps.add(gap);
                 for (const gap of metadata.get(execution.nativeSessionId)?.gaps ?? []) gaps.add(gap);
             }
-            if (!root || (!hasUser && !root.gaps.includes('binding_boundary') && !root.gaps.includes('expired_user'))) gaps.add('root_user_input_missing');
+            if (!root || (!hasUser && !root.gaps.includes('expired_user'))) gaps.add('root_user_input_missing');
             for (const row of records) if (Number(this.store.row('SELECT count(DISTINCT messageHash) AS n FROM codex_event_sources WHERE sourceId=source_key(?)', String(row.sourceId))?.n ?? 0) > 1) gaps.add('source_content_conflict');
             const missing: string[] = [];
             for (const execution of group) for (const expected of execution.expectedChildren) {
@@ -380,6 +379,10 @@ AND NOT EXISTS (SELECT 1 FROM codex_rounds r WHERE r.conversationId=batches.conv
             if (ordered.cyclic) gaps.add('source_order_conflict');
             const rootRunning = rootExecutions.some(execution => !terminal(execution.status));
             const childrenRunning = group.some(execution => execution.nativeSessionId !== rootSession.nativeSessionId && !terminal(execution.status));
+            // Retention removes the entire turn; validated history can still replay its original sources.
+            if (!rootRunning && !root?.gaps.includes('expired_user') && rootExecutions.every(execution=>execution.status==='completed')
+                && !records.some(row=>row.originSessionId===rootSession.nativeSessionId && isAnswer(row.message)))
+                gaps.add('root_assistant_missing');
             const captureStatus = gaps.size ? 'incomplete' : missing.length || childrenRunning ? 'awaiting_children' : rootRunning ? 'collecting' : 'complete';
             const executionStatus = rootRunning ? 'running' : rootExecutions.some(execution => execution.status === 'failed') ? 'failed' : rootExecutions.some(execution => execution.status === 'interrupted') ? 'interrupted' : rootExecutions.some(execution => execution.status === 'cancelled') ? 'cancelled' : 'completed';
             const fingerprint = hash(ordered.records.map(row => [row.sourceId, row.message, row.originSessionId, row.nativeTurnId]));
@@ -434,9 +437,9 @@ AND NOT EXISTS (SELECT 1 FROM codex_rounds r WHERE r.conversationId=batches.conv
             for (const round of rounds) {
                 const owner = this.store.session(String(round.ownerSessionId));
                 const scope = owner && this.store.memory.get(owner.objectId);
-                if (scope ? !scope.spaceIds.length : requireBinding) continue;
+                if (scope ? !owner || !this.store.memory.forSession(owner) : requireBinding) continue;
                 const id = String(round.conversationId), existing = this.store.batchForTurn(id);
-                if (this.store.creation?.turnExcluded(String(round.ownerSessionId), id)) continue;
+                if (existing && owner && existing.objectId !== owner.objectId) continue;
                 if (existing?.attempts || existing?.uploaded) {
                     if (!round.snapshotHash) {
                         const messages = this.store.uploadTraces(String(round.ownerSessionId), this.orderedRoundRecords(id)).map(row => row.message);
@@ -445,7 +448,7 @@ AND NOT EXISTS (SELECT 1 FROM codex_rounds r WHERE r.conversationId=batches.conv
                     }
                     continue;
                 }
-                if (round.captureStatus !== 'complete') {
+                if (round.captureStatus !== 'complete' || round.executionStatus !== 'completed') {
                     if (existing) this.store.updateBatch(existing.id, { status: 'blocked', error: 'Codex 整轮轨迹尚未收齐' });
                     continue;
                 }

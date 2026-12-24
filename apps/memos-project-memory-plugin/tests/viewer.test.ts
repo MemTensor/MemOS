@@ -20,18 +20,74 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
   (globalThis as any).document = { createElement: (tag: string) => new Node(tag), createElementNS: (_namespace: string, tag: string) => new Node(tag) };
   // @ts-expect-error viewer is deliberately plain browser JavaScript
   const view = await import('../viewer/view.js');
-  const { taskTraceEntries } = view;
+  const renderTurn = (traces: unknown[], open = true): Node =>
+    view.taskTurnInline({ traces }, 1, '2026-10-01T12:00:00Z', open);
+  const byClass = (root: Node, name: string) => all(root).filter(node => node.className.split(' ').includes(name));
 
   test('trace details preserve full malicious-looking content as text', () => {
     const payload = { message: '<img src=x onerror="alert(1)">', tool: 'complete\n'.repeat(15000), nested: { secretLookingText: '<script>test</script>' } };
-    const [rendered] = taskTraceEntries({ message: { role: 'tool', tool_call_id: 'call-1', content: JSON.stringify(payload) } }, '') as Node[];
+    const rendered = renderTurn([{ message: { role: 'tool', tool_call_id: 'call-1', content: JSON.stringify(payload) } }]);
     assert.ok(rendered);
-    assert.equal(rendered.tagName, 'details');
+    assert.equal(byClass(rendered, 'trace-tool').length, 1);
     assert.ok(all(rendered).some(node => node.tagName === 'pre' && node.textContent === JSON.stringify(payload, null, 2)));
     assert.ok(!all(rendered).some((child) => child.tagName === 'img' || child.tagName === 'script'));
   });
 
   const all=(node:Node):Node[]=>[node,...node.children.flatMap(all)];
+
+  const call = (id: string) => ({ role: 'assistant', chat_time: '2026-10-01T12:00:00Z',
+    tool_calls: [{ id, function: { name: 'lookup-' + id, arguments: '{"query":"one"}' } }] });
+  const result = (id: string) => ({ role: 'tool', tool_call_id: id, content: 'result-' + id, chat_time: '2026-10-01T12:00:00.127Z' });
+
+  test('turn and execution controls are independent and preserve the complete tool payload', () => {
+    const card = renderTurn([{ message: { role: 'user', content: 'question' } },
+      { message: { ...call('a'), reasoning_content: 'summary' } }, { message: result('a') },
+      { message: { role: 'assistant', content: 'reply' } }], false);
+    const toggle = byClass(card, 'trace-toggle')[0]!;
+    assert.equal(toggle.attributes['aria-expanded'], 'false');
+    assert.match(card.text, /question/);
+    toggle.listeners.click!();
+    const tools = byClass(card, 'trace-tool');
+    assert.equal(tools.length, 1);
+    assert.equal(byClass(tools[0]!, 'trace-payload').length, 2);
+    assert.match(tools[0]!.text, /已返回结果.*返回间隔 127 ms/);
+    assert.match(card.text, /question.*summary.*lookup-a.*result-a.*reply/s);
+    const execution = byClass(card, 'trace-execution-toggle')[0]!;
+    execution.listeners.click!();
+    assert.equal(execution.attributes['aria-expanded'], 'false');
+    assert.ok(byClass(card, 'trace-tools')[0]!.hidden);
+    assert.ok(!byClass(card, 'trace-answer')[0]!.hidden);
+    toggle.listeners.click!(); toggle.listeners.click!();
+    assert.equal(byClass(card, 'trace-tool').length, 1);
+    assert.ok(byClass(card, 'trace-thinking')[0]!.hidden);
+  });
+
+  test('interleaved calls keep their result position and never match other agents or ambiguous IDs', () => {
+    const card = renderTurn([{ message: call('a') }, { message: call('b') },
+      { message: { role: 'assistant', content: 'intermediate' } },
+      { message: { ...result('b'), is_error: true } }, { message: result('a') },
+      { message: call('c') }, { message: result('c'), agentPath: 'child' },
+      { message: call('d') }, { message: call('d') }, { message: result('d') }]);
+    const cards = byClass(card, 'trace-tool');
+    assert.equal(cards.length, 9);
+    assert.match(cards[0]!.text, /#1.*已返回结果/);
+    assert.match(cards[1]!.text, /#2.*执行出错/);
+    assert.match(cards[2]!.text, /#2.*result-b/s);
+    assert.match(cards[3]!.text, /#1.*result-a/s);
+    assert.match(card.text, /lookup-a.*lookup-b.*intermediate.*result-b.*result-a/s);
+    for (const index of [4, 6, 7]) assert.match(cards[index]!.text, /暂无结果/);
+    assert.match(card.text, /child/);
+  });
+
+  test('structured blocks preserve redaction, image placeholders, and explicit durations without invented timestamps', () => {
+    const card = renderTurn([{ message: { role: 'user', content: [{ type: 'image', image_url: 'data:image/png;base64,SECRET' }] } },
+      { message: { role: 'assistant', content: [{ type: 'redacted_thinking' }, { type: 'tool_use', id: 'x', name: 'read', input: {} }] } },
+      { message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'x', content: 'done', duration_ms: 35, success: true }] } }]);
+    assert.match(card.text, /宿主未提供可读的思考内容/);
+    assert.match(card.text, /成功.*耗时 35 ms/);
+    assert.doesNotMatch(card.text, /SECRET|返回间隔/);
+    assert.equal(byClass(card, 'trace-user').length, 1);
+  });
 
   test('binding relationships render only Agent, project and Space columns', () => {
     const previous = (globalThis as any).document;
@@ -40,7 +96,7 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
       let opened: unknown;
       const scope = { id: 'scope', agentType: 'codex-cli', name: '当前项目', root: '/project', spaceIds: ['space'],
         history: { status: 'ready', pending: 101, canUpload: true, automatic: [{ spaceId: 'space', phase: 'upload' }] } };
-      const table = view.projectBindingTable([scope], [{ agentId: 'codex-cli', name: 'Codex CLI' }], (project: unknown) => { opened = project; }) as Node;
+      const table = view.projectBindingTable([scope], [{ agentId: 'codex-cli', name: 'ChatGPT' }], (project: unknown) => { opened = project; }) as Node;
       const rows = all(table).filter(node => node.tagName === 'tr');
       assert.deepEqual(rows[0]!.children.map(node => node.text), ['Agent', '项目名称', '已绑定 Space']);
       assert.equal(rows[1]!.children.length, 3);
@@ -62,7 +118,7 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
       base,
     ] }, 1, '');
     assert.deepEqual(all(card).filter(node => node.tagName === 'time').slice(1).map(node => node.text), [
-      view.dateText(new Date(chat)).toString(), view.t('原始时间缺失').toString(), view.t('原始时间缺失').toString(),
+      view.dateText(new Date(chat), true).toString(), view.t('原始时间缺失').toString(), view.t('原始时间缺失').toString(),
     ]);
   });
 }
@@ -112,7 +168,7 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
     {id:'topic_2', space_id:'b', space_name:'运营', project_roots:[], topic_name:'上线通知', topic_summary:'上线摘要'},
   ]);
   const entry = (label: string) => page('entry_detail_list', [{id:'entry',content:label,time:'2026-01-01T00:00:00Z'}]);
-  const filterOptions = {agents:['codex','claude'],agent_names:{codex:'Codex CLI'},projects:[
+  const filterOptions = {agents:['codex','claude'],agent_names:{codex:'ChatGPT'},projects:[
     {id:'p1',name:'工程',root:'/dev/one',agent_types:['codex']}, {id:'p2',name:'工程',root:'/dev/two',agent_types:['claude']},
   ]};
   async function harness(handler: (path: string) => unknown, health = {apiVersion:LOCAL_API_VERSION, spaceAccessRevision:0}) {
@@ -185,7 +241,7 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
     const change = (id: string, value: string) => { const field=h.node(id); field.value=value; return field.listeners.change!({target:field}); };
     const params = () => new URL(h.requests.filter(path=>path.includes('topics?')).at(-1)!, 'http://viewer').searchParams;
     await h.start(); await h.click('#memory-topic-pages','下一页');
-    assert.match(h.node('#memory-agent').textContent,/Codex CLI/);
+    assert.match(h.node('#memory-agent').textContent,/ChatGPT/);
     await change('#memory-agent','codex');
     assert.equal(params().get('page'),'1'); assert.equal(params().get('agent'),'codex');
     assert.deepEqual(h.node('#memory-project').children.map(node=>node.value),['','p1']);
@@ -371,6 +427,28 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
     return { app: context.testApp, node, requests, state, changeAgent, chooseProject };
   }
 
+  test('session groups use update dates and late pages cannot overwrite a newer selection', async () => {
+    const h = await harness();
+    const [first, second] = h.state.sessions;
+    Object.assign(second!, { updatedAt: '2026-11-20T12:00:00Z' });
+    h.app.renderSessions(false);
+    const list = h.node('#session-list');
+    assert.equal(list.querySelectorAll('.trace-day').length, 2);
+    assert.match(list.text, /较早任务.*较晚任务/);
+    const pending = h.app.openSession(first!.id);
+    const latest = h.app.openSession(second!.id, 2);
+    const page = (session: typeof first) => ({ session, page: 2, size: 10, total: 12,
+      groups: ['one', 'two'].map(content => ({ traces: [{ message: { role: 'user', content } }] })) });
+    h.requests[1]!.finish(page(second));
+    await latest;
+    h.requests[0]!.finish(page(first));
+    await pending;
+    const detail = h.node('#session-detail');
+    assert.match(detail.text, /较早任务.*第 11 轮.*第 12 轮/);
+    assert.deepEqual(detail.querySelectorAll('.trace-toggle').map(button => button.attributes['aria-expanded']), ['true', 'false']);
+    assert.equal(detail.querySelectorAll('.trace-user').length, 1);
+  });
+
   test('Agent then project selection isolates equal names, scopes options and restores each Agent project', async () => {
     const h=await harness();
     assert.equal(h.app.selection().project,undefined);
@@ -411,7 +489,7 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
     const newer = await render('2026.12.04-3564be9', 'incompatible', false);
     assert.match(newer.text, /不兼容.*Grok Build/);
     const install = newer.querySelector('button')!;
-    assert.match(install.text, /安装 MemOS 接入/);
+    assert.equal(install.text, '接入 MemOS');
     assert.equal(install.disabled, true);
     const before = h.requests.length;
     install.click();
@@ -419,7 +497,7 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
     const stale = await render('grok 2.0.21 [unified]', 'incompatible', true);
     const [update, uninstall] = stale.querySelectorAll('button');
     assert.equal(update!.disabled, true);
-    assert.match(uninstall!.text, /卸载/);
+    assert.equal(uninstall!.text, '停止接入');
     assert.equal(uninstall!.disabled, false);
   });
 
@@ -463,6 +541,7 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
     const agent = { id: 'qwenwork-cn', name: '千问办公', installed: false, detected: true, versions: ['2.3.4'] };
     const loading = h.app.renderAgents(); h.requests.at(-1)!.finish([agent]); await loading;
     const card = h.node('#agent-list').children[0]!;
+    assert.match(card.text, /未接入/);
     const directory = card.querySelector('input');
     assert.ok(directory, 'first installation must accept the host-provided directory before it exists');
     assert.doesNotMatch(card.text, /需手动指定/);
@@ -490,7 +569,8 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
     await new Promise(resolve => setImmediate(resolve));
     h.requests.at(-1)!.finish([{ ...agent, installed: true }]);
     await retry;
-    assert.match(h.node('#agent-list').text, /已适配/);
-    assert.doesNotMatch(h.node('#agent-list').text, /安装 MemOS 接入/);
+    assert.equal(h.node('#agent-notice').text, '已完成 MemOS 接入配置，重启 千问办公 后生效');
+    assert.match(h.node('#agent-list').text, /已接入/);
+    assert.doesNotMatch(h.node('#agent-list').text, /接入 MemOS/);
   });
 }

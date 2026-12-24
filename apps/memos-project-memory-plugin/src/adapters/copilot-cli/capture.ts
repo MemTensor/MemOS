@@ -95,10 +95,11 @@ export class CopilotCapture {
   close() { this.closed = true; }
   enqueue(event: AgentEvent) {
     const session = this.store.row("SELECT * FROM sessions WHERE agentType='copilot-cli' AND nativeSessionId=?", event.nativeSessionId);
-    const scope = session ? this.store.memory.forSession(this.store.session(String(session.id))!) : undefined;
-    if (!scope?.enabledAt || !this.store.memory.allows(scope.id, this.store.memory.recordTime(event.raw))) return;
+    const scope = session ? this.store.memory.localSession(this.store.session(String(session.id))!) : this.store.memory.local('copilot-cli',event.cwd);
+    if (!scope?.enabledAt || !this.store.memory.accepts(scope.id, this.store.memory.recordTime(event.raw))) return;
     const raw = object(event.raw), id = JSON.stringify([event.nativeSessionId, raw.hook_event_name, raw.hookInvocationId ?? raw.timestamp]);
     this.store.db.prepare('INSERT OR IGNORE INTO copilot_receipts(id,event,scopeId,enabledAt) VALUES(?,?,?,?)').run(id, JSON.stringify(event), scope.id, scope.enabledAt);
+    return true;
   }
   async flush(): Promise<void> {
     if (this.running) return this.running;
@@ -109,14 +110,21 @@ export class CopilotCapture {
     for (const receipt of this.store.rows('SELECT * FROM copilot_receipts ORDER BY rowid')) {
       if (this.closed) return;
       const scope = this.store.memory.get(String(receipt.scopeId));
-      if (!scope?.spaceIds.length || scope.enabledAt !== receipt.enabledAt) {
+      if (!this.store.memory.configured('copilot-cli')) return;
+      if (!scope || receipt.enabledAt !== this.store.memory.captureStart('copilot-cli')) {
         this.store.db.prepare('DELETE FROM copilot_receipts WHERE id=?').run(String(receipt.id)); continue;
       }
       try {
         const notification = JSON.parse(String(receipt.event)) as AgentEvent;
+        const received = Date.parse(String(object(notification.raw).createdAt));
+        if (Number.isFinite(received) && received < Date.now()-7*86400000) {
+          this.store.db.prepare('DELETE FROM copilot_receipts WHERE id=?').run(String(receipt.id));
+          this.store.diagnostic('Copilot 轨迹补读已过期');
+          continue;
+        }
         let event = await copilotEvent(notification, String(object(notification.raw).hook_event_name), process.env);
         if (this.closed) return;
-        if (this.store.memory.get(scope.id)?.enabledAt !== scope.enabledAt) continue;
+        if (!this.store.memory.configured('copilot-cli')) continue;
         const session = this.store.row("SELECT id FROM sessions WHERE agentType='copilot-cli' AND nativeSessionId=? AND objectId=?", event.nativeSessionId, scope.id);
         let turn = session && event.turnKey && this.store.row('SELECT * FROM turns WHERE sessionId=? AND nativeKey=turn_key(?)', String(session.id), event.turnKey);
         if (session && !turn) {
@@ -141,11 +149,10 @@ export class CopilotCapture {
           }
         }
         if (!session || !turn) throw new Error('Copilot 完成记录缺少对应的已登记用户轮');
-        if (event.records?.some(record => !this.store.memory.allows(scope.id, this.store.memory.recordTime(record.raw))))
-          throw new Error('Copilot 任务记录缺少有效时间或不属于当前启用窗口');
+        event.records = this.store.admittedTraces('copilot-cli',scope.id,event.records ?? []);
         this.store.db.exec('BEGIN');
         try {
-          if (!turn.completedAt) {
+          if (!turn.completedAt || this.store.row("SELECT 1 FROM local_turn_state WHERE conversationId=? AND captureStatus='incomplete'",String(turn.id))) {
             // The submit Hook precedes the native user.message ID. Upgrade only
             // its verified, same-turn, never-sent record after native attribution.
             for (const record of event.records ?? []) {

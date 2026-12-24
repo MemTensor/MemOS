@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { once } from 'node:events';
 import { Configuration } from '../../src/config/config.ts';
 import { createLocalServer } from '../../src/server/http.ts';
-import { PluginService } from '../helpers/configured-service.ts';
+import { PluginService, seedLegacyBatch } from '../helpers/configured-service.ts';
 
 test('retired history and explicit sync HTTP endpoints cannot create work', async t => {
     const dir = await mkdtemp(join(tmpdir(), 'pm-retired-history-http-'));
@@ -90,12 +90,12 @@ test('legacy manual snapshots become local-only idempotently without changing bo
     const session = service.store.registerSession({ agentType: 'qwen-code', nativeSessionId: 'native', cwd: '/project' });
     service.store.startTurn(session.id, 'turn');
     service.store.capture(session.id, [{ sourceId: 'source', raw: { role: 'user', content: 'local content', timestamp: new Date().toISOString() } }]);
-    service.store.finalizeTurn(session.id, 'turn');
+    seedLegacyBatch(service.store, session.id, 'turn');
     const batch = service.store.batches()[0]!; assert.ok(batch);
     service.store.updateBatch(batch.id, { status: 'manual' });
     service.store.startTurn(session.id, 'sent-turn');
     service.store.capture(session.id, [{ sourceId: 'sent-source', raw: { role: 'user', content: 'already received', timestamp: new Date(Date.now() + 1000).toISOString() } }]);
-    service.store.finalizeTurn(session.id, 'sent-turn');
+    seedLegacyBatch(service.store, session.id, 'sent-turn');
     service.deliveries.queueLive();
     const accepted = service.deliveries.nextPending(); assert.ok(accepted);
     service.deliveries.update(accepted, { status: 'accepted', attempts: 1, taskId: 'retained-receipt' });

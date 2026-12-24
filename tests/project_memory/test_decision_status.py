@@ -8,7 +8,7 @@ import pytest
 
 from memos.project_memory.add_commit import commit_changeset
 from memos.project_memory.add_index import index_changeset
-from memos.project_memory.add_merge import VersionConflictError, prepare_merge
+from memos.project_memory.add_merge import StaleSnapshot, prepare_merge
 from memos.project_memory.decision_status import judge_batch
 from memos.project_memory.judge import Answer, ModelError
 from memos.project_memory.retrieval import ProjectRetrieval
@@ -187,7 +187,7 @@ def test_concurrent_snapshot_must_retry(setup):
         for e_num, e in enumerate(("a", "b"), 1)
     ]
     commit(store, a)
-    with pytest.raises(VersionConflictError):
+    with pytest.raises(StaleSnapshot):
         commit(store, b)
 
 
@@ -293,7 +293,7 @@ def test_attached_and_staged_workers_preserve_ids(setup):
             )
         )["task_id"]
         queue._drain(runtime)
-        assert runtime.status(task, user)["status"] == "completed"
+        assert runtime.status(task, user)["status"] == "running"
 
     add("alice", "We set the connection pool size to 8.")
     with store.transaction(readonly=True) as cur:
@@ -721,7 +721,7 @@ def test_formation_files_retained_descendants_and_preserves_detail(setup, monkey
             )
         )["task_id"]
         queue._drain(runtime)
-        assert runtime.status(task, user)["status"] == "completed"
+        assert runtime.status(task, user)["status"] == "running"
     assert runtime.form_due_spaces()
     with store.transaction(readonly=True) as cur:
         cur.execute("SELECT id,content,topic_ids FROM project_entries WHERE entry_type='decision'")
@@ -888,7 +888,13 @@ def test_twenty_concurrent_replacements_commit_with_one_active_parent(setup, rec
 
 
 @pytest.mark.parametrize("recover", [True, False])
-def test_s4_reclaim_after_bad_json_keeps_validated_window(setup, recover):
+def test_s4_reclaim_after_bad_json_keeps_validated_window(setup, recover, monkeypatch):
+    from memos.project_memory.config import S4Settings
+    from memos.project_memory.entry_quota import RetryQuota
+
+    monkeypatch.setattr(
+        "memos.project_memory.add_queue.steps.entries.quota", RetryQuota(S4Settings(retry_ratio=0))
+    )
     from datetime import timedelta
 
     from memos.project_dbs.item import AddStage
@@ -916,7 +922,7 @@ def test_s4_reclaim_after_bad_json_keeps_validated_window(setup, recover):
             raise ModelError("private-model-payload")
         return {"actions": [change(row["id"], "active") for row in rows]}
 
-    for i in range(2 if recover else 3):
+    for i in range(2 if recover else 5):
         hub = Mock()
         hub.write.side_effect = write
         runtime = queue._runtime(store, project, hub)
@@ -941,7 +947,7 @@ def test_s4_reclaim_after_bad_json_keeps_validated_window(setup, recover):
         assert "s4_checkpoint" not in result["organize_result"]
     else:
         assert result["error"]["reason"] == "MODEL_CALL_FAILED"
-    assert calls == ([12, 7, 7] if recover else [12, 7, 7, 7])
+    assert calls == ([12, 7, 7] if recover else [12, 7, 7, 7, 7])
     with store.transaction() as cur:
         cur.execute("SELECT count(*) AS n FROM project_entries")
         assert cur.fetchone()["n"] == (19 if recover else 0)
@@ -1044,7 +1050,7 @@ def test_updates_inherit_only_the_cited_sources_and_keep_latest_first(setup, mon
         assert row["content"] == text
         if i == 2:
             row["content"] = "tampered"
-            with pytest.raises(VersionConflictError):
+            with pytest.raises(StaleSnapshot):
                 commit(store, changes)
             row["content"] = text
         commit(store, changes)
@@ -1128,7 +1134,7 @@ def test_inheritance_keeps_direct_evidence_once_and_excludes_old_confirmations()
     assert pending["b"]["extra"]["sources"] == [*current, older[-1]]
     assert len(current) == 2 and older[0]["type"] == "primary"
     changes["a"]["target_id"] = "other"
-    with pytest.raises(VersionConflictError):
+    with pytest.raises(StaleSnapshot):
         attach_sources(None, "space", pending, changes, set())
 
 

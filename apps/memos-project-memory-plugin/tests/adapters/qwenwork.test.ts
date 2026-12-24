@@ -4,7 +4,11 @@ import { mkdtemp, mkdir, writeFile, readFile, rm, symlink } from 'node:fs/promis
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { installAdapter, uninstallAdapter } from '../../src/adapters/installer.ts';
-import { processHook } from '../../src/adapters/_shared/hooks.ts';
+import { object } from '../../src/adapters/_shared/transcript.ts';
+import { readUserIdentity, userIdentity } from '../../src/adapters/_shared/user-identity.ts';
+import { qwenworkRecords } from '../../src/adapters/qwenwork-cn/capture.ts';
+import { engineRecords } from '../../src/adapters/qwenwork-cn/engine.ts';
+import { normalizeHook, processHook } from '../../src/adapters/_shared/hooks.ts';
 import { PluginService } from '../helpers/configured-service.ts';
 
 async function fixture(t: test.TestContext) {
@@ -174,4 +178,54 @@ test('QwenWork native shell binds only the exact engine session and prompt and r
  for(const bad of [{QWEN_CODE_PROMPT_ID:'foreign########0'},{QWEN_CODE_AGENT_ID:'child'},{CODEX_THREAD_ID:'foreign'},{QWEN_HOME:'/fixture/.qwen'}])
   assert.ok('error' in await projectContext(request,{...env,...bad}));
  assert.equal(calls.length,1);
+});
+
+test('QwenWork keeps the submitted identity and response across an internal summary', async t => {
+  const home = await fixture(t), path = join(home, 'compact.jsonl');
+  const service = new PluginService(join(home, 'plugin'), { home, codexRoots: [] });
+  t.after(() => service.close());
+  service.store.bindProject('project', home, 'space', service.config.value.baseUrl, 'qwenwork-cn');
+  const question = { ...user('question'), message: { role: 'user', content: '<summary>quoted by user</summary>' } };
+  const summary = { ...user('summary'), isCompactSummary: true };
+  const answer = { type: 'assistant', sessionId: 'engine-session', uuid: 'answer', timestamp: new Date().toISOString(), message: { role: 'assistant', content: 'answer' } };
+  const rows = [question, summary, answer];
+  await writeFile(path, rows.map(row => JSON.stringify(row)).join('\n') + '\n');
+  const key = 'qwenwork-cn:user:question';
+  assert.equal(userIdentity(summary, 'qwenwork-cn'), undefined);
+  assert.deepEqual(await readUserIdentity(path, 'engine-session', 'qwenwork-cn'), { nativeTurnId: key });
+  const input = { session_id: 'engine-session', cwd: home, transcript_path: path };
+  const start = await normalizeHook('qwenwork-cn', { ...input, hook_event_name: 'UserPromptSubmit' });
+  assert.equal(start.nativeTurnId, key);
+  const session = service.store.registerSession(start);
+  service.store.startTurn(session.id, key);
+  const stop = await normalizeHook('qwenwork-cn', { ...input, hook_event_name: 'Stop' });
+  const kept = qwenworkRecords(service.store, stop);
+  assert.deepEqual(kept.map(record => [object(record.raw).uuid, record.nativeTurnId]), [['question', key], ['answer', key]]);
+  service.store.capture(session.id, kept);
+  const stored = service.store.rows('SELECT message FROM traces WHERE sessionId=? ORDER BY id', session.id);
+  assert.deepEqual(stored.map(row => {
+    const message = JSON.parse(String(row.message));
+    return [message.content, message.chat_time];
+  }), [question, answer].map(row => [row.message.content, row.timestamp]));
+
+  const engineKey = 'engine-session########2';
+  service.store.startTurn(session.id, engineKey);
+  const recovered = qwenworkRecords(service.store, { ...stop, nativeTurnId: engineKey,
+    raw: { session_id: 'engine-session', prompt_id: engineKey, engineResolved: true },
+    records: stop.records?.map(record => ({ ...record, nativeTurnId: engineKey })),
+  }, true);
+  assert.deepEqual(recovered.map(record => object(record.raw).uuid), ['question', 'answer']);
+});
+
+test('Qwen engine retains the UUID chain through compaction without capturing the internal messages', () => {
+  const sid = 'engine-session', key = sid + '########1';
+  const records = [
+    { uuid: 'question', type: 'user', provenance: 'real_user' },
+    { uuid: 'boundary', parentUuid: 'question', type: 'system', subtype: 'compact_boundary' },
+    { uuid: 'summary', parentUuid: 'boundary', type: 'user', provenance: 'real_user', isCompactSummary: true },
+    { uuid: 'answer', parentUuid: 'summary', type: 'assistant' },
+  ].map(row => ({ sourceId: row.uuid, raw: { ...row, sessionId: sid, message: { parts: [{ text: row.uuid }] } } }));
+  const event = { agentType: 'qwenwork-cn', raw: {}, cwd: '/project', nativeSessionId: sid, nativeTurnId: key, event: 'turn-end' as const, records };
+  assert.deepEqual(engineRecords(event, 'question').map(r => [r.message?.content, r.nativeTurnId]), [['question', key], ['answer', key]]);
+  assert.deepEqual(engineRecords(event, 'summary'), []);
 });

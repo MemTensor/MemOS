@@ -31,7 +31,16 @@ from memos.project_memory.entry_checkpoint import digest
 from memos.project_memory.judge import ModelError, ModelHub
 from memos.project_memory.types import time_key
 
-from . import decision, experience, gates, reading, summary, timeline, timeline_checks
+from . import (
+    decision,
+    experience,
+    experience_review,
+    gates,
+    reading,
+    summary,
+    timeline,
+    timeline_checks,
+)
 from .common import (
     _EXTRACTION_ATTEMPTS,
     _GREETING,
@@ -157,6 +166,11 @@ def _kind(
 ) -> tuple[list[dict], list[dict], int]:
     """One entry type of one window, retried on its own while everything was dropped."""
     spec = KINDS[kind]
+    visible_text = {
+        row["id"]: row.get("content") or ""
+        for row in [*model_inputs.get("prior", []), *model_inputs["episode"]]
+        if row["role"] in _READING_ROLES
+    }
     prompt = (
         experience.prompt(_LIMITS, experience_lang)
         if kind == experience.KIND
@@ -199,7 +213,9 @@ def _kind(
         schema_error = False
         if kind == decision.KIND:
             raw = decision.expand_rules(raw)
-        drafts, notes = _verify_drafts(raw, kinds=frozenset({kind}), **verify)
+        drafts, notes = _verify_drafts(
+            raw, kinds=frozenset({kind}), visible_text=visible_text, **verify
+        )
         if kind == timeline.KIND:
             drafts = _validate_timelines(drafts, notes)
         # Another type's draft is not this call's to repair: it neither counts as a drop here
@@ -457,6 +473,7 @@ def extract_episode(
                 kinds,
                 LIMITS,
                 extraction_prompt(kinds),
+                experience_review.prompt(experience_lang) if experience.KIND in enabled else None,
                 models,
                 [[row["id"] for row in window] for window in windows],
                 [
@@ -626,6 +643,7 @@ def extract_episode(
                     )
                     experience_cuts.update(cuts)
                     inputs = {**inputs, "episode": experience_window}
+                    evidence = {**evidence, "experience_window": experience_window}
                 futures[
                     pool.submit(
                         contextvars.copy_context().run,
@@ -755,6 +773,15 @@ def extract_episode(
         )
     _witness_validations(drafts, messages, truncated=experience_cuts)
     distinct = _distinct_progress(drafts, notes)
+    if any(d["kind"] == experience.KIND for d in distinct):
+        distinct = experience_review.review_drafts(
+            hub,
+            distinct,
+            _input_rows(messages, anchors, agent_notes),
+            notes,
+            input_budget,
+            experience_lang,
+        )
     dropped += len(drafts) - len(distinct)
     drafts = distinct
     result.update(

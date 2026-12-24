@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Store, PluginService } from '../helpers/configured-service.ts';
+import { Store, PluginService, seedLegacyBatch } from '../helpers/configured-service.ts';
 import { independentCalls } from '../../src/cloud/upload-capacity.ts';
 import { AutomaticHistory } from '../../src/server/automatic-history.ts';
 import { HistoryService } from '../../src/server/history.ts';
@@ -13,7 +13,7 @@ import { Deliveries } from '../../src/storage/deliveries.ts';
 {
   const local = (year: number, month: number, date: number, hour = 10) => new Date(year, month - 1, date, hour);
 
-  test('seven days from first insertion for every provenance, independent of chat time and rereads', t => {
+  test('expire the whole turn after seven full local days from its latest insertion, independent of chat time and rereads', t => {
       const dir = mkdtempSync(join(tmpdir(), 'pm-retention-')), path = join(dir, 'memory.sqlite');
       let store = new Store(path);
       t.after(() => { store.close(); rmSync(dir, {recursive:true,force:true}); });
@@ -22,22 +22,23 @@ import { Deliveries } from '../../src/storage/deliveries.ts';
       const session = store.registerSession({agentType:'pi', nativeSessionId:'s', cwd:dir});
       const turn = store.startTurn(session.id, 'mixed');
       const capture = (id: string) => store.capture(session.id, [{sourceId:id,raw:{createdAt:new Date().toISOString()},nativeTurnId:'mixed',
-          message:{role:'user', content:id, chat_time:'2010-01-01T00:00:00.000Z'}}]);
-      t.mock.timers.setTime(local(2024, 1, 31).getTime());
+          message:{role:id === 'later' ? 'assistant' : 'user', content:id, chat_time:'2010-01-01T00:00:00.000Z'}}]);
+      t.mock.timers.setTime(local(2024, 2, 1, 0).getTime()-1);
       assert.equal(capture('expired'), 1);
       store.db.prepare('INSERT INTO traces(sessionId,conversationId,sourceId,raw,message,createdAt) VALUES(?,?,?,?,?,?)')
           .run(session.id, String(turn.id), 'history', '{}', '{"role":"user","content":"history"}', local(2023, 1, 1).toISOString());
       assert.equal(capture('history'), 0, 'live reread preserves the original import');
-      t.mock.timers.setTime(local(2024, 2, 1).getTime());
+      t.mock.timers.tick(1);
       assert.equal(capture('later'), 1);
       const deliveries = new Deliveries(store);
-      assert.equal(store.expireLiveTraces(deliveries), 1);
-      assert.equal(capture('history'), 0);
-      t.mock.timers.setTime(local(2024, 2, 7).getTime()-1);
       assert.equal(store.expireLiveTraces(deliveries), 0);
+      assert.equal(capture('history'), 0);
+      t.mock.timers.setTime(local(2024, 2, 9, 0).getTime()-1);
+      assert.equal(store.expireLiveTraces(deliveries), 0);
+      assert.equal(store.sessionDetail(session.id,1,10,'turn').traces.length, 3);
       t.mock.timers.tick(1);
-      assert.equal(store.expireLiveTraces(deliveries), 1);
-      assert.deepEqual(store.sessionDetail(session.id,1,10,'turn').traces.map(row=>row.sourceId), ['later']);
+      assert.equal(store.expireLiveTraces(deliveries), 3);
+      assert.deepEqual(store.sessionDetail(session.id,1,10,'turn').traces, []);
       assert.equal(capture('expired'), 0);
       assert.equal(store.expireLiveTraces(deliveries), 0);
       store.close(); store = new Store(path);
@@ -47,6 +48,21 @@ import { Deliveries } from '../../src/storage/deliveries.ts';
       assert.deepEqual(store.binding(scopeId)?.spaceIds, ['space']);
       assert.deepEqual(store.rows('PRAGMA foreign_key_check'), []);
       assert.equal(readdirSync(dir).some(name=>name.includes('.before-')), false);
+  });
+
+  test('a large turn crosses the row budget atomically, while unrelated orphan rows age separately', t => {
+      const store = new Store(':memory:'), deliveries = new Deliveries(store);
+      t.after(() => store.close());
+      t.mock.timers.enable({apis:['Date'], now:local(2024, 3, 18, 0)});
+      const insert = store.db.prepare("INSERT INTO traces(conversationId,sourceId,raw,message,createdAt) VALUES(?,?,'{}','{}',?)");
+      const old = local(2024, 3, 10, 23).toISOString(), fresh = local(2024, 3, 11, 0).toISOString();
+      for (let i = 0; i < 105; i++) insert.run('large', 'trace-' + i, old);
+      insert.run(null, 'old', old);
+      insert.run(null, 'fresh', fresh);
+      assert.equal(store.expireLiveTraces(deliveries), 105);
+      assert.equal(store.row("SELECT count(*) n FROM traces WHERE conversationId='large'")?.n, 0);
+      assert.equal(store.expireLiveTraces(deliveries), 1);
+      assert.deepEqual(store.rows('SELECT sourceId FROM traces').map(row => row.sourceId), ['fresh']);
   });
 
   test('legacy orphan rows and recalls age independently of the three-month download digest', t => {
@@ -71,7 +87,7 @@ import { Deliveries } from '../../src/storage/deliveries.ts';
       const session = store.registerSession({agentType:'pi',nativeSessionId:'rollback',cwd:'/rollback'});
       store.capture(session.id,[{sourceId:'source',nativeTurnId:'turn',raw:{timestamp:new Date().toISOString(),role:'user',content:'rollback'}}]);
       store.db.exec("UPDATE traces SET createdAt='2000-01-01T00:00:00.000Z'");
-      store.finalizeTurn(session.id,'turn');
+      seedLegacyBatch(store, session.id,'turn');
       const original = store.rows('SELECT id,messages,status FROM batches');
       assert.equal(original.length, 1);
       store.db.exec("CREATE TRIGGER fail_expiry BEFORE DELETE ON traces BEGIN SELECT RAISE(ABORT,'simulated delete failure'); END");
@@ -96,15 +112,15 @@ import { Deliveries } from '../../src/storage/deliveries.ts';
       store.setSpaceDomains('http://fixture', 'A', ['编程']);
       const {scopeId} = store.bindProject('project', '/project', 'A', 'http://fixture', 'pi');
       const session = store.registerSession({agentType:'pi',nativeSessionId:'session',cwd:'/project'});
-      const turn = store.startTurn(session.id,'turn');
-      const append = (sourceId: string, expired = false, text = sourceId) => {
+      const append = (sourceId: string, expired = false, text = sourceId, key = 'turn') => {
+          const turn = store.startTurn(session.id,key);
           const message = {role:'user',content:text,chat_time:'2026-12-07T00:00:00.000Z'};
           store.db.prepare('INSERT INTO traces(sessionId,conversationId,sourceId,raw,message,createdAt,isLive) VALUES(?,?,?,?,?,?,?)')
               .run(session.id,String(turn.id),sourceId,'{}',JSON.stringify(message),expired ? '2026-07-01T00:00:00.000Z' : new Date().toISOString(),1);
           return {nativeSessionId:'session',sourceId};
       };
       const batch = (id: string) => JSON.parse(String(store.row('SELECT messages FROM batches WHERE id=?', id)!.messages)) as {id:string;content:string;chat_time:string}[];
-      const finish = () => store.finalizeTurn(session.id, 'turn', '2026-12-07T00:00:10.000Z');
+      const finish = (key = 'turn') => seedLegacyBatch(store, session.id, key, '2026-12-07T00:00:10.000Z');
       return {store,deliveries,scopeId,append,batch,finish};
   }
 
@@ -210,7 +226,7 @@ import { Deliveries } from '../../src/storage/deliveries.ts';
       const [id]=[...deliveries.sessionHistoryBatches(scopeId,'A','session',[saved])].filter(id=>typeof id==='string');
       const maxId=Number(store.row('SELECT MAX(id) n FROM traces')!.n);
       append('arrived');
-      const trim=()=>store.expireLiveTraces(deliveries,{maxId,limit:100,bytes:1000000});
+      const trim=(snapshot=maxId+1)=>store.expireLiveTraces(deliveries,{maxId:snapshot,limit:100,bytes:1000000});
       assert.equal(trim(),0);
       const target=store.row('SELECT * FROM batch_deliveries WHERE batchId=?',id!)!;
       deliveries.update(target,{status:'sending',attempts:1});
@@ -218,34 +234,35 @@ import { Deliveries } from '../../src/storage/deliveries.ts';
       deliveries.update(target,{status:'blocked'});
       assert.equal(trim(),0);
       deliveries.update(target,{status:'accepted',taskId:'ok'});
-      assert.equal(trim(),1);
-      assert.deepEqual(store.rows('SELECT sourceId FROM traces').map(row=>row.sourceId),['arrived']);
+      assert.equal(trim(maxId),0, 'a later arrival protects the entire turn from the old snapshot');
+      assert.equal(store.expireLiveTraces(deliveries,{maxId:maxId+1,limit:1,bytes:1}),2);
+      assert.deepEqual(store.rows('SELECT sourceId FROM traces'),[]);
   });
 
-  test('mixed live snapshots scrub expired content before fan-out and keep frozen receipts per Space', t => {
+  test('live snapshots retain the full turn until expiry and keep frozen receipts per Space', t => {
       const {store,deliveries,scopeId,append,batch,finish} = fixture(t);
       store.setSpaceDomains('http://fixture','B',['编程']);
       store.bind(scopeId,'B','http://fixture');
-      store.db.exec("UPDATE capture_windows SET startedAt='2025-01-01'; UPDATE bindings SET boundAt='2025-01-01'");
-      append('expire-before-fan-out', true);
+      store.db.exec("UPDATE agent_capture_periods SET startedAt='2025-01-01'; UPDATE capture_windows SET startedAt='2025-01-01'; UPDATE bindings SET boundAt='2025-01-01'");
+      append('older', true);
       const first = append('first');
       append('expire-after-fan-out');
       const last = append('last');
       finish();
       const id = String(store.row('SELECT id FROM batches')!.id);
-      const surviving = batch(id).filter(message => ['first','last'].includes(message.content));
-      assert.equal(store.expireLiveTraces(deliveries),1);
-      assert.deepEqual(batch(id).map(message => message.content),['first','expire-after-fan-out','last']);
+      const original = batch(id);
+      assert.equal(store.expireLiveTraces(deliveries),0);
+      assert.deepEqual(batch(id).map(message => message.content),['older','first','expire-after-fan-out','last']);
       deliveries.queueLive();
       const [a,b] = deliveries.pending();
       assert.ok(a && b);
       deliveries.update(a,{status:'accepted',taskId:'cloud-task',attempts:1});
-      store.db.prepare("UPDATE traces SET createdAt='2026-07-01T00:00:00.000Z' WHERE sourceId='expire-after-fan-out'").run();
-      assert.equal(store.expireLiveTraces(deliveries),1);
-      assert.deepEqual(batch(id),surviving);
+      assert.equal(deliveries.ready(b)?.messages,JSON.stringify(original));
+      t.mock.timers.tick(8*86400000);
+      assert.equal(store.expireLiveTraces(deliveries),4);
+      assert.deepEqual(batch(id),[]);
       assert.equal(deliveries.accepted()[0]?.taskId,'cloud-task');
-      assert.equal(deliveries.ready(b)?.messages,JSON.stringify(surviving));
-      deliveries.update(b,{status:'completed',attempts:1});
+      assert.equal(deliveries.ready(b),undefined);
       for (const space of ['A', 'B']) assert.deepEqual([...deliveries.sessionHistoryBatches(scopeId,space,'session',[first,last])],[]);
       const old = {nativeSessionId:'session',sourceId:'expire-after-fan-out',replay:{
           conversationId:String(store.row("SELECT id FROM turns WHERE nativeKey='turn'")!.id),
@@ -262,7 +279,8 @@ import { Deliveries } from '../../src/storage/deliveries.ts';
 
   test('mixed sending batches preserve uncertain and late success receipts and never retry a changed body', t => {
       const {store,deliveries,scopeId,append,batch,finish} = fixture(t);
-      const expired = append('expired',true), kept = append('surviving');
+      const expired = append('expired',true,undefined,'old-turn'), kept = append('surviving');
+      finish('old-turn');
       finish();
       const steps = () => [...deliveries.sessionHistoryBatches(scopeId,'A','session',[expired,kept])].filter(id => typeof id === 'string');
       const [id] = steps();
@@ -281,7 +299,8 @@ import { Deliveries } from '../../src/storage/deliveries.ts';
 
   test('confirmed rejection of a mixed batch can only requeue surviving messages in a new batch', t => {
       const {store,deliveries,scopeId,append,batch,finish} = fixture(t);
-      const expired = append('expired',true), kept = append('surviving');
+      const expired = append('expired',true,undefined,'old-turn'), kept = append('surviving');
+      finish('old-turn');
       finish();
       const steps = () => [...deliveries.sessionHistoryBatches(scopeId,'A','session',[expired,kept])].filter(id => typeof id === 'string');
       const [id] = steps();
@@ -307,9 +326,10 @@ import { Deliveries } from '../../src/storage/deliveries.ts';
       const session = service.store.registerSession({ agentType: 'cline-cli', cwd: dir, nativeSessionId: 'clock-session' });
       const old = '2020-04-02T03:04:05.000Z';
       const input = (sourceId: string, timestamp: string) => ({ sourceId, nativeTurnId: sourceId, raw: { role: 'user', content: sourceId, timestamp } });
+      service.store.db.prepare('UPDATE agent_capture_periods SET startedAt=?').run(old);
       service.store.db.prepare('UPDATE capture_windows SET startedAt=?').run(old);
       service.store.capture(session.id, [input('old', old)]);
-      service.store.finalizeTurn(session.id, 'old');
+      seedLegacyBatch(service.store, session.id, 'old');
       const batch = service.store.batches()[0]!;
       const trace = service.store.row('SELECT id FROM traces')!;
       service.store.db.prepare('INSERT OR IGNORE INTO batch_traces VALUES(?,?)').run(batch.id, Number(trace.id));
@@ -362,11 +382,11 @@ test('capacity pruning stops at reusable headroom and protects referenced aliase
     store.bindProject('test',dir,'A','http://fixture','pi');
     const s=store.registerSession({agentType:'pi',nativeSessionId:'pressure',cwd:dir});
     const insert=store.db.prepare('INSERT INTO traces(sessionId,conversationId,sourceId,raw,message,createdAt) VALUES(?,?,?,?,?,?)');
-    const turn=store.startTurn(s.id,'turn',false);
+    const turns=[store.startTurn(s.id,'turn',false),store.startTurn(s.id,'next',false)];
     const key=(i:number)=>'long-source-'.repeat(10)+i;
     const time=new Date(Date.now()-3600000).toISOString();
-    for (let i=0;i<202;i++) insert.run(s.id,turn.id,store.sourceKey(key(i)),'{}',JSON.stringify({role:'user',content:'body',chat_time:time}),time);
-    store.db.prepare('UPDATE turns SET completedAt=? WHERE id=?').run(time,turn.id);
+    for (let i=0;i<202;i++) insert.run(s.id,turns[i<101?0:1]!.id,store.sourceKey(key(i)),'{}',JSON.stringify({role:'user',content:'body',chat_time:time}),time);
+    store.db.prepare('UPDATE turns SET completedAt=? WHERE sessionId=?').run(time,s.id);
     const count=()=>Number(store.row('SELECT COUNT(*) n FROM traces')!.n);
     let threshold=false;
     t.mock.method(store,'captureCapacity',()=>({status:'ok',bytes:2*gib,availableBytes:4*gib,

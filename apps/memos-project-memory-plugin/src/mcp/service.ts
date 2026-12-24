@@ -5,6 +5,7 @@ import type { PluginService } from '../server/service.ts';
 import { object } from '../adapters/_shared/transcript.ts';
 import { contextScope, invalidResponse, projectAccess, readDetail } from '../server/memory-access.ts';
 import { operationFailure, type ErrorDetail } from '../cloud/errors.ts';
+import { normalizeMessages } from '../attachments/normalize.ts';
 import { addMemory } from '../server/add.ts';
 import { spaceTopicPage } from '../server/memory-browser.ts';
 import { projectSearchContent } from '../recall/format.ts';
@@ -100,7 +101,14 @@ export async function executeMcpTool(service: PluginService, body: Record<string
             if (args.space_id !== undefined && !isAllowedSpace(args.space_id))
                 return fail('OUT_OF_SCOPE', 'Space is outside the current project');
             await assertCurrentContext();
-            const input = name === 'add_materials' ? { messages: args.messages } : { messages: args.messages ?? [], conclusions: args.conclusions.map((text: string) => 'Conclusion\n' + text) };
+            let messages: unknown[];
+            try {
+                messages = await normalizeMessages(args.messages ?? [], { cwd: scope.root, restrictToRoot: true });
+            } catch (error) {
+                return fail('INVALID_INPUT', error instanceof Error ? error.message : 'Invalid attachment');
+            }
+            const input = name === 'add_materials' ? { messages }
+                : { messages, conclusions: args.conclusions.map((text: string) => 'Conclusion\n' + text) };
             const target = args.space_id === undefined ? {} : { spaceId: args.space_id };
             const result = await addMemory(service, { context: identity.token, ...target, input }, { scopeId: scope.id, assertBindings });
             return { ...result, data: { ...object(result.data), kind: name === 'add_materials' ? 'materials' : 'conclusions' } };

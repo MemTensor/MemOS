@@ -4,6 +4,7 @@ import { mkdtemp, writeFile, appendFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PluginService } from '../helpers/configured-service.ts';
+import { createClaudeCompactionFilter } from '../../src/adapters/claude-code/compaction.ts';
 import { processHook } from '../../src/adapters/_shared/hooks.ts';
 import { captureUploads } from '../helpers/capture-uploads.ts';
 
@@ -72,4 +73,93 @@ test('Claude captures each native message once, waits for Stop flush and uploads
   await appendFile(s.path, line(end())); await s.service.sync();
   assert.equal(s.service.store.batches().length, 2);
   assert.equal(s.service.store.batches()[1]!.messages.filter(m => m.role === 'user').length, 1);
+});
+
+const compactBoundary = { type: 'system', subtype: 'compact_boundary', compactMetadata: { trigger: 'manual' }, uuid: 'boundary' };
+const compactSummary = { ...user('summary', 'pc', 'INTERNAL SUMMARY'), parentUuid: 'boundary', isCompactSummary: true };
+const compactCommand = '<command-name>/compact</command-name>\n<command-message>compact</command-message>\n<command-args></command-args>';
+const manualCompact = [
+  compactBoundary, compactSummary,
+  { ...user('hint', 'pc', '<local-command-caveat>host only</local-command-caveat>'), isMeta: true },
+  user('cmd', 'pc', compactCommand),
+  user('echo', 'pc', '<local-command-stdout>Compacted</local-command-stdout>'),
+];
+
+test('Claude manual compaction never creates a task, including an otherwise empty transcript', async t => {
+  const s = await setup(t);
+  await writeFile(s.path, manualCompact.map(line).join(''));
+  await s.hook('PreCompact', { prompt_id: 'pc', trigger: 'manual' });
+  await s.hook('SessionEnd', { prompt_id: 'pc' });
+  await s.service.sync();
+  for (const table of ['turns', 'traces', 'claude_receipts', 'batches']) assert.equal(s.service.store.rows('SELECT * FROM ' + table).length, 0, table);
+  assert.equal(s.uploads.length, 0);
+});
+
+test('Claude skips compact wrappers only with a matching manual boundary and keeps the genuine Stop evidence', async t => {
+  const s = await setup(t);
+  const time = new Date(Date.now() + 10).toISOString();
+  const first = { ...user('u1', 'p1', compactCommand), timestamp: time };
+  await writeFile(s.path, [first, ...manualCompact,
+    { type: 'api-request-blob', message: { role: 'user', content: 'INTERNAL REQUEST' } },
+    { ...user('auto', 'p1', 'INTERNAL AUTO'), isCompactSummary: true },
+  ].map(line).join(''));
+  await s.hook('UserPromptSubmit', { prompt: compactCommand });
+  await s.hook('Stop', { last_assistant_message: 'done' });
+  assert.equal(s.service.store.rows('SELECT * FROM turns').length, 1);
+  assert.equal(s.service.store.rows('SELECT * FROM traces').length, 1);
+  assert.equal(s.service.store.batches().length, 0);
+  assert.equal(s.service.store.rows('SELECT * FROM claude_receipts').length, 1);
+  await appendFile(s.path, line(assistant('a1', [{ type: 'text', text: 'done' }])));
+  await s.service.sync();
+  assert.equal(s.service.store.batches().length, 0);
+  await appendFile(s.path, line(end()));
+  await s.service.sync();
+  await s.hook('Stop', { last_assistant_message: 'done' });
+  await s.service.sync();
+  const rows = s.service.store.rows('SELECT conversationId,message FROM traces ORDER BY id');
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0]!.conversationId, rows[1]!.conversationId);
+  const message = JSON.parse(String(rows[0]!.message));
+  assert.equal(message.content, compactCommand);
+  assert.equal(message.chat_time, time);
+  assert.equal(s.service.store.rows('SELECT * FROM claude_receipts').length, 0);
+  assert.equal(s.uploads.length, 1);
+  assert.doesNotMatch(JSON.stringify(s.uploads), /INTERNAL|local-command-stdout/);
+});
+
+test('Claude empty compact notifications do not leave a retry or consume a later prompt receipt', async t => {
+  const s = await setup(t);
+  await s.hook('PreCompact', { trigger: 'manual' });
+  assert.equal(s.service.store.rows('SELECT * FROM claude_receipts').length, 0);
+  await writeFile(s.path, '');
+  await s.hook('PreCompact', { trigger: 'auto' });
+  assert.equal(s.service.store.rows('SELECT * FROM claude_receipts').length, 0);
+  await s.hook('UserPromptSubmit', { prompt: 'next' });
+  await appendFile(s.path, manualCompact.map(line).join(''));
+  await s.service.sync();
+  assert.equal(s.service.store.rows('SELECT * FROM claude_receipts').length, 1);
+  await appendFile(s.path, line(user('real', 'p1', 'next')));
+  await s.service.sync();
+  assert.equal(s.service.store.rows('SELECT * FROM claude_receipts').length, 0);
+  assert.equal(s.service.store.rows('SELECT * FROM traces').length, 1);
+});
+
+test('Claude keeps quoted commands without matching manual compression evidence', () => {
+  const command = user('cmd', 'pc', compactCommand);
+  const output = user('echo', 'pc', '<local-command-stdout>Compacted</local-command-stdout>');
+  for (const [boundary, summary, candidate] of [
+    [{ ...compactBoundary, compactMetadata: { trigger: 'auto' } }, compactSummary, command],
+    [compactBoundary, { ...compactSummary, parentUuid: 'elsewhere' }, command],
+    [compactBoundary, compactSummary, { ...command, promptId: 'another' }],
+    [compactBoundary, compactSummary, { ...command, promptSource: 'sdk' }],
+    [compactBoundary, compactSummary, { ...command, turnOrigin: 'human' }],
+    [compactBoundary, compactSummary, user('literal', 'pc', '/compact')],
+    [compactBoundary, compactSummary, output],
+  ] as const) {
+    const skip = createClaudeCompactionFilter();
+    assert.equal(skip(boundary), true);
+    assert.equal(skip(summary), true);
+    assert.equal(skip(candidate), false);
+    assert.equal(skip(output), false);
+  }
 });

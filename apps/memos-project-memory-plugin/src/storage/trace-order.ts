@@ -1,3 +1,73 @@
+import { object } from '../adapters/_shared/transcript.ts';
+import type { Message } from '../adapters/types.ts';
+
+type TimedTrace<T> = { row: T; message: Message; raw: Record<string, unknown>; time: number };
+
+/** Native message parts, parent links and tool calls take precedence over clocks. */
+function orderTimedRun<T>(run: TimedTrace<T>[]) {
+    const calls = new Map<string, number>(), origins = new Map<unknown, number>();
+    const edges: [number, number][] = [];
+    const nodes = run.map(({row, message, raw, time}, index) => {
+        const blocks = Array.isArray(message.content) ? message.content.map(object) : [];
+        const previous = origins.get(raw.id);
+        if (previous !== undefined) edges.push([previous, index]);
+        if (raw.id != null) origins.set(raw.id, index);
+        for (const call of [...(Array.isArray(message.tool_calls) ? message.tool_calls.map(object) : []), ...blocks.filter(b =>
+            ['tool_use', 'tool-call', 'tool_call', 'toolCall', 'function_call'].includes(String(b.type)))]) {
+            const id = call.id ?? call.toolCallId ?? call.call_id;
+            if (typeof id === 'string') calls.set(id, index);
+        }
+        const results = [message.tool_call_id, message.toolCallId, ...blocks.filter(b =>
+            b.type === 'tool_result' || b.type === 'tool-result').map(b => b.tool_use_id ?? b.toolCallId)];
+        return { row, index, raw, results, time };
+    });
+    const sequence = nodes.filter(node => Number.isInteger(node.raw.seq)).sort((a,b) => Number(a.raw.seq) - Number(b.raw.seq));
+    for (let i = 1; i < sequence.length; i++) edges.push([sequence[i-1].index, sequence[i].index]);
+    for (const { index, raw, results } of nodes) {
+        const parent = origins.get(raw.parentId);
+        if (parent !== undefined) edges.push([parent, index]);
+        for (const id of results) {
+            const call = typeof id === 'string' ? calls.get(id) : undefined;
+            if (call !== undefined) edges.push([call, index]);
+        }
+    }
+    nodes.sort((a,b) => a.time - b.time);
+    const positions = new Map(nodes.map(({index},i) => [index,i]));
+    if (edges.every(([a,b]) => positions.get(a)! <= positions.get(b)!)) return nodes.map(node => node.row);
+    // Independent messages have no implied ordering beyond the proven edges above.
+    const ordered = orderTraceRecords(nodes.map(({row,index}) => ({row,sourceId:String(index),originSessionId:String(index)})),
+        edges.map(([a,b]) => [String(a),String(b)]));
+    return (ordered.cyclic ? run : ordered.records).map(node => node.row);
+}
+
+// The caller supplies one complete turn. Keep native Codex and Cursor ordering intact.
+export function orderTurnTraces<T extends { message?: unknown; raw?: unknown; canonicalSourceId?: unknown }>(rows: T[]): T[] {
+    if (rows.length < 2) return rows;
+    const result: T[] = [], run: TimedTrace<T>[] = [];
+    const flush = () => {
+        if (run.length === 1) result.push(run[0].row);
+        else if (run.length) for (const row of orderTimedRun(run)) result.push(row);
+        run.length = 0;
+    };
+    let prompt: T | undefined;
+    for (const row of rows) {
+        const raw = object(typeof row.raw === 'string' ? JSON.parse(row.raw) : row.raw);
+        if (row.canonicalSourceId || Number.isInteger(raw.sourceOrdinal) || Number.isInteger(raw.sourcePart)) return rows;
+        const message = row.message as Message | undefined;
+        if (!prompt && message?.role === 'user') {
+            prompt = row;
+            continue;
+        }
+        // An unknown clock or a follow-up user message is a boundary, never a sort key.
+        const time = typeof message?.chat_time === 'string' ? Date.parse(message.chat_time) : NaN;
+        if (message && message.role !== 'user' && Number.isFinite(time)) run.push({row, raw, message, time});
+        else { flush(); result.push(row); }
+    }
+    flush();
+    if (prompt) result.unshift(prompt);
+    return result;
+}
+
 /** Preserve the input order among records available after enforcing native order and causal edges. */
 export function orderTraceRecords<T extends Record<string, unknown>>(records: T[], extraEdges: [string, string][] = []): { records: T[]; cyclic: boolean } {
     const key = (row: T) => String(row.sourceId ?? row.id);

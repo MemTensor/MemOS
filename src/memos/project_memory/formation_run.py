@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Any
+from contextlib import closing, contextmanager
+from hashlib import blake2b
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from memos.project_dbs import sql
@@ -10,6 +12,52 @@ from memos.project_dbs.exceptions import LeaseLostError
 
 from .add_store import json_value, load_episode, read_space
 from .entry_budget import MAX_SECONDS
+
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+    from memos.configs.project_db import PostgresProjectDBConfig
+
+
+@contextmanager
+def formation_session(config: PostgresProjectDBConfig, space_id: str) -> Iterator[bool]:
+    """Serialize scan and flush across processes without holding a transaction or a pool slot.
+
+    Session locks survive commits. Use a dedicated connection so a pooled caller cannot
+    inherit the lock, and a crash or an exception releases it on disconnect.
+    """
+    try:
+        import psycopg2
+    except ImportError as exc:
+        raise ImportError("Project memory Add requires the psycopg2 PostgreSQL driver") from exc
+
+    scope = f"formation:{config.schema_name}:{space_id}".encode()
+    key = int.from_bytes(blake2b(scope, digest_size=8).digest(), "big", signed=True)
+    with closing(
+        psycopg2.connect(
+            host=config.host,
+            port=config.port,
+            dbname=config.db_name,
+            user=config.user,
+            password=config.password,
+            connect_timeout=10,
+            keepalives_idle=30,
+            keepalives_interval=10,
+            keepalives_count=5,
+        )
+    ) as conn:
+        conn.autocommit = True
+        with conn.cursor() as cur:
+            cur.callproc("pg_try_advisory_lock", (key,))
+            (acquired,) = cur.fetchone()
+        try:
+            yield acquired
+        finally:
+            if acquired:
+                # Confirm release before the next caller tries the same Space.
+                with conn.cursor() as cur:
+                    cur.callproc("pg_advisory_unlock", (key,))
 
 
 class FormationRun:
@@ -48,7 +96,7 @@ class FormationRun:
                 raise LeaseLostError("Formation member disappeared")
             if eid != self.owner and row["organize_result"].get("formation_plan"):
                 raise LeaseLostError("Formation member already has a plan")
-            if row["receipt_topic_ids"]:
+            if row["receipt_topic_ids"] and not row["organize_result"].get("formation_partial"):
                 continue
             assignments = members[eid]
             targets = {a["topic"]["id"] for a in assignments}
@@ -211,14 +259,14 @@ class FormationPlanning:
     def attach(self, plan: dict) -> dict:
         """Fence the planning owner, which can differ from the first assigned Episode."""
         from .add_attachment import attach_plan
-        from .add_merge import VersionConflictError
+        from .add_merge import StaleSnapshot
 
         with self.store.transaction() as cur:
             read_space(cur, self.space, lock=True)
             cur.execute(sql.lock_add_job(), (self.owner,))
             cur.execute(sql.PLANNING_HELD, (self.owner, self.space, self.token))
             if not cur.fetchone():
-                raise VersionConflictError("Formation planning lost ownership")
+                raise StaleSnapshot("Formation planning lost ownership")
             return attach_plan(cur, plan)
 
     def finish(self, success: bool) -> None:
