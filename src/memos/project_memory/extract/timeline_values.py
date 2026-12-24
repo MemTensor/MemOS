@@ -54,15 +54,21 @@ for _n in range(10, 100):
 _WORDS.update({"一百": "100", "one hundred": "100"})
 _EN_NUMBER = "(?:" + "|".join([*_EN, *_TENS, "hundred", "thousand", "million"]) + ")"
 _EN_PERCENT = (
-    rf"(?i:(?:minus |negative )?{_EN_NUMBER}(?:[ -](?:and )?{_EN_NUMBER}){{0,6}} per ?cent\b)"
+    rf"(?i:(?:minus |negative )?{_EN_NUMBER}(?:[ -](?:and )?{_EN_NUMBER}){{0,6}}"
+    rf"(?: point(?: {_EN_NUMBER})+)? per ?cent\b)"
 )
-_CN_PERCENT = rf"负?百分之(?:[{_CN}十百千万两]+|\d+)(?:[点.][{_CN}\d]+)?"
+_CJK_NUMBER = rf"[{_CN}十百千万两]+"
+_CJK_PERCENT = (
+    rf"负?百分之(?:{_CJK_NUMBER}|\d+)(?:[点.][{_CN}\d]+)?|"
+    rf"{_CJK_NUMBER}(?:点[{_CN}]+)?パーセント"
+)
 
 
 def _word_percent(text: str) -> Decimal | str:
     """Keep unsupported word forms intact so their suffix cannot justify a smaller claim."""
-    if "百分之" in text:
-        sign, _, words = text.partition("百分之")
+    if "百分之" in text or text.endswith("パーセント"):
+        sign = text.startswith("负")
+        words = text.removeprefix("负").removeprefix("百分之").removesuffix("パーセント")
         whole, _, fraction = words.replace("点", ".").partition(".")
         digits = _WORDS.get(whole, whole)
         if fraction:
@@ -70,7 +76,13 @@ def _word_percent(text: str) -> Decimal | str:
     else:
         words = text.lower().replace("-", " ").split(" per")[0]
         sign = words.startswith(("minus ", "negative "))
-        digits = _WORDS.get(words.partition(" ")[2] if sign else words)
+        whole, _, fraction = words.partition(" point ")
+        digits = _WORDS.get(whole.partition(" ")[2] if sign else whole)
+        if digits and fraction:
+            parts = [_WORDS.get(word, "") for word in fraction.split()]
+            if any(len(part) != 1 for part in parts):
+                return text
+            digits += "." + "".join(parts)
     if not digits or not digits.replace(".", "").isdecimal():
         return text
     return Decimal(("-" if sign else "") + digits)
@@ -101,19 +113,24 @@ _NUMBER = (
 _VALUE = re.compile(
     r"(?<![A-Za-z0-9_])(?:"
     r"(?P<path>[A-Za-z_][\w.-]*/[\w./-]+)|"
-    rf"(?P<words>{_EN_PERCENT}|{_CN_PERCENT})|"
+    rf"(?P<words>{_EN_PERCENT}|{_CJK_PERCENT})|"
     r"(?P<timestamp>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?)|"
     r"(?P<base>0[xX][a-fA-F0-9]+|0[bB][01]+|0[oO][0-7]+)|"
     r"(?P<version>[vV]\d+(?:\.\d+)+)|"
     r"(?P<date>\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?)|"
     r"(?P<compound>\d+(?:\.\d+){2,}|\d+(?:[:/]\d+)+|\d+(?:\.\d+)?%?[-–~至]\d+(?:\.\d+)?)|"
-    r"(?:(?P<currency>[$€£¥₹]) *)?(?P<sign>[+-]?)"
+    r"(?:(?P<currency>[$€£¥₹]) *|(?P<prefix>%) *)?"
+    r"(?P<sign>[+-]|负|(?i:minus |negative ))?"
     rf"(?P<number>{_NUMBER})(?P<exponent>[eE][+-]?\d+)?"
     rf")(?: *(?:(?P<percent>{_PERCENT})|(?P<unit>{_UNIT})(?![A-Za-z])))?"
 )
 
 
 def _scalar(match: re.Match[str]) -> Decimal | str:
+    sign = match["sign"] or ""
+    if sign not in ("", "+"):
+        sign = "-"
+    exponent = match["exponent"] or ""
     digits = match["number"]
     if "," in digits and "." in digits:
         group = "," if digits.rfind(".") > digits.rfind(",") else "."
@@ -121,14 +138,14 @@ def _scalar(match: re.Match[str]) -> Decimal | str:
     elif digits.count(",") > 1:
         digits = digits.replace(",", "")
     elif re.fullmatch(r"\d{1,3},\d{3}", digits):
-        return match[0].strip()
+        return sign + digits + exponent
     digits = re.sub("[ _']", "", digits).replace(",", ".")
     try:
         # Decimal equality is exact, even beyond the active context precision.
         # Never expand exponents to a fixed-width decimal string.
-        return Decimal(match["sign"] + digits + (match["exponent"] or ""))
+        return Decimal(sign + digits + exponent)
     except InvalidOperation:
-        return match[0].strip()
+        return sign + digits + exponent
 
 
 def _values(text: str) -> dict[tuple, str]:
@@ -137,7 +154,7 @@ def _values(text: str) -> dict[tuple, str]:
     for match in _VALUE.finditer(normalized):
         if match["path"]:
             continue  # Checked independently, including path boundaries.
-        unit = "%" if match["percent"] else match["unit"] or ""
+        unit = "%" if match["percent"] or match["prefix"] else match["unit"] or ""
         unit = _UNIT_ALIASES.get(unit, unit)
         if match["words"]:
             value = _word_percent(match["words"])
