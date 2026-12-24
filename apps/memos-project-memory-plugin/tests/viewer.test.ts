@@ -382,6 +382,28 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
     assert.doesNotMatch(h.node('#memory-entries').textContent, /过期话题内容/);
   });
 
+  test('clicking the Topic drawer backdrop closes it and returns focus to the card', async () => {
+    const h = await harness(path => path.includes('/topics?') ? topics : entry('当前话题内容'));
+    await h.start(); await h.click('#memory-spaces', '研发');
+    const card = h.node('#memory-topics').querySelector('button')!;
+    await card.click();
+    const dialog = Object.assign(h.node('#memory-dialog'), {
+      getBoundingClientRect: () => ({ left: 400, top: 0, right: 1000, bottom: 800 }),
+    });
+    const inside = { target: dialog, clientX: 500, clientY: 200, button: 0, isPrimary: true, detail: 1 };
+    const outside = { ...inside, clientX: 100 };
+    dialog.listeners.pointerdown!(inside);
+    dialog.listeners.click!(inside);
+    assert.equal(dialog.open, true);
+    dialog.listeners.pointerdown!(inside);
+    dialog.listeners.click!(outside);
+    assert.equal(dialog.open, true);
+    dialog.listeners.pointerdown!(outside);
+    dialog.listeners.click!(outside);
+    assert.equal(dialog.open, false);
+    assert.equal(card.focused, true);
+  });
+
   test('topic details preserve decision evidence, historical changes, conflicts and their distinct authors', async () => {
     const decision = {id:'dec-17',content:'采用离线模式',time:'2026-01-01T00:00:00Z',user_ids:['current-user'],
       user_labels:{'current-user':'名字 <svg/onload=alert(1)>'},

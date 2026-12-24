@@ -265,8 +265,9 @@ export function projectBindingTable(projects, agents, openSpaces) {
     attr(agent, 'data-label', 'Agent'); attr(name, 'data-label', t("项目名称")); attr(spaces, 'data-label', t("已绑定 Space"));
     agent.append(el('span', agentDisplayName(project.agentType, names.get(project.agentType)) ?? t("待识别"), 'binding-agent'));
     const count = project.spaceIds?.length ?? 0;
-    const open = el('button', count ? t("{0} 个 Space", count) : t("未绑定 Space"), 'text-button space-list-open');
+    const open = el('button', count ? t("{0} 个 Space", count) : t("未绑定 Space"), 'text-button action-forward space-list-open');
     open.type = 'button'; attr(open, 'title', t("查看绑定的 Space 名称与 ID")); attr(open, 'data-scope-id', project.id); attr(open, 'aria-label', t("查看 {0} 的 Space 列表", project.name));
+    attr(open, 'aria-haspopup', 'dialog');
     open.addEventListener('click', () => openSpaces(project, open)); spaces.append(open);
     row.append(agent, name, spaces); body.append(row);
   }

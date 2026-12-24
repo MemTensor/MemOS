@@ -366,7 +366,7 @@ function openMemoryTopic(topic, trigger) {
     setText($(selector), value && Number.isFinite(Date.parse(value)) ? formatDate(value) : '—');
   }
   setText($('#memory-summary'), topic.topic_description || topic.topic_summary || '');
-  $('#memory-dialog').showModal(); $('#close-memory').focus();
+  $('#memory-dialog').showModal(); $('#memory-entry-title').focus();
   return loadMemoryEntries();
 }
 async function loadMemoryEntries(page = memory.pages[memory.type] ?? 1) {
@@ -690,7 +690,7 @@ function renderOverview() {
     if (batch.status === 'expired') content.append(el('small', t("入队已满 7 天，已停止上传；本地轨迹仍保留。")));
     else if (batch.status !== 'blocked') content.append(el('small', errorText(batch.error) || t("云端处理失败，详情见诊断记录。")));
     row.append(content);
-    if (session) row.append(button(t("查看会话 →"), () => openSession(session.id), 'text-button'));
+    if (session) row.append(button(t("查看会话"), () => openSession(session.id), 'text-button action-forward'));
     attention.append(row);
   }
   if (!failed) empty(attention, t("暂无需要处理的上传批次。"));
@@ -699,7 +699,7 @@ function renderOverview() {
     const session = sessions.find(item => item.id === id);
     const row = el('div', '', 'row'), label = el('div', '', 'row-main');
     label.append(el('strong', sessionTitle(session)), el('small', agentName(session.agentType) + ' · ' + session.cwd));
-    row.append(label, button(t("查看 →"), () => openSession(session.id), 'text-button')); recent.append(row);
+    row.append(label, button(t("查看"), () => openSession(session.id), 'text-button action-forward')); recent.append(row);
   }
   if (!sessions.length) empty(recent, t("暂无会话"));
   selectOverviewTab(overviewTab, false);
@@ -744,7 +744,7 @@ function openProjectSpaces(project, trigger) {
   const heading = el('div'), title = el('h2', t("已绑定 Space"));
   title.id = 'space-detail-title'; title.tabIndex = -1;
   heading.append(title, el('p', `${project.name} · ${agentName(project.agentType)}`, 'hint'));
-  const close = button('×', () => dialog.close(), 'space-icon-button space-detail-close');
+  const close = button('×', () => dialog.close(), 'text-button drawer-close');
   attr(close, 'aria-label', t("关闭")); attr(close, 'title', t("关闭"));
   const body = el('div', '', 'space-detail-body'), notice = el('p', '', 'notice'); notice.hidden = true; attr(notice, 'role', 'status'); attr(notice, 'aria-live', 'polite');
   header.append(heading, close); dialog.append(header, body);
@@ -1328,7 +1328,10 @@ function openSettings(trigger = $('#open-settings')) {
     if (!config.historyLimits) throw new Error('后台服务版本已过期，请重新打开 Viewer 更新服务。');
     settingsTrigger = trigger;
     renderSettings(); setText($('#config-notice'), '');
-    if (!$('#settings-dialog').open) $('#settings-dialog').showModal();
+    if (!$('#settings-dialog').open) {
+      $('#settings-dialog').showModal();
+      $('#settings-title').focus();
+    }
   });
 }
 function selectOverviewTab(name, load = true) {
@@ -1401,7 +1404,7 @@ async function loadDiagnostics(page = 1) {
       summary.append(el('strong', errorText(record.message)), el('small', [record.context?.agentType, record.context?.projectName].filter(Boolean).join(' · ') || t("空间管理操作")));
       row.append(operation, summary, el('td', String(record.occurrences)));
       const actionCell = el('td');
-      actionCell.append(button(t("查看 →"), () => openDiagnostic(record.id), 'text-button'));
+      actionCell.append(button(t("查看"), () => openDiagnostic(record.id), 'text-button action-forward'));
       row.append(actionCell); table.append(row);
     }
     if (!result.items.length) { const row = el('tr'), td = el('td', t("暂无云服务调用失败记录。"), 'empty'); attr(td, 'colspan', '5'); row.append(td); table.append(row); }
@@ -1422,7 +1425,10 @@ async function openDiagnostic(id) {
   const dialog = $('#diagnostic-dialog'), target = clear('#diagnostic-detail'), request = ++diagnosticRequest;
   selectedDiagnostic = null; $('#copy-diagnostic').hidden = true;
   target.append(el('p', t("正在读取错误详情…"), 'hint'));
-  if (!dialog.open) dialog.showModal();
+  if (!dialog.open) {
+    dialog.showModal();
+    $('#diagnostic-title').focus();
+  }
   try {
     const record = await api('/api/diagnostics/' + encodeURIComponent(id));
     if (request !== diagnosticRequest || !dialog.open) return;
@@ -1484,9 +1490,26 @@ $('#memory-date-cancel').addEventListener('click', () => {
   $('#memory-from').value = memoryFilters.from; $('#memory-to').value = memoryFilters.to;
   setText($('#memory-date-error'), '');
 });
-$('#close-memory').addEventListener('click', () => $('#memory-dialog').close());
-$('#memory-dialog').addEventListener('close', () => {
-  if ($('#memory-dialog').open) return;
+const memoryDialog = $('#memory-dialog');
+let memoryBackdropPress = false;
+function onMemoryBackdrop(event) {
+  if (event.target !== memoryDialog) return false;
+  const { left, right, top, bottom } = memoryDialog.getBoundingClientRect();
+  return event.clientX < left || event.clientX >= right || event.clientY < top || event.clientY >= bottom;
+}
+memoryDialog.addEventListener('pointerdown', event => {
+  memoryBackdropPress = event.isPrimary && event.button === 0 && onMemoryBackdrop(event);
+});
+memoryDialog.addEventListener('pointercancel', () => { memoryBackdropPress = false; });
+memoryDialog.addEventListener('click', event => {
+  const dismiss = memoryBackdropPress && event.detail > 0 && onMemoryBackdrop(event);
+  memoryBackdropPress = false;
+  if (dismiss) memoryDialog.close();
+});
+$('#close-memory').addEventListener('click', () => memoryDialog.close());
+memoryDialog.addEventListener('close', () => {
+  if (memoryDialog.open) return;
+  memoryBackdropPress = false;
   memoryDetailRequest++;
   memory.topic = null; memory.entries = null; memory.pages = {};
   clear('#memory-entries');

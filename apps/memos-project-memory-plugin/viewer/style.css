@@ -252,10 +252,47 @@ main {
   width:16px;
   height:16px}
 .text-button {
-  background:none;
-  color:var(--accent);
+  display:inline-flex;
+  flex:none;
+  align-items:center;
+  justify-content:center;
+  gap:7px;
+  min-height:32px;
+  padding:4px 10px;
+  border:1px solid #e4e9f3;
+  border-radius:7px;
+  background:#f8f9fc;
+  color:#465773;
+  font-size:12px;
+  font-weight:550;
+  line-height:1.5}
+.text-button:hover:not(:disabled) {
+  border-color:#d5d0fb;
+  background:#f1efff;
+  color:#4b43df;
+  filter:none}
+.text-button:focus-visible {
+  outline:2px solid #928bff;
+  outline-offset:2px}
+.text-button .icon { width:14px; height:14px; flex:none; }
+.action-forward::after,.action-back::before {
+  content:'';
+  width:6px;
+  height:6px;
+  border:solid currentColor;
+  border-width:1.5px 1.5px 0 0;
+  transform:rotate(45deg);
+  flex:none}
+.action-forward::after { margin-inline-end:2px; }
+.action-back::before { margin-inline-start:2px; transform:rotate(-135deg); }
+.text-button.drawer-close {
+  align-self:flex-start;
+  width:34px;
+  height:34px;
   padding:0;
-  font-size:12px}
+  font-size:22px;
+  font-weight:400;
+  line-height:1}
 .badge {
   display:inline-block;
   border-radius:5px;
@@ -567,7 +604,9 @@ footer {
   color:#53637b;
   font-size:13px}
 .space-list-open {
-  padding:5px 0}
+  background:#f2f1ff;
+  border-color:#e9e6fc;
+  color:#5047ca}
 .project-binding-card {
   padding:0;
   overflow:hidden}
@@ -798,9 +837,6 @@ footer {
   height:18px}
 .space-icon-button.danger {
   color:#bd4c4c}
-.space-icon-button.space-detail-close {
-  font-size:22px;
-  line-height:1}
 @media(max-width:600px) {
   .binding-table,.binding-table tbody,.binding-table tr,.binding-table td {
     display:block;
@@ -1009,8 +1045,9 @@ main:has(#sessions:not([hidden])) .topbar { margin-bottom:0; }
 .diagnostic-table .diagnostic-time { font-size:11px; color:var(--muted); white-space:nowrap; }
 .viewer-drawer { position:fixed; inset:0 0 0 auto; margin:0; padding:0; border:0; border-left:1px solid var(--line); width:min(500px,100vw); max-width:100vw; height:100dvh; max-height:100dvh; color:inherit; background:#fff; box-shadow:-15px 0 70px #27305415; }
 .viewer-drawer::backdrop { background:#26304735; }
-.viewer-drawer-header { display:flex; justify-content:space-between; align-items:center; gap:20px; padding:25px 28px; border-bottom:1px solid var(--line); position:sticky; top:0; background:#fff; z-index:1; }
+.viewer-drawer-header { display:flex; justify-content:space-between; align-items:flex-start; gap:20px; padding:25px 28px; border-bottom:1px solid var(--line); position:sticky; top:0; background:#fff; z-index:1; }
 .viewer-drawer-header h2 { margin:0; font-size:17px; }
+.viewer-drawer-header h2:focus { outline:none; }
 .viewer-drawer-body { padding:26px 28px; }
 .viewer-drawer .stack-form { margin-top:25px; gap:20px; }
 .viewer-drawer .stack-form button { justify-self:end; }
@@ -1110,7 +1147,6 @@ html[lang="en"] .binding-table th { white-space:normal; }
 #memories { scroll-margin-top:100vh; }
 #memories .trace-scopebar { margin-bottom:16px; }
 .memory-space-heading { padding-top:8px; }
-.memory-space-heading button { padding-inline:0; }
 .memory-space-heading h2 { margin:5px 0 0; font-size:22px; overflow-wrap:anywhere; }
 .memory-space-heading h2:focus { outline:none; }
 .memory-card-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(min(270px,100%),1fr)); gap:16px; }
@@ -1167,7 +1203,6 @@ html[lang="en"] .binding-table th { white-space:normal; }
 .experience-steps li::marker { color:var(--accent); font-weight:650; }
 .experience-validation-heading { display:flex; justify-content:space-between; align-items:baseline; gap:8px; margin-bottom:5px; }
 .experience-validation-heading h4 { margin:0; }
-.experience-validation-toggle { padding:0; font-size:12px; }
 .experience-validation { margin:0; padding:9px 12px; border-inline-start:3px solid #c6c4f7; border-radius:0 6px 6px 0; background:#f6f7fc; white-space:pre-wrap; overflow-wrap:anywhere; }
 .experience-validation-text[data-expanded="false"] { max-height:3lh; overflow:hidden; }
 .experience-anchors { display:flex; flex-wrap:wrap; gap:5px; margin:0; padding:0; list-style:none; }
