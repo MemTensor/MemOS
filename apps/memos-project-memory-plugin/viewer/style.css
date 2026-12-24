@@ -1106,34 +1106,34 @@ html[lang="en"] .binding-table th { white-space:normal; }
   html[lang="en"] .nav { font-size:11px; }
 }
 
-/* Cloud topics share one table. Category records open in the topic drawer. */
+/* Browse Spaces and Topics as cards. Category records open in the Topic drawer. */
 #memories { scroll-margin-top:100vh; }
 #memories .trace-scopebar { margin-bottom:16px; }
-.memory-table-scroll { overflow-x:auto; background:#fff; border:1px solid var(--line); border-radius:12px; }
-.memory-table { width:100%; min-width:530px; table-layout:fixed; border-collapse:collapse; }
-.memory-table th,.memory-table td { text-align:left; padding:16px 20px; vertical-align:top; overflow-wrap:anywhere; }
-.memory-table th { background:#f8f9fc; color:#58657b; font-size:12px; font-weight:600; border-bottom:1px solid var(--line); }
-.memory-table th:first-child { width:28%; }
-.memory-table th:nth-child(2) { width:30%; }
-.memory-table tbody tr+tr td { border-top:1px solid var(--line); }
-.memory-table tbody tr:hover { background:#fafbfe; }
-.memory-table td { font-size:13px; line-height:1.7; color:#455269; }
-.memory-table td strong { font-weight:600; }
-.memory-table td:last-child { white-space:pre-wrap; }
-.memory-table td.empty { text-align:center; padding:36px 16px; }
+.memory-space-heading { padding-top:8px; }
+.memory-space-heading button { padding-inline:0; }
+.memory-space-heading h2 { margin:5px 0 0; font-size:22px; overflow-wrap:anywhere; }
+.memory-space-heading h2:focus { outline:none; }
+.memory-card-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(min(270px,100%),1fr)); gap:16px; }
+.memory-card-grid > .empty { grid-column:1 / -1; }
+.memory-card { position:relative; display:flex; flex-direction:column; align-items:flex-start; gap:7px; min-width:0; padding:16px 18px; border:1px solid var(--line); border-radius:12px; background:#fff; color:#303b50; text-align:start; white-space:normal; overflow-wrap:anywhere; }
+.memory-card:hover { border-color:#b9b5f4; background:#fafaff; filter:none; }
+.memory-card-name { font-weight:650; }
+.memory-card:has(.memory-card-arrow) .memory-card-name { padding-inline-end:26px; }
+.memory-card-arrow { position:absolute; top:16px; inset-inline-end:18px; color:var(--accent); }
+.memory-topic-card { min-height:104px; }
+.memory-card-summary { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:3; overflow:hidden; font-size:13px; color:#53637b; }
+.memory-card-updated { margin-top:auto; color:var(--muted); font-size:11px; }
 .memory-project-root { display:block; color:#6e798b; font:11px/1.6 ui-monospace,SFMono-Regular,Consolas,monospace; margin-top:4px; }
-.memory-topic-link { padding:0; color:var(--accent); white-space:normal; overflow-wrap:anywhere; text-align:left; line-height:inherit; }
-.memory-topic-link:hover { text-decoration:underline; }
-.memory-table-footer,.memory-detail-controls { display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; }
-.memory-table-footer { margin-top:12px; }
+.memory-card-footer,.memory-detail-controls { display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; }
+.memory-card-footer { margin-top:12px; }
 #memory-topic-pages .pagination { margin:0; gap:10px; flex-wrap:wrap; justify-content:flex-end; }
 #memory-topic-pages .pagination button { min-height:34px; padding:5px 11px; font-size:12px; }
 #memory-topic-pages .pagination button:disabled { cursor:default; }
 #memory-topic-pages .pagination span { min-width:72px; text-align:center; font-variant-numeric:tabular-nums; }
-#memory-filters .dropdown-choice .dropdown-option-label { display:grid; gap:2px; }
-#memory-filters .dropdown-choice .dropdown-option-name { font-weight:650; }
-#memory-filters .dropdown-value .dropdown-option-detail:not(:empty) { margin-inline-start:6px; }
-#memory-filters .dropdown-option-detail:empty { display:none; }
+#memory-space-filters .dropdown-choice .dropdown-option-label { display:grid; gap:2px; }
+#memory-space-filters .dropdown-choice .dropdown-option-name { font-weight:650; }
+#memory-space-filters .dropdown-value .dropdown-option-detail:not(:empty) { margin-inline-start:6px; }
+#memory-space-filters .dropdown-option-detail:empty { display:none; }
 .memory-drawer { width:min(680px,100vw); }
 .memory-drawer .viewer-drawer-header h2 { overflow-wrap:anywhere; }
 .memory-topic-times { margin:7px 0 0; display:grid; gap:3px; font-size:12px; color:#657186; }
@@ -1152,10 +1152,25 @@ html[lang="en"] .binding-table th { white-space:normal; }
 .memory-entry .metadata { grid-template-columns:minmax(80px,auto) minmax(0,1fr); margin:8px 0; gap:4px 14px; font-size:12px; }
 .memory-entry .metadata dd { margin:0; overflow-wrap:anywhere; white-space:pre-wrap; }
 .memory-entry .memory-entry-content { font-size:14px; margin-bottom:8px; }
+.memory-experience { padding:18px 0; }
+.experience-context { padding:13px 15px; border:1px solid #e8e8f6; border-radius:10px; background:#f8f8fe; }
+.experience-heading { display:flex; align-items:flex-start; justify-content:space-between; gap:12px; }
+.experience-heading h3 { margin:0; color:#202632; font-size:16px; overflow-wrap:anywhere; }
+.experience-heading .badge { flex:none; }
+.experience-context .metadata { margin:7px 0 0; }
+.experience-context > .metadata:first-child { margin-top:0; }
+.experience-section { margin:13px 0; }
+.experience-section h4 { margin:0 0 5px; color:#28344a; font-size:13px; }
+.experience-steps { margin:0; padding-inline-start:23px; }
+.experience-steps li { padding-inline-start:4px; white-space:pre-wrap; overflow-wrap:anywhere; }
+.experience-steps li + li { margin-top:5px; }
+.experience-steps li::marker { color:var(--accent); font-weight:650; }
+.experience-validation { margin:0; padding:9px 12px; border-inline-start:3px solid #c6c4f7; border-radius:0 6px 6px 0; background:#f6f7fc; white-space:pre-wrap; overflow-wrap:anywhere; }
+.experience-anchors { display:flex; flex-wrap:wrap; gap:5px; margin:0; padding:0; list-style:none; }
+.experience-anchors li { max-width:100%; padding:2px 7px; border-radius:5px; background:#f2f4f9; color:#53637b; font-size:11px; overflow-wrap:anywhere; }
 .memory-section { margin-top:8px; }
 .memory-section > summary { color:#495670; cursor:pointer; font-weight:550; font-size:13px; }
 .memory-section-item { margin:8px 0 4px 3px; border-left:2px solid var(--line); padding:2px 0 4px 12px; }
 @media(max-width:640px) {
-  .memory-table th,.memory-table td { padding:12px; }
   .memory-detail-controls { gap:4px; }
 }

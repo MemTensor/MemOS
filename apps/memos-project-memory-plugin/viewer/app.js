@@ -5,7 +5,7 @@ initTranslations();
 let state = { bindings: [], projects: [], tasks: [], sessions: [], batches: [], recalls: [], diagnostics: [] };
 let config = {}, adapters = [], selectedSession = null, tracePage = 1;
 let reloadRequest = 0;
-const memory = { topics: null, topic: null, type: 'decision', entries: null, pages: {} };
+const memory = { spaces: null, space: null, topics: null, topic: null, type: 'decision', entries: null, pages: {} };
 const memoryTypes = { decision: t("决策"), experience: t("经验"), timeline: t("时间线") };
 const memoryFilters = { options: {agents: [], projects: []}, agent: '', project: '', time: 'all', from: '', to: '' };
 const shanghaiDay = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai' });
@@ -49,8 +49,10 @@ function clearSpaceViews(keepTopic = false) {
   for (const dialog of document.querySelectorAll('.space-detail-dialog[open]')) dialog.close();
   clear('#project-list');
   clear('#binding-pages');
+  memory.spaces = null;
   memory.topics = null;
   if (!keepTopic) {
+    memory.space = null;
     memoryDetailRequest++;
     if ($('#memory-dialog').open) $('#memory-dialog').close();
     Object.assign(memory, { topic: null, entries: null, pages: {} });
@@ -60,7 +62,7 @@ function clearSpaceViews(keepTopic = false) {
   memoryFilters.agent = ''; memoryFilters.project = '';
   memoryFilters.options = { agents: [], projects: [] };
   renderMemoryFilters();
-  renderMemoryTable(t("正在读取…"));
+  renderMemoryBrowser(t("正在读取…"));
 }
 async function acceptSpaceAccess(health) {
   const next = health.spaceAccessRevision, prior = accessRevision, pid = accessPid;
@@ -89,7 +91,7 @@ async function refreshSpaceAccess() {
     bindingSpacesFailed = false;
     if (projectSpaceMode === 'bind') renderBindingSpaces();
   }
-  return changed;
+  return { changed, list };
 }
 async function monitorConnection() {
   try {
@@ -206,7 +208,7 @@ async function reload() {
     if (health.state && health.state !== 'ready') throw new Error('Local service is upgrading');
     await acceptSpaceAccess(health);
     if (request !== reloadRequest || name !== pageName()) return;
-    if (name === 'memories') return loadMemoryTopics(memory.topics?.current ?? 1, true);
+    if (name === 'memories') return loadMemorySpaces();
     const [nextState, nextConfig, nextAdapters] = await Promise.all([
       name === 'projects' ? api('/api/bind').then(bindings => ({ bindings }))
         : name === 'agents' ? null : api(name === 'sessions' ? '/api/session-index' : '/api/overview'),
@@ -267,26 +269,87 @@ function applyMemoryFilters() {
   memory.topics = null;
   return loadMemoryTopics(1);
 }
-async function loadMemoryTopics(page = memory.topics?.current ?? 1, refreshOptions = false) {
+function spaceBindingsForFilters() {
+  const { agent, project, options } = memoryFilters;
+  return (options.space_bindings ?? []).filter(binding => (!agent || binding.agent_type === agent)
+    && (!project || binding.project_id === project));
+}
+function visibleMemorySpaces() {
+  const spaces = memory.spaces ?? [];
+  if (!memoryFilters.agent && !memoryFilters.project) return spaces;
+  const ids = new Set(spaceBindingsForFilters().map(binding => binding.space_id));
+  return spaces.filter(space => ids.has(space.space_id));
+}
+async function loadMemorySpaces(spaceList) {
   const request = ++memoryListRequest;
   const current = () => request === memoryListRequest && pageName() === 'memories';
   clearNotices();
-  if (!memory.topics) renderMemoryTable(t("正在读取…"));
-  attr($('#memory-topics'), 'aria-busy', 'true');
+  if (!memory.spaces) renderMemoryBrowser(t("正在读取…"));
+  attr($('#memory-spaces'), 'aria-busy', 'true');
   try {
-    if (refreshOptions) {
-      const options = await api('/api/memories/filters');
-      if (!current()) return;
-      memoryFilters.options = options;
-      renderMemoryFilters();
-    }
-    const result = await memoryPage('topics', memoryQuery(), page);
+    const list = spaceList ?? (await api('/api/memories/spaces')).list;
     if (!current()) return;
-    memory.topics = result; renderMemoryTable();
+    const options = await api('/api/memories/filters');
+    if (!current()) return;
+    memory.spaces = [...new Map(list.filter(space => space?.space_id).map(space => [space.space_id, space])).values()];
+    memoryFilters.options = options;
+    renderMemoryFilters();
+    if (memory.space) {
+      memory.space = visibleMemorySpaces().find(space => space.space_id === memory.space.space_id) ?? null;
+      if (!memory.space) {
+        memory.topics = null;
+        if ($('#memory-dialog').open) $('#memory-dialog').close();
+      }
+    }
+    renderMemoryBrowser();
     setText($('#updated-at'), t("更新于 {0}", dateText(new Date(), true)));
   } catch (error) {
     if (current()) {
-      if (!memory.topics) renderMemoryTable(t("读取失败，请刷新重试。"));
+      if (!memory.spaces) renderMemoryBrowser(t("读取失败，请刷新重试。"));
+      notify(errorText(error.message), true);
+    }
+    return;
+  } finally {
+    if (current()) attr($('#memory-spaces'), 'aria-busy', 'false');
+  }
+  if (current() && memory.space) return loadMemoryTopics();
+}
+function openMemorySpace(space) {
+  memory.space = space;
+  memory.topics = null;
+  Object.assign(memoryFilters, { time: 'all', from: '', to: '' });
+  setSelectValue($('#memory-time'), 'all');
+  $('#memory-date-range').hidden = true;
+  setText($('#memory-date-error'), '');
+  renderMemoryBrowser(t("正在读取…"));
+  window.scrollTo?.({ top: 0 });
+  $('#memory-space-title').focus();
+  return loadMemoryTopics(1);
+}
+function backToMemorySpaces() {
+  const previous = memory.space?.space_id;
+  memoryListRequest++;
+  memory.space = memory.topics = null;
+  renderMemoryBrowser();
+  window.scrollTo?.({ top: 0 });
+  [...$('#memory-spaces').querySelectorAll('button')].find(card => card.dataset.memoryKey === 'space-' + previous)?.focus();
+}
+async function loadMemoryTopics(page = memory.topics?.current ?? 1) {
+  const space = memory.space;
+  if (!space) return;
+  const request = ++memoryListRequest;
+  const current = () => request === memoryListRequest && pageName() === 'memories' && memory.space === space;
+  clearNotices();
+  if (!memory.topics) renderMemoryTopics(t("正在读取…"));
+  attr($('#memory-topics'), 'aria-busy', 'true');
+  try {
+    const result = await memoryPage('topics', { ...memoryQuery(), space_id: space.space_id }, page);
+    if (!current()) return;
+    memory.topics = result; renderMemoryTopics();
+    setText($('#updated-at'), t("更新于 {0}", dateText(new Date(), true)));
+  } catch (error) {
+    if (current()) {
+      if (!memory.topics) renderMemoryTopics(t("读取失败，请刷新重试。"));
       notify(errorText(error.message), true);
     }
   } finally {
@@ -333,35 +396,56 @@ function memoryPagination(selector, data, callback) {
   attr(prev, 'data-memory-key', selector + '-prev'); attr(next, 'data-memory-key', selector + '-next');
   bar.append(prev, el('span', t("第 {0} / {1} 页", data.current, data.pages)), next); container.append(bar);
 }
-function renderMemoryTable(placeholder = t("暂无云端 Topic")) {
+function renderMemoryBrowser(placeholder) {
+  $('#memory-space-view').hidden = !!memory.space;
+  $('#memory-topic-view').hidden = !memory.space;
+  if (memory.space) {
+    setText($('#memory-space-title'), memory.space.space_name || memory.space.space_id);
+    renderMemoryTopics(placeholder);
+  } else {
+    clear('#memory-topics');
+    renderMemorySpaces(placeholder);
+  }
+}
+
+function renderMemorySpaces(placeholder) {
+  const list = clear('#memory-spaces'), spaces = visibleMemorySpaces();
+  const projects = new Map(memoryFilters.options.projects.map(project => [project.id, project]));
+  const roots = new Map();
+  for (const binding of spaceBindingsForFilters()) {
+    const project = projects.get(binding.project_id);
+    if (!project?.root) continue;
+    if (!roots.has(binding.space_id)) roots.set(binding.space_id, new Set());
+    roots.get(binding.space_id).add(project.root);
+  }
+  for (const space of spaces) {
+    const card = button('', () => openMemorySpace(space), 'memory-card');
+    const arrow = el('span', '→', 'memory-card-arrow'); attr(arrow, 'aria-hidden', 'true');
+    card.append(el('strong', space.space_name || space.space_id, 'memory-card-name'), arrow);
+    for (const root of roots.get(space.space_id) ?? []) card.append(el('small', root, 'memory-project-root'));
+    attr(card, 'data-memory-key', 'space-' + space.space_id);
+    list.append(card);
+  }
+  if (!spaces.length) empty(list, placeholder ?? t(memoryFilters.agent || memoryFilters.project ? "没有符合筛选条件的 Space" : "暂无可查看的 Space"));
+}
+
+function renderMemoryTopics(placeholder = t("暂无云端 Topic")) {
   const focusKey = document.activeElement?.dataset?.memoryKey;
   const list = clear('#memory-topics');
-  const groups = new Map();
   for (const item of memory.topics?.topic_detail_list ?? []) {
-    const spaceId = item.space_id || item;
-    if (!groups.has(spaceId)) groups.set(spaceId, []);
-    groups.get(spaceId).push(item);
+    const topic = { ...item, space_id: memory.space.space_id, space_name: memory.space.space_name };
+    const card = el('button', '', 'memory-card memory-topic-card');
+    card.type = 'button'; attr(card, 'aria-haspopup', 'dialog');
+    attr(card, 'data-memory-key', 'topic-' + topic.space_id + '/' + topicId(topic));
+    card.addEventListener('click', () => openMemoryTopic(topic, card));
+    card.append(el('strong', topic.topic_name || topicId(topic), 'memory-card-name'));
+    if (typeof topic.topic_summary === 'string' && topic.topic_summary.trim())
+      card.append(el('span', topic.topic_summary, 'memory-card-summary'));
+    if (topic.update_time && Number.isFinite(Date.parse(topic.update_time)))
+      card.append(el('small', t("更新于 {0}", formatDate(topic.update_time)), 'memory-card-updated'));
+    list.append(card);
   }
-  for (const group of groups.values()) {
-    const first = group[0], space = el('td');
-    attr(space, 'rowspan', String(group.length));
-    space.append(el('strong', first.space_name || first.space_id || '—'));
-    for (const root of first.project_roots ?? []) space.append(el('small', root, 'memory-project-root'));
-    if (!first.project_roots?.length) space.append(el('small', t("未绑定项目"), 'memory-project-root'));
-    for (const item of group) {
-      const row = el('tr'), title = el('td');
-      if (item === first) row.append(space);
-      const opener = el('button', item.topic_name || topicId(item), 'text-button memory-topic-link');
-      opener.type = 'button'; attr(opener, 'aria-haspopup', 'dialog');
-      attr(opener, 'data-memory-key', 'topic-' + item.space_id + '/' + topicId(item));
-      opener.addEventListener('click', () => openMemoryTopic(item, opener));
-      title.append(opener); row.append(title, el('td', typeof item.topic_summary === 'string' && item.topic_summary.trim() ? item.topic_summary : '—')); list.append(row);
-    }
-  }
-  if (!list.children.length) {
-    const row = el('tr'), cell = el('td', placeholder, 'empty');
-    attr(cell, 'colspan', '3'); row.append(cell); list.append(row);
-  }
+  if (!list.children.length) empty(list, placeholder);
   setText($('#memory-topic-count'), memory.topics ? t("共 {0} 个 Topic", memory.topics.total) : '');
   memoryPagination('#memory-topic-pages', memory.topics, loadMemoryTopics);
   if (focusKey) [...document.querySelectorAll('[data-memory-key]')].find(item => item.dataset.memoryKey === focusKey)?.focus({preventScroll:true});
@@ -419,13 +503,87 @@ function decisionVersion(part, record) {
   memoryEvidence(part, t("原始来源"), record.source ?? record.sources);
   memoryEvidence(part, t("变更来源"), record.change_source);
 }
+
+function experienceSteps(method) {
+  if (Array.isArray(method)) return method.map(memoryValueText).filter(step => step.trim());
+  const lines = memoryValueText(method).trim().split(/\r?\n/).filter(line => line.trim());
+  if (lines.length < 2) return [];
+  const steps = lines.map(line => /^(\d+)(?:[.)][ \t]+|[、）][ \t]*)(\S.*)$/.exec(line.trim()));
+  return steps.every((step, index) => step?.[1] === String(index + 1)) ? steps.map(step => step[2]) : [];
+}
+
+function renderMemoryExperience(article, record) {
+  const fields = { ...record, ...record.card };
+  const first = (...values) => values.find(value => memoryValueText(value).trim());
+  const title = memoryValueText(first(fields.task_intent, record.task_intent, fields.task));
+  const statuses = {
+    verified: ['verified', t("已验证")],
+    candidate: ['unverified', t("待验证")],
+    failed_attempt: ['failed', t("尝试失败")],
+  };
+  const status = Object.hasOwn(statuses, record.exp_status) ? statuses[record.exp_status] : undefined;
+  const context = el('div', '', 'experience-context');
+  if (title || status) {
+    const heading = el('div', '', 'experience-heading');
+    if (title) heading.append(el('h3', title));
+    if (status) heading.append(badge(...status));
+    context.append(heading);
+  }
+  const contextRows = [
+    [t("问题"), fields.problem],
+    [t("适用条件"), first(fields.technical_context, fields.apply_conditions)],
+    [t("失败尝试"), first(fields.failed_shape, fields.failed_attempt)],
+  ].map(([label, value]) => [label, memoryValueText(value)]).filter(([, text]) => text.trim());
+  if (contextRows.length) info(context, contextRows);
+  if (context.children.length) article.append(context);
+
+  const appendSection = (title, content) => {
+    const section = el('section', '', 'experience-section');
+    section.append(el('h4', title), content);
+    article.append(section);
+  };
+  const method = first(fields.principle, fields.apply_steps);
+  if (method) {
+    const steps = experienceSteps(method);
+    if (steps.length) {
+      const list = el('ol', '', 'experience-steps');
+      for (const step of steps) list.append(el('li', step));
+      appendSection(t("应用步骤"), list);
+    } else appendSection(t("做法"), el('p', memoryValueText(method)));
+  } else {
+    const content = memoryValueText(record.content);
+    if (content.trim() && content !== title) article.append(el('p', content, 'memory-entry-content'));
+  }
+  const rationale = memoryValueText(fields.why);
+  if (rationale.trim()) appendSection(t("原因或取舍"), el('p', rationale));
+  const validation = memoryValueText(fields.validation);
+  if (validation.trim()) appendSection(t("验证原话"), el('blockquote', validation, 'experience-validation'));
+
+  const anchors = (Array.isArray(fields.anchors) ? fields.anchors : [fields.anchors]).map(memoryValueText).filter(anchor => anchor.trim());
+  if (anchors.length) {
+    const list = el('ul', '', 'experience-anchors');
+    for (const anchor of anchors) list.append(el('li', anchor, 'mono'));
+    appendSection(t("关联位置"), list);
+  }
+
+  memoryEvidence(article, t("证据来源"), record.sources ?? record.source);
+  const metadata = el('details', '', 'memory-section experience-metadata');
+  metadata.append(el('summary', t("记录信息")));
+  memoryFields(metadata, record, ['id','time','user_ids','lifecycle', ...(status ? [] : ['exp_status']), 'confidence','version']);
+  if (metadata.children.length > 1) article.append(metadata);
+}
+
 function memoryEntryDetail(item, kind) {
-  const article = el('article', '', 'memory-entry');
+  const article = el('article', '', kind === 'experience' ? 'memory-entry memory-experience' : 'memory-entry');
   if (item == null || typeof item !== 'object' || Array.isArray(item)) {
     article.append(el('p', memoryValueText(item)));
     return article;
   }
   const record = { ...item.extra, ...item, time:item.time ?? item.chat_time, user_ids:item.user_ids ?? item.user_id };
+  if (kind === 'experience') {
+    renderMemoryExperience(article, record);
+    return article;
+  }
   const content = memoryValueText(record.content);
   if (content) article.append(el('p', content, 'memory-entry-content'));
   const common = ['id','time','user_ids'];
@@ -434,13 +592,6 @@ function memoryEntryDetail(item, kind) {
     memoryEvidence(article, t("原始来源"), record.source ?? record.sources);
     memorySection(article, t("决策历史"), record.history, decisionVersion);
     memorySection(article, t("冲突记录"), record.conflicts, decisionVersion);
-  } else if (kind === 'experience') {
-    memoryFields(article, record, [...common,'task_intent','lifecycle','exp_status','confidence','version']);
-    const cardKeys = ['task','problem','apply_conditions','failed_attempt','why','apply_steps','validation','anchors'];
-    const fields = record.card ?? record;
-    const card = Object.fromEntries(cardKeys.filter(key => key !== 'task' || !record.task_intent).map(key => [key, fields[key]]));
-    memorySection(article, t("经验卡片"), card, (part, fields) => memoryFields(part, fields, Object.keys(fields)));
-    memoryEvidence(article, t("证据来源"), record.sources ?? record.source);
   } else {
     memoryFields(article, record, common);
   }
@@ -1269,9 +1420,10 @@ $('#memory-agent').addEventListener('change', () => {
   if (memoryFilters.agent && !memoryFilters.options.projects.some(project =>
       project.id === memoryFilters.project && project.agent_types.includes(memoryFilters.agent))) memoryFilters.project = '';
   renderMemoryFilters();
-  return applyMemoryFilters();
+  renderMemorySpaces();
 });
-$('#memory-project').addEventListener('change', () => { memoryFilters.project = $('#memory-project').value; return applyMemoryFilters(); });
+$('#memory-project').addEventListener('change', () => { memoryFilters.project = $('#memory-project').value; renderMemorySpaces(); });
+$('#memory-back').addEventListener('click', backToMemorySpaces);
 $('#memory-time').addEventListener('change', () => {
   const value = $('#memory-time').value;
   $('#memory-date-range').hidden = value !== 'custom';
@@ -1316,8 +1468,9 @@ $('#memory-dialog').addEventListener('close', () => {
 $('#refresh-memory-entries').addEventListener('click', event => action(event.currentTarget, async () => {
   const topic = memory.topic;
   try {
-    if (await refreshSpaceAccess()) {
-      await reload();
+    const { changed, list } = await refreshSpaceAccess();
+    if (changed && pageName() === 'memories') {
+      await loadMemorySpaces(list);
       notify(t("Space 访问权限或云连接已变更，已更新本地绑定。"));
     }
     if (topic && topic === memory.topic) await loadMemoryEntries();
@@ -1332,15 +1485,15 @@ $('#refresh').addEventListener('click', (event) => {
     if (pageName() === 'memories') {
       setText($('#refresh-label'), t("刷新中…"));
       try {
-        const changed = await refreshSpaceAccess();
+        const { changed, list } = await refreshSpaceAccess();
         if (pageName() !== 'memories') return;
-        await loadMemoryTopics(memory.topics?.current ?? 1, true);
+        await loadMemorySpaces(list);
         if (changed) notify(t("Space 访问权限或云连接已变更，已更新本地绑定。"));
       }
       finally { setText($('#refresh-label'), t("刷新")); }
       return;
     }
-    const changed = pageName() === 'projects' && config.connectionConfigured && await refreshSpaceAccess();
+    const changed = pageName() === 'projects' && config.connectionConfigured && (await refreshSpaceAccess()).changed;
     if (pageName() === 'projects') await loadProjectOptions(true);
     await reload();
     if (changed) notify(t("Space 访问权限或云连接已变更，已更新本地绑定。"));

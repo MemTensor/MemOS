@@ -165,14 +165,19 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
     ({ [field]: items, current, size: 10, pages: Math.ceil(total / 10), total });
   const topics = page('topic_detail_list', [
     {id:'topic_1', space_id:'space/a', space_name:'研发', project_roots:['/dev/first','/dev/second'], topic_name:'版本发布', topic_description:'发布说明', topic_summary:'发布摘要'},
-    {id:'topic_2', space_id:'b', space_name:'运营', project_roots:[], topic_name:'上线通知', topic_summary:'上线摘要'},
+    {id:'topic_2', space_id:'space/a', space_name:'研发', project_roots:[], topic_name:'上线通知', topic_summary:'上线摘要'},
   ]);
+  const spaces = [{ space_id: 'space/a', space_name: '研发' }, { space_id: 'b', space_name: '运营' }];
   const entry = (label: string) => page('entry_detail_list', [{id:'entry',content:label,time:'2026-01-01T00:00:00Z'}]);
   const filterOptions = {agents:['codex','claude'],agent_names:{codex:'ChatGPT'},projects:[
     {id:'p1',name:'工程',root:'/dev/one',agent_types:['codex']}, {id:'p2',name:'工程',root:'/dev/two',agent_types:['claude']},
+  ],space_bindings:[
+    {space_id:'space/a', project_id:'p1', agent_type:'codex'}, {space_id:'b', project_id:'p2', agent_type:'claude'},
   ]};
-  async function harness(handler: (path: string) => unknown, health = {apiVersion:LOCAL_API_VERSION, spaceAccessRevision:0}) {
+  async function harness(handler: (path: string) => unknown, health = {apiVersion:LOCAL_API_VERSION, spaceAccessRevision:0},
+    readSpaces = (_request: number) => spaces) {
     const nodes = new Map<string, Element>(), requests: string[] = [];
+    let spaceRequests = 0;
     const node = (selector: string) => {
       if (!nodes.has(selector)) nodes.set(selector, new Element());
       return nodes.get(selector)!;
@@ -187,7 +192,9 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
     const context: any = {...view, document, Date, URLSearchParams, window:{location:{hash:'#memories'}, addEventListener(){}},
       fetch: async (path: string) => {
         requests.push(path);
-        const data = path === '/api/config' ? {connectionConfigured:true} : path === '/api/health' ? health : path === '/api/memories/filters' ? filterOptions : await handler(path);
+        const data = path === '/api/config' ? {connectionConfigured:true} : path === '/api/health' ? health
+          : path === '/api/memories/spaces' ? { list: readSpaces(++spaceRequests) }
+          : path === '/api/memories/filters' ? filterOptions : await handler(path);
         return {ok: true, json: async () => data};
       }};
     runInNewContext(source + '\nglobalThis.start = reload; globalThis.queryAt = memoryQuery; globalThis.review = () => { overviewTab="diagnostics"; return loadReviews(); };', context);
@@ -214,41 +221,51 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
     assert.deepEqual(h.requests,['/api/upload-reviews?page=1','/api/upload-reviews','/api/upload-reviews?page=1']);
   });
 
-  test('Viewer accepts the current backend API version and loads page data', async () => {
-    const h = await harness(() => topics);
+  test('Viewer loads the Space cards before requesting Topics', async () => {
+    const h = await harness(() => topics, undefined, () => [...spaces, { space_id: 'empty', space_name: '空空间' }]);
     await h.start();
-    assert.ok(h.requests.some(path => path.startsWith('/api/memories/topics?')));
+    assert.equal(h.requests.some(path => path.startsWith('/api/memories/topics?')), false);
+    assert.match(h.node('#memory-spaces').textContent, /研发/);
+    assert.match(h.node('#memory-spaces').textContent, /空空间/);
   });
-  test('space cells span all rows in their page group, list uses only topic_summary, and the drawer shows topic dates and ID', async () => {
-    const records = [{id:'a1',space_id:'a',space_name:'共享名称',project_roots:['/p'],topic_name:'第一项',topic_summary:'真正摘要',topic_description:'详细描述',create_time:'2026-12-09T12:00:00Z'},
-      {id:'b1',space_id:'b',space_name:'共享名称',topic_name:'第二个空间',topic_summary:'其他摘要'},
-      {id:'a2',space_id:'a',space_name:'共享名称',topic_name:'第二项',topic_description:'不得用作摘要'}];
+  test('Space cards open scoped Topic cards and the Topic drawer shows dates and ID', async () => {
+    const records = [{id:'a1',topic_name:'第一项',topic_summary:'真正摘要',topic_description:'详细描述',create_time:'2026-12-09T12:00:00Z'},
+      {id:'a2',topic_name:'第二项',topic_description:'不得用作摘要'}];
     const h = await harness(path => path.includes('/topics?') ? page('topic_detail_list',records) : entry('e'));
     await h.start();
-    const rows = h.node('#memory-topics').children;
-    assert.deepEqual(rows.map(row => row.children.length), [3,2,3]);
-    assert.equal(rows[0]!.children[0]!.getAttribute('rowspan'), '2');
-    assert.equal(rows[0]!.children[2]!.textContent,'真正摘要');
-    assert.equal(rows[1]!.children[1]!.textContent,'—');
+    await h.click('#memory-spaces','研发');
+    assert.equal(new URL(h.requests.at(-1)!, 'http://viewer').searchParams.get('space_id'), 'space/a');
+    assert.equal(h.node('#memory-space-view').hidden, true);
+    assert.equal(h.node('#memory-space-title').textContent, '研发');
+    const cards = h.node('#memory-topics').children;
+    assert.deepEqual(cards.map(card => card.tagName), ['button', 'button']);
+    assert.match(cards[0]!.textContent, /真正摘要/);
+    assert.doesNotMatch(cards[1]!.textContent, /不得用作摘要/);
     await h.click('#memory-topics','第一项');
+    assert.equal(new URL(h.requests.at(-1)!, 'http://viewer').searchParams.get('space_id'), 'space/a');
     assert.equal(h.node('#memory-topic-id').textContent,'a1');
     assert.match(h.node('#memory-created').textContent,/2026/);
     assert.equal(h.node('#memory-updated').textContent,'—');
   });
 
-  test('agent narrows projects and resets the list, Shanghai date filters reach cloud pagination and survive refresh', async () => {
-    const h = await harness(path => page('topic_detail_list',[{space_id:'s',id:'a',topic_name:path}],1,25));
+  test('Agent and project filter Space cards, while Topic date filters and pagination stay scoped', async () => {
+    const h = await harness(path => page('topic_detail_list',[{id:'a',topic_name:path}],Number(new URL(path, 'http://viewer').searchParams.get('page')),25));
     const change = (id: string, value: string) => { const field=h.node(id); field.value=value; return field.listeners.change!({target:field}); };
     const params = () => new URL(h.requests.filter(path=>path.includes('topics?')).at(-1)!, 'http://viewer').searchParams;
-    await h.start(); await h.click('#memory-topic-pages','下一页');
+    await h.start();
     assert.match(h.node('#memory-agent').textContent,/ChatGPT/);
     await change('#memory-agent','codex');
-    assert.equal(params().get('page'),'1'); assert.equal(params().get('agent'),'codex');
+    assert.doesNotMatch(h.node('#memory-spaces').textContent,/运营/);
     assert.deepEqual(h.node('#memory-project').children.map(node=>node.value),['','p1']);
     const projectOption = h.node('#memory-project').children[1]!;
     assert.equal(projectOption.getAttribute('data-option-name'), '工程');
     assert.equal(projectOption.getAttribute('data-option-detail'), '/dev/one');
-    await change('#memory-project','p1'); assert.equal(params().get('project'),'p1');
+    await change('#memory-project','p1');
+    await h.click('#memory-spaces','研发');
+    assert.equal(params().get('page'),'1'); assert.equal(params().get('agent'),'codex');
+    assert.equal(params().get('project'),'p1'); assert.equal(params().get('space_id'),'space/a');
+    await h.click('#memory-topic-pages','下一页');
+    assert.equal(params().get('page'),'2'); assert.equal(params().get('space_id'),'space/a');
     await change('#memory-time','week');
     const today = new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai'}).format(new Date());
     assert.equal(params().get('to'), today);
@@ -262,19 +279,25 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
     h.node('#memory-to').value='2026-01-11'; await h.node('#memory-date-apply').click();
     await h.node('#refresh').click(); assert.equal(params().get('from'),'2026-01-02'); assert.equal(params().get('to'),'2026-01-11');
     assert.equal(params().get('agent'),'codex'); assert.equal(params().get('project'),'p1');
-    await change('#memory-agent','claude'); assert.equal(params().has('project'),false);
+    await h.node('#memory-back').click();
+    assert.equal(h.node('#memory-space-view').hidden, false);
+    assert.equal(h.node('#memory-project').value, 'p1');
+    await change('#memory-agent','claude');
+    await h.click('#memory-spaces','运营');
+    assert.equal(params().has('project'),false);
+    assert.equal(params().has('from'),false);
   });
-  test('a slow page for the previous agent cannot replace the current filter results', async () => {
+  test('a slow Topic page cannot replace cards from another Space', async () => {
     let finish!: (body: unknown) => void;
-    const h = await harness(path => path.includes('agent=codex') ? new Promise(resolve => {finish = resolve;}) :
+    const h = await harness(path => path.includes('space_id=space%2Fa') ? new Promise(resolve => {finish = resolve;}) :
       page('topic_detail_list',[{id:'current',space_id:'s',topic_name:path}]));
     await h.start();
-    const agent=h.node('#memory-agent');
-    agent.value='codex'; const slow=agent.listeners.change!({target:agent});
-    agent.value='claude'; await agent.listeners.change!({target:agent});
-    finish(page('topic_detail_list',[{id:'stale',space_id:'s',topic_name:'旧筛选已过期'}])); await slow;
-    assert.match(h.node('#memory-topics').textContent,/agent=claude/);
-    assert.doesNotMatch(h.node('#memory-topics').textContent,/旧筛选已过期/);
+    const slow = h.click('#memory-spaces','研发');
+    await h.node('#memory-back').click();
+    await h.click('#memory-spaces','运营');
+    finish(page('topic_detail_list',[{id:'stale',topic_name:'来自其他 Space 的 Topic'}])); await slow;
+    assert.match(h.node('#memory-topics').textContent,/space_id=b/);
+    assert.doesNotMatch(h.node('#memory-topics').textContent,/来自其他 Space/);
   });
   test('tabs retain independent pages, late responses cannot overwrite the active tab, and a failed refresh preserves records', async () => {
     let fail = false, slow = false, finish: (body: unknown) => void = () => {};
@@ -284,7 +307,7 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
       if (slow && path.includes('type=experience')) return new Promise(resolve => {finish = resolve;});
       return page('entry_detail_list', [{id: 'e', content: path}], path.includes('page=2') ? 2 : 1, 14);
     });
-    await h.start(); await h.click('#memory-topics', '版本发布');
+    await h.start(); await h.click('#memory-spaces', '研发'); await h.click('#memory-topics', '版本发布');
     await h.click('#memory-entry-pages', '下一页');
     assert.match(h.node('#memory-entries').textContent, /page=2/);
     slow = true;
@@ -302,7 +325,6 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
   test('a manual refresh keeps the current Topic readable when a different Space was revoked', async () => {
     const health = {apiVersion:LOCAL_API_VERSION, spaceAccessRevision:0};
     const h = await harness(path => {
-      if (path === '/api/memories/spaces') { health.spaceAccessRevision++; return { list: [] }; }
       if (path.startsWith('/api/memories/access?')) {
         const query = new URL(path,'http://localhost').searchParams;
         assert.equal(query.get('space_id'),'space/a');
@@ -310,8 +332,12 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
         return {current:true};
       }
       return path.includes('/topics?') ? topics : entry('current-' + health.spaceAccessRevision);
-    },health);
-    await h.start(); await h.click('#memory-topics','版本发布');
+    },health,request => {
+      if (request === 1) return spaces;
+      health.spaceAccessRevision++;
+      return spaces.slice(0, 1);
+    });
+    await h.start(); await h.click('#memory-spaces','研发'); await h.click('#memory-topics','版本发布');
     await h.node('#refresh-memory-entries').click();
     assert.equal(h.node('#memory-dialog').open,true);
     assert.match(h.node('#memory-entries').textContent,/current-1/);
@@ -321,12 +347,15 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
     const health = {apiVersion:LOCAL_API_VERSION, spaceAccessRevision:0};
     let finish!: (body: unknown) => void;
     const h = await harness(path => {
-      if (path === '/api/memories/spaces') { health.spaceAccessRevision++; return { list: [] }; }
       if (path.startsWith('/api/memories/access?')) return { current:false };
       if (path.includes('/topics?')) return health.spaceAccessRevision ? page('topic_detail_list',[]) : topics;
       return new Promise(resolve => { finish = resolve; });
-    },health);
-    await h.start();
+    },health,request => {
+      if (request === 1) return spaces;
+      health.spaceAccessRevision++;
+      return spaces.slice(1);
+    });
+    await h.start(); await h.click('#memory-spaces','研发');
     const pending = h.click('#memory-topics','版本发布');
     await h.node('#refresh-memory-entries').click();
     finish(entry('已撤权的内容')); await pending;
@@ -334,14 +363,14 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
     assert.doesNotMatch(h.node('#memory-topics').textContent,/版本发布/);
     assert.equal(h.node('#memory-summary').textContent,'');
     assert.doesNotMatch(h.node('#memory-entries').textContent,/已撤权的内容/);
-    assert.equal(h.requests.filter(path => path === '/api/memories/spaces').length,1);
+    assert.equal(h.requests.filter(path => path === '/api/memories/spaces').length,2);
   });
 
   test('closing the topic cancels pending results arriving for that dialog instance', async () => {
     let finish: (body: unknown) => void = () => {};
     const h = await harness(path => path.includes('/topics?') ? topics :
       path.includes('topic_id=topic_1') ? new Promise(resolve => {finish = resolve;}) : entry('新话题内容'));
-    await h.start();
+    await h.start(); await h.click('#memory-spaces', '研发');
     const pending = h.click('#memory-topics', '版本发布');
     h.node('#close-memory').click();
     await h.click('#memory-topics', '上线通知');
@@ -359,13 +388,39 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
         source:{quote:'旧引文',message_id:'message-old'},change_source:{quote:'修改依据',conversation_id:'conversation-change'}}],
       conflicts:[{content:'需要实时同步', time:'conflict-time',user_ids:['conflict-user'],source:{quote:'冲突引文'}}]};
     const h = await harness(path => path.includes('/topics?') ? topics : page('entry_detail_list',[decision]));
-    await h.start(); await h.click('#memory-topics','版本发布');
+    await h.start(); await h.click('#memory-spaces','研发'); await h.click('#memory-topics','版本发布');
     const list = h.node('#memory-entries');
     for (const value of ['dec-17','采用离线模式','current-user','名字 <svg/onload=alert(1)>','<script>alert("current")</script>',
       'message-now','conversation-now','之前使用联网模式','legacy-time','old-user','移动网络不稳定','旧引文','message-old',
       '修改依据','conversation-change','需要实时同步','conflict-time','conflict-user','冲突引文']) assert.ok(list.textContent.includes(value), value);
     for (const label of ['决策历史','冲突记录','原始来源','变更来源']) assert.ok(list.querySelectorAll('summary').some(node => node.textContent.includes(label)),label);
     assert.deepEqual(list.querySelectorAll('svg,script,img'), []);
+  });
+
+  test('experience details show structured fields and numbered steps with a plain-text fallback', async () => {
+    const records = [
+      { id: 'xp-1', content: '结构化字段的重复正文', time: '2026-01-01T00:00:00Z', extra: { exp_status: 'verified', card: {
+        task_intent: '判断接入状态', problem: '状态标签含义不清', technical_context: '同一页面展示多个状态',
+        failed_shape: '只根据文案判断', principle: '1. 找到数据来源\n2、检查后端判断', validation: '回归测试通过', anchors: ['viewer/app.js'],
+      }, sources: [{ quote: '来源原文' }] } },
+      { id: 'xp-2', task_intent: '兼容早期字段', apply_conditions: '已有接入配置', apply_steps: ['打开 Viewer', '检查接入状态'] },
+      { id: 'xp-3', content: '旧记录只有一段正文' },
+    ];
+    const h = await harness(path => path.includes('/topics?') ? topics : page('entry_detail_list', records));
+    await h.start(); await h.click('#memory-spaces','研发'); await h.click('#memory-topics','版本发布');
+    await h.click('#memory-types','经验');
+    const [structured, legacyFields, plain] = h.node('#memory-entries').children;
+    assert.equal(structured!.querySelector('h3')!.textContent, '判断接入状态');
+    assert.doesNotMatch(structured!.textContent, /结构化字段的重复正文/);
+    for (const text of ['已验证','状态标签含义不清','同一页面展示多个状态','只根据文案判断','回归测试通过','viewer/app.js','来源原文'])
+      assert.ok(structured!.textContent.includes(text), text);
+    assert.deepEqual(structured!.querySelector('ol')!.children.map(node => node.textContent), ['找到数据来源','检查后端判断']);
+    assert.deepEqual(legacyFields!.querySelector('ol')!.children.map(node => node.textContent), ['打开 Viewer','检查接入状态']);
+    const metadata = structured!.querySelectorAll('details').find(section => section.querySelector('summary')?.textContent === '记录信息');
+    assert.ok(metadata);
+    assert.equal(metadata.open, false);
+    assert.match(metadata.textContent, /xp-1/);
+    assert.match(plain!.textContent, /旧记录只有一段正文/);
   });
 }
 

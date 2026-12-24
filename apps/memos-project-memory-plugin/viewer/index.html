@@ -91,23 +91,29 @@
       <div class="space-create-actions"><button id="space-create-cancel" class="secondary" type="button">取消</button><button id="space-create-confirm" type="button">确认新建并绑定</button></div>
     </dialog>
     <section id="memories" class="page" hidden>
-      <form id="memory-filters" class="trace-scopebar" aria-label="Topic 筛选">
-        <label class="trace-scope-field">Agent<select id="memory-agent" aria-label="选择 Agent"><option value="">全部 Agent</option></select></label>
-        <label class="trace-scope-field">项目<select id="memory-project" aria-label="选择项目"><option value="">全部项目</option></select></label>
-        <label class="trace-scope-field" title="按 Topic 更新时间筛选（上海时间）">时间<select id="memory-time" aria-label="Topic 更新时间"><option value="all">全部时间</option><option value="today">今天</option><option value="week">最近 7 天</option><option value="custom">自定义</option></select></label>
-        <div id="memory-date-range" class="trace-date-range" hidden>
-          <label>开始日期<input id="memory-from" type="date"></label><label>结束日期<input id="memory-to" type="date"></label>
-          <button id="memory-date-apply" type="button">应用</button><button id="memory-date-cancel" type="button" class="text-button">取消</button>
-          <span id="memory-date-error" role="alert"></span>
+      <div id="memory-space-view">
+        <div id="memory-space-filters" class="trace-scopebar" role="group" aria-label="Space 筛选">
+          <label class="trace-scope-field">Agent<select id="memory-agent" aria-label="选择 Agent"><option value="">全部 Agent</option></select></label>
+          <label class="trace-scope-field">项目<select id="memory-project" aria-label="选择项目"><option value="">全部项目</option></select></label>
         </div>
-      </form>
-      <div class="memory-table-scroll">
-        <table class="memory-table" aria-label="记忆列表">
-          <thead><tr><th scope="col">Space 名称</th><th scope="col">Topic</th><th scope="col">Topic 摘要</th></tr></thead>
-          <tbody id="memory-topics"></tbody>
-        </table>
+        <div id="memory-spaces" class="memory-card-grid" role="group" aria-label="Space 列表"></div>
       </div>
-      <div class="memory-table-footer"><span id="memory-topic-count" class="hint" aria-live="polite"></span><div id="memory-topic-pages"></div></div>
+      <div id="memory-topic-view" hidden>
+        <div class="memory-space-heading">
+          <button id="memory-back" type="button" class="text-button">← 返回 Space 列表</button>
+          <h2 id="memory-space-title" tabindex="-1"></h2>
+        </div>
+        <form id="memory-filters" class="trace-scopebar" aria-label="Topic 筛选">
+          <label class="trace-scope-field" title="按 Topic 更新时间筛选（上海时间）">时间<select id="memory-time" aria-label="Topic 更新时间"><option value="all">全部时间</option><option value="today">今天</option><option value="week">最近 7 天</option><option value="custom">自定义</option></select></label>
+          <div id="memory-date-range" class="trace-date-range" hidden>
+            <label>开始日期<input id="memory-from" type="date"></label><label>结束日期<input id="memory-to" type="date"></label>
+            <button id="memory-date-apply" type="button">应用</button><button id="memory-date-cancel" type="button" class="text-button">取消</button>
+            <span id="memory-date-error" role="alert"></span>
+          </div>
+        </form>
+        <div id="memory-topics" class="memory-card-grid" role="group" aria-label="Topic 列表"></div>
+        <div class="memory-card-footer"><span id="memory-topic-count" class="hint" aria-live="polite"></span><div id="memory-topic-pages"></div></div>
+      </div>
     </section>
     <section id="sessions" class="page" hidden>
       <form id="session-filters" class="trace-scopebar" aria-label="会话范围筛选">
