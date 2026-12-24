@@ -37,9 +37,17 @@ def remaining() -> float | None:
     return left
 
 
-def guarded(work: Callable[[], T], renew: Callable[[], None], interval: float) -> T:
+def guarded(
+    work: Callable[[], T],
+    renew: Callable[[], None],
+    interval: float,
+    *,
+    seconds: float | None = None,
+) -> T:
     """Only the caller may commit. A late provider response has no write authority."""
-    deadline = time.monotonic() + MAX_SECONDS
+    if seconds is not None and seconds <= 0:
+        raise TimeoutError("Project Add stage deadline")
+    deadline = time.monotonic() + (MAX_SECONDS if seconds is None else min(MAX_SECONDS, seconds))
     cancelled = threading.Event()
     result: Future[T] = Future()
 

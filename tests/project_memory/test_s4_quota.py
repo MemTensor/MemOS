@@ -6,28 +6,29 @@ from memos.project_memory.config import S4Settings
 from memos.project_memory.entry_quota import RetryQuota
 
 
-def test_floor_overdraft_window_and_limit():
+def test_ratios_warn_but_account_for_all_work(caplog):
     clock = [0]
     q = RetryQuota(S4Settings(), lambda: clock[0])
-    assert q.admit([0] * 10)
-    assert all(q.admit([n]) for n in [1, 2, 3])
-    assert not q.admit([4])
-    assert q.admit([0] * 40)
-    assert q.admit([4, 5])
-    assert not q.admit([6])
+    q.record([0] * 10, "ep")
+    q.record([1, 2, 3], "ep")
+    assert not caplog.records
+    q.record([4], "ep")
+    assert "event=s4_retry_ratio" in caplog.text
     clock[0] += 601
-    assert not q.admit([4])
-    assert q.admit([0] * 100)
-    assert q.admit([10])
-    assert not q.admit([11])
+    caplog.clear()
+    q.record([0] * 100 + [4, 5], "ep")
+    assert not caplog.records
+    q.record([11], "ep")
+    assert "event=s4_retry_limit" in caplog.text
+    assert (q._first, q._retries) == (100, 3)
 
 
 def test_one_shared_process_quota_is_atomic():
     q = RetryQuota(S4Settings())
-    q.admit([0] * 100)
+    q.record([0] * 100, "ep")
     with ThreadPoolExecutor(20) as pool:
-        assert sum(pool.map(q.admit, [[4]] * 100)) == 10
-    assert not RetryQuota(S4Settings()).admit([4])
+        list(pool.map(lambda n: q.record([4], str(n)), range(100)))
+    assert (q._first, q._retries) == (100, 100)
 
 
 def test_config_validation(monkeypatch):

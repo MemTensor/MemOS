@@ -20,6 +20,7 @@ import random
 from datetime import timedelta
 from typing import Any
 
+from memos.log import get_logger
 from memos.project_dbs import sql
 from memos.project_dbs.exceptions import LeaseLostError
 from memos.project_dbs.item import AddJob, AddStage, JsonPart
@@ -36,7 +37,7 @@ from memos.project_memory.entry_hot import acquire, carry_deferred, counts, queu
 from memos.project_memory.entry_progress import _failed_drafts
 from memos.project_memory.entry_progress import _mark_committed as _mark_committed
 from memos.project_memory.entry_publish import prepare_entries
-from memos.project_memory.entry_quota import exhausted, quota
+from memos.project_memory.entry_quota import quota
 from memos.project_memory.extract.repair import repair_draft
 from memos.project_memory.extract.timeline_checks import language_samples
 
@@ -52,6 +53,7 @@ from .common import (
 from .topics import commit_key
 
 
+logger = get_logger(__name__)
 SKIP_REPAIR = {"version_conflict", "entry_not_in_topic", "model_call_failed"}
 MAX_ENTRY_RETRIES = s4_settings().max_retries
 
@@ -112,33 +114,7 @@ class EntryStep(AddStep):
             for d in ep["drafts"]
             if not d.get("committed") and d.get("kind") in {"decision", "experience"}
         }
-        denied = quota.reserve(rounds)
-        if denied and len(denied) == len(rounds):
-            if deferred:
-                return self._wait()
-            return AddResult(
-                target=AddStage.DONE,
-                error=exhausted(
-                    job, retry.get("reason") or "VERSION_CONFLICT", max(rounds.values()) - 1
-                ),
-            )
-        if denied:
-            # Keep the exhausted operations in the receipt until all independent
-            # siblings have had their own guaranteed retries.
-            for failure in data.get("entries_failed", ()):
-                group = {}
-                for did in denied:
-                    entries = sorted(
-                        set(retry.get("entries", {}).get(did, ())) & set(failure["entry_ids"])
-                    )
-                    if entries:
-                        group[did] = {
-                            "kind": failure["entry_type"],
-                            "entries": entries,
-                            "unresolved": True,
-                        }
-                if group:
-                    deferred.append({"failure": failure, "drafts": group})
+        quota.record(list(rounds.values()), job.episode_id)
         skipped = {did for group in deferred for did in group["drafts"]}
         if retry.get("status") != "repaired" and any(
             item.get("reason") not in SKIP_REPAIR and item["draft_id"] not in skipped
@@ -354,14 +330,13 @@ class EntryStep(AddStep):
             + (0 if d["draft_id"] in deferred else getattr(job, "attempt", 0) + 1)
             for d in drafts
         }
-        # Older jobs carry only a common round. Once upgraded, count each draft
-        # independently even when other operations in the same job are deferred.
-        used = min(draft_counts.values(), default=0)
-        if "draft_counts" not in retry and retry.get("round"):
-            used = round_
-        if used > MAX_ENTRY_RETRIES or (pending and round_ > MAX_ENTRY_RETRIES):
-            result.error = exhausted(job, reason, max(used, round_) - 1)
-            return
+        if round_ == MAX_ENTRY_RETRIES + 1:
+            logger.warning(
+                "Project Add event=s4_retry_limit episode_id=%s round=%d reason=%s",
+                job.episode_id,
+                round_,
+                reason,
+            )
         plan = receipt.get("remaining_plan") or _mark_committed(
             data.get("topic_plan") or {},
             {d["draft_id"] for d in drafts},
