@@ -20,7 +20,7 @@ from .add_store import json_value
 from .config import decision_partial_enabled, decision_selection_enabled, decision_status_top_k
 from .decision_evidence import decision_subject, decision_text, supporting_quotes
 from .decision_join import apply_joins, joined_replays, validate_joins
-from .decision_plan import independent_plans, normalize_plan
+from .decision_plan import bind_references, independent_plans, normalize_plan
 from .decision_prompts import RESOLUTION_RETRY, SPLIT_RETRY, status_prompt
 from .decision_recall import prepare_vectors, retrieve, retrieve_candidates, status_guard
 from .decision_retained import materialize_retained, validate_partials
@@ -53,6 +53,8 @@ def _history_pairs(matches: dict[str, list[dict]], old: list[dict]) -> set[froze
         for item in targets:
             parent = item["id"]
             pairs.add(frozenset((key, parent)))
+            if item.get("direct"):
+                continue
             for objection in objections.get(parent, []):
                 pairs.add(frozenset((key, objection)))
     return pairs
@@ -79,6 +81,7 @@ def judge_batch(
     # Carry the surviving statements (including objections) forward in time.
     # Nothing becomes durable as an entry until every segment has validated.
     live = {r["id"]: r for r in old}
+    reserved = live.keys() | {row["id"] for row in new}
     updates = {}
     parts = {}
     for segment in entry_checkpoint.windows(new):
@@ -117,12 +120,12 @@ def judge_batch(
         )
         if dependencies is not None:
             dependencies.update(value.get("links", {}))
-        if parts.keys() & value["parts"].keys():
-            raise ModelError("dec.status duplicate split reference across batches")
-        parts.update(value["parts"])
+        split, judged = bind_references(value["parts"], value["updates"], reserved)
+        reserved.update(split)
+        parts.update(split)
         live.update({r["id"]: r for r in segment})
-        updates.update(value["updates"])
-        for key, c in value["updates"].items():
+        updates.update(judged)
+        for key, c in judged.items():
             if "join" in c or "reject" in c or c["status"] == ARCHIVED:
                 live.pop(key, None)
             else:
@@ -274,7 +277,7 @@ def _judge(
             # Keep a replacement and its predecessors atomic. Never republish
             # the good components from a second, potentially different answer.
             changes, parts = {}, {}
-            for plan, keys in independent_plans(result, pending):
+            for plan, keys in independent_plans(result, pending, old):
                 try:
                     approved, derived = validate(plan, keys)
                 except ModelError:
@@ -946,6 +949,7 @@ def plan_status(
         extra["joins"] = joins
         changes = {k: c for k, c in changes.items() if "join" not in c}
     if retained:
+        retained, changes = bind_references(retained, changes, set(by_label))
         extra["retained"] = materialize_retained(space, retained, by_label, snapshot, rows)
     updates = {
         by_label[i]: {

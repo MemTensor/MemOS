@@ -34,7 +34,9 @@ def normalize_plan(output: Any) -> Any:
     return plan
 
 
-def independent_plans(plan: Any, pending: set[str]) -> Iterator[tuple[dict, set[str]]]:
+def independent_plans(
+    plan: Any, pending: set[str], old: list[dict]
+) -> Iterator[tuple[dict, set[str]]]:
     """Include both ends of each write and every retained fragment in one component."""
     if not isinstance(plan, dict) or not isinstance(plan.get("actions"), list):
         return
@@ -44,6 +46,9 @@ def independent_plans(plan: Any, pending: set[str]) -> Iterator[tuple[dict, set[
     if not isinstance(splits, list):
         return
     edges = [[key] for key in pending]
+    edges.extend(
+        [row["id"], version["id"]] for row in old for version in row.get("historical_versions", [])
+    )
     actions = []
     for item in plan["actions"]:
         if not isinstance(item, dict):
@@ -78,3 +83,24 @@ def independent_plans(plan: Any, pending: set[str]) -> Iterator[tuple[dict, set[
         if isinstance(verified, dict):
             part["retained_verified"] = {k: v for k, v in verified.items() if k in group}
         yield part, keys
+
+
+def bind_references(parts: dict, updates: dict, reserved: set[str]) -> tuple[dict, dict]:
+    """A model's retained refs are local to one reply, including on checkpoint replay."""
+    collisions = reserved & parts.keys()
+    if not collisions:
+        return parts, updates
+    aliases = {}
+    index = 0
+    for ref in sorted(collisions):
+        while (label := f"_retained_{index}") in reserved or label in parts:
+            index += 1
+        aliases[ref] = label
+        index += 1
+    return (
+        {aliases.get(k, k): v for k, v in parts.items()},
+        {
+            k: dict(v, target_id=aliases[v["target_id"]]) if v.get("target_id") in aliases else v
+            for k, v in updates.items()
+        },
+    )

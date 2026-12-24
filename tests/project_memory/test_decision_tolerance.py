@@ -128,3 +128,110 @@ def test_decoding_failure_is_skippable_but_provider_and_programming_failures_are
         hub.write.side_effect = failure("provider or code fault")
         with pytest.raises(failure):
             judge_batch(hub, [], [event("x", 3)])
+
+
+@pytest.mark.parametrize("first_ref", ["R1", "next"])
+def test_retained_references_cannot_shadow_later_drafts_or_other_windows(first_ref):
+    from memos.project_memory.entry_checkpoint import checkpoints
+    from tests.project_memory import test_decision_retained as partial
+
+    old, new, updates, split = partial._case()
+    first = dict(split, retained=[dict(split["retained"][0], ref=first_ref)])
+    quote = dict(split["retained"][0]["change_quotes"][0], id="next")
+    second = {
+        "old_id": "other",
+        "replaced_by": ["next"],
+        "retained": [dict(split["retained"][0], change_quotes=[quote])],
+    }
+    hub = Mock()
+    fillers = [event(f"f{i}", 3) for i in range(11)]
+    hub.write.side_effect = [
+        {
+            "actions": [*partial._actions(updates), *[change(d["id"], "active") for d in fillers]],
+            "partial_replacements": [first],
+            "retained_verified": {"D1": True},
+        },
+        {
+            "actions": [change("other", "archived", "next"), change("next", "active")],
+            "partial_replacements": [second],
+            "retained_verified": {"other": True},
+        },
+    ]
+    saved = {}
+    for _ in range(2):
+        parts = {}
+        with checkpoints(saved, saved.update):
+            changes = judge_batch(
+                hub,
+                [old, dict(old, id="other")],
+                [new, *fillers, dict(new, id="next")],
+                retained=parts,
+            )
+        assert len(parts) == 2 and not changes.keys() & parts.keys()
+        assert {p["old_id"] for p in parts.values()} == {"D1", "other"}
+    assert hub.write.call_count == 2
+
+
+@pytest.mark.parametrize("retired", ["d4", "other"])
+def test_only_an_explicit_retirement_of_own_candidate_can_recover_bad_selection(retired):
+    old = [event("d4", 1), dict(event("d1", 2, 2), parent_decision_id="d4"), event("other", 1)]
+    hub, deps = Mock(), {}
+    hub.write.return_value = {
+        "selection": {"x": "matched", "x:d1": "replace:d1.c1", "y": "none"},
+        "actions": [
+            change(retired, "archived", "x"),
+            dict(change("x", "active"), write_type="create"),
+            change("y", "active"),
+        ],
+        "partial_replacements": [],
+    }
+    updates = judge_batch(
+        hub,
+        old,
+        [event("x", 3), event("y", 3)],
+        history_matches={
+            "x": [{"id": "d4", "pending": True}],
+            "y": [{"id": "other", "pending": True}],
+        },
+        retained={},
+        dependencies=deps,
+    )
+    hub.write.assert_called_once()
+    assert updates["y"]["status"] == 0
+    if retired == "d4":
+        assert updates["x"]["write_type"] == "overwrite"
+        assert updates["d4"]["target_id"] == "x" and deps["x"] == ["d4"]
+        assert "d1" not in updates
+    else:
+        assert "reject" in updates["x"] and "other" not in updates and not deps["x"]
+
+
+def test_unauthorized_pair_cannot_become_none_and_create_a_second_rule():
+    hub = Mock()
+    hub.write.return_value = {
+        "selection": {"x": "none", "x:ghost": "replace:ghost.c1"},
+        "actions": [change("x", "active")],
+    }
+    updates = judge_batch(
+        hub,
+        [event("d4", 1)],
+        [event("x", 2)],
+        history_matches={"x": [{"id": "d4", "pending": True}]},
+    )
+    assert "reject" in updates["x"]
+
+
+def test_historical_amendment_cannot_outlive_a_failed_parent_change():
+    from memos.project_memory.decision_plan import independent_plans
+
+    plan = {
+        "actions": [
+            change("x", "historical", "d4.h1"),
+            change("d4", "archived", "y"),
+            change("y", "active"),
+            change("z", "reject"),
+        ]
+    }
+    old = [dict(event("d4", 3), historical_versions=[{"id": "d4.h1"}])]
+    groups = [keys for _, keys in independent_plans(plan, {"x", "y", "z"}, old)]
+    assert len(groups) == 2 and {"x", "y"} in groups
