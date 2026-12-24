@@ -56,9 +56,9 @@ import { runInNewContext } from 'node:vm';
     assert.equal(JSON.parse(h.requests[0]!.options.body).apiKey, 'replacement');
   });
 
-  test('settings show only the cloud domain and save a replacement without replacing the saved Key', async () => {
+  test('settings show the full API URL and save a replacement without replacing the saved Key', async () => {
     const h = await harness(); h.app.renderSettings();
-    assert.equal(h.form.elements.baseUrl!.value, 'https://memos.example.invalid');
+    assert.equal(h.form.elements.baseUrl!.value, 'https://memos.example.invalid/api/openmem/v1');
     h.form.elements.baseUrl!.value = ' https://another.invalid ';
     await h.form.listeners.submit!({ preventDefault() {}, currentTarget: h.form });
     const request = h.requests[0]!;
@@ -67,11 +67,11 @@ import { runInNewContext } from 'node:vm';
     const body = JSON.parse(request.options.body);
     assert.equal(body.baseUrl, 'https://another.invalid');
     assert.equal(Object.hasOwn(body, 'apiKey'), false);
-    assert.equal(h.form.elements.baseUrl!.value, body.baseUrl);
+    assert.equal(h.form.elements.baseUrl!.value, 'https://another.invalid/api/openmem/v1');
     assert.match(h.notice.text, /设置已保存/);
   });
 
-  test('saving other settings does not resubmit the displayed cloud domain as a connection change', async () => {
+  test('saving other settings does not resubmit the displayed API URL as a connection change', async () => {
     const h = await harness(); h.app.renderSettings();
     await h.form.listeners.submit!({ preventDefault() {}, currentTarget: h.form });
     assert.equal(Object.hasOwn(JSON.parse(h.requests[0]!.options.body), 'baseUrl'), false);

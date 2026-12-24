@@ -1014,6 +1014,17 @@ main:has(#sessions:not([hidden])) .topbar { margin-bottom:0; }
 .viewer-drawer-body { padding:26px 28px; }
 .viewer-drawer .stack-form { margin-top:25px; gap:20px; }
 .viewer-drawer .stack-form button { justify-self:end; }
+.settings-cloud-heading { display:flex; align-items:center; gap:5px; }
+.settings-cloud-heading h3 { margin:0; }
+.settings-cloud-heading .metric-help-toggle { color:#61728b; }
+.settings-cloud-heading .metric-help-toggle:hover,.settings-cloud-heading .metric-help-toggle:focus-visible { color:var(--accent); }
+.settings-key-help { position:fixed; inset:116px 24px auto auto; width:min(284px,calc(100vw - 48px)); margin:0; padding:12px 15px; }
+.settings-key-help h4 { margin:0 0 5px; color:#202632; font-size:13px; }
+.settings-key-help p { margin:0 0 8px; color:#53637b; font-size:12px; }
+.settings-key-help a { font-size:12px; font-weight:600; }
+@supports(position-area:bottom span-right) {
+  .settings-key-help { inset:auto; margin-top:8px; position-area:bottom span-right; position-try-fallbacks:flip-inline,flip-block; }
+}
 .api-key-field > div { display:flex; align-items:center; gap:8px; }
 .api-key-field input { flex:1; min-width:0; }
 .api-key-field button { flex:none; }

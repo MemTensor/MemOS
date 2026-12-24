@@ -143,7 +143,16 @@
   </dialog>
   <dialog id="settings-dialog" class="viewer-drawer" aria-labelledby="settings-title">
     <div class="viewer-drawer-header"><h2 id="settings-title">设置</h2><button id="close-settings" class="text-button" type="button" aria-label="关闭设置">关闭 ×</button></div>
-    <div class="viewer-drawer-body"><h3>云连接</h3>
+    <div class="viewer-drawer-body">
+      <div class="settings-cloud-heading">
+        <h3>云连接</h3>
+        <button type="button" class="metric-help-toggle" aria-label="如何获取 MemOS API Key" popovertarget="settings-api-key-help">?</button>
+        <div id="settings-api-key-help" class="dropdown-surface settings-key-help" popover>
+          <h4>如何获取 MemOS API Key</h4>
+          <p>登录控制台，复制项目的 API Key，粘贴到下方并保存</p>
+          <a href="https://memos-dashboard.openmem.net/cn/apikeys/" target="_blank" rel="noopener noreferrer">打开 MemOS Dashboard</a>
+        </div>
+      </div>
       <form id="config-form" class="stack-form">
         <label for="settings-base-url">接口地址<input id="settings-base-url" name="baseUrl" type="url" required autocomplete="url" spellcheck="false"></label>
         <div class="api-key-field">

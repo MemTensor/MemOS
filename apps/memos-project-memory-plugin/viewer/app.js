@@ -1127,12 +1127,9 @@ function updateApiKeyVisibility(visible = false) {
   attr(toggle, 'aria-pressed', String(visible));
   toggle.disabled = !key.value && (!config.keyConfigured || clearSavedKey);
 }
-function configuredBaseUrl() {
-  return (config.baseUrl ?? '').replace(/\/api\/openmem\/v1\/?$/, '');
-}
 function renderSettings() {
   const form = $('#config-form');
-  form.elements.baseUrl.value = configuredBaseUrl();
+  form.elements.baseUrl.value = config.baseUrl ?? '';
   form.elements.userId.value = config.userId ?? '';
   setSelectValue(form.elements.historyLookbackUnit, config.historyLookback.unit);
   form.elements.historyLookbackCount.value = config.historyLookback.count;
@@ -1440,7 +1437,7 @@ $('#config-form').addEventListener('submit', (event) => {
         historyTurnLimit: Number(form.elements.historyTurnLimit.value),
       };
       const baseUrl = form.elements.baseUrl.value.trim();
-      if (baseUrl !== configuredBaseUrl()) body.baseUrl = baseUrl;
+      if (baseUrl !== (config.baseUrl ?? '')) body.baseUrl = baseUrl;
       if (form.elements.apiKey.value && form.elements.apiKey.value !== revealedSavedKey || clearSavedKey) {
         body.apiKey = form.elements.apiKey.value;
         body.authMode = 'token';
@@ -1499,6 +1496,7 @@ $('#open-settings').addEventListener('click', event => openSettings(event.curren
 $('#connection-settings').addEventListener('click', event => openSettings(event.currentTarget));
 $('#close-settings').addEventListener('click', () => $('#settings-dialog').close());
 $('#settings-dialog').addEventListener('close', () => {
+  $('#settings-api-key-help').hidePopover?.();
   keyVisibilityRequest++; revealedSavedKey = null;
   $('#config-form').elements.apiKey.value = ''; updateApiKeyVisibility();
   settingsTrigger?.focus();
