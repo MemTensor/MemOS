@@ -55,6 +55,12 @@ def test_formation_episodes_commit_their_entries_and_receipts(add_store, project
     runtime.embedder = embed
     runtime.embedding_model_id = "m"
     assert runtime.form_space("s")["ran"]
+    # The reserved Topic's end time comes from this batch, not a previous overview.
+    (overview,) = [inputs for scope, inputs in hub.calls if scope == "episode.metadata"]
+    assert overview["episode_summaries"] == [
+        "connection pool sizing Pool size is 8 connections.",
+        "[latest] connection pool sizing Keep the pool at 8 per worker.",
+    ]
     (topic,) = add_store.read_topics("s")
     assert sorted(d["content"] for d in topic["decisions"]) == [
         "Keep the pool at 8 per worker.",

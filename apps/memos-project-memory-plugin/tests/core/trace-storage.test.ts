@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { profiles } from '../../src/adapters/registry.ts';
-import { Store, seedLegacyBatch } from '../helpers/configured-service.ts';
+import { codexProject, Store, seedLegacyBatch } from '../helpers/configured-service.ts';
 import { normalizeTaskTrace } from '../../src/adapters/_shared/task-trace.ts';
 import { sanitizeStoredContent } from '../../src/storage/sanitize-content.ts';
 
@@ -13,7 +13,8 @@ for (const agent of ['pi', 'deepseek-harness', 'codex-cli']) {
         const dir = mkdtempSync(join(tmpdir(), 'pm-trace-')), path = join(dir, 'memory.sqlite');
         let store = new Store(path);
         t.after(() => { store.close(); rmSync(dir, { recursive:true, force:true }); });
-        store.bindProject('trace', dir, 'space', 'http://fixture', agent);
+        const nativeProject = agent === 'codex-cli' ? codexProject(store, dir, ['s'], 'trace') : undefined;
+        store.bindProject('trace', dir, 'space', 'http://fixture', agent, '', false, nativeProject);
         const session = store.registerSession({agentType:agent, nativeSessionId:'s', cwd:dir});
         store.startTurn(session.id, 'turn');
         const time = new Date().toISOString();
@@ -92,7 +93,8 @@ test('every registered agent goes through single-body SQLite storage and restore
     t.after(() => store.close());
     for (const {agentId:agent} of profiles) {
         const cwd = '/fixture/' + agent;
-        store.bindProject(agent,cwd,'space','http://fixture',agent);
+        const nativeProject = agent === 'codex-cli' ? codexProject(store, cwd, ['native-'+agent], agent) : undefined;
+        store.bindProject(agent,cwd,'space','http://fixture',agent, '', false, nativeProject);
         const session = store.registerSession({agentType:agent,nativeSessionId:'native-'+agent,cwd});
         store.startTurn(session.id,'t');
         // Rapid binds can advance the monotonic binding clock beyond the wall clock.

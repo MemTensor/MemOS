@@ -42,7 +42,7 @@ test('model-visible fixed literals are English while retrieval labels remain unt
 test('foreground shared errors are English without requiring translation of background diagnostics',async()=>{
  const background=new Map([
   ['storage/store.ts',new Set(['旧项目概览缺少主题列表'])],
-  ['server/service.ts',new Set(['云端概览缺少主题列表','上传缺少接收确认或task_id'])],
+  ['server/service.ts',new Set(['云端概览缺少主题列表','上传缺少接收确认或task_id','会话所属项目与上传目标不一致，保留原快照'])],
  ]);
  const failures:string[]=[];
  for(const [path,excluded] of background){

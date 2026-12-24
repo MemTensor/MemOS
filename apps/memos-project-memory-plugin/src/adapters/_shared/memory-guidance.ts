@@ -28,6 +28,8 @@ conditions and necessary supporting evidence. Distinguish confirmed
 facts from assumptions, and avoid unverified claims, duplicate
 material, and sensitive credentials.
 
+Run each \`memos\` CLI command as a standalone shell command without chaining, pipes, redirection, variable expansion or command substitution.
+
 Before invoking either command, read and follow the \`memos-memory\`
 Skill for arguments, current identity, and result handling.
 If already loaded, follow it without rereading.

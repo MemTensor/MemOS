@@ -65,7 +65,7 @@ Send only attachments the user asks to retain. Check the target Spaces and use o
 
 - CLI accepts optional text followed by `--attach` and one or more paths or cloud-accessible HTTP(S) URLs. You can repeat `--attach`. Relative paths resolve from the shell working directory. Use `--input` separately, without positional text or `--attach`.
 - The native `memos` tool uses the same argument array. Use absolute paths for all local files, including those referenced in JSON.
-- CLI `--input` and MCP `add_materials` or `add_conclusions` share the message format below. Give each message its own `attachments` array of strings. Set `content` to `""` for an attachment-only message. Use only trusted JSON and verify the paths before submitting. MCP resolves relative paths from the bound project root. All MCP local attachments must stay inside that root. Keep `content` textual. Do not build `image_url` or `file` blocks, repeat the URL in the text, or submit a placeholder as an attachment. For `add_conclusions`, include the required `conclusions` array alongside `messages`.
+- CLI `--input` uses the message format below. Give each message its own `attachments` array of strings. Set `content` to `""` for an attachment-only message. Use only trusted JSON and verify the paths before submitting. Keep `content` textual. Do not build `image_url` or `file` blocks, repeat the URL in the text, or submit a placeholder as an attachment.
 
 ```sh
 memos add 'Keep the approved layout and report' --attach './layout.png' './report.pdf' --space-id '<bound Space ID>'
@@ -77,7 +77,7 @@ Native `memos` arguments
 {"args":["add","Keep the report","--attach","/absolute/path/report.pdf","--space-id","<bound Space ID>"]}
 ```
 
-Example JSON for `memos add --input ./materials.json` or MCP `add_materials`. Use the CLI flag `--space-id` or the MCP argument `space_id` to select one bound Space.
+Example JSON for `memos add --input ./materials.json`. Use `--space-id` to select one bound Space.
 
 ```json
 {
@@ -90,7 +90,7 @@ Example JSON for `memos add --input ./materials.json` or MCP `add_materials`. Us
 
 The plugin identifies JPG, JPEG, PNG, TXT, PDF, DOC, DOCX, JSON, MD and XML by path extension, ignoring URL query parameters. Missing or unsupported extensions produce an error without a network probe. Supply paths or URLs and let the plugin determine types and encode files. Never paste Base64 into commands or chat. Allow at most 20 attachments per request and 10 MiB for the complete local JSON request after encoding.
 
-An accepted receipt confirms submission only. Check each accepted `taskId` with `memos status` or, for a bound project, `get_task_status` using `task_id`. If asked to verify retrieval, search for a detail unique to the attachment.
+An accepted receipt confirms submission only. Check each accepted `taskId` with `memos status`. If asked to verify retrieval, search for a detail unique to the attachment.
 
 ## correct: append an evidenced correction
 

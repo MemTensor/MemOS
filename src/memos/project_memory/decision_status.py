@@ -19,7 +19,7 @@ from .add_limits import LIMITS, count_units
 from .add_store import json_value
 from .config import decision_partial_enabled, decision_selection_enabled, decision_status_top_k
 from .decision_evidence import decision_subject, decision_text, supporting_quotes
-from .decision_join import apply_joins, joined_replays, validate_joins
+from .decision_join import apply_joins, joined_replays, objection_replays, validate_joins
 from .decision_plan import bind_references, independent_plans, normalize_plan
 from .decision_prompts import RESOLUTION_RETRY, SPLIT_RETRY, status_prompt
 from .decision_recall import prepare_vectors, retrieve, retrieve_candidates, status_guard
@@ -191,7 +191,14 @@ def _judge(
         }
         inputs["history_matches"] = {key: v for key, v in fixed.items() if v}
         pairs = _history_pairs(inputs["history_matches"], old)
+    # Processing can finish out of order across sessions. Only send the extra
+    # history example when a newer active rule might already be stored.
+    latest = max(
+        (time_key(r.get("chat_time")) for r in old if r.get("status") == ACTIVE),
+        default=float("-inf"),
+    )
     prompt = status_prompt(
+        late=any(float("-inf") < time_key(r.get("chat_time")) < latest for r in new),
         screened=history_matches is not None,
         partial=retained is not None,
         inline="history_candidates" in inputs,
@@ -412,6 +419,13 @@ def _actions_by_id(result: dict, known: dict, pending: set) -> dict[str, dict]:
     return actions
 
 
+def _ordered_reason(row: dict, *, retired: bool) -> str:
+    """State only the verified direction when the model explained the reverse."""
+    if any("\u4e00" <= c <= "\u9fff" for c in row.get("content", "")):
+        return "已被后续版本替代。" if retired else "替代此前版本。"
+    return "Superseded by a later revision." if retired else "Replaces the previous revision."
+
+
 def _validate_writes(changes: dict, known: dict, pending: set) -> None:
     """Only explicit, complete replacements qualify for the timestamp fast path."""
     for key in pending:
@@ -451,12 +465,22 @@ def _validate_writes(changes: dict, known: dict, pending: set) -> None:
         if parent in pending or parent not in known or known[parent].get("status") != ACTIVE:
             continue
         newer = time_key(known[key]["chat_time"]) >= time_key(known[parent]["chat_time"])
-        if item["status"] == ACTIVE and not newer:
+        if (item["status"] == ACTIVE) == newer:
+            continue
+        if newer:
+            changes[parent] = {
+                "status": ARCHIVED,
+                "reason": _ordered_reason(known[parent], retired=True),
+                "target_id": key,
+            }
+            item.update(
+                status=ACTIVE, target_id=None, reason=_ordered_reason(known[key], retired=False)
+            )
+        else:
             del changes[parent]
-            item.update(status=ARCHIVED, target_id=parent)
-        elif item["status"] == ARCHIVED and newer:
-            changes[parent] = {"status": ARCHIVED, "reason": item["reason"], "target_id": key}
-            item.update(status=ACTIVE, target_id=None)
+            item.update(
+                status=ARCHIVED, target_id=parent, reason=_ordered_reason(known[key], retired=True)
+            )
 
 
 def _validated_status(result, old, new, known, pending, pairs, retained, matches=None) -> dict:
@@ -660,16 +684,18 @@ def _read(
     rows = cur.fetchall()
     # Read subject and original sources together. Active replays also need the
     # stored subject when Formation refreshes vectors using another model.
-    if not lock:
-        history = {r["id"]: r for r in rows if r["status"] != ARCHIVED}
-        if history:
-            cur.execute(sql.RETAINED_DECISION_PARENTS, (space, list(history)))
-            for parent in cur.fetchall():
-                history[parent["id"]]["extra"] = {
-                    key: parent["extra"][key]
-                    for key in ("subject", "sources")
-                    if key in parent["extra"]
-                }
+    # At commit only objections need their source checked against the retry.
+    history = {
+        r["id"]: r for r in rows if r["status"] == CONFLICT or (not lock and r["status"] == ACTIVE)
+    }
+    if history:
+        cur.execute(sql.RETAINED_DECISION_PARENTS, (space, list(history)))
+        for parent in cur.fetchall():
+            history[parent["id"]]["extra"] = {
+                key: parent["extra"][key]
+                for key in ("subject", "sources")
+                if key in parent["extra"]
+            }
     return rows
 
 
@@ -723,6 +749,50 @@ def _decision_sources(draft: dict, episode: dict) -> list[dict]:
     return [primary, *draft.get("supporting_sources", [])]
 
 
+def _status_id(space: str, episode_id: str, draft_id: str) -> str:
+    return stable_entry_id("decision", f"status:{space}:{episode_id}:{draft_id}")
+
+
+def _redelivered_ids(cur: Any, space: str, rows: dict) -> list[str]:
+    """Find earlier deliveries outside the recall budget without loading the whole Space."""
+    sources = {
+        (s["conversation_id"], s["message_id"])
+        for row in rows.values()
+        if (s := row["extra"]["sources"][0]).get("conversation_id")
+    }
+    if not sources:
+        return []
+    cur.execute(
+        sql.EVIDENCE_SUBMITTERS,
+        (
+            [space] * len(sources),
+            [None] * len(sources),
+            [c for c, _ in sources],
+            [m for _, m in sources],
+        ),
+    )
+    tasks: dict[int, set[str]] = {}
+    for hit in cur.fetchall():
+        if hit["task_id"]:
+            tasks.setdefault(hit["pos"], set()).add(hit["task_id"])
+    repeated = {task for ids in tasks.values() if len(ids) > 1 for task in ids}
+    if not repeated:
+        return []
+    cur.execute(sql.SPACE_PROJECT, (space,))
+    project = cur.fetchone()["project_id"]
+    matches = []
+    for task in repeated:
+        cur.execute(*sql.task_episodes(project, task, None))
+        for episode in cur.fetchall():
+            if episode["space_id"] == space:
+                matches.extend(
+                    _status_id(space, episode["id"], draft["draft_id"])
+                    for draft in episode["drafts"] or []
+                    if draft.get("kind") == "decision" and draft.get("origin_task_id") == task
+                )
+    return matches
+
+
 def _collect(space: str, assignments: list[dict], *, with_anchors: bool = False) -> dict[str, dict]:
     rows = {}
     for assignment in assignments:
@@ -732,7 +802,7 @@ def _collect(space: str, assignments: list[dict], *, with_anchors: bool = False)
                     continue
                 if time_key(d.get("chat_time")) == float("-inf"):
                     raise ModelError("dec.status requires a valid source time")
-                key = stable_entry_id("decision", f"status:{space}:{ep['id']}:{d['draft_id']}")
+                key = _status_id(space, ep["id"], d["draft_id"])
                 name = d.get("author_name") or d["authors"][0]
                 role = d.get("author_role")
                 subject = decision_subject(d)
@@ -829,8 +899,6 @@ def plan_status(
     # Formation can replay a confirmation even after its original Decision was archived.
     with store.transaction(readonly=True) as cur:
         replays = joined_replays(cur, space, rows)
-    if replays:
-        extra["joined_replays"] = replays
     candidate_rows = {k: r for k, r in rows.items() if k not in replays}
     if limit:
         prepare_vectors(store, space, candidate_rows, embedder)
@@ -853,10 +921,20 @@ def plan_status(
             for key, row in rows.items():
                 if key not in (guard["replay"] or []):
                     row["extra"]["status_recall"] = stats
-        prior = _read(cur, space, list(rows) + list(replays.values()), selected=selection)
+        ids = list(rows) + list(replays.values())
+        if limit:
+            ids.extend(_redelivered_ids(cur, space, candidate_rows))
+        prior = _read(cur, space, ids, selected=selection)
         versions = decision_history.versions(
             cur, space, [r["id"] for r in prior if r["status"] == ACTIVE]
         )
+    # Match the original evidence independently of the history selected for the model.
+    # Reuse the existing replay path for receipts, indexing and later Topic binding.
+    replays.update(objection_replays(candidate_rows, prior))
+    if replays:
+        extra["joined_replays"] = replays
+        for key in replays:
+            candidate_rows.pop(key, None)
     extra["membership"] = {r["id"]: sorted(r.get("topic_ids") or []) for r in prior}
     snapshot = _snapshot(prior)
     # The first validated edge survives waiting behind a hot writer. Always rebuild
@@ -1018,13 +1096,15 @@ def apply_status(
             raise StaleSnapshot("dec.status candidates changed during judgment")
         selection = list(batch["snapshot"])
     replays = batch.get("joined_replays", {})
-    if joined_replays(cur, space, rows) != replays:
-        raise StaleSnapshot("dec.status joined sources changed during judgment")
+    joined = joined_replays(cur, space, rows)
     prior = (
         validated
         if validated is not None
         else _read(cur, space, list(rows) + list(replays.values()), lock=True, selected=selection)
     )
+    actual = {**objection_replays(rows, prior), **joined}
+    if actual != replays:
+        raise StaleSnapshot("dec.status joined sources changed during judgment")
     if _snapshot(prior) != batch["snapshot"]:
         raise StaleSnapshot("dec.status Space changed during judgment")
     changes = batch["updates"].copy()

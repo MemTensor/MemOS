@@ -62,7 +62,7 @@ async function fixture(t: { after(fn: () => Promise<void>): void }) {
   return { replay, get service() { return service; }, restart() { service.close(); service = new PluginService(join(dir, 'data'), { home: dir, codexRoots: [] }); service.cloud.call = call; }, rows, add, save, path, hook, prompt, answer, stop, uploads };
 }
 
-test('Copilot tool cycles remain in one user round with complete tool results and readable reasoning', async t => {
+test('Copilot tool cycles remain in one user round with complete tool results without reasoning', async t => {
   const f = await fixture(t); await f.prompt('one');
   f.add('assistant.turn_start', { turnId: '0' });
   f.add('assistant.message', { messageId: 'call-message', originatingMessageId: 'one', turnId: '0', content: 'checking', reasoningText: 'readable thought', reasoningOpaque: 'not-readable', toolRequests: [{ toolCallId: 'call', name: 'bash', arguments: { command: 'pwd' } }] });
@@ -76,11 +76,11 @@ test('Copilot tool cycles remain in one user round with complete tool results an
   await f.hook('agentStop', stop); await f.service.sync();
   assert.deepEqual(f.uploads[0]?.space_ids, ['space']);
   const messages = f.uploads[0]!.messages;
-  assert.deepEqual(messages.map((m: { role: string }) => m.role), ['user', 'assistant', 'assistant', 'tool', 'assistant']);
+  assert.deepEqual(messages.map((m: { role: string }) => m.role), ['user', 'assistant', 'tool', 'assistant']);
   assert.deepEqual(messages.map(message => message.chat_time), replay.records?.map(record => (record.raw as { timestamp: string }).timestamp));
   assert.equal(messages.filter((m: { tool_calls?: unknown[] }) => m.tool_calls?.length).length, 1);
-  assert.deepEqual(JSON.parse(String(messages[3]!.content)), result);
-  assert.ok(!JSON.stringify(messages).includes('not-readable'));
+  assert.deepEqual(JSON.parse(String(messages[2]!.content)), result);
+  assert.doesNotMatch(JSON.stringify([messages,f.service.store.rows('SELECT raw,message FROM traces')]), /readable thought|not-readable/);
   assert.equal(new Set(messages.map(message => message.id)).size, messages.length);
   const frozen = JSON.stringify(f.service.store.batches()[0]!.messages);
   assert.deepEqual(cloudMessages(JSON.parse(frozen)), messages);

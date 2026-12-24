@@ -20,12 +20,20 @@ writing "the user asked ...", even if the question has no question mark.
 "Which theme should we use?" and "Please draft a launch page" yield no decisions.
 "The launch theme is now accessibility. Can you update the page?" yields only
 the theme change. State the decision directly. Never invent a downstream effect.
+Asking who approved a rule or what value they chose gives the asker no authorship.
+An Agent naming the original approver in reply cannot authorize a decision for the asker.
+If a member expressly agrees and then asks who approved it earlier, keep that member's
+own agreement. Quote only the affirmative statement.
 Keep explicit confirmations as separate drafts with each member's own quote.
 A quotation, acknowledgement of receipt or report that someone else agreed
 does not confirm a decision. Filing a record is a progress report.
 Preserve firm objections and endorsements even without consensus. Quote the stance
 and disputed terms together. Preserve who supports or opposes what in content.
 Never turn a member's position into a team resolution.
+A personal setting on a local tool is private even when it is a lasting default.
+Skip it unless members explicitly adopt it for shared work. Apply approval only
+to its stated object. A reviewed production limit in the same report does not
+authorize a personal default. Keep an expressly adopted team tool default.
 
 Group by message_id. Split only independent matters. Keep all terms of the same
 operation together: permissions, limits, conditions, exclusions and the outcome.
@@ -57,6 +65,14 @@ and cases left unchanged in the same rule, even across sentences.
 - For quote, copy one continuous span verbatim in the member's original language, including
   the decision and its conditions. For attachments include the supplied source_path.
 
+When one member reports one change across meeting minutes, collect the rule,
+its approval, stated rationale and explicit revocations in the same decision.
+Cite the relevant messages. Do not split out a signature or approval that merely
+records the same commitment. Preserve any independent obligations or exceptions.
+Example: a limit is set, later approved because of delays and then signed.
+If the signature adds nothing, quote the approval and cite the limit in context.
+Preserve the explicit reason for the change in content even for the first version.
+If a later message changes when it takes effect, retain the earlier approval in context.
 Keep independently stated decisions from different messages separate, including
 a default and a later exception. When one conclusion depends on earlier member
 messages, use the final member message_id and quote. In that rule add
@@ -108,6 +124,16 @@ Check each clause independently in message order:
   one for reads and one for writes. Omit only the ambiguous change.
 - With just one applicable setting, cite it in context and keep the change
   with its original unit. Never use a later message to resolve an earlier one.
+Example of a single change across meeting minutes. Here m1 sets the limit,
+m2 states the approval rationale and m3 adds an effective date:
+{"drafts":[{"kind":"decision","message_id":"m3","rules":[{
+"subject":"Export limit","content":"The 10-row limit takes effect today because of queue delays.",
+"quote":"This limit takes effect today.","context":[
+{"message_id":"m1","quote":"Limit exports to 10 rows."},
+{"message_id":"m2","quote":"Approved because of queue delays."}]}]}]}
+Before returning, check every reported revision against its own evidence.
+Keep the reason given for adopting it, even if the signature only says it is effective.
+Leave out any unstated rationale. Keep independent conditions and exact quotes.
 Write each rule in the language of its source message. Do not translate it.
 [user]
 {inputs}
@@ -318,8 +344,39 @@ Only archive an objection if the member explicitly settles that dispute.
 Changing a rule from 3 to 7, even officially or with immediate effect, does
 not settle a separate objection proposing 5. Select replace, omit that
 objection and keep it on the old rule. Use resolve only for a ruling on the dispute.
-Preserve all unrelated conditions and objections.
+Apply the ruling only to the scope explicitly settled. Preserve all other conditions
+and unresolved objections.
 Write reasons and updated content in the corresponding decision's language.
+"""
+
+_LATE_VERSION = """
+A newly received statement may predate a stored decision. For the same scope, check
+the later rule and its evidence for replacement, even when it is already stored.
+For example, if the active rule explicitly retired both earlier limits, archive each
+incoming former limit directly to that active ID with write_type overwrite. Preserve
+its own evidence and any stated rationale. Do not treat it as dissent or discard it.
+Never attribute an earlier signature to the later version. Ignore redundant approval
+fragments only if they add no independent obligation or confirmation.
+In selection match the replaced rule to the later active parent.
+Time and shared authorship alone cannot establish replacement. Preserve distinct
+scopes, independent constraints and unresolved objections.
+Late arrival example: existing d0 on day 3 sets 20 seconds, retiring 10 and 15.
+The same member's earlier minutes arrive now. On day 2 d1 set 15 seconds,
+d2 approved this because of queue delays and d3 recorded the signature.
+Actions for these earlier minutes:
+{"actions":[
+  {"id":"d1","action":"archived","target_id":"d0","write_type":"overwrite",
+   "reason":"Approved due to queue delays. Superseded by the 20-second rule."},
+  {"id":"d2","action":"reject","target_id":null,"reason":"Rationale already included in d1."},
+  {"id":"d3","action":"reject","target_id":null,"reason":"Signature for d1 only."}]{empty_partials}}
+"""
+
+_LATE_SELECTION = """
+When d0 explicitly replaced an older incoming d1, match d1 to d0 using replace
+and the actual clause ID in history_clauses. Example with two redundant fragments
+and an independent constraint, if d0.c1 establishes the replacement:
+"selection":{"d1":"matched","d1:d0":"replace:d0.c1","d2":"none","d3":"none","d4":"none"}.
+For independent constraints with no matching parent, omit the pair key entirely.
 """
 
 _SCREENED = """
@@ -383,7 +440,9 @@ is insufficient, return only {"needs_evidence":true}.
 """
 
 
-def status_prompt(*, screened: bool, partial: bool, inline: bool = False) -> str:
+def status_prompt(
+    *, screened: bool, partial: bool, inline: bool = False, late: bool = False
+) -> str:
     """Use the same action format for every Decision configuration."""
     prompt = STATUS
     if partial:
@@ -399,5 +458,10 @@ def status_prompt(*, screened: bool, partial: bool, inline: bool = False) -> str
     additions = _SCREENED.replace("{match_sources}", sources) if screened else ""
     if partial:
         additions += _PARTIAL
-    prompt = prompt.replace("[user]", additions + _CONFLICT_CHECK + "[user]")
+    additions += _CONFLICT_CHECK
+    if late:
+        additions += _LATE_VERSION
+        if inline:
+            additions += _LATE_SELECTION
+    prompt = prompt.replace("[user]", additions + "[user]")
     return prompt.replace("{empty_partials}", ',"partial_replacements":[]' if partial else "")

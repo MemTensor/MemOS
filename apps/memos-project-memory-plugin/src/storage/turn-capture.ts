@@ -3,6 +3,7 @@ import type { AgentEvent, TraceInput, Message } from '../adapters/types.ts';
 import { isoTime, object } from '../adapters/_shared/transcript.ts';
 import { stripImages } from '../adapters/_shared/image-content.ts';
 import { filterBindRecords } from '../adapters/_shared/bind-records.ts';
+import { workBuddySource } from '../adapters/workbuddy/normalize.ts';
 import { orderCursorTraces } from '../adapters/cursor-cli/source.ts';
 import type { Store, Session } from './store.ts';
 
@@ -30,7 +31,8 @@ function apply(store: Store, session: Session, part: Fragment, key?: string) {
 
 export function captureTurn(store: Store, event: AgentEvent, live: boolean) {
     const {agentType,nativeSessionId,cwd} = event;
-    const key = event.nativeTurnId ?? event.turnKey;
+    const key = agentType==='workbuddy' ? event.nativeTurnId : event.nativeTurnId ?? event.turnKey;
+    if (agentType==='workbuddy' && event.event==='turn-start' && !key) return;
     if (event.event==='turn-start' && !key?.trim()) throw new Error('A reliable user-turn boundary is required');
     const find = (id: string) => store.row('SELECT id FROM sessions WHERE agentType=? AND nativeSessionId=?',agentType,id);
     const known = find(nativeSessionId);
@@ -39,7 +41,11 @@ export function captureTurn(store: Store, event: AgentEvent, live: boolean) {
     if (!scope) return;
     const raw = object(event.raw);
     const receivedAt = isoTime(raw.createdAt) ?? new Date().toISOString();
-    const records = store.admittedTraces(agentType,scope.id,event.records ?? []).map(record=>({
+    // Only accept timed WorkBuddy records with a verifiable native source.
+    const inputs = agentType==='workbuddy' ? event.records?.filter(r=>r.nativeTurnId && r.message?.chat_time
+        && r.sourceId===workBuddySource({...object(r.raw),sessionId:nativeSessionId,
+            callId:r.message.tool_call_id ?? object(r.message.tool_calls?.[0]).id})) : event.records;
+    const records = store.admittedTraces(agentType,scope.id,inputs ?? []).map(record=>({
         ...record,receivedAt:isoTime(object(record.raw).createdAt) ?? record.receivedAt ?? (live || raw.createdAt ? receivedAt : null)
     }));
     const terminal = event.event==='turn-end' || event.event==='session-end';
@@ -54,6 +60,20 @@ export function captureTurn(store: Store, event: AgentEvent, live: boolean) {
             const turn = store.startTurn(session.id,key!,live);
             store.db.prepare(`INSERT INTO local_turn_state(conversationId,promptAt) VALUES(?,?)
                 ON CONFLICT(conversationId) DO UPDATE SET promptAt=min(coalesce(promptAt,excluded.promptAt),excluded.promptAt)`).run(turn.id,receivedAt);
+        }
+        if (agentType==='workbuddy') {
+            if (raw.workBuddyConflict) store.diagnostic('WorkBuddy: inconsistent or missing native identity in '+nativeSessionId);
+            if (event.event==='turn-start') store.db.prepare(`UPDATE local_turn_state SET captureStatus='incomplete'
+                WHERE captureStatus IS NULL AND conversationId=(SELECT id FROM turns WHERE sessionId=? AND nativeKey=turn_key(?))`).run(session.id,key!);
+            if (records.length) store.capture(session.id,records);
+            // Stop can register a gap. Only terminal evidence from the native request closes it.
+            const completed = new Set(records.filter(r=>object(r.raw).workBuddyEnd).map(r=>r.nativeTurnId!));
+            if (terminal && key) {
+                store.startTurn(session.id,key,false);
+                completed.add(key);
+            }
+            for (const id of completed) store.finalizeTurn(session.id,id,receivedAt);
+        } else if (event.event==='turn-start') {
             apply(store,session,part,key);
             for (const row of store.rows('SELECT * FROM pending_fragments WHERE sessionId=? AND receivedAt>=? ORDER BY receivedAt,rowid',session.id,receivedAt)) {
                 const match = owner(store,session.id,scope.enabledAt,String(row.receivedAt));
@@ -86,7 +106,7 @@ export function captureTurn(store: Store, event: AgentEvent, live: boolean) {
 }
 
 export function isAnswer(message: Message) {
-    if (message.role!=='assistant' || message.tool_calls?.length || message.phase==='commentary'
+    if (message.role!=='assistant' || message.tool_calls?.length || message.phase==='commentary' || message.phase==='analysis'
         || ['analysis','agent_event','agent_message','commentary'].includes(String(message.channel))) return false;
     return typeof message.content==='string' ? !!message.content.trim() : !!message.content?.some(item=>
         typeof item==='string' ? !!item.trim() : ['text','output_text'].includes(String(object(item).type)) && !!String(object(item).text ?? '').trim());
@@ -102,7 +122,17 @@ export function captureGap(messages: Message[], child = false) {
 export function restoreNativeTurn(store: Store, host: Pick<AgentEvent,'agentType'|'nativeSessionId'|'cwd'>,
     turn: {key:string;records:TraceInput[];completedAt:string;missingCompletionTime?:boolean;outcome?:Fragment['outcome']}, start:string) {
     const {agentType,nativeSessionId,cwd} = host;
-    if (turn.outcome || turn.missingCompletionTime || turn.completedAt < start || !turn.key) return;
+    if (turn.missingCompletionTime || turn.completedAt < start || !turn.key) return;
+    if (agentType==='workbuddy') {
+        const known = store.row('SELECT cwd FROM sessions WHERE agentType=? AND nativeSessionId=?',agentType,nativeSessionId);
+        if (known && known.cwd!==cwd || turn.records.some(r=>r.nativeTurnId!==turn.key || !r.message?.chat_time || r.message.chat_time<start
+            || store.isExpiredRecord(agentType,nativeSessionId,r))) return;
+        const session = store.registerSession({agentType,nativeSessionId,cwd});
+        store.capture(session.id,turn.records.map(r=>({...r,receivedAt:null})));
+        store.finalizeTurn(session.id,turn.key,turn.completedAt,turn.outcome);
+        return;
+    }
+    if (turn.outcome) return;
     const records = filterBindRecords(turn.records).flatMap(record=>stripImages(record) ?? []);
     if (!records.length || records.some(r=>!r.message?.chat_time || r.message.chat_time < start
         || store.isExpiredRecord(agentType,nativeSessionId,r)) || captureGap(records.map(r=>r.message!))) return;

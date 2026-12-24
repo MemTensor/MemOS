@@ -1,5 +1,6 @@
 import type { Message, TraceInput } from '../types.ts';
 import { asMessage, isoTime, messagePart, sourceRow, object, textField } from '../_shared/transcript.ts';
+import { isReasoningPart } from '../_shared/reasoning.ts';
 import { normalizeTaskTrace } from '../_shared/task-trace.ts';
 import { hasTaskContent } from '../_shared/message-content.ts';
 
@@ -36,9 +37,7 @@ function appendMessage(records: TraceInput[], receipt: TurnIdentity, raw: Record
         typeof id === 'string' ? `hook:${receipt.nativeSessionId}:tool-result:${id}` : `${record.sourceId}:${part}`);
     }
   } else if (message.role === 'assistant') {
-    const { tool_calls: calls, thinking, reasoning, reasoning_content, ...body } = message;
-    const prefix: Message = { ...body, content: '', thinking, reasoning, reasoning_content };
-    if (hasTaskContent(prefix)) append(prefix, -1);
+    const { tool_calls: calls, ...body } = message;
     const content = Array.isArray(message.content) ? message.content : [message.content];
     for (const [part, block] of content.entries()) {
       const id = ['tool_use', 'tool-call', 'function_call'].includes(String(object(block).type)) ? object(block).id : undefined;
@@ -65,7 +64,13 @@ export function parseTurn(
     const nativeKey = textField(raw, 'generation_id', 'turn_id', 'prompt_id');
     if (nativeKey && nativeKey !== receipt.nativeTurnId) return conflict('Cursor 原生轮次标识与通知不一致');
     if (raw.type === 'turn_ended') { terminal = raw; break; }
-    const message = normalizeTaskTrace('cursor-cli', { sourceId: String(at), raw, message: asMessage(raw) })?.message;
+    const native = asMessage(raw);
+    // Part positions are part of Cursor's source and message IDs. Empty slots
+    // are skipped by appendMessage without renumbering the following calls.
+    if (native?.role === 'assistant' && Array.isArray(native.content))
+      native.content = native.content.map(part => isReasoningPart(part) ? '' : part);
+    const normalized = normalizeTaskTrace('cursor-cli', { sourceId: String(at), raw, message: native });
+    const message = normalized?.message;
     if (!message) continue;
     if (message.role === 'user' && !(Array.isArray(message.content) && message.content.every(block => object(block).type === 'tool_result'))) {
       if (user || expected && prompt(message) !== prompt(expected) || !expected && !isChild) return conflict('Cursor 原生用户轮次无法唯一关联');
@@ -87,7 +92,7 @@ export function parseTurn(
       const response = cursorText(message.content);
       if (response) prose.push(response);
     }
-    appendMessage(records, receipt, raw, message, at);
+    appendMessage(records, receipt, object(normalized.raw), message, at);
   }
   if (!user || !terminal) return waiting('Cursor 等待本轮 turn_ended 完整落盘');
   return { kind: 'parsed', readOffset, terminal, records, prose, user };

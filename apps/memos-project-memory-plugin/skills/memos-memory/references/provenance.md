@@ -9,9 +9,9 @@ memos messages --conversation-id '<source conversation ID from results>'
 
 `show` accepts Topic or Memory IDs where supported; `messages` takes the source conversation ID. That historical ID is a business locator, not the current host identity. The plugin supplies current execution context independently.
 
-`get_source_messages` and `memos messages` send the specified `conversation_id` to the cloud, which controls read access. No `space_id` is required or added. A different local project, missing bindings, or absent Space fields in the cloud response do not block source reads. MCP returns messages under `data.messages`; the CLI preserves the cloud response, including `message_detail_list`.
+`memos messages` sends the specified `conversation_id` to the cloud, which controls read access. No `space_id` is required or added. A different local project, missing bindings, or absent Space fields in the cloud response do not block source reads. The CLI preserves the cloud response, including `message_detail_list`.
 
-Nested history results appear as `content.type = memos_history_result`. To read one original cloud row, repeat the query with the same conversation ID and limit, adding `--result-ref '<content.result_ref>'` in the CLI or `result_ref` in MCP. Expansion requires a fresh authorized cloud response containing that row. If the row is unavailable, report that limitation. A reference to one fragment cannot recover omitted fragments.
+Nested history results appear as `content.type = memos_history_result`. To read one original cloud row, repeat the query with the same conversation ID and limit, adding `--result-ref '<content.result_ref>'`. Expansion requires a fresh authorized cloud response containing that row. If the row is unavailable, report that limitation. A reference to one fragment cannot recover omitted fragments.
 
 ## Source paths
 
@@ -30,7 +30,7 @@ Not every entry has a complete source chain. Preserve missing-reference limits; 
 3. Follow source conversations for exact wording, roles, surrounding conditions, confirmations, and objections.
 4. Distinguish quotations, summaries, and inferences. If only a summary was read, attribute it as a memory summary.
 
-MCP source retrieval and `memos messages` both default to 20 messages and accept at most 50. Use MCP `limit` or CLI `--limit` to request the same window. A window is not the entire conversation, and unsupported pagination must not be assumed.
+`memos messages` defaults to 20 messages and accepts at most 50. Use `--limit` to request the same window. A window is not the entire conversation, and unsupported pagination must not be assumed.
 
 | Source evidence | Supports | Does not establish |
 |---|---|---|
