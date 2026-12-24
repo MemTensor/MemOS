@@ -616,13 +616,13 @@ class BaseProjectDB(ABC):
         The job keeps its stage (work is redone from what it persisted), and its lease is
         cleared at once. The claimed job's `drafts` and `organize_result` are written back, so
         a stage resumes from the progress it made before the retry. With `count_attempt` the
-        retry counts as a failed attempt, and the third one marks the job failed.
+        retry counts as a failed attempt. The group's time budget limits recoverable retries.
 
         Args:
             job: The claimed job.
             delay: Time before the job may be claimed again (add_jobs.next_retry_time).
             error: Error details to store, or None for a deferral that is not a failure.
-            count_attempt: Whether this retry counts toward the three attempts.
+            count_attempt: Whether this retry increments the attempt counter.
             entry_run: Stage cost and diagnostics to record with the transition.
         """
 

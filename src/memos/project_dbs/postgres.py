@@ -19,7 +19,7 @@ from typing import Any, Literal
 from memos.configs.project_db import PostgresProjectDBConfig
 from memos.dependency import require_python_package
 from memos.log import get_logger
-from memos.project_dbs import sql
+from memos.project_dbs import add_deadline, sql
 from memos.project_dbs.base import BaseProjectDB
 from memos.project_dbs.exceptions import (
     AmbiguousConversationError,
@@ -39,6 +39,7 @@ from memos.project_dbs.item import (
     Episode,
     EpisodeHit,
     EvidenceMessage,
+    JsonPart,
     Message,
     MessageHit,
     MessageRowHit,
@@ -1095,15 +1096,38 @@ class PostgresProjectDB(BaseProjectDB):
             if not row:
                 return None
             job = self._job(row)
-            if (
-                stage in (AddStage.EXTRACT, AddStage.ORGANIZE_ENTRIES)
-                and job.organize_result
-                and getattr(job.organize_result, f"s{int(stage)}_expirations", 0)
-                >= MAX_JOB_ATTEMPTS
-            ):
-                # Same row lock and transaction as the claim. No new worker is dispatched.
+            # The claim holds the row until commit. Stamp a new budget only on group
+            # changes and never base it on the wall clock of an individual Worker.
+            data = job.organize_result.model_extra if job.organize_result else {}
+            previous = data.get("retry_clock", {})
+            event = job.stage_events[-1]
+            claimed = datetime.fromisoformat(event.at)
+            clock = add_deadline.claim_clock(previous, stage, event.detail["timing"], claimed)
+            if not add_deadline.remaining(clock, claimed.timestamp()):
                 cur.execute(sql.expire_job(self.schema, stage), (job.episode_id, token))
+                logger.error(
+                    "Project Add event=stage_timeout episode_id=%s stage=%s attempts=%d",
+                    job.episode_id,
+                    label,
+                    job.attempt,
+                )
                 return None
+            if clock != previous or job.lease_until.timestamp() > clock["until"]:
+                cur.execute(
+                    sql.set_claim_clock(self.schema),
+                    (json_value({"retry_clock": clock}), clock["until"], job.episode_id, token),
+                )
+                job.lease_until = cur.fetchone()[0]
+                job.organize_result = JsonPart.model_validate({**data, "retry_clock": clock})
+            expirations = data.get(f"s{int(stage)}_expirations", 0)
+            if job.attempt == MAX_JOB_ATTEMPTS + 1 or expirations == MAX_JOB_ATTEMPTS:
+                logger.warning(
+                    "Project Add event=retry_threshold episode_id=%s stage=%s retries=%d expirations=%d",
+                    job.episode_id,
+                    label,
+                    job.attempt,
+                    expirations,
+                )
             return job
 
     def _update_held_job(self, cur: Any, job: AddJob, statement: str, params: tuple) -> None:
@@ -1185,13 +1209,6 @@ class PostgresProjectDB(BaseProjectDB):
         entry_run: dict | None = None,
     ) -> None:
         """Release the claimed job for `delay`; see BaseProjectDB.retry_job."""
-        budget = MAX_JOB_ATTEMPTS
-        if job.stage == AddStage.ORGANIZE_ENTRIES and entry_run and "s4_attempt_limit" in entry_run:
-            entry_run = dict(entry_run)
-            budget = entry_run.pop("s4_attempt_limit")
-        elif job.stage == AddStage.ORGANIZE_ENTRIES and job.organize_result:
-            retry = job.organize_result.model_dump(mode="json").get("retry") or {}
-            budget = max(1, budget - int(retry.get("round") or 0))
         with self._tx() as cur:
             self._update_held_job(
                 cur,
@@ -1199,10 +1216,6 @@ class PostgresProjectDB(BaseProjectDB):
                 sql.retry_job(self.schema),
                 (
                     count_attempt,
-                    count_attempt,
-                    budget,
-                    count_attempt,
-                    budget,
                     json_value(error) if error is not None else None,
                     json_value([draft.model_dump(mode="json") for draft in job.drafts]),
                     json_value(job.organize_result.model_dump(mode="json"))
@@ -1216,7 +1229,7 @@ class PostgresProjectDB(BaseProjectDB):
     def _record_release(
         self, cur: Any, job: AddJob, error: dict | None, run: dict | None, *, count_attempt: bool
     ) -> None:
-        """Use the guarded UPDATE result, including S4's remaining retry budget."""
+        """Use the guarded UPDATE result and the actual retry time after deadline clipping."""
         stage, retry_at = cur.fetchone()
         final = stage == AddStage.FAILED
         label = job.stage.name.lower()
