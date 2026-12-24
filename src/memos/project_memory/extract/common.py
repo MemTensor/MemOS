@@ -35,7 +35,7 @@ from memos.project_memory.decision_evidence import (
 )
 from memos.project_memory.types import EXTRACT_CARD_FIELDS, as_list, stable_uuid, time_key
 
-from . import soft
+from . import soft, timeline_values
 from .excerpts import at_boundaries, member_block
 
 
@@ -534,9 +534,10 @@ def _has_context_identifier(
     ref: dict,
     previous: dict[str, dict],
     visible: dict[str, str],
+    pattern: re.Pattern[str] = _CONTEXT_ID,
 ) -> bool:
     """Match an unambiguous project label without expanding the authorizing quote."""
-    matches = list(_CONTEXT_ID.finditer(content))
+    matches = list(pattern.finditer(content))
     if len(matches) != 1 or matches[0][0] != code:
         return False
     # Accept an ID on its own at the start or in a parenthetical label.
@@ -545,7 +546,7 @@ def _has_context_identifier(
     match = matches[0]
     label = content[: match.end()].strip()
     before, after = content[: match.start()], content[match.end() :]
-    if any(
+    if pattern is _CONTEXT_ID and any(
         before.rfind(left) > before.rfind(right) and right in after
         for left, right in (("(", ")"), ("（", "）"))
     ):
@@ -565,11 +566,11 @@ def _has_context_identifier(
             end = len(source.get("content") or "")
         # Check both the model's excerpt and the original field. Clipping must
         # neither invent a token boundary nor reveal a hidden identifier.
-        shown = set(_CONTEXT_ID.findall(excerpt))
+        shown = set(pattern.findall(excerpt))
         if not shown:
             continue
         text = source.get("content") or ""
-        for occurrence in _CONTEXT_ID.finditer(text):
+        for occurrence in pattern.finditer(text):
             if occurrence.end() > end or occurrence[0] not in shown:
                 continue
             if occurrence[0] != code:
@@ -677,7 +678,10 @@ def _draft(
     joined = "\n".join(witness)
     # Full-space extraction reviews values in context. Keep the
     # independent path and identifier check, including after citation filtering.
-    missing = soft.unsupported_values(content, joined, space_decision=is_decision)
+    if kind == "timeline":
+        missing = timeline_values.unsupported_values(content, joined)
+    else:
+        missing = soft.unsupported_values(content, joined, space_decision=is_decision)
     if is_decision and len(witness) == 1 and soft.unresolved_condition(source_quote):
         return drop("unresolved_decision_condition")
     if is_decision and (value := soft.incomplete_edit(source_quote)):
@@ -696,6 +700,18 @@ def _draft(
     ):
         # An unsupported claim cannot fall back to the question that prompted it.
         return drop("not_a_decision_statement")
+    # Exempt only a verified version label. Its digits cannot support a quantity.
+    if (
+        missing
+        and kind == "timeline"
+        and visible_text
+        and (version := timeline_values.VERSION.search(content))
+        and version[0] in missing
+        and _has_context_identifier(
+            version[0], content, row, ref, previous, visible_text, timeline_values.VERSION
+        )
+    ):
+        missing.remove(version[0])
     # A summary can name the project behind "this project". Never use the
     # background as evidence for quantities, paths, or a member's approval.
     if (
