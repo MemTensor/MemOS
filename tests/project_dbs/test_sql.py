@@ -65,6 +65,14 @@ def test_topic_page_binds_space_and_applies_publication_filter_to_count_and_rows
     assert rows.count("%s") == count.count("%s") + 2  # limit and offset
 
 
+def test_preview_entries_prefilters_topic_arrays_and_keeps_only_page_memberships():
+    from memos.project_dbs import sql
+
+    statement = sql.preview_entries("sandbox")
+    assert "e.topic_ids && %s" in statement
+    assert "owned.topic_id = ANY(%s)" in statement
+
+
 def test_topic_search_binds_conversation_between_measure_and_scope():
     from memos.project_dbs import sql
 

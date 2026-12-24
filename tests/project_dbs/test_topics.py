@@ -582,6 +582,25 @@ def test_list_topics_previews_latest_chat_time_entries_per_type(db, space):
     assert empty.decisions == [] and empty.timeline == []
 
 
+def test_list_topics_previews_shared_decision_once_per_topic(pg_db):
+    space = pg_db.create_space("p", "s")
+    first = create(pg_db, space, entries=[decision("shared", 12)], updated=30)
+    second = create(pg_db, space, entries=[decision("second")], updated=20)
+    create(pg_db, space, entries=[decision("off page")], updated=10)
+    with pg_db._tx() as cur:
+        cur.execute(
+            "UPDATE project_memory.project_entries SET topic_ids = %s WHERE topic_ids = %s",
+            ([first, second], [first]),
+        )
+
+    page = pg_db.list_topics(space.id, size=2)
+    assert [t.id for t in page.items] == [first, second]
+    assert [[d.content for d in t.decisions] for t in page.items] == [
+        ["shared"],
+        ["shared", "second"],
+    ]
+
+
 def test_list_topics_filters_compare_stored_timestamps(db, space):
     a = create(db, space, name="a", updated=600)
     b = create(db, space, name="b", updated=10)
