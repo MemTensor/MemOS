@@ -168,6 +168,11 @@ say nothing about implementation. A proposal is not a decision. An explicit revo
 by a new choice does not prove deployment. Partial success does not prove completion. Correct
 overstatements in old text. Omit past development and testing once released.
 
+Before writing, discard every personal setting that the team has not adopted.
+Do not infer compatibility or propose alignment with a project rule. Keep approval
+attached to the reviewed object. Example: "I use a local limit of 7. The production
+limit of 40 was approved." Write only the production limit and its approval.
+
 Final edit: Read each clause on its own. Remove any clause that names a former method,
 a discarded option or an expired plan, including the fact of its cancellation. Lead with
 the surviving approach directly. State a blocker once. Do not mention a replaced value
@@ -182,6 +187,8 @@ Description: "<approach_prefix>The method is unspecified.\\n\\n<progress_prefix>
 
 # Put the style cue after long evidence, keeping the entire user message a JSON object.
 _BRIEF_REMINDER = (
+    "First remove private settings and local experiments from every field. "
+    "For a shared limit, state the approved value in the approach and its status in progress. "
     "Write an executive brief, about 100 Chinese characters or 40 English words TOTAL. "
     "Use plain sentences of about 15-35 Chinese characters. No semicolons. Avoid a second comma. "
     "Approach: name the current method, honoring the latest applicable decision. "
