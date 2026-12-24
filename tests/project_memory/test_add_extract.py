@@ -102,21 +102,13 @@ def test_reviewed_out_experience_does_not_survive_the_s2_checkpoint(add_store, p
         "message_id": "a",
         "quote": text,
         "content": text,
-        "admission_basis": "type:feedback｜feedback_id:q｜action_id:a｜success_id:a｜reason:export",
-        "card": {
-            "task": "report",
-            "problem": "location",
-            "apply_steps": "Look in export.",
-            "validation": text,
-            "signal": "test",
-            "status": "verified",
-        },
+        "card": {"task": "report", "problem": "location", "apply_steps": "Look in export."},
     }
 
     def write(scope, _prompt, inputs):
         if scope == "episode.review.experience":
             result = review_reply(inputs)
-            result["reviews"][0]["has_reuse_value"] = "no"
+            result["reviews"][0]["has_reuse_value"] = False
             return result
         return extract_reply(scope, {"episode_summary": text, "drafts": [candidate]})
 

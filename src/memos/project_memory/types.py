@@ -17,7 +17,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, computed_field
 
 from memos.project_dbs.evidence import source_records, source_user_ids
-from memos.project_dbs.item import AddStage, experience_text
+from memos.project_dbs.item import AddStage
 
 
 # ── memory_type ────────────────────────────────────────────────────────────
@@ -555,7 +555,7 @@ class ExperienceCard:
 
     @property
     def memory_text(self) -> str:
-        return experience_text(vars(self))
+        return "｜".join(x for x in (self.task, self.problem, self.apply_steps) if x)
 
     @property
     def index_text(self) -> str:

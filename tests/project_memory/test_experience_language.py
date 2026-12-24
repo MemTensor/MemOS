@@ -89,12 +89,6 @@ def test_one_language_before_windows_and_retries():
     detect.assert_called_once()
 
 
-def test_summary_carries_tool_result_ids_for_failures():
-    carry = summary.prompt({}).split("## carry", 1)[1]
-    assert "role=tool" in carry and "original tool message id (message_id)" in carry
-    assert "Do not substitute a tool_call_id" in carry
-
-
 def test_experience_template_contract():
     for lang in ("en", "zh"):
         prompt = experience.prompt({"experience_limit": "123"}, lang)
@@ -104,27 +98,8 @@ def test_experience_template_contract():
         start = system.index('{"drafts": [{')
         example, _ = json.JSONDecoder().raw_decode(system[start:])
         draft = example["drafts"][0]
-        assert next(iter(draft)) == "admission_basis"
-        parts = draft["admission_basis"].split("｜")
-        assert (
-            parts[0] == "type:trial"
-            and parts[1].startswith("subproblem:")
-            and parts[1].split(":", 1)[1]
-        )
-        assert parts[2:5] == ["failure_count:3", "failure_ids:m3,m7,m11", "success_id:m15"]
-        assert len(parts) == 6 and parts[5].startswith("reason:")
-        assert "type:feedback｜feedback_id:" in system
-        negative = system.index("反例｜" if lang == "zh" else "Negative example")
-        assert '{"drafts":[]}' in system[negative:start]
-        assert ("导出报告失败" if lang == "zh" else "report export failed") in system[
-            negative:start
-        ]
-        assert "m15" in system[negative:start] and "tool" in system[negative:start]
-        assert ("不能把 m15" if lang == "zh" else "do not count m15") in system[negative:start]
-        assert draft["card"]["validation"] and draft["card"]["validation"] != draft["quote"]
+        assert draft["card"]["validation"] in draft["quote"]
         assert draft["card"]["signal"] == "test" and draft["card"]["status"] == "verified"
-        assert ("出现次数" if lang == "zh" else "occurrences") in draft["card"]["apply_steps"]
-        assert ("第③项" if lang == "zh" else "criterion 3") not in system
         assert "…[省略]…" in system
         assert ("in English" if lang == "en" else "用中文") in system
 
@@ -178,54 +153,33 @@ def test_no_language_detection_for_other_memory_types():
 
 
 @pytest.mark.parametrize("lang", ["zh", "en"])
-def test_experience_prompts_focus_on_execution_and_feedback(lang):
+def test_project_facts_and_member_corrections_are_experience_only(lang):
     prompt = experience.prompt({"experience_limit": "123"}, lang)
     merge = prompts.EXP_MERGE if lang == "zh" else prompts.EXP_MERGE_EN
-    assert ("① Agent 自主探索与试错" if lang == "zh" else "1. Independent exploration") in prompt
-    assert ("② 人类反馈" if lang == "zh" else "2. Human feedback") in prompt
-    for text in (prompt, merge):
-        for term in (
-            "项目知识",
-            "项目事实",
-            "项目约束",
-            "project knowledge",
-            "project fact",
-            "project constraint",
-        ):
-            assert term not in text.lower()
+    assert ("项目知识" if lang == "zh" else "project knowledge") in prompt
+    assert ("人类反馈" if lang == "zh" else "human feedback") in prompt
     assert "new_card.quote" in merge
-    assert ("操作细节" if lang == "zh" else "operational detail") in merge
+    assert ("依赖关系" if lang == "zh" else "dependencies") in merge
 
 
 @pytest.mark.parametrize("quote", ["检查路由表。", "不存在的方案。"])
 def test_adoption_uses_the_original_proposal_across_windows(quote):
     messages = [
         row("m1", "user", "请定位接口。", turn_id="a"),
-        row("f1", "tool", "未找到入口文件。", turn_id="a"),
-        row("f2", "tool", "未找到对应模块。", turn_id="a"),
-        row("f3", "tool", "未找到路由配置。", turn_id="a"),
-        row("m2", "tool", "x" * 120, turn_id="a"),
+        row("m2", "tool", "x" * 280, turn_id="a"),
         row("m3", "assistant", "第一种，检查路由表。第二种，查看配置文件。", turn_id="a"),
         row("m4", "user", "按第一个办。", turn_id="b"),
-        row("m5", "assistant", "路由表检查通过。" + "y" * 240, turn_id="b"),
+        row("m5", "assistant", "收到。" + "y" * 240, turn_id="b"),
     ]
-    carry = "定位入口失败 3 次：f1 文件、f2 模块、f3 路由配置。第一种 assistant id=m3 检查路由表。第二种 assistant id=m3 查看配置文件。"
+    carry = "第一种 assistant id=m3 检查路由表。第二种 assistant id=m3 查看配置文件。"
     draft = {
-        "admission_basis": "type:trial｜subproblem:找不到路由入口｜failure_count:3｜failure_ids:f1,f2,f3｜success_id:m5｜reason:路由表检查通过",
         "kind": "experience",
         "origin": "adopted",
         "message_id": "m4",
         "quote": "按第一个办。",
         "context": [{"message_id": "m3", "quote": quote}],
         "content": "检查路由表。",
-        "card": {
-            "task": "定位接口",
-            "problem": "查找入口",
-            "apply_steps": "1. 检查路由表。",
-            "validation": "路由表检查通过。",
-            "status": "verified",
-            "signal": "review",
-        },
+        "card": {"task": "定位接口", "problem": "查找入口", "apply_steps": "1. 检查路由表。"},
     }
     hub = Writer(
         {"episode_summary": "定位接口。", "carry": carry, "drafts": []},
@@ -251,10 +205,10 @@ def test_adoption_uses_the_original_proposal_across_windows(quote):
 @pytest.mark.parametrize(
     ("lang", "extract_rules", "merge_rules"),
     [
-        ("zh", ("多种做法分别说明选择条件", "无关测试"), ("已有的验收标准", "回退方法")),
+        ("zh", ("识别对象和选择做法", "执行计划"), ("已有的验收标准", "回退方法")),
         (
             "en",
-            ("when to choose each", "unrelated tests"),
+            ("identifying the object", "execution plan"),
             ("existing acceptance criteria", "fallback procedures"),
         ),
     ],
@@ -269,134 +223,86 @@ def test_experience_rules_cover_branch_specific_evidence_and_merges(
 
 
 @pytest.mark.parametrize(
-    ("lang", "rules", "checks", "discard"),
+    ("lang", "comparison", "cost", "quality", "threshold"),
+    [
+        ("zh", "拥有这条记忆与没有这条记忆", "【显著】减少", "【显著】提高", "至少一项有明确依据"),
+        (
+            "en",
+            "with and without this memory",
+            "SIGNIFICANTLY reduce",
+            "SIGNIFICANTLY improve",
+            "at least one",
+        ),
+    ],
+)
+def test_experience_requires_a_material_benefit_before_extraction(
+    lang, comparison, cost, quality, threshold
+):
+    system, _ = split_prompt(experience.prompt({"experience_limit": "400"}, lang))
+    instructions, empty_result, _ = system.partition('{"drafts":[]}')
+    assert empty_result
+    for rule in (comparison, cost, quality, threshold):
+        assert rule in instructions
+
+
+@pytest.mark.parametrize(
+    ("lang", "example", "checks", "discard"),
     [
         (
             "zh",
-            (
-                "失败原因、报错或方案不同",
-                "至少有 3 次实际执行失败",
-                "重跑、复现只计首次",
-                "逐次可核实的失败",
-                "不得填 null",
-                "仅描述待解决的故障",
-                "按执行顺序列出该子问题",
-                "再次执行或验证仍失败",
-                "不能仅凭报错关键词或退出码",
-                "仅累计前窗失败时",
-                "不受失败次数限制",
-                "仅明确采纳而无纠正",
-                "固定为 verified",
-                "可用同一段结果原话",
-                "整体任务完成或其他子问题成功",
-                "不能用任务名称",
-            ),
+            "例如，预估复用这条经验能省去超过 8 次 Agent 与工具的交互，或节省超过 2,000 Token，或避免",
             "## 输出前核验",
-            "无法证明满足任一路径",
+            "说不清哪条信息能省去哪段工作或避免哪个具体错误，就删除该独立草稿",
         ),
         (
             "en",
-            (
-                "different causes, errors or approaches",
-                "at least 3 failed executions",
-                "unchanged approach and conditions",
-                "individually supported failures",
-                "never set it to null",
-                "Merely describing a fault",
-                "in execution order",
-                "execution or verification still fails",
-                "error keywords or exit codes alone",
-                "only to count failures",
-                "no minimum failure count",
-                "adoption without correction",
-                "always verified",
-                "may use the same result",
-                "overall task",
-                "task name",
-            ),
+            "For example, reusing an experience might save more than 8 interactions between the Agent and tools, save more than 2,000 tokens, or prevent",
             "## Checks before output",
-            "neither path is supported",
+            "what work it would save or what specific error it would prevent",
         ),
     ],
     ids=["zh", "en"],
 )
-def test_experience_requires_and_rechecks_admission(lang, rules, checks, discard):
+def test_experience_prompt_gives_alternative_examples_and_rechecks_benefit(
+    lang, example, checks, discard
+):
     system, _ = split_prompt(experience.prompt({"experience_limit": "400"}, lang))
-    instructions, _, review = system.partition(checks)
-    for rule in (*rules, "window.carry", "role=tool", "tool_call_id"):
-        assert rule in instructions
-    assert all(field in review for field in ("failure_count", "failure_ids", "reason"))
-    assert "2,000" not in system
-    assert discard in review and '{"drafts":[]}' in instructions
-
-
-def test_feedback_and_execution_can_support_a_later_verification():
-    correction, action, result = (
-        "要按编号逐一核对。",
-        "已改为按编号核对。",
-        "按编号核对的回归测试通过。",
-    )
-    messages = [
-        row("u", "user", correction, turn_id="a"),
-        row("a", "assistant", action + "x" * 280, turn_id="a"),
-        row("u2", "user", "继续验证。", turn_id="b"),
-        row("v", "tool", result + "y" * 240, turn_id="b"),
-    ]
-    carry = f"u {correction} a {action}"
-    draft = {
-        "admission_basis": "type:feedback｜feedback_id:u｜action_id:a｜success_id:v｜reason:按编号核对通过回归测试",
-        "kind": "experience",
-        "message_id": "v",
-        "quote": result,
-        "content": "按编号逐一核对",
-        "context": [{"message_id": "u", "quote": correction}, {"message_id": "a", "quote": action}],
-        "card": {
-            "task": "核对导入",
-            "problem": "总数相同仍可漏导",
-            "apply_steps": "1. 按编号逐一核对。",
-            "status": "verified",
-            "signal": "test",
-            "validation": result,
-        },
-    }
-    hub = Writer(
-        {"episode_summary": "核对导入", "drafts": [], "carry": carry},
-        {"episode_summary": "核对通过", "drafts": [draft], "carry": ""},
-    )
-    out = extract_episode(hub, {"id": "ep"}, messages, input_budget=300, entry_types={"experience"})
-    assert out["windows_done"] == 2 and out["carry"] == ""
-    assert hub.inputs(experience.SCOPE)[1]["window"]["carry"] == carry
-    (saved,) = out["drafts"]
-    assert [ref["message_id"] for ref in saved["context_refs"]] == ["u", "a"]
-    assert saved["quote"] == saved["card"]["validation"] == result
-    assert '"carry": ""' in summary.prompt({})
-    assert "cumulative count" in summary.prompt({})
+    assert example in system.partition('{"drafts":[]}')[0]
+    assert discard in system.partition(checks)[2]
 
 
 @pytest.mark.parametrize(
-    ("lang", "decision", "timeline", "exclusion"),
+    ("lang", "decision", "timeline", "boundary", "feedback", "exclusion", "checks", "discard"),
     [
         (
             "zh",
             "包括适用范围、例外以及后续变更、撤销或恢复",
             "成员或 Agent 明确报告、可以核对的项目进展",
-            "决策、规范、约定及其变更和任务进展、执行结果本身不得抽为经验",
+            "先判断信息属于哪类记忆，再判断其复用价值",
+            "② 人类反馈",
+            "团队决策（decision）或任务进展（timeline）的，一律不得抽取为经验",
+            "## 输出前核验",
+            "复述团队决策（decision）或任务进展（timeline），就删除该草稿",
         ),
         (
             "en",
             "scope, exceptions and subsequent changes, withdrawals or reinstatements",
             "verifiable project progress explicitly reported by a member or the Agent",
-            "Do not extract decisions, standards, conventions or their changes, progress or execution results themselves",
+            "Identify the memory type before assessing reuse value",
+            "2. Human feedback",
+            "never extract a team decision (decision) or task progress (timeline) as an experience",
+            "## Checks before output",
+            "Discard it if it merely restates a team decision (decision) or task progress (timeline)",
         ),
     ],
+    ids=["zh", "en"],
 )
 def test_experience_prompt_distinguishes_team_rules_and_progress(
-    lang, decision, timeline, exclusion
+    lang, decision, timeline, boundary, feedback, exclusion, checks, discard
 ):
     system, _ = split_prompt(experience.prompt({"experience_limit": "400"}, lang))
-    assert decision in system and timeline in system
-    assert (
-        system.index("- experience")
-        < system.index(exclusion)
-        < system.index("admission_basis（" if lang == "zh" else "- admission_basis (")
-    )
+    assert decision in system
+    assert timeline in system
+    assert system.index("- experience") < system.index(boundary) < system.index(feedback)
+    assert system.index(feedback) < system.index(exclusion) < system.index(checks)
+    assert discard in system.split(checks)[1]

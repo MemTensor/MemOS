@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 from memos.project_memory.add_evidence import collect_anchors
 from memos.project_memory.add_extraction import extract_episode, extraction_prompt
-from tests.project_memory.helpers import plan_new_entries
+from tests.project_memory.helpers import plan_new_entries, review_reply
 
 
 def _row(mid, role, content="", calls=None):
@@ -47,8 +47,6 @@ class Writer:
     def write(self, scope, prompt, inputs):
         self.inputs.append(inputs)
         if scope == "episode.review.experience":
-            from tests.project_memory.helpers import review_reply
-
             return review_reply(inputs)
         return self.output
 
@@ -105,12 +103,9 @@ def test_citations_map_to_observation_ids_and_unknown_ones_are_noted():
 
 def test_an_experience_cites_too_and_no_citations_is_an_empty_list():
     experience = {"kind": "experience", "content": "Pool 8 after timeouts.",
-                  "admission_basis": "type:feedback｜feedback_id:ask｜action_id:edit｜success_id:run｜reason:Pool tests passed",
                   "message_id": "edit", "quote": "Set POOL = 8.", "citations": ["a2"],
-                  "card": {"task": "pool", "problem": "timeouts", "apply_steps": "Set POOL = 8.",
-                           "validation": "Pool tests passed.", "signal": "test", "status": "verified"}}  # fmt: skip
-    messages = [*MESSAGES, _row("run", "tool", "Pool tests passed.")]
-    result = extract_episode(Writer([experience, _decision()]), {"id": "ep"}, messages)
+                  "card": {"apply_steps": "Set POOL = 8."}}  # fmt: skip
+    result = extract_episode(Writer([experience, _decision()]), {"id": "ep"}, MESSAGES)
     by_kind = {draft["kind"]: draft for draft in result["drafts"]}
     db = next(a for a in collect_anchors(MESSAGES) if a["path"] == "src/db.py")
     assert by_kind["experience"]["citations"] == [db["observation_id"]]

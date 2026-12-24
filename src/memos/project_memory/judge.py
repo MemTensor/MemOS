@@ -36,14 +36,7 @@ ROUTE_JEV, ROUTE_LLM = "jev", "llm"
 # Settings this module replaces; a deployment still carrying them is told once at startup.
 LEGACY_ENV = ("MEMOS_PROJECT_MEMORY_JUDGE_BACKEND",)
 
-EXPERIENCE_REVIEWS = {
-    "episode.quote.semantic.experience": "gate.experience",
-    "episode.content.witnessed.experience": "gate.experience",
-    "episode.experience.validation": "gate.experience",
-    "exp.gate": "merge.experience",
-}
 SCOPE_GROUP: dict[str, str] = {
-    **EXPERIENCE_REVIEWS,
     "episode.switch": "segment",
     "episode.boundary": "segment",
     "episode.chatter": "chatter",
@@ -512,11 +505,8 @@ class ModelHub:
     def has_topic_jev(self) -> bool:
         return self._backend_for("topic") is not None
 
-    def _fallback(
-        self, scope: str, state: dict[str, Any], asked: dict[str, Any]
-    ) -> dict[str, Answer]:
-        if scope in EXPERIENCE_REVIEWS:
-            return self._require(self.llm_backend).answer(scope, state, asked)
+    @staticmethod
+    def _fallback(scope: str, asked: dict[str, Any]) -> dict[str, Answer]:
         if scope not in PREFILTERS:
             raise ModelError(f"{scope} requires the business prompt without Jev")
         return {key: Answer(key, UNSURE, "jev_unavailable") for key in asked}
@@ -536,7 +526,7 @@ class ModelHub:
             raise ModelError(f"Unregistered Jev scope: {scope}")
         backend = self._backend_for(group)
         if backend is None or self._breakers.open(group):
-            return self._fallback(scope, state, asked)
+            return self._fallback(scope, asked)
         started = time.monotonic()
         try:
             answers = backend.answer(scope, state, asked)
@@ -547,11 +537,7 @@ class ModelHub:
                     not isinstance(a, Answer)
                     or not isinstance(a.value, str)
                     or a.value
-                    not in (
-                        (YES, NO, UNSURE)
-                        if asked[k].get("type") == "noul" or scope in PREFILTERS
-                        else asked[k]["criteria"]
-                    )
+                    not in ((YES, NO, UNSURE) if scope in PREFILTERS else asked[k]["criteria"])
                     for k, a in answers.items()
                 )
             ):
@@ -565,14 +551,12 @@ class ModelHub:
                 getattr(backend, "model", "") or "",
                 int((time.monotonic() - started) * 1000),
             )
-            if scope in EXPERIENCE_REVIEWS:
-                return self._fallback(scope, state, asked)
             if scope not in PREFILTERS:
                 raise
             logger.warning(
                 "[ProjectMemory] %s 的 Jev 预筛失败，按不确定处理 %s", scope, type(exc).__name__
             )
-            return self._fallback(scope, state, asked)
+            return self._fallback(scope, asked)
         self._breakers.record(group, True)
         logger.info(
             "[ProjectMemory] jev group=%s scope=%s model=%s ok=true ms=%d",
