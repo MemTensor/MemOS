@@ -516,6 +516,10 @@ def _note(notes: list[dict] | None, raw: dict, reason: str, **extra: Any) -> Non
 # of a longer code cannot independently establish the subject of a draft.
 _CONTEXT_ID = re.compile(r"(?<![A-Za-z0-9_./-])[A-Z][A-Z_]+[0-9]+(?![A-Za-z0-9_/-]|\.[A-Za-z0-9])")
 
+_CONTEXT_VERSION = re.compile(
+    r"(?<![A-Za-z0-9_./-])[vV][0-9]+(?:[.][0-9]+)+(?![A-Za-z0-9_/-]|[.][A-Za-z0-9])"
+)
+
 
 def _earlier_member(source: dict, row: dict) -> bool:
     seq, current = source.get("message_seq"), row.get("message_seq")
@@ -535,9 +539,10 @@ def _has_context_identifier(
     ref: dict,
     previous: dict[str, dict],
     visible: dict[str, str],
+    pattern: re.Pattern[str] = _CONTEXT_ID,
 ) -> bool:
     """Match an unambiguous project label without expanding the authorizing quote."""
-    matches = list(_CONTEXT_ID.finditer(content))
+    matches = list(pattern.finditer(content))
     if len(matches) != 1 or matches[0][0] != code:
         return False
     # Accept an ID on its own at the start or in a parenthetical label.
@@ -546,7 +551,7 @@ def _has_context_identifier(
     match = matches[0]
     label = content[: match.end()].strip()
     before, after = content[: match.start()], content[match.end() :]
-    if any(
+    if pattern is _CONTEXT_ID and any(
         before.rfind(left) > before.rfind(right) and right in after
         for left, right in (("(", ")"), ("（", "）"))
     ):
@@ -566,11 +571,11 @@ def _has_context_identifier(
             end = len(source.get("content") or "")
         # Check both the model's excerpt and the original field. Clipping must
         # neither invent a token boundary nor reveal a hidden identifier.
-        shown = set(_CONTEXT_ID.findall(excerpt))
+        shown = set(pattern.findall(excerpt))
         if not shown:
             continue
         text = source.get("content") or ""
-        for occurrence in _CONTEXT_ID.finditer(text):
+        for occurrence in pattern.finditer(text):
             if occurrence.end() > end or occurrence[0] not in shown:
                 continue
             if occurrence[0] != code:
@@ -709,6 +714,16 @@ def _draft(
         and _has_context_identifier(missing[0], content, row, ref, previous, visible_text)
     ):
         missing = []
+    if missing and visible_text and kind == "timeline":
+        # A leading project version like V2.0 contributes a numeric fragment ("0").
+        # Check the whole version against its visible label, then verify every other
+        # number again. A second "0" in the result still requires its own evidence.
+        version = _CONTEXT_VERSION.search(content)
+        if version and _has_context_identifier(
+            version[0], content, row, ref, previous, visible_text, _CONTEXT_VERSION
+        ):
+            remainder = content[: version.start()] + " " + content[version.end() :]
+            missing = soft.unsupported_values(remainder, joined, space_decision=False)
     if (
         missing
         and kind == "experience"

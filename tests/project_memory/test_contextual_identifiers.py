@@ -247,3 +247,34 @@ def test_rollout_history_checks_the_project_label_separately_from_the_percentage
     assert [n["reason"] for n in result["draft_notes"]] == (
         [] if retained else ["timeline_unwitnessed_value"]
     )
+
+
+@pytest.mark.parametrize("separate", [False, True])
+def test_rollout_version_in_a_visible_project_name_preserves_a_short_pause_quote(separate):
+    intro = "云桥服务 V2.0 发布记录。"
+    quote = "当前已放量至 12%，因告警暂停"
+    messages = [row("result", "user", intro + quote)]
+    if separate:
+        messages = [row("intro", "user", intro, turn_id="intro"), row("result", "user", quote)]
+    content = "云桥服务 V2.0 因告警暂停放量，当前进度 12%。"
+    (draft,) = extract(messages, quote, content)["drafts"]
+    assert draft["content"] == content
+    assert draft["quote"] == quote
+    (ref,) = draft["source_refs"]
+    assert messages[-1]["content"][ref["start"] : ref["end"]] == quote
+
+
+@pytest.mark.parametrize(
+    ("intro", "content"),
+    [
+        ("云桥服务 V2.0", "云桥服务 V3.0 在 12% 暂停。"),
+        ("云桥服务 V2.0", "云桥服务 V2.0 在 15% 暂停。"),
+        ("云桥服务 V2.0", "云桥服务 V2.0 在 12% 暂停，失败 0 次。"),
+        ("云桥服务 V2.0", "迁移到 V2.0，已暂停。"),
+        ("云桥服务 V2.0 和 V3.1", "云桥服务 V2.0 在 12% 暂停。"),
+        ("云桥服务 V2.0.1", "云桥服务 V2.0 在 12% 暂停。"),
+    ],
+)
+def test_version_label_never_supplies_an_outcome_or_ambiguous_scope(intro, content):
+    quote = "当前已放量至 12%，因告警暂停"
+    assert not extract([row("result", "user", intro + "。" + quote)], quote, content)["drafts"]
