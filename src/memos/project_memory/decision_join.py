@@ -1,4 +1,4 @@
-"""Attach affirmative member evidence to a single active Decision."""
+"""Resolve Decision replays and attach affirmative evidence to an active Decision."""
 
 from __future__ import annotations
 
@@ -44,6 +44,37 @@ def validate_joins(
             raise ModelError(
                 "dec.status join requires an earlier or concurrent final active decision"
             )
+
+
+def _statement_key(row: dict) -> tuple | None:
+    extra = row.get("extra") or {}
+    sources = extra.get("sources")
+    if not sources:
+        return None
+    source = sources[0]
+    if not all(
+        source.get(field) for field in ("conversation_id", "message_id", "user_ids", "quote")
+    ):
+        return None
+    # A single quote may establish several rules, even with identical wording for
+    # different subjects. Delivery-specific Episode IDs and sequence numbers vary.
+    return (_source_key(source), source.get("quote"), extra.get("subject"), row["content"])
+
+
+def objection_replays(rows: dict, prior: list[dict]) -> dict[str, str]:
+    """Reuse a persisted objection before asking the model to judge a new delivery."""
+    existing = {}
+    for row in prior:
+        if row["status"] == EntryStatus.CONFLICT and (identity := _statement_key(row)):
+            existing.setdefault(identity, row["id"])
+    if not existing:
+        return {}
+    stored = {row["id"] for row in prior}
+    return {
+        key: target
+        for key, row in rows.items()
+        if key not in stored and (target := existing.get(_statement_key(row)))
+    }
 
 
 def joined_replays(cur: Any, space: str, rows: dict) -> dict[str, str]:
