@@ -28,7 +28,7 @@ from memos.project_memory.add_identity import MessageIndex
 from memos.project_memory.add_limits import LIMITS, cut_at_sentence
 from memos.project_memory.config import enabled_entry_types
 from memos.project_memory.entry_checkpoint import digest
-from memos.project_memory.judge import ModelError, ModelHub
+from memos.project_memory.judge import ModelError, ModelHub, log_model_issue
 from memos.project_memory.types import time_key
 
 from . import (
@@ -145,14 +145,30 @@ def _summary(
     fewer attempts to this call.
     """
     attempts = _EXTRACTION_ATTEMPTS if error is None else _EXTRACTION_ATTEMPTS - 1
-    for _ in range(attempts):
+    for attempt in range(_EXTRACTION_ATTEMPTS - attempts, _EXTRACTION_ATTEMPTS):
+        if error:
+            log_model_issue(
+                summary.SCOPE,
+                "validation",
+                action="retry",
+                field="episode_summary",
+                attempt=attempt,
+            )
         candidate, new_carry, failure = _summary_once(hub, model_inputs, corpus, carry, error)
         if failure is None:
             return candidate, new_carry, None, True
         if failure["reason"] == "summary_empty" and not expect_content:
             return "", carry, None, True
         error = failure
-    if error is not None and error["reason"] == "summary_invalid_schema":
+    invalid = error is not None and error["reason"] == "summary_invalid_schema"
+    log_model_issue(
+        summary.SCOPE,
+        "validation",
+        action="propagate" if invalid else "skip",
+        field="episode_summary",
+        attempt=_EXTRACTION_ATTEMPTS,
+    )
+    if invalid:
         raise ModelError("Episode summary requires episode_summary")
     return "", carry, error, True
 
@@ -206,6 +222,13 @@ def _kind(
         output = hub.write(spec.SCOPE, prompt, inputs)
         raw = output.get("drafts")
         if not isinstance(raw, list):
+            log_model_issue(
+                spec.SCOPE,
+                "validation",
+                action="propagate" if attempt + 1 == _EXTRACTION_ATTEMPTS else "retry",
+                field="drafts",
+                attempt=attempt + 1,
+            )
             if attempt + 1 == _EXTRACTION_ATTEMPTS:
                 raise ModelError(f"Episode {kind} extraction requires drafts")
             schema_error = True
@@ -226,6 +249,15 @@ def _kind(
             if isinstance(item, dict) and item.get("kind") in _KINDS and item["kind"] != kind
         )
         dropped = len(raw) - foreign - len(drafts)
+        if dropped > 0:
+            log_model_issue(
+                spec.SCOPE,
+                "validation",
+                action="skip" if drafts or attempt + 1 == _EXTRACTION_ATTEMPTS else "retry",
+                field="drafts",
+                attempt=attempt + 1,
+                count=dropped,
+            )
         if drafts or (not failed and not raw):
             break
         failed = True

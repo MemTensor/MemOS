@@ -49,7 +49,7 @@ from .entry_groups import refresh_candidates
 from .entry_hot import acquire, carry_deferred, queues
 from .entry_publish import prepare_entries
 from .formation_run import TIMEOUT, FormationPlanning, FormationRun, formation_session
-from .judge import ModelError
+from .judge import ModelError, log_model_issue, model_failure_category
 
 
 if TYPE_CHECKING:
@@ -65,15 +65,20 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 
-def _formation_result(results: list[dict]) -> dict[str, Any]:
+def _formation_result(results: list[dict], *, isolated: bool = False) -> dict[str, Any]:
     """Keep the last batch's status and all committed receipts, even on partial failure."""
     if len(results) == 1:
         return results[0]
     completed = [r for r in results if r["ran"]]
     if not completed:
         return results[-1]
-    # A retrying member does not invalidate committed siblings.
-    last = completed[-1]
+    # A retrying isolated member cannot hide successful siblings. A flush
+    # over successive pages must still expose a failure on its final page.
+    last = (
+        completed[-1]
+        if isolated
+        else next((r for r in reversed(results) if not r.get("exhausted")), completed[-1])
+    )
     return {
         **last,
         "formation_version": completed[-1]["formation_version"],
@@ -358,7 +363,7 @@ class EpisodeAddRuntime:
                     return _formation_result(results)
                 resumed.update(u["episode_id"] for u in plan["staged_updates"])
             if not force and any(r["ran"] for r in results):
-                return _formation_result(results)
+                return _formation_result(results, isolated=True)
 
             space = self.store.read_space(space_id)
             if space:
@@ -439,8 +444,9 @@ class EpisodeAddRuntime:
                 results.append(result)
                 if result["ran"]:
                     space = {**space, "formation_version": result["formation_version"]}
-            return _formation_result(results)
+            return _formation_result(results, isolated=True)
 
+        @model_log_context(episode_id=intake.owner, attempt=str(intake.failures))
         def prepare():
             candidates, titles = self.store.read_candidate_snapshot(
                 staged, recall_formation_candidates
@@ -470,7 +476,11 @@ class EpisodeAddRuntime:
                 raise
             terminal = True
             return {**outcome, "reason": "FORMATION_REJECTED", "exhausted": True}
-        except (ModelError, TimeoutError):
+        except (ModelError, TimeoutError) as exc:
+            with model_log_context(episode_id=intake.owner, attempt=str(intake.failures)):
+                log_model_issue(
+                    "formation.plan", model_failure_category(exc), action="defer", error=exc
+                )
             self._back_off(space_id)
             logger.warning("Formation planning failed attempt=%d", intake.failures + 1)
             return {**outcome, "reason": "FORMATION_MODEL_UNAVAILABLE"}
@@ -501,7 +511,7 @@ class EpisodeAddRuntime:
             plan, reason = run.claim(force)
             if run.split:
                 return _formation_result(
-                    [self._complete_formation(p, force=force) for p in run.split]
+                    [self._complete_formation(p, force=force) for p in run.split], isolated=True
                 )
             if reason:
                 return {**outcome, "reason": reason, "exhausted": bool(run.state.get("terminal"))}
@@ -519,7 +529,10 @@ class EpisodeAddRuntime:
                 ):
                     run.release("VERSION_CONFLICT", deferred=True)
                     return {**outcome, "reason": "FORMATION_RUNNING"}
-                with checkpoints(run.state["records"], run.persist):
+                with (
+                    model_log_context(episode_id=run.owner, attempt=str(run.state["failures"])),
+                    checkpoints(run.state["records"], run.persist),
+                ):
                     changeset = guarded(
                         lambda: prepare_entries(
                             replace(
@@ -557,7 +570,11 @@ class EpisodeAddRuntime:
             except (EpisodeFenceError, DraftWitnessError):
                 reason = "FORMATION_REJECTED"
                 terminal = True
-            except (ModelError, TimeoutError):
+            except (ModelError, TimeoutError) as exc:
+                with model_log_context(episode_id=run.owner, attempt=str(run.state["failures"])):
+                    log_model_issue(
+                        "formation.prepare", model_failure_category(exc), action="defer", error=exc
+                    )
                 reason = "MODEL_CALL_FAILED"
             except (ConnectionError, ProjectDBError):
                 reason = "STORE_UNAVAILABLE"
