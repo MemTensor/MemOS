@@ -217,7 +217,7 @@ def test_status_example_is_valid_and_carries_only_the_missing_condition():
 def test_action_examples_share_one_contract(partial, screened):
     prompt = decision_prompts.status_prompt(partial=partial, screened=screened)
     examples = _status_examples(prompt)
-    assert len(examples) == (5 if partial else 4)
+    assert len(examples) == (6 if partial else 5)
     mixed = next(item for item in examples if item["actions"][0]["action"] == "reject")
     assert [row["action"] for row in mixed["actions"]] == ["reject", "reject", "active"]
     assert all(row["target_id"] is None and row["reason"] for row in mixed["actions"])
@@ -284,3 +284,40 @@ def test_group_context_cannot_override_or_spread_to_multiple_rules():
     assert decision.expand_rules([{**group, "rules": [first]}])[0]["context"] == []
     rules = decision.expand_rules([{**group, "rules": [first, {"quote": "second"}]}])
     assert "context" not in rules[1]
+
+
+@pytest.mark.parametrize("partial", [True, False])
+def test_explicit_settlement_keeping_original_limit_supersedes_both_positions(partial):
+    from tests.project_memory.test_decision_status import event
+
+    old = [
+        {**event("d0", 1), "content": "Limit 5", "quote": "Limit 5"},
+        {
+            **event("d1", 2, 2),
+            "parent_decision_id": "d0",
+            "content": "Limit 8",
+            "quote": "I want 8",
+            "user_ids": ["Bob"],
+        },
+    ]
+    new = [
+        {
+            **event("d2", 3),
+            "quote": "The team finally agreed on 5 and retired 8.",
+            "content": "Limit 5",
+            "user_ids": ["Carol"],
+        }
+    ]
+    hub = Mock()
+    prompt = decision_prompts.status_prompt(partial=partial, screened=False)
+    hub.write.return_value = next(
+        example
+        for example in _status_examples(prompt)
+        if example["actions"][0].get("write_type") == "overwrite"
+    )
+    changes = decision_status.judge_batch(hub, old, new, retained={} if partial else None)
+    assert [(changes[key]["status"], changes[key]["target_id"]) for key in ("d0", "d1", "d2")] == [
+        (1, "d2"),
+        (1, "d2"),
+        (0, None),
+    ]
