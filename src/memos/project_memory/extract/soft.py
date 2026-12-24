@@ -62,6 +62,44 @@ def _literal(token: str) -> str:
     return token.replace(" ", "")
 
 
+# A pure lookup supplies no authority even if the model paraphrases the
+# question as a statement or quotes only the value, omitting punctuation.
+_APPROVER = re.compile(
+    r"谁(?:来|最终|负责)?(?:确认|批准|拍板|决定|定)|(?:确认人|批准人|决策人)(?:是)?谁"
+    r"|^who\s+(?:confirmed|approved|decided|signed off)\b",
+    re.I,
+)
+_LOOKUP = re.compile(r"多少|几秒|多长|[吗么]\s*$|^(?:what|how|is|was)\b", re.I)
+_ATTRIBUTION = re.compile(
+    r"确认的|批准的|拍板的|决定的|(?:由|是)[^，。！？,!?]{1,24}(?:确认|批准|拍板|决定)"
+    r"|\b(?:confirmed|approved|decided|signed off)\b",
+    re.I,
+)
+
+
+def approver_lookup(text: str) -> bool:
+    """Require a question about authorship and no independent statement."""
+    if not re.search(r"[?？]\s*$", text):
+        return False
+    clauses = re.split(r"[。.!！?？,，;；\n]+", text.strip())
+    parts = [c.strip() for c in clauses if c.strip()]
+    return any(_APPROVER.search(c) for c in parts) and all(
+        _APPROVER.search(c) or _LOOKUP.search(c) for c in parts
+    )
+
+
+def repeats_approval(text: str, start: int, end: int) -> bool:
+    """Check the quoted answer, including attribution just after a clipped value."""
+    quote = text[start:end]
+    if _ATTRIBUTION.search(quote):
+        return True
+    if not _LITERAL.search(quote):
+        return False
+    before = re.split(r"[。.!！?？;；\n]", text[max(0, start - 80) : start])[-1]
+    after = re.split(r"[。.!！?？;；\n]", text[end : end + 80], maxsplit=1)[0]
+    return bool(_ATTRIBUTION.search(before + quote + after))
+
+
 def unresolved_condition(quote: str) -> bool:
     """An absent prerequisite cannot be inferred from a reference to a prior agreement."""
     # A longer quote may itself spell out the prerequisite in another clause.
