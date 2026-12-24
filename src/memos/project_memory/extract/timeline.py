@@ -36,10 +36,9 @@ then identify the deliverable or task and the state it reached. Require evidence
   review, finalization or publication. Skip isolated wording and layout edits.
 - For code and configuration, record independently verifiable changes. PR submission,
   merge and release are distinct. Never infer one from another.
-  A named deliverable explicitly reported written but not yet run is an implementation
-  milestone. Record what was built and preserve the pending execution in both quote and
-  content. Never infer testing, successful execution or deployment. A plan to write a
-  script or a report of non-execution alone does not establish implementation.
+  Finishing a project deliverable, such as a retry script, can be a milestone before
+  its first run. Preserve "not yet run" in the quote and content when stated. A plan,
+  an incidental scratch script or a pending run alone does not establish delivery.
 - When work is paused, resumed, withdrawn or blocked, retain the affected scope.
   Never expand a partial pause to the whole task.
 - Record verification separately only when it changes delivery or acceptance status.
