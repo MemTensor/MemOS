@@ -2,6 +2,7 @@
 
 import pytest
 
+from memos.project_memory.extract.repair import repair_draft
 from tests.project_memory.test_contextual_identifiers import extract, row
 
 
@@ -126,3 +127,30 @@ def test_additional_literal_boundaries(source, correct, incorrect, accepted):
     quote = f"Recorded {source}."
     claim = correct if accepted else incorrect
     assert bool(_event(quote, f"Recorded {claim}.")["drafts"]) is accepted
+
+
+@pytest.mark.parametrize(
+    ("source", "replacement", "accepted"),
+    [
+        ("１２．５０％", "12.5%", True),
+        ("百分之十二", "twelve percent", True),
+        ("12％", "12", False),
+        ("−12%", "12%", False),
+        ("12%", "13%", False),
+        ("12%", "12%，失败 0 次", False),
+    ],
+)
+def test_repair_verifies_the_same_quantities_against_the_unchanged_quote(
+    source, replacement, accepted
+):
+    quote = f"灰度在{source}暂停。"
+    original = {"kind": "timeline", "content": quote, "quote": quote, "draft_id": "d"}
+    revised = f"已暂停灰度，进度为 {replacement}。"
+
+    class Repair:
+        def write(self, scope, prompt, inputs):
+            return {"draft": {"content": revised, "verified_change": True}}
+
+    result = repair_draft(Repair(), original, "retry")
+    assert result["quote"] == quote
+    assert result["content"] == (revised if accepted else quote)
