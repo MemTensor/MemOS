@@ -88,3 +88,38 @@ def test_same_member_versions_read_back_in_chat_order(setup, monkeypatch):
     for row in (first, second):
         assert row["status"] == ARCHIVED
         assert row["parent_decision_id"] == latest["id"]
+
+
+@pytest.mark.parametrize("late", [False, True])
+def test_correcting_an_inverted_overwrite_also_corrects_its_explanation(late):
+    earlier = dict(event("first", 1), content="Set 10 seconds.")
+    later = dict(event("second", 2), content="Replace 10 with 20 seconds due to queue delays.")
+    hub = Mock()
+    actions = [
+        {
+            "id": "second",
+            "action": "archived",
+            "target_id": "first",
+            "reason": "The 10 second rule replaces 20.",
+        },
+    ]
+    if late:
+        actions.append(
+            {
+                "id": "first",
+                "action": "active",
+                "target_id": None,
+                "reason": "10 replaces 20.",
+                "write_type": "overwrite",
+            }
+        )
+    else:
+        actions[0]["write_type"] = "overwrite"
+    hub.write.return_value = {"actions": actions}
+    old, new = (later, earlier) if late else (earlier, later)
+    changes = judge_batch(hub, [old], [new])
+    assert changes["first"]["status"] == ARCHIVED
+    assert changes["first"]["target_id"] == "second"
+    assert changes["first"]["reason"] == later["content"]
+    if not late:
+        assert changes["second"]["reason"] == later["content"]

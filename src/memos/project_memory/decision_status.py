@@ -403,12 +403,18 @@ def _validate_writes(changes: dict, known: dict, pending: set) -> None:
         if parent in pending or parent not in known or known[parent].get("status") != ACTIVE:
             continue
         newer = time_key(known[key]["chat_time"]) >= time_key(known[parent]["chat_time"])
-        if item["status"] == ACTIVE and not newer:
-            del changes[parent]
-            item.update(status=ARCHIVED, target_id=parent)
-        elif item["status"] == ARCHIVED and newer:
+        if (item["status"] == ACTIVE) == newer:
+            continue
+        # The model explained the opposite transition. Use the winning rule
+        # itself as the evidence for supersession in the history projection.
+        winner = known[key if newer else parent]["content"]
+        item["reason"] = winner if len(winner) <= 500 else winner[:499] + "…"
+        if newer:
             changes[parent] = {"status": ARCHIVED, "reason": item["reason"], "target_id": key}
             item.update(status=ACTIVE, target_id=None)
+        else:
+            del changes[parent]
+            item.update(status=ARCHIVED, target_id=parent)
 
 
 def _validated_status(result, old, new, known, pending, pairs, retained, matches=None) -> dict:
