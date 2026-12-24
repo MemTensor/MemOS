@@ -57,13 +57,14 @@ and cases left unchanged in the same rule, even across sentences.
 - For quote, copy one continuous span verbatim in the member's original language, including
   the decision and its conditions. For attachments include the supplied source_path.
 
-For one member reporting one revision in meeting minutes, keep the rule, its
-approval rationale and signature together as ONE decision. If the approval states
-the reason and a later message merely records the signature, use the approval as
-the final commitment. Quote the approval, cite the earlier rule in context and
-write "rule + value + because + original reason" in content. Preserve explicit
-revocations. Never put message IDs in the prose. Do not split approval or signature
-into a second decision unless it has an independent practical effect.
+When one member reports one change across meeting minutes, collect the rule,
+its approval, stated rationale and explicit revocations in the same decision.
+Cite the relevant messages. Do not split out a signature or approval that merely
+records the same commitment. Preserve any independent obligations or exceptions.
+Example: a limit is set, later approved because of delays and then signed.
+If the signature adds nothing, quote the approval and cite the limit in context.
+Preserve the explicit reason for the change in content even for the first version.
+If a later message changes when it takes effect, retain the earlier approval in context.
 Keep independently stated decisions from different messages separate, including
 a default and a later exception. When one conclusion depends on earlier member
 messages, use the final member message_id and quote. In that rule add
@@ -115,8 +116,8 @@ Check each clause independently in message order:
   one for reads and one for writes. Omit only the ambiguous change.
 - With just one applicable setting, cite it in context and keep the change
   with its original unit. Never use a later message to resolve an earlier one.
-For minutes, preserve the reason even for the first version. If m1 sets a limit,
-m2 records approval and m3 merely records a signature, use this pattern:
+Example of a single decision supported by multiple messages. Here m1 sets the limit,
+m2 approves it for a stated reason and m3 only repeats the approval:
 {"drafts":[{"kind":"decision","message_id":"m2","rules":[{
 "subject":"Export limit","content":"Limit exports to 10 rows because of queue delays.",
 "quote":"Approved because of queue delays.","context":[{"message_id":"m1",
@@ -307,22 +308,16 @@ Write reasons and updated content in the corresponding decision's language.
 """
 
 _LATE_VERSION = """
-new_decisions contains newly received statements. Use chat_time to identify the later rule.
-For each earlier statement check the LATER rule's evidence for explicit replacement,
-including when the later rule is already stored. A superseded commitment is history.
-Use archived with write_type overwrite targeting the existing active ID. Never reject
-a genuine prior version for being obsolete, treat it as dissent or join it to a
-different value. In selection match that parent even though it remains unchanged.
-Keep one entry per distinct version. For the same member's minutes of one change,
-archive the actual rule and include its stated rationale in reason. Reject redundant
-approval or signing fragments that add no independent obligation. Never credit them
-to a later version. A name mentioned in minutes does not establish another speaker.
-The archived rule's reason MUST start with the original approval rationale copied
-from the earlier minutes when present. A bare "superseded by the active version"
-loses the change history. Never copy the later rationale to the earlier rule.
-Write reason in the language of the archived rule.
-Keep independent constraints separate. Time or shared authorship alone cannot
-prove replacement. Preserve genuine unresolved disagreements and separate scopes.
+A newly received statement may predate a stored decision. For the same scope, check
+the later rule and its evidence for replacement, even when it is already stored.
+For example, if the active rule explicitly retired both earlier limits, archive each
+incoming former limit directly to that active ID with write_type overwrite. Preserve
+its own evidence and any stated rationale. Do not treat it as dissent or discard it.
+Never attribute an earlier signature to the later version. Ignore redundant approval
+fragments only if they add no independent obligation or confirmation.
+In selection match the replaced rule to the later active parent.
+Time and shared authorship alone cannot establish replacement. Preserve distinct
+scopes, independent constraints and unresolved objections.
 Late arrival example: existing d0 on day 3 sets 20 seconds, retiring 10 and 15.
 The same member's earlier minutes arrive now. On day 2 d1 set 15 seconds,
 d2 approved this because of queue delays and d3 recorded the signature.

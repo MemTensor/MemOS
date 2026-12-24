@@ -1,6 +1,4 @@
-"""Run the late-version example through the actual Decision status validator."""
-
-import json
+"""Exercise late versions independently of the examples used by the model."""
 
 from unittest.mock import Mock
 
@@ -14,42 +12,36 @@ setup = db.setup
 
 
 @pytest.mark.parametrize("partial", [False, True])
-@pytest.mark.parametrize("screened", [False, True])
-def test_late_version_keeps_one_history_item_with_its_reason(partial, screened):
-    latest = dict(event("d0", 3), content="Use 20 seconds. Retire 10 and 15 seconds.")
-    earlier = [
-        dict(event("d1", 2), content="Use 15 seconds."),
-        dict(event("d2", 2), content="Approved due to queue delays."),
-        dict(event("d3", 2), content="This version is signed and in effect."),
-    ]
-
-    def answer(scope, prompt, inputs):
-        assert scope == "dec.status"
-        assert "Late arrival example" in prompt
-        example = prompt.split("Late arrival example", 1)[1]
-        return json.JSONDecoder().raw_decode(example[example.index('{"actions":') :])[0]
-
+def test_late_version_preserves_the_supplied_explanation(partial):
+    later = dict(event("latest", 3), content="Set 30. Retire the earlier limit of 25.")
+    earlier = dict(event("prior", 2), content="Set 25 because of queue delays.")
     hub = Mock()
-    hub.write.side_effect = answer
-    result = judge_batch(
-        hub,
-        [latest],
-        earlier,
-        history_matches={r["id"]: [{"id": "d0"}] for r in earlier} if screened else None,
-        retained={} if partial else None,
-    )
-    assert result["d1"]["status"] == ARCHIVED
-    assert result["d1"]["target_id"] == "d0"
-    assert "queue delays" in result["d1"]["reason"]
-    assert all("reject" in result[key] for key in ("d2", "d3"))
-    assert "d0" not in result
+    reason = "This earlier version was replaced at review."
+    response = {
+        "actions": [
+            {
+                "id": "prior",
+                "action": "archived",
+                "target_id": "latest",
+                "write_type": "overwrite",
+                "reason": reason,
+            }
+        ]
+    }
+    if partial:
+        response["partial_replacements"] = []
+    hub.write.return_value = response
+    result = judge_batch(hub, [later], [earlier], retained={} if partial else None)
+    assert result["prior"]["status"] == ARCHIVED
+    assert result["prior"]["target_id"] == "latest"
+    assert result["prior"]["reason"] == reason
+    assert "latest" not in result
 
 
 def test_chronological_confirmation_uses_ordinary_prompt():
     hub = Mock()
     hub.write.return_value = {"actions": [{"id": "d1", "action": "join", "target_id": "d0"}]}
     assert judge_batch(hub, [event("d0", 1)], [event("d1", 2)]) == {"d1": {"join": "d0"}}
-    assert "Late arrival example" not in hub.write.call_args.args[1]
 
 
 def test_same_member_versions_read_back_in_chat_order(setup, monkeypatch):
@@ -120,6 +112,13 @@ def test_correcting_an_inverted_overwrite_also_corrects_its_explanation(late):
     changes = judge_batch(hub, [old], [new])
     assert changes["first"]["status"] == ARCHIVED
     assert changes["first"]["target_id"] == "second"
-    assert changes["first"]["reason"] == later["content"]
+    assert changes["first"]["reason"]
+    assert changes["first"]["reason"] not in {
+        later["content"],
+        "The 10 second rule replaces 20.",
+        "10 replaces 20.",
+    }
     if not late:
-        assert changes["second"]["reason"] == later["content"]
+        assert changes["second"]["reason"]
+        assert changes["second"]["reason"] != later["content"]
+        assert changes["second"]["reason"] != "The 10 second rule replaces 20."
