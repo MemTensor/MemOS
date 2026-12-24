@@ -57,6 +57,13 @@ and cases left unchanged in the same rule, even across sentences.
 - For quote, copy one continuous span verbatim in the member's original language, including
   the decision and its conditions. For attachments include the supplied source_path.
 
+For one member reporting one revision in meeting minutes, keep the rule, its
+approval rationale and signature together as ONE decision. If the approval states
+the reason and a later message merely records the signature, use the approval as
+the final commitment. Quote the approval, cite the earlier rule in context and
+write "rule + value + because + original reason" in content. Preserve explicit
+revocations. Never put message IDs in the prose. Do not split approval or signature
+into a second decision unless it has an independent practical effect.
 Keep independently stated decisions from different messages separate, including
 a default and a later exception. When one conclusion depends on earlier member
 messages, use the final member message_id and quote. In that rule add
@@ -108,6 +115,13 @@ Check each clause independently in message order:
   one for reads and one for writes. Omit only the ambiguous change.
 - With just one applicable setting, cite it in context and keep the change
   with its original unit. Never use a later message to resolve an earlier one.
+For minutes, preserve the reason even for the first version. If m1 sets a limit,
+m2 records approval and m3 merely records a signature, use this pattern:
+{"drafts":[{"kind":"decision","message_id":"m2","rules":[{
+"subject":"Export limit","content":"Limit exports to 10 rows because of queue delays.",
+"quote":"Approved because of queue delays.","context":[{"message_id":"m1",
+"quote":"Limit exports to 10 rows."}]}]}]}
+Keep independent conditions. Copy each real quote from its own message.
 Write each rule in the language of its source message. Do not translate it.
 [user]
 {inputs}
@@ -292,6 +306,42 @@ difference is the value, use conflict even for a possible_update candidate.
 Write reasons and updated content in the corresponding decision's language.
 """
 
+_LATE_VERSION = """
+new_decisions contains newly received statements. Use chat_time to identify the later rule.
+For each earlier statement check the LATER rule's evidence for explicit replacement,
+including when the later rule is already stored. A superseded commitment is history.
+Use archived with write_type overwrite targeting the existing active ID. Never reject
+a genuine prior version for being obsolete, treat it as dissent or join it to a
+different value. In selection match that parent even though it remains unchanged.
+Keep one entry per distinct version. For the same member's minutes of one change,
+archive the actual rule and include its stated rationale in reason. Reject redundant
+approval or signing fragments that add no independent obligation. Never credit them
+to a later version. A name mentioned in minutes does not establish another speaker.
+The archived rule's reason MUST start with the original approval rationale copied
+from the earlier minutes when present. A bare "superseded by the active version"
+loses the change history. Never copy the later rationale to the earlier rule.
+Write reason in the language of the archived rule.
+Keep independent constraints separate. Time or shared authorship alone cannot
+prove replacement. Preserve genuine unresolved disagreements and separate scopes.
+Late arrival example: existing d0 on day 3 sets 20 seconds, retiring 10 and 15.
+The same member's earlier minutes arrive now. On day 2 d1 set 15 seconds,
+d2 approved this because of queue delays and d3 recorded the signature.
+Actions for these earlier minutes:
+{"actions":[
+  {"id":"d1","action":"archived","target_id":"d0","write_type":"overwrite",
+   "reason":"Approved due to queue delays. Superseded by the 20-second rule."},
+  {"id":"d2","action":"reject","target_id":null,"reason":"Rationale already included in d1."},
+  {"id":"d3","action":"reject","target_id":null,"reason":"Signature for d1 only."}]{empty_partials}}
+"""
+
+_LATE_SELECTION = """
+When d0 explicitly replaced an older incoming d1, match d1 to d0 using replace
+and the actual clause ID in history_clauses. Example with two redundant fragments
+and an independent constraint, if d0.c1 establishes the replacement:
+"selection":{"d1":"matched","d1:d0":"replace:d0.c1","d2":"none","d3":"none","d4":"none"}.
+For independent constraints with no matching parent, omit the pair key entirely.
+"""
+
 _SCREENED = """
 Judge all new_decisions together, including those without a historical match.
 Compare incoming decisions with each other for revisions, replacements and objections.
@@ -353,7 +403,9 @@ is insufficient, return only {"needs_evidence":true}.
 """
 
 
-def status_prompt(*, screened: bool, partial: bool, inline: bool = False) -> str:
+def status_prompt(
+    *, screened: bool, partial: bool, inline: bool = False, late: bool = False
+) -> str:
     """Use the same action format for every Decision configuration."""
     prompt = STATUS
     if partial:
@@ -369,5 +421,10 @@ def status_prompt(*, screened: bool, partial: bool, inline: bool = False) -> str
     additions = _SCREENED.replace("{match_sources}", sources) if screened else ""
     if partial:
         additions += _PARTIAL
-    prompt = prompt.replace("[user]", additions + _CONFLICT_CHECK + "[user]")
+    additions += _CONFLICT_CHECK
+    if late:
+        additions += _LATE_VERSION
+        if inline:
+            additions += _LATE_SELECTION
+    prompt = prompt.replace("[user]", additions + "[user]")
     return prompt.replace("{empty_partials}", ',"partial_replacements":[]' if partial else "")
