@@ -178,11 +178,10 @@ def review_reply(inputs):
         reviews.append(
             {
                 "draft_id": draft["draft_id"],
-                "has_reuse_value": "yes",
-                "facts_supported": "yes",
-                "independently_executable": "yes",
-                "scope_consistent": "yes",
-                **({"why_check": "yes"} if draft["card"].get("why") else {}),
+                "has_reuse_value": True,
+                "facts_supported": True,
+                "independently_executable": True,
+                "scope_consistent": True,
                 "step_checks": [
                     {"step": index, "status": "supported"}
                     for index, _ in enumerate(draft["steps"], 1)
