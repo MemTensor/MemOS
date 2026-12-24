@@ -192,7 +192,7 @@ import { captureUploads } from '../helpers/capture-uploads.ts';
 
   });
 
-  test('a WorkBuddy native final reply cannot reimport its expired Stop fallback under a second ID', async t => {
+  test('WorkBuddy reuses a native receipt after trace expiry for the same destination', async t => {
       const home = await mkdtemp(join(tmpdir(),'pm-history-workbuddy-')), directory = join(home,'.workbuddy/projects/test');
       await mkdir(directory,{recursive:true});
       const store = new Store(':memory:'), history = new HistoryService(store,{home}), deliveries = new Deliveries(store);
@@ -202,29 +202,30 @@ import { captureUploads } from '../helpers/capture-uploads.ts';
       const session = store.registerSession({agentType:'workbuddy',nativeSessionId:sessionId,cwd});
       const turn = store.startTurn(session.id,generation_id);
       store.db.prepare('INSERT INTO traces(sessionId,conversationId,sourceId,raw,message,createdAt,isLive) VALUES(?,?,?,?,?,?,1)')
-          .run(session.id,String(turn.id),'workbuddy:s:t:answer','{"hook_event_name":"Stop"}',
-              JSON.stringify({role:'assistant',content:'expired reply',chat_time:time}),time);
+          .run(session.id,String(turn.id),'workbuddy:s:message:a','{"type":"message","id":"a","status":"completed","workBuddyEnd":"final"}',
+              JSON.stringify({role:'assistant',id:'a',content:'expired reply',chat_time:time}),time);
       await writeFile(join(directory,'source.jsonl'),[
           {id:sessionId,sessionId,cwd},
-          {id:'q',type:'message',role:'user',sessionId,generation_id,timestamp:time,content:'prompt',providerData:{startsNewUserRequest:true}},
-          {id:'a',type:'message',role:'assistant',sessionId,generation_id,timestamp:time,status:'completed',content:'expired reply'},
+          {id:'q',type:'message',role:'user',sessionId,generation_id,timestamp:time,content:'prompt',providerData:{startsNewUserRequest:true,conversationRequestId:generation_id}},
+          {id:'a',type:'message',role:'assistant',sessionId,generation_id,timestamp:time,status:'completed',content:'expired reply',providerData:{conversationRequestId:generation_id}},
+          {type:'acp-terminal-state',requestId:generation_id,parentId:'a',stopReason:'end_turn',timestamp:time},
       ].map(row=>JSON.stringify(row)).join('\n'));
       t.mock.timers.enable({apis:['Date'],now:Date.parse('2025-05-01T00:00:00.000Z')});
       store.db.prepare('UPDATE turns SET completedAt=? WHERE id=?').run(time,turn.id);
       const queue = (space:string, records:HistoryRecord[]) => [...deliveries.sessionHistoryBatches(scopeId,space,sessionId,records,true)]
           .filter(id=>typeof id==='string').flatMap(id=>store.batch(id)!.messages.map(message=>message.content));
-      assert.deepEqual(queue('S',[{nativeSessionId:sessionId,sourceId:'workbuddy:s:t:answer'}]),['expired reply']);
-      deliveries.update(deliveries.nextPending()!,{status:'accepted',taskId:'hook'});
+      assert.deepEqual(queue('S',[{nativeSessionId:sessionId,sourceId:'workbuddy:s:message:a'}]),['expired reply']);
+      deliveries.update(deliveries.nextPending()!,{status:'accepted',taskId:'native'});
       const selected = await history.selectTurns(scopeId,time,time,1);
       assert.equal(selected.turns.length,1);
       assert.equal(store.expireLiveTraces(deliveries),1);
       const result = await history.materializeSelected(scopeId,selected.turns,time);
-      assert.deepEqual(result,{records:[{nativeSessionId:'s',sourceId:'workbuddy:s:t:user'}],skipped:0});
+      assert.deepEqual(result,{records:[{nativeSessionId:'s',sourceId:'workbuddy:s:message:q'}],skipped:0});
       const replay = await history.materializeSelected(scopeId,selected.turns,time,undefined,undefined,true);
       assert.deepEqual(queue('S',replay.records),['prompt']);
       store.bind(scopeId,'other','http://fixture');
       assert.deepEqual(queue('other',replay.records),['prompt','expired reply']);
-      assert.deepEqual(store.rows('SELECT sourceId FROM traces').map(row=>row.sourceId),['workbuddy:s:t:user']);
+      assert.deepEqual(store.rows('SELECT sourceId FROM traces').map(row=>row.sourceId),['workbuddy:s:message:q']);
   });
 
   test('local-only turns use stored message.chat_time and skip an entire turn with missing time', async t => {

@@ -1,6 +1,14 @@
 import type { Message, TraceInput } from '../types.ts';
 import { asMessage, isoTime, object, textField } from '../_shared/transcript.ts';
 
+export function workBuddySource(raw: Record<string,unknown>) {
+    const session = textField(raw,'sessionId');
+    const kind = raw.type === 'function_call' ? 'call' : raw.type === 'function_call_result' ? 'result' : raw.type;
+    const id = textField(raw,kind==='call'||kind==='result'?'callId':'id');
+    if (session && id && (kind==='message'||kind==='call'||kind==='result'||kind==='reasoning'))
+        return `workbuddy:${session}:${kind}:${id}`;
+}
+
 /** WorkBuddy stores execution events outside ordinary role-bearing messages. */
 export function normalizeWorkBuddyRecord(record: TraceInput): TraceInput {
     const raw = object(record.raw);
@@ -15,19 +23,19 @@ export function normalizeWorkBuddyRecord(record: TraceInput): TraceInput {
         } }] };
     } else if (!message && raw.type === 'function_call_result') {
         const id = textField(raw, 'callId');
+        // WorkBuddy 5.13.1 records a failed tool as incomplete even after returning an error.
+        const error = textField(object(object(raw.providerData).toolResult), 'error');
+        const output = typeof raw.output === 'string' ? raw.output : textField(object(raw.output), 'text');
+        const isError = raw.status === 'incomplete' ? !!(error?.trim() && output?.trim())
+            : typeof raw.isError === 'boolean' ? raw.isError : raw.status === 'failed' ? true : undefined;
         if (id) message = { role: 'tool', tool_call_id: id,
             content: typeof raw.output === 'string' ? raw.output : raw.output === undefined ? '' : JSON.stringify(raw.output),
             ...(typeof raw.name === 'string' ? { name: raw.name } : {}),
-            ...(typeof raw.isError === 'boolean' ? { isError: raw.isError } : raw.status === 'failed' ? { isError: true } : {}),
+            ...(isError === undefined ? {} : { isError }),
         };
-    } else if (!message && raw.type === 'reasoning') {
-        const visible = reasoningContent(raw.content);
-        const content = visible.length ? visible : reasoningContent(raw.rawContent);
-        if (content.length) message = { role: 'assistant', content };
     }
-    const nativeTurnId = textField(object(raw.providerData), 'conversationRequestId') ?? textField(raw, 'generation_id') ?? record.nativeTurnId;
-    let sourceId = record.sourceId;
-    const sessionId = textField(raw, 'sessionId', 'session_id');
+    const nativeTurnId = textField(object(raw.providerData), 'conversationRequestId') ?? record.nativeTurnId;
+    const sourceId = workBuddySource(raw) ?? record.sourceId;
     if (message) {
         const original = message;
         let content = message.content;
@@ -52,19 +60,8 @@ export function normalizeWorkBuddyRecord(record: TraceInput): TraceInput {
             });
         }
         message = { role: message.role, content };
-        for (const key of ['id', 'chat_time', 'role_id', 'role_name', 'tool_calls', 'tool_call_id', 'name', 'tool_input', 'isError', 'source', 'customType', 'isMeta', 'isSynthetic', 'synthetic', 'thinking', 'reasoning', 'reasoning_content']) {
+        for (const key of ['id', 'chat_time', 'role_id', 'role_name', 'tool_calls', 'tool_call_id', 'name', 'tool_input', 'isError', 'source', 'customType', 'isMeta', 'isSynthetic', 'synthetic', 'phase', 'channel']) {
             if (original[key] !== undefined) message[key] = original[key];
-        }
-        if (sessionId && nativeTurnId) {
-            const prefix = `workbuddy:${sessionId}:${nativeTurnId}`;
-            const hook = String(raw.hook_event_name ?? '').toLowerCase();
-            if (message.role === 'user' && (hook === 'userpromptsubmit' || object(raw.providerData).startsNewUserRequest === true
-                || raw.type === 'message' && raw.role === 'user' && object(raw.providerData).startsNewUserRequest !== false
-                  && textField(object(raw.providerData), 'conversationRequestId') === nativeTurnId)) sourceId = `${prefix}:user`;
-            else if (message.role === 'tool' && typeof message.tool_call_id === 'string') sourceId = `${prefix}:result:${message.tool_call_id}`;
-            else if (raw.type === 'function_call' && typeof raw.callId === 'string') sourceId = `${prefix}:call:${raw.callId}`;
-            else if (message.role === 'assistant' && ['stop', 'sessionend'].includes(hook)) sourceId = `${prefix}:answer`;
-            else if (typeof raw.id === 'string') sourceId = `${prefix}:${raw.type}:${raw.id}`;
         }
     }
     return { ...record, sourceId, message, nativeTurnId };
@@ -104,23 +101,7 @@ function userText(text: string): string {
     return rest.trimEnd().slice('<user_query>'.length, -'</user_query>'.length);
 }
 
-function reasoningContent(value: unknown): { type: string; text: string }[] {
-    if (typeof value === 'string') return value.trim() ? [{ type: 'reasoning', text: value }] : [];
-    if (!Array.isArray(value)) return [];
-    return value.flatMap(value => {
-        const block = object(value);
-        if (!['thinking', 'reasoning', 'reasoning_text', 'summary_text'].includes(String(block.type))) return [];
-        const text = block.thinking ?? block.text;
-        return typeof text === 'string' && text.trim() ? [{ type: 'reasoning', text }] : [];
-    });
-}
-
-// Call only for one submitted prompt and its following task records.
-export function workBuddyRequestIds(records: TraceInput[]): Set<string> {
-    return new Set(records.flatMap(r => r.message && r.nativeTurnId ? [r.nativeTurnId] : []));
-}
-
 /** Native WorkBuddy records carry the message timestamp outside provider bookkeeping. */
 export function historyTime(raw: Record<string, unknown>): string | undefined {
-    return isoTime(object(raw.message).chat_time) ?? isoTime(object(raw.message).timestamp) ?? isoTime(raw.timestamp);
+    return isoTime(object(raw.message).chat_time) ?? isoTime(object(raw.message).timestamp) ?? isoTime(raw.chat_time) ?? isoTime(raw.timestamp);
 }

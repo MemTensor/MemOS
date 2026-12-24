@@ -1,5 +1,5 @@
 import { shellAdapters } from '../shell-registry.ts';
-import { commandArgs } from './shell-command.ts';
+import { commandArgs, missingShellContextMessage } from './shell-command.ts';
 import { nativeMemos, routingEnvironmentKeys } from './native-memos-tool.ts';
 import { object } from './transcript.ts';
 import { serviceRequest } from './client.ts';
@@ -41,7 +41,7 @@ export async function hostShellHook(agentType: string, name: string, input: unkn
 
 export async function hostShellCommand(args: string[], env: NodeJS.ProcessEnv, request: Request = local): Promise<CliResult | undefined> {
     const fail = (): CliResult => ({ ok: false, status: 'CONTEXT_MISSING', data: null,
-        error: { message: 'This command lacks a valid matching host tool call' } });
+        error: { message: missingShellContextMessage } });
     async function redeem(agentType: string, sessionId: string, callId: string): Promise<CliResult> {
         try {
             const result = await request<{ context?: string }>('/api/shell-context', { agentType, sessionId, callId, args });

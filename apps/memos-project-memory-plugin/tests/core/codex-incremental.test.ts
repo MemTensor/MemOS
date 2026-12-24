@@ -489,3 +489,37 @@ test('an append skips serializing unchanged turns and still detects a correction
   assert.equal(plan?.changedSnapshots[0]?.turns[0]?.records[1]?.message.content, 'corrected');
   assert.ok(!stringify.mock.calls.some(call => call.arguments[0]?.nativeTurnId === 'stable'));
 });
+
+test('Codex resumes an older checkpoint without copying reasoning into new rounds or retrying an accepted answer', async t => {
+  const {service,sources,project}=await fixture(t,true);
+  const {store,deliveries}=service;
+  store.db.exec("UPDATE bindings SET boundAt='2025-01-01T00:00:00.000Z',captureStartsAt='2025-01-01T00:00:00.000Z'");
+  const path=join(sources,'rollout-filter.jsonl');
+  await writeFile(path,jsonl([meta('filtered',project),...turn('first',1)]));
+  await service.codex.flush(true);
+  deliveries.queueLive();
+  const original=deliveries.nextPending()!;
+  deliveries.update(original,{status:'accepted',attempts:1,taskId:'first'});
+  const checkpoint=JSON.parse(String(store.row('SELECT state FROM codex_sources WHERE path=?',path)!.state));
+  const old=checkpoint.parser.snapshot.turns[0];
+  const reasoning={type:'reasoning',summary:[{type:'summary_text',text:'PRIVATE_REASONING_MARKER'}]};
+  old.records.push({...old.records[1],sourceId:'legacy-reasoning',raw:row('response_item',reasoning,3),
+    message:{role:'assistant',channel:'analysis',content:[{type:'reasoning',text:'PRIVATE_REASONING_MARKER'}]}});
+  store.db.prepare("UPDATE codex_sources SET state=?,updatedAt='2026-01-02' WHERE path=?").run(JSON.stringify(checkpoint),path);
+  await appendFile(path,jsonl([
+    row('event_msg',{type:'task_started',turn_id:'next'},5),
+    row('response_item',{type:'message',role:'user',id:'q',content:'next'},6),
+    row('response_item',reasoning,7),
+    row('response_item',{type:'message',role:'assistant',phase:'commentary',id:'p',content:'working'},8),
+    row('response_item',{type:'message',role:'assistant',phase:'final_answer',id:'a',content:'done'},9),
+    row('event_msg',{type:'task_complete',turn_id:'next'},10),
+  ]));
+  for(let i=0;i<2;i++){ await service.codex.flush(true); deliveries.queueLive(); }
+  const session=store.row("SELECT id FROM sessions WHERE nativeSessionId='filtered'")!;
+  const detail=store.sessionDetail(String(session.id),1,10,'turn');
+  assert.equal(detail.total,2);
+  assert.doesNotMatch(JSON.stringify([detail,store.rows('SELECT state FROM codex_sources'),store.rows('SELECT raw,message FROM traces')]),/PRIVATE_REASONING_MARKER/);
+  assert.equal(store.row('SELECT messages FROM batches WHERE id=?',original.batchId)?.messages,original.messages);
+  const pending=deliveries.pending().flatMap(batch=>JSON.parse(batch.messages));
+  assert.deepEqual(pending.map(m=>[m.content,m.chat_time]),['next','working','done'].map((text,i)=>[text,row('',{},[6,8,9][i]!).timestamp]));
+});

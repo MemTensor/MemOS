@@ -167,6 +167,11 @@ async function dispatchApi(service: PluginService, method: string | undefined, u
         if (path === '/api/grok-mcp/redeem') return json(await service.grokMcpCalls.redeem(body));
         if (path === '/api/grok-mcp/end') return json(service.grokMcpCalls.end(body));
     }
+    if (method === 'POST' && path.startsWith('/api/kimi-call/')) {
+        if (path === '/api/kimi-call/register') return json(await service.kimiCalls.register(body));
+        if (path === '/api/kimi-call/redeem') return json(await service.kimiCalls.redeem(body));
+        if (path === '/api/kimi-call/end') return json(service.kimiCalls.end(body));
+    }
     if (path === '/api/mcp-bind-context' && method === 'POST') {
         const result = await service.bindMcpContext(body);
         if (result.code) return json({code:result.code,error:'Invalid MCP host context'}, 401);

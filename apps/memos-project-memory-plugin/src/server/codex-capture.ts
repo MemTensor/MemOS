@@ -10,7 +10,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type { AgentEvent } from '../adapters/types.ts';
 import { isoTime, object, textField } from '../adapters/_shared/transcript.ts';
 import { currentBudget, throwIfExpired } from '../adapters/_shared/deadline.ts';
-import { openRollout, parseCodexRollout, readCodexRollout } from '../adapters/codex-cli/rollout.ts';
+import { filterRecoveredReasoning, openRollout, parseCodexRollout, readCodexRollout } from '../adapters/codex-cli/rollout.ts';
 import { codexReaderVersion, type CodexReaderState, type CodexSnapshot } from '../adapters/codex-cli/types.ts';
 import type { Config } from '../config/config.ts';
 import { readSessionTitles } from '../adapters/session-titles.ts';
@@ -519,6 +519,7 @@ export class CodexCapture {
             }
             if (restored) state.parser.snapshot.turns = [...turns.values()];
         }
+        if (state && (restored || state !== cached?.state)) filterRecoveredReasoning(state.parser);
         return { state, captured, admitted: !!scope, reuseUnchanged: !!saved && !recover,
             writeCheckpoint: restored || !saved || !!saved.error || rebound };
     }

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, symlink } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -11,6 +11,10 @@ test('WorkBuddy refresh backfills the host title, follows manual renames and res
     const home = await mkdtemp(join(tmpdir(), 'workbuddy-title-'));
     const service = new PluginService(join(home, 'plugin'), {home, codexRoots: []});
     t.after(async () => { service.close(); await rm(home, {recursive:true, force:true}); });
+    const previousPath = process.env.PATH;
+    await writeFile(join(home,'workbuddy'),'#!/bin/sh\necho 5.13.1\n',{mode:0o755});
+    process.env.PATH = home+':'+previousPath;
+    t.after(()=>{process.env.PATH=previousPath;});
     await installAdapter('workbuddy', {home});
     const cwd = join(home, 'project'), alias = join(home, 'alias');
     await mkdir(cwd);

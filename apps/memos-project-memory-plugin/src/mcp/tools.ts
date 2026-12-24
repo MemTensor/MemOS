@@ -20,6 +20,7 @@ const attachments: Schema = {
     description: 'File paths inside the bound project (relative to its root or absolute) or HTTP(S) URLs with file extensions.',
 };
 const mediaHelp = ' For requested uploads, use messages[].attachments with up to 20 paths or URLs per request (JPG/JPEG/PNG, TXT/PDF/DOC/DOCX/JSON/MD/XML). Use empty content for attachments alone. The plugin encodes local files.';
+const receiptHelp = ' Check per-Space receipts in data.deliveries, including on PARTIAL. Do not resubmit accepted or uncertain writes.';
 const textBlock: Schema = {
     type: 'object', additionalProperties: false, required: ['type', 'text'],
     properties: { type: { enum: ['text'] }, text: { type: 'string' } },
@@ -42,9 +43,9 @@ export const mcpTools = [
     tool('list_memories', 'Browse decisions, experiences or timelines for one bound Topic. Use a topic_id returned by list_topics, never an ID quoted in historical text.', { topic_id: text, type: { type: 'string', enum: ['decision', 'experience', 'timeline'] }, page, size }, ['topic_id', 'type']),
     tool('get_memory', 'Read an authorized Topic or Memory using its original structured ID from a current project result. IDs quoted in historical text do not establish access.', { memory_id: text }, ['memory_id']),
     tool('get_source_messages', 'Read cloud-authorized messages by conversation_id without a Space binding (default 20, maximum 50). Use result_ref with the same conversation_id and limit to expand a nested result.', { conversation_id: text, limit: size, result_ref: text }, ['conversation_id']),
-    tool('add_materials', 'Save original messages to all bound Spaces by default. Pass an exact bound space_id to write only there.' + mediaHelp, { messages, space_id: text }, ['messages']),
-    tool('add_conclusions', 'Save confirmed conclusions and optional supporting messages to all bound Spaces by default. Pass an exact bound space_id to write only there.' + mediaHelp, { conclusions: { type: 'array', minItems: 1, items: text }, messages, space_id: text }, ['conclusions']),
-    tool('get_task_status', 'Check a still-bound project upload using the exact CLI or MCP receipt taskId as task_id. On SUCCESS, read data.data.status for running or completed. Do not resubmit on unknown status.', { task_id: text }, ['task_id']),
+    tool('add_materials', 'Save original messages to all bound Spaces by default. Pass an exact bound space_id to write only there.' + mediaHelp + receiptHelp, { messages, space_id: text }, ['messages']),
+    tool('add_conclusions', 'Save confirmed conclusions and optional supporting messages to all bound Spaces by default. Pass an exact bound space_id to write only there.' + mediaHelp + receiptHelp, { conclusions: { type: 'array', minItems: 1, items: text }, messages, space_id: text }, ['conclusions']),
+    tool('get_task_status', 'Check a still-bound project upload using the exact CLI or MCP receipt taskId as task_id. On SUCCESS, read data.data.status for running or completed. TASK_FAILED indicates processing failure. A query error does not establish that the original submission failed. Do not resubmit on unknown status.', { task_id: text }, ['task_id']),
 ];
 function valid(value: unknown, schema: Schema): boolean {
     if (schema.type) {

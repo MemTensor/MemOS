@@ -469,6 +469,43 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
     assert.equal(h.app.selection().page,1);
   });
 
+  test('Kimi Code shows the minimum and tells users to upgrade unsupported installations', async () => {
+    const h = await harness();
+    h.app.setPage('agents');
+    const loading = h.app.renderAgents();
+    h.requests.at(-1)!.finish([{id:'kimi-code',name:'Kimi Code',detected:true,version:'2.6.2',
+      minimumVersion:'2.8.1',versions:['2.8.1'],support:'incompatible',installed:true}]);
+    await loading;
+    const card = h.node('#agent-list').children[0]!;
+    assert.match(card.text,/2\.8\.1 及以上.*不兼容.*升级到 2\.8\.1/);
+    const [repair,uninstall] = card.querySelectorAll('button');
+    assert.equal(repair!.disabled,true);
+    assert.equal(uninstall!.disabled,false);
+  });
+
+  test('WorkBuddy shows its inclusive minimum and keeps uninstall available on unsupported hosts', async () => {
+    const h = await harness();
+    h.app.setPage('agents');
+    const render = async (version: string | null, support: string, installed = false) => {
+      const loading = h.app.renderAgents();
+      h.requests.at(-1)!.finish([{ id: 'workbuddy', name: 'WorkBuddy desktop', detected: !!version, version,
+        minimumVersion: '5.13.1', versions: ['5.13.1'], support, installed }]);
+      await loading;
+      const card = h.node('#agent-list').children[0]!;
+      assert.match(card.text, /5\.13\.1 及以上/);
+      return card;
+    };
+    const supported = await render('5.13.1', 'range-matched');
+    assert.equal(supported.querySelector('button')!.disabled, false);
+    const absent = await render(null, 'not-detected');
+    assert.equal(absent.querySelector('button')!.disabled, true);
+    const old = await render('5.13.0', 'incompatible', true);
+    assert.match(old.text, /不兼容.*升级到 5\.13\.1/);
+    const [repair, uninstall] = old.querySelectorAll('button');
+    assert.equal(repair!.disabled, true);
+    assert.equal(uninstall!.disabled, false);
+  });
+
   test('Cursor shows the exclusive build range and disables only incompatible installation and repair', async () => {
     const h = await harness();
     h.app.setPage('agents');
