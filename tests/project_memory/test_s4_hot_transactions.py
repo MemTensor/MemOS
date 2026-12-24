@@ -241,7 +241,11 @@ def test_formation_and_s4_share_the_hot_queue_but_not_across_spaces(
     for eid in order:
         decisions.stage(add_store, space, eid, 2, "pool")
         _register(add_store, eid, [key])
-    plan = {"space_id": space, "attachment": {"owner": "detached", "key": "assigned"}}
+    plan = {
+        "space_id": space,
+        "attachment": {"owner": "detached", "key": "assigned"},
+        "assignments": [{"episodes": [{"id": "detached"}]}],
+    }
     with add_store.transaction() as cur:
         cur.execute(
             "UPDATE add_jobs SET stage=5,organize_result=organize_result || %s WHERE episode_id='detached'",
