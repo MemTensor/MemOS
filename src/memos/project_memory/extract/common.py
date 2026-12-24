@@ -516,10 +516,6 @@ def _note(notes: list[dict] | None, raw: dict, reason: str, **extra: Any) -> Non
 # of a longer code cannot independently establish the subject of a draft.
 _CONTEXT_ID = re.compile(r"(?<![A-Za-z0-9_./-])[A-Z][A-Z_]+[0-9]+(?![A-Za-z0-9_/-]|\.[A-Za-z0-9])")
 
-_CONTEXT_VERSION = re.compile(
-    r"(?<![A-Za-z0-9_./-])[vV][0-9]+(?:[.][0-9]+)+(?![A-Za-z0-9_/-]|[.][A-Za-z0-9])"
-)
-
 
 def _earlier_member(source: dict, row: dict) -> bool:
     seq, current = source.get("message_seq"), row.get("message_seq")
@@ -713,10 +709,10 @@ def _draft(
         missing
         and kind == "timeline"
         and visible_text
-        and (version := _CONTEXT_VERSION.search(content))
+        and (version := timeline_values.VERSION.search(content))
         and version[0] in missing
         and _has_context_identifier(
-            version[0], content, row, ref, previous, visible_text, _CONTEXT_VERSION
+            version[0], content, row, ref, previous, visible_text, timeline_values.VERSION
         )
     ):
         missing.remove(version[0])
