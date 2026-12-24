@@ -61,7 +61,7 @@ export async function startHttpServer(
     instanceId: options.instanceId?.trim() || randomUUID(),
   };
   const log = rootLogger.child({ channel: "server.http" });
-  const host = runtimeOptions.host ?? "127.0.0.1";
+  const host = options.workspace ? "127.0.0.1" : runtimeOptions.host ?? "127.0.0.1";
   const port = runtimeOptions.port ?? 0;
   const extraHeaders = runtimeOptions.extraHeaders ?? {};
 
@@ -189,6 +189,26 @@ async function dispatch(
   const url = new URL(req.url ?? "/", "http://localhost");
   const method = (req.method ?? "GET").toUpperCase();
   let pathname = url.pathname;
+
+  // Before legacy agent redirects, SPA fallback and normal auth middleware.
+  if (options.workspace) {
+    const authority = "127.0.0.1:" + req.socket.localPort;
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("Referrer-Policy", "no-referrer");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Content-Security-Policy",
+      "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'none'");
+    if (req.headers.host !== authority ||
+        (req.headers.origin !== undefined && req.headers.origin !== "http://" + authority))
+      return writeJson(res, 403, { error: "Forbidden" });
+    if (method !== "GET") return writeMethodNotAllowed(res, method);
+    if (pathname.startsWith("/api/")) {
+      if (!options.workspace.token || req.headers.authorization !== "Bearer " + options.workspace.token)
+        return writeJson(res, 401, { error: "Unauthorized" });
+    } else if (!/^\/(?:index\.html|memos-logo\.svg|assets\/[\w.-]+\.(?:css|js))?$/.test(pathname)) {
+      return writeJson(res, 404, { error: "Not found" });
+    }
+  }
 
   const selfAgent = options.agent ?? null;
 

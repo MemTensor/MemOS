@@ -58,6 +58,10 @@
     "scripts/verify-native-runtime.cjs"
   ],
   "scripts": {
+    "orca:viewer": "node dist/adapters/orca/cli.js viewer",
+    "orca:install": "npm run build:package && node dist/adapters/orca/cli.js install",
+    "orca:status": "node dist/adapters/orca/cli.js status",
+    "orca:uninstall": "node dist/adapters/orca/cli.js uninstall",
     "build": "tsc -p tsconfig.build.json && node scripts/copy-runtime-assets.cjs",
     "build:viewer": "vite build --config vite.config.ts",
     "build:package": "npm run build && npm run build:viewer",

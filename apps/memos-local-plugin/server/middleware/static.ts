@@ -69,7 +69,7 @@ async function tryServe(
     res.writeHead(200, {
       "content-type": MIME[ext] ?? "application/octet-stream",
       "content-length": String(st.size),
-      "cache-control": "public, max-age=60",
+      "cache-control": String(res.getHeader("cache-control") ?? "public, max-age=60"),
     });
     // For small files (≤128 KiB) read to buffer and end atomically;
     // for larger, stream and wait on the response's finish event.

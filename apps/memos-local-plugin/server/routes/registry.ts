@@ -27,6 +27,7 @@ import { parseJsonBody, writeJson } from "../middleware/io.js";
 import { registerHealthRoutes } from "./health.js";
 import { registerMemoryRoutes } from "./memory.js";
 import { registerOverviewRoutes } from "./overview.js";
+import { registerWorkspaceRoutes } from "./workspace.js";
 import { registerSessionRoutes } from "./session.js";
 import { registerSkillRoutes } from "./skill.js";
 import { registerFeedbackRoutes } from "./feedback.js";
@@ -162,6 +163,10 @@ export function buildRoutes(
   shutdown?: AbortSignal,
 ): Routes {
   const routes = new Routes();
+  if (options.workspace) {
+    registerWorkspaceRoutes(routes, options.workspace);
+    return routes;
+  }
   registerHealthRoutes(routes, deps, options);
   registerOverviewRoutes(routes, deps);
   registerSessionRoutes(routes, deps);
