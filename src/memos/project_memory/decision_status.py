@@ -368,6 +368,13 @@ def _actions_by_id(result: dict, known: dict, pending: set) -> dict[str, dict]:
     return actions
 
 
+def _ordered_reason(row: dict, *, retired: bool) -> str:
+    """State only the verified direction when the model explained the reverse."""
+    if any("\u4e00" <= c <= "\u9fff" for c in row.get("content", "")):
+        return "已被后续版本替代。" if retired else "替代此前版本。"
+    return "Superseded by a later revision." if retired else "Replaces the previous revision."
+
+
 def _validate_writes(changes: dict, known: dict, pending: set) -> None:
     """Only explicit, complete replacements qualify for the timestamp fast path."""
     for key in pending:
@@ -405,16 +412,20 @@ def _validate_writes(changes: dict, known: dict, pending: set) -> None:
         newer = time_key(known[key]["chat_time"]) >= time_key(known[parent]["chat_time"])
         if (item["status"] == ACTIVE) == newer:
             continue
-        # The model explained the opposite transition. Use the winning rule
-        # itself as the evidence for supersession in the history projection.
-        winner = known[key if newer else parent]["content"]
-        item["reason"] = winner if len(winner) <= 500 else winner[:499] + "…"
         if newer:
-            changes[parent] = {"status": ARCHIVED, "reason": item["reason"], "target_id": key}
-            item.update(status=ACTIVE, target_id=None)
+            changes[parent] = {
+                "status": ARCHIVED,
+                "reason": _ordered_reason(known[parent], retired=True),
+                "target_id": key,
+            }
+            item.update(
+                status=ACTIVE, target_id=None, reason=_ordered_reason(known[key], retired=False)
+            )
         else:
             del changes[parent]
-            item.update(status=ARCHIVED, target_id=parent)
+            item.update(
+                status=ARCHIVED, target_id=parent, reason=_ordered_reason(known[key], retired=True)
+            )
 
 
 def _validated_status(result, old, new, known, pending, pairs, retained, matches=None) -> dict:
