@@ -214,6 +214,23 @@ def test_first_attempt_and_retry_prioritize_confirmed_changes_without_a_new_entr
         assert "even if stored decisions" in inputs["briefing"]
 
 
+def test_scope_check_precedes_recency_when_a_new_report_only_affects_testing():
+    topic = dict(
+        _topic(0),
+        topic_name="生产导出并发限制",
+        topic_description=_status("已确认。", "生产并发上限 30。"),
+        last_chat_time="2026-11-09",
+    )
+    episode = dict(_episodes("压测环境并发上限改为 70。")[0], last_chat_time="2026-11-10")
+    writer = Writer({"summary": "限制导出并发", "description": topic["topic_description"]})
+    topic_metadata(writer, topic, [episode])
+    (inputs,) = writer.inputs
+    assert inputs["previous_description"] == topic["topic_description"]
+    reminder = inputs["briefing"]
+    assert "keep the existing rule" in reminder
+    assert reminder.index("Check scope") < reminder.index("latest confirmed")
+
+
 def test_equal_chat_times_cannot_break_a_tie_between_conflicting_summaries():
     episodes = [
         {"episode_summary": "导出重试 7 次。", "last_chat_time": "2026-11-10T08:00:00+08:00"},

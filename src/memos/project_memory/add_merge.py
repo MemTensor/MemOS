@@ -681,7 +681,10 @@ def _summary_briefing(current: list[tuple[float, str]]) -> tuple[list[str], str]
         if len(current) > 1:
             summaries[-1] = f"[latest] {summaries[-1]}"
         priority = (
-            "Read episode_summaries from LAST to FIRST. [latest] came AFTER all other reports. "
+            "Check scope BEFORE time. Match each report to the Topic name and existing scope. "
+            "For a production Topic, a change confined to testing leaves production unchanged. "
+            "If no report applies, keep the existing rule and progress, omitting unrelated facts. "
+            "Read applicable episode_summaries from LAST to FIRST. [latest] marks time only. "
             "Apply the latest confirmed change to the same scope even if stored decisions "
             "disagree or no timeline event exists. It supersedes even an older 'final' decision "
             "or cancellation. Exclude other environments, proposals and superseded values "
