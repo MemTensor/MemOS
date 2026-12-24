@@ -41,12 +41,20 @@ def entry_from_row(
     row: tuple, children: tuple[list[DecisionCard], list[ConflictCard]] | None = None
 ) -> AnyEntry:
     """Build the entry model; children are (history, conflicts) for decisions."""
-    data = _entry_data(row)
-    data.pop("parent_decision_id")
-    entry_type = data.pop("entry_type")
-    if entry_type == "decision" and children is not None:
+    return entry_from_data(_entry_data(row), children)
+
+
+def entry_from_data(
+    data: dict, children: tuple[list[DecisionCard], list[ConflictCard]] | None = None
+) -> AnyEntry:
+    """Expose a conflict's own evidence using the same sources list as an active decision."""
+    if data["status"] == EntryStatus.CONFLICT:
+        extra = data["extra"]
+        if extra.get("source") and not extra.get("sources"):
+            data["extra"] = {**extra, "sources": [extra["source"]]}
+    elif children is not None:
         data["history"], data["conflicts"] = children
-    return ENTRY_TYPES[entry_type].model_validate(data)
+    return ENTRY_TYPES[data["entry_type"]].model_validate(data)
 
 
 def load_children(
@@ -99,7 +107,9 @@ def entries_from_rows(
     if not with_children:
         return [entry_from_row(row) for row in rows]
     data = [dict(zip(_ENTRY_NAMES, row, strict=True)) for row in rows]
-    decision_ids = [d["id"] for d in data if d["entry_type"] == "decision"]
+    decision_ids = [
+        d["id"] for d in data if d["entry_type"] == "decision" and d["status"] == EntryStatus.ACTIVE
+    ]
     children = load_children(cur, decision_ids, schema)
     return [entry_from_row(row, children.get(d["id"])) for row, d in zip(rows, data, strict=True)]
 

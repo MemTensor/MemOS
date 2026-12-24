@@ -889,7 +889,12 @@ def test_formation_reuses_topic_and_preserves_conflicting_decision(store, projec
     (public_conflict,) = detail["conflicts"]
     assert public_conflict["sources"][0]["message_id"] == "member"
     assert public_conflict["sources"][0]["quote"] == conflict
-    assert RetrievalStore(project_db).get(Scope(None, None), staged["id"]) == detail
+    own = RetrievalStore(project_db).get(Scope(None, None), staged["id"])
+    assert own["id"] == public_conflict["id"] == staged["id"]
+    assert own["parent_decision_id"] == decision["id"] and own["status"] == "conflict"
+    assert (own["content"], own["user_ids"]) == (conflict, ["member"])
+    assert own["sources"] == public_conflict["sources"]
+    assert own["topic_ids"] == [topic_before["id"]]
     assert RetrievalStore(project_db).get(Scope(None, ("other",)), staged["id"]) is None
     moved = store.load_episode(old["id"])
     assert (moved["staged_status"], moved["moved_to_topic_id"]) == ("moved", topic_before["id"])

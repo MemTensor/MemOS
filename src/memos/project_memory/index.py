@@ -40,6 +40,7 @@ def terms(text: str) -> Iterator[str]:
 
 
 class Statement(BaseModel):
+    id: str | None = None
     content: str
     time: str
     user_ids: list[str]
@@ -61,10 +62,14 @@ class Experience(Entry):
     version: int | None = None
 
 
+class DecisionVersion(Statement):
+    conflicts: list[Statement] = Field(default_factory=list)
+
+
 class Decision(Entry):
     update_time: str | None = None
     user_labels: dict[str, str] = Field(default_factory=dict)
-    history: list[Statement] = Field(default_factory=list)
+    history: list[DecisionVersion] = Field(default_factory=list)
     conflicts: list[Statement] = Field(default_factory=list)
 
 

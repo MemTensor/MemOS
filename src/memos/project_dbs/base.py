@@ -140,9 +140,10 @@ class BaseProjectDB(ABC):
 
     @abstractmethod
     def get_entry(self, entry_id: str, *, cur: Any | None = None) -> AnyEntry | None:
-        """get/memory/{id}: one ACTIVE entry of any type.
+        """Read an active entry or an unresolved conflict by its own ID.
 
-        A decision child-row id returns its decision. Pass cur to reuse a read snapshot.
+        Archived decisions and their objections resolve to the current decision.
+        Pass cur to reuse a read snapshot.
 
         Returns:
             The entry with its topic_id and space_id, or None if it is missing or retired.

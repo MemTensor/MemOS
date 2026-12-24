@@ -170,23 +170,38 @@ def test_get_topics_detail_keeps_order_and_skips_unknown(db, space):
     assert header.topic_name == "a" and header.decisions == []
 
 
-def test_get_entry_returns_decision_for_child_ids(db, space):
+def test_get_entry_preserves_conflicts_and_resolves_archived_ids(db, space):
     topic_id = create(
         db,
         space,
         entries=[
             decision(
                 history=[DecisionCard(content="A", chat_time=at(1), user_ids=[])],
-                conflicts=[ConflictCard(content="C", chat_time=at(2), user_ids=[])],
+                conflicts=[
+                    ConflictCard(
+                        content="C",
+                        chat_time=at(2),
+                        user_ids=["u"],
+                        source=EntrySource(message_id="conflict-message"),
+                    )
+                ],
             ),
             timeline(),
         ],
     )
     topic = detail(db, topic_id)
     (d,), (t,) = topic.decisions, topic.timeline
-    for entry_id in (d.id, d.history[0].id, d.conflicts[0].id):
+    for entry_id in (d.id, d.history[0].id):
         got = db.get_entry(entry_id)
         assert got == d and (got.topic_ids, got.space_id) == ([topic_id], space.id)
+    (card,) = d.conflicts
+    conflict = db.get_entry(card.id)
+    assert conflict.id == card.id
+    assert conflict.status == EntryStatus.CONFLICT and conflict.parent_decision_id == d.id
+    assert (conflict.topic_ids, conflict.space_id) == ([topic_id], space.id)
+    assert (conflict.content, conflict.chat_time, conflict.user_ids) == ("C", at(2), ["u"])
+    assert conflict.extra.sources == [card.source]
+    assert not conflict.history and not conflict.conflicts
     assert db.get_entry(t.id) == t
     assert db.get_entry("missing") is None
 

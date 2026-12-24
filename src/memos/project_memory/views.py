@@ -146,6 +146,8 @@ def entry_view(kind: str, payload: dict, full: bool) -> dict:
                     item = {k: version[k] for k in ("content", "time", "user_ids")}
                     if full:
                         item["sources"] = quote_sources(version) or quote_sources(version, "source")
+                    if key == "conflicts" and version.get("id"):
+                        item["id"] = version["id"]
                     if key == "history":
                         item["reason"] = version.get("reason") or None
                         if version.get("conflicts"):

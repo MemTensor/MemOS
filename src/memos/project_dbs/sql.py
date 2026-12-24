@@ -1693,21 +1693,29 @@ def _entry_visible(schema: str, alias: str) -> str:
           AND s.clear_time >= {alias}.create_time))"""
 
 
-def _decision_root(schema: str, alias: str) -> str:
-    """Resolve an objection via its disputed version, then the flat history owner."""
-    return f"""COALESCE(CASE WHEN {alias}.status=2 THEN (
+def _decision_root(schema: str, alias: str, *, detail: bool = False) -> str:
+    """Historical objections resolve to the current owner. Only search groups live ones."""
+    parent = f"{alias}.parent_decision_id"
+    if detail:
+        parent = f"CASE WHEN {alias}.status={int(EntryStatus.ARCHIVED)} THEN {parent} END"
+    return f"""COALESCE(CASE WHEN {alias}.status={int(EntryStatus.CONFLICT)} THEN (
         SELECT p.parent_decision_id FROM {schema}.project_entries p
         WHERE p.id={alias}.parent_decision_id AND p.space_id={alias}.space_id
-    ) END, {alias}.parent_decision_id, {alias}.id)"""
+    ) END, {parent}, {alias}.id)"""
 
 
 def get_entry(schema: str) -> str:
     return f"""SELECT {_public_entry(schema)} FROM {schema}.project_entries e
-    WHERE e.id = (SELECT {_decision_root(schema, "c")}
+    WHERE e.id = (SELECT {_decision_root(schema, "c", detail=True)}
                   FROM {schema}.project_entries c
                   WHERE c.id = %s
                     AND (c.status = %s OR c.parent_decision_id IS NOT NULL))
-      AND {_entry_visible(schema, "e")}"""
+      AND {_entry_visible(schema, "e")}
+      AND (e.parent_decision_id IS NULL OR EXISTS (
+          SELECT 1 FROM {schema}.project_entries p
+          WHERE p.id = e.parent_decision_id AND p.space_id = e.space_id
+            AND p.entry_type = 'decision' AND p.status = {int(EntryStatus.ACTIVE)}
+            AND {_entry_visible(schema, "p")}))"""
 
 
 def get_merged_decision(schema: str) -> str:

@@ -509,6 +509,66 @@ def test_experience_source_submitters_across_queries(client, service):
     ]
 
 
+def test_search_conflict_id_reads_its_own_detail(client, service):
+    with sql(service.store) as cur:
+        cur.execute("""
+            INSERT INTO project_entries
+                (id,topic_ids,space_id,entry_type,status,parent_decision_id,content,chat_time,
+                 user_ids,extra,create_time)
+            VALUES ('decision_objection','{topic_db}','A','decision',2,'decision-1',
+                    'delay release','2025-01-01Z','{reviewer}',
+                    '{"source":{"message_id":"u","conversation_id":"builder","quote":"wait"}}',
+                    '2025-01-02Z');
+        """)
+    hits = search(client, "release", relativity=0).json()["data"]["project_mem"]["decisions"]
+    assert {hit["id"] for hit in hits} == {"decision-1", "decision_objection"}
+    details = {hit["id"]: get(client, hit["id"]).json()["data"] for hit in hits}
+    conflict = details["decision_objection"]
+    assert conflict["id"] == "decision_objection"
+    assert conflict["content"] == "delay release" and conflict["user_ids"] == ["reviewer"]
+    assert conflict["status"] == "conflict" and conflict["parent_decision_id"] == "decision-1"
+    assert conflict["sources"][0]["message_id"] == "u"
+    assert conflict["sources"][0]["quote"] == "wait"
+    assert conflict["topic_ids"] == ["topic_db"] and conflict["space_id"] == "A"
+    assert "history" not in conflict and "conflicts" not in conflict
+    current = details["decision-1"]
+    assert current["id"] == "decision-1" and current["content"] == "release now"
+    assert current["conflicts"][0]["id"] == conflict["id"]
+    assert current["conflicts"][0]["sources"] == conflict["sources"]
+    assert get(client, "old").json()["data"] == current
+
+    created = {"filter": json.dumps({"created_at": "2025-01-02T00:00:00Z"})}
+    assert (
+        client.get("/product/get_memory/decision_objection", params=created).json()["data"]
+        == conflict
+    )
+    assert client.get("/product/get_memory/decision-1", params=created).status_code == 404
+    assert service.store.get(Scope("tenant", ("B",)), conflict["id"]) is None
+
+    # After replacement, the same ID leads to the current decision and its disputed history.
+    with sql(service.store) as cur:
+        cur.execute("""
+            UPDATE project_entries SET parent_decision_id='old' WHERE id='decision_objection';
+        """)
+    historical = get(client, conflict["id"]).json()["data"]
+    assert historical == get(client, "decision-1").json()["data"]
+    assert historical["id"] == "decision-1" and "conflicts" not in historical
+    assert historical["history"][0]["conflicts"] == current["conflicts"]
+
+
+def test_unfiled_conflict_cannot_expose_a_pending_parent(service):
+    with sql(service.store) as cur:
+        cur.execute("""
+            UPDATE topics SET extra='{"created_by_episode_id":"ep"}' WHERE id='topic_db';
+            INSERT INTO project_entries
+                (id,space_id,entry_type,status,parent_decision_id,content,chat_time)
+            VALUES ('decision_pending','A','decision',2,'decision-1','wait',now());
+        """)
+    scope = Scope("tenant", ("A",))
+    assert service.store.get(scope, "decision-1") is None
+    assert service.store.get(scope, "decision_pending") is None
+
+
 def test_decision_history_and_progress_keep_per_message_members(client, service):
     with sql(service.store) as cur:
         cur.execute("""

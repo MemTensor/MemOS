@@ -784,6 +784,7 @@ class RetrievalStore:
                 for child in entry.history:
                     if child.change_source:
                         sources.append(child.change_source)
+                    sources.extend(c.source for c in child.conflicts if c.source)
             missing.extend(
                 (entry.space_id, source)
                 for source in sources
@@ -1181,8 +1182,6 @@ class RetrievalStore:
     def get(
         self, scope: Scope, memory_id: str, time_filter: TopicFilter | None = None
     ) -> dict | None:
-        # Topic ids carry the topic_ prefix; any other id is an entry (a decision child-row id
-        # reads as its decision).
         if memory_id.startswith("topic_"):
             with self._lookup_cursor() as cur:
                 topics = self.db.get_topics_detail(cur, [memory_id])
@@ -1207,6 +1206,8 @@ class RetrievalStore:
                     return None
                 # Staged entries have no Topic. A dangling Topic ID still fails closed.
                 context = {"space_id": entry.space_id, "topic_ids": []}
+                if isinstance(entry, Decision) and entry.status == EntryStatus.CONFLICT:
+                    context.update(status="conflict", parent_decision_id=entry.parent_decision_id)
                 if entry.topic_ids:
                     topics = self.db.get_topics_detail(
                         cur, list(entry.topic_ids), with_entries=False
