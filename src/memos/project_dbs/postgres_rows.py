@@ -16,6 +16,7 @@ from memos.project_dbs.item import (
     Timeline,
     Topic,
 )
+from memos.project_dbs.lookup import execute_lookup
 from memos.project_dbs.sql import _ENTRY_COLS as _ENTRY_COLS
 from memos.project_dbs.sql import _ENTRY_NAMES, _TOPIC_NAMES
 from memos.project_dbs.sql import _TOPIC_COLS as _TOPIC_COLS
@@ -55,7 +56,7 @@ def load_children(
     children: dict[str, tuple[list, list]] = {d: ([], []) for d in decision_ids}
     if not decision_ids:
         return children
-    cur.execute(sql.decision_children(schema), (list(decision_ids),))
+    execute_lookup(cur, sql.decision_children(schema), (list(decision_ids),))
     for row in cur.fetchall():
         data = _entry_data(row)
         card = {
