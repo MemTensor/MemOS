@@ -1825,3 +1825,42 @@ def test_formation_cannot_release_a_retry_after_its_lease_expires(store, project
         result = runtime.form_space("test")
         assert not result["ran"] and result["reason"] == "FORMATION_CONFLICT"
     assert runtime.form_space("test")["ran"]
+
+
+@pytest.mark.parametrize("group", ["prepare", "entries"])
+def test_flush_must_record_formation_timeout_before_manual_replay(
+    store, project_db, monkeypatch, group
+):
+    from memos.project_memory.formation_run import FormationPlanning
+    from tests.project_memory.helpers import task_status
+
+    hub = _staging_hub()
+    runtime = _settled_runtime(store, project_db, hub)
+    staged = store.read_staged("test")
+    if group == "prepare":
+        intake = FormationPlanning(
+            store, "test", staged, store.read_space("test")["formation_version"]
+        )
+        assert intake.claim(False) is None
+        intake.finish(False)
+    else:
+        with monkeypatch.context() as patch:
+            patch.setattr(runtime, "_complete_formation", lambda plan, **kw: {"ran": False})
+            runtime.flush("test")
+    with store.transaction() as cur:
+        cur.execute(
+            "UPDATE add_jobs SET organize_result=jsonb_set(organize_result,'{retry_clock,until}','0')"
+        )
+    hub.write.reset_mock()
+
+    result = runtime.flush("test")["formation"]
+    assert not result["ran"] and result["reason"] == "ADD_STAGE_TIMEOUT"
+    hub.write.assert_not_called()
+    for ep in staged:
+        assert store.load_episode(ep["id"])["retry_clock"]["until"] == 0
+        status = task_status(store, project_db, ep["task_ids"][0])
+        assert status["status"] == "failed"
+        assert status["memory_views"]["project"]["error"]["reason"] == "ADD_STAGE_TIMEOUT"
+
+    assert runtime.flush("test")["formation"]["ran"]
+    assert store.staged_count("test") == 0
