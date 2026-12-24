@@ -18,12 +18,14 @@ CONTENT_RULE = """- Write content in the language of the user's input for the co
   qualifies. "Export, 15:00" does not.
 - Raw code, commands, logs, JSON, tables, parsed data, paths or test counts alone cannot
   serve as content or establish completion.
-- Leave decisions and their adoption, revision or restatement to decision. Require a separate
-  execution result. Conditions, hypothetical outcomes and even a reached threshold cannot
-  establish that an action occurred. Rejecting a proposal or superseding an old value
-  alone is not a delivery. Record specification finalization without repeating its rules.
-  "Download links now expire after two hours" changes a rule. "The two-hour expiry
-  configuration was deployed to production" reports execution.
+- Identify milestones directly from the messages. A member setting or revising the binding
+  acceptance criteria, release scope or delivery requirements is itself a milestone.
+  Describe what was finalized or changed, without claiming implementation, deployment or
+  successful acceptance. Preserve the exact effective value and unit when central to the change.
+  A routine technical choice, proposal, rejection or reminder of an unchanged rule alone
+  is not a milestone. Do not convert a decision verb into an execution result.
+- Conditions, hypothetical outcomes and even a reached threshold cannot establish that an
+  action occurred. A rule about what to do if a trigger fires is not an event.
   For "We decided to pause releases after three consecutive validation failures", return no
   drafts. Never drop the decision verb to turn a rule into a result. If the release is also
   reported paused, quote only that result. For timeline_conditional_rule, return an empty
@@ -32,6 +34,14 @@ CONTENT_RULE = """- Write content in the language of the user's input for the co
 
 RULE = """Record only significant state changes. Find results explicitly reported in this window,
 then identify the deliverable or task and the state it reached. Require evidence for both.
+- Check the same deliverable, environment and release before comparing reports. A personal
+  test setting does not change a shared requirement. Skip private experiments with no project impact.
+- Follow chat order. Record each confirmed transition, even if later superseded. A proposal
+  followed by a final choice is one change. Two confirmed standards at different times are two.
+  A member can directly set the release criterion without mentioning a previous value.
+  Example: "For this release we now require 95% coverage for exports" supports
+  "The export coverage requirement for this release was set to 95%." It does not prove
+  coverage reached 95%. "Consider 95%" and "Still 95% as agreed" add no event.
 - For documents and prototypes, record milestones such as a completed first draft, formal
   review, finalization or publication. Skip isolated wording and layout edits.
 - For code and configuration, record independently verifiable changes. PR submission,
@@ -68,7 +78,7 @@ kind is timeline (verifiable progress). Include kind, message_id, content and qu
   and units exactly, including the original numeral system.
 - When "this project" has one clear referent in the preceding member text, start content
   with its project identifier or the verbatim project name containing it. Keep quote unchanged.
-  Quote the executed change. If the quote says "we changed the limit to 2", report the new
+  Quote the reported milestone. If the quote says "we changed the limit to 2", report the new
   limit and omit the previous setting unless it is also supported by cited evidence.
 - quote must be a contiguous verbatim passage sufficient to prove the result. Keep qualifiers
   such as "only" and "not yet". Never paraphrase, splice, omit or translate. Typographic

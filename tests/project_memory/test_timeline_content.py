@@ -181,6 +181,39 @@ def test_duplicate_reports_do_not_feed_formation_or_metadata():
     assert result["dropped_drafts"] == 2
 
 
+@pytest.mark.parametrize("with_decision", [False, True])
+def test_acceptance_revision_is_a_sourced_milestone_with_or_without_decisions(with_decision):
+    from memos.project_memory.add_merge import prepare_merge
+    from tests.project_memory.test_add_merge import plan_for
+
+    quote = "生产导出验收标准由每批 20 条调整为每批 50 条。"
+    content = "生产导出验收上限已调整为每批 50 条。"
+    output = _output(content, quote)
+    if with_decision:
+        output["drafts"].append(
+            {"kind": "decision", "message_id": "result", "quote": quote, "content": quote}
+        )
+    writer = Writer(output)
+    kinds = {"timeline", "decision"} if with_decision else {"timeline"}
+    result = extract_episode(
+        writer, {"id": "episode"}, [row("result", "user", quote)], entry_types=kinds
+    )
+    (inputs,) = writer.inputs(timeline.SCOPE)
+    assert "decisions" not in inputs and "drafts" not in inputs
+    (prompt,) = writer.prompts_for(timeline.SCOPE)
+    assert "acceptance criteria" in prompt
+    assert "without claiming implementation" in prompt
+    assert "Leave decisions and their adoption" not in prompt
+    (draft,) = [d for d in result["drafts"] if d["kind"] == "timeline"]
+    assert draft["quote"] == quote
+    plan = plan_for({})
+    plan["assignments"][0]["episodes"][0]["drafts"] = [draft]
+    topic = prepare_merge(writer, plan)["topics"][0]["topic"]
+    (event,) = topic["timeline"]
+    assert event["content"] == content
+    assert event["source_refs"][0]["message_id"] == "result"
+
+
 def test_same_subject_can_reach_multiple_stages():
     quote = "导出服务已提交评审，导出服务已通过评审。"
     writer = Writer(
