@@ -211,3 +211,39 @@ def test_decision_can_expand_a_reference_with_a_parenthetical_description():
     ]
     (draft,) = extract(messages, quote, content, "decision")["drafts"]
     assert (draft["content"], draft["quote"]) == (content, quote)
+
+
+@pytest.mark.parametrize(("pause", "retained"), [(12, True), (13, False)])
+def test_rollout_history_checks_the_project_label_separately_from_the_percentage(pause, retained):
+    intro = "The project code is QT812."
+    stopped = "This project paused rollout at 12%."
+    resumed = "This project resumed rollout to 25%."
+    messages = [
+        row(mid, "user", text, turn_id=mid, message_seq=index)
+        for index, (mid, text) in enumerate(
+            [("intro", intro), ("pause", stopped), ("resume", resumed)], 1
+        )
+    ]
+    drafts = [
+        {
+            "kind": "timeline",
+            "message_id": "pause",
+            "quote": stopped,
+            "content": f"QT812 paused rollout at {pause}%.",
+        },
+        {
+            "kind": "timeline",
+            "message_id": "resume",
+            "quote": resumed,
+            "content": "QT812 resumed rollout to 25%.",
+        },
+    ]
+    writer = Writer({"episode_summary": "Rollout", "drafts": drafts})
+    result = extract_episode(writer, {"id": "ep"}, messages, entry_types={"timeline"})
+    expected = drafts if retained else drafts[1:]
+    assert [(d["content"], d["quote"]) for d in result["drafts"]] == [
+        (d["content"], d["quote"]) for d in expected
+    ]
+    assert [n["reason"] for n in result["draft_notes"]] == (
+        [] if retained else ["timeline_unwitnessed_value"]
+    )
