@@ -287,15 +287,15 @@ class FormationPlanning:
                 raise StaleSnapshot("Formation planning lost ownership")
             return attach_plan(cur, plan)
 
-    def finish(self, success: bool) -> None:
+    def finish(self, success: bool, *, pool_busy: bool = False) -> None:
         state = (
             {}
             if success
             else {
                 "formation_planning": {
                     "key": self.key,
-                    "reason": "MODEL_CALL_FAILED",
-                    "failures": self.failures + 1,
+                    "reason": "POOL_BUSY" if pool_busy else "MODEL_CALL_FAILED",
+                    "failures": self.failures + int(not pool_busy),
                 }
             }
         )

@@ -210,3 +210,30 @@ def test_full_pool_release_preserves_already_persisted_repair_and_lease_fence(se
         db.retry_job(
             job, timedelta(seconds=1), None, count_attempt=False, entry_run={"reason": "POOL_BUSY"}
         )
+
+
+@pytest.mark.parametrize("phase", ["discovery", "candidates", "attachment"])
+def test_full_pool_does_not_poison_formation_planning(store, project_db, monkeypatch, phase):
+    from memos.project_dbs.exceptions import PoolCapacityError
+    from memos.project_memory.formation_run import FormationPlanning
+    from tests.project_memory import test_add_runtime as queue
+
+    runtime = queue._settled_runtime(store, project_db, queue._staging_hub())
+    where, method = {
+        "discovery": (formation.add_runtime, "pending_formation_plans"),
+        "candidates": (store, "read_candidate_snapshot"),
+        "attachment": (FormationPlanning, "attach"),
+    }[phase]
+    with monkeypatch.context() as m:
+        m.setattr(where, method, Mock(side_effect=PoolCapacityError("all slots busy")))
+        for _ in range(4):
+            result = runtime.form_space("test", force=True)
+            assert result["reason"] == "POOL_BUSY" and not result["exhausted"]
+            episodes = store.read_staged("test", limit=5)
+            assert len(episodes) == 2
+            states = [ep["organize_result"].get("formation_planning", {}) for ep in episodes]
+            assert all(not s.get("token") and not s.get("failures") for s in states)
+            if phase != "discovery":
+                assert any(s.get("reason") == "POOL_BUSY" for s in states)
+    assert runtime.form_space("test", force=True)["ran"]
+    assert store.staged_count("test") == 0

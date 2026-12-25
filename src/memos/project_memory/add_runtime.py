@@ -292,8 +292,15 @@ class EpisodeAddRuntime:
         """Resume interrupted Formation and run batches due by count or elapsed time."""
         results = []
         # An interrupted Formation may have attached its last staged Episode already.
-        pending_spaces = pending_formation_spaces(self.store)
-        for space_id in dict.fromkeys([*pending_spaces, *self.store.staged_space_ids()]):
+        try:
+            with wait_for_capacity(s4_settings().pool_wait_seconds):
+                pending_spaces = pending_formation_spaces(self.store)
+                staged_spaces = self.store.staged_space_ids()
+        except Exception as exc:
+            if is_pool_busy(exc):
+                return results
+            raise
+        for space_id in dict.fromkeys([*pending_spaces, *staged_spaces]):
             if self._stopped.is_set():
                 break
             try:
@@ -346,7 +353,8 @@ class EpisodeAddRuntime:
             with formation_session(self.db.config, space_id) as acquired:
                 if not acquired:
                     return {**outcome, "reason": "FORMATION_RUNNING"}
-                return self._form_locked(space_id, force=force)
+                with wait_for_capacity(s4_settings().pool_wait_seconds):
+                    return self._form_locked(space_id, force=force)
         finally:
             planning.release()
 
@@ -388,6 +396,10 @@ class EpisodeAddRuntime:
         except (EpisodeFenceError, DraftWitnessError):
             self._back_off(space_id)
             results.append({**outcome, "reason": "FORMATION_REJECTED"})
+        except Exception as exc:
+            if not is_pool_busy(exc):
+                raise
+            results.append({**outcome, "reason": "POOL_BUSY", "exhausted": False})
         return _formation_result(results) if results else {**outcome, "reason": "NO_STAGED"}
 
     def _formation_batches(
@@ -465,7 +477,7 @@ class EpisodeAddRuntime:
                 count_attempt=not force,
             )
 
-        success = False
+        success = busy = False
         try:
             plan = guarded(prepare, lambda: None, 120)
             if plan["formation"] is None:
@@ -479,14 +491,19 @@ class EpisodeAddRuntime:
             if intake.failures < 2:
                 raise
             return {**outcome, "reason": "FORMATION_REJECTED", "exhausted": True}
-        except (ModelError, TimeoutError):
+        except Exception as exc:
+            if is_pool_busy(exc):
+                busy = True
+                return {**outcome, "reason": "POOL_BUSY", "exhausted": False}
+            if not isinstance(exc, ModelError | TimeoutError):
+                raise
             exhausted = intake.failures + 1 >= 3
             if not exhausted:
                 self._back_off(space_id)
             logger.warning("Formation planning failed attempt=%d", intake.failures + 1)
             return {**outcome, "reason": "FORMATION_MODEL_UNAVAILABLE", "exhausted": exhausted}
         finally:
-            intake.finish(success)
+            intake.finish(success, pool_busy=busy)
         return self._complete_formation(plan, force=force)
 
     def _prepare_formation(self, plan: dict) -> dict:
