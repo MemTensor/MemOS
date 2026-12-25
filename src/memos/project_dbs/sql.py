@@ -1066,9 +1066,10 @@ WHERE episode_id = %s"""
 
 RETRY_ENTRIES = """UPDATE add_jobs
 SET stage = %s, attempt = 0, error = NULL, lease_token = NULL,
-    lease_until = NULL, next_retry_time = NULL,
+    lease_until = NULL,
     organize_result = (organize_result - 'retry' - 'entries_failed')
-        || %s::jsonb
+        || %s::jsonb,
+    next_retry_time = clock_timestamp() + %s::interval
 WHERE episode_id = %s AND stage = %s"""
 
 

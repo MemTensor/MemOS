@@ -127,3 +127,75 @@ def test_backoff_limit_is_configurable_at_worker_startup(monkeypatch):
     monkeypatch.setenv("PROJECT_MEMORY_ADD_S4_RETRY_MAX_SECONDS", "-1")
     with pytest.raises(ValueError, match="RETRY_MAX_SECONDS"):
         S4Settings.from_env()
+
+
+@pytest.mark.parametrize("reason", ["model_call_failed", "entry_not_in_topic"])
+def test_published_retry_waits_in_the_database_then_recovers(
+    store, project_db, monkeypatch, reason
+):
+    from memos.project_memory import add_commit
+    from memos.project_memory.add_queue import Worker
+    from tests.project_memory import test_add_runtime as queue
+
+    runtime = queue._runtime(store, project_db, queue._staging_hub())
+    queue._add(runtime, "alice", "Use 8 connections.", run=False)
+    runtime.acceptance.close_open("test")
+    queue.drain(project_db, runtime.steps[:3])
+    lease = timedelta(minutes=5)
+    step = runtime.steps[-1]
+    worker = Worker(project_db, step, 1, lease)
+
+    def fail(cur, changes, *args):
+        (item,) = changes["draft_entries"].values()
+        return {}, [], [{"entry_type": "decision", "reason": reason, "entry_ids": item["entries"]}]
+
+    with monkeypatch.context() as m:
+        m.setattr(add_commit, "_write_topics", fail)
+        for n in range(2):
+            job = project_db.claim_job(step.stage, lease)
+            assert job
+            worker.run_job(job)
+            assert project_db.claim_job(step.stage, lease) is None
+            with store.transaction() as cur:
+                cur.execute(
+                    """SELECT stage,attempt,lease_token,stage_events,organize_result,
+                    extract(epoch FROM (next_retry_time-clock_timestamp())) AS delay
+                    FROM add_jobs WHERE episode_id=%s""",
+                    (job.episode_id,),
+                )
+                row = cur.fetchone()
+                assert row["stage"] == 4 and not row["attempt"] and not row["lease_token"]
+                assert 0 < row["delay"] <= 5 * 2**n
+                retry = row["organize_result"]["retry"]
+                assert 4000 * 2**n <= retry["delay_ms"] <= 5000 * 2**n
+                assert row["stage_events"][-1]["detail"]["retry_delay_ms"] == retry["delay_ms"]
+                assert not row["organize_result"]["s4_hot"]["keys"]
+                cur.execute(
+                    "UPDATE add_jobs SET next_retry_time=now()-interval '1s' WHERE episode_id=%s",
+                    (job.episode_id,),
+                )
+    recovered = project_db.claim_job(step.stage, lease)
+    assert recovered.episode_id == job.episode_id
+    worker.run_job(recovered)
+    assert store.load_episode(recovered.episode_id)["stage"] == 5
+
+
+def test_model_backoff_never_delays_an_unrelated_queued_retry(monkeypatch):
+    from memos.project_dbs.item import JsonPart
+    from memos.project_memory.add_queue.steps import entries
+    from memos.project_memory.add_queue.steps.common import AddResult
+    from tests.project_memory.test_add_entry_retry import _job, _step
+    from tests.project_memory.test_s4_waiters import changes, failure
+
+    failures = [failure(), failure("b", reason="model_call_failed", draft_ids=["other"])]
+    receipt = {"topic_ids": [], "entries_failed": failures}
+    monkeypatch.setattr(entries, "commit_changeset", Mock(return_value=receipt))
+    plan = {"staging_episode": {"drafts": [{"draft_id": "d"}, {"draft_id": "other"}]}}
+    job = _job(space_id="s", organize_result=JsonPart.model_validate({"topic_plan": plan}))
+    cur = Mock()
+    result = AddResult(target=AddStage.DONE, data={"changeset": changes()})
+    _step(entries.EntryStep).write(cur, None, job, result)
+    data = cur.execute.call_args.args[1][1].adapted
+    assert not result.error and data["s4_hot"]["keys"] == ["experience:a"]
+    assert data["retry"]["reason"] == "MODEL_CALL_FAILED"
+    assert data["retry"]["delay_ms"] == 0

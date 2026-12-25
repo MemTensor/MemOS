@@ -177,7 +177,11 @@ def test_entry_write_keeps_the_job_in_s4_with_the_failed_drafts(monkeypatch, rea
     sql, params = cur.execute.call_args.args
     assert "stage = %s" in sql and "organize_result - 'retry'" in sql
     assert params[0] == int(AddStage.ORGANIZE_ENTRIES)
-    assert params[2:] == ("episode", int(AddStage.DONE))
+    assert params[3:] == ("episode", int(AddStage.DONE))
+    if reason == "version_conflict":
+        assert params[2] is None
+    else:
+        assert params[2].total_seconds() > 0
     payload = params[1]
     # json_value binds the payload as JSONB (psycopg2 Json wraps the plain value).
     data = payload.adapted
@@ -391,6 +395,7 @@ def test_unknown_write_failure_cannot_end_successfully(monkeypatch):
     result = AddResult(target=AddStage.DONE, data={"changeset": {}})
     _step(EntryStep).write(Mock(), None, _job(), result)
     assert result.error["reason"] == "PREPARE_FAILED"
+    assert result.data["failure_fields"]["error_type"] == "UnmappedEntry"
 
 
 def test_repair_of_unbound_episode_discards_stale_assignment_for_s3():
@@ -430,6 +435,7 @@ def test_repair_missing_source_is_not_silently_completed():
         ),
     )
     result = _step(EntryStep)._repair(job, job.organize_result.model_dump())
+    assert result.data["failure_fields"]["error_type"] == "MissingRetryDraft"
     assert result.error["reason"] == "PREPARE_FAILED"
 
 

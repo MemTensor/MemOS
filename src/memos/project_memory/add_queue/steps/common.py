@@ -217,6 +217,7 @@ class AddStep(BaseStep):
         error: str | None = None,
         reason: str | None = None,
         finished: bool = False,
+        failure_fields: dict[str, Any] | None = None,
     ) -> None:
         stage = stage_name(job.stage)
         token = job.lease_token
@@ -237,6 +238,7 @@ class AddStep(BaseStep):
                 "error": error,
                 "applied": True,
                 "usage": usage,
+                **(failure_fields or {}),
             },
         )
         if finished:
@@ -263,6 +265,8 @@ class AddStep(BaseStep):
         }
         if reason:
             result.log_fields["reason"] = reason
+        failure_fields = result.data.get("failure_fields", {})
+        result.log_fields.update(failure_fields)
         self._events(
             cur,
             job,
@@ -272,4 +276,5 @@ class AddStep(BaseStep):
             usage=result.usage,
             reason=reason,
             finished=done,
+            failure_fields=failure_fields,
         )

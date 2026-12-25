@@ -45,6 +45,7 @@ from memos.project_memory.entry_progress import _failed_drafts
 from memos.project_memory.entry_progress import _mark_committed as _mark_committed
 from memos.project_memory.entry_publish import prepare_entries
 from memos.project_memory.entry_quota import conflict_error, exhausted
+from memos.project_memory.entry_retry import retry_delay
 from memos.project_memory.extract.repair import repair_draft
 from memos.project_memory.extract.timeline_checks import language_samples
 
@@ -198,7 +199,11 @@ class EntryStep(AddStep):
                     )
         if not reasons or repaired.keys() != reasons.keys():
             return AddResult(
-                target=AddStage.DONE, error=stage_error(job, "PREPARE_FAILED", "项目记忆整理失败")
+                target=AddStage.DONE,
+                error=stage_error(job, "PREPARE_FAILED", "项目记忆整理失败"),
+                data={
+                    "failure_fields": {"failure_phase": "repair", "error_type": "MissingRetryDraft"}
+                },
             )
         for episode in plan_episodes(plan):
             drafts = []
@@ -311,14 +316,29 @@ class EntryStep(AddStep):
         invalid = bool((failures and not drafts) or failed - mapped)
         reason = "PREPARE_FAILED" if invalid else retry_reason(receipt, failures)
         if invalid:
+            result.data["failure_fields"] = {
+                "failure_phase": "commit",
+                "error_type": "UnmappedEntry",
+            }
             result.error = stage_error(job, reason, "项目记忆整理失败")
             return
+        delay = None
         other = retry.get("other_attempts", {})
         if reason not in {"VERSION_CONFLICT", "HOT_QUEUE_WAIT"}:
             other[reason] = other.get(reason, 0) + 1
+            fields = {"failure_phase": "partial", "failure_count": other[reason]}
+            result.data["failure_fields"] = fields
             if other[reason] > s4_settings().prepare_retries:
+                fields["retry_exhausted"] = True
                 result.error = exhausted(job, reason, other[reason] - 1)
                 return
+            # The timer belongs to the whole job. Never put independent
+            # queued edits to sleep because their sibling needs a repair.
+            if reason in {"PREPARE_FAILED", "MODEL_CALL_FAILED"} and not any(
+                f.get("reason") == "version_conflict" for f in failures
+            ):
+                delay = retry_delay(other[reason] - 1)
+            fields["retry_delay_ms"] = round(delay.total_seconds() * 1000) if delay else 0
         plan = _mark_committed(
             plan,
             {d["draft_id"] for d in drafts},
@@ -333,6 +353,7 @@ class EntryStep(AddStep):
             "reason": reason,
             "counts": attempts,
             "other_attempts": other,
+            "delay_ms": round(delay.total_seconds() * 1000) if delay else 0,
             "round": round_,
             "drafts": drafts,
             "at": self.ctx.clock().isoformat(),
@@ -357,6 +378,7 @@ class EntryStep(AddStep):
                         "s4_expirations": data.get("s4_expirations", 0),
                     }
                 ),
+                delay,
                 job.episode_id,
                 int(AddStage.DONE),
             ),
