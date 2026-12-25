@@ -383,8 +383,8 @@ def attach_plan(cur: Any, plan: dict, *, carrier_id: str | None = None) -> dict:
         raise StaleSnapshot("A Formation changed after this plan read the Space")
     # Sample after acquiring the Space gate. The locking SELECT may have
     # evaluated its timestamp before it started waiting for a competing S3.
-    cur.execute("SELECT clock_timestamp() AS entered")
-    out["s4_started_at"] = cur.fetchone()["entered"].timestamp()
+    cur.execute(sql.CURRENT_TIME)
+    out["s4_started_at"] = cur.fetchone()["current_time"].timestamp()
     episodes = _staged_episodes(cur, out, current if carrier_id else None)
     for ep in episodes.values():
         _fence(scope, ep["accept_time"])
