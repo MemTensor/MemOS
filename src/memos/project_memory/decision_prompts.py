@@ -271,7 +271,9 @@ version, use "latest". Never infer a fixed version from candidate rank.
 For an explicit correction to an archived history alias such as d0.h1, emit an
 archived edge from that exact alias to the new statement and set target_mode
 "fixed" on the new active action. The writer keeps this correction in history.
-If multiple earlier revisions match, reject unless the message identifies one.
+Only an incoming ID listed in a history alias's referenced_by may use that alias.
+If a named archived revision is missing or ambiguous, reject the operation.
+Never redirect it to the current decision.
 For each NEW decision that is active or superseded, include write_type.
 An independent new rule MUST use "write_type":"create", even with no prior candidates.
 Omitting write_type means "modify" and requires an existing predecessor.

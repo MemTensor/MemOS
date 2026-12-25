@@ -1258,24 +1258,45 @@ extra=extra || %s::jsonb, version=version+1,
 update_time=GREATEST(clock_timestamp(), update_time + interval '1 microsecond')
 WHERE space_id=%s AND id=%s AND entry_type='decision' AND status IN (0,1)"""
 
-RECENT_DECISION_HISTORY = """SELECT h.* FROM unnest(%s::text[]) AS root(id) CROSS JOIN LATERAL (
+REFERENCED_DECISION_HISTORY = """SELECT ref.draft,h.*
+FROM jsonb_to_recordset(%s::jsonb) AS ref(
+    draft text, roots text[], source text, ids text[], days text[], label text, previous boolean
+) CROSS JOIN LATERAL (
     SELECT id,status,parent_decision_id,content,chat_time,user_ids,
            extra->>'subject' AS subject,extra->'sources'->0->>'quote' AS quote,
-           COALESCE((extra->>'item_version')::bigint,1) AS version
-      FROM project_entries AS prior WHERE space_id=%s AND entry_type='decision'
-        AND parent_decision_id=root.id AND status=1
+           COALESCE((extra->>'item_version')::bigint,1) AS version, score.strength
+    FROM project_entries AS prior
+    CROSS JOIN LATERAL (
+        SELECT strpos(lower(ref.source),nullif(lower(prior.content),''))>0
+            OR strpos(lower(ref.source),nullif(lower(prior.extra->'sources'->0->>'quote'),''))>0
+            AS quoted
+    ) evidence
+    CROSS JOIN LATERAL (
+        SELECT CASE
+            WHEN cardinality(ref.ids)>0 THEN CASE WHEN prior.id=ANY(ref.ids) THEN 4 END
+            WHEN cardinality(ref.days)>0 THEN CASE
+                WHEN to_char(prior.chat_time AT TIME ZONE 'UTC','YYYY-MM-DD')=ANY(ref.days)
+                  OR to_char(prior.chat_time AT TIME ZONE 'UTC','MM-DD')=ANY(ref.days)
+                THEN CASE WHEN quoted THEN 3 ELSE 2 END END
+            WHEN quoted THEN 2
+            WHEN lower(split_part(translate(prior.content,'：',':'),':',1))=lower(ref.label) THEN 1
+            WHEN ref.previous AND prior.extra->>'successor_id'=prior.parent_decision_id THEN 1
+        END AS strength
+    ) score
+    WHERE space_id=%s AND entry_type='decision'
+        AND parent_decision_id=ANY(ref.roots) AND status=1 AND score.strength IS NOT NULL
         AND (extra ? 'successor_id' OR EXISTS (
             -- Older writes did not distinguish a retired rule from a settled
             -- objection. Require reciprocal, unambiguous evidence of succession.
             SELECT 1 FROM project_entries successor
             WHERE successor.space_id=prior.space_id AND successor.entry_type='decision'
               AND successor.id=prior.extra->>'status_updated_by'
-              AND (successor.id=root.id OR
-                   (successor.status=1 AND successor.parent_decision_id=root.id))
+              AND (successor.id=prior.parent_decision_id OR
+                   (successor.status=1 AND successor.parent_decision_id=prior.parent_decision_id))
               AND successor.extra->'supersedes'=jsonb_build_array(prior.id)
         ))
-      ORDER BY chat_time DESC,id LIMIT %s
-) AS h"""
+    ORDER BY score.strength DESC, id LIMIT 2
+) AS h ORDER BY ref.draft,h.strength DESC,h.id"""
 
 
 def decision_statements(*, lock: bool) -> str:
