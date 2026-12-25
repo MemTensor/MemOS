@@ -2244,7 +2244,7 @@ def _ready_edit(schema: str) -> str:
                         j.accept_time,j.episode_id)
                     OR (h.lease_until>now() AND h.lease_token=h.organize_result#>>'{{s4_hot,holder}}'
                         AND h.organize_result#>'{{s4_hot,held}}' ? k.id)))
-            OR (k.id LIKE 'decision:%%' AND EXISTS (
+            OR (j.organize_result#>'{{s4_hot,moving}}' ? k.id AND EXISTS (
                 SELECT 1 FROM {schema}.project_entries e WHERE e.space_id=j.space_id
                 AND e.id=substr(k.id,10) AND e.entry_type='decision' AND e.status=1
                 AND e.extra->>'successor_kind' IS DISTINCT FROM 'modify'))))"""

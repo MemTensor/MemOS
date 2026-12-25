@@ -60,3 +60,38 @@ def test_another_key_or_unrelated_repair_still_claimable(setup):
     _put(store, space, "second", ["a", "b"], 20)
     _put(store, space, "third", ["a"], 30, True)
     assert [_take(db).episode_id for _ in range(3)] == ["first", "second", "third"]
+
+
+def test_a_fixed_historical_queue_does_not_wake_on_each_claim(setup):
+    from tests.project_memory.test_decision_overwrite import overwrite
+    from tests.project_memory.test_decision_s4_targets import prepare, root_of
+    from tests.project_memory.test_decision_status import commit
+
+    store, _, _, _, space, db = setup
+    seed = prepare(store, stage(store, space, "seed", 1, "pool"))
+    commit(store, seed)
+    root = root_of(seed)
+    commit(store, prepare(store, stage(store, space, "replace", 2, "new value"), overwrite))
+    for i, name in enumerate(("fixed", "also_fixed", "latest")):
+        stage(store, space, name, 3, "edit")
+        action = failure(
+            "a",
+            "modify",
+            entry_type="decision",
+            roots=[root],
+            target_mode="latest" if name == "latest" else "fixed",
+            chat_time="2026-01-03T12:00:00+00:00",
+        )
+        hot = registration(changes(), [action], 0)
+        hot["entered"] = 10 + i
+        with store.transaction() as cur:
+            cur.execute(
+                "UPDATE add_jobs SET organize_result=organize_result||%s WHERE episode_id=%s",
+                (json_value({"s4_hot": hot}), name),
+            )
+    first = _take(db)
+    assert first.episode_id == "fixed"
+    assert acquire(store, space, "fixed", first.lease_token, ["decision:" + root], plan={})
+    assert _take(db).episode_id == "latest"
+    assert _take(db) is None
+    queues.release(space, first.lease_token)

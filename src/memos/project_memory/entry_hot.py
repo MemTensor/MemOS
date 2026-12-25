@@ -43,8 +43,8 @@ class HotQueues:
     ) -> bool:
         with self.lock:
             ready = {}
-            live = {claim for _, claim, _ in order if claim}
             for key in keys:
+                live = {claim for _, claim, roots in order if claim and key in roots}
                 slot = (space, key)
                 holder = self.holders.get(slot)
                 if holder and holder != token and holder in live:
@@ -102,6 +102,21 @@ def targets(failures: list[dict]) -> list[str]:
     )
 
 
+def _moving(groups: list[dict], resolved: dict) -> list[str]:
+    """Only wake for an overwrite that could still change a waiting edit's queue."""
+    return sorted(
+        {
+            "decision:" + key
+            for group in groups
+            if (failure := group["failure"]).get("entry_type") == "decision"
+            and _queued(failure)
+            and failure.get("target_mode") != "fixed"
+            for key in failure.get("roots", ())
+            if not resolved.get(key, {}).get("successor")
+        }
+    )
+
+
 def _live_waiters(cur: Any, space: str) -> list[dict]:
     """Resolve each edit separately. Fixed and moving waiters can share a predecessor."""
     cur.execute(sql.HOT_WAITERS, (space,))
@@ -135,6 +150,7 @@ def _live_waiters(cur: Any, space: str) -> list[dict]:
                 resolved.update(held.intersection(targets([failure])))
         state["keys"] = targets([g["failure"] for g in state["groups"]])
         state["held"] = sorted(resolved)
+        state["moving"] = _moving(state["groups"], chain)
     return rows
 
 
@@ -177,6 +193,7 @@ def registration(changes: dict, failures: list[dict], until: float) -> dict:
     keys = targets([g["failure"] for g in groups])
     state = {"keys": keys, "groups": groups, "until": until}
     if keys:
+        state["moving"] = _moving(groups, {})
         state["entered"] = min(g["failure"].get("queued_at", time()) for g in groups)
         state["queue_only"] = len(groups) == len(failures) and not changes.get("pending_overviews")
     return state
@@ -280,6 +297,7 @@ def acquire(
             hot["until"] = now + s4_settings().hot_seconds
         order = []
         blocked = set()
+        predecessors = {}
         before = True
         for row in waiters:
             other = row["hot"]
@@ -288,10 +306,13 @@ def acquire(
             if row["episode_id"] == owner:
                 before = False
                 continue
-            if before:
-                blocked.update(roots)
-            elif row["token"] and other.get("holder") == row["token"]:
-                blocked.update(other.get("held", other["keys"]))
+            if not before:
+                if not row["token"] or other.get("holder") != row["token"]:
+                    continue
+                roots = other.get("held", other["keys"])
+            for root in roots:
+                blocked.add(root)
+                predecessors.setdefault(root, row["episode_id"])
         blocked.intersection_update(keys)
         if blocked and plan is not None and deferred is not None:
             deferred.extend(defer_groups(plan, hot, blocked))
@@ -314,11 +335,7 @@ def acquire(
             owner,
             hot["held"] if allowed else [],
             sorted(blocked),
-            [
-                r["episode_id"]
-                for r in waiters
-                if r["episode_id"] != owner and not blocked.isdisjoint(r["hot"].get("keys", ()))
-            ][:8],
+            {k: predecessors[k] for k in sorted(blocked) if k in predecessors},
             max(0, round((now - hot.get("entered", now)) * 1000)),
         )
         return allowed
