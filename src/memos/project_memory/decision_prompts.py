@@ -229,7 +229,13 @@ d2 says "Move launch to Friday and finalize the demo list" and d3 states only th
 {"id":"d2","action":"reject","target_id":null,"reason":"No commitment to finalize a list."},
 {"id":"d3","action":"active","target_id":null,"write_type":"create","reason":"Launch moved to Friday."}]{empty_partials}}
 
-Read each subject together with its content. Identical wording for different objects
+Read each subject together with its content. Check candidate topics, titles and
+summaries against the affected object, scope and deliverable of each draft. For
+an unfiled draft use episode_summary, source_message and its quote together.
+Do not change a contract-writing decision based on a request about software docs.
+For a rule shared by multiple topics, list only the affected candidate Topic ids
+as target_topic_ids on the new active amendment. Do not change unrelated topics.
+ Identical wording for different objects
 does not justify joining, replacing or disputing them. Resolve aliases from evidence.
 Keep the subject separate when writing updated_content.
 Compare the actor, condition, object and action of each rule. Use quote and its clause

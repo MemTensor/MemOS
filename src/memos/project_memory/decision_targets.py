@@ -29,12 +29,16 @@ _CHAIN = """WITH RECURSIVE lineage AS (
     WHERE space_id=%s AND entry_type='decision' AND id=ANY(%s)
     UNION
     SELECT e.id,e.status,e.chat_time,e.parent_decision_id,e.extra FROM lineage l
-    JOIN project_entries e ON e.id=COALESCE(l.extra->>'successor_id', l.parent_decision_id)
-    WHERE e.space_id=%s AND e.entry_type='decision' AND l.status=1
+    JOIN project_entries e ON (
+        (l.status=1 AND e.id=COALESCE(l.extra->>'successor_id', l.parent_decision_id))
+        OR e.id IN (SELECT value FROM jsonb_each_text(l.extra->'topic_successors')))
+    WHERE e.space_id=%s AND e.entry_type='decision'
 )
 SELECT id, chat_time, extra->'message_seq' AS message_seq,
     extra->>'conversation_id' AS conversation_id,
     COALESCE(extra->>'successor_id',parent_decision_id) AS successor,
+    extra->'topic_successors' AS topic_successors,
+    COALESCE((extra->>'item_version')::bigint,1) AS version,
     extra->>'successor_kind' AS kind FROM lineage"""
 
 
@@ -54,11 +58,15 @@ def follow_target(chain: dict, source: str, operation: dict) -> str:
     while source in chain and source not in seen:
         seen.add(source)
         previous = chain[source]
-        successor = chain.get(previous["successor"])
+        branches = previous.get("topic_successors") or {}
+        branch = next((branches[t] for t in operation.get("topic_ids", ()) if t in branches), None)
+        successor = chain.get(branch or previous["successor"])
         if not successor:
             break
-        if previous["kind"] != "modify" and (
-            operation.get("target_mode") == "fixed" or not at_or_after(operation, successor)
+        if (
+            not branch
+            and previous["kind"] != "modify"
+            and (operation.get("target_mode") == "fixed" or not at_or_after(operation, successor))
         ):
             break
         source = successor["id"]
@@ -78,6 +86,7 @@ def modify_failure(cur: Any, space: str, batch: dict, key: str, current: dict) -
     ]
     operation = {
         "target_mode": change.get("target_mode", "latest"),
+        "topic_ids": change.get("target_topic_ids") or row.get("topic_ids", []),
         "chat_time": row["chat_time"],
         "conversation_id": row.get("conversation_id"),
         "message_seq": row.get("message_seq"),
@@ -86,8 +95,11 @@ def modify_failure(cur: Any, space: str, batch: dict, key: str, current: dict) -
         expected = batch["snapshot"][source][2]
         actual = current.get(source, (None, None, None))[2]
         target = source
-        if current.get(source, (None,))[0] == 1:
-            target = resolve_target(cur, space, source, operation)
+        if current.get(source, (None,))[0] == 1 or operation["topic_ids"]:
+            chain = lineage(cur, space, [source])
+            target = follow_target(chain, source, operation)
+            if target != source and chain[source].get("topic_successors"):
+                actual = chain[target]["version"]
         if (
             expected == actual
             and target == source
