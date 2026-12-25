@@ -1370,7 +1370,7 @@ export class PluginService {
     }
     private async sendDelivery(delivery: Record<string, any>) {
         const attempts = Number(delivery.attempts) + 1;
-        const userId = delivery.userId ?? this.config.value.userId;
+        const userId = delivery.userId ?? this.config.value.uploadUserId;
         this.deliveries.update(delivery, { status: 'sending', attempts, userId });
         try {
             const data = await this.cloud.call<{ success: boolean; task_id?: string; status?: string }>('add/message',

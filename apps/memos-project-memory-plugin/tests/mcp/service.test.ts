@@ -317,6 +317,23 @@ test('ordinary cloud reads keep their payload when task queries expose the cloud
     assert.deepEqual(await f.service.cloud.callRaw('get/status',{task_id}),expected);
     assert.deepEqual(await f.service.cloud.taskStatus(task_id),{code:0, data:expected});
 });
+test('CLI and MCP use the upload user ID only for project writes', async t => {
+    const f = await fixture(t);
+    f.service.configure({ uploadUserId: 'alice' });
+    assert.equal((await f.cli('add', 'from CLI')).status, 'ACCEPTED');
+    assert.equal((await f.call('add_materials', { messages: [{ role: 'user', content: 'from MCP' }] })).status, 'ACCEPTED');
+    assert.equal((await f.call('add_conclusions', { conclusions: ['decision'] })).status, 'ACCEPTED');
+    assert.equal((await f.cli('search', 'question')).status, 'FOUND');
+    assert.equal((await f.call('search_project_memory', { query: 'question' })).status, 'FOUND');
+    assert.equal((await f.cli('messages', '--conversation-id', 'external-source')).status, 'SUCCESS');
+    assert.equal((await f.call('get_source_messages', { conversation_id: 'external-source' })).status, 'OK');
+    assert.equal(f.calls.length, 7);
+    for (const { path, body } of f.calls) {
+        const write = path.endsWith('/add/message');
+        assert.equal(body.user_id, write ? 'alice' : 'memos-cli', path);
+        if (write) assert.deepEqual(body.space_ids, ['A']);
+    }
+});
 test('CLI and MCP project tasks share durable receipts and classified errors', async t => {
     const f = await fixture(t);
     f.service.store.bindProject('project', f.home, 'B', f.service.config.value.baseUrl, 'qwen-code');

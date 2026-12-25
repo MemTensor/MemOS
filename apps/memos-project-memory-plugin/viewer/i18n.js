@@ -258,6 +258,8 @@ const english = {
   "已恢复自动上传。暂停期间的轮次继续保留在本地。": "Automatic uploads resumed. Turns from the pause remain stored locally.",
   "请选择有效的起止日期": "Select valid start and end dates.",
   "设置已保存。": "Settings saved.",
+  "上传用户名": "Upload username",
+  "仅用于项目记忆上传。限 1–20 个英文字母、数字、下划线或连字符。": "For project memory uploads only. Use 1–20 letters (A–Z, a–z), digits, underscores or hyphens.",
   "保存失败：{0}": "Save failed: {0}",
   "后台服务需更新": "Local service update required",
   "本地服务连接失败": "Local service connection failed",

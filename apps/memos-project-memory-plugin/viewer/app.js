@@ -1652,6 +1652,7 @@ function updateApiKeyVisibility(visible = false) {
 function renderSettings() {
   const form = $('#config-form');
   form.elements.baseUrl.value = config.baseUrl ?? '';
+  form.elements.uploadUserId.value = config.uploadUserId;
   setSelectValue(form.elements.historyLookbackUnit, config.historyLookback.unit);
   form.elements.historyLookbackCount.value = config.historyLookback.count;
   form.elements.historyLookbackCount.max = config.historyLimits[config.historyLookback.unit];
@@ -1904,6 +1905,7 @@ $('#config-form').addEventListener('submit', (event) => {
   return action(form.querySelector('button[type="submit"]'), async () => {
     try {
       const body = {
+        uploadUserId: form.elements.uploadUserId.value,
         historyLookback: { count: Number(form.elements.historyLookbackCount.value), unit: form.elements.historyLookbackUnit.value },
         historyTurnLimit: Number(form.elements.historyTurnLimit.value),
       };

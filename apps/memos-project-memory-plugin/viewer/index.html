@@ -172,6 +172,10 @@
           <label for="settings-api-key">MemOS API Key</label>
           <div><input id="settings-api-key" name="apiKey" type="password" autocomplete="new-password" spellcheck="false"><button id="toggle-api-key" type="button" class="secondary" aria-label="显示 API Key" aria-controls="settings-api-key" aria-pressed="false">显示</button><button id="clear-api-key" type="button" class="secondary" aria-label="清除 API Key">清除</button></div>
         </div>
+        <label for="settings-upload-user-id">上传用户名
+          <input id="settings-upload-user-id" name="uploadUserId" type="text" required pattern="[A-Za-z0-9_\-]{1,20}" autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="upload-user-id-help">
+          <small id="upload-user-id-help">仅用于项目记忆上传。限 1–20 个英文字母、数字、下划线或连字符。</small>
+        </label>
         <h3>自动历史上传</h3>
         <div class="inline-form">
           <label class="grow">时间范围<input name="historyLookbackCount" type="number" min="1" step="1" required></label>
