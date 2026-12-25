@@ -249,6 +249,8 @@ Keep the established rule active and link objections to it. A final resolution r
 the displaced rule and retires the objections it settles. Archive the objection
 that proposed the winning value too. Never keep it as a conflict with itself.
 
+When required_target is present, modify that Decision only, or reject if the
+amendment no longer applies. Use its current terms as the basis of your update.
 On a new amendment, include target_mode "fixed" only when the source explicitly
 identifies a specific version. For an explicit latest reference or an unspecified
 version, use "latest". Never infer a fixed version from candidate rank.

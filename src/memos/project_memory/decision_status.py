@@ -21,6 +21,7 @@ from .config import decision_partial_enabled, decision_selection_enabled, decisi
 from .decision_evidence import decision_subject, decision_text, supporting_quotes
 from .decision_join import apply_joins, joined_replays, objection_replays, validate_joins
 from .decision_prompts import RESOLUTION_RETRY, SPLIT_RETRY, status_prompt
+from .decision_rebase import recover_edits, retry_sources
 from .decision_recall import prepare_vectors, retrieve, retrieve_candidates, status_guard
 from .decision_retained import materialize_retained, validate_partials
 from .decision_select import inline_inputs, inline_instructions, inline_matches, select_decisions
@@ -466,6 +467,17 @@ def _validated_status(result, old, new, known, pending, pairs, retained, matches
         change["status"] = _ACTION_STATUS[change.pop("action")]
         changes[key] = change
     _validate_writes(changes, known, pending)
+    for key in pending:
+        required = known[key].get("required_target")
+        if (
+            required
+            and key not in rejected
+            and (
+                changes.get(key, {}).get("write_type") != "modify"
+                or changes.get(required, {}).get("target_id") != key
+            )
+        ):
+            raise ModelError("dec.status retry must modify only its required_target")
     # A join may target an active row that appears later in the response.
     validate_joins(joins, changes, known, pending, pairs)
     if (
@@ -730,6 +742,7 @@ def _collect(space: str, assignments: list[dict], *, with_anchors: bool = False)
                         "id": key,
                         "episode_id": ep["id"],
                         "draft_id": d["draft_id"],
+                        **({"decision_edit": d["decision_edit"]} if d.get("decision_edit") else {}),
                         "topic_ids": [],
                         "content": d["content"],
                         "chat_time": d["chat_time"],
@@ -847,6 +860,13 @@ def plan_status(
         ids = list(rows) + list(replays.values())
         if limit:
             ids.extend(_redelivered_ids(cur, space, candidate_rows))
+        sources = retry_sources(cur, space, candidate_rows)
+        ids.extend(sources.values())
+        if selection is not None:
+            selection = list(dict.fromkeys([*selection, *sources.values()]))
+        if candidates is not None:
+            for key, source in sources.items():
+                candidates[key] = [source]
         prior = _read(cur, space, ids, selected=selection)
     # Match the original evidence independently of the history selected for the model.
     # Reuse the existing replay path for receipts, indexing and later Topic binding.
@@ -859,6 +879,9 @@ def plan_status(
         r["id"]: {"content": r["content"], "subject": decision_subject(r)} for r in prior
     }
     snapshot = _snapshot(prior)
+    recovered = recover_edits(rows, prior, sources, snapshot)
+    for key in recovered:
+        candidate_rows.pop(key, None)
     # The first validated edge survives waiting behind a hot writer. Always rebuild
     # evidence from this plan, and resolve the live parent in the commit transaction.
     queued = {
@@ -883,7 +906,9 @@ def plan_status(
     old = [
         _statement(r)
         for r in prior
-        if r["status"] != ARCHIVED and (selection is None or r["id"] in selection)
+        if r["id"] not in recovered
+        and (r["status"] != ARCHIVED or r["id"] in sources.values())
+        and (selection is None or r["id"] in selection)
     ]
     new = sorted(
         (_statement(r) for r in candidate_rows.values() if r["id"] not in snapshot),
@@ -894,6 +919,8 @@ def plan_status(
     labels = {k: f"d{i}" for i, k in enumerate(keys)}
     by_label = {v: k for k, v in labels.items()}
     for r in old + new:
+        if r["id"] in sources:
+            r["required_target"] = labels.get(sources[r["id"]])
         r["id"] = labels[r["id"]]
         for index, source in enumerate(r.get("supporting_sources", []), 1):
             source["ref"] = f"{r['id']}.s{index}"
@@ -904,7 +931,7 @@ def plan_status(
             None
             if candidates is None
             else {
-                labels[k]: [labels[prior] for prior in ids]
+                labels[k]: [labels[prior] for prior in ids if prior in labels]
                 for k, ids in candidates.items()
                 if k in labels and k not in snapshot
             }
@@ -951,6 +978,7 @@ def plan_status(
         }
         for i, c in changes.items()
     }
+    updates.update(recovered)
     updates.update({key: edge["action"] for key, edge in queued.items()})
     new_ids = {r["id"] for r in new}
     for label, change in changes.items():
