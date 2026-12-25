@@ -103,3 +103,25 @@ def test_select_compares_topic_context_before_routing():
     engine.generate.assert_not_called()
     assert inline_inputs(selected, pending)["history_topics"] == payload["history_topics"]
     assert "history_topics" in inline_instructions()
+
+
+@pytest.mark.parametrize("limit", [0, 1, 3])
+def test_experience_history_bound_is_configurable(monkeypatch, limit):
+    from memos.project_memory.experience_history import candidates
+    from memos.project_memory.merge_experience import _card_view
+    from memos.project_memory.types import ExperienceCard
+
+    card = ExperienceCard(
+        id="X",
+        task="timeout",
+        history=[{"version": v, "card": {"task": "revision" + str(v)}} for v in range(6)],
+    )
+    monkeypatch.setenv("PROJECT_MEMORY_ADD_S4_EXPERIENCE_HISTORY_LIMIT", str(limit))
+    monkeypatch.setenv("PROJECT_MEMORY_ADD_S4_EXPERIENCE_HISTORY_CHARS", "3")
+    monkeypatch.setenv("PROJECT_MEMORY_ADD_S4_EXPERIENCE_CONTEXT_CHARS", "4")
+    visible = candidates(card)["history"]
+    assert len(visible) == limit
+    assert [e["version"] for e in visible] == [5, 4, 3][:limit]
+    assert all(e["task"] == "rev" for e in visible)
+    assert _card_view(card)["task"] == "time"
+    assert card.history[-1]["card"]["task"] == "revision5"

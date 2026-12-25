@@ -27,7 +27,7 @@ from .experience_action import MODIFICATIONS, operation, reuse
 from .experience_scope import prepare_splits, select_scope
 from .judge import ModelError, noul
 from .merge_common import _submitters, citation_keys, cited_anchors, rejected_keys
-from .topic_context import invalid_action_retries, topic_cards
+from .topic_context import _number, invalid_action_retries, topic_cards
 from .types import (
     CARD_FIELDS,
     EXP_ACTIONS,
@@ -158,8 +158,9 @@ _SAME_PRACTICE = """`candidates` 里 id 为 `{cid}` 的经验卡，和 `new` 是
 
 def _card_view(card: ExperienceCard) -> dict:
     """A card as the judge reads it: the stored fields, long text shortened."""
+    width = _number("EXPERIENCE_CONTEXT_CHARS", 400)
     return {
-        key: value[:400] if isinstance(value, str) else value
+        key: value[:width] if isinstance(value, str) else value
         for key, value in card.card().items()
         if value not in (None, "")
     }
@@ -451,10 +452,11 @@ def _prepare_experience(
         c.id: {"topics": topic_cards(topics, c.topic_ids), **experience_history.candidates(c)}
         for c in candidates
     }
+    width = _number("EXPERIENCE_CONTEXT_CHARS", 400)
     context[card.id] = {
         "topics": topic_cards(topics, topic_ids),
-        "episode_summary": experience.redact(episode.get("episode_summary") or "")[:400],
-        "source_excerpt": redacted[:400],
+        "episode_summary": experience.redact(episode.get("episode_summary") or "")[:width],
+        "source_excerpt": redacted[:width],
     }
     # S2 resolves the quote to an original span. Check its coordinates before
     # allowing the redacted text to support a correction, never as validation.

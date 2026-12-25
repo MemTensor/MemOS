@@ -6,6 +6,7 @@ from dataclasses import replace
 
 from . import experience
 from .add_entry_fields import experience_version
+from .topic_context import _number
 from .types import CARD_FIELDS, EXP_CONFIRM, ExperienceCard
 
 
@@ -27,6 +28,8 @@ def _confirmed_head(records: dict[str, dict], key: str) -> str:
 
 def candidates(card: ExperienceCard) -> dict:
     """Avoid sending citations, sources, or an unbounded chain of confirmations to the LLM."""
+    limit = _number("EXPERIENCE_HISTORY_LIMIT", 5, 0)
+    width = _number("EXPERIENCE_HISTORY_CHARS", 200)
     recent = []
     seen = set()
     records = dict(_revisions(card))
@@ -36,6 +39,8 @@ def candidates(card: ExperienceCard) -> dict:
         if (row.get("source") or {}).get("action") == EXP_CONFIRM
     }
     for key, row in reversed(records.items()):
+        if len(recent) >= limit:
+            break
         if key in superseded:
             continue
         fields = row.get("card") or {}
@@ -49,14 +54,12 @@ def candidates(card: ExperienceCard) -> dict:
                 "time": row.get("time"),
                 "version": row.get("version"),
                 **{
-                    k: v[:200]
+                    k: v[:width]
                     for k, v in fields.items()
                     if k in CARD_FIELDS and isinstance(v, str) and v
                 },
             }
         )
-        if len(recent) == 5:
-            break
     return {"revision_id": experience.revision_id(card), "history": recent}
 
 
