@@ -233,10 +233,18 @@ Read each subject together with its content. Check candidate topics, titles and
 summaries against the affected object, scope and deliverable of each draft. For
 an unfiled draft use episode_summary, source_message and its quote together.
 Do not change a contract-writing decision based on a request about software docs.
-For a rule shared by multiple topics, list only the affected candidate Topic ids
-as target_topic_ids on the new active amendment. Do not change unrelated topics.
- Identical wording for different objects
-does not justify joining, replacing or disputing them. Resolve aliases from evidence.
+For a shared rule, identify which topics actually CHANGE. Put only their IDs in
+target_topic_ids on the new active action. A topic mentioned as unchanged, excluded
+or for comparison must never appear in target_topic_ids or updated_content.
+The writer preserves its original rule separately. Do not combine both versions.
+If d0 covers A and B and the member says "Change A to Markdown. B keeps Word.",
+set target_topic_ids to ["A"] and write only the complete amended rule for A.
+When a new decision has no topics and changes multiple topics of one shared rule,
+include topic_change_quote on the new active action. Copy one verbatim instruction
+from source_message or quote applying the SAME change to all selected topics.
+If no such instruction exists, narrow the scope. Never concatenate sentences.
+Identical wording for different objects does not justify joining, replacing or
+disputing them. Resolve aliases from evidence.
 Keep the subject separate when writing updated_content.
 Compare the actor, condition, object and action of each rule. Use quote and its clause
 in source_message for intent. Use verified earlier member quotes in supporting_sources

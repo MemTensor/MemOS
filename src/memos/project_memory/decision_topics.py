@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 from typing import Any
 
 from memos.project_dbs import sql
@@ -11,10 +13,30 @@ from .add_store import json_value
 from .judge import ModelError
 
 
+def _shared_instruction(action: dict, incoming: dict, parents: list[str], known: dict) -> bool:
+    """Do not combine a change and a separate statement about an unaffected sibling."""
+    source = incoming.get("source_message") or incoming.get("quote") or ""
+    quote = action.get("topic_change_quote")
+    if not isinstance(quote, str) or not quote.strip() or quote not in source:
+        return False
+    if re.search(r"(?:[。！？!?；;\n]|\.\s)\s*\S", quote):
+        return False
+    return all(
+        title in quote
+        for parent in parents
+        for topic in known[parent].get("topics", ())
+        if topic["id"] in action["target_topic_ids"]
+        and (title := topic.get("title"))
+        and title in source
+    )
+
+
 def validate_scope(action: dict, key: str, parents: list[str], known: dict) -> None:
     scopes = [{t["id"] for t in known[parent].get("topics", ())} for parent in parents]
     incoming = {t["id"] for t in known[key].get("topics", ())}
     candidates = set().union(*scopes)
+    if "topic_change_quote" in action and "target_topic_ids" not in action:
+        raise ModelError("dec.status topic_change_quote requires target_topic_ids")
     if "target_topic_ids" in action:
         ids = action["target_topic_ids"]
         if (
@@ -26,6 +48,15 @@ def validate_scope(action: dict, key: str, parents: list[str], known: dict) -> N
             or any(len(scope) > 1 and scope.isdisjoint(ids) for scope in scopes)
         ):
             raise ModelError("dec.status target_topic_ids must match the relevant candidate Topics")
+        if (
+            not incoming
+            and any(len(scope.intersection(ids)) > 1 for scope in scopes)
+            and not _shared_instruction(action, known[key], parents, known)
+        ):
+            raise ModelError(
+                "dec.status narrow target_topic_ids to changed Topics only. Multiple shared "
+                "Topics require one verbatim topic_change_quote changing them together."
+            )
     elif any(len(scope) > 1 for scope in scopes):
         if not incoming.intersection(candidates):
             raise ModelError("dec.status choose target_topic_ids for a shared predecessor")
