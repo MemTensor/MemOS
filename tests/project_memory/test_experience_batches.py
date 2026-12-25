@@ -163,7 +163,7 @@ def test_bad_batch_only_retries_itself():
     def respond(ids):
         if len(ids) == 1:
             if hub.batches.count(ids) == 1:
-                return [action("out-of-batch")]
+                return [action("out-of-batch", "update")]
             return [action(ids[0])]
         return [action(None, "add")]
 
@@ -173,12 +173,20 @@ def test_bad_batch_only_retries_itself():
     assert change["draft_entries"]["draft"]["entries"] == ["10"]
 
 
-@pytest.mark.parametrize(
-    "bad", [[], {}, [{"action": "update"}], [action("X", "update")], [action("X"), action("X")]]
-)
+@pytest.mark.parametrize("bad", [[], {}, [{"action": "update"}], [action("X", "update")]])
 def test_invalid_batch_fails_closed(bad):
-    with pytest.raises(ModelError):
-        prepare_merge(Hub(lambda _: bad), plan_with("X"))
+    hub = Hub(lambda _: bad)
+    result = prepare_merge(hub, plan_with("X"))
+    assert hub.batches == [["X"], ["X"]]
+    assert result["draft_entries"]["draft"]["dropped"]
+    assert not any(edit["append"]["experiences"] for edit in result["topics"])
+
+
+def test_duplicate_confirmation_is_applied_once():
+    hub = Hub(lambda _: [action("X"), action("X")])
+    result = prepare_merge(hub, plan_with("X"))
+    assert hub.batches == [["X"]]
+    assert len(result["topics"][0]["topic"]["experiences"][0]["sources"]) == 1
 
 
 def test_multiple_oppositions_keep_both_records_and_only_one_new_card():
@@ -243,7 +251,10 @@ def test_each_draft_sees_previous_changes_in_time_order():
     (row,) = result["topics"][0]["topic"]["experiences"]
     assert hub.seen == [[stable_entry_id("experience", "draft")]]
     assert len(row["sources"]) == 2
-    assert result["draft_entries"]["draft"] == result["draft_entries"]["later"]
+    assert (
+        result["draft_entries"]["draft"]["entries"] == result["draft_entries"]["later"]["entries"]
+    )
+    assert result["draft_entries"]["later"]["modifications"] == {}
 
 
 def test_recalled_old_card_keeps_original_membership_and_citation():
@@ -389,11 +400,12 @@ def test_guarded_update_and_match_in_one_batch_still_create_one_pending_card():
     assert new["exp_status"] == "candidate"
 
 
-def test_missing_target_after_batch_retry_falls_back_to_one_add():
+def test_missing_confirm_target_is_dropped_without_retry_or_add():
     hub = Hub(lambda ids: [action("unknown")])
     changes = prepare_merge(hub, plan_with("X"))
-    assert hub.batches == [["X"], ["X"]]
-    assert changes["draft_entries"]["draft"]["entries"] == [stable_entry_id("experience", "draft")]
+    assert hub.batches == [["X"]]
+    assert changes["draft_entries"]["draft"]["entries"] == []
+    assert changes["draft_entries"]["draft"]["dropped"]
 
 
 def test_update_keeps_null_fields_and_archives_previous_why():

@@ -409,6 +409,7 @@ def prepare_merge(
                     proposals,
                     recalled_topics,
                     mode=plan.get("experience_mode", "all"),
+                    topic_context=plan.get("topic_context"),
                     warnings=out["warnings"],
                     revised=revised,
                 )
@@ -519,7 +520,8 @@ def prepare_merge(
         out["merged_draft_ids"] = [
             did
             for did, item in out["draft_entries"].items()
-            if item["entries"] and set(item["entries"]) <= existing
+            if (item["entries"] and set(item["entries"]) <= existing)
+            or (item.get("kind") == "experience" and item.get("dropped"))
         ]
     out["recalled_topic_ids"] = []
     for tid, snap in recalled_topics.items():
