@@ -224,7 +224,22 @@ def test_status_example_is_valid_and_carries_only_the_missing_condition():
 def test_action_examples_share_one_contract(partial, screened):
     prompt = decision_prompts.status_prompt(partial=partial, screened=screened)
     examples = _status_examples(prompt)
-    assert len(examples) == (6 if partial else 5)
+    assert len(examples) == (7 if partial else 6)
+    ruling = next(
+        item for item in examples if sum(a["action"] == "archived" for a in item["actions"]) == 2
+    )
+    (winner,) = [a for a in ruling["actions"] if a["action"] == "active"]
+    assert winner["write_type"] == "overwrite"
+    assert all(a["target_id"] == winner["id"] for a in ruling["actions"] if a != winner)
+    replacement = next(
+        item
+        for item in examples
+        if any(a.get("write_type") == "overwrite" for a in item["actions"])
+    )
+    old_action, new_action = replacement["actions"]
+    assert old_action["action"] == "archived" and old_action["target_id"] == new_action["id"]
+    assert new_action["action"] == "active" and new_action["write_type"] == "overwrite"
+
     mixed = next(item for item in examples if item["actions"][0]["action"] == "reject")
     assert [row["action"] for row in mixed["actions"]] == ["reject", "reject", "active"]
     assert all(row["target_id"] is None and row["reason"] for row in mixed["actions"])

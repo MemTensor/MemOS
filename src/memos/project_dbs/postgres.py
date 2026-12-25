@@ -53,7 +53,7 @@ from memos.project_dbs.item import (
 )
 from memos.project_dbs.lookup import execute_lookup, lookup_stage
 from memos.project_dbs.message_rows import rebuild_messages
-from memos.project_dbs.pool import ProjectConnectionPool, statement_ms
+from memos.project_dbs.pool import ProjectConnectionPool, checkout, statement_ms
 from memos.project_dbs.postgres_rows import (
     attach_entries,
     entries_from_rows,
@@ -280,7 +280,7 @@ class PostgresProjectDB(BaseProjectDB):
     @contextmanager
     def _tx(self) -> Generator[Any, None, None]:
         """One transaction per block: commit on success, rollback on error."""
-        conn = self.pool.getconn()
+        conn = checkout(self.pool)
         try:
             with conn, conn.cursor() as cur:
                 yield cur
@@ -302,7 +302,7 @@ class PostgresProjectDB(BaseProjectDB):
     def transaction(
         self, timeout_ms: float | None = None, *, snapshot: bool = True
     ) -> Generator[Any, None, None]:
-        conn = self.pool.getconn()
+        conn = checkout(self.pool)
         try:
             with conn, conn.cursor() as cur:
                 lookup_stage("setup")
@@ -505,7 +505,7 @@ class PostgresProjectDB(BaseProjectDB):
 
     def get_entry(self, entry_id: str, *, cur: Any | None = None) -> AnyEntry | None:
         with self._cursor(cur) as cur:
-            # Only archived IDs redirect. Search exposes conflicts as individual decisions.
+            # Live conflicts have their own details. Historical ones resolve via the owner.
             execute_lookup(cur, sql.get_entry(self.schema), (entry_id, int(EntryStatus.ACTIVE)))
             rows = cur.fetchall()
             if not rows and entry_id.startswith("decision_"):
@@ -1117,8 +1117,7 @@ class PostgresProjectDB(BaseProjectDB):
         """All state changes require an unexpired lease on this exact job and stage."""
         # A row lock alone does not change its tuple version. PostgreSQL may have
         # evaluated the UPDATE predicate before waiting, while the lease was live.
-        if job.stage in (AddStage.EXTRACT, AddStage.ORGANIZE_ENTRIES):
-            cur.execute(sql.lock_add_job(self.schema), (job.episode_id,))
+        cur.execute(sql.lock_add_job(self.schema), (job.episode_id,))
         cur.execute(statement, (*params, job.episode_id, int(job.stage), job.lease_token))
         if cur.rowcount == 0:
             raise LeaseLostError(f"Job {job.episode_id} is no longer held in stage {job.stage}")
@@ -1196,10 +1195,11 @@ class PostgresProjectDB(BaseProjectDB):
         if job.stage == AddStage.ORGANIZE_ENTRIES and entry_run and "s4_attempt_limit" in entry_run:
             entry_run = dict(entry_run)
             budget = entry_run.pop("s4_attempt_limit")
-        elif job.stage == AddStage.ORGANIZE_ENTRIES and job.organize_result:
-            retry = job.organize_result.model_dump(mode="json").get("retry") or {}
-            budget = max(1, budget - int(retry.get("round") or 0))
         with self._tx() as cur:
+            if not count_attempt and entry_run and entry_run.get("reason") == "POOL_BUSY":
+                self._update_held_job(cur, job, sql.release_for_pool(self.schema), (delay,))
+                self._record_release(cur, job, None, entry_run, count_attempt=False)
+                return
             self._update_held_job(
                 cur,
                 job,
@@ -1239,6 +1239,8 @@ class PostgresProjectDB(BaseProjectDB):
         }
         if not count_attempt:
             detail.pop("error", None)
+            if detail["reason"] == "POOL_BUSY":
+                detail["next_stage"] = "pool_wait"
         cur.execute(
             sql.job_event(self.schema),
             ("stage_done", label, job.attempt, json_value(detail), job.episode_id),

@@ -1,0 +1,227 @@
+"""Malformed model edges cannot promote a dependent draft or leak model output."""
+
+from unittest.mock import Mock
+
+import pytest
+
+from memos.project_memory.decision_status import judge_batch
+from tests.project_memory.test_decision_status import change, event
+
+
+@pytest.mark.parametrize("bad", [["x"], {"id": "x"}])
+def test_bad_retirement_target_keeps_both_sides_out_of_storage(bad):
+    hub = Mock()
+    hub.write.return_value = {
+        "actions": [
+            change("a", "archived", bad),
+            dict(change("x", "active"), write_type="create"),
+            dict(change("y", "active"), write_type="create"),
+        ]
+    }
+    result = judge_batch(hub, [event("a", 1)], [event("x", 2), event("y", 3)], isolate_actions=True)
+    assert "a" not in result and "reject" in result["x"]
+    assert result["y"]["status"] == 0
+
+
+def test_multiple_retirements_validate_target_type_before_hashing():
+    hub = Mock()
+    hub.write.return_value = {
+        "actions": [
+            change("a", "archived", "x"),
+            change("b", "archived", "x"),
+            dict(change("x", "active", ["bad"]), write_type="overwrite"),
+            dict(change("y", "active"), write_type="create"),
+        ]
+    }
+    result = judge_batch(
+        hub, [event("a", 1), event("b", 1)], [event("x", 2), event("y", 3)], isolate_actions=True
+    )
+    assert "reject" in result["x"] and result["y"]["status"] == 0
+    assert not {"a", "b"}.intersection(result)
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        [change("x", "active"), change("x", "reject")],
+        [change("x", "join", [])],
+        [change("x", "archived", ["b"])],
+        [dict(change("x", "active"), reason="nul\x00byte")],
+        [dict(change("x", "active"), reason="bad\ud800")],
+        [change("x", [])],
+        [],
+    ],
+)
+def test_invalid_successor_drops_its_entire_component_but_keeps_a_valid_overwrite(invalid):
+    hub = Mock()
+    hub.write.return_value = {
+        "actions": [
+            change("a", "archived", "x"),
+            *invalid,
+            change("y", "join", "x"),
+            change("b", "archived", "z"),
+            dict(change("z", " ACTIVE "), write_type=" CREATE ", scope_quote=None),
+        ]
+    }
+    changes = judge_batch(
+        hub, [event("a", 1), event("b", 1)], [event(k, 3) for k in "xyz"], isolate_actions=True
+    )
+    assert all(
+        r["id"] != "z"
+        for call in hub.write.call_args_list[1:]
+        for r in call.args[2]["new_decisions"]
+    )
+    assert "a" not in changes and "reject" in changes["x"] and "reject" in changes["y"]
+    assert changes["b"]["target_id"] == "z" and changes["z"]["write_type"] == "overwrite"
+
+
+def test_unverified_split_keeps_old_rule_and_independent_create():
+    from tests.project_memory import test_decision_retained as partial
+
+    old, new, updates, split = partial._case()
+    hub, parts = Mock(), {}
+    hub.write.return_value = {
+        "actions": [*partial._actions(updates), dict(change("x", "active"), write_type="create")],
+        "partial_replacements": [split],
+        "retained_verified": {"D1": False},
+    }
+    changes = judge_batch(hub, [old], [new, event("x", 3)], retained=parts, isolate_actions=True)
+    assert not parts and "D1" not in changes and "reject" in changes["D2"]
+    assert changes["x"]["status"] == 0
+
+
+@pytest.mark.parametrize("payload", [None, {}, {"needs_evidence": True}, {"actions": [None]}])
+def test_bounded_correction_then_reject(payload):
+    hub = Mock()
+    hub.write.return_value = payload
+    changes = judge_batch(hub, [], [event("x", 3)], isolate_actions=True)
+    assert "reject" in changes["x"] and hub.write.call_count == 2
+
+
+def test_decoding_failure_is_skippable_but_provider_and_programming_failures_are_not():
+    from memos.project_memory.judge import ModelOutputError, ModelRequestError
+
+    hub = Mock()
+    hub.write.side_effect = ModelOutputError("invalid JSON")
+    assert "reject" in judge_batch(hub, [], [event("x", 3)], isolate_actions=True)["x"]
+    for failure in (ModelRequestError, TypeError):
+        hub.write.side_effect = failure("provider or code fault")
+        with pytest.raises(failure):
+            judge_batch(hub, [], [event("x", 3)], isolate_actions=True)
+
+
+def test_isolated_validation_preserves_a_verified_split_during_another_draft_retry():
+    from tests.project_memory import test_decision_retained as partial
+
+    old, new, updates, split = partial._case()
+    hub, parts = Mock(), {}
+    hub.write.side_effect = [
+        {
+            "actions": [*partial._actions(updates), change("x", "broken")],
+            "partial_replacements": [split],
+            "retained_verified": {"D1": True},
+        },
+        {"actions": [dict(change("x", "active"), write_type="create")]},
+    ]
+    changes = judge_batch(hub, [old], [new, event("x", 3)], retained=parts, isolate_actions=True)
+    assert set(changes) == {"D1", "D2", "x"} and parts["R1"]["old_id"] == "D1"
+    assert hub.write.call_args.args[2]["new_decisions"] == [event("x", 3)]
+
+
+@pytest.mark.parametrize("same_batch", [False, True])
+def test_one_bad_join_does_not_undo_its_target_or_other_confirmations(same_batch):
+    hub = Mock()
+    old, new = [event("root", 1)], [event("good", 2), event("bad", 3)]
+    actions = [
+        change("good", "join", "root"),
+        dict(change("bad", "join", "root"), confirmed_content="wrong"),
+    ]
+    if same_batch:
+        new, old = old + new, []
+        actions.append(dict(change("root", "active"), write_type="create"))
+    hub.write.return_value = {"actions": actions}
+    changes = judge_batch(hub, old, new, isolate_actions=True)
+    assert "reject" in changes["bad"] and changes["good"] == {"join": "root"}
+    assert not same_batch or changes["root"]["status"] == 0
+    hub.write.assert_called_once()
+
+
+def test_historical_amendment_cannot_outlive_a_failed_parent_change():
+    from memos.project_memory.decision_plan import independent_plans
+
+    plan = {
+        "actions": [
+            change("d4.h1", "archived", "x"),
+            dict(change("x", "active"), target_mode="fixed"),
+            change("d4", "archived", "y"),
+            change("y", "active"),
+            change("z", "reject"),
+        ]
+    }
+    old = [dict(event("d4", 3), history=[{"id": "d4.h1"}])]
+    groups = [keys for _, keys in independent_plans(plan, {"x", "y", "z"}, old)]
+    assert len(groups) == 2 and {"x", "y"} in groups
+
+
+def test_join_cannot_become_an_active_parent_when_validating_the_other_actions():
+    hub = Mock()
+    hub.write.return_value = {
+        "actions": [change("x", "join", "missing"), change("y", "archived", "x")],
+    }
+    changes = judge_batch(hub, [], [event("x", 3), event("y", 2)], isolate_actions=True)
+    assert "reject" in changes["x"] and "reject" in changes["y"]
+
+
+@pytest.mark.parametrize("bounded", [True, False])
+@pytest.mark.parametrize("recover", [True, False])
+def test_decision_json_retried_once_across_adapter_and_status(bounded, recover, caplog):
+    import json
+
+    from memos.project_memory.entry_budget import guarded
+    from memos.project_memory.judge import ModelHub
+
+    malformed = '{"private_field":'
+    valid = json.dumps({"actions": [dict(change("x", "active"), write_type="create")]})
+    llm = Mock()
+    llm.generate.side_effect = [malformed, valid if recover else malformed]
+    hub = ModelHub(llm, jev={})
+
+    def judge():
+        return judge_batch(hub, [], [event("x", 3)], isolate_actions=True)
+
+    changes = guarded(judge, lambda: None, 120) if bounded else judge()
+    assert llm.generate.call_count == 2
+    assert "private_field" not in caplog.text and "private_field" not in str(llm.generate.call_args)
+    assert ("s4_invalid_action" in caplog.text) == (not recover)
+    if recover:
+        assert changes["x"]["write_type"] == "create"
+    else:
+        assert "reject" in changes["x"]
+
+
+@pytest.mark.parametrize("retries", [1, 2])
+def test_guarded_json_repair_shares_action_budget_and_keeps_valid_siblings(
+    monkeypatch, retries, caplog
+):
+    import json
+
+    from memos.project_memory.entry_budget import guarded
+    from memos.project_memory.judge import ModelHub
+
+    monkeypatch.setenv("PROJECT_MEMORY_ADD_S4_INVALID_ACTION_RETRIES", str(retries))
+    first = {"actions": [dict(change("x", "active"), write_type="create"), change("y", "broken")]}
+    corrected = {"actions": [dict(change("y", "active"), write_type="create")]}
+    llm = Mock()
+    llm.generate.side_effect = [json.dumps(first), '{"truncated":', json.dumps(corrected)]
+    hub = ModelHub(llm, jev={})
+    hub.write = Mock(wraps=hub.write)
+    x, y = event("x", 2), event("y", 3)
+    changes = guarded(lambda: judge_batch(hub, [], [x, y], isolate_actions=True), lambda: None, 120)
+    assert llm.generate.call_count == retries + 1
+    assert all(call.args[2]["new_decisions"] == [y] for call in hub.write.call_args_list[1:])
+    assert changes["x"]["write_type"] == "create"
+    assert ("s4_invalid_action" in caplog.text) == (retries == 1)
+    if retries == 1:
+        assert "reject" in changes["y"]
+    else:
+        assert changes["y"]["write_type"] == "create"

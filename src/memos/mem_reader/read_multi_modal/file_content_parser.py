@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 from tqdm import tqdm
 
-from memos.context.context import ContextThreadPoolExecutor
+from memos.context.context import ContextThreadPoolExecutor, get_model_log_fields
 from memos.embedders.base import BaseEmbedder
 from memos.llms.base import BaseLLM
 from memos.log import get_logger
@@ -130,7 +130,10 @@ class FileContentParser(BaseMessageParser):
                 temp_file.write(response.content)
             return "", temp_file.name, False
         except Exception as e:
-            logger.error(f"[FileContentParser] URL processing error: {e}")
+            if get_model_log_fields().get("scope") == "attachment.file":
+                logger.info("[FileContentParser] URL processing error_type=%s", type(e).__name__)
+            else:
+                logger.error("[FileContentParser] URL processing error: %s", e)
             return f"[File URL download failed: {url_str}]", None, False
 
     def _is_oss_md(self, url: str) -> bool:

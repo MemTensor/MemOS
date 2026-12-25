@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 
 from memos.project_memory.add_limits import LIMITS
 from memos.project_memory.experience import MAX_STEPS, steps
-from memos.project_memory.judge import ModelError
+from memos.project_memory.judge import ModelError, log_model_issue
 from memos.project_memory.types import EXP_FAILED
 
 from .common import _bounded_input, _json_size, _shorten
@@ -157,19 +157,31 @@ def review_drafts(
 
     # Use filtered copies only. Never pass prior Episodes or raw tool arguments to the reviewer.
     _bounded_input([], rows, budget)
-    for batch in _batches(items, budget):
+    for index, batch in enumerate(_batches(items, budget)):
         result = hub.write(SCOPE, prompt(lang), {"episode": rows, "drafts": batch})
-        reviews = result.get("reviews") if isinstance(result, dict) else None
-        pending = {item["draft_id"]: len(item["steps"]) for item in batch}
-        if not isinstance(reviews, list) or len(reviews) != len(pending):
-            raise ModelError(f"{SCOPE}: expected one review per draft")
-        for review in reviews:
-            key = review.get("draft_id") if isinstance(review, dict) else None
-            if not isinstance(key, str) or key not in pending:
-                raise ModelError(f"{SCOPE}: unknown or duplicate draft id")
-            reason, step = _check(review, pending.pop(key))
-            if reason:
-                rejected[key] = (reason, step)
+        try:
+            reviews = result.get("reviews") if isinstance(result, dict) else None
+            pending = {item["draft_id"]: len(item["steps"]) for item in batch}
+            if not isinstance(reviews, list) or len(reviews) != len(pending):
+                raise ModelError(f"{SCOPE}: expected one review per draft")
+            for review in reviews:
+                key = review.get("draft_id") if isinstance(review, dict) else None
+                if not isinstance(key, str) or key not in pending:
+                    raise ModelError(f"{SCOPE}: unknown or duplicate draft id")
+                reason, step = _check(review, pending.pop(key))
+                if reason:
+                    rejected[key] = (reason, step)
+        except ModelError as exc:
+            log_model_issue(
+                SCOPE,
+                "validation",
+                action="propagate",
+                field="reviews",
+                error=exc,
+                index=index,
+                count=len(batch),
+            )
+            raise
 
     kept = []
     for draft in drafts:

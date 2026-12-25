@@ -177,7 +177,12 @@ def test_postgres_entry_membership_after_worker_restart(
                 )
             )
         if scope == "dec.status":
-            return {"actions": [change(row["id"], "active") for row in inputs["new_decisions"]]}
+            return {
+                "actions": [
+                    dict(change(row["id"], "active"), write_type="create")
+                    for row in inputs["new_decisions"]
+                ]
+            }
         return base(scope, prompt, inputs)
 
     hub.write.side_effect = write

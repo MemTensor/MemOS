@@ -5,25 +5,54 @@ from __future__ import annotations
 from typing import Any
 
 
-def _failed_drafts(changeset: dict, failures: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """The drafts behind the entries that failed, one item per draft, with a reason."""
-    reasons: dict[str, str] = {}
+def applies_to(failure: dict, draft_id: str) -> bool:
+    """Legacy receipts only identify entries. New ones narrow this to their origin."""
+    owners = failure.get("deferred_drafts") or failure.get("draft_ids")
+    return not owners or draft_id in owners
+
+
+def _index(failures: list[dict]) -> dict[str, list[dict]]:
+    index = {}
     for failure in failures:
-        reason = failure.get("reason") or "entry_failed"
-        for entry_id in failure.get("entry_ids") or []:
-            reasons.setdefault(entry_id, reason)
-    out: dict[str, dict[str, Any]] = {}
-    for draft_id, written in (changeset.get("draft_entries") or {}).items():
-        entries = written.get("entries") or []
-        reason = next((reasons[entry] for entry in entries if entry in reasons), None)
-        if reason is None:
-            continue
-        out[draft_id] = {
-            "draft_id": draft_id,
-            "kind": written.get("kind") or "entry",
-            "reason": reason,
-        }
-    return list(out.values())
+        for entry in failure.get("entry_ids", ()):
+            index.setdefault(entry, []).append(failure)
+    return index
+
+
+def _failed_drafts(changeset: dict, failures: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Report just the operations that actually failed, even on a shared entry."""
+    index = _index(failures)
+    out = []
+    for did, written in (changeset.get("draft_entries") or {}).items():
+        failure = next(
+            (
+                f
+                for eid in written.get("entries", ())
+                for f in index.get(eid, ())
+                if applies_to(f, did)
+            ),
+            None,
+        )
+        if failure is not None:
+            out.append(
+                {
+                    "draft_id": did,
+                    "kind": written.get("kind") or "entry",
+                    "reason": failure.get("reason") or "entry_failed",
+                }
+            )
+    return out
+
+
+def _keep_edits(draft: dict, operations: list[dict]) -> None:
+    """Persist the original, scoped edit instead of retrying a complete old card."""
+    actions = {}
+    for failure in operations:
+        if edit := failure.get("decision_edit"):
+            draft["decision_edit"] = edit
+        actions.update(failure.get("experience_actions") or {})
+    if actions:
+        draft["experience_actions"] = actions
 
 
 def _mark_committed(
@@ -34,8 +63,10 @@ def _mark_committed(
     required: set[str] | None = None,
     *,
     only_written: bool = False,
+    failures: list[dict] | None = None,
 ) -> dict:
     """Mark every plan draft except the failed ones as committed (S2 only repairs those)."""
+    index = _index(failures or [])
     for topic, episode in [
         (a["topic"]["id"] if "topic" in a else None, ep)
         for a in plan.get("assignments", [])
@@ -49,6 +80,16 @@ def _mark_committed(
             if draft.get("committed") and topic and topic not in item.get("owners", {}):
                 continue
             draft["committed"] = did not in failed_ids
+            owned = failed_entries or set()
+            if failures is not None and not draft["committed"]:
+                affected = [
+                    f
+                    for eid in item.get("entries", ())
+                    for f in index.get(eid, ())
+                    if applies_to(f, did)
+                ]
+                owned = {eid for f in affected for eid in f.get("entry_ids", ())}
+                _keep_edits(draft, affected)
             if item.get("unresolved"):
                 continue
             if not draft["committed"] and item.get("entries"):
@@ -56,11 +97,11 @@ def _mark_committed(
                 owners = item.get("owners", {})
                 if owners:
                     local = set(owners.get(topic, item["entries"]))
-                    if not local.intersection(failed_entries or ()):
+                    if not local.intersection(owned):
                         draft["committed"] = True
                         continue
                 entries = set(item["entries"])
-                failed = entries.intersection(failed_entries or ())
+                failed = entries.intersection(owned)
                 committed = set(draft.get("committed_entry_ids", ()))
                 draft["committed_entry_ids"] = sorted(committed | (entries - failed))
                 if item.get("refresh_candidates"):
@@ -85,6 +126,7 @@ def advance_plan(plan: dict, changes: dict, failures: list[dict]) -> dict:
         written,
         failed,
         {k for f in failures for k in f.get("required", [])},
+        failures=failures,
     )
     for a in plan.get("assignments", []):
         a["overview_done"] = a["topic"]["id"] not in changes.get("pending_overviews", [])

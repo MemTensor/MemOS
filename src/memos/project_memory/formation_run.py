@@ -11,7 +11,9 @@ from memos.project_dbs import sql
 from memos.project_dbs.exceptions import LeaseLostError
 
 from .add_store import json_value, load_episode, read_space
+from .config import s4_settings
 from .entry_budget import MAX_SECONDS
+from .entry_conflicts import lock_space
 
 
 if TYPE_CHECKING:
@@ -104,6 +106,14 @@ class FormationRun:
             part = {
                 **plan,
                 "assignments": assignments,
+                **{
+                    field: {
+                        did: draft
+                        for did, draft in plan.get(field, {}).items()
+                        if draft["episode_id"] == eid
+                    }
+                    for field in ("s4_conflicts", "s4_committed")
+                },
                 "staged_updates": [u for u in plan["staged_updates"] if u["episode_id"] == eid],
                 "attachment": {
                     "owner": eid,
@@ -129,7 +139,7 @@ class FormationRun:
 
     def claim(self, force: bool) -> tuple[dict | None, str | None]:
         with self.store.transaction() as cur:
-            scope = read_space(cur, self.space, lock=True)
+            scope = lock_space(cur, self.space, self.owner, "formation_claim")
             owner = load_episode(cur, self.owner, lock=True)
             if not scope or not owner or owner["space_id"] != self.space:
                 return None, "FORMATION_REJECTED"
@@ -140,9 +150,15 @@ class FormationRun:
             if not plan or plan["attachment"] != self.attachment:
                 return None, "FORMATION_CONFLICT"
             now = scope["commit_clock"].timestamp()
+            self.claimed_at = now
             state = data.get("formation_run") or {}
             if state.get("key") != self.attachment["key"]:
                 state = {"key": self.attachment["key"], "records": {}, "failures": 0}
+            # Legacy counters mixed version conflicts, claims and provider
+            # errors. They are not evidence that an operation has timed out.
+            if state.get("reason") == "VERSION_CONFLICT" and not state.get("operation_limits"):
+                state["failures"] = 0
+            state["operation_limits"] = True
             self.state = state
             expired = bool(state.get("token"))
             if expired:
@@ -159,11 +175,11 @@ class FormationRun:
             if (
                 state["failures"] >= 2
                 and not state.get("expired")
+                and "provider_deadline" not in state
                 and state.get("reason")
                 in {
                     "PREPARE_FAILED",
                     "MODEL_CALL_FAILED",
-                    "VERSION_CONFLICT",
                     "FORMATION_REJECTED",
                 }
             ):
@@ -176,6 +192,11 @@ class FormationRun:
                         self._write(cur)
                     return None, state["reason"]
                 state.update(failures=2)
+                state.pop("provider_deadline", None)
+            if self.hot:
+                cur.execute(sql.FORMATION_EDIT_READY, (self.space, self.owner, self.owner))
+                if not cur.fetchone():
+                    return None, "HOT_QUEUE_WAIT"
             state.pop("expired", None)
             state.update(token=self.token, until=now + MAX_SECONDS + 15)
             self._write(cur)
@@ -195,9 +216,22 @@ class FormationRun:
             self.state["records"].update(delta)
             self._write(cur)
 
-    def release(self, reason: str, *, terminal: bool = False, deferred: bool = False) -> None:
+    def release(
+        self, reason: str, *, terminal: bool = False, deferred: bool = False, outage: bool = False
+    ) -> None:
         with self.store.transaction() as cur:
             self._check(cur)
+            deferred = deferred or reason in {"VERSION_CONFLICT", "HOT_QUEUE_WAIT"}
+            # A provider outage says nothing about individual inputs. Preserve
+            # the batch and its checkpoints instead of isolating its members.
+            if outage:
+                until = self.state.setdefault(
+                    "provider_deadline", self.claimed_at + s4_settings().provider_timeout_seconds
+                )
+                terminal = self.claimed_at >= until
+                deferred = not terminal
+            elif reason != "POOL_BUSY":
+                self.state.pop("provider_deadline", None)
             count = self.state["failures"] + int(not deferred)
             self.state.update(reason=reason, token=None, failures=3 if terminal else count)
             self._write(cur)
@@ -269,15 +303,15 @@ class FormationPlanning:
                 raise StaleSnapshot("Formation planning lost ownership")
             return attach_plan(cur, plan)
 
-    def finish(self, success: bool) -> None:
+    def finish(self, success: bool, *, pool_busy: bool = False) -> None:
         state = (
             {}
             if success
             else {
                 "formation_planning": {
                     "key": self.key,
-                    "reason": "MODEL_CALL_FAILED",
-                    "failures": self.failures + 1,
+                    "reason": "POOL_BUSY" if pool_busy else "MODEL_CALL_FAILED",
+                    "failures": self.failures + int(not pool_busy),
                 }
             }
         )

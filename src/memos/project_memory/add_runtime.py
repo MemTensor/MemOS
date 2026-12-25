@@ -25,7 +25,8 @@ from typing import TYPE_CHECKING, Any
 from memos.context.context import model_log_context
 from memos.llms.usage import EMBEDDING, expect_usage
 from memos.log import get_logger
-from memos.project_dbs.exceptions import LeaseLostError, ProjectDBError
+from memos.project_dbs.exceptions import LeaseLostError
+from memos.project_dbs.pool import is_pool_busy, wait_for_capacity
 
 from .add_acceptance import AddAcceptance
 from .add_algorithm import (
@@ -43,13 +44,16 @@ from .add_queue import AddQueue, QueueSettings
 from .add_queue.recovery import AddRecovery
 from .add_queue.steps import EntryStep, ExtractStep, SegmentStep, StepContext, TopicStep
 from .add_vectors import SourceVectors
+from .config import s4_settings
 from .entry_budget import guarded
 from .entry_checkpoint import checkpoints
+from .entry_conflicts import emit, retry_reason, wait_events
 from .entry_groups import refresh_candidates
 from .entry_hot import acquire, carry_deferred, queues
 from .entry_publish import prepare_entries
+from .entry_retry import failure_reason, request_outage
 from .formation_run import FormationPlanning, FormationRun, formation_session
-from .judge import ModelError
+from .judge import ModelError, ModelRequestError
 
 
 if TYPE_CHECKING:
@@ -65,15 +69,20 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 
-def _formation_result(results: list[dict]) -> dict[str, Any]:
+def _formation_result(results: list[dict], *, isolated: bool = False) -> dict[str, Any]:
     """Keep the last batch's status and all committed receipts, even on partial failure."""
     if len(results) == 1:
         return results[0]
     completed = [r for r in results if r["ran"]]
     if not completed:
         return results[-1]
-    # A quarantined member does not invalidate committed siblings.
-    last = next((r for r in reversed(results) if not r.get("exhausted")), completed[-1])
+    # A retrying isolated member cannot hide successful siblings. A flush
+    # over successive pages must still expose a failure on its final page.
+    last = (
+        completed[-1]
+        if isolated
+        else next((r for r in reversed(results) if not r.get("exhausted")), completed[-1])
+    )
     return {
         **last,
         "formation_version": completed[-1]["formation_version"],
@@ -194,7 +203,8 @@ class EpisodeAddRuntime:
                 "status": "completed",
             }
         accepted = self.acceptance.accept(request)
-        self._after_commit(accepted)
+        with model_log_context(task_id=accepted.task_id):
+            self._after_commit(accepted)
         return {
             "success": True,
             "task_id": accepted.task_id,
@@ -288,8 +298,15 @@ class EpisodeAddRuntime:
         """Resume interrupted Formation and run batches due by count or elapsed time."""
         results = []
         # An interrupted Formation may have attached its last staged Episode already.
-        pending_spaces = pending_formation_spaces(self.store)
-        for space_id in dict.fromkeys([*pending_spaces, *self.store.staged_space_ids()]):
+        try:
+            with wait_for_capacity(s4_settings().pool_wait_seconds):
+                pending_spaces = pending_formation_spaces(self.store)
+                staged_spaces = self.store.staged_space_ids()
+        except Exception as exc:
+            if is_pool_busy(exc):
+                return results
+            raise
+        for space_id in dict.fromkeys([*pending_spaces, *staged_spaces]):
             if self._stopped.is_set():
                 break
             try:
@@ -342,7 +359,8 @@ class EpisodeAddRuntime:
             with formation_session(self.db.config, space_id) as acquired:
                 if not acquired:
                     return {**outcome, "reason": "FORMATION_RUNNING"}
-                return self._form_locked(space_id, force=force)
+                with wait_for_capacity(s4_settings().pool_wait_seconds):
+                    return self._form_locked(space_id, force=force)
         finally:
             planning.release()
 
@@ -351,13 +369,20 @@ class EpisodeAddRuntime:
         results = []
         try:
             resumed = set()
+            waiting = False
             for plan in pending_formation_plans(self.store, space_id):
                 result = self._complete_formation(plan, force=force)
                 results.append(result)
+                # Discovery order need not match edit FIFO. A later plan may
+                # be the very owner needed to unblock the current one.
+                if result.get("reason") in {"HOT_QUEUE_WAIT", "POOL_BUSY"}:
+                    waiting = True
+                    continue
                 if not result["ran"] and not result.get("exhausted"):
                     return _formation_result(results)
                 resumed.update(u["episode_id"] for u in plan["staged_updates"])
-            if not force and any(r["ran"] for r in results):
+            # Never plan a new batch over the pending assignments.
+            if waiting or (not force and any(r["ran"] for r in results)):
                 return _formation_result(results)
 
             space = self.store.read_space(space_id)
@@ -377,6 +402,10 @@ class EpisodeAddRuntime:
         except (EpisodeFenceError, DraftWitnessError):
             self._back_off(space_id)
             results.append({**outcome, "reason": "FORMATION_REJECTED"})
+        except Exception as exc:
+            if not is_pool_busy(exc):
+                raise
+            results.append({**outcome, "reason": "POOL_BUSY", "exhausted": False})
         return _formation_result(results) if results else {**outcome, "reason": "NO_STAGED"}
 
     def _formation_batches(
@@ -438,8 +467,9 @@ class EpisodeAddRuntime:
                     space = {**space, "formation_version": result["formation_version"]}
                 elif not result.get("exhausted"):
                     break
-            return _formation_result(results)
+            return _formation_result(results, isolated=True)
 
+        @model_log_context(episode_id=intake.owner, attempt=str(intake.failures))
         def prepare():
             candidates, titles = self.store.read_candidate_snapshot(
                 staged, recall_formation_candidates
@@ -454,13 +484,19 @@ class EpisodeAddRuntime:
                 count_attempt=not force,
             )
 
-        success = False
+        success = busy = False
         try:
             plan = guarded(prepare, lambda: None, 120)
             if plan["formation"] is None:
                 raise ModelError("Formation unavailable")
-            if plan["assignments"]:
-                plan = intake.attach(plan)
+            if not plan["assignments"]:
+                # This batch has no detached owner. Hold the planning lease
+                # until the unassigned staging updates are committed.
+                result = self._complete_formation(plan, force=force, planning=intake)
+                success = result["ran"]
+                busy = result.get("reason") == "POOL_BUSY"
+                return result
+            plan = intake.attach(plan)
             success = True
         except DraftWitnessError:
             # A missing source belongs to this input. Do not interrupt the
@@ -468,14 +504,19 @@ class EpisodeAddRuntime:
             if intake.failures < 2:
                 raise
             return {**outcome, "reason": "FORMATION_REJECTED", "exhausted": True}
-        except (ModelError, TimeoutError):
+        except Exception as exc:
+            if is_pool_busy(exc):
+                busy = True
+                return {**outcome, "reason": "POOL_BUSY", "exhausted": False}
+            if not isinstance(exc, ModelError | TimeoutError):
+                raise
             exhausted = intake.failures + 1 >= 3
             if not exhausted:
                 self._back_off(space_id)
             logger.warning("Formation planning failed attempt=%d", intake.failures + 1)
             return {**outcome, "reason": "FORMATION_MODEL_UNAVAILABLE", "exhausted": exhausted}
         finally:
-            intake.finish(success)
+            intake.finish(success, pool_busy=busy)
         return self._complete_formation(plan, force=force)
 
     def _prepare_formation(self, plan: dict) -> dict:
@@ -492,21 +533,49 @@ class EpisodeAddRuntime:
         refresh_candidates(self.store, changeset)
         return changeset
 
-    def _complete_formation(self, plan: dict, *, force: bool = False) -> dict[str, Any]:
+    def _complete_formation(
+        self, plan: dict, *, force: bool = False, planning: FormationPlanning | None = None
+    ) -> dict[str, Any]:
+        try:
+            with wait_for_capacity(s4_settings().pool_wait_seconds):
+                return self._run_formation(plan, force=force, planning=planning)
+        except Exception as exc:
+            if not is_pool_busy(exc):
+                raise
+            # No ownership was granted, or the database was still full at
+            # release. A later scan rechecks the actual lease in storage.
+            return {
+                "space_id": plan["space_id"],
+                "ran": False,
+                "reason": "POOL_BUSY",
+                "exhausted": False,
+            }
+
+    def _run_formation(
+        self, plan: dict, *, force: bool, planning: FormationPlanning | None = None
+    ) -> dict[str, Any]:
         outcome = {"space_id": plan["space_id"], "ran": False}
         if not plan.get("attachment"):
-            committed = commit_formation(self.store, self._prepare_formation(plan))
+            if planning is None:
+                raise StaleSnapshot("Missing Formation planning claim")
+            changeset = self._prepare_formation(plan)
+            changeset["planning_owner"] = planning.owner
+            changeset["planning_token"] = planning.token
+            committed = commit_formation(self.store, changeset)
         else:
             run = FormationRun(self.store, plan)
             plan, reason = run.claim(force)
             if run.split:
                 return _formation_result(
-                    [self._complete_formation(p, force=force) for p in run.split]
+                    [self._complete_formation(p, force=force) for p in run.split], isolated=True
                 )
             if reason:
                 return {**outcome, "reason": reason, "exhausted": run.state.get("failures", 0) >= 3}
-            terminal = deferred_only = False
+            terminal = deferred_only = outage = False
             deferred = []
+            phase = "prepare"
+            run.state.pop("failure_phase", None)
+            run.state.pop("error_type", None)
             try:
                 if not acquire(
                     self.store,
@@ -517,9 +586,12 @@ class EpisodeAddRuntime:
                     plan=plan,
                     deferred=deferred,
                 ):
-                    run.release("VERSION_CONFLICT", deferred=True)
+                    run.release("HOT_QUEUE_WAIT", deferred=True)
                     return {**outcome, "reason": "FORMATION_RUNNING"}
-                with checkpoints(run.state["records"], run.persist):
+                with (
+                    model_log_context(episode_id=run.owner, attempt=str(run.state["failures"])),
+                    checkpoints(run.state["records"], run.persist),
+                ):
                     changeset = guarded(
                         lambda: prepare_entries(
                             replace(
@@ -530,6 +602,7 @@ class EpisodeAddRuntime:
                             plan,
                             self._prepare_formation,
                             run=run,
+                            deferred=deferred,
                         ),
                         lambda: None,
                         120,
@@ -537,39 +610,46 @@ class EpisodeAddRuntime:
                 changeset["formation_token"] = run.token
                 changeset["hot_until"] = run.hot_until
                 carry_deferred(changeset, deferred)
+                phase = "commit"
                 committed = commit_formation(self.store, changeset)
+                emit(wait_events(changeset, changeset.get("deferred_failures", [])))
                 if committed.get("remaining_plan"):
-                    deferred_only = bool(
-                        deferred
-                        and not committed.get("pending_overviews")
-                        and all(f.get("deferred") for f in committed["entries_failed"])
-                    )
-                    reason = (
-                        "MODEL_CALL_FAILED"
-                        if committed.get("metadata_failed") or changeset.get("model_failures")
-                        else "VERSION_CONFLICT"
-                    )
+                    reason = retry_reason(committed, committed["entries_failed"])
+                    outage = request_outage(committed["entries_failed"])
+                    deferred_only = reason in {"HOT_QUEUE_WAIT", "VERSION_CONFLICT"}
             except LeaseLostError:
                 return {**outcome, "reason": "FORMATION_CONFLICT"}
             except StaleSnapshot:
-                reason = "VERSION_CONFLICT"
+                reason = "SNAPSHOT_CHANGED"
             except (EpisodeFenceError, DraftWitnessError):
                 reason = "FORMATION_REJECTED"
                 terminal = True
-            except (ModelError, TimeoutError):
-                reason = "MODEL_CALL_FAILED"
-            except (ConnectionError, ProjectDBError):
-                reason = "STORE_UNAVAILABLE"
             except Exception as exc:
-                logger.warning("Formation preparation failed (%s)", type(exc).__name__)
-                reason = "PREPARE_FAILED"
+                if is_pool_busy(exc):
+                    reason = "POOL_BUSY"
+                    deferred_only = True
+                else:
+                    reason = failure_reason(exc)
+                    outage = isinstance(exc, ModelRequestError)
+                    run.state.update(failure_phase=phase, error_type=type(exc).__name__)
             finally:
                 queues.release(run.space, run.token)
             if reason:
-                run.release(reason, terminal=terminal, deferred=deferred_only)
-                logger.warning(
-                    "Formation failed reason=%s attempt=%d", reason, run.state["failures"]
-                )
+                try:
+                    run.release(reason, terminal=terminal, deferred=deferred_only, outage=outage)
+                except LeaseLostError:
+                    # Only the current owner may record a retry or a failure.
+                    return {**outcome, "reason": "FORMATION_CONFLICT"}
+                if not deferred_only and not outage:
+                    logger.warning(
+                        "Formation failed reason=%s attempt=%d episode_id=%s space_id=%s phase=%s error_type=%s",
+                        reason,
+                        run.state["failures"],
+                        run.owner,
+                        run.space,
+                        phase,
+                        run.state.get("error_type"),
+                    )
                 return {**outcome, "reason": reason, "exhausted": run.state["failures"] >= 3}
         return {
             **outcome,

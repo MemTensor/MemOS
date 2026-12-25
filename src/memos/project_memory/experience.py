@@ -55,7 +55,11 @@ def redact(s: str | None) -> str | None:
 
 
 def merge_payload(
-    card: ExperienceCard, cands: list[ExperienceCard], *, quote: str | None = None
+    card: ExperienceCard,
+    cands: list[ExperienceCard],
+    *,
+    quote: str | None = None,
+    context: dict | None = None,
 ) -> tuple[dict, list[dict]]:
     new = {
         "id": "new",
@@ -63,6 +67,7 @@ def merge_payload(
         "status": card.exp_status,
         "signal": card.signal,
         **card.card(),
+        **(context or {}).get(card.id, {}),
     }
     if (
         quote
@@ -79,6 +84,7 @@ def merge_payload(
             "confidence": c.confidence,
             "version": c.version,
             **c.card(),
+            **(context or {}).get(c.id, {}),
         }
         for c in cands
     ]
@@ -91,11 +97,15 @@ def merge(
     cands: list[ExperienceCard],
     *,
     lang: str | None = None,
+    context: dict | None = None,
+    validation_error: str | None = None,
     quote: str | None = None,
 ) -> list[dict[str, Any]]:
     import json
 
-    new, olds = merge_payload(card, cands, quote=quote)
+    new, olds = merge_payload(card, cands, quote=quote, context=context)
+    if validation_error:
+        new["validation_error"] = validation_error
     return hub.write(
         "exp.merge",
         EXP_MERGE_EN if (lang or card_language(card)) == "en" else EXP_MERGE,
@@ -214,6 +224,12 @@ def _clip(c: float) -> float:
     return round(max(0.0, min(CONF_MAX, c)), 4)
 
 
+def revision_id(card: ExperienceCard) -> str:
+    """Historical events are append-only, even when the content version stays the same."""
+    ordinal = sum(not row.get("parent_revision_id") for row in card.history)
+    return f"{card.id}@{ordinal}"
+
+
 def _archive_version(
     store: ExperienceStore, k: ExperienceCard, reason: str, replaced_by: str
 ) -> None:
@@ -227,6 +243,13 @@ def _archive_version(
     k.history.append(
         {
             "version": k.version,
+            "revision_id": revision_id(k),
+            "user_ids": list(k.author_ids),
+            "confidence": k.confidence,
+            "exp_status": k.exp_status,
+            "source_count": len(k.sources),
+            "signal": k.signal,
+            "last_supported_at": k.last_supported_at,
             "memory": k.memory_text,
             "update_type": "duplicate",
             "archived_memory_id": snap.id,
@@ -321,6 +344,9 @@ def apply(
     seen_conv = {s.get("conversation_id") for s in k.sources}
     ev = _evidence(action, card, ep)
     before = k.confidence
+    if action in (EXP_CONFIRM, EXP_UPDATE, EXP_REFUTE):
+        # Snapshot the *previous* witnesses and effective time, before adding the new one.
+        _archive_version(store, k, reason, ev["message_id"])
     # PRD：归入已有经验时 time 取最近一次，user_ids 补充新的成员（证实、更新、反驳都算）
     k.time = later(k.time, card.time)
     for a in card.author_ids:
@@ -331,7 +357,6 @@ def apply(
         if not (ev["injected"] and not signaled) and ep.conversation_id not in seen_conv:
             k.confidence = _clip(k.confidence + 0.05)
     elif action in (EXP_UPDATE, EXP_REFUTE):
-        _archive_version(store, k, reason, ev["message_id"])
         for f in MERGE_CARD_FIELDS:
             if f != "validation" and merged and f in merged and merged[f] is not None:
                 setattr(k, f, merged[f])

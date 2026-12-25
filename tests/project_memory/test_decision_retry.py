@@ -11,12 +11,9 @@ from memos.project_dbs.item import AddStage
 from memos.project_memory import decision_status
 from memos.project_memory.add_extraction import jsonable
 from memos.project_memory.add_queue import Worker
-from memos.project_memory.add_queue.steps import entries
 from memos.project_memory.add_store import json_value
-from memos.project_memory.config import S4Settings
 from memos.project_memory.decision_status import judge_batch
 from memos.project_memory.entry_checkpoint import checkpoints, decision_versions
-from memos.project_memory.entry_quota import RetryQuota
 from memos.project_memory.judge import Answer, ModelError
 from tests.project_memory import test_add_runtime as queue
 from tests.project_memory import test_decision_retained as partial
@@ -152,17 +149,11 @@ def test_malformed_field_cannot_poison_checkpoint():
     assert "unknown action ID" in hub.write.call_args.args[2]["validation_error"]
 
 
-@pytest.mark.parametrize(("recover", "bump_version"), [(True, False), (False, False), (True, True)])
-def test_claims_refresh_recall_and_carry_feedback_until_recovery_or_quota_exhaustion(
-    setup, monkeypatch, recover, bump_version
-):
+@pytest.mark.parametrize("recover", [False, True])
+def test_invalid_action_repaired_or_dropped_in_one_claim(setup, monkeypatch, recover, caplog):
     monkeypatch.setenv("PROJECT_MEMORY_DECISION_STATUS_TOP_K", "16")
     monkeypatch.setenv("PROJECT_MEMORY_DECISION_SELECT", "true")
     monkeypatch.setenv("PROJECT_MEMORY_DECISION_PARTIAL", "true")
-    # Keep the guaranteed retries and disable optional retries, independent of
-    # quota accumulated by unrelated tests in the same process.
-    policy = S4Settings(retry_ratio=0.0)
-    monkeypatch.setattr(entries, "quota", RetryQuota(policy))
     store, _, _, _, space, project = setup
     prior = status.stage(store, space, "prior", 1, "pool size")
     status.commit(store, status.prepare(store, prior, status.active))
@@ -179,63 +170,28 @@ def test_claims_refresh_recall_and_carry_feedback_until_recovery_or_quota_exhaus
     def write(scope, prompt, inputs):
         assert scope == "dec.status"
         calls.append(inputs)
-        key = (
-            inputs["new_decisions"][0]["id"]
-            if recover and len(calls) == 6
-            else f"d{10 + len(calls)}"
-        )
-        return {"actions": [change(key, "active")], "partial_replacements": []}
-
-    # Recover on call six or consume all guaranteed rounds, then claim once
-    # more to verify the budget gate runs before recall and model calls.
-    rounds = 3 if recover else 1 + policy.guaranteed_retries
-    for index in range(rounds + int(not recover)):
-        hub = Mock()
-        hub.judge.return_value = {
-            "d1": Answer("d1", "matched"),
-            "d1:d0": Answer("d1:d0", "unclear:d0.c1"),
+        key = inputs["new_decisions"][0]["id"] if recover and len(calls) == 2 else "d11"
+        return {
+            "actions": [dict(change(key, "active"), write_type="create")],
+            "partial_replacements": [],
         }
-        hub.write.side_effect = write
-        runtime = queue._runtime(store, project, hub)
-        step = next(s for s in runtime.steps if s.stage == AddStage.ORGANIZE_ENTRIES)
-        lease = timedelta(seconds=600)
-        with store.transaction() as cur:
-            cur.execute("UPDATE add_jobs SET next_retry_time=NULL WHERE episode_id='batch'")
-            if index == 1 and bump_version:
-                cur.execute(
-                    "UPDATE project_entries SET version=version+1 WHERE entry_type='decision'"
-                )
-        Worker(project, step, 1, lease).run_job(project.claim_job(step.stage, lease))
-        episode = store.load_episode("batch")
-        if index == rounds:
-            hub.write.assert_not_called()
-            assert recall.call_count == rounds
-            assert episode["error"]["retry_exhausted"]
-        else:
-            assert hub.write.call_count == 2
-            assert recall.call_count == index + 1
-            if not recover or index < rounds - 1:
-                assert episode["stage"] == 4
-    assert len(calls) == 2 * rounds
-    assert episode["stage"] == (5 if recover else 6)
-    if recover:
-        assert "s4_checkpoint" not in episode["organize_result"]
-    else:
-        # The quota gate fails the job before the next write. The checkpoint
-        # still contains the final rejected plan, never a validated result.
-        assert episode["error"]["reason"] == "MODEL_CALL_FAILED"
-        records = episode["organize_result"]["s4_checkpoint"]["records"]
-        feedback = records["dec.status.retry"]["state"]["feedback"]
-        last_id = f"d{10 + len(calls)}"
-        assert feedback["previous_actions"] == [change(last_id, "active")]
-        assert last_id in feedback["validation_error"]
-    for index, inputs in enumerate(calls[1:], 1):
-        assert inputs["existing_decisions"][0]["content"] == "pool size"
-        if index == 2 and bump_version:
-            assert "previous_actions" not in inputs and "validation_error" not in inputs
-            continue
-        assert inputs["previous_actions"] == [change(f"d{10 + index}", "active")]
-        assert f"d{10 + index}" in inputs["validation_error"]
+
+    hub = Mock()
+    hub.judge.return_value = {
+        "d1": Answer("d1", "matched"),
+        "d1:d0": Answer("d1:d0", "unclear:d0.c1"),
+    }
+    hub.write.side_effect = write
+    runtime = queue._runtime(store, project, hub)
+    step = next(s for s in runtime.steps if s.stage == AddStage.ORGANIZE_ENTRIES)
+    lease = timedelta(seconds=600)
+    Worker(project, step, 1, lease).run_job(project.claim_job(step.stage, lease))
+    episode = store.load_episode("batch")
+    assert episode["stage"] == 5 and not episode.get("error")
+    assert hub.write.call_count == 2 and recall.call_count == 1
+    assert calls[1]["previous_actions"] == [dict(change("d11", "active"), write_type="create")]
+    assert "d11" in calls[1]["validation_error"]
+    assert ("s4_invalid_action" in caplog.text) == (not recover)
     with store.transaction() as cur:
         cur.execute("SELECT count(*) AS n FROM project_entries")
         assert cur.fetchone()["n"] == 1 + int(recover)

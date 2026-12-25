@@ -4,13 +4,22 @@ from __future__ import annotations
 
 from collections import deque
 from threading import Lock
+from time import time
 from typing import Any
 
+from memos.log import get_logger
 from memos.project_dbs import sql
 from memos.project_dbs.exceptions import LeaseLostError
 
 from .add_store import json_value, read_space
 from .config import s4_settings
+from .decision_targets import follow_target, lineage
+from .entry_groups import components
+from .entry_progress import applies_to
+from .types import time_key
+
+
+logger = get_logger(__name__)
 
 
 class HotQueues:
@@ -36,8 +45,8 @@ class HotQueues:
     ) -> bool:
         with self.lock:
             ready = {}
-            live = {claim for _, claim, _ in order if claim}
             for key in keys:
+                live = {claim for _, claim, roots in order if claim and key in roots}
                 slot = (space, key)
                 holder = self.holders.get(slot)
                 if holder and holder != token and holder in live:
@@ -74,48 +83,136 @@ class HotQueues:
 queues = HotQueues(s4_settings().queue_size)
 
 
-def _aliases(cur: Any, space: str, waiters: list[dict]) -> dict[str, str]:
-    """A new active Decision gets a different ID. Old waiters still name its predecessor."""
-    decision_ids = {
-        k.split(":", 1)[1]
-        for r in waiters
-        for k in r["hot"].get("keys", [])
-        if k.startswith("decision:")
-    }
-    if not decision_ids:
-        return {}
-    cur.execute(sql.HOT_DECISION_PARENTS, (space, sorted(decision_ids)))
-    return {"decision:" + r["id"]: "decision:" + r["parent_decision_id"] for r in cur.fetchall()}
-
-
-def reserved(cur: Any, space: str, owner: str | None, acquired: list[str]) -> set[str]:
-    """Fence new writers whose target only became known during the model call."""
-    cur.execute(sql.HOT_WAITERS, (space,))
-    waiters = cur.fetchall()
-    aliases = _aliases(cur, space, waiters)
-    busy = set()
-    held = set(acquired)
-    for row in waiters:
-        hot = row["hot"]
-        if row["episode_id"] == owner:
-            held.update(aliases.get(k, k) for k in hot.get("held", ()))
-        else:
-            busy.update(aliases.get(k, k) for k in hot.get("keys", ()))
-    # advance_job has already consumed the holder's lease at the final commit.
-    result = busy - held
-    result.update(k for k, v in aliases.items() if v in result)
-    return result
+def _queued(failure: dict) -> bool:
+    if failure.get("reason") != "version_conflict" or failure.get("overwrite"):
+        return False
+    kind = failure.get("entry_type")
+    action = failure.get("write_type") or "modify"
+    return (kind == "decision" and action == "modify") or (
+        kind == "experience" and action in {"modify", "update", "refute"}
+    )
 
 
 def targets(failures: list[dict]) -> list[str]:
     return sorted(
         {
-            f"{f.get('entry_type', 'entry')}:{key}"
+            f"{f['entry_type']}:{key}"
             for f in failures
-            for key in f.get("roots", f.get("entry_ids", []))
-            if f.get("reason") in {"version_conflict", "entry_not_in_topic"}
+            if _queued(f)
+            for key in f.get("roots", f.get("entry_ids", ()))
         }
     )
+
+
+def routes(groups: list[dict]) -> dict:
+    """Compact inputs to the SQL equivalent of follow_target, keyed by current queue."""
+    routes = {}
+    for group in groups:
+        f = group["failure"]
+        for key in targets([f]):
+            if f["entry_type"] == "decision":
+                epoch = time_key(f.get("chat_time"))
+                opts = {
+                    "mode": f.get("target_mode", "latest"),
+                    "historical": bool(f.get("historical_ref")),
+                    "topics": f.get("topic_ids") or [],
+                }
+                if epoch != float("-inf"):
+                    opts["epoch"] = epoch
+                if f.get("conversation_id") and type(f.get("message_seq")) is int:
+                    opts.update(conversation=f["conversation_id"], seq=f["message_seq"])
+            else:
+                edit = f.get("experience_actions", {}).get(key.removeprefix("experience:"), {})
+                if not edit.get("destination_id") or not edit.get("split_topics"):
+                    continue
+                opts = {"destination": edit["destination_id"], "topics": edit["split_topics"]}
+            routes.setdefault(key, []).append(opts)
+    return routes
+
+
+def _experience_branches(cur: Any, space: str, rows: list[dict]) -> dict:
+    ids = {
+        edit["destination_id"]
+        for row in rows
+        for group in row["hot"].get("groups", ())
+        for edit in group["failure"].get("experience_actions", {}).values()
+        if edit.get("destination_id") and edit.get("split_topics")
+    }
+    if not ids:
+        return {}
+    cur.execute(sql.HOT_EXPERIENCE_BRANCHES, (space, sorted(ids)))
+    return {r["id"]: r for r in cur.fetchall()}
+
+
+def _live_waiters(cur: Any, space: str) -> list[dict]:
+    """Resolve each edit separately. Fixed and moving waiters can share a predecessor."""
+    cur.execute(sql.HOT_WAITERS, (space,))
+    rows = cur.fetchall()
+    branches = _experience_branches(cur, space, rows)
+    roots = {
+        root
+        for row in rows
+        for group in row["hot"].get("groups", ())
+        if (f := group["failure"]).get("entry_type") == "decision" and _queued(f)
+        for root in f.get("roots", ())
+    }
+    chain = lineage(cur, space, sorted(roots)) if roots else {}
+    for row in rows:
+        state = row["hot"]
+        if not state.get("groups"):
+            continue  # legacy key-only lease
+        held = set(state.get("held", ()))
+        resolved = set()
+        for group in state["groups"]:
+            failure = group["failure"]
+            if not _queued(failure):
+                continue
+            previous = targets([failure])
+            if failure["entry_type"] == "decision" and failure.get("roots"):
+                failure["roots"] = [
+                    follow_target(chain, source, failure) for source in failure["roots"]
+                ]
+            else:
+                for i, key in enumerate(failure.get("roots", ())):
+                    edit = failure.get("experience_actions", {}).get(key, {})
+                    branch = branches.get(edit.get("destination_id"))
+                    scope = edit.get("split_topics")
+                    if (
+                        branch
+                        and branch["source"] == key
+                        and scope
+                        and set(scope).issubset(branch["topic_ids"])
+                    ):
+                        failure["roots"][i] = branch["id"]
+            if not held.isdisjoint(previous):
+                resolved.update(targets([failure]))
+        state["keys"] = targets([g["failure"] for g in state["groups"]])
+        state["held"] = sorted(resolved)
+        state["routes"] = routes(state["groups"])
+    return rows
+
+
+def reserved(cur: Any, space: str, owner: str | None, acquired: list[str]) -> set[str]:
+    """Fence edits discovered during preparation without reserving their aliases."""
+    busy = set()
+    held = set(acquired)
+    for row in _live_waiters(cur, space):
+        state = row["hot"]
+        if row["episode_id"] == owner:
+            held.update(state.get("held", ()))
+        else:
+            busy.update(state.get("keys", ()))
+    return busy - held
+
+
+def _part(item: dict, ids: set[str]) -> dict:
+    part = {"kind": item["kind"], "episode_id": item.get("episode_id"), "entries": sorted(ids)}
+    for key in ("modifications", "experience_actions"):
+        if key in item:
+            part[key] = {k: v for k, v in item[key].items() if k in ids}
+    if "owners" in item:
+        part["owners"] = {k: sorted(ids.intersection(v)) for k, v in item["owners"].items()}
+    return part
 
 
 def registration(changes: dict, failures: list[dict], until: float) -> dict:
@@ -125,48 +222,79 @@ def registration(changes: dict, failures: list[dict], until: float) -> dict:
             continue
         ids = set(failure["entry_ids"])
         drafts = {
-            did: {
-                "kind": item["kind"],
-                "episode_id": item.get("episode_id"),
-                "entries": sorted(ids.intersection(item["entries"])),
-                "unresolved": True,
-            }
+            did: _part(item, entries)
             for did, item in changes["draft_entries"].items()
-            if ids.intersection(item["entries"])
+            if applies_to(failure, did) and (entries := ids.intersection(item["entries"]))
         }
-        groups.append({"failure": failure, "drafts": drafts})
-    return {"keys": targets(failures), "groups": groups, "until": until}
+        if drafts:
+            groups.append({"failure": failure, "drafts": drafts})
+    keys = targets([g["failure"] for g in groups])
+    state = {"keys": keys, "groups": groups, "until": until}
+    if keys:
+        state["routes"] = routes(groups)
+        state["entered"] = min(g["failure"].get("queued_at", time()) for g in groups)
+        state["queue_only"] = len(groups) == len(failures) and not changes.get("pending_overviews")
+    return state
 
 
-def defer_groups(plan: dict, hot: dict, blocked: set[str]) -> list[dict]:
-    """Only mute drafts in the in-memory work copy. Disk still has the open operations."""
-    groups = hot.get("groups", [])
-    waiting = set()
-    while True:
-        pending = [
-            g
-            for g in groups
-            if not blocked.isdisjoint(targets([g["failure"]]))
-            or not waiting.isdisjoint(g["drafts"])
-        ]
-        linked = {did for g in pending for did in g["drafts"]}
-        if linked == waiting:
-            break
-        waiting = linked
-    if not waiting:
-        return []
+def _open_drafts(plan: dict):
     episodes = (
         [plan["staging_episode"]]
         if plan.get("staging_episode")
         else [ep for a in plan["assignments"] for ep in a["episodes"]]
     )
-    drafts = [d for ep in episodes for d in ep["drafts"] if not d.get("committed")]
-    if not any(d["draft_id"] not in waiting for d in drafts):
-        return []
-    for draft in drafts:
-        if draft["draft_id"] in waiting:
+    return [draft for ep in episodes for draft in ep["drafts"] if not draft.get("committed")]
+
+
+def mute_deferred(plan: dict, groups: list[dict]) -> None:
+    """Limit the work copy to the unblocked targets of each draft."""
+    waiting = {}
+    for group in groups:
+        for did, item in group["drafts"].items():
+            waiting.setdefault(did, set()).update(item["entries"])
+    for draft in _open_drafts(plan):
+        blocked = waiting.get(draft["draft_id"])
+        if not blocked:
+            continue
+        available = set(draft.get("retry_entry_ids", ())) - blocked
+        if not available:
             draft["committed"] = True
-    return pending
+            continue
+        draft["retry_entry_ids"] = sorted(available)
+        draft["required_entry_ids"] = sorted(
+            available.intersection(draft.get("required_entry_ids", ()))
+        )
+        if "experience_actions" in draft:
+            draft["experience_actions"] = {
+                k: v for k, v in draft["experience_actions"].items() if k in available
+            }
+
+
+def defer_groups(plan: dict, hot: dict, blocked: set[str]) -> list[dict]:
+    # _live_waiters has already resolved each operation's destination. A multi-root
+    # edit must hold all its roots or none. Sharing a draft alone creates no dependency.
+    groups = hot.get("groups", ())
+    links = [targets([g["failure"]]) for g in groups]
+    busy = set(blocked)
+    for related in components(links):
+        if not busy.isdisjoint(related):
+            busy.update(related)
+    pending = [g for g, keys in zip(groups, links, strict=True) if not busy.isdisjoint(keys)]
+    if not pending:
+        return []
+    mute_deferred(plan, pending)
+    for group in pending:
+        group["failure"].setdefault("queued_at", hot.get("entered", time()))
+    return (
+        pending
+        if _open_drafts(plan)
+        or any(
+            not a.get("overview_done")
+            for a in plan.get("assignments", ())
+            if plan.get("attachment")
+        )
+        else []
+    )
 
 
 def carry_deferred(changes: dict, groups: list[dict]) -> None:
@@ -174,6 +302,12 @@ def carry_deferred(changes: dict, groups: list[dict]) -> None:
         for did, item in group["drafts"].items():
             dest = changes["draft_entries"].setdefault(did, item.copy())
             dest["entries"] = sorted(set(dest["entries"]) | set(item["entries"]))
+            for key in ("modifications", "experience_actions"):
+                if key in item:
+                    dest.setdefault(key, {}).update(item[key])
+            for tid, ids in item.get("owners", {}).items():
+                owners = dest.setdefault("owners", {})
+                owners[tid] = sorted(set(owners.get(tid, ())) | set(ids))
         changes.setdefault("deferred_failures", []).append(
             {**group["failure"], "deferred": True, "deferred_drafts": sorted(group["drafts"])}
         )
@@ -197,32 +331,35 @@ def acquire(
             raise LeaseLostError("Missing coordination Space")
         now = scope["commit_clock"].timestamp()
         cur.execute(sql.lock_add_job(), (owner,))
-        cur.execute(sql.HOT_WAITERS, (space,))
-        waiters = cur.fetchall()
+        waiters = _live_waiters(cur, space)
         ours = next((r for r in waiters if r["episode_id"] == owner), None)
         if not ours or ours["token"] != token:
             raise LeaseLostError("Lost entry ownership")
-        aliases = _aliases(cur, space, waiters)
         hot = ours["hot"]
+        keys = hot["keys"]
         # A queue deadline expiring is a chance to rebuild from current leases,
         # never a reason to consume a draft retry or evict a live holder.
         if hot.get("until", 0) <= now:
             hot["until"] = now + s4_settings().hot_seconds
         order = []
         blocked = set()
+        predecessors = {}
         before = True
         for row in waiters:
             other = row["hot"]
-            roots = [aliases.get(k, k) for k in other.get("keys", ())]
+            roots = other.get("keys", [])
             order.append((row["episode_id"], row["token"], roots))
             if row["episode_id"] == owner:
                 before = False
                 continue
-            if before:
-                blocked.update(roots)
-            elif row["token"] and other.get("holder") == row["token"]:
-                blocked.update(aliases.get(k, k) for k in other.get("held", other["keys"]))
-        blocked = {k for k in keys if aliases.get(k, k) in blocked}
+            if not before:
+                if not row["token"] or other.get("holder") != row["token"]:
+                    continue
+                roots = other.get("held", other["keys"])
+            for root in roots:
+                blocked.add(root)
+                predecessors.setdefault(root, row["episode_id"])
+        blocked.intersection_update(keys)
         if blocked and plan is not None and deferred is not None:
             deferred.extend(defer_groups(plan, hot, blocked))
             for group in deferred:
@@ -230,7 +367,7 @@ def acquire(
         allowed = not blocked or bool(deferred)
         if allowed and plan is not None:
             allowed = queues.enter(
-                space, owner, token, [aliases.get(k, k) for k in keys if k not in blocked], order
+                space, owner, token, [k for k in keys if k not in blocked], order
             )
         hot.update(
             holder=token if allowed else None, held=sorted(set(keys) - blocked), keys=sorted(keys)
@@ -238,6 +375,15 @@ def acquire(
         cur.execute(sql.HOT_HOLD, (json_value({"s4_hot": hot}), owner, token, token))
         if not cur.rowcount:
             raise LeaseLostError("Lost coordinator claim")
+        logger.info(
+            "s4_hot space=%s episode=%s held=%s blocked=%s predecessors=%s queue_ms=%s",
+            space,
+            owner,
+            hot["held"] if allowed else [],
+            sorted(blocked),
+            {k: predecessors[k] for k in sorted(blocked) if k in predecessors},
+            max(0, round((now - hot.get("entered", now)) * 1000)),
+        )
         return allowed
 
 

@@ -22,10 +22,12 @@ from .add_commit import (
 )
 from .add_index import index_changeset
 from .add_merge import attach_metadata, prepare_merge
-from .add_store import json_value, load_episode, read_space
-from .config import enabled_entry_types
+from .add_store import json_value, load_episode
+from .config import enabled_entry_types, s4_settings
 from .entry_budget import remaining
+from .entry_conflicts import emit, lock_space, observe, retryable
 from .entry_groups import refresh_candidates
+from .entry_hot import carry_deferred, registration, routes, targets
 from .entry_progress import _failed_drafts, _mark_committed
 from .entry_routing import record_scores, routed_assignments
 from .types import time_key
@@ -97,6 +99,41 @@ def _project(ctx: StepContext, changes: dict) -> dict:
     )
 
 
+def _hot_progress(previous: dict, changes: dict, failures: list[dict], now: float) -> dict:
+    """Update only published drafts while the final receipt is still outstanding.
+
+    A sibling lane may still be preparing. Keep its groups, FIFO arrival and
+    ownership, without extending a held key to an unrelated new target.
+    """
+    until = previous.get("until", now + s4_settings().hot_seconds)
+    hot = registration(changes, failures, until)
+    for group in hot["groups"]:
+        group["failure"].setdefault("queued_at", now)
+    for group in previous.get("groups", ()):
+        untouched = {
+            did: item
+            for did, item in group["drafts"].items()
+            if did not in changes["draft_entries"]
+        }
+        if untouched:
+            failure = dict(group["failure"])
+            failure.setdefault("queued_at", previous.get("entered", now))
+            hot["groups"].append({"failure": failure, "drafts": untouched})
+    pending = [group["failure"] for group in hot["groups"]]
+    hot["keys"] = targets(pending)
+    # Rebuild after restoring sibling groups. A missing source timestamp
+    # would send a moving waiter to the wrong side of an overwrite.
+    hot["routes"] = routes(hot["groups"])
+    # The final pass alone knows whether anything besides queued edits remains.
+    hot["queue_only"] = False
+    if pending:
+        hot["entered"] = min(f["queued_at"] for f in pending)
+    held = sorted(set(previous.get("held", ())).intersection(hot["keys"]))
+    if held:
+        hot.update(holder=previous.get("holder"), held=held)
+    return hot
+
+
 @contextmanager
 def _progress(ctx: StepContext, changes: dict, job: AddJob | None, run: FormationRun | None):
     """Couple each publication or routing decision to its fenced replay boundary."""
@@ -105,7 +142,7 @@ def _progress(ctx: StepContext, changes: dict, job: AddJob | None, run: Formatio
     owner = run.owner if run else job.episode_id
     field = "formation_plan" if run else "topic_plan"
     with ctx.store.transaction() as cur:
-        scope = read_space(cur, space, lock=True)
+        scope = lock_space(cur, space, owner, "formation_publish" if run else "publish")
         row = load_episode(cur, owner, lock=True)
         if not row or row["space_id"] != space:
             raise EpisodeFenceError("S4 owner no longer belongs to this Space")
@@ -133,10 +170,20 @@ def _progress(ctx: StepContext, changes: dict, job: AddJob | None, run: Formatio
             else f"{owner}:{job.lease_token}"
         )
         changes["write_owner"] = owner
-        yield cur, plan, assignment, scoped, accepted, key
+        published = {}
+        yield cur, plan, assignment, scoped, accepted, key, published
         # retry_job keeps fenced progress when the claim has a checkpoint,
         # even if no entry model has finished its first call yet.
         progress = {field: plan}
+        if published:
+            previous = row["organize_result"].get("s4_hot") or {}
+            if previous.get("keys") or published["failures"]:
+                progress["s4_hot"] = _hot_progress(
+                    previous,
+                    published["changes"],
+                    published["failures"],
+                    scope["commit_clock"].timestamp(),
+                )
         if not run and "s4_checkpoint" not in row["organize_result"]:
             progress["s4_checkpoint"] = {}
         payload = json_value(progress)
@@ -150,8 +197,23 @@ def _progress(ctx: StepContext, changes: dict, job: AddJob | None, run: Formatio
         remaining()
 
 
-def _publish(ctx: StepContext, changes: dict, job: AddJob | None, run: FormationRun | None) -> list:
-    with _progress(ctx, changes, job, run) as (cur, plan, assignment, scoped, accepted, key):
+def _publish(
+    ctx: StepContext,
+    changes: dict,
+    job: AddJob | None,
+    run: FormationRun | None,
+) -> list:
+    events = []
+    deferred = changes.pop("deferred_groups", None)
+    with _progress(ctx, changes, job, run) as (
+        cur,
+        plan,
+        assignment,
+        scoped,
+        accepted,
+        key,
+        published,
+    ):
         _, _, failures = _write_topics(cur, changes, scoped, accepted, key)
         if assignment is not None:
             if not changes.get("pending_overviews"):
@@ -159,15 +221,39 @@ def _publish(ctx: StepContext, changes: dict, job: AddJob | None, run: Formation
                 assignment.pop("metadata", None)
                 assignment.pop("metadata_failed", None)
         else:
+            events = observe(plan, changes, failures, ctx.clock().timestamp())
+            failures = retryable(plan, failures)
+            # If publication succeeds before its siblings, a crash at this
+            # point must not settle blocked operations of the same draft.
+            progress = changes
+            pending = failures
+            if deferred:
+                progress = {"draft_entries": deepcopy(changes["draft_entries"])}
+                # Publishing a Timeline, for example, cannot narrow the
+                # Experience retry set to just its blocked operations.
+                same_draft = []
+                for group in deferred:
+                    matching = {
+                        did: item
+                        for did, item in group["drafts"].items()
+                        if did in changes["draft_entries"]
+                    }
+                    if matching:
+                        same_draft.append({**group, "drafts": matching})
+                carry_deferred(progress, same_draft)
+                pending = [*failures, *progress.get("deferred_failures", ())]
+            published.update(changes=progress, failures=pending)
             _mark_committed(
                 plan,
-                {d["draft_id"] for d in _failed_drafts(changes, failures)},
-                changes["draft_entries"],
-                {eid for f in failures for eid in f["entry_ids"]},
-                {eid for f in failures for eid in f.get("required", [])},
+                {d["draft_id"] for d in _failed_drafts(progress, pending)},
+                progress["draft_entries"],
+                {eid for f in pending for eid in f["entry_ids"]},
+                {eid for f in pending for eid in f.get("required", [])},
                 only_written=True,
+                failures=pending,
             )
-        return failures
+    emit(events)
+    return failures
 
 
 def _route(ctx, changes, job, run, plan):
@@ -197,6 +283,7 @@ def prepare_entries(
     *,
     job: AddJob | None = None,
     run: FormationRun | None = None,
+    deferred: list | None = None,
 ) -> dict:
     """Publish each overview and entry type independently under one S4 claim.
 
@@ -262,6 +349,7 @@ def prepare_entries(
                             model_failures.extend(changes["model_failures"])
                         elif changes["draft_entries"]:
                             try:
+                                changes["deferred_groups"] = deferred
                                 failures.extend(_publish(ctx, changes, job, run))
                             except ProjectionConflictError:
                                 # Rebuild once on the sibling's vector model without
@@ -297,5 +385,6 @@ def prepare_entries(
     result["metadata_failed"] = invalid
     result["draft_entries"].update(written)
     result["early_failures"] = failures
+    result["conflict_accounted"] = True
     result["model_failures"] = model_failures
     return result

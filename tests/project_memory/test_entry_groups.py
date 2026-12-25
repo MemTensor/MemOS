@@ -37,12 +37,21 @@ def test_only_changed_family_is_retried(monkeypatch):
 
     monkeypatch.setattr(decision_status, "apply_status", write)
     batch = {
-        "rows": {k: {"extra": {}} for k in "abc"},
+        "rows": {
+            k: {
+                "draft_id": k,
+                "content": k,
+                "chat_time": "2026-01-01",
+                "extra": {"supersedes": [v]},
+            }
+            for k, v in zip("abc", "xyz", strict=True)
+        },
         "snapshot": dict.fromkeys("xyz", (0, None, 1)),
         "screened": True,
         "matches": {"a": ["x"], "b": ["y"], "c": ["z"]},
         "updates": {k: {"target_id": v} for k, v in zip("xyz", "abc", strict=True)},
     }
+    batch["updates"].update({k: {"status": 0, "write_type": "modify"} for k in "abc"})
     failed = []
     cur = Mock()
     cur.fetchall.return_value = []

@@ -1352,7 +1352,12 @@ def test_two_spaces_eighty_messages_publish_five_topics(
         if scope == "dec.status":
             return {
                 "actions": [
-                    {"id": r["id"], "action": "active", "reason": "独立规则"}
+                    {
+                        "id": r["id"],
+                        "action": "active",
+                        "write_type": "create",
+                        "reason": "独立规则",
+                    }
                     for r in inputs["new_decisions"]
                 ],
                 "partial_replacements": [],
@@ -1723,3 +1728,68 @@ def test_partial_topic_ids_do_not_skip_isolated_overview_retries(store, project_
         assert task_status(store, project_db, ep["task_ids"][0])["status"] == "completed"
     (after,) = store.read_topics("test")
     assert {d["id"] for d in after["decisions"]} == {d["id"] for d in topic["decisions"]}
+
+
+def test_formation_cannot_release_a_retry_after_its_lease_expires(store, project_db, monkeypatch):
+    from memos.project_memory import add_runtime
+
+    runtime = _settled_runtime(store, project_db, _staging_hub())
+
+    def interrupt(*args, **kwargs):
+        with store.transaction() as cur:
+            cur.execute(
+                """UPDATE add_jobs SET organize_result=jsonb_set(organize_result,
+                   '{formation_run,until}', '0') WHERE organize_result ? 'formation_run'"""
+            )
+        raise ModelError("provider timed out")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(add_runtime, "prepare_merge", interrupt)
+        result = runtime.form_space("test")
+        assert not result["ran"] and result["reason"] == "FORMATION_CONFLICT"
+    assert runtime.form_space("test")["ran"]
+
+
+def test_unassigned_formation_rechecks_ownership_and_time_before_commit(
+    store, project_db, monkeypatch
+):
+    from memos.project_memory import add_runtime
+
+    runtime = _settled_runtime(store, project_db, _staging_hub(cluster=False))
+    version = store.read_space("test")["formation_version"]
+    commit = add_runtime.commit_formation
+
+    def delayed_commit(store, changes):
+        with store.transaction() as cur:
+            cur.execute(
+                """UPDATE add_jobs SET organize_result=jsonb_set(organize_result,%s,'0')
+                   WHERE organize_result ? %s""",
+                (["formation_planning", "until"], "formation_planning"),
+            )
+        return commit(store, changes)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(add_runtime, "commit_formation", delayed_commit)
+        result = runtime.flush("test")["formation"]
+    assert not result["ran"] and result["reason"] == "FORMATION_CONFLICT"
+    assert store.read_space("test")["formation_version"] == version
+    assert runtime.flush("test")["formation"]["ran"]
+
+
+@pytest.mark.parametrize("isolated", [True, False])
+def test_formation_isolation_and_late_page_failure_have_distinct_status(isolated):
+    from memos.project_memory.add_runtime import _formation_result
+
+    done = {
+        "ran": True,
+        "formation_version": 2,
+        "staged": 1,
+        "topic_ids": ["a"],
+        "created_topic_ids": ["a"],
+        "moved": {"e": "a"},
+        "rejected": [],
+    }
+    failed = {"ran": False, "reason": "MODEL_CALL_FAILED"}
+    outcome = _formation_result([done, failed], isolated=isolated)
+    assert outcome["ran"] is isolated and outcome["moved"] == {"e": "a"}
+    assert outcome.get("reason") == (None if isolated else "MODEL_CALL_FAILED")
