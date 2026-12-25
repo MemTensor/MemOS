@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import inspect
 import json
-import logging
 import os
 import re
 import time
@@ -21,15 +20,18 @@ from typing import Any, Protocol
 
 import requests
 
-from memos.context.context import model_log_context
+from memos.context.context import get_model_log_fields, model_log_context
 from memos.llms.usage import CHAT, expect_usage
+from memos.log import get_logger
+from memos.project_dbs.exceptions import LeaseLostError
+from memos.utils import timed_stage
 
 from .config import jev_configs
 from .entry_budget import remaining
 from .prompts import JUDGE_LLM
 
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 YES, UNSURE, NO = "yes", "unsure", "no"
 ROUTE_JEV, ROUTE_LLM = "jev", "llm"
@@ -84,6 +86,96 @@ class ModelError(RuntimeError):
     """模型调用失败或输出解析不了。调度层据此把任务记为失败、可重试。"""
 
 
+class ModelRequestError(ModelError):
+    """Provider failed before returning a model response."""
+
+
+class ModelOutputError(ModelError):
+    """A returned model response cannot be decoded safely."""
+
+
+def model_failure_category(error: ModelError | TimeoutError) -> str:
+    """Summarize model errors across stages without relying on exception messages."""
+    if isinstance(error, TimeoutError):
+        return "stage_timeout"
+    if isinstance(error, ModelOutputError):
+        return "parse"
+    if isinstance(error, ModelRequestError):
+        return "request"
+    return "validation"
+
+
+def log_model_issue(
+    scope: str,
+    category: str,
+    *,
+    action: str,
+    attempt: int = 1,
+    error: Exception | None = None,
+    field: str | None = None,
+    index: int | None = None,
+    count: int | None = None,
+) -> None:
+    """Only pass code-defined labels. Never include provider messages, answers or lease tokens."""
+    ctx = get_model_log_fields()
+    fields = {
+        "task_id": ctx.get("task_id"),
+        "episode_id": ctx.get("episode_id"),
+        "attempt": ctx.get("attempt"),
+        "field": field,
+        "index": index,
+        "count": count,
+        "error_type": type(error).__name__ if error is not None else None,
+    }
+    if isinstance(error, ModelError) and error.__traceback__:
+        location = error.__traceback__
+        while location.tb_next:
+            location = location.tb_next
+        fields.update(operation=location.tb_frame.f_code.co_name, line=location.tb_lineno)
+    if isinstance(error, json.JSONDecodeError):
+        fields.update(line=error.lineno, column=error.colno)
+    status = getattr(error, "status_code", None)
+    if status is None:
+        status = getattr(getattr(error, "response", None), "status_code", None)
+    if isinstance(status, int):
+        fields["http_status"] = status
+    timed_stage.emit_now(
+        "project_add",
+        ctx.get("scene", "add"),
+        event="model_issue",
+        scope=scope,
+        category=category,
+        action=action,
+        call_attempt=attempt,
+        **{key: value for key, value in fields.items() if value is not None},
+    )
+
+
+def request_failure_category(error: Exception) -> str:
+    timeout = (
+        isinstance(error, TimeoutError | requests.Timeout)
+        or type(error).__name__ == "APITimeoutError"
+    )
+    return "request_timeout" if timeout else "request"
+
+
+def _backend_error(
+    scope: str, err: Exception, *, parsing: bool, attempt: int = 1, retry: bool = False
+) -> ModelError:
+    if parsing:
+        category = "parse"
+        # Only our own parser exceptions carry literal, content-free details.
+        detail = str(err) if isinstance(err, ModelOutputError) else type(err).__name__
+        failure = ModelOutputError(f"{scope}: {detail}")
+    else:
+        category = request_failure_category(err)
+        failure = ModelRequestError(f"{scope}: {type(err).__name__}")
+    log_model_issue(
+        scope, category, action="retry" if retry else "propagate", attempt=attempt, error=err
+    )
+    return failure
+
+
 class Backend(Protocol):
     def answer(
         self, scope: str, state: dict[str, Any], questions: dict[str, Any]
@@ -103,12 +195,12 @@ _FENCE = re.compile(r"^```(?:json)?\s*|\s*```$", re.MULTILINE)
 def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     fields = dict(pairs)
     if len(fields) != len(pairs):
-        raise ModelError("Duplicate Decision JSON field")
+        raise ModelOutputError("Duplicate Decision JSON field")
     return fields
 
 
 def _invalid_number(value: str) -> None:
-    raise ModelError("Non-finite Decision JSON number")
+    raise ModelOutputError("Non-finite Decision JSON number")
 
 
 def _decision_json(text: str) -> dict[str, Any]:
@@ -118,14 +210,14 @@ def _decision_json(text: str) -> dict[str, Any]:
         body = fenced.group(1)
     result = json.loads(body, object_pairs_hook=_unique_fields, parse_constant=_invalid_number)
     if not isinstance(result, dict):
-        raise ModelError("Expected one complete Decision JSON object")
+        raise ModelOutputError("Expected one complete Decision JSON object")
     return result
 
 
 def parse_json(text: str) -> dict[str, Any]:
     """从模型输出里取出第一个 JSON 对象。容忍代码围栏与前后多余文字。"""
     if not text:
-        raise ModelError("模型输出为空")
+        raise ModelOutputError("模型输出为空")
     body = _FENCE.sub("", text.strip())
     try:
         out = json.loads(body)
@@ -149,7 +241,7 @@ def parse_json(text: str) -> dict[str, Any]:
                     except json.JSONDecodeError:
                         break
         start = body.find("{", start + 1)
-    raise ModelError(f"模型输出不是 JSON：{text[:200]}")
+    raise ModelOutputError("模型输出不是 JSON")
 
 
 def split_prompt(prompt: str) -> tuple[str, str]:
@@ -230,7 +322,7 @@ class LLMBackend:
         if system:
             messages.append({"role": "system", "content": system})
         messages.append({"role": "user", "content": user})
-        last: Exception | None = None
+        last: ModelError | None = None
         model = getattr(getattr(self.llm, "config", None), "model_name_or_path", None)
         strict = scope in {"dec.select", "dec.status", "episode.review.experience"}
         # dec.select handles its own retry. Topic retries belong to the job or background scan.
@@ -243,15 +335,17 @@ class LLMBackend:
         if bounded:
             strict = strict or scope in {"dec.status", "episode.metadata"}
             attempts = 1
-        for _ in range(attempts):
-            remaining()
+        for attempt in range(1, attempts + 1):
+            timeout = remaining()
+            parsing = False
             try:
                 # Backends that do not meter provider usage still count as a usage-less call.
                 with (
                     model_log_context(scope=scope),
                     expect_usage(CHAT, model if isinstance(model, str) else None),
                 ):
-                    raw = _generate(self.llm, messages, remaining())
+                    raw = _generate(self.llm, messages, timeout)
+                parsing = True
                 if strict:
                     return _decision_json(raw)
                 if scope == "exp.merge":
@@ -261,15 +355,16 @@ class LLMBackend:
                         parse_constant=_invalid_number,
                     )
                     if not isinstance(result, list) or not result:
-                        raise ModelError("exp.merge requires a non-empty array")
+                        raise ModelOutputError("exp.merge requires a non-empty array")
                     return result
                 return parse_json(raw)
+            except LeaseLostError:
+                raise
             except Exception as e:
-                last = e
-                logger.warning(
-                    "[ProjectMemory] %s 调用失败：%s", scope, type(e).__name__ if bounded else e
+                last = _backend_error(
+                    scope, e, parsing=parsing, attempt=attempt, retry=attempt < attempts
                 )
-        raise ModelError(f"{scope}: {last}")
+        raise last or ModelRequestError(f"{scope}: no attempt")
 
     def answer(
         self, scope: str, state: dict[str, Any], questions: dict[str, Any]
@@ -322,22 +417,27 @@ class JevBackend:
         body: dict[str, Any] = {"scope": scope, "state": state, "questions": questions}
         if self.model:
             body["model"] = self.model
+        timeout = min(self.timeout, remaining() or self.timeout)
+        parsing = False
         try:
             response = requests.post(
                 self.url,
                 json=body,
                 headers=headers,
-                timeout=min(self.timeout, remaining() or self.timeout),
+                timeout=timeout,
             )
             response.raise_for_status()
+            parsing = True
             if scope in {"dec.select", "episode.assign"}:
                 payload = response.json(
                     object_pairs_hook=_unique_fields, parse_constant=_invalid_number
                 )
             else:
                 payload = response.json()
+        except LeaseLostError:
+            raise
         except Exception as exc:  # network, status, non-JSON body
-            raise ModelError(f"Jev 判定失败（{scope}）：{exc}") from exc
+            raise _backend_error(scope, exc, parsing=parsing) from None
         if not isinstance(payload, dict):
             raise ModelError(f"Jev 判定失败（{scope}）：响应不是对象")
         if scope in {"dec.select", "episode.assign"}:
@@ -544,6 +644,13 @@ class ModelHub:
                 raise ModelError(f"{scope} requires one valid answer per question")
         except ModelError as exc:
             self._breakers.record(group, False)
+            if not isinstance(exc, ModelRequestError | ModelOutputError):
+                log_model_issue(
+                    scope,
+                    "validation",
+                    action="fallback" if scope in PREFILTERS else "propagate",
+                    error=exc,
+                )
             logger.info(
                 "[ProjectMemory] jev group=%s scope=%s model=%s ok=false ms=%d",
                 group,
