@@ -728,6 +728,8 @@ def _collect(space: str, assignments: list[dict], *, with_anchors: bool = False)
                         "topic_ids": [],
                         "content": d["content"],
                         "chat_time": d["chat_time"],
+                        "message_seq": d.get("message_seq"),
+                        "conversation_id": ep.get("conversation_id"),
                         "user_ids": d["authors"],
                         "author_name": name,
                         "author_role": role,
@@ -737,6 +739,8 @@ def _collect(space: str, assignments: list[dict], *, with_anchors: bool = False)
                         "extra": {
                             **({"subject": subject} if subject else {}),
                             "decision_mode": "all",
+                            "message_seq": d.get("message_seq"),
+                            "conversation_id": ep.get("conversation_id"),
                             "episode_id": ep["id"],
                             "category": d.get("category"),
                             "origin": d.get("origin"),
@@ -1122,6 +1126,11 @@ def apply_status(
             (c["target_id"], space, key),
         )
         metadata = _metadata(c, links.get(key))
+        if key in active and c["status"] == ARCHIVED:
+            metadata.update(
+                successor_id=c["target_id"],
+                successor_kind=changes.get(c["target_id"], {}).get("write_type", "overwrite"),
+            )
         cur.execute(
             sql.UPDATE_DECISION_STATUS,
             (c["status"], c["target_id"], json_value(metadata), space, key),

@@ -65,3 +65,61 @@ def test_busy_overwrite_goes_through_without_retry_or_rejudgment(setup, monkeypa
     )
     assert not db.commit(store, later).get("entries_failed")
     assert fetch(store)["pool"]["parent_decision_id"] == root_of(later)
+
+
+@pytest.mark.parametrize(
+    ("mode", "day", "expected"),
+    [("fixed", 7, 1), ("latest", 2, 1), ("latest", 4, 3), ("latest", 5, 5), ("latest", 6, 5)],
+)
+def test_resolve_queued_target_as_of_message(setup, mode, day, expected):
+    from memos.project_memory.decision_targets import resolve_target
+
+    store, _, _, _, space, _ = setup
+    keys = {}
+    for when in (1, 3, 5):
+        changes = prepare(
+            store,
+            db.stage(store, space, str(when), when, str(when)),
+            create if when == 1 else overwrite,
+        )
+        keys[when] = root_of(changes)
+        db.commit(store, changes)
+    operation = {"target_mode": mode, "chat_time": db.event("edit", day)["chat_time"]}
+    with store.transaction(readonly=True) as cur:
+        assert resolve_target(cur, space, keys[1], operation) == keys[expected]
+        assert resolve_target(cur, "other-space", keys[1], operation) == keys[1]
+
+
+@pytest.mark.parametrize(
+    ("seq", "conversation", "expected"),
+    [
+        (2, "thread", False),
+        (3, "thread", True),
+        (4, "thread", True),
+        (1, "other", True),
+        (None, "thread", True),
+    ],
+)
+def test_ties_only_compare_original_sequences_in_same_conversation(
+    setup, seq, conversation, expected
+):
+    from memos.project_memory.decision_targets import resolve_target
+
+    store, _, _, _, space, _ = setup
+    before = prepare(store, db.stage(store, space, "seed", 1, "old"))
+    db.commit(store, before)
+    plan = db.stage(store, space, "next", 3, "new")
+    ep = plan["staging_episode"]
+    ep["conversation_id"] = "thread"
+    ep["drafts"][0]["message_seq"] = 3
+    after = prepare(store, plan, overwrite)
+    db.commit(store, after)
+    operation = {
+        "chat_time": db.event("edit", 3)["chat_time"],
+        "conversation_id": conversation,
+        "message_seq": seq,
+    }
+    with store.transaction(readonly=True) as cur:
+        assert resolve_target(cur, space, root_of(before), operation) == root_of(
+            after if expected else before
+        )
