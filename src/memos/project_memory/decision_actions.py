@@ -2,9 +2,17 @@
 
 from __future__ import annotations
 
+from collections import Counter
+from typing import TYPE_CHECKING
+
 from memos.log import get_logger
 
+from .decision_plan import bind_references, independent_plans
 from .judge import ModelError
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 logger = get_logger(__name__)
@@ -14,21 +22,29 @@ def normalize_writes(result: dict, pending: set) -> dict:
     """A missing type never silently authorizes insertion or unconditional replacement."""
     if not isinstance(result, dict) or not isinstance(result.get("actions"), list):
         return result
+    plan = dict(result)
+    if plan.get("needs_evidence") is False:
+        del plan["needs_evidence"]
     actions = []
-    for action in result["actions"]:
+    for raw in result["actions"]:
+        if not isinstance(raw, dict):
+            actions.append(raw)
+            continue
+        action = {k: v for k, v in raw.items() if v is not None or k == "target_id"}
+        for field in ("action", "write_type"):
+            if isinstance(action.get(field), str):
+                action[field] = action[field].strip().lower()
         if (
-            isinstance(action, dict)
-            and isinstance(action.get("id"), str)
+            isinstance(action.get("id"), str)
             and action["id"] in pending
+            and action.get("write_type") in (None, "")
         ):
-            kind = action.get("write_type")
-            if kind is None or (isinstance(kind, str) and not kind.strip()):
-                action = dict(action)
-                action.pop("write_type", None)
-                if action.get("action") in ("active", "archived"):
-                    action["write_type"] = "modify"
+            action.pop("write_type", None)
+            if action.get("action") in ("active", "archived"):
+                action["write_type"] = "modify"
         actions.append(action)
-    return {**result, "actions": actions}
+    plan["actions"] = actions
+    return plan
 
 
 def discard(key: str, *, join: bool = False) -> dict:
@@ -38,58 +54,46 @@ def discard(key: str, *, join: bool = False) -> dict:
 
 
 def independent_actions(
-    result: dict,
-    old: list[dict],
-    new: list[dict],
-    known: dict,
-    pending: set,
-    pairs: set | None,
-    partial: bool,
-    matches: dict | None,
-) -> dict:
-    """Validate independently provable actions, keeping all of a replacement's edges together."""
-    from .decision_status import _validated_status
-    from .entry_groups import components
-
-    if (
-        not isinstance(result, dict)
-        or not isinstance(result.get("actions"), list)
-        or result.keys() - {"actions", "partial_replacements", "retained_verified"}
-    ):
-        return {}
-    actions = [a for a in result["actions"] if isinstance(a, dict) and isinstance(a.get("id"), str)]
-    edges = []
-    for item in actions:
-        key, target = item["id"], item.get("target_id")
-        edge = [key]
-        if isinstance(target, str) and (key not in pending or target in pending):
-            edge.append(target)
-        edges.append(edge)
-    accepted = {}
-    for group in components(edges):
-        keys = group & pending
-        if not keys:
-            continue
-        subset = [a for a in actions if a["id"] in group]
-        if result.get("partial_replacements") and any(
-            a.get("action") == "archived" for a in subset
-        ):
-            continue
+    result: dict, old: list[dict], pending: set[str], validate: Callable
+) -> tuple[dict, dict]:
+    """Keep a replacement and its evidence together. A failed join cannot veto its target."""
+    accepted, retained = {}, {}
+    for plan, keys in independent_plans(result, pending, old):
         try:
-            accepted.update(
-                _validated_status(
-                    {**result, "actions": subset, "partial_replacements": []},
-                    old,
-                    [row for row in new if row["id"] in keys],
-                    known,
-                    keys,
-                    pairs,
-                    {} if partial else None,
-                    matches,
-                )
-            )
+            changes, parts = validate(plan, keys)
         except ModelError:
-            if len(subset) == 1 and subset[0].get("action") == "join":
-                key = subset[0]["id"]
-                accepted[key] = discard(key, join=True)
-    return accepted
+            # A join never has a successor. Isolate it only if its ID is
+            # unambiguous. Duplicate actions still need a corrected plan.
+            actions = plan["actions"]
+            counts = Counter(item["id"] for item in actions if isinstance(item.get("id"), str))
+            joins = {
+                item["id"]: item
+                for item in actions
+                if item.get("action") == "join"
+                and isinstance(item.get("id"), str)
+                and item["id"] in keys
+                and counts[item["id"]] == 1
+            }
+            if not joins:
+                continue
+            base = [
+                item
+                for item in actions
+                if not isinstance(item.get("id"), str) or item["id"] not in joins
+            ]
+            remaining = keys - joins.keys()
+            try:
+                changes, parts = validate({**plan, "actions": base}, remaining)
+            except ModelError:
+                accepted.update({key: discard(key, join=True) for key in joins})
+                continue
+            for key, join in joins.items():
+                try:
+                    checked, _ = validate({**plan, "actions": [*base, join]}, remaining | {key})
+                    changes[key] = checked[key]
+                except ModelError:
+                    changes[key] = discard(key, join=True)
+        parts, changes = bind_references(parts, changes, pending | retained.keys())
+        accepted.update(changes)
+        retained.update(parts)
+    return accepted, retained
