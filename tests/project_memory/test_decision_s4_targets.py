@@ -206,3 +206,69 @@ def test_modify_stays_on_history_when_later_overwrite_wins(setup, mode, day):
     assert rows["pool 16"]["extra"]["item_version"] == 2
     assert rows["pool 16"]["extra"]["sources"][-1]["quote"] == "pool"
     assert rows["pool 24"]["status"] == 0 and rows["pool 24"]["extra"]["item_version"] == 1
+
+
+def revised(text):
+    def answer(old, key):
+        archive, action = modify(old, key)
+        return [archive, dict(action, updated_content=text, inherit_from=[old[0]["id"]])]
+
+    return answer
+
+
+@pytest.mark.parametrize("racer", ["modify", "overwrite"])
+@pytest.mark.parametrize("overlap", [False, True])
+def test_rebase_edits_once_on_exact_clause_only(setup, monkeypatch, overlap, racer, caplog):
+    from unittest.mock import Mock
+
+    from memos.project_memory.add_index import index_changeset
+    from memos.project_memory.add_merge import prepare_merge
+
+    caplog.set_level("INFO")
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_SELECT", "false")
+    store, _, _, _, space, _ = setup
+    seed = prepare(store, db.stage(store, space, "seed", 1, "Exports: staff; validity: 1 day"))
+    db.commit(store, seed)
+    plan = db.stage(store, space, "edit", 3, "validity: 3 days")
+    waiting = prepare(store, plan, revised("Exports: staff; validity: 3 days"))
+    existing = "Exports: auditors; validity: " + ("10 days" if overlap else "1 day")
+    winner = prepare(
+        store,
+        db.stage(store, space, "racer", 2, existing),
+        modify if racer == "modify" else overwrite,
+    )
+    db.commit(store, winner)
+    (failure,) = db.commit(store, waiting)["entries_failed"]
+    plan["staging_episode"]["drafts"][0]["decision_edit"] = failure["decision_edit"]
+    hub = Mock()
+    merged = "Exports: auditors; validity: 3 days"
+    if overlap:
+        hub.write.side_effect = lambda scope, prompt, inputs: {
+            "actions": revised(merged)(
+                inputs["existing_decisions"], inputs["new_decisions"][0]["id"]
+            ),
+            "partial_replacements": [],
+        }
+    retry = index_changeset(
+        prepare_merge(hub, plan, store=store), lambda texts: [[0.1, 0.2, 0.3] for _ in texts], 3
+    )
+    assert hub.write.call_count == int(overlap)
+    assert ("s4_modify_model_retry" if overlap else "s4_modify_reuse") in caplog.text
+    with store.transaction() as cur:
+        assert not db.commit_changeset(cur, "edit", retry, key="edit:2").get("entries_failed")
+    rows = fetch(store)
+    assert rows[merged]["status"] == 0
+    assert rows[merged]["extra"]["sources"][-1]["quote"] == existing
+    assert rows[merged]["extra"]["item_version"] == (3 if racer == "modify" else 2)
+    assert all(
+        row["parent_decision_id"] == root_of(retry) for row in rows.values() if row["status"] == 1
+    )
+
+
+@pytest.mark.parametrize(
+    "latest", ["Days: 11; X", "Days: 1; Days: 1", "Days: 1.5; X", "No Days: 1; X"]
+)
+def test_rebase_requires_one_complete_unchanged_clause(latest):
+    from memos.project_memory.decision_rebase import rebase_content
+
+    assert rebase_content("Days: 1; A", "Days: 3; A", latest) is None

@@ -18,9 +18,11 @@ from . import entry_checkpoint
 from .add_limits import LIMITS, count_units
 from .add_store import json_value
 from .config import decision_partial_enabled, decision_selection_enabled, decision_status_top_k
+from .decision_actions import discard, independent_actions, normalize_writes
 from .decision_evidence import decision_subject, decision_text, supporting_quotes
 from .decision_join import apply_joins, joined_replays, objection_replays, validate_joins
 from .decision_prompts import RESOLUTION_RETRY, SPLIT_RETRY, status_prompt
+from .decision_rebase import recover_edits, retry_sources
 from .decision_recall import prepare_vectors, retrieve, retrieve_candidates, status_guard
 from .decision_retained import materialize_retained, validate_partials
 from .decision_select import inline_inputs, inline_instructions, inline_matches, select_decisions
@@ -28,6 +30,7 @@ from .decision_update import attach_sources, validate_updates
 from .entry_recall import _draft_anchor_keys
 from .judge import ModelError, ModelHub
 from .merge_common import citation_keys
+from .topic_context import invalid_action_retries
 from .types import time_key
 
 
@@ -65,6 +68,7 @@ def judge_batch(
     history_matches: dict[str, list[dict]] | None = None,
     dependencies: dict | None = None,
     retained: dict | None = None,
+    isolate_actions: bool = False,
 ) -> dict[str, dict]:
     if not entry_checkpoint.active():
         return _judge(
@@ -74,6 +78,7 @@ def judge_batch(
             history_matches=history_matches,
             retained=retained,
             dependencies=dependencies,
+            isolate_actions=isolate_actions,
         )
     # Carry the surviving statements (including objections) forward in time.
     # Nothing becomes durable as an entry until every segment has validated.
@@ -108,6 +113,7 @@ def judge_batch(
                 retained=split,
                 dependencies=links,
                 retry=retry,
+                isolate_actions=isolate_actions,
             )
             return {"updates": judged, "parts": split or {}, "links": links}
 
@@ -167,6 +173,7 @@ def _judge(
     dependencies: dict | None = None,
     retained: dict | None = None,
     retry: dict | None = None,
+    isolate_actions: bool = False,
 ) -> dict[str, dict]:
     """Validate the complete result before it can reach a write transaction."""
     if not new:
@@ -200,7 +207,9 @@ def _judge(
         prompt = prompt.replace("[user]", inline_instructions() + "[user]")
     retry = {} if retry is None else retry
     disputed_splits = set(retry.get("disputed_splits", []))
-    for attempt in range(2):
+    accepted = {}
+    retries = invalid_action_retries() if isolate_actions else 1
+    for attempt in range(retries + 1):
         request_prompt = prompt
         feedback = retry.get("feedback", {})
         if feedback:
@@ -216,6 +225,7 @@ def _judge(
             request_prompt = prompt.replace("[user]", "\n".join([*correction, "[user]"]))
         output = hub.write("dec.status", request_prompt, {**inputs, **feedback})
         result = output
+        selection_valid = "history_candidates" not in inputs
         if isinstance(result, dict) and result.get("needs_evidence"):
             error = ModelError("dec.status requested missing evidence")
             retry["feedback"] = {"validation_error": str(error), "previous_needs_evidence": True}
@@ -234,6 +244,9 @@ def _judge(
                 for key, items in matched.items():
                     resolved[key] = [*resolved.get(key, []), *items]
                 pairs = _history_pairs(resolved, old)
+                selection_valid = True
+            if isolate_actions:
+                result = normalize_writes(result, pending)
             changes = _validated_status(result, old, new, known, pending, pairs, parts, resolved)
             for key in disputed_splits:
                 if changes.get(key, {}).get("status") == ARCHIVED and not any(
@@ -257,7 +270,7 @@ def _judge(
             if dependencies is not None and "history_candidates" in inputs:
                 for key in inputs["history_candidates"]:
                     dependencies[key] = [item["id"] for item in matched.get(key, [])]
-            return changes
+            return {**accepted, **changes}
         except ModelError as exc:
             # A retry cannot turn a rejected split into a silent full retirement.
             splits = result.get("partial_replacements") if isinstance(result, dict) else None
@@ -271,8 +284,29 @@ def _judge(
                 )
             retry["disputed_splits"] = sorted(disputed_splits)
             retry["feedback"] = _feedback(output, exc)
-            if attempt:
-                raise
+            if not isolate_actions:
+                if attempt == retries:
+                    raise
+                continue
+            # Freeze good operations and ask only for unresolved IDs. Invalid
+            # confirmations are terminal and never become modifications.
+            if selection_valid:
+                valid = independent_actions(
+                    result, old, new, known, pending, pairs, retained is not None, resolved
+                )
+                if disputed_splits.intersection(valid):
+                    valid = {}
+                accepted.update(valid)
+                pending -= valid.keys()
+            if not pending or attempt == retries:
+                return {**accepted, **{key: discard(key) for key in sorted(pending)}}
+            new = [row for row in new if row["id"] in pending]
+            old = [row for row in old if row["id"] not in accepted]
+            inputs.update(new_decisions=new, existing_decisions=old)
+            for field in ("history_matches", "history_candidates"):
+                if field in inputs:
+                    inputs[field] = {k: v for k, v in inputs[field].items() if k in pending}
+            known = {r["id"]: r for r in old + new}
     raise AssertionError("unreachable")
 
 
@@ -352,6 +386,8 @@ def _actions_by_id(result: dict, known: dict, pending: set) -> dict[str, dict]:
             raise ModelError(
                 f"dec.status choose active, archived, conflict, join or reject for {key}"
             )
+        if item.get("target_id") is not None and not isinstance(item["target_id"], str):
+            raise ModelError("dec.status invalid target_id")
         if "target_mode" in item and (
             key not in pending or item["target_mode"] not in ("fixed", "latest")
         ):
@@ -401,7 +437,9 @@ def _validate_writes(changes: dict, known: dict, pending: set) -> None:
             continue
         if kind == "modify":
             if item["status"] == ACTIVE and not parents:
-                raise ModelError("dec.status modify requires a predecessor")
+                raise ModelError(
+                    f"dec.status modify requires a predecessor for {key}. Use write_type=create for an independent active decision. Blank write_type means modify."
+                )
             continue
         if item.keys() & {"scope_from", "scope_quote", "updated_content", "inherit_from"}:
             raise ModelError("dec.status overwrite must use standalone incoming content")
@@ -466,6 +504,17 @@ def _validated_status(result, old, new, known, pending, pairs, retained, matches
         change["status"] = _ACTION_STATUS[change.pop("action")]
         changes[key] = change
     _validate_writes(changes, known, pending)
+    for key in pending:
+        required = known[key].get("required_target")
+        if (
+            required
+            and key not in rejected
+            and (
+                changes.get(key, {}).get("write_type") != "modify"
+                or changes.get(required, {}).get("target_id") != key
+            )
+        ):
+            raise ModelError("dec.status retry must modify only its required_target")
     # A join may target an active row that appears later in the response.
     validate_joins(joins, changes, known, pending, pairs)
     if (
@@ -730,6 +779,7 @@ def _collect(space: str, assignments: list[dict], *, with_anchors: bool = False)
                         "id": key,
                         "episode_id": ep["id"],
                         "draft_id": d["draft_id"],
+                        **({"decision_edit": d["decision_edit"]} if d.get("decision_edit") else {}),
                         "topic_ids": [],
                         "content": d["content"],
                         "chat_time": d["chat_time"],
@@ -782,6 +832,7 @@ def _route(
     candidates: dict | None,
     retained: dict | None,
     dependencies: dict | None = None,
+    isolate_actions: bool = False,
 ) -> dict[str, dict]:
     """Screen history only. All incoming statements need the same status judgment."""
     if not new:
@@ -797,7 +848,13 @@ def _route(
         )
     logger.info("dec.status new=%d history=%d selected=%d", len(new), len(old), len(selected))
     return judge_batch(
-        hub, selected, new, history_matches=matches, retained=retained, dependencies=dependencies
+        hub,
+        selected,
+        new,
+        history_matches=matches,
+        retained=retained,
+        dependencies=dependencies,
+        isolate_actions=isolate_actions,
     )
 
 
@@ -847,6 +904,13 @@ def plan_status(
         ids = list(rows) + list(replays.values())
         if limit:
             ids.extend(_redelivered_ids(cur, space, candidate_rows))
+        sources = retry_sources(cur, space, candidate_rows)
+        ids.extend(sources.values())
+        if selection is not None:
+            selection = list(dict.fromkeys([*selection, *sources.values()]))
+        if candidates is not None:
+            for key, source in sources.items():
+                candidates[key] = [source]
         prior = _read(cur, space, ids, selected=selection)
     # Match the original evidence independently of the history selected for the model.
     # Reuse the existing replay path for receipts, indexing and later Topic binding.
@@ -859,6 +923,9 @@ def plan_status(
         r["id"]: {"content": r["content"], "subject": decision_subject(r)} for r in prior
     }
     snapshot = _snapshot(prior)
+    recovered = recover_edits(rows, prior, sources, snapshot)
+    for key in recovered:
+        candidate_rows.pop(key, None)
     # The first validated edge survives waiting behind a hot writer. Always rebuild
     # evidence from this plan, and resolve the live parent in the commit transaction.
     queued = {
@@ -883,7 +950,9 @@ def plan_status(
     old = [
         _statement(r)
         for r in prior
-        if r["status"] != ARCHIVED and (selection is None or r["id"] in selection)
+        if r["id"] not in recovered
+        and (r["status"] != ARCHIVED or r["id"] in sources.values())
+        and (selection is None or r["id"] in selection)
     ]
     new = sorted(
         (_statement(r) for r in candidate_rows.values() if r["id"] not in snapshot),
@@ -894,6 +963,8 @@ def plan_status(
     labels = {k: f"d{i}" for i, k in enumerate(keys)}
     by_label = {v: k for k, v in labels.items()}
     for r in old + new:
+        if r["id"] in sources:
+            r["required_target"] = labels.get(sources[r["id"]])
         r["id"] = labels[r["id"]]
         for index, source in enumerate(r.get("supporting_sources", []), 1):
             source["ref"] = f"{r['id']}.s{index}"
@@ -904,14 +975,14 @@ def plan_status(
             None
             if candidates is None
             else {
-                labels[k]: [labels[prior] for prior in ids]
+                labels[k]: [labels[prior] for prior in ids if prior in labels]
                 for k, ids in candidates.items()
                 if k in labels and k not in snapshot
             }
         )
         dependencies = {}
         with entry_checkpoint.decision_versions(labels, snapshot):
-            changes = _route(hub, old, new, links, retained, dependencies)
+            changes = _route(hub, old, new, links, retained, dependencies, isolate_actions=True)
         extra.update(
             screened=True,
             matches={
@@ -923,7 +994,7 @@ def plan_status(
             rows[by_label[r["id"]]]["extra"]["status_route"] = "review"
     else:
         with entry_checkpoint.decision_versions(labels, snapshot):
-            changes = judge_batch(hub, old, new, retained=retained)
+            changes = judge_batch(hub, old, new, retained=retained, isolate_actions=True)
     # A rejection completes the draft without creating a row, status or source.
     for label, change in list(changes.items()):
         if "reject" in change:
@@ -951,6 +1022,7 @@ def plan_status(
         }
         for i, c in changes.items()
     }
+    updates.update(recovered)
     updates.update({key: edge["action"] for key, edge in queued.items()})
     new_ids = {r["id"] for r in new}
     for label, change in changes.items():

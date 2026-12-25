@@ -125,7 +125,9 @@ def test_confirmations_preserve_one_id_across_sessions_retries_and_replacement(
 def test_same_batch_confirmation_is_not_inserted_or_embedded_twice(setup, monkeypatch):
     store, plan = _same_batch_plan(setup, monkeypatch, True, RULE, "Confirmed. " + RULE)
     hub = Mock()
-    hub.write.return_value = {"actions": [db.change("d0", "active"), join("d1", "d0")]}
+    hub.write.return_value = {
+        "actions": [dict(db.change("d0", "active"), write_type="create"), join("d1", "d0")]
+    }
     from memos.project_memory.entry_checkpoint import checkpoints
     from memos.project_memory.entry_groups import refresh_candidates
 

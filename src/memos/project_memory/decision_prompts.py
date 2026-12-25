@@ -227,7 +227,7 @@ For "Move launch to Friday. Which demos should we show", d1 repeats the question
 d2 says "Move launch to Friday and finalize the demo list" and d3 states only the new day. Return
 {"actions":[{"id":"d1","action":"reject","target_id":null,"reason":"Open question."},
 {"id":"d2","action":"reject","target_id":null,"reason":"No commitment to finalize a list."},
-{"id":"d3","action":"active","target_id":null,"reason":"Launch moved to Friday."}]{empty_partials}}
+{"id":"d3","action":"active","target_id":null,"write_type":"create","reason":"Launch moved to Friday."}]{empty_partials}}
 
 Read each subject together with its content. Identical wording for different objects
 does not justify joining, replacing or disputing them. Resolve aliases from evidence.
@@ -249,10 +249,14 @@ Keep the established rule active and link objections to it. A final resolution r
 the displaced rule and retires the objections it settles. Archive the objection
 that proposed the winning value too. Never keep it as a conflict with itself.
 
+When required_target is present, modify that Decision only, or reject if the
+amendment no longer applies. Use its current terms as the basis of your update.
 On a new amendment, include target_mode "fixed" only when the source explicitly
 identifies a specific version. For an explicit latest reference or an unspecified
 version, use "latest". Never infer a fixed version from candidate rank.
-For each NEW decision that is active or superseded, include write_type:
+For each NEW decision that is active or superseded, include write_type.
+An independent new rule MUST use "write_type":"create", even with no prior candidates.
+Omitting write_type means "modify" and requires an existing predecessor.
 - create: independent requirement, including weakly related information. A general
   daily backup rule is separate from a database choice. Both remain active.
 - overwrite: the usual case for an explicit change. A complete replacement such
@@ -459,7 +463,7 @@ and unit against old_quote. Use change_quotes only for excluded cases. Honor pre
 For each split old_id report true in retained_verified only after this check. If uncertain
 return needs_evidence instead. Both decisions above cover Finance. Return the following JSON.
 {"actions":[{"id":"d0","action":"archived","target_id":"d1","reason":"Finance changed."},
-{"id":"d1","action":"active","target_id":null,"reason":"Finance now reports on Friday."}],
+{"id":"d1","action":"active","target_id":null,"write_type":"modify","reason":"Finance now reports on Friday."}],
 "retained_verified":{"d0":true},"partial_replacements":[{"old_id":"d0","replaced_by":["d1"],"retained":[
 {"ref":"R1","content":"All non-finance reports are due on Monday.",
 "old_quote":"All reports are due on Monday","change_quotes":[

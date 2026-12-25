@@ -172,12 +172,13 @@ def _assert_witnesses(cursor: Any, episode: dict) -> None:
         primary = []
         for ref in refs:
             # Timeline also stored the sequence on the draft before refs carried it.
+            lookup_ref = ref
             seq = draft.get("message_seq")
             if seq is not None:
                 if ref.get("message_seq", seq) != seq:
                     raise DraftWitnessError("Draft and source disagree on message sequence")
-                ref = {**ref, "message_seq": seq}
-            row = _witness(rows, ref, draft["quote"], episode["id"])
+                lookup_ref = {**ref, "message_seq": seq}
+            row = _witness(rows, lookup_ref, draft["quote"], episode["id"])
             if row is None or row["role"] == "system":
                 raise DraftWitnessError("Draft source must be a non-system message in its Episode")
             primary.append(row)

@@ -126,7 +126,7 @@ def prepare(store, plan, answer, *, screen=None):
 
 
 def active(old, new):
-    return [change(new, "active")]
+    return [dict(change(new, "active"), write_type="create")]
 
 
 @pytest.mark.parametrize("select", [False, True])
@@ -257,8 +257,12 @@ def test_other_space_and_replay_are_excluded(setup):
 
 def test_invalid_judgment_cannot_publish_default_active(setup):
     store, _, _, _, space, _ = setup
-    with pytest.raises(ModelError):
-        prepare(store, stage(store, space, "bad", 2, "pool"), lambda *_: [])
+    hub = Mock()
+    hub.write.return_value = {"actions": []}
+    changes = prepare_merge(hub, stage(store, space, "bad", 2, "pool"), store=store)
+    assert hub.write.call_count == 2
+    assert changes["draft_entries"]["bad"]["entries"] == []
+    commit(store, changes)
     with store.transaction(readonly=True) as cur:
         cur.execute("SELECT count(*) AS n FROM project_entries")
         assert cur.fetchone()["n"] == 0
@@ -278,7 +282,12 @@ def test_attached_and_staged_workers_preserve_ids(setup):
         if scope != "dec.status":
             return base(scope, prompt, inputs)
         seen.append(inputs)
-        return {"actions": [change(row["id"], "active") for row in inputs["new_decisions"]]}
+        return {
+            "actions": [
+                dict(change(row["id"], "active"), write_type="create")
+                for row in inputs["new_decisions"]
+            ]
+        }
 
     hub.write.side_effect = write
     runtime = queue._runtime(store, project_db, hub, formation_count=2)
@@ -685,7 +694,10 @@ def test_formation_files_retained_descendants_and_preserves_detail(setup, monkey
         (new,) = inputs["new_decisions"]
         key = new["id"]
         if new["content"] not in splits:
-            return {"actions": [change(key, "active")], "partial_replacements": []}
+            return {
+                "actions": [dict(change(key, "active"), write_type="create")],
+                "partial_replacements": [],
+            }
         parent, remaining = splits[new["content"]]
         prior = next(r["id"] for r in inputs["existing_decisions"] if r["content"] == parent)
         return {
@@ -892,12 +904,6 @@ def test_twenty_concurrent_replacements_commit_with_one_active_parent(setup, rec
 
 @pytest.mark.parametrize("recover", [True, False])
 def test_s4_reclaim_after_bad_json_keeps_validated_window(setup, recover, monkeypatch):
-    from memos.project_memory.config import S4Settings
-    from memos.project_memory.entry_quota import RetryQuota
-
-    monkeypatch.setattr(
-        "memos.project_memory.add_queue.steps.entries.quota", RetryQuota(S4Settings(retry_ratio=0))
-    )
     from datetime import timedelta
 
     from memos.project_dbs.item import AddStage
@@ -923,9 +929,9 @@ def test_s4_reclaim_after_bad_json_keeps_validated_window(setup, recover, monkey
         calls.append(len(rows))
         if len(calls) > 1 and (not recover or len(calls) == 2):
             raise ModelError("private-model-payload")
-        return {"actions": [change(row["id"], "active") for row in rows]}
+        return {"actions": [dict(change(row["id"], "active"), write_type="create") for row in rows]}
 
-    for i in range(2 if recover else 5):
+    for i in range(2 if recover else 4):
         hub = Mock()
         hub.write.side_effect = write
         runtime = queue._runtime(store, project, hub)
