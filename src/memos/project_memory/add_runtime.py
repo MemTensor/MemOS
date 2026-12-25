@@ -530,6 +530,7 @@ class EpisodeAddRuntime:
                             plan,
                             self._prepare_formation,
                             run=run,
+                            deferred=deferred,
                         ),
                         lambda: None,
                         120,

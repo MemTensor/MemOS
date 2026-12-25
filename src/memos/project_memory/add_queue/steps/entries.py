@@ -32,8 +32,15 @@ from memos.project_memory.add_merge import attach_metadata, prepare_merge
 from memos.project_memory.add_store import json_value
 from memos.project_memory.config import s4_settings
 from memos.project_memory.entry_checkpoint import online
-from memos.project_memory.entry_conflicts import observe, retryable
-from memos.project_memory.entry_hot import acquire, carry_deferred, counts, queues, registration
+from memos.project_memory.entry_conflicts import observe, retryable, wait_events
+from memos.project_memory.entry_hot import (
+    acquire,
+    carry_deferred,
+    counts,
+    mute_deferred,
+    queues,
+    registration,
+)
 from memos.project_memory.entry_progress import _failed_drafts
 from memos.project_memory.entry_progress import _mark_committed as _mark_committed
 from memos.project_memory.entry_publish import prepare_entries
@@ -129,17 +136,14 @@ class EntryStep(AddStep):
                 if not cur.rowcount:
                     raise LeaseLostError("S4 repair lost ownership")
             plan = data["topic_plan"]
-        if skipped:
-            for ep in plan_episodes(plan):
-                for draft in ep["drafts"]:
-                    if draft["draft_id"] in skipped:
-                        draft["committed"] = True
+            if deferred:
+                mute_deferred(plan, deferred)
         if hot.get("keys"):
             plan["queued_overwrites"] = [
                 f["overwrite"] for f in data.get("entries_failed", []) if f.get("overwrite")
             ]
         with online(self.store, job, plan):
-            changeset = prepare_entries(self.ctx, plan, self._prepare, job=job)
+            changeset = prepare_entries(self.ctx, plan, self._prepare, job=job, deferred=deferred)
             if hot.get("keys"):
                 # advance_job consumes the lease before the unfiled commit. Its
                 # transaction still owns the Space gate, so carry the acquired roots.
@@ -283,6 +287,10 @@ class EntryStep(AddStep):
         if not changes.get("conflict_accounted"):
             result.data["conflict_events"] = observe(
                 plan, changes, failures, self.ctx.clock().timestamp()
+            )
+        else:
+            result.data["conflict_events"] = wait_events(
+                changes, changes.get("deferred_failures", [])
             )
         failures = retryable(plan, failures)
         pending = receipt.get("pending_overviews", [])

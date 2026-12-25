@@ -451,7 +451,7 @@ def test_legacy_draft_counts_cannot_block_either_draft(monkeypatch):
     step = _step(EntryStep)
     step.store.load_episode.return_value = prior
 
-    def prepare(ctx, plan, finish, job):
+    def prepare(ctx, plan, finish, job, deferred):
         assert [d["draft_id"] for d in drafts if not d.get("committed")] == ["old", "fresh"]
         return {"draft_entries": {"fresh": {"kind": "experience", "entries": ["fresh"]}}}
 

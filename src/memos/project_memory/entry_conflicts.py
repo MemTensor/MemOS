@@ -8,10 +8,12 @@ overwrite, so a target change can't reset the clock or grow the denominator.
 from __future__ import annotations
 
 from collections import defaultdict
-from typing import TYPE_CHECKING
+from time import perf_counter
+from typing import TYPE_CHECKING, Any
 
 from memos.log import get_logger
 
+from .add_store import read_space
 from .config import s4_settings
 
 
@@ -20,6 +22,21 @@ if TYPE_CHECKING:
 
 
 logger = get_logger(__name__)
+
+
+def lock_space(cursor: Any, space: str, owner: str | None, phase: str) -> dict | None:
+    """Measure the locking SELECT, independently of merge queue or model wait."""
+    start = perf_counter()
+    try:
+        return read_space(cursor, space, lock=True)
+    finally:
+        logger.info(
+            "s4_space_lock space_id=%s episode_id=%s phase=%s elapsed_ms=%s",
+            space,
+            owner,
+            phase,
+            round((perf_counter() - start) * 1000),
+        )
 
 
 def timed_out(plan: dict) -> list[dict]:
@@ -47,6 +64,31 @@ def _failure(index: dict, key: str, did: str) -> dict | None:
     return None
 
 
+def wait_events(changes: dict, failures: list[dict]) -> list[dict]:
+    """A blocked operation consumes neither a retry nor a model call."""
+    events = []
+    index = _failure_index([f for f in failures if f.get("deferred")])
+    if not index:
+        return events
+    for did, item in changes.get("draft_entries", {}).items():
+        for key in dict.fromkeys(item.get("entries", ())):
+            if failure := _failure(index, key, did):
+                events.append(
+                    {
+                        "reason": "HOT_QUEUE_WAIT",
+                        "episode_id": item.get("episode_id") or changes.get("episode_id"),
+                        "space_id": changes.get("space_id"),
+                        "draft_id": did,
+                        "operation_id": item.get("modifications", {}).get(key, key),
+                        "entry_id": key,
+                        "kind": item.get("kind"),
+                        "roots": failure.get("roots", []),
+                        "warn": False,
+                    }
+                )
+    return events
+
+
 def observe(
     plan: dict,
     changes: dict,
@@ -59,12 +101,18 @@ def observe(
 
     The caller persists the plan atomically with the entry updates, then emits
     the returned events only after the transaction commits. A detached batch
-    can carry several Episodes. Keep each source Episode's S4 totals separate.
+    can carry several Episodes. Their operations share one S4 quota.
     """
     settings = settings or s4_settings()
     index = _failure_index(failures)
     ledger = plan.setdefault("s4_conflicts", {})
     attempted = []
+    owners = {
+        draft["draft_id"]: ep.get("id")
+        for assignment in plan.get("assignments", ())
+        for ep in assignment["episodes"]
+        for draft in ep.get("drafts", ())
+    }
     for did, item in changes.get("draft_entries", {}).items():
         if item.get("kind") not in {"decision", "experience"}:
             continue
@@ -81,7 +129,8 @@ def observe(
                 ):
                     continue
                 slot = key
-            draft = ledger.setdefault(did, {"episode_id": item.get("episode_id"), "ops": {}})
+            source = item.get("episode_id") or owners.get(did) or changes.get("episode_id")
+            draft = ledger.setdefault(did, {"episode_id": source, "ops": {}})
             op = draft["ops"].setdefault(slot, {"retries": 0, "state": "pending"})
             if op["state"] in {"committed", "timed_out"}:
                 continue
@@ -91,14 +140,13 @@ def observe(
             attempted.append((did, slot, item["kind"], failure))
     # A grant belongs to a distinct initial modification, even if its first
     # attempt succeeded. Never count repeated routing or a replay a second time.
-    sizes, spent, draft_spent = defaultdict(int), defaultdict(int), defaultdict(int)
-    for did, draft in ledger.items():
-        owner = draft["episode_id"]
-        sizes[owner] += len(draft["ops"])
-        draft_spent[did] = sum(o["retries"] for o in draft["ops"].values())
-        spent[owner] += draft_spent[did]
-
-    events = []
+    size = sum(len(draft["ops"]) for draft in ledger.values())
+    draft_spent = {
+        did: sum(o["retries"] for o in draft["ops"].values()) for did, draft in ledger.items()
+    }
+    spent = sum(draft_spent.values())
+    quota = int(size * settings.warn_retry_ratio)
+    events = wait_events(changes, failures)
     for did, slot, kind, failure in attempted:
         draft = ledger[did]
         owner = draft["episode_id"]
@@ -110,7 +158,7 @@ def observe(
         first = op.setdefault("first_conflict_at", now)
         if retry:
             op["retries"] += 1
-            spent[owner] += 1
+            spent += 1
             draft_spent[did] += 1
         if (
             failure
@@ -118,14 +166,14 @@ def observe(
             and op["retries"] >= settings.min_conflict_retries
         ):
             op["state"] = "timed_out"
-        quota = int(sizes[owner] * settings.warn_retry_ratio)
-        over = draft_spent[did] > settings.warn_retries or spent[owner] > quota
+        over = draft_spent[did] > settings.warn_retries or spent > quota
         warn = retry and over and not draft.get("warned")
         if warn:
             draft["warned"] = True
         details = failure or {}
         events.append(
             {
+                "reason": "VERSION_CONFLICT" if failure else "RETRY_SUCCEEDED",
                 "episode_id": owner or changes.get("episode_id"),
                 "space_id": changes.get("space_id"),
                 "draft_id": did,
@@ -136,7 +184,7 @@ def observe(
                 "actual_version": details.get("actual_version"),
                 **op,
                 "elapsed_ms": max(0, round((now - first) * 1000)),
-                "task_retries": spent[owner],
+                "task_retries": spent,
                 "draft_retries": draft_spent[did],
                 "quota": quota,
                 "warn": warn,
@@ -149,7 +197,7 @@ def emit(events: list[dict]) -> None:
     """Only log identifiers and control data, never model inputs or responses."""
     for event in events:
         method = logger.warning if event["warn"] else logger.info
-        method("S4 conflict %s", event)
+        method("s4_operation %s", event)
 
 
 def retryable(plan: dict, failures: list[dict]) -> list[dict]:

@@ -22,10 +22,12 @@ from .add_commit import (
 )
 from .add_index import index_changeset
 from .add_merge import attach_metadata, prepare_merge
-from .add_store import json_value, load_episode, read_space
+from .add_store import json_value, load_episode
 from .config import enabled_entry_types
 from .entry_budget import remaining
+from .entry_conflicts import emit, lock_space, observe, retryable
 from .entry_groups import refresh_candidates
+from .entry_hot import carry_deferred
 from .entry_progress import _failed_drafts, _mark_committed
 from .entry_routing import record_scores, routed_assignments
 from .types import time_key
@@ -105,7 +107,7 @@ def _progress(ctx: StepContext, changes: dict, job: AddJob | None, run: Formatio
     owner = run.owner if run else job.episode_id
     field = "formation_plan" if run else "topic_plan"
     with ctx.store.transaction() as cur:
-        scope = read_space(cur, space, lock=True)
+        scope = lock_space(cur, space, owner, "formation_publish" if run else "publish")
         row = load_episode(cur, owner, lock=True)
         if not row or row["space_id"] != space:
             raise EpisodeFenceError("S4 owner no longer belongs to this Space")
@@ -150,7 +152,14 @@ def _progress(ctx: StepContext, changes: dict, job: AddJob | None, run: Formatio
         remaining()
 
 
-def _publish(ctx: StepContext, changes: dict, job: AddJob | None, run: FormationRun | None) -> list:
+def _publish(
+    ctx: StepContext,
+    changes: dict,
+    job: AddJob | None,
+    run: FormationRun | None,
+) -> list:
+    events = []
+    deferred = changes.pop("deferred_groups", None)
     with _progress(ctx, changes, job, run) as (cur, plan, assignment, scoped, accepted, key):
         _, _, failures = _write_topics(cur, changes, scoped, accepted, key)
         if assignment is not None:
@@ -159,15 +168,27 @@ def _publish(ctx: StepContext, changes: dict, job: AddJob | None, run: Formation
                 assignment.pop("metadata", None)
                 assignment.pop("metadata_failed", None)
         else:
+            events = observe(plan, changes, failures, ctx.clock().timestamp())
+            failures = retryable(plan, failures)
+            # If publication succeeds before its siblings, a crash at this
+            # point must not settle blocked operations of the same draft.
+            progress = changes
+            pending = failures
+            if deferred:
+                progress = {"draft_entries": deepcopy(changes["draft_entries"])}
+                carry_deferred(progress, deferred)
+                pending = [*failures, *progress.get("deferred_failures", ())]
             _mark_committed(
                 plan,
-                {d["draft_id"] for d in _failed_drafts(changes, failures)},
-                changes["draft_entries"],
-                {eid for f in failures for eid in f["entry_ids"]},
-                {eid for f in failures for eid in f.get("required", [])},
+                {d["draft_id"] for d in _failed_drafts(progress, pending)},
+                progress["draft_entries"],
+                {eid for f in pending for eid in f["entry_ids"]},
+                {eid for f in pending for eid in f.get("required", [])},
                 only_written=True,
+                failures=pending,
             )
-        return failures
+    emit(events)
+    return failures
 
 
 def _route(ctx, changes, job, run, plan):
@@ -197,6 +218,7 @@ def prepare_entries(
     *,
     job: AddJob | None = None,
     run: FormationRun | None = None,
+    deferred: list | None = None,
 ) -> dict:
     """Publish each overview and entry type independently under one S4 claim.
 
@@ -262,6 +284,7 @@ def prepare_entries(
                             model_failures.extend(changes["model_failures"])
                         elif changes["draft_entries"]:
                             try:
+                                changes["deferred_groups"] = deferred
                                 failures.extend(_publish(ctx, changes, job, run))
                             except ProjectionConflictError:
                                 # Rebuild once on the sibling's vector model without
@@ -297,5 +320,6 @@ def prepare_entries(
     result["metadata_failed"] = invalid
     result["draft_entries"].update(written)
     result["early_failures"] = failures
+    result["conflict_accounted"] = True
     result["model_failures"] = model_failures
     return result
