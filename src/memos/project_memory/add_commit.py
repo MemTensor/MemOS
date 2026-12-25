@@ -1021,6 +1021,7 @@ def _partial(cursor, plan, changes, failures, owner, field, now=None):
         "entries_failed": failures,
         "remaining_plan": remaining,
         "pending_overviews": changes.get("pending_overviews", []),
+        "waiting_overviews": changes.get("waiting_overviews", []),
         "metadata_failed": changes.get("metadata_failed")
         or any(e.get("metadata_failed") for e in changes["topics"]),
     }

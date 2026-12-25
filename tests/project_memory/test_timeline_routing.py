@@ -146,8 +146,9 @@ def test_duplicated_local_index_cannot_authorize_a_second_topic():
 
 
 @pytest.mark.parametrize("joint", [False, True])
+@pytest.mark.parametrize("queued", [False, True])
 def test_postgres_replays_only_the_planned_timeline_destinations(
-    add_store, project_db, space, joint
+    add_store, project_db, space, joint, queued
 ):
     from memos.project_memory.add_acceptance import AddAcceptance
     from tests.project_memory.helpers import drain
@@ -205,6 +206,37 @@ def test_postgres_replays_only_the_planned_timeline_destinations(
     assert "episode.metadata" not in calls
     (did,) = (d["draft_id"] for d in stored["drafts"] if d["kind"] == "timeline")
     targets = {"search", "export"} if joint else {"export"}
+    if queued:
+        from tests.project_memory.test_decision_status import stage
+        from tests.project_memory.test_s4_ready import _release, _save
+
+        stage(add_store, space, "previous", 1, "earlier")
+        _save(
+            add_store,
+            "previous",
+            {},
+            {
+                "attachment": {"owner": "previous"},
+                "s4_started_at": 1,
+                "assignments": [{"topic": {"id": "export"}, "episodes": []}],
+            },
+        )
+        with add_store.transaction() as cur:
+            cur.execute("""UPDATE add_jobs SET lease_token='active',lease_until=now()+interval '5 minutes'
+                           WHERE episode_id='previous'""")
+        assert drain(project_db, steps[3:]) == 1
+        partial = add_store.load_episode(eid)
+        assert partial["stage"] == 4 and calls.count("episode.metadata") == 1
+        assert partial["organize_result"]["retry"]["reason"] == "OVERVIEW_QUEUE_WAIT"
+        assert set(partial["topic_plan"]["route_scores"]) == {"search"}
+        assert did in partial["topic_plan"]["pending_routes"]
+        assert not any(
+            d.get("committed")
+            for a in partial["topic_plan"]["assignments"]
+            for ep in a["episodes"]
+            for d in ep["drafts"]
+        )
+        _release(add_store, "previous")
     plan = _restart_after_publications(add_store, project_db, hub)["topic_plan"]
     assert calls.count("episode.assign") == 1 and calls.count("episode.metadata") == 2
     status = acceptance.status("t1", "member")

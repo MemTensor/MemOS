@@ -267,6 +267,8 @@ def _race(monkeypatch, project_db, ctx):
     Worker(project_db, step, 1, lease).run_job(
         project_db.claim_job(AddStage.ORGANIZE_ENTRIES, lease)
     )
+    # A trailing overview becomes runnable only after its predecessor publishes.
+    drain(project_db, [step])
     return runs
 
 

@@ -375,7 +375,7 @@ class EpisodeAddRuntime:
                 results.append(result)
                 # Discovery order need not match edit FIFO. A later plan may
                 # be the very owner needed to unblock the current one.
-                if result.get("reason") in {"HOT_QUEUE_WAIT", "POOL_BUSY"}:
+                if result.get("reason") in {"HOT_QUEUE_WAIT", "OVERVIEW_QUEUE_WAIT", "POOL_BUSY"}:
                     waiting = True
                     continue
                 if not result["ran"] and not result.get("exhausted"):
@@ -616,7 +616,11 @@ class EpisodeAddRuntime:
                 if committed.get("remaining_plan"):
                     reason = retry_reason(committed, committed["entries_failed"])
                     outage = request_outage(committed["entries_failed"])
-                    deferred_only = reason in {"HOT_QUEUE_WAIT", "VERSION_CONFLICT"}
+                    deferred_only = reason in {
+                        "HOT_QUEUE_WAIT",
+                        "OVERVIEW_QUEUE_WAIT",
+                        "VERSION_CONFLICT",
+                    }
             except LeaseLostError:
                 return {**outcome, "reason": "FORMATION_CONFLICT"}
             except StaleSnapshot:

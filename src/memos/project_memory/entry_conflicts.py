@@ -106,8 +106,10 @@ def retry_reason(receipt: dict, failures: list[dict]) -> str:
         f.get("reason") == "model_call_failed" for f in failures
     ):
         return "MODEL_CALL_FAILED"
-    if receipt.get("pending_overviews"):
+    if set(receipt.get("pending_overviews", ())) - set(receipt.get("waiting_overviews", ())):
         return "SNAPSHOT_CHANGED"
+    if not failures and receipt.get("waiting_overviews"):
+        return "OVERVIEW_QUEUE_WAIT"
     if failures and all(f.get("deferred") for f in failures):
         return "HOT_QUEUE_WAIT"
     if failures and all(f.get("deferred") or _modify_conflict(f) for f in failures):

@@ -240,3 +240,80 @@ def test_original_task_tracks_published_topic_through_overview_exhaustion(
     assert add_store.load_episode(eid)["receipt_topic_ids"] == [tid]
     (recovered,) = add_store.read_topics(space)
     assert [d["id"] for d in recovered["decisions"]] == [d["id"] for d in topic["decisions"]]
+
+
+@pytest.mark.parametrize("pause", ["model", "write"])
+def test_same_topic_waits_through_header_write_but_independent_entries_run(
+    add_store, project_db, space, monkeypatch, pause
+):
+    from datetime import timedelta
+
+    from memos.project_memory import entry_publish
+    from memos.project_memory.add_queue import Worker
+    from tests.project_memory.test_s4_claim import _take
+
+    hub = entries._lane_hub()
+    ctx, ids, before = entries._two_attached(
+        add_store, project_db, hub, "Raised the pool after timeouts.", "Lowered the idle timeout."
+    )
+    write = hub.write.side_effect
+    publish = entry_publish._publish
+    started, release = Event(), Event()
+    seen = []
+
+    def pause_head():
+        started.set()
+        assert release.wait(20)
+
+    def observe(scope, prompt, inputs, *_):
+        reply = write(scope, prompt, inputs)
+        if scope == "episode.metadata":
+            seen.append(inputs["previous_summary"])
+            if len(seen) == 1 and pause == "model":
+                pause_head()
+            reply["summary"] = (
+                "Larger connection pool" if len(seen) == 1 else "Shorter idle timeout"
+            )
+        return reply
+
+    def publish_late(context, changes, job, run):
+        if pause == "write" and changes.get("overview_only") and job.episode_id == ids[0]:
+            pause_head()
+        return publish(context, changes, job, run)
+
+    def run(job):
+        worker = Worker(project_db, entries.EntryStep(project_db, ctx), 1, timedelta(seconds=90))
+        worker.run_job(job)
+
+    monkeypatch.setattr(entry_publish, "_publish", publish_late)
+    hub.write.side_effect = observe
+    with ThreadPoolExecutor(1) as pool:
+        first = _take(project_db)
+        assert first.episode_id == ids[0]
+        future = pool.submit(run, first)
+        try:
+            assert started.wait(10)
+            second = _take(project_db)
+            assert second.episode_id == ids[1]
+            run(second)
+            assert seen == [before["topic_summary"]]
+            waiting = add_store.load_episode(ids[1])
+            assert waiting["stage"] == 4 and not waiting["attempt"]
+            retry = waiting["organize_result"]["retry"]
+            assert retry["reason"] == "OVERVIEW_QUEUE_WAIT" and not retry["other_attempts"]
+            assert not retry["counts"]
+            assert all(
+                d["committed"]
+                for ep in waiting["topic_plan"]["assignments"][0]["episodes"]
+                for d in ep["drafts"]
+            )
+            assert all(_take(project_db) is None for _ in range(5))
+        finally:
+            release.set()
+        future.result(timeout=10)
+    run(_take(project_db))
+    assert seen == [before["topic_summary"], "Larger connection pool"]
+    assert [add_store.load_episode(eid)["stage"] for eid in ids] == [5, 5]
+    (topic,) = add_store.read_topics(space)
+    assert topic["topic_summary"] == "Shorter idle timeout"
+    assert len(topic["timeline"]) == len(topic["experiences"]) == 2

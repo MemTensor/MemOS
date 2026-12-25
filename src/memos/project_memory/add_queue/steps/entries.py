@@ -316,7 +316,8 @@ class EntryStep(AddStep):
         retry = data.get("retry") or {}
         # Historical round counters remain diagnostic only. Rolled-back claims
         # and queue deferrals are not attempted writes.
-        attempts = counts(retry, failures, pending, 0)
+        waiting = set(receipt.get("waiting_overviews", ()))
+        attempts = counts(retry, failures, [tid for tid in pending if tid not in waiting], 0)
         round_ = max(attempts.values(), default=1)
         drafts = _failed_drafts(result.data["changeset"], failures)
         failed = {eid for failure in failures for eid in failure.get("entry_ids", ())}
@@ -333,7 +334,7 @@ class EntryStep(AddStep):
             return
         delay = None
         other = retry.get("other_attempts", {})
-        if reason not in {"VERSION_CONFLICT", "HOT_QUEUE_WAIT"}:
+        if reason not in {"VERSION_CONFLICT", "HOT_QUEUE_WAIT", "OVERVIEW_QUEUE_WAIT"}:
             other[reason] = other.get(reason, 0) + 1
             fields = {"failure_phase": "partial", "failure_count": other[reason]}
             result.data["failure_fields"] = fields

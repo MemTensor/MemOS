@@ -323,3 +323,109 @@ def test_waiting_formation_does_not_starve_an_earlier_queue_owner(setup, monkeyp
     add_runtime.EpisodeAddRuntime._form_locked(runtime, space, force=True)
     assert taken == ["first"]
     runtime._formation_batches.assert_not_called()
+
+
+@pytest.mark.parametrize("release", ["published", "failed", "expired", "formation"])
+def test_overview_fifo_uses_attachment_order_and_releases_independently(setup, release):
+    store, _, _, _, space, db = setup
+    for eid, start, topics in [("tail", 3, ["X"]), ("head", 1, ["X"]), ("peer", 2, ["X", "Y"])]:
+        stage(store, space, eid, 1, "edit")
+        _save(
+            store,
+            eid,
+            {},
+            {
+                "attachment": {"owner": eid},
+                "s4_started_at": start,
+                "assignments": [{"topic": {"id": t}, "episodes": []} for t in topics],
+            },
+        )
+    with store.transaction() as cur:
+        cur.execute("""UPDATE add_jobs SET next_retry_time=now()+interval '1 hour'
+                       WHERE episode_id='head'""")
+        if release == "formation":
+            cur.execute("""UPDATE add_jobs SET stage=5,
+                organize_result=jsonb_build_object('formation_plan',organize_result->'topic_plan')
+                WHERE episode_id='head'""")
+    assert _take(db).episode_id == "peer"
+    assert _take(db) is None
+    with store.transaction() as cur:
+        cur.execute("""UPDATE add_jobs SET organize_result=jsonb_set(organize_result,
+            '{topic_plan,assignments,0,overview_done}', 'true') WHERE episode_id='peer'""")
+        if release == "expired":
+            cur.execute("""UPDATE add_jobs SET lease_until=now()-interval '1 second',
+                lease_token='dead',next_retry_time=NULL WHERE episode_id='head'""")
+        elif release == "failed":
+            cur.execute("UPDATE add_jobs SET stage=6 WHERE episode_id='head'")
+        elif release == "formation":
+            cur.execute("""UPDATE add_jobs SET organize_result=organize_result ||
+                '{"formation_run":{"failures":3}}' WHERE episode_id='head'""")
+        else:
+            cur.execute("""UPDATE add_jobs SET organize_result=jsonb_set(organize_result,
+                '{topic_plan,assignments,0,overview_done}', 'true') WHERE episode_id='head'""")
+    assert _take(db).episode_id == ("head" if release == "expired" else "tail")
+    assert _take(db) is None
+
+
+def test_replayed_earlier_job_cannot_displace_a_running_header_or_block_another_topic(setup):
+    from memos.project_dbs import sql
+
+    store, _, _, _, space, db = setup
+    for eid, start in [("active", 3), ("replayed", 1), ("other", 2)]:
+        stage(store, space, eid, 1, "edit")
+        _save(
+            store,
+            eid,
+            {},
+            {
+                "attachment": {"owner": eid},
+                "s4_started_at": start,
+                "assignments": [{"topic": {"id": "X"}, "episodes": []}],
+            },
+        )
+        if eid == "active":
+            token = _take(db).lease_token
+            with store.transaction() as cur:
+                cur.execute(
+                    sql.HOT_HOLD,
+                    (
+                        json_value({"s4_overview_holder": {"token": token, "topics": ["X"]}}),
+                        eid,
+                        token,
+                        token,
+                    ),
+                )
+        if eid == "other":
+            with store.transaction() as cur:
+                cur.execute("""UPDATE add_jobs SET organize_result=organize_result ||
+                    '{"s4_overview_holder":{"token":"old","topics":["Y"]}}'
+                    WHERE episode_id='other'""")
+    assert _take(db) is None
+    _release(store, "active")
+    assert _take(db).episode_id == "replayed"
+
+
+def test_formation_waits_for_s4_overview_without_charging_a_model_failure(setup):
+    from memos.project_memory.formation_run import FormationRun
+
+    store, _, _, _, space, db = setup
+    for eid, start in [("episode", 1), ("batch", 2)]:
+        stage(store, space, eid, 1, "edit")
+        plan = {
+            "space_id": space,
+            "s4_started_at": start,
+            "attachment": {"owner": eid, "key": eid},
+            "assignments": [{"topic": {"id": "X"}, "episodes": []}],
+        }
+        _save(store, eid, {}, plan)
+    with store.transaction() as cur:
+        cur.execute("""UPDATE add_jobs SET stage=5,
+            organize_result=jsonb_build_object('formation_plan',organize_result->'topic_plan')
+            WHERE episode_id='batch'""")
+    before = _state(store, "batch")
+    for force in [True, False]:
+        assert FormationRun(store, plan).claim(force) == (None, "OVERVIEW_QUEUE_WAIT")
+    assert _state(store, "batch") == before
+    assert _take(db).episode_id == "episode"
+    _release(store, "episode")
+    assert FormationRun(store, plan).claim(False) == (plan, None)

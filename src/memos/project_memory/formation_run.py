@@ -193,10 +193,13 @@ class FormationRun:
                     return None, state["reason"]
                 state.update(failures=2)
                 state.pop("provider_deadline", None)
-            if self.hot:
-                cur.execute(sql.FORMATION_EDIT_READY, (self.space, self.owner, self.owner))
+            if self.hot or any(not a.get("overview_done") for a in plan.get("assignments", [])):
+                cur.execute(
+                    sql.FORMATION_EDIT_READY,
+                    (self.space, self.owner, self.owner),
+                )
                 if not cur.fetchone():
-                    return None, "HOT_QUEUE_WAIT"
+                    return None, "HOT_QUEUE_WAIT" if self.hot else "OVERVIEW_QUEUE_WAIT"
             state.pop("expired", None)
             state.update(token=self.token, until=now + MAX_SECONDS + 15)
             self._write(cur)

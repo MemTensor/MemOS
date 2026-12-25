@@ -8,6 +8,7 @@ from contextvars import copy_context
 from copy import deepcopy
 from typing import TYPE_CHECKING
 
+from memos.log import get_logger
 from memos.project_dbs import sql
 from memos.project_dbs.exceptions import LeaseLostError
 
@@ -40,6 +41,28 @@ if TYPE_CHECKING:
 
     from .add_queue.steps.common import StepContext
     from .formation_run import FormationRun
+
+
+logger = get_logger(__name__)
+
+
+def _claim_overviews(
+    ctx: StepContext, plan: dict, job: AddJob | None, run: FormationRun | None
+) -> set[str]:
+    """Reserve only this owner's FIFO heads. Release the connection before any model work."""
+    space = plan["space_id"]
+    owner = run.owner if run else job.episode_id
+    token = run.token if run else job.lease_token
+    with ctx.store.transaction() as cur:
+        lock_space(cur, space, owner, "overview_claim")
+        cur.execute(sql.OVERVIEW_HEADS, (space, owner, owner))
+        ready = {r["tid"] for r in cur.fetchall()}
+        if ready:
+            holder = {"s4_overview_holder": {"token": token, "topics": sorted(ready)}}
+            cur.execute(sql.HOT_HOLD, (json_value(holder), owner, token, token))
+            if not cur.rowcount:
+                raise LeaseLostError("Lost S4 overview ownership")
+    return ready
 
 
 def _drafts(plan):
@@ -296,6 +319,18 @@ def prepare_entries(
         return finish(plan)
     kinds = enabled_entry_types() & {d["kind"] for d in _drafts(plan) if not d.get("committed")}
     headers = [a for a in plan["assignments"] if not a.get("overview_done")]
+    waiting = []
+    if headers:
+        ready = _claim_overviews(ctx, plan, job, run)
+        waiting = [a["topic"]["id"] for a in headers if a["topic"]["id"] not in ready]
+        headers = [a for a in headers if a["topic"]["id"] in ready]
+        logger.info(
+            "s4_overview space_id=%s episode_id=%s ready=%s waiting=%s",
+            plan["space_id"],
+            plan["attachment"]["owner"],
+            sorted(ready),
+            waiting,
+        )
     if headers:
         ids = [a["topic"]["id"] for a in headers]
         with ctx.store.transaction(readonly=True) as cur:
@@ -370,7 +405,7 @@ def prepare_entries(
                     error = error or exc
     if error:
         raise error
-    if plan.get("pending_routes"):
+    if plan.get("pending_routes") and not waiting:
         raise EpisodeFenceError("Cannot finalize drafts with unresolved destinations")
     # Suppress all model calls in the final pass. Failed operations are retried
     # from the durable plan, not from this temporary copy.
@@ -383,7 +418,8 @@ def prepare_entries(
             draft["committed"] = True
     plan["warnings"] = list(dict.fromkeys(plan["warnings"]))
     result = finish(plan)
-    result["pending_overviews"] = pending
+    result["pending_overviews"] = pending + waiting
+    result["waiting_overviews"] = waiting
     result["metadata_failed"] = invalid
     result["draft_entries"].update(written)
     result["early_failures"] = failures
