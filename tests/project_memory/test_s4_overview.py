@@ -153,7 +153,7 @@ def test_concurrent_s4_transactions_leave_room_for_a_reader(add_store, space):
 
 
 @pytest.mark.parametrize("missing_labels", [True, False])
-def test_rewrite_publishes_only_labeled_status_and_plan(
+def test_rewrite_publishes_only_labeled_status_and_excludes_plans(
     add_store, project_db, space, missing_labels
 ):
     runtime, _ = _staged(add_store, project_db)
@@ -177,9 +177,12 @@ def test_rewrite_publishes_only_labeled_status_and_plan(
     if missing_labels:
         assert "approach_prefix" in calls[1]["validation_error"]
     else:
-        assert calls[1]["previous_output"]["description"] == first.strip()
+        assert calls[1]["previous_output"]["description"] == first.split("**后续计划**")[0].rstrip()
     (topic,) = add_store.read_topics(space)
-    assert topic["committed_at"] and topic["topic_description"] == final
+    assert (
+        topic["committed_at"]
+        and topic["topic_description"] == final.split("**后续计划**")[0].rstrip()
+    )
     assert len(topic["decisions"]) == 1
     assert _ids(runtime) == [topic["id"]]
 
