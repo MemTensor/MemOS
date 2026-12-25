@@ -55,7 +55,11 @@ def redact(s: str | None) -> str | None:
 
 
 def merge_payload(
-    card: ExperienceCard, cands: list[ExperienceCard], *, quote: str | None = None
+    card: ExperienceCard,
+    cands: list[ExperienceCard],
+    *,
+    quote: str | None = None,
+    context: dict | None = None,
 ) -> tuple[dict, list[dict]]:
     new = {
         "id": "new",
@@ -63,6 +67,7 @@ def merge_payload(
         "status": card.exp_status,
         "signal": card.signal,
         **card.card(),
+        **(context or {}).get(card.id, {}),
     }
     if (
         quote
@@ -79,6 +84,7 @@ def merge_payload(
             "confidence": c.confidence,
             "version": c.version,
             **c.card(),
+            **(context or {}).get(c.id, {}),
         }
         for c in cands
     ]
@@ -91,12 +97,13 @@ def merge(
     cands: list[ExperienceCard],
     *,
     lang: str | None = None,
+    context: dict | None = None,
     validation_error: str | None = None,
     quote: str | None = None,
 ) -> list[dict[str, Any]]:
     import json
 
-    new, olds = merge_payload(card, cands, quote=quote)
+    new, olds = merge_payload(card, cands, quote=quote, context=context)
     if validation_error:
         new["validation_error"] = validation_error
     return hub.write(

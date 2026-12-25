@@ -404,6 +404,7 @@ def prepare_merge(
                     proposals,
                     recalled_topics,
                     mode=plan.get("experience_mode", "all"),
+                    topic_context=plan.get("topic_context"),
                     warnings=out["warnings"],
                     revised=revised,
                 )

@@ -113,3 +113,40 @@ def test_corrected_action_keeps_sibling_and_includes_feedback():
     assert hub.batches == [["X", "Y"], ["X"]]
     assert result["draft_entries"]["draft"]["entries"] == ["X", "Y"]
     assert [len(r["sources"]) for r in result["topics"][0]["topic"]["experiences"]] == [1, 1]
+
+
+@pytest.mark.parametrize("topicless", [False, True])
+def test_recall_and_merge_both_see_topics_and_original_context(topicless):
+    import json
+
+    class ContextHub(Hub):
+        def judge(self, scope, state, questions):
+            self.judgment = state
+            assert "Topic" in questions["same:X"]["question"]
+            return super().judge(scope, state, questions)
+
+        def write(self, scope, prompt, inputs, placeholders):
+            self.new = json.loads(placeholders["{{new_card}}"])
+            self.old = json.loads(placeholders["{{candidates}}"])
+            assert "topics" in prompt
+            return super().write(scope, prompt, inputs, placeholders)
+
+    plan = plan_with("X")
+    plan["topic_context"] = {"C": {"topic_name": "合同", "topic_summary": "法律文书"}}
+    for a in plan["assignments"]:
+        a["topic"]["topic_name"] = "开发文档"
+        a["topic"]["topic_summary"] = "处理导出故障"
+        a["topic"]["experiences"][0]["topic_ids"] = ["C"]
+        a["episodes"][0]["episode_summary"] = "编辑开发文档"
+        a["episodes"][0]["drafts"][0]["quote"] = "故障排查 token=hidden"
+        if topicless:
+            a["topicless"] = True
+    hub = ContextHub(lambda ids: [action("X")])
+    prepare_merge(hub, plan)
+    for draft in [hub.judgment["new"], hub.new]:
+        assert draft["episode_summary"] == "编辑开发文档"
+        assert "故障排查" in draft["source_excerpt"] and "hidden" not in draft["source_excerpt"]
+        assert len(draft["topics"]) == (0 if topicless else 2)
+    for old in [hub.judgment["candidates"][0], hub.old[0]]:
+        assert {"id": "C", "title": "合同", "summary": "法律文书"} in old["topics"]
+        assert len(old["topics"]) == (1 if topicless else 3)

@@ -25,7 +25,7 @@ from .entry_checkpoint import memo
 from .entry_recall import DEFAULT_LIMIT
 from .judge import ModelError, noul
 from .merge_common import _submitters, citation_keys, cited_anchors, rejected_keys
-from .topic_context import invalid_action_retries
+from .topic_context import invalid_action_retries, topic_cards
 from .types import (
     CARD_FIELDS,
     EXP_ACTIONS,
@@ -122,7 +122,8 @@ class _ExperienceSnapshot:
 
 _SAME_PRACTICE = """`candidates` 里 id 为 `{cid}` 的经验卡，和 `new` 是否存在潜在的经验更新关系？
 
-先比较 task 和 problem。问题明确不同答 no。任务相近且问题相同，即使适用条件不同也答 yes。
+先结合双方 topics 的标题、摘要、对话摘要与原文判断对象和业务领域。领域不同（例如合同文书与开发文档）答 no。没有正式 Topic 时根据 episode_summary、source_excerpt 和候选 topics 判断。
+再比较 task 和 problem。问题明确不同答 no。任务相近且问题相同，即使适用条件不同也答 yes。
 其余情况满足以下任一条件答 yes：
 1. 描述相同的做法或解决方案。
 2. 新经验对旧经验的做法进行补充、细化、改进或纠正。
@@ -144,15 +145,21 @@ def _card_view(card: ExperienceCard) -> dict:
 
 
 def _relevant_cards(
-    hub: ModelHub, card: ExperienceCard, candidates: list[ExperienceCard]
+    hub: ModelHub,
+    card: ExperienceCard,
+    candidates: list[ExperienceCard],
+    context: dict | None = None,
 ) -> list[ExperienceCard]:
     """Keep potential updates, including corrections. Only an explicit no excludes a card."""
     judge = getattr(hub, "judge", None)
     if judge is None or not candidates:
         return candidates
     state = {
-        "new": _card_view(card),
-        "candidates": [{"id": other.id, **_card_view(other)} for other in candidates],
+        "new": {**_card_view(card), **(context or {}).get(card.id, {})},
+        "candidates": [
+            {"id": other.id, **_card_view(other), **(context or {}).get(other.id, {})}
+            for other in candidates
+        ],
     }
     questions = {
         f"same:{candidate.id}": noul(_SAME_PRACTICE.format(cid=candidate.id))
@@ -213,7 +220,12 @@ _DROPPED = "dropped"
 
 
 def _repair_actions(
-    hub: ModelHub, card: ExperienceCard, batch: list[ExperienceCard], lang: str, quote: str | None
+    hub: ModelHub,
+    card: ExperienceCard,
+    batch: list[ExperienceCard],
+    lang: str,
+    quote: str | None,
+    context: dict | None = None,
 ) -> list[dict]:
     """Keep valid siblings and repair only the outstanding candidate(s).
 
@@ -226,7 +238,7 @@ def _repair_actions(
     dropped = False
     for _ in range(1 + invalid_action_retries()):
         replies = experience.merge(
-            hub, card, pending, lang=lang, quote=quote, validation_error=feedback
+            hub, card, pending, lang=lang, quote=quote, validation_error=feedback, context=context
         )
         available = {c.id for c in pending}
         invalid = set()
@@ -270,12 +282,17 @@ def _repair_actions(
 
 
 def _merge_batch(
-    hub: ModelHub, card: ExperienceCard, batch: list[ExperienceCard], lang: str, quote: str | None
+    hub: ModelHub,
+    card: ExperienceCard,
+    batch: list[ExperienceCard],
+    lang: str,
+    quote: str | None,
+    context: dict | None = None,
 ) -> list[dict]:
     return memo(
         "exp.merge",
-        [asdict(card), [asdict(c) for c in batch], lang, quote],
-        lambda: _repair_actions(hub, card, batch, lang, quote),
+        [asdict(card), [asdict(c) for c in batch], lang, quote, context],
+        lambda: _repair_actions(hub, card, batch, lang, quote, context),
     )
 
 
@@ -285,12 +302,13 @@ def _merge_replies(
     candidates: list[ExperienceCard],
     *,
     quote: str | None = None,
+    context: dict | None = None,
 ) -> list[dict]:
     if not candidates:
         return [{"action": EXP_ADD}]
     lang = experience.card_language(card)
     if len(candidates) <= _BATCH_SIZE:
-        return _merge_batch(hub, card, candidates, lang, quote)
+        return _merge_batch(hub, card, candidates, lang, quote, context)
     with ThreadPoolExecutor(max_workers=_MAX_WORKERS) as pool:
         futures = [
             pool.submit(
@@ -301,6 +319,7 @@ def _merge_replies(
                 candidates[i : i + _BATCH_SIZE],
                 lang,
                 quote,
+                context,
             )
             for i in range(0, len(candidates), _BATCH_SIZE)
         ]
@@ -317,6 +336,7 @@ def _prepare_experience(
     candidates: list[ExperienceCard],
     anchors: list[dict],
     warnings: list[str],
+    topics: dict[str, dict],
 ) -> dict[str, dict]:
     """Apply one draft to a detached set of cards. Return only the changed rows."""
     payload = draft.get("card") or {}
@@ -347,11 +367,17 @@ def _prepare_experience(
         time=draft["chat_time"],
         **raw,
     )
-    if experience_prefilter_enabled():
-        candidates = _relevant_cards(hub, card, candidates)
     reference = draft["source_refs"][0]
     source_quote = draft.get("quote") or ""
     redacted = experience.redact(source_quote)
+    context = {c.id: {"topics": topic_cards(topics, c.topic_ids)} for c in candidates}
+    context[card.id] = {
+        "topics": topic_cards(topics, topic_ids),
+        "episode_summary": experience.redact(episode.get("episode_summary") or "")[:400],
+        "source_excerpt": redacted[:400],
+    }
+    if experience_prefilter_enabled():
+        candidates = _relevant_cards(hub, card, candidates, context)
     # S2 resolves the quote to an original span. Check its coordinates before
     # allowing the redacted text to support a correction, never as validation.
     start = reference.get("start")
@@ -367,7 +393,7 @@ def _prepare_experience(
         and reference.get("end") == start + len(source_quote)
     ):
         quote = redacted
-    replies = _merge_replies(hub, card, candidates, quote=quote)
+    replies = _merge_replies(hub, card, candidates, quote=quote, context=context)
     by_id = {c.id: c for c in candidates}
     operations: list[tuple[str, ExperienceCard | None, dict | None, str]] = []
     # A plain add reports a miss in one batch. An evidence veto requires a separate
@@ -482,6 +508,7 @@ def prepare_experiences(
     mode: str,
     warnings: list[str],
     revised: dict[str, set[str]],
+    topic_context: dict | None = None,
 ) -> dict[str, dict]:
     """One canonical row per entry, one write owner, and one ordered pass over drafts."""
     work = {}
@@ -510,6 +537,10 @@ def prepare_experiences(
     if not work:
         return written
     snapshots = {**topics, **recalled}
+    headers = {**(topic_context or {}), **snapshots}
+    for assignment in assignments:
+        if assignment.get("topicless"):
+            headers.pop(assignment["topic"]["id"], None)
     rows, owners, positions = {}, {}, {}
     for tid, topic in snapshots.items():
         for index, item in enumerate(topic.get("experiences", [])):
@@ -555,7 +586,15 @@ def prepare_experiences(
 
             raise StaleSnapshot("Experience retry target is no longer active")
         updates = _prepare_experience(
-            hub, ep, draft, scope, rows, candidates, [ep, *(snapshots[t] for t in scope)], warnings
+            hub,
+            ep,
+            draft,
+            scope,
+            rows,
+            candidates,
+            [ep, *(snapshots[t] for t in scope)],
+            warnings,
+            headers,
         )
         for key, row in updates.items():
             if key not in owners:
