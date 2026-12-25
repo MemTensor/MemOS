@@ -58,7 +58,6 @@ from .add_store import (
     PERSISTENT_KEYS,
     json_value,
     load_episode,
-    read_space,
 )
 from .config import s4_settings
 from .decision_evidence import (
@@ -69,6 +68,7 @@ from .decision_evidence import (
     member_support,
 )
 from .decision_status import apply_status
+from .entry_conflicts import lock_space
 from .entry_groups import fence_lanes
 from .types import time_key
 
@@ -921,7 +921,7 @@ def commit_changeset(cursor: Any, episode_id: str, changeset: dict, *, key: str)
     if changeset["episode_id"] != episode_id:
         raise EpisodeFenceError("ChangeSet belongs to a different Episode")
     # Lock in the same order as Space clear.
-    scope = read_space(cursor, space, lock=True)
+    scope = lock_space(cursor, space, episode_id, "commit")
     if scope is None:
         raise EpisodeFenceError("Space no longer exists")
     current = load_episode(cursor, episode_id, lock=True)
@@ -1012,7 +1012,9 @@ def commit_formation(store: PostgresAddStore, changeset: dict) -> dict:
     if changeset.get("episode_id") is not None or not formation:
         raise EpisodeFenceError("Space Formation needs a ChangeSet without a carrier Episode")
     with store.transaction() as cursor:
-        scope = read_space(cursor, space, lock=True)
+        scope = lock_space(
+            cursor, space, (changeset.get("attachment") or {}).get("owner"), "formation"
+        )
         if scope is None:
             raise EpisodeFenceError("Space no longer exists")
         attachment = changeset.get("attachment")

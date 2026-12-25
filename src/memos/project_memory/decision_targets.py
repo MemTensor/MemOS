@@ -26,7 +26,7 @@ def at_or_after(operation: dict, existing: dict) -> bool:
 # Only a modification continues the same logical Decision for a fixed reference.
 _CHAIN = """WITH RECURSIVE lineage AS (
     SELECT id,status,chat_time,parent_decision_id,extra FROM project_entries
-    WHERE space_id=%s AND entry_type='decision' AND id=%s
+    WHERE space_id=%s AND entry_type='decision' AND id=ANY(%s)
     UNION
     SELECT e.id,e.status,e.chat_time,e.parent_decision_id,e.extra FROM lineage l
     JOIN project_entries e ON e.id=COALESCE(l.extra->>'successor_id', l.parent_decision_id)
@@ -40,10 +40,20 @@ SELECT id, chat_time, extra->'message_seq' AS message_seq,
 
 def resolve_target(cur: Any, space: str, source: str, operation: dict) -> str:
     """Used both before entering a queue and under the final write gate."""
-    cur.execute(_CHAIN, (space, source, space))
-    chain = {row["id"]: row for row in cur.fetchall()}
-    while source in chain:
-        previous = chain.pop(source)
+    return follow_target(lineage(cur, space, [source]), source, operation)
+
+
+def lineage(cur: Any, space: str, sources: list[str]) -> dict:
+    """Load the union of all chains once under the Space gate."""
+    cur.execute(_CHAIN, (space, sources, space))
+    return {row["id"]: row for row in cur.fetchall()}
+
+
+def follow_target(chain: dict, source: str, operation: dict) -> str:
+    seen = set()
+    while source in chain and source not in seen:
+        seen.add(source)
+        previous = chain[source]
         successor = chain.get(previous["successor"])
         if not successor:
             break
