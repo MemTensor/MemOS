@@ -249,6 +249,9 @@ Keep the established rule active and link objections to it. A final resolution r
 the displaced rule and retires the objections it settles. Archive the objection
 that proposed the winning value too. Never keep it as a conflict with itself.
 
+On a new amendment, include target_mode "fixed" only when the source explicitly
+identifies a specific version. For an explicit latest reference or an unspecified
+version, use "latest". Never infer a fixed version from candidate rank.
 For each NEW decision that is active or superseded, include write_type:
 - create: independent requirement, including weakly related information. A general
   daily backup rule is separate from a database choice. Both remain active.

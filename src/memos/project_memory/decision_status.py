@@ -328,6 +328,7 @@ def _actions_by_id(result: dict, known: dict, pending: set) -> dict[str, dict]:
         "scope_from",
         "scope_quote",
         "write_type",
+        "target_mode",
         "updated_content",
         "inherit_from",
     }
@@ -351,6 +352,10 @@ def _actions_by_id(result: dict, known: dict, pending: set) -> dict[str, dict]:
             raise ModelError(
                 f"dec.status choose active, archived, conflict, join or reject for {key}"
             )
+        if "target_mode" in item and (
+            key not in pending or item["target_mode"] not in ("fixed", "latest")
+        ):
+            raise ModelError("dec.status invalid target_mode")
         if "write_type" in item and (
             key not in pending
             or action not in ("active", "archived")
@@ -586,14 +591,14 @@ def _read(
     rows = cur.fetchall()
     # Read subject and original sources together. Active replays also need the
     # stored subject when Formation refreshes vectors using another model.
-    # At commit only objections need their source checked against the retry.
-    history = {
-        r["id"]: r for r in rows if r["status"] == CONFLICT or (not lock and r["status"] == ACTIVE)
-    }
+    # Physical version also changes for membership, confirmations and ranking.
+    # Only the logical revision is a concurrency token for an S4 content edit.
+    history = {r["id"]: r for r in rows if r["status"] == CONFLICT or not lock}
     if history:
         cur.execute(sql.RETAINED_DECISION_PARENTS, (space, list(history)))
         for parent in cur.fetchall():
-            history[parent["id"]]["extra"] = {
+            row = history[parent["id"]]
+            row["extra"] = {
                 key: parent["extra"][key]
                 for key in ("subject", "sources")
                 if key in parent["extra"]
@@ -728,6 +733,8 @@ def _collect(space: str, assignments: list[dict], *, with_anchors: bool = False)
                         "topic_ids": [],
                         "content": d["content"],
                         "chat_time": d["chat_time"],
+                        "message_seq": d.get("message_seq"),
+                        "conversation_id": ep.get("conversation_id"),
                         "user_ids": d["authors"],
                         "author_name": name,
                         "author_role": role,
@@ -737,6 +744,8 @@ def _collect(space: str, assignments: list[dict], *, with_anchors: bool = False)
                         "extra": {
                             **({"subject": subject} if subject else {}),
                             "decision_mode": "all",
+                            "message_seq": d.get("message_seq"),
+                            "conversation_id": ep.get("conversation_id"),
                             "episode_id": ep["id"],
                             "category": d.get("category"),
                             "origin": d.get("origin"),
@@ -846,7 +855,9 @@ def plan_status(
         extra["joined_replays"] = replays
         for key in replays:
             candidate_rows.pop(key, None)
-    extra["membership"] = {r["id"]: sorted(r.get("topic_ids") or []) for r in prior}
+    extra["basis"] = {
+        r["id"]: {"content": r["content"], "subject": decision_subject(r)} for r in prior
+    }
     snapshot = _snapshot(prior)
     # The first validated edge survives waiting behind a hot writer. Always rebuild
     # evidence from this plan, and resolve the live parent in the commit transaction.
@@ -933,6 +944,7 @@ def plan_status(
     updates = {
         by_label[i]: {
             **({"write_type": c["write_type"]} if "write_type" in c else {}),
+            **({"target_mode": c["target_mode"]} if "target_mode" in c else {}),
             "status": c["status"],
             "reason": c["reason"],
             "target_id": by_label.get(c.get("target_id")),
@@ -965,7 +977,7 @@ def plan_status(
             )
             row["content"] = _scoped(row["content"], change["scope_quote"])
             row.pop("embedding", None)  # A scope addition changes the text to be indexed.
-    return {"snapshot": snapshot, "rows": rows, "updates": updates, **extra}
+    return {"grouped": True, "snapshot": snapshot, "rows": rows, "updates": updates, **extra}
 
 
 def _metadata(change: dict, split: dict | None) -> dict:
@@ -1010,7 +1022,11 @@ def apply_status(
         raise StaleSnapshot("dec.status Space changed during judgment")
     changes = batch["updates"].copy()
     affected = {t for r in prior if r["id"] in changes for t in r.get("topic_ids", ())}
+    history = batch.get("historical", {})
     active = {r["id"] for r in prior if r["status"] == ACTIVE}
+    # Historical amendments carry the same evidence edge, but their successor
+    # must remain archived under the actual head of the chain.
+    witnesses = active | {r["id"] for r in history.values()}
     known = {**rows, **{r["id"]: r for r in prior}}
     incoming_ids = rows.keys() - batch["snapshot"].keys()
     pending = {}
@@ -1029,7 +1045,7 @@ def apply_status(
             or change.get("status") != ACTIVE
             or change.get("updated_content") != r["content"]
             or not any(
-                (source in active or source in incoming_ids)
+                (source in witnesses or source in incoming_ids)
                 and changes.get(source, {}).get("target_id") == key
                 and changes[source]["status"] == ARCHIVED
                 for source in r["extra"].get("supersedes", [])
@@ -1089,7 +1105,7 @@ def apply_status(
                 "target_id": None,
                 "reason": changes[row["extra"]["retained_from"]]["reason"],
             }
-    attach_sources(cur, space, pending, changes, active)
+    attach_sources(cur, space, pending, changes, witnesses)
     if joins := batch.get("joins"):
         affected.update(apply_joins(cur, space, joins, pending, active, changes))
     # Insert active parents first, including those targeted by an existing conflict.
@@ -1097,6 +1113,21 @@ def apply_status(
         affected.update(r["topic_ids"])
         c = changes[key]
         metadata = _metadata(c, links.get(key))
+        versions = [
+            batch["snapshot"][source][2]
+            for source in r["extra"].get("supersedes", ())
+            if source in batch["snapshot"] and batch["snapshot"][source][0] != CONFLICT
+        ]
+        metadata["item_version"] = (
+            max(versions) + 1 if versions and c.get("write_type") == "modify" else 1
+        )
+        if historical := history.get(key):
+            c = {**c, "status": ARCHIVED, "target_id": historical["parent_decision_id"]}
+            metadata.update(
+                successor_id=historical.get("successor_id") or historical["parent_decision_id"],
+                successor_kind=historical.get("successor_kind") or "overwrite",
+                status_updated_by=c["target_id"],
+            )
         cur.execute(
             sql.INSERT_DECISION,
             (
@@ -1115,6 +1146,11 @@ def apply_status(
     for key, c in changes.items():
         if key not in batch["snapshot"]:
             continue
+        if history.get(c.get("target_id"), {}).get("id") == key:
+            from .decision_targets import advance_history
+
+            advance_history(cur, space, key, c["target_id"], batch["snapshot"][key][2])
+            continue
         # Preserve archived history when replacing the parent. Each open conflict
         # has an explicit judgment, applied by its own update below.
         cur.execute(
@@ -1122,6 +1158,13 @@ def apply_status(
             (c["target_id"], space, key),
         )
         metadata = _metadata(c, links.get(key))
+        if key in active and c["status"] == ARCHIVED:
+            metadata.update(
+                successor_id=c["target_id"],
+                successor_kind=changes.get(c["target_id"], {}).get("write_type", "overwrite"),
+            )
+            if metadata["successor_kind"] == "modify":
+                metadata["item_version"] = batch["snapshot"][key][2] + 1
         cur.execute(
             sql.UPDATE_DECISION_STATUS,
             (c["status"], c["target_id"], json_value(metadata), space, key),

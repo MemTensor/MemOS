@@ -10,8 +10,6 @@ if TYPE_CHECKING:
 
 from memos.project_dbs import sql
 
-from .decision_recall import retrieve, retrieve_candidates, status_guard
-
 
 def components(edges: Iterable[Iterable[str]]) -> Iterator[set[str]]:
     owners: dict[str, set[str]] = {}
@@ -47,7 +45,6 @@ def decision_groups(batch: dict) -> Iterator[set[str]]:
                 batch.get("joins", {}).get(key),
                 batch.get("joined_replays", {}).get(key),
                 *extra.get("supersedes", []),
-                *batch.get("matches", {}).get(key, []),
             ]
         )
     edges.extend([key, value[1]] for key, value in batch["snapshot"].items())
@@ -60,33 +57,9 @@ def decision_groups(batch: dict) -> Iterator[set[str]]:
 
 
 def refresh_candidates(store: Any, changes: dict) -> None:
-    """A changed Space is a hint. Re-run retrieval on the exact original queries."""
-    batch = changes.get("decision_batch")
-    if not batch:
-        return
-    batch["grouped"] = True
-    if "guard" not in batch:
-        return
-    space = changes["space_id"]
-    with store.transaction(readonly=True) as cur:
-        cur.execute(sql.REPEATABLE_READ)
-        guard = status_guard(cur, space, list(batch["rows"]))
-        if guard == batch["guard"]:
-            return
-        args = (cur, store.text_search_config, space, batch["queries"], batch["limit"], guard)
-        if batch["candidates"] is None:
-            selected, _ = retrieve(*args)
-            dirty = set(batch["rows"]) if set(selected) != set(batch["selection"]) else set()
-        else:
-            selected, _, candidates = retrieve_candidates(*args)
-            dirty = {
-                key for key in batch["rows"] if batch["candidates"].get(key) != candidates.get(key)
-            }
-        # A concurrent delivery can create an objection outside the ranked candidates.
-        from .decision_status import _redelivered_ids
-
-        refreshed = selected + _redelivered_ids(cur, space, batch["rows"])
-        batch.update(guard=guard, dirty=dirty, refreshed=refreshed)
+    """Upgrade pre-deployment batches without repeating unrelated candidate retrieval."""
+    if batch := changes.get("decision_batch"):
+        batch["grouped"] = True
 
 
 def _overwrite_edge(batch: dict, incoming: list[str]) -> dict | None:
@@ -131,8 +104,6 @@ def _overwrite(
     if len(previous) != 1 or previous[0]["id"] != source:
         return None
     root = previous[0]["parent_decision_id"] or source
-    if "decision:" + root in batch.get("busy_entries", ()):
-        return None
     cur.execute(sql.DECISION_FAMILIES, (space, [root], [root]))
     family = [r["id"] for r in cur.fetchall()]
     prior = _read(cur, space, family, lock=True, selected=[])
@@ -172,47 +143,39 @@ def apply_groups(
     from .decision_status import _read, _snapshot, apply_status
 
     rows, snapshot = batch["rows"], batch["snapshot"]
-    selected = None
-    dirty = set(batch.get("dirty", ())) | set(batch.get("queued", {}))
-    if "guard" in batch:
-        if status_guard(cur, space, list(rows)) != batch["guard"]:
-            # Another commit after the last read. No query or model work under the lock.
-            dirty.update(rows.keys() - snapshot.keys())
-        selected = list(snapshot) + batch.get("refreshed", [])
+    groups = list(decision_groups(batch))
+    targets = {key for group in groups for key in group if key in snapshot or key in rows}
+    dirty = set(batch.get("queued", {}))
     from .decision_join import joined_replays, objection_replays
 
     replays = batch.get("joined_replays", {})
     actual = joined_replays(cur, space, rows)
-    prior = _read(cur, space, list(rows) + list(replays.values()), lock=True, selected=selected)
+    prior = _read(cur, space, sorted(targets), lock=True, selected=[])
     actual = {**objection_replays(rows, prior), **actual}
     dirty.update(key for key in rows if replays.get(key) != actual.get(key))
     current = _snapshot(prior)
-    changed = {k for k in snapshot.keys() | current.keys() if snapshot.get(k) != current.get(k)}
-    changed.update(
-        r["id"]
-        for r in prior
-        if r["id"] in batch.get("membership", {})
-        and sorted(r.get("topic_ids") or []) != batch["membership"][r["id"]]
-    )
-    for key in changed:
-        for state in (snapshot.get(key), current.get(key)):
-            if state and state[1]:
-                dirty.add(state[1])
-    if selected is None and current.keys() - snapshot.keys():
-        dirty.update(rows.keys() - snapshot.keys())
+    changed = {k for k in targets if snapshot.get(k) != current.get(k)}
     dirty.update(changed)
-    for key, roots in (batch.get("candidates") or {}).items():
-        if not dirty.isdisjoint(roots):
-            dirty.add(key)
-    if not batch.get("screened") and changed and not batch.get("candidates"):
-        dirty.update(rows.keys() - snapshot.keys())
     affected = set()
     destinations = {**replays, **batch.get("joins", {})}
-    for group in decision_groups(batch):
+    for group in groups:
         incoming = sorted(group.intersection(rows))
-        busy = any("decision:" + k in batch.get("busy_entries", ()) for k in group)
-        if busy or not group.isdisjoint(dirty):
-            if not busy and not set(incoming).intersection(actual):
+        from .decision_targets import modify_failure
+
+        blocked = [
+            failure
+            for key in incoming
+            if (failure := modify_failure(cur, space, batch, key, current))
+        ]
+        if blocked:
+            failures.extend(blocked)
+            continue
+        from .decision_targets import historical_edits
+
+        historical = historical_edits(batch, prior, incoming)
+        historical_ids = {r["id"] for r in historical.values()}
+        if not group.isdisjoint(dirty - historical_ids):
+            if not set(incoming).intersection(actual):
                 applied = _overwrite(cur, space, batch, incoming, group, ids, scoped)
                 if applied is not None:
                     affected.update(applied)
@@ -239,6 +202,9 @@ def apply_groups(
             field: {k: v for k, v in batch.get(field, {}).items() if k in group}
             for field in ("rows", "snapshot", "updates", "retained", "joins", "joined_replays")
         }
+        if historical:
+            part["historical"] = historical
+            part["snapshot"].update({source: current[source] for source in historical_ids})
         cur.execute(sql.savepoint("decision_group"))
         affected.update(
             apply_status(

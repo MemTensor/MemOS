@@ -6,7 +6,7 @@ import pytest
 
 from memos.project_memory import config, decision_status
 from memos.project_memory.add_index import index_changeset
-from memos.project_memory.add_merge import StaleSnapshot, prepare_merge
+from memos.project_memory.add_merge import prepare_merge
 from tests.project_memory import test_decision_status as db
 
 
@@ -104,14 +104,13 @@ def test_competing_position_and_parent_fit_together_or_neither(setup, monkeypatc
     assert [r["content"] for r in payload["existing_decisions"]] == ["Use paper packaging"]
 
 
-def test_stale_top_k_cannot_commit_even_if_new_entry_not_in_snapshot(setup):
+def test_create_can_commit_after_top_k_changes(setup):
     store, _, _, _, space, _ = setup
     plan = db.stage(store, space, "first", 1, "Change retention")
     changes, payload = capture(store, plan)
     assert payload["existing_decisions"] == []
     insert(store, space, "race", "Change retention to seven days")
-    with pytest.raises(StaleSnapshot):
-        db.commit(store, changes)
+    assert not db.commit(store, changes).get("entries_failed")
 
 
 def test_index_uses_final_text_after_a_scope_is_inherited(setup):

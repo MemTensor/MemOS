@@ -818,11 +818,7 @@ def _draft(
         "authors": [str(author)],
         "author_name": member.get("role_name") or str(author),
         "chat_time": jsonable(row.get("chat_time")),
-        **(
-            {"message_seq": row["message_seq"]}
-            if kind == "timeline" and "message_seq" in row
-            else {}
-        ),
+        **({"message_seq": row["message_seq"]} if "message_seq" in row else {}),
         "evidence": evidence,
         "key_values": list(dict.fromkeys(values)),
         "anchor_ids": [str(a.get("anchor_id") or a["observation_id"]) for a in anchors],

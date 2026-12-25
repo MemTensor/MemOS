@@ -109,19 +109,17 @@ def test_stale_overwrites_follow_changed_parent_and_keep_all_history(setup):  # 
 def test_queued_overwrite_survives_new_parent_without_rejudging(setup):  # noqa: F811
     from memos.project_memory.add_index import index_changeset
     from memos.project_memory.add_merge import prepare_merge
-    from memos.project_memory.entry_groups import apply_groups
 
     store, _, _, _, space, _ = setup
     commit(store, prepare(store, stage(store, space, "seed", 1, "pool"), active))
     plan = stage(store, space, "waiting", 3, "new")
     batch = prepare(store, plan, overwrite)["decision_batch"]
     (source,) = batch["snapshot"]
-    batch["busy_entries"] = {"decision:" + source}
-    failures = []
-    with store.transaction() as cur:
-        assert not apply_groups(cur, space, batch, {}, {}, failures)
+    # In-flight jobs from older workers may still carry this descriptor.
+    (key,) = batch["rows"]
+    edge = {"source": source, "key": key, "action": batch["updates"][key]}
     commit(store, prepare(store, stage(store, space, "winner", 2, "other"), overwrite))
-    plan["queued_overwrites"] = [failures[0]["overwrite"]]
+    plan["queued_overwrites"] = [edge]
     hub = Mock()
     changes = prepare_merge(hub, plan, store=store)
     hub.write.assert_not_called()

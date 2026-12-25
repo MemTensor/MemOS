@@ -180,15 +180,14 @@ def test_staged_conflict_resolution_and_retrieval(setup, monkeypatch, select):
     assert [r["id"] for r in current["history"]] == [r["id"] for r in rows[:2]]
 
 
-def test_concurrent_snapshot_must_retry(setup):
+def test_concurrent_create_can_commit_from_same_snapshot(setup):
     store, _, _, _, space, _ = setup
     a, b = [
         prepare(store, stage(store, space, e, e_num, "pool"), active)
         for e_num, e in enumerate(("a", "b"), 1)
     ]
     commit(store, a)
-    with pytest.raises(StaleSnapshot):
-        commit(store, b)
+    assert not commit(store, b).get("entries_failed")
 
 
 def test_compact_retrieval_survives_http_schema():
@@ -768,7 +767,7 @@ def test_status_refreshes_both_new_and_previous_topic_ranks(setup):
     assert ranks() == {original: 0, revised: 4}
 
 
-def test_grouped_commit_rejects_concurrent_add_and_preserves_unrelated_rows(setup):
+def test_grouped_commit_accepts_concurrent_add_and_preserves_unrelated_rows(setup):
     from memos.project_memory.entry_groups import refresh_candidates
 
     store, _, _, _, space, _ = setup
@@ -778,9 +777,13 @@ def test_grouped_commit_rejects_concurrent_add_and_preserves_unrelated_rows(setu
     ]
     refresh_candidates(store, b)
     commit(store, a)
-    failed = commit(store, b)["entries_failed"]
-    assert failed[0]["entry_ids"] == list(b["decision_batch"]["rows"])
-    assert failed[0]["roots"] == list(a["decision_batch"]["rows"])
+    assert not commit(store, b).get("entries_failed")
+    with store.transaction() as cur:
+        cur.execute("SELECT id FROM project_entries WHERE space_id=%s", (space,))
+        assert {r["id"] for r in cur.fetchall()} == {
+            *a["decision_batch"]["rows"],
+            *b["decision_batch"]["rows"],
+        }
 
 
 def test_twenty_hot_claims_use_accept_order_and_release(setup):
