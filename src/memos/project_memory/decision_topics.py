@@ -31,6 +31,32 @@ def _shared_instruction(action: dict, incoming: dict, parents: list[str], known:
     )
 
 
+def _validate_split_text(action: dict, incoming: dict, parents: list[str], known: dict) -> None:
+    """A separate sentence about an excluded Topic can contaminate later retrieval."""
+    titles = {
+        t["id"]: t["title"] for p in parents for t in known[p].get("topics", ()) if t.get("title")
+    }
+    chosen = set(action["target_topic_ids"])
+    excluded = {titles[k] for k in titles.keys() - chosen}
+    if not excluded:
+        return
+    selected = {titles[k] for k in titles.keys() & chosen}
+    text = action.get("updated_content", incoming.get("content"))
+    if not isinstance(text, str):
+        return
+    clauses = [c for c in re.split(r"[。！？!?；;\n]|\.\s+", text) if c.strip()]
+    if len(clauses) > 1 and any(
+        any(title in clause for title in excluded)
+        and not any(title in clause for title in selected)
+        and all(clause.strip() not in known[p]["content"] for p in parents)
+        for clause in clauses
+    ):
+        raise ModelError(
+            "dec.status write only the changed Topic. Remove separate sentences about "
+            "excluded Topics from updated_content. Use modify if the original mixes Topics."
+        )
+
+
 def validate_scope(action: dict, key: str, parents: list[str], known: dict) -> None:
     scopes = [{t["id"] for t in known[parent].get("topics", ())} for parent in parents]
     incoming = {t["id"] for t in known[key].get("topics", ())}
@@ -61,6 +87,8 @@ def validate_scope(action: dict, key: str, parents: list[str], known: dict) -> N
         if not incoming.intersection(candidates):
             raise ModelError("dec.status choose target_topic_ids for a shared predecessor")
         action["target_topic_ids"] = sorted(incoming & candidates)
+    if action.get("target_topic_ids") and any(len(scope) > 1 for scope in scopes):
+        _validate_split_text(action, known[key], parents, known)
 
 
 def plan_splits(prior: list[dict], pending: dict, changes: dict) -> dict:

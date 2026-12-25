@@ -212,3 +212,22 @@ def test_one_explicit_change_for_all_topics_is_valid(source):
 def test_matching_formal_assignments_do_not_require_an_extra_quote():
     result = _shared_judgment("Change the rule.", None, attached=True)
     assert result["d1"]["target_topic_ids"] == ["a", "b"]
+
+
+@pytest.mark.parametrize(
+    "changed",
+    ["Switch Alpha to Markdown. Beta stays on Word.", "甲组采用 Markdown。乙组继续使用 Word。"],
+)
+def test_repair_content_that_reasserts_a_separate_excluded_topic(changed):
+    old = db.event("d0", 1)
+    names = ("Alpha", "Beta") if "Alpha" in changed else ("甲组", "乙组")
+    old["topics"] = [{"id": "a", "title": names[0]}, {"id": "b", "title": names[1]}]
+    new = dict(db.event("d1", 2), content=changed, source_message=changed, quote=changed)
+    retired, change = modify([old], new["id"])
+    change.update(target_topic_ids=["a"], updated_content=changed, inherit_from=[])
+    good = {**change, "updated_content": names[0] + " uses Markdown."}
+    hub = Mock()
+    hub.write.side_effect = [{"actions": [retired, change]}, {"actions": [retired, good]}]
+    writes = db.judge_batch(hub, [old], [new], isolate_actions=True)
+    assert hub.write.call_count == 2
+    assert writes["d1"]["updated_content"] == good["updated_content"]
