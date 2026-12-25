@@ -5,10 +5,10 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar, copy_context
 from threading import Condition
-from time import monotonic
+from time import monotonic, sleep
 from typing import Any
 
-from memos.project_dbs.exceptions import ProjectDBError
+from memos.project_dbs.exceptions import PoolCapacityError, ProjectDBError
 from memos.utils import timed_stage
 
 
@@ -54,6 +54,56 @@ def statement_ms(limit: float | None) -> int | None:
     if remaining is None:
         return None if limit is None else round(limit)
     return max(1, int(1000 * remaining if limit is None else min(limit, 1000 * remaining)))
+
+
+_capacity: ContextVar[float | None] = ContextVar("project_db_capacity_wait", default=None)
+
+
+@contextmanager
+def wait_for_capacity(seconds: float) -> Iterator[None]:
+    """Allow a longer wait per checkout, without extending a caller's DB deadline."""
+    outer = _capacity.get()
+    token = _capacity.set(seconds if outer is None else min(seconds, outer))
+    try:
+        yield
+    finally:
+        _capacity.reset(token)
+
+
+def is_pool_busy(error: BaseException) -> bool:
+    """Distinguish pool exhaustion from driver failures and statement deadlines."""
+    if isinstance(error, PoolCapacityError):
+        return True
+    try:
+        from psycopg2.pool import PoolError
+    except ImportError:
+        return False
+    return isinstance(error, PoolError) and str(error) == "connection pool exhausted"
+
+
+def checkout(pool: Any) -> Any:
+    """Only retry acquisition. A transaction must never be replayed here."""
+    budget = _capacity.get()
+    if budget is None or isinstance(pool, ProjectConnectionPool):
+        return pool.getconn()
+    # Legacy psycopg2 pools reject a full checkout immediately. A closed pool
+    # and a failed physical connection must still propagate to the caller.
+    deadline = monotonic() + budget
+    delay = 0.01
+    remaining_seconds()
+    while True:
+        try:
+            return pool.getconn()
+        except Exception as exc:
+            if isinstance(exc, PoolCapacityError) or not is_pool_busy(exc):
+                raise
+            pause = remaining_seconds(min(delay, deadline - monotonic()))
+            if pause is not None and pause > 0:
+                sleep(pause)
+            remaining_seconds()
+            if monotonic() >= deadline:
+                raise PoolCapacityError("Project DB pool remained full") from exc
+        delay = min(delay * 2, 0.25)
 
 
 class ProjectConnectionPool:
@@ -132,21 +182,36 @@ class ProjectConnectionPool:
     def getconn(self) -> Any:
         started = monotonic()
         try:
-            if self._wait_timeout:
-                with db_deadline(started + self._wait_timeout):
-                    return self._checkout()
-            return self._checkout()
+            return self._checkout(started)
         finally:
             self._report(started, "pool_acquire_ms")
 
-    def _checkout(self) -> Any:
+    def _checkout(self, started: float) -> Any:
+        capacity = _capacity.get()
+        connect_until = started + self._wait_timeout
         with self._condition:
             self._waiting += 1
             try:
                 while True:
                     if self._closed:
                         raise ProjectDBError("Project DB pool closed")
+                    # The outer deadline always wins. Only time spent waiting
+                    # for borrowed slots uses the extended capacity budget.
                     timeout = remaining_seconds()
+                    full = len(self._connections) == self.maxconn and not self._idle
+                    if capacity is not None and full:
+                        left = started + capacity - monotonic()
+                        if left <= 0:
+                            raise PoolCapacityError("Project DB pool remained full")
+                        self._condition.wait(min(left, timeout) if timeout is not None else left)
+                        # A dirty return may require opening a replacement.
+                        connect_until = monotonic() + self._wait_timeout
+                        continue
+                    if self._wait_timeout:
+                        left = connect_until - monotonic()
+                        if left <= 0:
+                            raise TimeoutError("Project DB deadline expired")
+                        timeout = min(left, timeout) if timeout is not None else left
                     if self._idle:
                         return self._idle.pop()
                     if self._failed_opens:
