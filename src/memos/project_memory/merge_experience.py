@@ -449,6 +449,31 @@ def _merge_replies(
         return [reply for future in futures for reply in future.result()]
 
 
+def _message_seq(draft: dict) -> int | None:
+    seq = draft.get("message_seq")
+    if seq is None:
+        seq = draft["source_refs"][0].get("message_seq")
+    return seq if type(seq) is int else None
+
+
+def _ordered_drafts(work: dict) -> list[tuple[dict, dict]]:
+    """Keep other conversations in place. Only a shared sequence can break a time tie."""
+    ordered = sorted(work.values(), key=lambda pair: time_key(pair[1].get("chat_time")))
+    ties = {}
+    for index, (episode, draft) in enumerate(ordered):
+        seq = _message_seq(draft)
+        if seq is not None and (conversation := episode.get("conversation_id")):
+            key = time_key(draft.get("chat_time")), conversation
+            ties.setdefault(key, []).append((seq, index))
+    for positions in ties.values():
+        if len(positions) < 2:
+            continue
+        items = [ordered[index] for _, index in sorted(positions)]
+        for (_, index), item in zip(positions, items, strict=True):
+            ordered[index] = item
+    return ordered
+
+
 def _prepare_experience(
     hub: ModelHub,
     episode: dict,
@@ -519,8 +544,7 @@ def _prepare_experience(
         "chat_time": draft["chat_time"],
         "conversation_id": episode.get("conversation_id") or "",
     }
-    seq = draft.get("message_seq", reference.get("message_seq"))
-    if type(seq) is int:
+    if (seq := _message_seq(draft)) is not None:
         message["message_seq"] = seq
     replies = []
     pending = []
@@ -782,10 +806,7 @@ def prepare_experiences(
                 members.append(tid)
     changed = {}
     new_ids = []
-    for ep, draft in sorted(
-        work.values(),
-        key=lambda pair: (time_key(pair[1].get("chat_time")), pair[0]["id"], pair[1]["draft_id"]),
-    ):
+    for ep, draft in _ordered_drafts(work):
         did = draft["draft_id"]
         scope = scopes[did]
         # A retry must not replay an already committed action or lose an old target

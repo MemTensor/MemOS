@@ -219,3 +219,52 @@ def test_older_explicit_add_still_inserts_a_separate_card(cards, space):
     assert key not in ("X", "Y")
     assert pg.stored(cards) == before
     assert pg.stored(cards, key)["extra"]["sources"][0]["message_seq"] == 7
+
+
+@pytest.mark.parametrize("from_ref", [True, False])
+@pytest.mark.parametrize("formation", [True, False])
+def test_same_time_drafts_follow_message_order_before_the_model_sees_them(from_ref, formation):
+    plan = matching_plan("X")
+    plan["entry_routes"] = {"aa": ["A", "B"], "zz": ["A", "B"]}
+    if formation:
+        plan["formation"] = {"version": 1}
+    for assignment in plan["assignments"]:
+        ep = assignment["episodes"][0]
+        original = ep["drafts"][0]
+        ep["drafts"] = []
+        for seq, did in [(1, "aa"), (0, "zz")]:
+            draft = {**original, "draft_id": did}
+            if from_ref:
+                draft["source_refs"] = [{**original["source_refs"][0], "message_seq": seq}]
+            else:
+                draft["message_seq"] = seq
+            ep["drafts"].append(draft)
+    edits = iter([change(why="原因"), change(failed_attempt="补充失败案例")])
+    result = prepare_merge(Hub(lambda _: [next(edits)]), plan)
+    row = result["topics"][0]["topic"]["experiences"][0]
+    assert [s["message_seq"] for s in row["sources"]] == [0, 1]
+    assert row["version"] == 3
+    assert row["card"]["why"] == "原因"
+    assert row["card"]["failed_attempt"] == "补充失败案例"
+
+
+def test_batch_keeps_other_conversations_and_unknown_sequences_in_place():
+    from memos.project_memory.merge_experience import _ordered_drafts
+
+    work = {}
+    for did, conversation, seq in [
+        ("later", "A", 8),
+        ("other", "B", 0),
+        ("unknown", "A", None),
+        ("first", "A", 2),
+    ]:
+        work[did] = (
+            {"conversation_id": conversation},
+            {"draft_id": did, "chat_time": OLDER, "message_seq": seq, "source_refs": [{}]},
+        )
+    assert [d["draft_id"] for _, d in _ordered_drafts(work)] == [
+        "first",
+        "other",
+        "unknown",
+        "later",
+    ]
