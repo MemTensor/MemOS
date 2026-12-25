@@ -131,3 +131,143 @@ def test_late_model_reply_does_not_form_second_queue_for_same_edit_chain(setup):
     with store.transaction() as cur:
         cur.execute("UPDATE add_jobs SET stage=5,organize_result='{}' WHERE episode_id='early'")
     assert _take(db).episode_id == "late"
+
+
+def _queue_decision(store, space, root, entered, name, **options):
+    stage(store, space, name, 5, "edit")
+    action = failure("a", "modify", entry_type="decision", roots=[root], **options)
+    hot = registration(changes(), [action], 0)
+    hot["entered"] = entered
+    with store.transaction() as cur:
+        cur.execute(
+            "UPDATE add_jobs SET organize_result=organize_result||%s WHERE episode_id=%s",
+            (json_value({"s4_hot": hot}), name),
+        )
+
+
+def test_topic_split_changes_only_the_affected_queue_before_claim(setup):
+    from tests.project_memory.test_decision_overwrite import overwrite
+    from tests.project_memory.test_decision_s4_targets import prepare, root_of
+    from tests.project_memory.test_decision_s4_topics import shared_seed
+    from tests.project_memory.test_decision_status import commit
+
+    store, _, _, _, space, db = setup
+    root = shared_seed(store, space)
+
+    def scoped(old, key):
+        retired, new = overwrite(old, key)
+        return [retired, dict(new, target_topic_ids=["dev"])]
+
+    split = prepare(store, stage(store, space, "change", 2, "API docs"), scoped)
+    commit(store, split)
+    dev = root_of(split)
+    for pos, (name, topic, key) in enumerate(
+        [
+            ("legal", "legal", root),
+            ("legal_next", "legal", root),
+            ("dev", "dev", root),
+            ("dev_next", "dev", root),
+            ("dev_new", "dev", dev),
+        ]
+    ):
+        _queue_decision(store, space, key, pos, name, topic_ids=[topic], target_mode="fixed")
+    assert _take(db).episode_id == "legal"
+    second = _take(db)
+    assert second and second.episode_id == "dev"
+    assert acquire(store, space, "dev", second.lease_token, ["decision:" + root], plan={})
+    try:
+        assert queues.held(space, second.lease_token) == ["decision:" + dev]
+        assert _take(db) is None
+    finally:
+        queues.release(space, second.lease_token)
+
+
+def test_named_history_is_independent_of_live_modify_chain(setup):
+    from tests.project_memory.test_decision_s4_targets import modify, prepare, root_of
+    from tests.project_memory.test_decision_status import commit
+
+    store, _, _, _, space, db = setup
+    seed = prepare(store, stage(store, space, "seed", 1, "pool"))
+    commit(store, seed)
+    new = prepare(store, stage(store, space, "change", 2, "capacity"), modify)
+    commit(store, new)
+    _queue_decision(store, space, root_of(new), 1, "live")
+    _queue_decision(store, space, root_of(seed), 2, "fixed", historical_ref=True)
+    _queue_decision(store, space, root_of(seed), 3, "follow")
+    _queue_decision(store, space, root_of(seed), 4, "fixed_next", historical_ref=True)
+    assert _take(db).episode_id == "live"
+    second = _take(db)
+    assert second and second.episode_id == "fixed"
+    assert _take(db) is None
+
+
+def test_waiting_experience_follows_only_its_verified_topic_split(setup):
+    store, _, _, _, space, db = setup
+    with store.transaction() as cur:
+        cur.execute(
+            """INSERT INTO project_entries
+            (id,space_id,topic_ids,entry_type,content,chat_time,extra)
+            VALUES ('b',%s,ARRAY['dev'],'experience','rule',now(),'{"split_from":"a"}')""",
+            (space,),
+        )
+    _put(store, space, "original", ["a"], 1)
+    for pos, (name, topic) in enumerate([("wrong", "legal"), ("dev", "dev"), ("dev2", "dev")]):
+        stage(store, space, name, 1, "edit")
+        op = failure(
+            "a", experience_actions={"a": {"destination_id": "b", "split_topics": [topic]}}
+        )
+        hot = registration(changes(), [op], 0)
+        hot["entered"] = pos + 2
+        with store.transaction() as cur:
+            cur.execute(
+                "UPDATE add_jobs SET organize_result=organize_result||%s WHERE episode_id=%s",
+                (json_value({"s4_hot": hot}), name),
+            )
+    _put(store, space, "changed", ["b"], 6)
+    assert _take(db).episode_id == "original"
+    second = _take(db)
+    assert second and second.episode_id == "dev"
+    assert acquire(store, space, "dev", second.lease_token, ["experience:a"], plan={})
+    try:
+        assert queues.held(space, second.lease_token) == ["experience:b"]
+        assert _take(db) is None
+    finally:
+        queues.release(space, second.lease_token)
+
+
+def test_overwrite_ties_route_before_claim_without_repeated_wakeups(setup):
+    from tests.project_memory.test_decision_overwrite import overwrite
+    from tests.project_memory.test_decision_s4_targets import prepare, root_of
+    from tests.project_memory.test_decision_status import commit
+
+    store, _, _, _, space, db = setup
+    seed = prepare(store, stage(store, space, "seed", 1, "pool"))
+    commit(store, seed)
+    plan = stage(store, space, "overwrite", 3, "capacity")
+    ep = plan["staging_episode"]
+    ep["conversation_id"] = "thread"
+    ep["drafts"][0]["message_seq"] = 4
+    commit(store, prepare(store, plan, overwrite))
+    for pos, (name, day, conv, seq) in enumerate(
+        [
+            ("old", 2, "thread", 9),
+            ("before", 3, "thread", 3),
+            ("same", 3, "thread", 4),
+            ("different", 3, "other", 1),
+            ("later", 4, "thread", 1),
+        ]
+    ):
+        _queue_decision(
+            store,
+            space,
+            root_of(seed),
+            pos,
+            name,
+            target_mode="latest",
+            chat_time=f"2026-01-{day:02d}T12:00:00+00:00",
+            conversation_id=conv,
+            message_seq=seq,
+        )
+    assert _take(db).episode_id == "old"
+    assert _take(db).episode_id == "same"
+    assert _take(db) is None

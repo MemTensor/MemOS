@@ -15,6 +15,7 @@ from .add_store import json_value, read_space
 from .config import s4_settings
 from .decision_targets import follow_target, lineage
 from .entry_progress import applies_to
+from .types import time_key
 
 
 logger = get_logger(__name__)
@@ -102,25 +103,51 @@ def targets(failures: list[dict]) -> list[str]:
     )
 
 
-def _moving(groups: list[dict], resolved: dict) -> list[str]:
-    """Only wake for an overwrite that could still change a waiting edit's queue."""
-    return sorted(
-        {
-            "decision:" + key
-            for group in groups
-            if (failure := group["failure"]).get("entry_type") == "decision"
-            and _queued(failure)
-            and failure.get("target_mode") != "fixed"
-            for key in failure.get("roots", ())
-            if not resolved.get(key, {}).get("successor")
-        }
-    )
+def _routes(groups: list[dict]) -> dict:
+    """Compact inputs to the SQL equivalent of follow_target, keyed by current queue."""
+    routes = {}
+    for group in groups:
+        f = group["failure"]
+        for key in targets([f]):
+            if f["entry_type"] == "decision":
+                epoch = time_key(f.get("chat_time"))
+                opts = {
+                    "mode": f.get("target_mode", "latest"),
+                    "historical": bool(f.get("historical_ref")),
+                    "topics": f.get("topic_ids") or [],
+                }
+                if epoch != float("-inf"):
+                    opts["epoch"] = epoch
+                if f.get("conversation_id") and type(f.get("message_seq")) is int:
+                    opts.update(conversation=f["conversation_id"], seq=f["message_seq"])
+            else:
+                edit = f.get("experience_actions", {}).get(key.removeprefix("experience:"), {})
+                if not edit.get("destination_id") or not edit.get("split_topics"):
+                    continue
+                opts = {"destination": edit["destination_id"], "topics": edit["split_topics"]}
+            routes.setdefault(key, []).append(opts)
+    return routes
+
+
+def _experience_branches(cur: Any, space: str, rows: list[dict]) -> dict:
+    ids = {
+        edit["destination_id"]
+        for row in rows
+        for group in row["hot"].get("groups", ())
+        for edit in group["failure"].get("experience_actions", {}).values()
+        if edit.get("destination_id") and edit.get("split_topics")
+    }
+    if not ids:
+        return {}
+    cur.execute(sql.HOT_EXPERIENCE_BRANCHES, (space, sorted(ids)))
+    return {r["id"]: r for r in cur.fetchall()}
 
 
 def _live_waiters(cur: Any, space: str) -> list[dict]:
     """Resolve each edit separately. Fixed and moving waiters can share a predecessor."""
     cur.execute(sql.HOT_WAITERS, (space,))
     rows = cur.fetchall()
+    branches = _experience_branches(cur, space, rows)
     roots = {
         root
         for row in rows
@@ -139,18 +166,28 @@ def _live_waiters(cur: Any, space: str) -> list[dict]:
             failure = group["failure"]
             if not _queued(failure):
                 continue
+            previous = targets([failure])
             if failure["entry_type"] == "decision" and failure.get("roots"):
-                previous = targets([failure])
                 failure["roots"] = [
                     follow_target(chain, source, failure) for source in failure["roots"]
                 ]
-                if not held.isdisjoint(previous):
-                    resolved.update(targets([failure]))
             else:
-                resolved.update(held.intersection(targets([failure])))
+                for i, key in enumerate(failure.get("roots", ())):
+                    edit = failure.get("experience_actions", {}).get(key, {})
+                    branch = branches.get(edit.get("destination_id"))
+                    scope = edit.get("split_topics")
+                    if (
+                        branch
+                        and branch["source"] == key
+                        and scope
+                        and set(scope).issubset(branch["topic_ids"])
+                    ):
+                        failure["roots"][i] = branch["id"]
+            if not held.isdisjoint(previous):
+                resolved.update(targets([failure]))
         state["keys"] = targets([g["failure"] for g in state["groups"]])
         state["held"] = sorted(resolved)
-        state["moving"] = _moving(state["groups"], chain)
+        state["routes"] = _routes(state["groups"])
     return rows
 
 
@@ -193,7 +230,7 @@ def registration(changes: dict, failures: list[dict], until: float) -> dict:
     keys = targets([g["failure"] for g in groups])
     state = {"keys": keys, "groups": groups, "until": until}
     if keys:
-        state["moving"] = _moving(groups, {})
+        state["routes"] = _routes(groups)
         state["entered"] = min(g["failure"].get("queued_at", time()) for g in groups)
         state["queue_only"] = len(groups) == len(failures) and not changes.get("pending_overviews")
     return state

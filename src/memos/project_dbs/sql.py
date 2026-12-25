@@ -2281,10 +2281,9 @@ def _predecessor_release(stage: AddStage) -> str:
 
 
 def _ready_edit(schema: str) -> str:
-    # Only jobs waiting exclusively for edits need this gate. While a late model
-    # response is in flight, several physical revisions may have become history.
-    # Follow modify edges only. Overwrite and scoped splits can have two distinct
-    # valid destinations, which acquire resolves under the Space lock.
+    # Project both sides to their actual destinations before claiming a job.
+    # Keep only routing metadata in the recursive part, never a whole model response.
+    # acquire() rechecks these optimistic reads with the Space locked.
     return f"""AND (j.organize_result#>>'{{s4_hot,queue_only}}' IS DISTINCT FROM 'true'
         OR EXISTS (
             WITH RECURSIVE earlier AS MATERIALIZED (
@@ -2293,35 +2292,60 @@ def _ready_edit(schema: str) -> str:
                      h.accept_time,h.episode_id) <
                     ((j.organize_result#>>'{{s4_hot,entered}}')::float8,
                      j.accept_time,j.episode_id) AS ahead,
-                    h.lease_until>now() AND h.lease_token=h.organize_result#>>'{{s4_hot,holder}}'
-                        AS holding
+                    CASE WHEN h.stage=4 THEN h.lease_until>now()
+                        AND h.lease_token=h.organize_result#>>'{{s4_hot,holder}}'
+                    ELSE (h.organize_result#>>'{{formation_run,until}}')::float8>extract(epoch from now())
+                        AND h.organize_result#>>'{{formation_run,token}}'=h.organize_result#>>'{{s4_hot,holder}}'
+                    END AS holding
                 FROM {schema}.add_jobs h WHERE h.space_id=j.space_id
                   AND h.episode_id<>j.episode_id AND h.organize_result ? 's4_hot'
                   AND (h.stage=4 OR (h.stage=5 AND h.organize_result ? 'formation_plan'
                     AND coalesce((h.organize_result#>>'{{formation_run,failures}}')::int,0)<3))
-            ), busy AS (
-                SELECT DISTINCT k.id FROM earlier e, jsonb_array_elements_text(
-                    CASE WHEN e.ahead THEN e.hot->'keys' WHEN e.holding THEN e.hot->'held' END) k(id)
-            ), requested AS (
-                SELECT jsonb_array_elements_text(j.organize_result#>'{{s4_hot,keys}}') AS id
-            ), revisions(original,id) AS (
-                SELECT id,id FROM (SELECT id FROM busy UNION SELECT id FROM requested) r
-                WHERE id LIKE 'decision:%%'
-                UNION
-                SELECT r.original,'decision:'||(e.extra->>'successor_id')
-                FROM revisions r JOIN {schema}.project_entries e ON e.id=substr(r.id,10)
-                WHERE e.space_id=j.space_id AND e.entry_type='decision' AND e.status=1
-                  AND e.extra->>'successor_kind'='modify'
+            ), pending(busy,hot,keys) AS (
+                SELECT true,hot,CASE WHEN ahead THEN hot->'keys' ELSE hot->'held' END
+                FROM earlier WHERE ahead OR holding
+                UNION ALL SELECT false,j.organize_result->'s4_hot',j.organize_result#>'{{s4_hot,keys}}'
+            ), seeds AS (
+                SELECT DISTINCT p.busy,k.id,a.opts
+                FROM pending p CROSS JOIN LATERAL jsonb_array_elements_text(p.keys) k(id)
+                LEFT JOIN LATERAL jsonb_array_elements(p.hot->'routes'->k.id) a(opts) ON true
+            ), revisions(busy,id,opts,path) AS (
+                SELECT busy,id,opts,ARRAY[]::text[] FROM seeds WHERE id LIKE 'decision:%%'
+                UNION ALL
+                SELECT r.busy,'decision:'||n.id,r.opts,r.path||r.id
+                FROM revisions r
+                LEFT JOIN {schema}.project_entries e ON e.id=substr(r.id,10)
+                    AND e.space_id=j.space_id AND e.entry_type='decision'
+                LEFT JOIN LATERAL (
+                    SELECT e.extra->'topic_successors'->>t.id AS id
+                    FROM jsonb_array_elements_text(r.opts->'topics') WITH ORDINALITY t(id,pos)
+                    WHERE e.extra->'topic_successors' ? t.id ORDER BY pos LIMIT 1
+                ) branch ON true
+                LEFT JOIN {schema}.project_entries n ON n.space_id=j.space_id
+                    AND n.entry_type='decision' AND n.id=coalesce(branch.id,
+                        CASE WHEN e.status=1 THEN coalesce(e.extra->>'successor_id',e.parent_decision_id) END)
+                    AND NOT ('decision:'||n.id=ANY(r.path))
+                    AND (r.opts->>'historical' IS DISTINCT FROM 'true' OR e.extra ? 'correction_id')
+                    AND (branch.id IS NOT NULL OR e.extra->>'successor_kind'='modify'
+                        OR (r.opts->>'mode' IS DISTINCT FROM 'fixed' AND
+                            ((r.opts->>'epoch')::float8 > extract(epoch from n.chat_time)::float8
+                            OR ((r.opts->>'epoch')::float8 = extract(epoch from n.chat_time)::float8
+                                AND NOT coalesce(r.opts->>'conversation'=n.extra->>'conversation_id'
+                                    AND jsonb_typeof(n.extra->'message_seq')='number'
+                                    AND r.opts->'seq'<n.extra->'message_seq',false)))))
+                WHERE r.id IS NOT NULL
+            ), destinations AS MATERIALIZED (
+                SELECT busy,path[cardinality(path)] AS id FROM revisions WHERE id IS NULL
+                UNION ALL
+                SELECT s.busy,coalesce('experience:'||d.id,s.id)
+                FROM seeds s LEFT JOIN {schema}.project_entries d ON d.id=s.opts->>'destination'
+                    AND d.space_id=j.space_id AND d.entry_type='experience' AND d.status=0
+                    AND d.extra->>'split_from'=substr(s.id,12)
+                    AND d.topic_ids @> ARRAY(SELECT jsonb_array_elements_text(s.opts->'topics'))
+                WHERE s.id LIKE 'experience:%%'
             )
-            SELECT 1 FROM requested k
-            WHERE (NOT EXISTS (SELECT 1 FROM busy b WHERE b.id=k.id)
-                AND NOT EXISTS (
-                    SELECT 1 FROM revisions a JOIN revisions b USING(id)
-                    JOIN busy occupied ON occupied.id=b.original WHERE a.original=k.id))
-            OR (j.organize_result#>'{{s4_hot,moving}}' ? k.id AND EXISTS (
-                SELECT 1 FROM revisions r JOIN {schema}.project_entries e ON e.id=substr(r.id,10)
-                WHERE r.original=k.id AND e.space_id=j.space_id AND e.entry_type='decision'
-                AND e.status=1 AND e.extra->>'successor_kind' IS DISTINCT FROM 'modify'))))"""
+            SELECT 1 FROM destinations k WHERE NOT k.busy AND NOT EXISTS (
+                SELECT 1 FROM destinations b WHERE b.busy AND b.id=k.id)))"""
 
 
 def claim_job(schema: str, stage: AddStage, *, limit_inflight: bool) -> str:
@@ -2554,6 +2578,9 @@ S4_TOPIC_TIMELINE = """SELECT t.id, x.content, x.chat_time FROM topics t
               WHERE e.space_id=t.space_id AND e.entry_type='timeline' AND e.status=0
               AND e.topic_ids @> ARRAY[t.id] ORDER BY e.chat_time DESC, e.id LIMIT %s
             ) x WHERE t.space_id=%s AND t.id=ANY(%s)"""
+
+HOT_EXPERIENCE_BRANCHES = """SELECT id,topic_ids,extra->>'split_from' AS source
+FROM project_entries WHERE space_id=%s AND entry_type='experience' AND status=0 AND id=ANY(%s)"""
 
 HOT_WAITERS = """SELECT episode_id, organize_result->'s4_hot' AS hot,
     CASE WHEN stage=4 AND lease_until>clock_timestamp() THEN lease_token
