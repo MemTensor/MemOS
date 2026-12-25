@@ -652,8 +652,11 @@ def test_s4_conflicts_cannot_consume_the_provider_retry_budget(pg_db, space):
         assert job_row(pg_db, eid)[0] == expected
 
 
-def test_s4_cannot_commit_after_waiting_past_the_lease(pg_db, space):
-    stage = AddStage.ORGANIZE_ENTRIES
+@pytest.mark.parametrize(
+    "stage",
+    [AddStage.SEGMENT, AddStage.EXTRACT, AddStage.ORGANIZE_TOPICS, AddStage.ORGANIZE_ENTRIES],
+)
+def test_cannot_commit_after_waiting_past_the_lease(pg_db, space, stage):
     add_job(pg_db, space, stage)
     job = claim(pg_db, stage)
     with pg_db._tx() as cur:
@@ -716,6 +719,19 @@ def test_s2_rechecks_expiry_after_a_row_lock_wait(pg_db, space, operation):
     _assert_fenced_after_wait(pg_db, eid, job, action)
 
 
+@pytest.mark.parametrize("stage", [AddStage.SEGMENT, AddStage.ORGANIZE_TOPICS])
+@pytest.mark.parametrize("operation", ["advance", "retry", "fail"])
+def test_other_stages_recheck_after_waiting_on_an_unchanged_row(pg_db, space, stage, operation):
+    eid = add_job(pg_db, space, stage)
+    job = claim(pg_db, stage, timedelta(seconds=0.6))
+    action = {
+        "advance": lambda: pg_db.advance_job(None, job, AddStage.DONE),
+        "retry": lambda: pg_db.retry_job(job, timedelta(), {"type": "ModelError"}),
+        "fail": lambda: pg_db.fail_job(job, {"type": "TimeoutError"}),
+    }[operation]
+    _assert_fenced_after_wait(pg_db, eid, job, action)
+
+
 def _assert_fenced_after_wait(pg_db, eid, job, action):
     with ThreadPoolExecutor(max_workers=1) as executor:
         with pg_db._tx() as cur:
@@ -745,4 +761,5 @@ def _assert_fenced_after_wait(pg_db, eid, job, action):
     assert job_row(pg_db, eid)[2:6] == (0, job.lease_token, True, None)
     next_job = claim(pg_db, job.stage)
     assert next_job.lease_token != job.lease_token
-    assert getattr(next_job.organize_result, f"s{int(job.stage)}_expirations") == 1
+    if job.stage in (AddStage.EXTRACT, AddStage.ORGANIZE_ENTRIES):
+        assert getattr(next_job.organize_result, f"s{int(job.stage)}_expirations") == 1
