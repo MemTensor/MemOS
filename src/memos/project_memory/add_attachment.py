@@ -215,6 +215,22 @@ def _attach_recall(
             assignment["recall"] = recalled
     others = sorted(homes - set(fresh))
     plan["recall_topics"] = _snapshots(cur, space, others) if others else {}
+    # Shared cards can also belong to a Topic outside the recalled set. Only load
+    # their headers for model context. This must never grant another write owner.
+    plan.pop("topic_context", None)
+    if assigned:
+        from .topic_context import topic_headers
+
+        snapshots = {**fresh, **plan["recall_topics"]}
+        missing = {
+            tid
+            for topic in snapshots.values()
+            for item in topic.get("experiences", ())
+            for tid in item.get("topic_ids") or ()
+            if tid not in snapshots
+        }
+        if missing:
+            plan["topic_context"] = topic_headers(cur, space, missing)
 
 
 def _attach_topics(cur: Any, plan: dict, episodes: dict) -> tuple[dict, list[str]]:

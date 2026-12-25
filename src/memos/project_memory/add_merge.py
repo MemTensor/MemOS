@@ -385,6 +385,11 @@ def prepare_merge(
                     "kind": "decision",
                     "episode_id": row["episode_id"],
                     "entries": [destinations.get(key, key)],
+                    **(
+                        {"modifications": {key: key}}
+                        if batch.get("updates", {}).get(key, {}).get("write_type") == "modify"
+                        else {}
+                    ),
                 }
             out["kind"] = "modify"
     # Topics recalled from elsewhere in the Space: a draft may revise an entry they own. Their

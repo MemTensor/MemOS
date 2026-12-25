@@ -40,6 +40,8 @@ def inline_instructions() -> str:
 For each new ID in history_candidates, first identify affected historical parents from
 its own list only. Include their objections. Use history_clauses for clause IDs. Match actor,
 scope, object, action and condition. Mere topic overlap or applying a rule is not a match.
+Compare history_topics with incoming topics, episode summary and the original quote.
+Reject similar wording for unrelated deliverables, such as contracts versus software docs.
 Check narrower overrides of a general rule. Include a selection object alongside actions.
 For EVERY such new ID give "matched" or "none". For each match also add
 "incomingID:parentID":"relation:clauseID" for the main affected clause. Omit unrelated pairs.
@@ -78,7 +80,15 @@ def _clauses(row: dict) -> dict[str, str]:
 
 
 def _evidence(row: dict) -> dict:
-    fields = ("id", "subject", "author_name", "author_role", "chat_time")
+    fields = (
+        "id",
+        "subject",
+        "author_name",
+        "author_role",
+        "chat_time",
+        "topics",
+        "episode_summary",
+    )
     item = {key: row[key] for key in fields if row.get(key)}
     if row.get("quote") and row["quote"] != row["content"]:
         item["quote"] = row["quote"]
@@ -106,6 +116,8 @@ def _questions(state: dict) -> dict:
         for root in row["candidates"]:
             questions[f"{key}:{root}"] = choice(
                 f"How might {key} affect {root} or its objections? Pick the main clause. "
+                "Check history_topics against the incoming topics, episode_summary and original quote. "
+                "Shared terms alone do not establish relevance across different deliverables. "
                 "Compare subject with history_subjects to distinguish different objects. "
                 "Compare history_authors with author_name. Incompatible values from different "
                 "members conflict unless the quote changes the requirement or settles it.",
@@ -162,6 +174,9 @@ def inline_inputs(old: list[dict], matches: dict) -> dict:
     roots = {key for ids in candidates.values() for key in ids}
     return {
         "history_candidates": candidates,
+        "history_topics": {
+            r["id"]: r["topics"] for r in old if r["id"] in roots and r.get("topics")
+        },
         "history_clauses": {row["id"]: _clauses(row) for row in old if row["id"] in roots},
     }
 
@@ -201,6 +216,9 @@ def select_decisions(
         roots = {k for row in drafts for k in row["candidates"]}
         return {
             "history": {k: v for k, v in history.items() if k in roots},
+            "history_topics": {
+                r["id"]: r["topics"] for r in old if r["id"] in roots and r.get("topics")
+            },
             "history_subjects": {
                 r["id"]: r["subject"] for r in old if r["id"] in roots and r.get("subject")
             },
