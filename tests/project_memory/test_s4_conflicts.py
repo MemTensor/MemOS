@@ -144,3 +144,49 @@ def test_effective_configuration_and_validation(monkeypatch):
     ]:
         with patch.dict("os.environ", {prefix + name: value}), pytest.raises(ValueError):
             S4Settings.from_env()
+
+
+@pytest.mark.parametrize(
+    ("kind", "write_type"),
+    [
+        ("decision", "overwrite"),
+        ("decision", "join"),
+        ("decision", "create"),
+        ("experience", "create"),
+        ("experience", "join"),
+        ("experience", "append"),
+    ],
+)
+def test_legacy_non_modify_receipt_never_opens_a_conflict_clock(kind, write_type):
+    plan = {}
+    writes = {"d": {"kind": kind, "entries": ["a"]}}
+    errors = [conflict("a", entry_type=kind, write_type=write_type)]
+    assert event(plan, 0, writes=writes, failures=errors) == []
+    assert not plan.get("s4_conflicts")
+
+
+def test_diagnostics_separate_a_wait_from_an_actual_conflict_without_copying_payload():
+    writes = {**edit("a", "A"), **edit("b", "A")}
+    failures = [
+        conflict("A", draft_ids=["a"], deferred=True, decision_edit={"secret": "omit"}),
+        conflict("A", draft_ids=["b"], expected_version=2, actual_version=4, target_mode="fixed"),
+    ]
+    events = event({}, 0, writes=writes, failures=failures)
+    assert "secret" not in str(events)
+    assert [(e["draft_id"], e["reason"]) for e in events] == [
+        ("a", "HOT_QUEUE_WAIT"),
+        ("b", "VERSION_CONFLICT"),
+    ]
+    assert events[1]["target_mode"] == "fixed"
+    assert events[1]["expected_version"] == 2 and events[1]["actual_version"] == 4
+
+
+def test_one_logical_operation_can_have_two_receipt_keys_but_only_one_attempt():
+    plan = {}
+    writes = edit("d", "A", "B")
+    writes["d"]["modifications"] = {"A": "same", "B": "same"}
+    for i in range(3):
+        events = event(plan, i, writes=writes, failures=[conflict("B")])
+        assert len(events) == 1
+        assert events[0]["state"] == "conflict" and events[0]["retries"] == i
+        assert events[0]["entry_id"] == "B"

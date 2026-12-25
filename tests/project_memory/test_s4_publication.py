@@ -34,7 +34,7 @@ def publication(monkeypatch):
 
     @contextmanager
     def progress(*args):
-        yield None, plan, None, {}, 0, "k"
+        yield None, plan, None, {}, 0, "k", {}
         if now[0] < 0:
             raise ValueError("fence")
 
@@ -121,3 +121,22 @@ def test_measure_write_gate_without_reporting_an_entry_conflict(monkeypatch):
     read.assert_called_once_with(cur, "s", lock=True)
     assert log.info.call_args.args[1:] == ("s", "episode", "publish", 25)
     log.warning.assert_not_called()
+
+
+def test_publishing_other_lane_cannot_replace_a_waiting_drafts_retry_targets(publication):
+    plan, draft, changes, errors, _, ctx = publication
+    errors.clear()
+    plan["assignments"][0]["episodes"][0]["drafts"].append({"draft_id": "t", "kind": "timeline"})
+    changes["draft_entries"] = {"t": {"kind": "timeline", "entries": ["tick"]}}
+    changes["deferred_groups"] = [
+        {
+            "failure": {
+                "entry_ids": ["b"],
+                "reason": "version_conflict",
+                "entry_type": "experience",
+            },
+            "drafts": {"d": {"kind": "experience", "entries": ["b"]}},
+        }
+    ]
+    entry_publish._publish(ctx, changes, None, None)
+    assert draft["retry_entry_ids"] == ["a", "b"]
