@@ -1060,6 +1060,13 @@ def commit_formation(store: PostgresAddStore, changeset: dict) -> dict:
             if scope["formation_version"] != formation["version"]:
                 raise StaleSnapshot("Default Topic Formation changed during preparation")
             scoped = _staged_episodes(cursor, changeset)
+            if planning_owner := changeset.get("planning_owner"):
+                # Waiting for a staged row may have outlived the planning lease.
+                cursor.execute(
+                    sql.PLANNING_HELD, (planning_owner, space, changeset["planning_token"])
+                )
+                if not cursor.fetchone():
+                    raise StaleSnapshot("Formation planning lost ownership")
         now = scope["commit_clock"]
         for row in scoped.values():
             _fence(scope, row["accept_time"])
