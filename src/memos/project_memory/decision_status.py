@@ -1181,7 +1181,7 @@ def apply_status(
     """Write under the Space lock and return Topics whose ranking signals may have changed."""
     from .add_merge import StaleSnapshot
     from .decision_retained import prepare_retained
-    from .decision_rules import owner_of
+    from .decision_rules import link_history, owner_of
 
     rows = batch["rows"]
     selection = None
@@ -1316,6 +1316,7 @@ def apply_status(
         if historical := history.get(key):
             c = {**c, "status": ARCHIVED, "target_id": historical["parent_decision_id"]}
             metadata.update(
+                historical_target=historical["id"],
                 successor_id=historical.get("successor_id") or historical["parent_decision_id"],
                 successor_kind=historical.get("successor_kind") or "overwrite",
                 status_updated_by=c["target_id"],
@@ -1380,6 +1381,7 @@ def apply_status(
         )
         if cur.rowcount != 1:
             raise StaleSnapshot("dec.status lost the expected prior decision")
+    link_history(cur, space, pending, changes, history)
     # update_decision clears disputes using the parent's update_time as its fence.
     # Invalidate older edits once per surviving parent, even for child-only changes.
     parents = {change["target_id"] for change in changes.values() if change["status"] == CONFLICT}

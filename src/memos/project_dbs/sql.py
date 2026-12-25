@@ -1245,6 +1245,19 @@ SELECT id, chat_time, extra->'message_seq' AS message_seq,
     COALESCE((extra->>'item_version')::bigint,1) AS version,
     extra->>'successor_kind' AS kind FROM lineage"""
 
+# Only delayed writes need a view of predecessor edges. Never include retired
+# objections, which have the same physical parent but a different lineage.
+DECISION_LINEAGES = """SELECT id, parent_decision_id, chat_time,
+    extra->'message_seq' AS message_seq, extra->>'conversation_id' AS conversation_id,
+    extra->'supersedes' AS predecessors, extra->>'successor_kind' AS successor_kind
+FROM project_entries WHERE space_id=%s AND entry_type='decision'
+AND ((status=0 AND id=ANY(%s::text[])) OR (status=1 AND parent_decision_id=ANY(%s::text[])
+AND NOT (extra ? 'objection_to'))) ORDER BY id FOR UPDATE"""
+
+SET_DECISION_LINKS = """UPDATE project_entries SET extra=extra || %s::jsonb,version=version+1,
+update_time=GREATEST(clock_timestamp(),update_time + interval '1 microsecond')
+WHERE space_id=%s AND id=%s AND entry_type='decision'"""
+
 ADVANCE_DECISION_HISTORY = """UPDATE project_entries SET extra=extra || %s::jsonb,version=version+1,
 update_time=clock_timestamp() WHERE space_id=%s AND id=%s
 AND entry_type='decision' AND status=1"""

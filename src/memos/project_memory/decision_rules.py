@@ -117,3 +117,89 @@ def owner_of(change: dict, changes: dict) -> str | None:
             seen.add(owner)
             owner = changes[owner]["target_id"]
     return owner
+
+
+def _splice(family: dict, root: str, key: str, source: dict | None) -> None:
+    """Maintain both directions of the immediate edge, without moving physical owners."""
+    from .add_merge import StaleSnapshot
+
+    def insert_before(node: str, predecessor: str | None) -> None:
+        edges = family[node]["edges"]
+        if predecessor in edges:
+            edges[edges.index(predecessor)] = key
+        else:
+            edges.append(key)
+        if source:
+            # advance_history already moved the cited row forward and retained
+            # the old successor on the amendment. Repair only the reverse link.
+            return
+        kind = "overwrite"
+        if predecessor:
+            kind = family[predecessor]["successor_kind"] or kind
+            family[key]["edges"].append(predecessor)
+            family[predecessor]["delta"].update(successor_id=key, successor_kind="overwrite")
+        family[key]["delta"].update(successor_id=node, successor_kind=kind)
+
+    if source:
+        # A fixed correction belongs to the named item even if a newer rule
+        # became active in the meantime. The date cannot pick a different item.
+        successor = source.get("successor_id") or root
+        if successor not in family or source["id"] not in family:
+            raise StaleSnapshot("dec.status cited decision no longer belongs to parent")
+        insert_before(successor, source["id"])
+        return
+    # A late overwrite has no fixed anchor. Compare source order on timestamp
+    # ties, but never infer succession between separate branches of a merge.
+    node = root
+    seen = set()
+    while node not in seen:
+        seen.add(node)
+        children = [k for k in family[node]["edges"] if k in family and k != key]
+        if len(children) != 1:
+            insert_before(node, None)
+            return
+        (child,) = children
+        if at_or_after(family[key], family[child]):
+            insert_before(node, child)
+            return
+        node = child
+    raise StaleSnapshot("dec.status circular predecessor path")
+
+
+def link_history(cur: Any, space: str, pending: dict, changes: dict, history: dict) -> None:
+    """Patch only the edges adjoining a historical correction or a late overwrite."""
+    from .add_merge import StaleSnapshot
+    from .add_store import json_value
+
+    additions = {}
+    for key in pending:
+        change = changes[key]
+        if key in history:
+            root = history[key]["parent_decision_id"]
+        elif change["status"] == EntryStatus.ARCHIVED and change["target_id"] not in pending:
+            root = change["target_id"]
+        else:
+            continue
+        additions.setdefault(root, []).append(key)
+    if not additions:
+        return
+    cur.execute(sql.DECISION_LINEAGES, (space, list(additions), list(additions)))
+    families = {}
+    for row in cur.fetchall():
+        root = row["parent_decision_id"] or row["id"]
+        families.setdefault(root, {})[row["id"]] = {
+            **row,
+            "edges": list(row["predecessors"] or []),
+            "delta": {},
+        }
+    for root, keys in additions.items():
+        family = families.get(root, {})
+        if root not in family or not set(keys).issubset(family):
+            raise StaleSnapshot("dec.status historical version no longer belongs to parent")
+        for key in keys:
+            _splice(family, root, key, history.get(key))
+        for key, row in family.items():
+            if row["edges"] != (row["predecessors"] or []):
+                row["delta"]["supersedes"] = row["edges"]
+            if row["delta"]:
+                cur.execute(sql.SET_DECISION_LINKS, (json_value(row["delta"]), space, key))

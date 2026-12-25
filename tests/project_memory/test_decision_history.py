@@ -22,7 +22,7 @@ def write(store, space, text, day, answer):
     commit(store, prepare(store, plan, answer))
     with store.transaction(readonly=True) as cur:
         cur.execute(
-            "SELECT id,content,status,parent_decision_id,extra FROM project_entries "
+            "SELECT id,content,status,parent_decision_id,chat_time,extra FROM project_entries "
             "WHERE space_id=%s AND entry_type='decision'",
             (space,),
         )
@@ -148,7 +148,7 @@ def test_earlier_window_keeps_its_logical_target_when_a_later_window_replaces_it
     with store.transaction() as cur:
         apply_status(cur, space, batch, {}, {ep["id"]: ep for ep in episodes})
         cur.execute(
-            "SELECT id,content,status,parent_decision_id,extra FROM project_entries WHERE space_id=%s",
+            "SELECT id,content,status,parent_decision_id,chat_time,extra FROM project_entries WHERE space_id=%s",
             (space,),
         )
         items = {r["content"]: r for r in cur.fetchall()}
@@ -230,3 +230,56 @@ def test_closed_objection_with_a_legacy_edge_is_not_a_rule_alias(setup):
             {"incoming": {"source_message": "I object to the January 1 rule"}},
         )
     assert not rows
+
+
+def assert_edges(items, order, project):
+    from itertools import pairwise
+
+    current = project.get_entry(items[order[0]]["id"])
+    edges = {r.id: r.supersedes for r in current.history}
+    edges[current.id] = current.extra.supersedes
+    for a, b in pairwise(order):
+        after, before = items[a], items[b]
+        assert after["extra"]["supersedes"] == [before["id"]]
+        assert before["extra"]["successor_id"] == after["id"]
+        assert edges[after["id"]] == [before["id"]]
+        assert before["parent_decision_id"] == current.id and before["status"] == 1
+    assert not items[order[-1]]["extra"].get("supersedes")
+    assert all(row["extra"]["sources"][0]["quote"] == k for k, row in items.items())
+
+
+@pytest.mark.parametrize(("day", "order"), [(2, "ABDC"), (4, "ADBC"), (6, "DABC")])
+def test_backdated_overwrite_is_inserted_instead_of_orphaned(setup, day, order):
+    from memos.project_memory.decision_targets import resolve_target
+
+    store, _, _, _, space, project = setup
+    seed(store, space)
+    items = write(store, space, "D", day, replace)
+    assert_edges(items, order, project)
+    with store.transaction(readonly=True) as cur:
+        assert (
+            resolve_target(cur, space, items["C"]["id"], {"chat_time": items["D"]["chat_time"]})
+            == items["D"]["id"]
+        )
+
+
+@pytest.mark.parametrize("kind", ["modify", "overwrite"])
+@pytest.mark.parametrize("day", [2, 4, 6])
+def test_fixed_correction_stays_adjacent_to_the_cited_revision(setup, kind, day):
+    store, _, _, _, space, project = setup
+    seed(store, space)
+
+    def amend(old, new):
+        (root,) = old
+        (version,) = root["history"]
+        return [
+            change(version["id"], "archived", new),
+            dict(change(new, "active"), write_type=kind, target_mode="fixed"),
+        ]
+
+    draft = "Correct the January 1 rule"
+    items = write(store, space, draft, day, amend)
+    assert_edges(items, ["A", "B", draft, "C"], project)
+    assert items[draft]["extra"]["historical_target"] == items["C"]["id"]
+    assert items[draft]["extra"]["item_version"] == (2 if kind == "modify" else 1)
+    assert items["A"]["extra"]["item_version"] == items["B"]["extra"]["item_version"] == 1
