@@ -8,7 +8,7 @@ from memos.log import get_logger
 from memos.project_dbs.postgres_rows import load_entries_by_id
 from memos.project_dbs.postgres_writer import experience_content, tuple_cursor
 
-from . import experience
+from . import experience, experience_history
 from .add_layout import current_schema, entry_item, entry_model
 from .experience_action import MODIFICATIONS, still_applies
 from .merge_experience import _card_from, _ExperienceSnapshot
@@ -42,7 +42,7 @@ def _failure(did: str, edit: dict, tid: str, version: int) -> dict:
     return failure
 
 
-def _apply(target: ExperienceCard, edit: dict) -> dict:
+def _apply(current: ExperienceCard, target: ExperienceCard, edit: dict) -> dict:
     data = edit["input"]
     source = data["evidence"]
     incoming = ExperienceCard(
@@ -67,14 +67,20 @@ def _apply(target: ExperienceCard, edit: dict) -> dict:
             )
         ],
     )
-    snapshot = _ExperienceSnapshot([target], source)
+    snapshot = _ExperienceSnapshot([current], source)
     if edit["action"] == "add_opposed":
         experience.record_opposition(snapshot, episode, incoming, target)
     else:
-        experience.apply(
-            snapshot, episode, incoming, edit["action"], target, edit["patch"], edit["reason"]
+        snapshot.apply(
+            episode,
+            incoming,
+            edit["action"],
+            target,
+            edit["patch"],
+            edit["reason"],
+            edit.get("target_revision_id"),
         )
-    return snapshot.export(target)
+    return snapshot.export(current)
 
 
 def _rebase(
@@ -88,7 +94,10 @@ def _rebase(
     latest = entry_item(now)
     applied = False
     for did, edit in actions:
-        target = _card_from(latest, {"space_id": now.space_id}, tid)
+        current = _card_from(latest, {"space_id": now.space_id}, tid)
+        target = experience_history.select(current, edit.get("target_revision_id"))
+        if target is None:
+            continue
         if edit["action"] in MODIFICATIONS:
             if target.version != edit["expected_version"] or busy:
                 failures.append(_failure(did, edit, tid, target.version))
@@ -98,7 +107,7 @@ def _rebase(
                 "Invalid experience confirmation skipped draft=%s target=%s", did, target.id
             )
             continue
-        latest.update(_apply(target, edit))
+        latest.update(_apply(current, target, edit))
         for key in ("citations", "anchor_keys"):
             if keys := edit["input"].get(key):
                 latest[key] = list(dict.fromkeys([*latest.get(key, ()), *keys]))

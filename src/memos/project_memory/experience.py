@@ -226,7 +226,8 @@ def _clip(c: float) -> float:
 
 def revision_id(card: ExperienceCard) -> str:
     """Historical events are append-only, even when the content version stays the same."""
-    return f"{card.id}@{len(card.history)}"
+    ordinal = sum(not row.get("parent_revision_id") for row in card.history)
+    return f"{card.id}@{ordinal}"
 
 
 def _archive_version(

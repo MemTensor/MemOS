@@ -151,3 +151,15 @@ def test_only_item_version_can_invalidate_an_edit(cards, space):
     (failure,) = write(cards, changes)
     assert (failure["expected_version"], failure["actual_version"]) == (1, 7)
     assert stored(cards)["extra"]["item_version"] == 7
+
+
+def test_pinned_confirmation_follows_its_archived_revision(cards, space):
+    confirm = prepare(cards, space, "cf", {**action("X"), "target_revision_id": "X@0"})
+    assert not write(cards, prepare(cards, space, "mod", change(apply_steps="新方法")))
+    assert not write(cards, confirm)
+    data = stored(cards)["extra"]
+    assert [s["action"] for s in data["sources"]] == ["update"]
+    assert data["card"]["apply_steps"] == "新方法"
+    assert len(data["history"]) == 2
+    assert data["history"][-1]["source"]["action"] == "confirm"
+    assert data["history"][-1]["card"]["apply_steps"] == "检查连接池"

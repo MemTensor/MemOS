@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from . import experience
+from . import experience, experience_history
 from .types import EXP_CONFIRM, EXP_REFUTE, EXP_UPDATE
 
 
@@ -25,6 +25,7 @@ def operation(target: ExperienceCard, action: str, merged: dict | None, reply: d
         "action": action,
         "target_id": target.id,
         "expected_version": target.version,
+        "target_revision_id": reply.get("target_revision_id"),
         "before": {k: old.get(k) for k in (*fields, *patch)},
         "patch": patch,
         "reason": reply["reason"],
@@ -40,7 +41,8 @@ def reuse(
     edit: dict, incoming: ExperienceCard, target: ExperienceCard, quote: str | None
 ) -> dict | None:
     """A new model call is needed only when the target or evidence guard changed."""
-    if not still_applies(edit, target):
+    target = experience_history.select(target, edit.get("target_revision_id"))
+    if not target or not still_applies(edit, target):
         return None
     action = edit["action"]
     merged = edit["patch"]
@@ -49,6 +51,7 @@ def reuse(
     reply = {
         "action": action,
         "target_id": target.id,
+        "target_revision_id": edit.get("target_revision_id"),
         "card": merged,
         "reason": edit["reason"],
     }
