@@ -6,7 +6,7 @@ from typing import Any
 
 from memos.project_dbs import sql
 
-from .decision_targets import at_or_after, historical_edits
+from .decision_targets import at_or_after, historical_edits, lineage
 
 
 def _heads(cur: Any, space: str, roots: set[str]) -> dict:
@@ -19,13 +19,36 @@ def _heads(cur: Any, space: str, roots: set[str]) -> dict:
     return {r["id"]: r for r in _read(cur, space, family, lock=True, selected=[])}
 
 
+def _scoped_heads(cur: Any, space: str, sources: list[dict], topics: list[str]) -> set[str]:
+    """A shared predecessor may still be active in other Topics after a split."""
+    if not topics:
+        return {r["parent_decision_id"] or r["id"] for r in sources}
+    chain = lineage(cur, space, [r["id"] for r in sources])
+    roots = set()
+    for source in sources:
+        for topic in topics:
+            head = source["id"]
+            seen = set()
+            while head in chain and head not in seen:
+                seen.add(head)
+                row = chain[head]
+                successor = (row.get("topic_successors") or {}).get(topic) or row["successor"]
+                if not successor:
+                    break
+                head = successor
+            roots.add(head)
+    return roots
+
+
 def _overwrite(cur: Any, space: str, part: dict, key: str, prior: dict) -> dict:
     """Flatten live families including roots replaced since the model call."""
     action = part["updates"][key]
     row = part["rows"][key]
     previous = row["extra"].get("supersedes", []) or [action.get("target_id")]
     sources = [prior[p] for p in previous if p in prior and prior[p]["status"] != 2]
-    roots = {r["parent_decision_id"] or r["id"] for r in sources}
+    roots = _scoped_heads(
+        cur, space, sources, action.get("target_topic_ids") or row.get("topic_ids", [])
+    )
     family = _heads(cur, space, roots)
     winner = row
     for root in sorted(roots):

@@ -114,3 +114,29 @@ def test_only_same_topic_follows_the_new_branch(setup):
     assert failure["roots"] == [root_of(winner)] and not failure.get("deferred")
     assert failure["actual_version"] == 2
     assert failure["topic_ids"] == ["dev"]
+
+
+@pytest.mark.parametrize("racer", [overwrite, modify])
+def test_stale_overwrite_targets_new_topic_branch_only(setup, racer):
+    store, _, _, _, space, _ = setup
+    seed = shared_seed(store, space)
+
+    def scoped(kind):
+        def reply(old, key):
+            retirement, decision = kind(old, key)
+            return [retirement, dict(decision, target_topic_ids=["dev"])]
+
+        return reply
+
+    later = prepare(
+        store, db.stage(store, space, "later", 3, "Staff write API docs"), scoped(overwrite)
+    )
+    earlier = prepare(store, db.stage(store, space, "earlier", 2, "API doc updates"), scoped(racer))
+    db.commit(store, earlier)
+    assert not db.commit(store, later).get("entries_failed")
+    with store.transaction(readonly=True) as cur:
+        cur.execute("SELECT * FROM project_entries WHERE entry_type='decision'")
+        rows = {r["id"]: r for r in cur.fetchall()}
+    assert rows[seed]["status"] == 0 and rows[seed]["topic_ids"] == ["contracts", "legal"]
+    assert rows[root_of(earlier)]["parent_decision_id"] == root_of(later)
+    assert rows[root_of(later)]["status"] == 0 and rows[root_of(later)]["topic_ids"] == ["dev"]

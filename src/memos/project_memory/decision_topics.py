@@ -43,8 +43,8 @@ def plan_splits(prior: list[dict], pending: dict, changes: dict) -> dict:
         current = source.get("topic_ids") or []
         chosen = changes[target].get("target_topic_ids") or destination["topic_ids"]
         selected = [topic for topic in current if topic in chosen]
-        if selected and not destination["topic_ids"]:
-            destination["topic_ids"] = selected
+        if selected and changes[target].get("target_topic_ids"):
+            destination["topic_ids"] = list(dict.fromkeys([*destination["topic_ids"], *selected]))
         if not selected or len(selected) == len(current):
             continue
         history = stable_entry_id("decision", f"scope:{key}:{target}")
