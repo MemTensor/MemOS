@@ -186,7 +186,7 @@ EXP_MERGE = r"""你在维护团队的经验库。请将一张新卡片与本批�
 ## 输出
 只输出非空 JSON 数组。即使只有一个动作，也要用数组。不要输出其他文字或代码块。
 共享卡的 update、refute 请用 topic_ids 列出本次修改适用的候选 Topic id，禁止把局部变化扩展到无关 Topic。
-默认操作最新版本。原文明确指向某次记录时，才填 target_revision_id 并使用该卡当前或 history 中的 revision_id，target_id 仍为卡片 id。不得把旧内容的确认附在新版本上。
+默认操作最新版本，省略 target_revision_id。pinned 为 true 时仅处理已指定的版本，在 target_revision_id 中照抄该卡的 revision_id，target_id 仍为卡片 id。不得猜测其他版本或把旧内容的确认附在新版本上。
 confirm 可选填 confirmed_fields，列出原文具体证实的非空字段名（如 ["apply_steps"]），未指定时校验任务、问题、步骤与适用条件。
 每项必须包含 action、target_id、card、reason。action 只能取 add、update、confirm、refute。reason 用一句话写明依据。reason 解释本次合并决定，why 解释做法本身的原因或取舍。
 action 为 add 或 confirm 时 card 必须是 null；action 为 update 或 refute 时 card 必须是完整卡片。
@@ -302,7 +302,7 @@ For example, an old card verifies export of 100,000 orders. Failure at 1,000,000
 ## Output
 Return only a nonempty JSON array, even for one action. No other text or code fences.
 For update and refute of a shared card, supply topic_ids listing only the applicable candidate topics. Never extend a local change to unrelated topics.
-Default to the latest version. Only when the source refers to a specific revision, set target_revision_id to the current or historical revision_id of the targeted card. Keep the card id as target_id. Never attach evidence of an older method to a replacement.
+Default to the latest version and omit target_revision_id. When pinned is true, use only the displayed revision. Copy its revision_id into target_revision_id and keep the card id as target_id. Never guess another revision or attach older evidence to a replacement.
 For confirm, optionally include confirmed_fields with the nonempty field names specifically attested by the source (e.g. ["apply_steps"]). Omission checks task, problem, steps and conditions.
 Each item must contain action, target_id, card and reason. action must be add, update, confirm or refute. Give the grounds in one sentence in reason. reason explains the merge decision. why explains the method's rationale or trade-offs.
 For add or confirm, card must be null. For update or refute, card must be complete.

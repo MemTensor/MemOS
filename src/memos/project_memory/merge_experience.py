@@ -6,7 +6,6 @@ import contextvars
 
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
-from dataclasses import asdict
 from typing import TYPE_CHECKING
 
 from memos.log import get_logger
@@ -143,7 +142,7 @@ class _ExperienceSnapshot:
 
 _SAME_PRACTICE = """`candidates` 里 id 为 `{cid}` 的经验卡，和 `new` 是否存在潜在的经验更新关系？
 
-先结合双方 topics 的标题、摘要、对话摘要与原文判断对象和业务领域。领域不同（例如合同文书与开发文档）答 no。没有正式 Topic 时根据 episode_summary、source_excerpt 和候选 topics 判断。
+先结合双方 topics 的标题、摘要、近期 timeline 更新、对话摘要与原文判断对象和业务领域。领域不同（例如合同文书与开发文档）答 no。没有正式 Topic 时根据 episode_summary、source_excerpt 和候选 topics 判断。
 再比较 task 和 problem。问题明确不同答 no。任务相近且问题相同，即使适用条件不同也答 yes。
 其余情况满足以下任一条件答 yes：
 1. 描述相同的做法或解决方案。
@@ -296,18 +295,22 @@ def _repair_actions(
                     raise ModelError("ordinary add cannot accompany a match")
                 if target in accepted:
                     raise ModelError("only one action per target is allowed")
-                if reply.get("confirmed_fields") or reply.get("target_revision_id") is not None:
-                    revision = reply.get("target_revision_id")
-                    if reply["action"] == EXP_ADD or (
-                        revision is not None and not isinstance(revision, str)
-                    ):
-                        raise ModelError("invalid experience revision")
-                    candidate = experience_history.select(
-                        next(c for c in pending if c.id == target), revision
-                    )
-                    if not candidate:
-                        raise ModelError("unknown experience revision")
-                    if any(not getattr(candidate, f) for f in reply.get("confirmed_fields", [])):
+                revision = reply.get("target_revision_id")
+                visible = (context or {}).get(target, {})
+                if revision is not None and (
+                    reply["action"] == EXP_ADD
+                    or not isinstance(revision, str)
+                    or revision != visible.get("revision_id")
+                ):
+                    raise ModelError("exp.merge must use the displayed revision only")
+                if visible.get("pinned") and reply["action"] != EXP_ADD:
+                    reply = {**reply, "target_revision_id": visible["revision_id"]}
+                elif revision is not None:
+                    # Echoing a displayed ID does not turn a latest edit into a pinned one.
+                    reply = {**reply, "target_revision_id": None}
+                if reply.get("confirmed_fields"):
+                    candidate = next(c for c in pending if c.id == target)
+                    if any(not getattr(candidate, f) for f in reply["confirmed_fields"]):
                         raise ModelError("exp.merge cannot confirm absent content")
                 if reply["action"] in MODIFICATIONS:
                     candidate = next(c for c in pending if c.id == target)
@@ -366,7 +369,11 @@ def _merge_batch(
 
     return memo(
         "exp.merge",
-        [asdict(card), [asdict(c) for c in batch], lang, quote, context],
+        [
+            experience.merge_payload(card, batch, quote=quote, context=context),
+            lang,
+            [candidate.topic_ids for candidate in batch],
+        ],
         invoke,
     )
 
@@ -448,10 +455,7 @@ def _prepare_experience(
     reference = draft["source_refs"][0]
     source_quote = draft.get("quote") or ""
     redacted = experience.redact(source_quote)
-    context = {
-        c.id: {"topics": topic_cards(topics, c.topic_ids), **experience_history.candidates(c)}
-        for c in candidates
-    }
+    context = {}
     width = _number("EXPERIENCE_CONTEXT_CHARS", 400)
     context[card.id] = {
         "topics": topic_cards(topics, topic_ids),
@@ -484,8 +488,25 @@ def _prepare_experience(
                 candidate.id,
             )
             replies.append(reply)
-        else:
-            pending.append(candidate)
+            continue
+        view, pinned = experience_history.addressed(
+            candidate, redacted, (edit or {}).get("target_revision_id")
+        )
+        if view is None:
+            replies.append({"action": _DROPPED})
+            logger.info(
+                "Unresolved experience revision skipped draft=%s target=%s",
+                draft["draft_id"],
+                candidate.id,
+            )
+            continue
+        context[candidate.id] = {
+            "topics": topic_cards(topics, candidate.topic_ids),
+            "revision_id": pinned or experience.revision_id(candidate),
+        }
+        if pinned:
+            context[candidate.id]["pinned"] = True
+        pending.append(view)
     if experience_prefilter_enabled():
         pending = _relevant_cards(hub, card, pending, context)
     retries = dict.fromkeys(draft.get("experience_actions", {}), draft["draft_id"])

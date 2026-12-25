@@ -58,6 +58,8 @@ def prepare(store, space, did, *replies, topics="A", sibling=None):
         ep = assign["episodes"][0]
         ep.update(space_id=space, conversation_id=did)
         ep["drafts"][0]["draft_id"] = did
+        if revision := replies[0].get("target_revision_id"):
+            ep["drafts"][0]["quote"] = f"仅处理指定经验版本 {revision}"
         if sibling:
             ep["drafts"].append({**ep["drafts"][0], "draft_id": "zzz"})
             plan["entry_routes"]["zzz"] = list(topics)

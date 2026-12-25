@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import re
+
 from dataclasses import replace
 
 from . import experience
 from .add_entry_fields import experience_version
-from .topic_context import _number
 from .types import CARD_FIELDS, EXP_CONFIRM, ExperienceCard
 
 
@@ -26,41 +27,68 @@ def _confirmed_head(records: dict[str, dict], key: str) -> str:
     return key
 
 
-def candidates(card: ExperienceCard) -> dict:
-    """Avoid sending citations, sources, or an unbounded chain of confirmations to the LLM."""
-    limit = _number("EXPERIENCE_HISTORY_LIMIT", 5, 0)
-    width = _number("EXPERIENCE_HISTORY_CHARS", 200)
-    recent = []
-    seen = set()
-    records = dict(_revisions(card))
-    superseded = {
-        row.get("parent_revision_id")
-        for row in records.values()
-        if (row.get("source") or {}).get("action") == EXP_CONFIRM
-    }
-    for key, row in reversed(records.items()):
-        if len(recent) >= limit:
-            break
-        if key in superseded:
-            continue
-        fields = row.get("card") or {}
-        signature = (row.get("version"), row.get("parent_revision_id"))
-        if not fields or signature in seen:
-            continue
-        seen.add(signature)
-        recent.append(
-            {
-                "revision_id": key,
-                "time": row.get("time"),
-                "version": row.get("version"),
-                **{
-                    k: v[:width]
-                    for k, v in fields.items()
-                    if k in CARD_FIELDS and isinstance(v, str) and v
-                },
-            }
+# Product versions mentioned as background are not references to a saved card.
+_CARD = r"(?=$|[\s。！？；，,.:：‘“「]|的?(?:经验|方法|卡片|记录|步骤|修订|「|“))"
+_PREVIOUS = re.compile(
+    r"(?:上一版|前一版)"
+    + _CARD
+    + r"|\bprevious (?:version|revision)\b(?! of (?!the (?:method|card)))",
+    re.I,
+)
+_ARCHIVED = re.compile(
+    r"历史版本|旧版本?"
+    + _CARD
+    + r"|\b(?:old|earlier|historical) (?:version|revision|method)\b(?! of )",
+    re.I,
+)
+
+
+def addressed(
+    card: ExperienceCard, source: str, pinned: str | None
+) -> tuple[ExperienceCard | None, str | None]:
+    """Resolve the source locally. Only one version may enter the model's candidate list."""
+    if pinned:
+        return select(card, pinned), pinned
+    if card.id in source:
+        keys = set(
+            re.findall(
+                rf"(?<![\w-]){re.escape(card.id)}(?:@|#history-)\d+(?![a-zA-Z0-9_-])",
+                source,
+                flags=re.ASCII,
+            )
         )
-    return {"revision_id": experience.revision_id(card), "history": recent}
+        if len(keys) > 1:
+            return None, None
+        if keys:
+            key = keys.pop()
+            return select(card, key), key
+    if _PREVIOUS.search(source):
+        # A confirmation is a new snapshot, but it does not change the method.
+        previous = next(
+            (
+                k
+                for k, r in reversed(list(_revisions(card)))
+                if not r.get("parent_revision_id") and r.get("version") != card.version
+            ),
+            None,
+        )
+        return (select(card, previous), previous) if previous else (None, None)
+    if not _ARCHIVED.search(source):
+        return card, None
+
+    # A date or an exact reference to a former method must identify a single
+    # revision. Do not let a general mention of an older version retarget a write.
+    records = dict(_revisions(card))
+    matches = set()
+    for key, record in records.items():
+        date = str(record.get("time") or "")[:10]
+        steps = (record.get("card") or {}).get("apply_steps")
+        if (len(date) == 10 and date in source) or (steps and steps in source):
+            matches.add(_confirmed_head(records, key))
+    if len(matches) != 1:
+        return None, None
+    key = matches.pop()
+    return select(card, key), key
 
 
 def select(card: ExperienceCard, key: str | None) -> ExperienceCard | None:
