@@ -28,6 +28,7 @@ from .decision_history import (
     visible_history,
 )
 from .decision_join import apply_joins, confirmed, joined_replays, objection_replays, validate_joins
+from .decision_plan import bind_references
 from .decision_prompts import RESOLUTION_RETRY, SPLIT_RETRY, status_prompt
 from .decision_rebase import recover_edits, retry_sources
 from .decision_recall import prepare_vectors, retrieve, retrieve_candidates, status_guard
@@ -80,16 +81,22 @@ def judge_batch(
     retained: dict | None = None,
     isolate_actions: bool = False,
 ) -> dict[str, dict]:
+    reserved = set(known_rows(old, new)) | set(retained or {})
     if not entry_checkpoint.active():
-        return _judge(
+        split = {} if retained is not None else None
+        judged = _judge(
             hub,
             old,
             new,
             history_matches=history_matches,
-            retained=retained,
+            retained=split,
             dependencies=dependencies,
             isolate_actions=isolate_actions,
         )
+        if split and retained is not None:
+            split, judged = bind_references(split, judged, reserved)
+            retained.update(split)
+        return judged
     # Carry the surviving statements (including objections) forward in time.
     # Nothing becomes durable as an entry until every segment has validated.
     live = {r["id"]: r for r in old}
@@ -132,12 +139,12 @@ def judge_batch(
         )
         if dependencies is not None:
             dependencies.update(value.get("links", {}))
-        if parts.keys() & value["parts"].keys():
-            raise ModelError("dec.status duplicate split reference across batches")
-        parts.update(value["parts"])
+        split, judged = bind_references(value["parts"], value["updates"], reserved)
+        reserved.update(split)
+        parts.update(split)
         live.update({r["id"]: r for r in segment})
-        updates.update(value["updates"])
-        for key, c in value["updates"].items():
+        updates.update(judged)
+        for key, c in judged.items():
             if "join" in c or "reject" in c or c["status"] == ARCHIVED:
                 live.pop(key, None)
             else:
@@ -1053,6 +1060,8 @@ def plan_status(
     else:
         with entry_checkpoint.decision_versions(labels, snapshot):
             changes = judge_batch(hub, old, unbound, retained=retained, isolate_actions=True)
+    if retained:
+        retained, changes = bind_references(retained, changes, set(by_label))
     for retry in pinned:
         target = retry["required_target"]
         if not target:
@@ -1060,9 +1069,12 @@ def plan_status(
             continue
         selected = [r for r in old if r["id"] == target or r["parent_decision_id"] == target]
         with entry_checkpoint.decision_versions(labels, snapshot):
-            changes.update(
-                judge_batch(hub, selected, [retry], retained=retained, isolate_actions=True)
-            )
+            split = {} if retained is not None else None
+            judged = judge_batch(hub, selected, [retry], retained=split, isolate_actions=True)
+            if split and retained is not None:
+                split, judged = bind_references(split, judged, by_label.keys() | retained.keys())
+                retained.update(split)
+            changes.update(judged)
     # A rejection completes the draft without creating a row, status or source.
     for label, change in list(changes.items()):
         if "reject" in change:
