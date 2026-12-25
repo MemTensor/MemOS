@@ -175,21 +175,21 @@ test('the automatic history settings heading switches between Chinese and Englis
     assert.match(node('#agent-list').text, /ChatGPT.*0\.177\.4/s);
     assert.doesNotMatch(node('#agent-list').text, /Codex CLI|codex-cli 0\./);
     assert.match(node('#agent-list').text, /Settings.*Hooks/);
-    assert.doesNotMatch(node('#agent-list').text, /接入已生效/);
+    assert.doesNotMatch(node('#agent-list').text, /已接入/);
     status = 'active';
     const recheck = all(node('#agent-list')).find(item => item.textContent === '重新检查授权');
     assert.ok(recheck);
     await recheck.listeners.click!({ currentTarget: recheck });
-    assert.match(node('#agent-list').text, /接入已生效/);
-    assert.match(node('#agent-notice').text, /接入已生效/);
+    assert.match(node('#agent-list').text, /已接入/);
+    assert.match(node('#agent-notice').text, /已接入/);
     status = 'pending';
     await context.app.changeAdapter({ id: 'codex-cli', name: 'Codex', installed: true }, 'repair', new Element());
     assert.match(node('#agent-notice').text, /待授权/);
-    assert.doesNotMatch(node('#agent-notice').text, /接入已生效/);
+    assert.doesNotMatch(node('#agent-notice').text, /已接入/);
     unavailable = true;
     await context.app.renderAgents();
-    assert.match(node('#agent-list').text, /授权待核验/);
-    assert.doesNotMatch(node('#agent-list').text, /接入已生效/);
+    assert.match(node('#agent-list').text, /待授权/);
+    assert.doesNotMatch(node('#agent-list').text, /已接入/);
     assert.ok(requests.filter(path => path.endsWith('/authorization')).length >= 3);
   });
 }

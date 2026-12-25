@@ -1180,11 +1180,11 @@ function renderSessionDetail(detail) {
 }
 
 function codexHookStatus(authorization) {
-  if (authorization?.status === 'active') return { label: t("接入已生效"), tone: 'installed', message: t("MemOS Hook 已启用并受信任。") };
+  if (authorization?.status === 'active') return { label: t("已接入"), tone: 'installed', message: t("MemOS Hook 已启用并受信任。") };
   const guidance = t("请在 ChatGPT 的 Settings → Hooks 或输入框的 Review hooks 中审核并信任 MemOS。使用 codex 命令行时，输入 /hooks。完成后点击“重新检查授权”。");
   return authorization?.status === 'pending'
     ? { label: t("待授权"), tone: 'pending', message: t("配置已写入，MemOS Hook 尚未全部信任或启用。{0}", guidance) }
-    : { label: t("授权待核验"), tone: 'unverified', message: t("配置已写入，但无法确认 Hook 授权状态。{0}", guidance) };
+    : { label: t("待授权"), tone: 'pending', message: t("配置已写入，但无法确认 Hook 授权状态。{0}", guidance) };
 }
 function agentActionMessage(agent, operation) {
   if (agent.id === 'grok-build' && operation !== 'uninstall') {
@@ -1255,8 +1255,7 @@ async function renderAgents({ backgroundAuthorization = false } = {}) {
     const authorization = agent.id === 'codex-cli' && agent.installed;
     const incompatible = agent.support === 'incompatible';
     const card = el('section', '', 'card'), heading = el('div', '', 'agent-title');
-    const status = incompatible ? badge('blocked', agent.installed ? t("已安装") : t("不兼容"))
-      : authorization ? badge('unverified', t("正在检查授权…"))
+    const status = authorization ? badge('unverified', t("正在检查授权…"))
       : badge(agent.installed ? 'installed' : 'unverified', agent.installed ? t("已接入") : t("未接入"));
     const name = el('h2', agentDisplayName(agent.id, agent.name));
     heading.append(name, status); card.append(heading);

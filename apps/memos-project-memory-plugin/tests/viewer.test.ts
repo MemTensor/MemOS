@@ -713,7 +713,7 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
       assert.equal(h.requests.at(-1)!.path, '/api/adapters/codex-cli/authorization');
       assert.equal(list.children.length, 2);
       assert.match(list.text, /正在检查授权/);
-      assert.doesNotMatch(list.text, /接入已生效|待授权/);
+      assert.doesNotMatch(list.text, /已接入|待授权/);
       return { done, auth: h.requests.at(-1)! };
     };
     const first = await render(true);
@@ -726,14 +726,14 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
     first.auth.finish({status: 'active'});
     await new Promise(resolve => setImmediate(resolve));
     assert.match(list.text, /待授权/);
-    assert.doesNotMatch(list.text, /接入已生效/);
+    assert.doesNotMatch(list.text, /已接入/);
     assert.equal(list.querySelector('input'), input);
     assert.equal(input.value, 'custom-directory');
     const away = await render();
     h.app.setPage('sessions');
     away.auth.finish({status: 'active'});
     await away.done;
-    assert.doesNotMatch(list.text, /接入已生效/);
+    assert.doesNotMatch(list.text, /已接入/);
   });
 
   test('Agent installation shows pending and failure at its own card, then changes state after a successful retry', async () => {
