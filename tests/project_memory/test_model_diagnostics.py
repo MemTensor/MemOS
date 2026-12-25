@@ -213,3 +213,13 @@ def test_metadata_and_segment_fallback_include_the_failed_operation(caplog):
     assert "category=request" in lines[0] and "action=retry" in lines[0]
     assert "category=validation" in lines[1] and "action=fallback" in lines[1]
     assert "private-" not in caplog.text
+
+
+def test_experience_relevance_failure_logs_only_the_bypass(caplog):
+    from memos.project_memory.merge_common import rejected_keys
+
+    unavailable = Mock(side_effect=ModelError("private-response"))
+    with caplog.at_level("INFO"):
+        assert rejected_keys(unavailable, "exp.relevant", {}, {"private-id": {}}) == set()
+    assert "scope=exp.relevant" in caplog.text and "action=fallback" in caplog.text
+    assert "count=1" in caplog.text and "private-" not in caplog.text
