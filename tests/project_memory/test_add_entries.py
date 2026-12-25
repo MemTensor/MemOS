@@ -294,23 +294,16 @@ def test_entry_commits_on_one_topic_do_not_conflict(add_store, project_db, space
     assert {row["conversation_id"] for row in topic["sources"]} >= {"a", "b"}  # merged
 
 
-def test_a_changed_entry_row_is_merged_again(add_store, project_db, space, monkeypatch):
+def test_a_confirmation_accepts_concurrent_evidence_without_replay(
+    add_store, project_db, space, monkeypatch
+):
     statement = "Pool size is 8 connections."
     ctx, ids, before = _two_attached(add_store, project_db, _lane_hub(), statement, statement)
     (decision,) = before["decisions"]
     runs = _race(monkeypatch, project_db, ctx)
-    late = runs[0][0]  # read first, wrote last: the decision row it reaffirmed had moved on
-    # Only the changed entry returns to the S4 merge.
-    episode = add_store.load_episode(late)
-    assert (episode["stage"], episode["outcome"], episode["attempt"]) == (4, "pending", 0)
-    retry = episode["organize_result"]["retry"]
-    assert retry["round"] == 1
-    assert [(row["kind"], row["reason"]) for row in retry["drafts"]] == [
-        ("decision", "version_conflict")
-    ]
-    # The repair round fixes that draft and S4 merges it again.
-    drain(project_db, [SegmentStep(project_db, ctx), ExtractStep(project_db, ctx),
-                       TopicStep(project_db, ctx), EntryStep(project_db, ctx)])  # fmt: skip
+    assert len(runs) == 2
+    for eid in ids:
+        assert "retry" not in add_store.load_episode(eid)["organize_result"]
     for eid in ids:
         episode = add_store.load_episode(eid)
         assert (episode["stage"], episode["outcome"], episode["attempt"]) == (5, "committed", 0)
@@ -440,7 +433,7 @@ def test_experience_recall_filters_each_pool_before_top_12(add_store, space):
             assert len(rows) == 12 and all(row["id"].startswith(prefix) for row in rows)
 
 
-def test_staged_decision_recalls_other_topics_and_retries_only_the_conflict(
+def test_staged_decision_recalls_other_topics_and_appends_evidence_without_retry(
     add_store, project_db, space, monkeypatch
 ):
     hub = _lane_hub()
@@ -457,9 +450,9 @@ def test_staged_decision_recalls_other_topics_and_retries_only_the_conflict(
     assert all(add_store.load_episode(eid)["topic_plan"]["staging_episode"] for eid in ids)
     runs = _race(monkeypatch, project_db, ctx)
     late = add_store.load_episode(runs[0][0])
-    assert late["stage"] == 4
-    assert late["organize_result"]["retry"]["drafts"][0]["kind"] == "decision"
-    drain(project_db, _all_steps(project_db, add_store, hub))
+    assert late["stage"] == 5
+    assert "retry" not in late["organize_result"]
+    assert drain(project_db, _all_steps(project_db, add_store, hub)) == 0
     assert all(add_store.load_episode(eid)["outcome"] == "staged" for eid in ids)
     assert len([c for c in hub.write.call_args_list if c.args[0] == "draft.repair"]) == 0
     (topic,) = add_store.read_topics(space)
