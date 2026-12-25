@@ -140,3 +140,75 @@ def test_stale_overwrite_targets_new_topic_branch_only(setup, racer):
     assert rows[seed]["status"] == 0 and rows[seed]["topic_ids"] == ["contracts", "legal"]
     assert rows[root_of(earlier)]["parent_decision_id"] == root_of(later)
     assert rows[root_of(later)]["status"] == 0 and rows[root_of(later)]["topic_ids"] == ["dev"]
+
+
+def test_unfiled_draft_must_not_retire_an_unchanged_topic(setup, monkeypatch):
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_SELECT", "false")
+    store, _, _, _, space, _ = setup
+    seed = shared_seed(store, space)
+    text = "Switch API development to Markdown. Contract negotiation stays on Word."
+    plan = db.stage(store, space, "change", 2, text)
+    hub = Mock()
+    retired, changed = modify([{"id": "d0"}], "d1")
+    broad = dict(changed, target_topic_ids=["dev", "contracts"])
+    precise = dict(
+        changed,
+        target_topic_ids=["dev"],
+        updated_content="Use Markdown for API development.",
+        inherit_from=[],
+    )
+    hub.write.side_effect = [
+        {"actions": [retired, broad], "partial_replacements": []},
+        {"actions": [retired, precise], "partial_replacements": []},
+    ]
+    changes = prepare_merge(hub, plan, store=store)
+    assert hub.write.call_count == 2
+    _, prompt, repair = hub.write.call_args.args
+    assert "topic_change_quote" in prompt and "topic_change_quote" in repair["validation_error"]
+    assert not db.commit(store, changes).get("entries_failed")
+    with store.transaction() as cur:
+        cur.execute("SELECT id,topic_ids,status,content FROM project_entries")
+        live = {r["id"]: r for r in cur.fetchall() if r["status"] == 0}
+    assert live[seed]["topic_ids"] == ["contracts", "legal"]
+    assert live[seed]["content"] == "Write documentation"
+    only_dev = live[root_of(changes)]
+    assert only_dev["topic_ids"] == ["dev"]
+    assert only_dev["content"] == precise["updated_content"]
+
+
+def _shared_judgment(source, evidence, *, attached=False):
+    old = db.event("d0", 1)
+    old["topics"] = [{"id": "a", "title": "Alpha"}, {"id": "b", "title": "Beta"}]
+    new = dict(db.event("d1", 2), source_message=source, quote=source)
+    if attached:
+        new["topics"] = old["topics"]
+    retired, changed = overwrite([old], new["id"])
+    changed["target_topic_ids"] = ["a", "b"]
+    if evidence is not None:
+        changed["topic_change_quote"] = evidence
+    hub = Mock()
+    hub.write.return_value = {"actions": [retired, changed]}
+    return db.judge_batch(hub, [old], [new], isolate_actions=True)
+
+
+@pytest.mark.parametrize(
+    "evidence",
+    [None, [], " ", "Switch Alpha and Beta.", "Change Alpha.", "Change Alpha. Beta stays."],
+)
+def test_unfiled_shared_change_requires_a_single_grounded_instruction(evidence):
+    result = _shared_judgment("Change Alpha. Beta stays.", evidence)
+    assert result.keys() == {"d1"} and result["d1"]["reject"]
+
+
+@pytest.mark.parametrize(
+    "source", ["Change Alpha and Beta.", "Change all workstreams.", "甲乙两组全部更新。"]
+)
+def test_one_explicit_change_for_all_topics_is_valid(source):
+    result = _shared_judgment(source, source)
+    assert result["d1"]["target_topic_ids"] == ["a", "b"]
+    assert result["d0"]["target_id"] == "d1"
+
+
+def test_matching_formal_assignments_do_not_require_an_extra_quote():
+    result = _shared_judgment("Change the rule.", None, attached=True)
+    assert result["d1"]["target_topic_ids"] == ["a", "b"]

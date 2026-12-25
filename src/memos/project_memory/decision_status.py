@@ -368,6 +368,7 @@ def _actions_by_id(result: dict, known: dict, pending: set) -> dict[str, dict]:
         "write_type",
         "target_mode",
         "target_topic_ids",
+        "topic_change_quote",
         "confirmed_content",
         "updated_content",
         "inherit_from",
@@ -394,7 +395,9 @@ def _actions_by_id(result: dict, known: dict, pending: set) -> dict[str, dict]:
             )
         if item.get("target_id") is not None and not isinstance(item["target_id"], str):
             raise ModelError("dec.status invalid target_id")
-        if "target_topic_ids" in item and (key not in pending or action != "active"):
+        if {"target_topic_ids", "topic_change_quote"} & item.keys() and (
+            key not in pending or action != "active"
+        ):
             raise ModelError("dec.status invalid Topic scope")
         if "confirmed_content" in item and action != "join":
             raise ModelError("dec.status confirmed_content is only valid on join")
