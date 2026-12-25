@@ -19,7 +19,12 @@ def validate_updates(changes: dict, known: dict, pending: set, splits: dict, mat
     parents = {}
     for source, change in changes.items():
         if change["status"] == EntryStatus.ARCHIVED and (
-            source in pending or known[source]["status"] == EntryStatus.ACTIVE
+            source in pending
+            or known[source]["status"] == EntryStatus.ACTIVE
+            or (
+                known[source]["status"] == EntryStatus.ARCHIVED
+                and changes.get(change["target_id"], {}).get("historical_ref")
+            )
         ):
             parents.setdefault(change["target_id"], {})[source] = known[source]
     for key, item in changes.items():

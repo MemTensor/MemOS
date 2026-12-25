@@ -51,7 +51,12 @@ def retry_sources(cur: Any, space: str, rows: dict) -> dict[str, str]:
         edit = row.get("decision_edit")
         if not edit or edit.get("key") != key or edit.get("draft") != row["content"]:
             continue
-        operation = {**row, "target_mode": edit["action"].get("target_mode", "latest")}
+        operation = {
+            **row,
+            "target_mode": edit["action"].get("target_mode", "latest"),
+            "historical_ref": edit["action"].get("historical_ref", False),
+            "topic_ids": edit["action"].get("target_topic_ids") or row.get("topic_ids", []),
+        }
         sources[key] = resolve_target(cur, space, edit["source"], operation)
     return sources
 

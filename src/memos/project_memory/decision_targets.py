@@ -39,6 +39,8 @@ def follow_target(chain: dict, source: str, operation: dict) -> str:
     while source in chain and source not in seen:
         seen.add(source)
         previous = chain[source]
+        if operation.get("historical_ref") and not previous.get("correction_id"):
+            break
         branches = previous.get("topic_successors") or {}
         branch = next((branches[t] for t in operation.get("topic_ids", ()) if t in branches), None)
         successor = chain.get(branch or previous["successor"])
@@ -67,6 +69,7 @@ def modify_failure(cur: Any, space: str, batch: dict, key: str, current: dict) -
     ]
     operation = {
         "target_mode": change.get("target_mode", "latest"),
+        "historical_ref": change.get("historical_ref", False),
         "topic_ids": change.get("target_topic_ids") or row.get("topic_ids", []),
         "chat_time": row["chat_time"],
         "conversation_id": row.get("conversation_id"),
@@ -118,7 +121,10 @@ def historical_edits(batch: dict, prior: list[dict], incoming: list[str]) -> dic
     archived = {r["id"]: r for r in prior if r["status"] == 1 and r["parent_decision_id"]}
     targets = {}
     for key in incoming:
-        if batch["updates"].get(key, {}).get("write_type") != "modify":
+        action = batch["updates"].get(key, {})
+        if action.get("write_type") != "modify" and not (
+            action.get("write_type") == "overwrite" and action.get("target_mode") == "fixed"
+        ):
             continue
         sources = batch["rows"][key]["extra"].get("supersedes", ())
         if len(sources) == 1 and sources[0] in archived:
@@ -126,11 +132,15 @@ def historical_edits(batch: dict, prior: list[dict], incoming: list[str]) -> dic
     return targets
 
 
-def advance_history(cur: Any, space: str, source: str, target: str, version: int) -> None:
+def advance_history(
+    cur: Any, space: str, source: str, target: str, version: int, kind: str
+) -> None:
     from .add_merge import StaleSnapshot
     from .add_store import json_value
 
-    metadata = {"successor_kind": "modify", "successor_id": target, "item_version": version + 1}
+    metadata = {"successor_kind": kind, "successor_id": target}
+    if kind == "modify":
+        metadata.update(correction_id=target, item_version=version + 1)
     cur.execute(
         sql.ADVANCE_DECISION_HISTORY,
         (json_value(metadata), space, source),

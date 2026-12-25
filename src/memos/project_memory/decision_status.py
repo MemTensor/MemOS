@@ -20,7 +20,7 @@ from .add_store import json_value
 from .config import decision_partial_enabled, decision_selection_enabled, decision_status_top_k
 from .decision_actions import discard, independent_actions, normalize_writes
 from .decision_evidence import decision_subject, decision_text, supporting_quotes
-from .decision_history import history_aliases, known_rows, recent_history
+from .decision_history import history_aliases, known_rows, recent_history, require_specific_history
 from .decision_join import apply_joins, confirmed, joined_replays, objection_replays, validate_joins
 from .decision_prompts import RESOLUTION_RETRY, SPLIT_RETRY, status_prompt
 from .decision_rebase import recover_edits, retry_sources
@@ -441,6 +441,12 @@ def _validate_writes(changes: dict, known: dict, pending: set) -> None:
             and v.get("target_id") == key
             and known[k].get("status") != CONFLICT
         ]
+        for parent in parents:
+            if known[parent].get("status") == ARCHIVED:
+                if len(parents) != 1 or item.get("target_mode") != "fixed":
+                    raise ModelError("dec.status historical amendments require one fixed version")
+                require_specific_history(known[parent], known[key], known)
+                item["historical_ref"] = True
         validate_scope(item, key, parents, known)
         if kind == "create":
             if parents or item["status"] != ACTIVE:
@@ -507,6 +513,7 @@ def _validated_status(result, old, new, known, pending, pairs, retained, matches
                 k: item[k] for k in ("target_mode", "confirmed_content") if k in item
             }
             if known.get(target, {}).get("status") == ARCHIVED:
+                require_specific_history(known[target], known[key], known)
                 confirmations[key]["target_mode"] = "fixed"
             joins[key] = target
             continue
@@ -1049,6 +1056,7 @@ def plan_status(
         by_label[i]: {
             **({"write_type": c["write_type"]} if "write_type" in c else {}),
             **({"target_mode": c["target_mode"]} if "target_mode" in c else {}),
+            **({"historical_ref": True} if c.get("historical_ref") else {}),
             **({"target_topic_ids": c["target_topic_ids"]} if "target_topic_ids" in c else {}),
             "status": c["status"],
             "reason": c["reason"],
@@ -1270,7 +1278,14 @@ def apply_status(
         if history.get(c.get("target_id"), {}).get("id") == key:
             from .decision_targets import advance_history
 
-            advance_history(cur, space, key, c["target_id"], batch["snapshot"][key][2])
+            advance_history(
+                cur,
+                space,
+                key,
+                c["target_id"],
+                batch["snapshot"][key][2],
+                changes[c["target_id"]].get("write_type", "modify"),
+            )
             continue
         # Preserve archived history when replacing the parent. Each open conflict
         # has an explicit judgment, applied by its own update below.
