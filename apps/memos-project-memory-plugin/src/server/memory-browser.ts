@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { accountSpaceList } from '../cloud/personal.ts';
 import { invalidResponse, verifyPage } from './memory-access.ts';
 import { profiles } from '../adapters/registry.ts';
@@ -13,10 +14,10 @@ export async function memorySpaces(service: PluginService) {
 }
 
 function currentBindings(service: PluginService) {
-    return service.store.rows(`SELECT DISTINCT b.spaceId, a.agentType, p.id AS projectId, p.name, p.root
+    return service.store.rows(`SELECT DISTINCT b.spaceId, b.boundAt, a.agentType, p.id AS projectId, p.name, p.root
         FROM bindings b JOIN project_agents a ON a.id=b.objectId JOIN projects p ON p.id=a.projectId
         WHERE b.connectionId=? AND b.spaceId IS NOT NULL AND NOT space_suspended(b.spaceId)
-        AND (a.agentType<>'codex-cli' OR p.id LIKE 'codex-project:%') ORDER BY p.root, p.id, a.agentType`, service.store.connectionId());
+        AND (a.agentType<>'codex-cli' OR p.id LIKE 'codex-project:%') ORDER BY p.root, p.id, a.agentType, b.spaceId`, service.store.connectionId());
 }
 
 export function memoryFilters(service: PluginService) {
@@ -52,13 +53,13 @@ function dateSelector(params: URLSearchParams) {
 }
 
 export async function readPage(service: PluginService, selector: Record<string, unknown>, page: number, size: number,
-    spaceId = typeof selector.space_id === 'string' ? selector.space_id : undefined): Promise<Record<string, unknown> & { total: number }> {
+    spaceId = typeof selector.space_id === 'string' ? selector.space_id : undefined, signal?: AbortSignal): Promise<Record<string, unknown> & { total: number }> {
     const revision = service.spaceAccess.revision, config = service.config.revision;
     if (service.spaceAccess.inFlight && !await service.spaceAccess.settle())
         throw new Error('Cloud connection configuration changed; refresh the memory list');
     if (spaceId && service.spaceAccess.blocked(spaceId))
         throw new Error('Space access has been revoked');
-    const data = await service.cloud.call('get/memory', { ...selector, page, size });
+    const data = await service.cloud.call('get/memory', { ...selector, page, size }, {}, { signal });
     if (service.spaceAccess.inFlight) await service.spaceAccess.settle();
     if (config !== service.config.revision) throw new Error('Cloud connection configuration changed; refresh the memory list');
     const rows = data.entry_detail_list ?? data.topic_detail_list;
@@ -70,65 +71,114 @@ export async function readPage(service: PluginService, selector: Record<string, 
     return { ...data, total, current: data.current ?? page, size: data.size ?? size, pages: data.pages ?? Math.ceil(total / size) };
 }
 
-async function accountTopics(service: PluginService, page: number, size: number, params: URLSearchParams) {
-    const dates = dateSelector(params);
+function bindingFilter(params: URLSearchParams) {
     const agent = params.get('agent'), project = params.get('project');
+    if (agent || project) return (row: { agentType?: unknown; projectId?: unknown }) =>
+        (!agent || row.agentType === agent) && (!project || row.projectId === project);
+}
+
+// Use the last synchronized inventory. A page read never starts another Space refresh.
+export async function topicScope(service: PluginService, params: URLSearchParams) {
+    const revision = service.config.revision;
+    if (service.spaceAccess.inFlight) await service.spaceAccess.settle();
+    const list = service.spaceAccess.currentSpaces();
+    if (revision !== service.config.revision || !list) return;
+
+    const matches = bindingFilter(params);
+    const bindings = currentBindings(service);
+    const roots = new Map<string, Set<string>>();
+    const matching = new Set<string>();
+    for (const binding of bindings) {
+        const id = String(binding.spaceId);
+        if (!roots.has(id)) roots.set(id, new Set());
+        roots.get(id)!.add(String(binding.root));
+        if (matches?.(binding)) matching.add(id);
+    }
+    const names = new Map<string, string>();
+    for (const item of list) {
+        const { space_id, space_name } = object(item);
+        if (typeof space_id !== 'string' || !space_id.trim()) throw new Error('Cloud Space list lacks a Space ID');
+        if (!matches || matching.has(space_id)) names.set(space_id, typeof space_name === 'string' ? space_name : '');
+    }
+    const spaces = [...names.keys()].sort().map(space_id => ({
+        space_id, space_name: names.get(space_id)!, project_roots: [...(roots.get(space_id) ?? [])],
+    }));
+    // Keep the binding boundary in the validator, never in the browser response.
+    const version = [process.pid, service.store.connectionId(), revision, service.spaceAccess.revision,
+        params.get('agent'), params.get('project'), spaces, bindings.filter(row => names.has(String(row.spaceId)))];
+    const etag = '"' + createHash('sha256').update(JSON.stringify(version)).digest('hex') + '"';
+    return { spaces, etag };
+}
+
+export async function scopedTopics(service: PluginService, params: URLSearchParams, etag: string, signal: AbortSignal) {
+    const { page, size } = pageRequest(params);
+    const spaceId = params.get('space_id')?.trim();
+    if (!spaceId) throw new Error('Select a Space');
+    const scope = await topicScope(service, params);
+    if (scope?.etag !== etag || !scope.spaces.some(space => space.space_id === spaceId)) return;
+
+    const current = async () => (await topicScope(service, params))?.etag === etag;
+    let data;
+    try {
+        data = await readPage(service, { space_id: spaceId, ...dateSelector(params) }, page, size, spaceId, signal);
+    } catch (error) {
+        signal.throwIfAborted();
+        const status = object(error).httpStatus;
+        if (status === 401 || status === 403 || !await current()) return;
+        throw error;
+    }
+    if (!await current()) return;
+    const result = verifiedTopics(data, spaceId);
+    if ((data.space_id !== undefined && data.space_id !== spaceId) || data.current !== page || data.size !== size ||
+        data.pages !== Math.ceil(data.total / size) || result.topic_detail_list.length !== Math.min(size, Math.max(0, data.total - (page - 1) * size)))
+        invalidResponse('MemOS get/memory returned an inconsistent Topic page');
+    return result;
+}
+
+async function accountTopics(service: PluginService, params: URLSearchParams, signal?: AbortSignal) {
+    const { page, size } = pageRequest(params);
+    const dates = dateSelector(params);
     const spaceId = params.get('space_id')?.trim();
     if (spaceId === '') throw new Error('Select a Space');
-    const matches = (binding: { agentType?: unknown; projectId?: unknown }) =>
-        (!agent || binding.agentType === agent) && (!project || binding.projectId === project);
     if (spaceId) {
-        if ((agent || project) && !currentBindings(service).some(row => row.spaceId === spaceId && matches(row)))
+        const matches = bindingFilter(params);
+        if (matches && !currentBindings(service).some(row => row.spaceId === spaceId && matches(row)))
             return { topic_detail_list: [], total: 0, current: page, size, pages: 0 };
-        const data = await readPage(service, { space_id: spaceId, ...dates }, page, size);
+        const data = await readPage(service, { space_id: spaceId, ...dates }, page, size, spaceId, signal);
         verifyPage(data.topic_detail_list, spaceId);
         return data;
     }
     const revision = service.config.revision;
-    if (service.spaceAccess.inFlight) await service.spaceAccess.settle();
-    // Pagination uses the last synchronized inventory. It never starts an independent list request.
-    const list = service.spaceAccess.currentSpaces();
+    const scope = await topicScope(service, params);
     if (revision !== service.config.revision) throw new Error('Cloud connection configuration changed; refresh the memory list');
-    if (!list) throw new Error('Refresh the account Space list to verify access');
+    if (!scope) throw new Error('Refresh the account Space list to verify access');
     const access = service.spaceAccess.revision;
-    const spaces = new Map<string, string>();
-    for (const item of list) {
-        const { space_id, space_name } = object(item);
-        if (typeof space_id !== 'string' || !space_id.trim()) throw new Error('Cloud Space list lacks a Space ID');
-        spaces.set(space_id, typeof space_name === 'string' ? space_name : '');
-    }
-
-    const roots = new Map<string, Set<string>>();
-    const matchingSpaces = new Set<string>();
-    for (const binding of currentBindings(service)) {
-        const id = String(binding.spaceId);
-        if (!roots.has(id)) roots.set(id, new Set());
-        roots.get(id)!.add(String(binding.root));
-        if (matches(binding)) matchingSpaces.add(id);
-    }
-    if (agent || project) {
-        for (const id of spaces.keys()) if (!matchingSpaces.has(id)) spaces.delete(id);
-    }
-
-    const data = await topicPage(service, [...spaces.keys()], page, size, dates);
-    if (revision !== service.config.revision || service.spaceAccess.invalidated(access, [...spaces.keys()]))
+    const spaces = new Map(scope.spaces.map(space => [space.space_id, space]));
+    const ids = [...spaces.keys()];
+    const data = await topicPage(service, ids, page, size, { dates, signal });
+    if (revision !== service.config.revision || service.spaceAccess.invalidated(access, ids))
         throw new Error('Space access changed; refresh the memory list');
-    return { ...data, topic_detail_list: data.topic_detail_list.map(topic => ({
-        ...topic, space_name: spaces.get(topic.space_id), project_roots: [...(roots.get(topic.space_id) ?? [])],
-    })) };
+    return { ...data, topic_detail_list: data.topic_detail_list.map(topic => ({ ...topic, ...spaces.get(topic.space_id) })) };
 }
 
+type TopicQuery = { dates?: ReturnType<typeof dateSelector>; signal?: AbortSignal };
+
 export async function spaceTopicPage(service: PluginService, spaceId: string, page: number, size: number,
-    check: () => void, selector: Record<string, unknown> = {}) {
-    const data = await readPage(service, { space_id: spaceId, ...selector }, page, size);
+    check: () => void, { dates, signal }: TopicQuery = {}) {
+    signal?.throwIfAborted();
+    const data = await readPage(service, { space_id: spaceId, ...dates }, page, size, spaceId, signal);
     check();
+    return verifiedTopics(data, spaceId);
+}
+
+function verifiedTopics(data: Record<string, unknown> & { total: number }, spaceId: string) {
     const topics = verifyPage(data.topic_detail_list, spaceId);
     return { total: data.total, current: data.current, size: data.size, pages: data.pages,
         topic_detail_list: topics.map(topic => ({ ...topic, space_id: spaceId })) };
 }
 
 export async function topicPage(service: PluginService, spaceIds: string[], page: number, size: number,
-    selector: Record<string, unknown> = {}, assertBindings?: () => void) {
+    query: TopicQuery = {}, assertBindings?: () => void) {
     const revision = service.config.revision;
     const rows = [];
     const offset = (page - 1) * size;
@@ -138,7 +188,7 @@ export async function topicPage(service: PluginService, spaceIds: string[], page
         const fetchPage = (number: number) => spaceTopicPage(service, spaceId, number, size, () => {
             assertBindings?.();
             if (revision !== service.config.revision) throw new Error('Cloud connection configuration changed; refresh the memory list');
-        }, selector);
+        }, query);
         const first = await fetchPage(1);
         const from = Math.max(0, offset - total), to = Math.min(first.total, offset + size - total);
         total += first.total;
@@ -154,12 +204,17 @@ export async function topicPage(service: PluginService, spaceIds: string[], page
     return { topic_detail_list: rows, total, current: page, size, pages: Math.ceil(total / size) };
 }
 
-export async function memoryPage(service: PluginService, params: URLSearchParams, view: 'topics' | 'entries') {
+function pageRequest(params: URLSearchParams) {
     const page = Number(params.get('page') ?? '1'), size = Number(params.get('size') ?? '10');
     if (!Number.isSafeInteger(page) || page < 1 || !Number.isSafeInteger(size) || size < 1 || size > 50)
         throw new Error('Page must be a positive integer and page size must be an integer from 1 to 50');
 
-    if (view === 'topics') return accountTopics(service, page, size, params);
+    return { page, size };
+}
+
+export async function memoryPage(service: PluginService, params: URLSearchParams, view: 'topics' | 'entries', signal?: AbortSignal) {
+    if (view === 'topics') return accountTopics(service, params, signal);
+    const { page, size } = pageRequest(params);
     const topicId = params.get('topic_id')?.trim(), type = params.get('type');
     if (!topicId) throw new Error('Select a Topic');
     if (type !== 'decision' && type !== 'experience' && type !== 'timeline') throw new Error('Select a valid record category');

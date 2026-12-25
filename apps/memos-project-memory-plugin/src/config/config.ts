@@ -7,6 +7,8 @@ import { booleanValue, cloudCliConfiguration, personalDefaults } from './cloud-c
 type HistoryLookback = { count: number; unit: 'days' | 'months' };
 export interface Config {
     userId: string;
+    // Project writes only. Changing this label must not change the connection or recall identity.
+    uploadUserId: string;
     installationId: string;
     baseUrl: string;
     personalDefaults?: Record<string, unknown>;
@@ -25,6 +27,9 @@ export const defaultUploadMaxTokens = 17500;
 // Up to 92 days can fit into three calendar months. Binding time determines the exact cap.
 const historyLimits = { days: 92, months: 3, turns: 50_000 } as const;
 
+function validUploadUserId(value: unknown): value is string {
+    return typeof value === 'string' && /^[A-Za-z0-9_-]{1,20}$/.test(value);
+}
 function validLookback(range: HistoryLookback | null | undefined): boolean {
     return !!range && (range.unit === 'days' || range.unit === 'months')
         && Number.isSafeInteger(range.count) && range.count >= 1 && range.count <= historyLimits[range.unit];
@@ -119,6 +124,7 @@ export class Configuration {
             this.value.identityMigration = { previous: connectionIdentity(this.value), next: connectionIdentity({ ...this.value, userId: 'memos-cli' }) };
         }
         this.value.userId = 'memos-cli';
+        if (!validUploadUserId(this.value.uploadUserId)) this.value.uploadUserId = 'memos-cli';
         this.previousConnectionIdentity = this.value.identityMigration?.previous;
         this.migratedConnectionIdentity = this.value.identityMigration?.next;
         this.persisted = structuredClone(this.value);
@@ -179,6 +185,7 @@ export class Configuration {
         apiKey?: string;
         authMode?: Config['authMode'];
         paused?: boolean;
+        uploadUserId?: string;
         uploadMaxTokens?: number;
         historyLookback?: HistoryLookback;
         historyTurnLimit?: number;
@@ -192,6 +199,10 @@ export class Configuration {
         if (input.historyTurnLimit !== undefined && !validTurnLimit(input.historyTurnLimit))
             throw new Error('History turn count exceeds the allowed range');
         const next = structuredClone(this.persisted);
+        if (input.uploadUserId !== undefined) {
+            if (!validUploadUserId(input.uploadUserId)) throw new Error('Upload username must contain 1-20 English letters, digits, hyphens or underscores');
+            next.uploadUserId = input.uploadUserId;
+        }
         if (input.authMode !== undefined) {
             if (!['none', 'token', 'bearer'].includes(input.authMode)) throw new Error('Unknown authentication mode');
             next.authMode = input.authMode;

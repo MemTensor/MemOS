@@ -362,7 +362,7 @@ import { captureUploads } from '../helpers/capture-uploads.ts';
   });
 
   test('a local HTTP binding automatically uploads ordered timestamped batches over HTTP without an explicit sync', async t => {
-      const f = await fixture(t), batches: {space_ids:string[];messages:{content:string;chat_time:string}[]}[] = [];
+      const f = await fixture(t), batches: {user_id:string;space_ids:string[];messages:{content:string;chat_time:string}[]}[] = [];
       const cloud = createServer(async (req,res) => {
           const chunks = [];
           for await (const chunk of req) chunks.push(chunk);
@@ -389,6 +389,10 @@ import { captureUploads } from '../helpers/capture-uploads.ts';
       Reflect.deleteProperty(f.service.cloud,'call');
       const local = await listen(createLocalServer(f.service));
       f.service.start();
+      const settings = await fetch(local+'/api/config',{method:'PUT',headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({uploadUserId:'Alice-01'})});
+      assert.equal(settings.status,200);
+      assert.equal((await settings.json()).uploadUserId,'Alice-01');
       const response = await fetch(local+'/api/projects',{method:'POST',headers:{'Content-Type':'application/json'},
           body:JSON.stringify({hostProjectId:f.hostProjectId,agentType:'codex-cli',spaceId:'fixture'})});
       assert.equal(response.status,200,await response.text());
@@ -396,6 +400,7 @@ import { captureUploads } from '../helpers/capture-uploads.ts';
       assert.deepEqual(batches.flatMap(b => b.messages.map(m=>m.chat_time)),
           [f.time(9,2),f.time(9,3),f.time(11,2),f.time(11,3),f.time(10,2),f.time(10,3)]);
       assert.ok(batches.length>1 && batches.every(b=>b.space_ids.length===1 && b.space_ids[0]==='fixture'));
+      assert.ok(batches.every(b=>b.user_id==='Alice-01'));
   });
 
   test('an interrupted automatic scan rebuilds its unpublished manifest after restart without a Viewer or explicit sync', async t => {

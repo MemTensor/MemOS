@@ -15,11 +15,11 @@ import { runInNewContext } from 'node:vm';
     setAttribute() {} querySelector() { return this.elements.submit; }
     get text(): string { return this.textContent + this.children.map(node => node.text).join(''); }
   }
-  async function harness() {
+  async function harness(uploadUserId = 'memos-cli') {
     const nodes = new Map<string, Element>();
     const node = (id: string) => { if (!nodes.has(id)) nodes.set(id, new Element()); return nodes.get(id)!; };
     const form = node('#config-form');
-    for (const name of ['baseUrl', 'apiKey', 'userId', 'historyLookbackCount', 'historyLookbackUnit', 'historyTurnLimit', 'submit']) {
+    for (const name of ['baseUrl', 'apiKey', 'uploadUserId', 'historyLookbackCount', 'historyLookbackUnit', 'historyTurnLimit', 'submit']) {
       const field = new Element(); field.name = name; form.elements[name] = field;
     }
     const document = { querySelector: node, querySelectorAll: () => [], createElement: () => new Element(), addEventListener() {} };
@@ -27,19 +27,21 @@ import { runInNewContext } from 'node:vm';
     // @ts-expect-error Viewer is plain browser JavaScript.
     const view = await import('../viewer/view.js');
     let savedKey = 'abcdefghijkl';
+    const settings = { authMode: 'token', baseUrl: 'https://memos.example.invalid/api/openmem/v1', userId: 'user', uploadUserId, uploadMaxTokens: 39000, historyLookback: { count: 7, unit: 'days' }, historyTurnLimit: 1000, historyLimits: { days: 92, months: 3, turns: 50000 }, connectionConfigured: true, keyConfigured: true, apiKeyLength: 12 };
     let revealKey = async () => ({ apiKey: savedKey });
     const requests: { path: string; options: any }[] = [];
-    const source = (await readFile(new URL('../viewer/app.js', import.meta.url), 'utf8')).replace(/^import .*?;\n/, '').replace(/\nreload\(\)\.catch\([\s\S]*$/, '');
+    const source = (await readFile(new URL('../viewer/app.js', import.meta.url), 'utf8')).replace(/^import .*?;\n/gm, '').replace(/\nreload\(\)\.catch\([\s\S]*$/, '');
     const context: any = { ...view, document, window: { location: { hash: '' }, addEventListener() {} }, fetch: async (path: string, options: any) => {
       requests.push({ path, options });
       if (path === '/api/config/reveal-key') return { ok: true, json: revealKey };
       const body = JSON.parse(options.body);
       if (body.apiKey !== undefined) savedKey = body.apiKey;
       if (body.baseUrl && new URL(body.baseUrl).pathname === '/') body.baseUrl = body.baseUrl.replace(/\/+$/, '') + '/api/openmem/v1';
-      return { ok: true, json: async () => ({ ...body, historyLimits: { days: 92, months: 3, turns: 50000 }, apiKey: undefined, apiKeyLength: savedKey.length, keyConfigured: !!savedKey }) };
+      Object.assign(settings, body, { apiKey: undefined, apiKeyLength: savedKey.length, keyConfigured: !!savedKey });
+      return { ok: true, json: async () => ({ ...settings }) };
     } };
     runInNewContext(source + `\nreload = async () => {}; globalThis.app = { setConfig(next) { config = next; }, renderSettings };`, context);
-    context.app.setConfig({ authMode: 'token', baseUrl: 'https://memos.example.invalid/api/openmem/v1', userId: 'user', uploadMaxTokens: 39000, historyLookback: { count: 7, unit: 'days' }, historyTurnLimit: 1000, historyLimits: { days: 92, months: 3, turns: 50000 }, connectionConfigured: true, keyConfigured: true, apiKeyLength: 12 });
+    context.app.setConfig({ ...settings });
     return { app: context.app, form, requests, clear: node('#clear-api-key'), toggle: node('#toggle-api-key'),
       dialog: node('#settings-dialog'), notice: node('#config-notice'), setReveal(fn: typeof revealKey) { revealKey = fn; } };
   }
@@ -71,10 +73,41 @@ import { runInNewContext } from 'node:vm';
     assert.match(h.notice.text, /设置已保存/);
   });
 
-  test('saving other settings does not resubmit the displayed API URL as a connection change', async () => {
+  test('saving unchanged settings hides the revealed Key without resubmitting credentials', async () => {
     const h = await harness(); h.app.renderSettings();
+    await h.toggle.listeners.click!();
+    const key = h.form.elements.apiKey!;
+    assert.equal(key.type, 'text');
+    assert.ok(key.value);
     await h.form.listeners.submit!({ preventDefault() {}, currentTarget: h.form });
-    assert.equal(Object.hasOwn(JSON.parse(h.requests[0]!.options.body), 'baseUrl'), false);
+    assert.equal(key.type, 'password');
+    assert.equal(key.value, '');
+    assert.equal(h.requests.at(-1)!.options.method, 'PUT');
+    assert.deepEqual(JSON.parse(h.requests.at(-1)!.options.body), {
+      uploadUserId: 'memos-cli', historyLookback: { count: 7, unit: 'days' }, historyTurnLimit: 1000,
+    });
+  });
+
+  test('settings load and save the project upload username', async () => {
+    const h = await harness('Alice-01'); h.app.renderSettings();
+    const field = h.form.elements.uploadUserId!;
+    assert.equal(field.value, 'Alice-01');
+    field.value = 'Bob_02';
+    await h.form.listeners.submit!({ preventDefault() {}, currentTarget: h.form });
+    assert.equal(JSON.parse(h.requests[0]!.options.body).uploadUserId, 'Bob_02');
+    assert.equal(field.value, 'Bob_02');
+    assert.match(h.notice.text, /设置已保存/);
+  });
+
+  test('the upload username field enforces the allowed characters and length', async () => {
+    const html = await readFile(new URL('../viewer/index.html', import.meta.url), 'utf8');
+    const field = html.match(/<input[^>]*name="uploadUserId"[^>]*>/)?.[0];
+    assert.ok(field && /\brequired\b/.test(field));
+    const pattern = field.match(/pattern="([^"]+)"/)?.[1];
+    assert.ok(pattern);
+    const valid = new RegExp('^(?:' + pattern + ')$', 'v');
+    for (const value of ['a', 'memos-cli', 'X_0123456789-1234567']) assert.ok(valid.test(value));
+    for (const value of [' a', 'a b', 'a.b', '用户', 'a'.repeat(21)]) assert.ok(!valid.test(value));
   });
 
   test('settings discard a revealed Key on close and ignore a reveal response after clearing', async () => {
@@ -107,7 +140,7 @@ import { runInNewContext } from 'node:vm';
     fields.historyTurnLimit!.value = '2400';
     await h.form.listeners.submit!({ preventDefault() {}, currentTarget: h.form });
     assert.deepEqual(JSON.parse(h.requests.at(-1)!.options.body), {
-      historyLookback: { count: 2, unit: 'months' }, historyTurnLimit: 2400,
+      uploadUserId: 'memos-cli', historyLookback: { count: 2, unit: 'months' }, historyTurnLimit: 2400,
     });
   });
 }
@@ -115,16 +148,22 @@ import { runInNewContext } from 'node:vm';
 test('Viewer retires history controls, confirmation settings and dedicated binding polling', async () => {
   const html = await readFile(new URL('../viewer/index.html', import.meta.url), 'utf8');
   const app = await readFile(new URL('../viewer/app.js', import.meta.url), 'utf8');
+  assert.doesNotMatch(html, /name="userId"|用户标识|automatic-history-settings-hint|updated-at/);
+  assert.doesNotMatch(app, /elements\.userId|automatic-history-settings-hint|updated-at|新绑定的 Space 会自动上传/);
+  assert.match(html, /name="apiKey"[\s\S]*name="uploadUserId"[\s\S]*<h3>自动历史上传/);
   assert.equal(/history-upload-dialog|historyUploadConfirmCount/.test(html), false);
   assert.equal(/changeHistory|confirmHistoryUpload|pollProjects|projectPoll|historyUploadConfirmCount/.test(app), false);
 });
 
-test('the automatic history settings heading switches between Chinese and English', async () => {
+test('the upload username and history settings switch between Chinese and English', async () => {
   const html = await readFile(new URL('../viewer/index.html', import.meta.url), 'utf8');
-  const title = html.match(/<h3>([^<]+)<\/h3>\s*<p class="hint" id="automatic-history-settings-hint"/)?.[1];
+  const title = html.match(/<h3>([^<]+)<\/h3>\s*<div class="inline-form">\s*<label[^>]*>时间范围/)?.[1];
   assert.ok(title, 'automatic history settings heading exists');
-  const text = { nodeType: 3, data: title };
-  const root = { tagName: 'DIV', childNodes: [text], getAttribute: () => null, querySelectorAll: () => [] };
+  const label = html.match(/<label for="settings-upload-user-id">([^<]+)/)?.[1]?.trim();
+  const help = html.match(/<small id="upload-user-id-help">([^<]+)/)?.[1];
+  assert.ok(label && help);
+  const nodes = [title, label, help].map(data => ({ nodeType: 3, data }));
+  const root = { tagName: 'DIV', childNodes: nodes, getAttribute: () => null, querySelectorAll: () => [] };
   // @ts-expect-error Viewer translations are intentionally plain browser JavaScript.
   const { getLanguage, initTranslations, setLanguage } = await import('../viewer/i18n.js');
   const previous = getLanguage();
@@ -132,9 +171,11 @@ test('the automatic history settings heading switches between Chinese and Englis
     setLanguage('zh', root);
     initTranslations(root);
     setLanguage('en', root);
-    assert.equal(text.data, 'Automatic History Upload');
+    assert.equal(nodes[0]!.data, 'Automatic History Upload');
+    assert.equal(nodes[1]!.data, 'Upload username');
+    assert.match(nodes[2]!.data, /project memory uploads only/i);
     setLanguage('zh', root);
-    assert.equal(text.data, '自动历史上传');
+    assert.deepEqual(nodes.map(node => node.data), ['自动历史上传', '上传用户名', help]);
   } finally { setLanguage(previous, root); }
 });
 
@@ -160,7 +201,7 @@ test('the automatic history settings heading switches between Chinese and Englis
     let status = 'pending', unavailable = false;
     const requests: string[] = [];
     const source = (await readFile(new URL('../viewer/app.js', import.meta.url), 'utf8'))
-      .replace(/^import .*?;\n/, '').replace(/\nreload\(\)\.catch\([\s\S]*$/, '');
+      .replace(/^import .*?;\n/gm, '').replace(/\nreload\(\)\.catch\([\s\S]*$/, '');
     const context: any = { ...view, document, window: { location: { hash: '#agents' }, addEventListener() {} },
       fetch: async (path: string) => {
         requests.push(path);
@@ -228,7 +269,7 @@ test('the automatic history settings heading switches between Chinese and Englis
     (globalThis as any).document = document;
     // @ts-expect-error viewer is intentionally plain browser JavaScript
     const view = await import('../viewer/view.js');
-    const source = (await readFile(new URL('../viewer/app.js', import.meta.url), 'utf8')).replace(/^import .*?;\n/, '').replace(/\nreload\(\)\.catch\([\s\S]*$/, '');
+    const source = (await readFile(new URL('../viewer/app.js', import.meta.url), 'utf8')).replace(/^import .*?;\n/gm, '').replace(/\nreload\(\)\.catch\([\s\S]*$/, '');
     const context: any = { ...view, document, window: { location: { hash: '' }, scrollTo() {}, addEventListener() {}, alert(message: string) { alerts.push(message); } }, fetch: (path: string, options: any) => new Promise((resolve, reject) => requests.push({
       path, options, finish: (body, status = 200) => resolve({ ok: status < 400, status, json: async () => body }), fail: reject,
     })) };
