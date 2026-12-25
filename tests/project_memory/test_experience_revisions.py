@@ -211,6 +211,7 @@ def test_historical_operations_never_replace_the_current_experience(op):
 
     plan = matching_plan("X")
     for a in plan["assignments"]:
+        a["episodes"][0]["drafts"][0]["quote"] = "只针对历史版本 X@0 作确认或修订"
         row = a["topic"]["experiences"][0]
         row.update(
             version=2,
@@ -230,8 +231,9 @@ def test_historical_operations_never_replace_the_current_experience(op):
     class Historical(Hub):
         def write(self, scope, prompt, inputs, placeholders):
             (old,) = json.loads(placeholders["{{candidates}}"])
-            assert old["revision_id"] == "X@1"
-            assert old["history"][0]["revision_id"] == "X@0"
+            assert old["revision_id"] == "X@0"
+            assert old["apply_steps"] == "旧方法"
+            assert "history" not in old
             assert "target_revision_id" in prompt
             return super().write(scope, prompt, inputs, placeholders)
 
@@ -307,3 +309,131 @@ def test_retry_log_distinguishes_reuse_from_actual_model_calls():
     records = [c.args[0] % c.args[1:] for c in info.call_args_list]
     assert records.count("s4_modify_model_retry entry_type=experience draft_id=draft target=Y") == 1
     assert records.count("s4_modify_reuse entry_type=experience draft_id=draft target=X") == 2
+
+
+def _revision_plan(source):
+    plan = matching_plan("X")
+    for assign in plan["assignments"]:
+        topic = assign["topic"]
+        topic["timeline"] = [
+            {"content": f"发布 {i}", "chat_time": f"2026-11-{10 + i}T00:00:00Z"} for i in range(8)
+        ]
+        topic["experiences"][0].update(
+            version=9,
+            history=[
+                {
+                    "version": i + 1,
+                    "revision_id": f"X@{i}",
+                    "time": f"2026-10-{10 + i}T00:00:00Z",
+                    "card": {**change()["card"], "apply_steps": f"曾用做法 {i}"},
+                }
+                for i in range(8)
+            ],
+        )
+        assign["episodes"][0]["drafts"][0]["quote"] = source
+    return plan
+
+
+@pytest.mark.parametrize(
+    "source,ordinal",
+    [
+        ("检查连接池，并补充超时处理", None),
+        ("文档提到了曾用做法 0，请补充现在的检查方法", None),
+        ("只核验 X@0 这张卡", 0),
+        ("确认旧版的「曾用做法 1」", 1),
+        ("确认 2026-10-12 的历史版本", 2),
+        ("Verify the previous version.", 7),
+    ],
+)
+def test_only_one_addressed_experience_and_its_topic_updates_reach_both_calls(
+    source, ordinal, monkeypatch
+):
+    import json
+
+    monkeypatch.setenv("PROJECT_MEMORY_ADD_S4_TOPIC_TIMELINE_LIMIT", "5")
+    seen = []
+
+    class Context(Hub):
+        def judge(self, scope, state, questions):
+            seen.append(state["candidates"][0])
+            return super().judge(scope, state, questions)
+
+        def write(self, scope, prompt, inputs, placeholders):
+            (item,) = json.loads(placeholders["{{candidates}}"])
+            seen.append(item)
+            return super().write(scope, prompt, inputs, placeholders)
+
+    result = prepare_merge(Context(lambda ids: [action("X")]), _revision_plan(source))
+    assert len(seen) == 2
+    for item in seen:
+        assert "history" not in item
+        assert "sources" not in item
+        assert item["apply_steps"] == ("检查连接池" if ordinal is None else f"曾用做法 {ordinal}")
+        assert item["revision_id"] == f"X@{8 if ordinal is None else ordinal}"
+        assert {topic["id"] for topic in item["topics"]} == {"A", "B"}
+        assert all(
+            topic["timeline"] == [f"发布 {i}" for i in range(7, 2, -1)] for topic in item["topics"]
+        )
+    receipt = result["draft_entries"]["draft"]["experience_actions"]["X"]
+    assert receipt["target_revision_id"] == (None if ordinal is None else f"X@{ordinal}")
+
+
+@pytest.mark.parametrize("op", ["confirm", "update"])
+def test_model_cannot_address_a_hidden_or_different_revision(op):
+    reply = action("X") if op == "confirm" else change(why="补充")
+    reply["target_revision_id"] = "X@1"
+    for source in ["检查连接池", "确认历史版本 X@0"]:
+        result = prepared(_revision_plan(source), reply)
+        assert result["draft_entries"]["draft"]["dropped"]
+        assert not result["draft_entries"]["draft"]["entries"]
+
+
+def test_missing_explicit_revision_cannot_redirect_to_current():
+    hub = Hub(lambda ids: [action("X")])
+    result = prepare_merge(hub, _revision_plan("请确认 X@17"))
+    assert result["draft_entries"]["draft"]["dropped"]
+    assert not hub.batches
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "旧版客户端导出会超时，修正当前方法。",
+        "上一版软件已停用，请修改当前经验。",
+        "The previous version of Chrome fails. Update the current method.",
+    ],
+)
+def test_mentioning_an_old_product_does_not_request_a_historical_edit(source):
+    result = prepared(_revision_plan(source), action("X"))
+    edit = result["draft_entries"]["draft"]["experience_actions"]["X"]
+    assert edit["target_revision_id"] is None
+
+
+def test_echoing_the_current_id_does_not_pin_an_unqualified_edit():
+    result = prepared(
+        _revision_plan("请补充检查步骤"), {**change(why="补充"), "target_revision_id": "X@8"}
+    )
+    edit = result["draft_entries"]["draft"]["experience_actions"]["X"]
+    assert edit["target_revision_id"] is None
+
+
+def test_ambiguous_or_missing_explicit_reference_is_not_applied_to_newer_version():
+    plan = _revision_plan("确认历史版本的「曾用做法 1」")
+    for a in plan["assignments"]:
+        a["topic"]["experiences"][0]["history"][3]["card"]["apply_steps"] = "曾用做法 1"
+    result = prepared(plan, action("X"))
+    assert result["draft_entries"]["draft"]["dropped"]
+
+
+def test_merged_checkpoint_does_not_depend_on_hidden_history():
+    from memos.project_memory.entry_checkpoint import checkpoints
+
+    plan = _revision_plan("请补充检查步骤")
+    hub = Hub(lambda ids: [change(why="补充")])
+    with checkpoints({}, lambda delta: None):
+        prepare_merge(hub, plan)
+        for a in plan["assignments"]:
+            old = a["topic"]["experiences"][0]["history"][0]
+            old["card"]["why"] = "历史证据补充"
+        prepare_merge(hub, plan)
+    assert hub.batches == [["X"]]
