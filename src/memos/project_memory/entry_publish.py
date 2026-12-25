@@ -8,12 +8,14 @@ from contextvars import copy_context
 from copy import deepcopy
 from typing import TYPE_CHECKING
 
+from memos.log import get_logger
 from memos.project_dbs import sql
 from memos.project_dbs.exceptions import LeaseLostError
 
 from .add_attachment import _plan_view, _snapshots, refresh_topic_plan
 from .add_commit import (
     EpisodeFenceError,
+    OverviewProjectionChangedError,
     ProjectionConflictError,
     _assert_witnesses,
     _bound_episodes,
@@ -25,7 +27,7 @@ from .add_merge import attach_metadata, prepare_merge
 from .add_store import json_value, load_episode
 from .config import enabled_entry_types, s4_settings
 from .entry_budget import remaining
-from .entry_conflicts import emit, lock_space, observe, retryable
+from .entry_conflicts import emit, lock_space, observe, retryable, start_s4
 from .entry_groups import refresh_candidates
 from .entry_hot import carry_deferred, registration, routes, targets
 from .entry_progress import _failed_drafts, _mark_committed
@@ -40,6 +42,31 @@ if TYPE_CHECKING:
 
     from .add_queue.steps.common import StepContext
     from .formation_run import FormationRun
+
+
+logger = get_logger(__name__)
+OVERVIEW_FIELDS = ("topic_summary", "topic_description")
+
+
+def _claim_overviews(
+    ctx: StepContext, plan: dict, job: AddJob | None, run: FormationRun | None
+) -> dict[str, list[str]]:
+    """Reserve only this owner's FIFO heads. Release the connection before any model work."""
+    space = plan["space_id"]
+    owner = run.owner if run else job.episode_id
+    token = run.token if run else job.lease_token
+    with ctx.store.transaction() as cur:
+        lock_space(cur, space, owner, "overview_claim")
+        cur.execute(sql.OVERVIEW_HEADS, (space, owner, owner))
+        ready = {}
+        for row in cur.fetchall():
+            ready.setdefault(row["tid"], []).append(row["field"])
+        if ready:
+            holder = {"s4_overview_holder": {"token": token, "fields": ready}}
+            cur.execute(sql.HOT_HOLD, (json_value(holder), owner, token, token))
+            if not cur.rowcount:
+                raise LeaseLostError("Lost S4 overview ownership")
+    return ready
 
 
 def _drafts(plan):
@@ -76,9 +103,10 @@ def _prepare(ctx: StepContext, plan: dict, kind: str, selected: set[str]) -> dic
 
 def _overview(ctx: StepContext, local: dict) -> dict:
     """Generate one assigned overview and any requested scores without entry recall."""
-    pending = set(local.get("pending_routes", ()))
+    target = local["overview_field"]
+    pending = set(local.get("pending_routes", ())) if target == "topic_summary" else set()
     scores = {} if any(d["draft_id"] in pending for d in _drafts(local)) else None
-    local = attach_metadata(ctx.hub, local, route_scores=scores)
+    local = attach_metadata(ctx.hub, local, route_scores=scores, field=target)
     # Omit existing entries from both sides of the diff. Only the header,
     # sources and anchors belong to this write, even during a model change.
     for field in ("decisions", "experiences", "timeline"):
@@ -87,16 +115,35 @@ def _overview(ctx: StepContext, local: dict) -> dict:
         draft["committed"] = True
     changes = prepare_merge(ctx.hub, local)
     changes["overview_only"] = True
-    if scores is not None:
+    changes["overview_field"] = target
+    # A failed summary must not freeze an empty routing decision. A valid
+    # summary with omitted scores can still use the normal conservative fallback.
+    if scores is not None and not changes["topics"][0].get("metadata_failed"):
         changes["route_scores"] = scores
-        return changes
-    return _project(ctx, changes)
+    return changes
 
 
 def _project(ctx: StepContext, changes: dict) -> dict:
     return index_changeset(
         changes, ctx.embedder, ctx.dim, model_id=ctx.embedding_model_id, cache=ctx.projection_cache
     )
+
+
+def _publish_field(
+    ctx: StepContext, changes: dict, job: AddJob | None, run: FormationRun | None
+) -> dict:
+    """Do not block the coordinator or repeat a text model call for a sibling vector race."""
+    while True:
+        remaining()
+        projected = _project(ctx, changes)
+        try:
+            _publish(ctx, projected, job, run)
+            return projected
+        except OverviewProjectionChangedError as race:
+            edit = changes["topics"][0]
+            for part in ("basis", "metadata_basis", "topic"):
+                edit[part][race.field] = race.value
+            edit["basis"].pop("projection_key", None)
 
 
 def _hot_progress(previous: dict, changes: dict, failures: list[dict], now: float) -> dict:
@@ -148,6 +195,8 @@ def _progress(ctx: StepContext, changes: dict, job: AddJob | None, run: Formatio
             raise EpisodeFenceError("S4 owner no longer belongs to this Space")
         _fence(scope, row["accept_time"])
         plan = row["organize_result"].get(field) if run else row["topic_plan"]
+        if plan:
+            start_s4(plan, scope["commit_clock"].timestamp(), getattr(job, "stage_events", None))
         bound = plan
         assignment = None
         if changes.get("overview_only"):
@@ -214,10 +263,17 @@ def _publish(
         key,
         published,
     ):
+        if assignment is not None:
+            done = set(assignment.get("overview_fields", ()))
+            done.add(changes["overview_field"])
+            if len(done) < len(OVERVIEW_FIELDS):
+                # Keep a newly reserved Topic private until both writes have succeeded.
+                changes["publishing"] = []
         _, _, failures = _write_topics(cur, changes, scoped, accepted, key)
         if assignment is not None:
             if not changes.get("pending_overviews"):
-                assignment["overview_done"] = True
+                assignment["overview_fields"] = sorted(done)
+                assignment["overview_done"] = done.issuperset(OVERVIEW_FIELDS)
                 assignment.pop("metadata", None)
                 assignment.pop("metadata_failed", None)
         else:
@@ -293,16 +349,37 @@ def prepare_entries(
     if not plan.get("attachment") or not (run or getattr(job, "lease_token", None)):
         return finish(plan)
     kinds = enabled_entry_types() & {d["kind"] for d in _drafts(plan) if not d.get("committed")}
-    headers = [a for a in plan["assignments"] if not a.get("overview_done")]
+    requested = [
+        (a, field)
+        for a in plan["assignments"]
+        if not a.get("overview_done")
+        for field in OVERVIEW_FIELDS
+        if field not in a.get("overview_fields", ())
+    ]
+    headers, waiting = [], []
+    if requested:
+        ready = _claim_overviews(ctx, plan, job, run)
+        for assignment, field in requested:
+            tid = assignment["topic"]["id"]
+            if field in ready.get(tid, ()):
+                headers.append((assignment, field))
+            else:
+                waiting.append((tid, field))
+        logger.info(
+            "s4_overview space_id=%s episode_id=%s ready=%s waiting=%s",
+            plan["space_id"],
+            plan["attachment"]["owner"],
+            ready,
+            waiting,
+        )
     if headers:
-        ids = [a["topic"]["id"] for a in headers]
+        ids = sorted({a["topic"]["id"] for a, _ in headers})
         with ctx.store.transaction(readonly=True) as cur:
             snapshots = _snapshots(cur, plan["space_id"], ids)
         if snapshots.keys() != set(ids):
             raise EpisodeFenceError("Missing assigned Topic")
-        headers = [{**a, "topic": snapshots[a["topic"]["id"]]} for a in headers]
     failures, written, model_failures = [], {}, []
-    pending = []
+    pending, stale = set(), []
     invalid = False
     error = None
     workers = max(1, len(kinds) + min(4, len(headers)))
@@ -321,10 +398,12 @@ def prepare_entries(
 
         direct = {d["draft_id"] for d in _drafts(plan)} - set(plan.get("pending_routes", ()))
         submit_entries(direct)
-        for assignment in headers:
-            # The coordinator updates routes as replies arrive. Each model sees
-            # its full, original candidate set regardless of completion order.
-            local = deepcopy({**plan, "assignments": [assignment], "warnings": []})
+        for assignment, field in headers:
+            # Every field sees the committed snapshot from after its own FIFO admission.
+            group = {**assignment, "topic": snapshots[assignment["topic"]["id"]]}
+            local = deepcopy(
+                {**plan, "assignments": [group], "warnings": [], "overview_field": field}
+            )
             futures[pool.submit(copy_context().run, _overview, ctx, local)] = None
         while futures:
             done, _ = wait(futures, return_when=FIRST_COMPLETED)
@@ -336,14 +415,21 @@ def prepare_entries(
                         ready = _route(ctx, changes, job, run, plan)
                         if ready:
                             submit_entries(ready)
-                        projected = pool.submit(copy_context().run, _project, ctx, changes)
-                        futures[projected] = None
-                        continue
                     if changes.get("overview_only"):
-                        _publish(ctx, changes, job, run)
-                        pending.extend(changes.get("pending_overviews", []))
+                        if args is None:
+                            projected = pool.submit(
+                                copy_context().run, _publish_field, ctx, changes, job, run
+                            )
+                            futures[projected] = "published"
+                            continue
+                        pending.update(changes.get("pending_overviews", []))
                         if changes["topics"][0].get("metadata_failed"):
                             invalid = True
+                        else:
+                            stale.extend(
+                                f"{tid}:{changes['overview_field']}"
+                                for tid in changes.get("pending_overviews", ())
+                            )
                     else:
                         if changes.get("model_failures"):
                             model_failures.extend(changes["model_failures"])
@@ -368,7 +454,7 @@ def prepare_entries(
                     error = error or exc
     if error:
         raise error
-    if plan.get("pending_routes"):
+    if plan.get("pending_routes") and not waiting and not invalid:
         raise EpisodeFenceError("Cannot finalize drafts with unresolved destinations")
     # Suppress all model calls in the final pass. Failed operations are retried
     # from the durable plan, not from this temporary copy.
@@ -381,7 +467,10 @@ def prepare_entries(
             draft["committed"] = True
     plan["warnings"] = list(dict.fromkeys(plan["warnings"]))
     result = finish(plan)
-    result["pending_overviews"] = pending
+    queued = {tid for tid, _ in waiting}
+    result["pending_overviews"] = sorted(pending | queued)
+    result["waiting_overviews"] = sorted(queued)
+    result["stale_overviews"] = stale
     result["metadata_failed"] = invalid
     result["draft_entries"].update(written)
     result["early_failures"] = failures

@@ -234,3 +234,23 @@ def test_attached_append_rechecks_reused_model_at_commit(store, race):
     else:
         db.commit(store, "attached", edit)
         assert _rows(store)["池大小设为 16"]["vector"] == "[1,0,0]"
+
+
+@pytest.mark.parametrize("repair", [False, True])
+def test_unrelated_projection_changes_do_not_rollback_an_attached_append(store, repair):
+    basis = _seed(store, 2)
+    if repair:
+        with store.transaction() as cur:
+            cur.execute("""UPDATE project_entries SET embedding=NULL,extra=extra-'_projection_key'
+                           WHERE content='history 0'""")
+        basis = store.read_topics("space")[0]
+    edit = index_changeset(_attached(store, basis), _backend(), 3, model_id="model")
+    with store.transaction() as cur:
+        cur.execute("""UPDATE project_entries SET version=version+1, content='concurrent',
+                       embedding='[0,1,0]',extra=extra||'{"_projection_key":"new"}'
+                       WHERE content='history 0'""")
+    db.commit(store, "attached", edit)
+    rows = _rows(store)
+    assert rows["concurrent"]["vector"] == "[0,1,0]"
+    assert rows["池大小设为 16"]["vector"] == "[1,0,0]"
+    assert "history 0" not in rows

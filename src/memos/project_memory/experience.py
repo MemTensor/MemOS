@@ -10,6 +10,7 @@ import re
 from typing import TYPE_CHECKING, Any, Protocol
 
 from ._experience_language import card_language
+from .decision_targets import at_or_after
 from .prompts import EXP_MERGE, EXP_MERGE_EN
 from .types import (
     EXP_ADD,
@@ -273,6 +274,20 @@ def record_opposition(
     store.put_experience(target, expected_rev=target.rev)
 
 
+def _current_witness(target: ExperienceCard, incoming: dict) -> bool:
+    """A late patch may supplement the method, but cannot replace a later validation."""
+    if not at_or_after(incoming, {"chat_time": target.last_supported_at}):
+        return False
+    if incoming.get("message_seq") is None:
+        return True
+    return all(
+        at_or_after(incoming, source)
+        for source in target.sources
+        if source.get("signal") in ("test", "build", "review", "user")
+        and not source.get("opposed_by")
+    )
+
+
 def _sync_evidence(
     target: ExperienceCard, incoming: ExperienceCard, action: str, proposed: str | None
 ) -> None:
@@ -306,6 +321,8 @@ def apply(
     target: ExperienceCard | None,
     merged: dict[str, Any] | None,
     reason: str,
+    *,
+    message_seq: int | None = None,
 ) -> dict[str, Any]:
     author = ep.members[0].user_id if ep.members else ""
     card.space_id, card.time = (
@@ -343,6 +360,8 @@ def apply(
     k = target
     seen_conv = {s.get("conversation_id") for s in k.sources}
     ev = _evidence(action, card, ep)
+    if message_seq is not None:
+        ev["message_seq"] = message_seq
     before = k.confidence
     if action in (EXP_CONFIRM, EXP_UPDATE, EXP_REFUTE):
         # Snapshot the *previous* witnesses and effective time, before adding the new one.
@@ -363,9 +382,10 @@ def apply(
         k.version += 1
         k.confidence = _clip(k.confidence + (0.10 if action == EXP_UPDATE else -0.20))
 
-    _sync_evidence(k, card, action, (merged or {}).get("validation"))
-    if action in (EXP_UPDATE, EXP_REFUTE) or (action == EXP_CONFIRM and signaled):
-        k.last_supported_at = card.time
+    if _current_witness(k, ev):
+        _sync_evidence(k, card, action, (merged or {}).get("validation"))
+        if action in (EXP_UPDATE, EXP_REFUTE) or (action == EXP_CONFIRM and signaled):
+            k.last_supported_at = card.time
     if k.confidence < CONF_MIN:
         k.node_status = "archived"
     k.sources.append(ev)

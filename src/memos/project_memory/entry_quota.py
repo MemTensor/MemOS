@@ -58,6 +58,16 @@ def conflict_error(job: Any, plan: dict) -> dict | None:
     return error
 
 
+def snapshot_error(job: Any, plan: dict, attempts: dict) -> dict:
+    error = exhausted(job, "SNAPSHOT_CHANGED", max(attempts.values()) - 1)
+    committed = _committed(plan)
+    error["partial_result"].update(
+        commit_state="partial" if committed or job.topic_ids else "not_committed",
+        commit_receipt={"committed": committed, "snapshot_attempts": attempts},
+    )
+    return error
+
+
 def exhausted(job: Any, reason: str, retries: int) -> dict[str, Any]:
     """PipelineError for an exhausted S4 operation. Unregistered codes stay null."""
     return {

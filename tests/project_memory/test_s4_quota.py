@@ -83,7 +83,7 @@ def test_db_attempts_queue_wakeups_and_model_failures_do_not_shorten_the_clock(m
     assert not result.error
     op = data["topic_plan"]["s4_conflicts"]["d"]["ops"]["a"]
     assert op["retries"] == 12
-    op["first_conflict_at"] -= 7200
+    data["topic_plan"]["s4_started_at"] -= 7200
     result, _ = _write(monkeypatch, data, ["a"])
     assert result.error["reason"] == "VERSION_CONFLICT_RETRY_EXHAUSTED"
     assert result.error["attempt"] == 14
@@ -91,8 +91,8 @@ def test_db_attempts_queue_wakeups_and_model_failures_do_not_shorten_the_clock(m
 
 
 def test_timing_out_one_operation_does_not_cancel_or_replay_siblings(monkeypatch):
-    result, data = _write(monkeypatch, _initial(), "ab", targets="abc")
-    data["topic_plan"]["s4_conflicts"]["d"]["ops"]["a"]["first_conflict_at"] -= 7200
+    result, data = _write(monkeypatch, _initial(), "a", targets="ac")
+    data["topic_plan"]["s4_started_at"] -= 7200
     for _ in range(3):
         result, data = _write(monkeypatch, data, "ab", targets="ab")
         assert not result.error
@@ -128,7 +128,7 @@ def test_staged_non_modify_successes_survive_later_timeout_without_growing_quota
     data = _initial()
     result, data = _write(monkeypatch, data, ["a"], topics=(), extra=additional)
     assert result.data["conflict_events"][0]["quota"] == 3
-    data["topic_plan"]["s4_conflicts"]["d"]["ops"]["a"]["first_conflict_at"] -= 7200
+    data["topic_plan"]["s4_started_at"] -= 7200
     for _ in range(3):
         result, data = _write(monkeypatch, data, ["a"], topics=())
     partial = result.error["partial_result"]
@@ -156,7 +156,7 @@ def test_one_draft_can_confirm_and_modify_without_losing_either_receipt(monkeypa
     assert result.data["conflict_events"][0]["quota"] == 6
     extra["d"]["entries"] = ["a", "b", "d"]
     result, data = _write(monkeypatch, data, ["a"], topics=(), extra=extra)
-    data["topic_plan"]["s4_conflicts"]["d"]["ops"]["a"]["first_conflict_at"] -= 7200
+    data["topic_plan"]["s4_started_at"] -= 7200
     for _ in range(2):
         result, data = _write(monkeypatch, data, ["a"], topics=())
     assert result.error["partial_result"]["commit_receipt"]["committed"] == {"d": ["b", "c", "d"]}

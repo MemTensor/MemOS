@@ -236,3 +236,46 @@ def test_retry_diagnostics_link_task_and_physical_targets_without_text(staging):
         assert "private" not in str(record)
     assert wait["expected_version"] == 1 and wait["actual_version"] == 2
     assert success["reason"] == "RETRY_SUCCEEDED" and success["retries"] == 1
+
+
+@pytest.mark.parametrize("last", [7299, 7300])
+def test_s4_time_includes_queue_wait_but_only_attempted_retries_count(last):
+    plan = {"s4_started_at": 100}
+    for t in [200, 5000, 7000, 7100]:
+        event(plan, t, failures=[conflict("A", deferred=True)])
+    for t in [7200, 7250, 7270]:
+        event(plan, t)
+        assert not timed_out(plan)
+    (final,) = event(plan, last)
+    assert final["retries"] == 3
+    assert final["first_conflict_at"] == 7200
+    assert final["s4_elapsed_ms"] == (last - 100) * 1000
+    assert bool(timed_out(plan)) == (last >= 7300)
+
+
+def test_old_s4_draft_still_gets_three_retries_per_operation():
+    plan = {"s4_started_at": 0}
+    for t in [9000, 9001, 9002]:
+        event(plan, t)
+        assert not timed_out(plan)
+    event(plan, 9003, failures=[])
+    assert not timed_out(plan)
+
+
+def test_legacy_plan_recovers_first_s4_entry_not_later_claim_or_chat_time():
+    from memos.project_memory.entry_conflicts import start_s4
+
+    events = [
+        {"stage": "extract", "event": "claimed", "at": "2020-01-01T00:00:00Z"},
+        {
+            "stage": "organize_topics",
+            "event": "stage_done",
+            "detail": {"next_stage": "organize_entries"},
+            "at": "2022-01-01T00:00:00Z",
+        },
+        {"stage": "organize_entries", "event": "claimed", "at": "2022-01-01T01:00:00Z"},
+    ]
+    plan = {}
+    assert start_s4(plan, 1800000000, events) == 1640995200
+    assert start_s4(plan, 1900000000) == 1640995200
+    assert start_s4({}, 1800000000, events[-1:]) == 1640998800

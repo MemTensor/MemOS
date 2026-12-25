@@ -33,7 +33,13 @@ from memos.project_memory.add_merge import attach_metadata, prepare_merge
 from memos.project_memory.add_store import json_value
 from memos.project_memory.config import s4_settings
 from memos.project_memory.entry_checkpoint import online
-from memos.project_memory.entry_conflicts import observe, retry_reason, retryable, wait_events
+from memos.project_memory.entry_conflicts import (
+    observe,
+    retry_reason,
+    retryable,
+    start_s4,
+    wait_events,
+)
 from memos.project_memory.entry_hot import (
     acquire,
     carry_deferred,
@@ -45,7 +51,7 @@ from memos.project_memory.entry_hot import (
 from memos.project_memory.entry_progress import _failed_drafts
 from memos.project_memory.entry_progress import _mark_committed as _mark_committed
 from memos.project_memory.entry_publish import prepare_entries
-from memos.project_memory.entry_quota import conflict_error, exhausted
+from memos.project_memory.entry_quota import conflict_error, exhausted, snapshot_error
 from memos.project_memory.entry_retry import provider_deadline, request_outage, retry_delay
 from memos.project_memory.extract.repair import repair_draft
 from memos.project_memory.extract.timeline_checks import language_samples
@@ -291,6 +297,7 @@ class EntryStep(AddStep):
         changes = result.data["changeset"]
         plan = receipt.get("remaining_plan") or data.get("topic_plan") or {}
         failures = receipt.get("entries_failed") or []
+        start_s4(plan, self.ctx.clock().timestamp(), getattr(job, "stage_events", None))
         if not changes.get("conflict_accounted"):
             result.data["conflict_events"] = observe(
                 plan, changes, failures, self.ctx.clock().timestamp()
@@ -309,7 +316,8 @@ class EntryStep(AddStep):
         retry = data.get("retry") or {}
         # Historical round counters remain diagnostic only. Rolled-back claims
         # and queue deferrals are not attempted writes.
-        attempts = counts(retry, failures, pending, 0)
+        waiting = set(receipt.get("waiting_overviews", ()))
+        attempts = counts(retry, failures, [tid for tid in pending if tid not in waiting], 0)
         round_ = max(attempts.values(), default=1)
         drafts = _failed_drafts(result.data["changeset"], failures)
         failed = {eid for failure in failures for eid in failure.get("entry_ids", ())}
@@ -326,7 +334,22 @@ class EntryStep(AddStep):
             return
         delay = None
         other = retry.get("other_attempts", {})
-        if reason not in {"VERSION_CONFLICT", "HOT_QUEUE_WAIT"}:
+        if reason == "SNAPSHOT_CHANGED":
+            snapshots = receipt["snapshot_attempts"]
+            last = receipt["snapshot_exhausted"] and not failures
+            if not last and not failures:
+                delay = retry_delay(min(snapshots.values()) - 1)
+            result.data["failure_fields"] = {
+                "failure_phase": "partial",
+                "snapshot_attempts": snapshots,
+                "s4_elapsed_ms": receipt["s4_elapsed_ms"],
+                "retry_exhausted": last,
+                "retry_delay_ms": round(delay.total_seconds() * 1000) if delay else 0,
+            }
+            if last:
+                result.error = snapshot_error(job, plan, snapshots)
+                return
+        elif reason not in {"VERSION_CONFLICT", "HOT_QUEUE_WAIT", "OVERVIEW_QUEUE_WAIT"}:
             other[reason] = other.get(reason, 0) + 1
             fields = {"failure_phase": "partial", "failure_count": other[reason]}
             result.data["failure_fields"] = fields

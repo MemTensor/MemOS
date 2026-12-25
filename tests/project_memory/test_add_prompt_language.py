@@ -73,21 +73,34 @@ def test_topic_prompts_select_language_per_deliverable_and_isolate_space_rules()
 
 @pytest.mark.parametrize("timeline", [False, True])
 @pytest.mark.parametrize("entries", [False, True])
-def test_metadata_language_survives_every_routing_variant(timeline, entries):
-    from memos.project_memory.add_merge import _METADATA, _metadata_output
+@pytest.mark.parametrize("fields", [("summary",), ("summary", "description")])
+def test_metadata_language_survives_every_routing_variant(timeline, entries, fields):
+    from memos.project_memory.add_merge import _metadata_prompt
 
     material = {}
     if timeline:
         material["pending_timeline"] = []
     if entries:
         material["pending_entries"] = []
-    template = _METADATA + _metadata_output(material)
+    template = _metadata_prompt(material, dict.fromkeys(fields, 100))
     assert not re.search("[一-龥]", template)
     system, user = split_prompt(template)
     assert "language of the user's input" in system
     assert "user_language_sample" in system
     assert ("timeline_matches" in system) == timeline
     assert ("entry_matches" in system) == entries
+    assert user == "{inputs}"
+
+
+def test_standalone_description_inherits_user_language_without_routing_instructions():
+    from memos.project_memory.add_merge import _metadata_prompt
+
+    template = _metadata_prompt({}, {"description": 240})
+    assert not re.search("[一-龥]", template)
+    system, user = split_prompt(template)
+    assert "language of the user's input" in system and "user_language_sample" in system
+    assert "timeline_matches" not in system and "entry_matches" not in system
+    assert "Exclude plans" in system
     assert user == "{inputs}"
 
 

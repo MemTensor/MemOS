@@ -8,12 +8,53 @@ from dataclasses import replace
 
 from . import experience
 from .add_entry_fields import experience_version
-from .types import CARD_FIELDS, EXP_CONFIRM, ExperienceCard
+from .decision_targets import at_or_after
+from .types import CARD_FIELDS, EXP_ADD, EXP_CONFIRM, EXP_REFUTE, EXP_UPDATE, ExperienceCard
 
 
 def _revisions(card: ExperienceCard):
     for ordinal, record in enumerate(card.history):
         yield record.get("revision_id") or f"{card.id}@{ordinal}", record
+
+
+def _content_source(card: ExperienceCard) -> dict:
+    """Confirmations can advance the evidence time without replacing the method."""
+    newest = {}
+    for source in card.sources:
+        if (
+            source.get("action") in (EXP_ADD, EXP_UPDATE, EXP_REFUTE)
+            and not source.get("opposed_by")
+            and source.get("chat_time")
+            and at_or_after(source, newest)
+        ):
+            newest = source
+    if newest:
+        return newest
+    # Legacy cards can have a timestamp but no original source. Prefer the
+    # snapshot taken before the first confirmation of this content version.
+    for row in card.history:
+        if not row.get("parent_revision_id") and row.get("version") == card.version:
+            return {"chat_time": row.get("time") or card.time}
+    return {"chat_time": card.time}
+
+
+def as_of(
+    card: ExperienceCard, message: dict, pinned: str | None
+) -> tuple[ExperienceCard | None, str | None]:
+    """Resolve a live target at message time, without inventing a predecessor."""
+    if at_or_after(message, _content_source(card)):
+        return card, pinned
+    if pinned:
+        return None, pinned
+    # A branch amends only its own revision. It is never the live predecessor.
+    for key, row in reversed(list(_revisions(card))):
+        if row.get("parent_revision_id") or not row.get("time") or not row.get("card"):
+            continue
+        count = row.get("source_count") or 0
+        source = card.sources[count - 1] if 0 < count <= len(card.sources) else {}
+        if at_or_after(message, {**source, "chat_time": row["time"]}):
+            return select(card, key), key
+    return None, None
 
 
 def _confirmed_head(records: dict[str, dict], key: str) -> str:

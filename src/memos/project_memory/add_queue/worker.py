@@ -18,7 +18,7 @@ from memos.project_memory.add_commit import StaleSnapshot
 from memos.project_memory.add_store import stage_name
 from memos.project_memory.config import s4_settings
 from memos.project_memory.entry_budget import guarded
-from memos.project_memory.entry_conflicts import emit
+from memos.project_memory.entry_conflicts import emit, rollback_progress
 from memos.project_memory.entry_hot import queues
 from memos.project_memory.entry_quota import exhausted
 from memos.project_memory.entry_retry import failure_reason, provider_deadline, retry_delay
@@ -333,7 +333,19 @@ class Worker:
                 # Existing conflicts must not spend the model or store budget.
                 used = job.attempt
                 last = used >= s4_settings().max_retries
-                if isinstance(error, ModelRequestError):
+                if isinstance(error, StaleSnapshot):
+                    used, started, last = rollback_progress(job)
+                    # Persist an event without charging the preparation failure budget.
+                    count_attempt = last
+                    diagnostics = {
+                        "reason": reason,
+                        "snapshot_attempt": used + 1,
+                        "s4_started_at": started,
+                        "retry_exhausted": last,
+                        "retry_delay_ms": 0 if last else round(delay.total_seconds() * 1000),
+                    }
+                    run.update(diagnostics)
+                elif isinstance(error, ModelRequestError):
                     deadline = provider_deadline(job)
                     run = {**run, "provider_deadline": deadline}
                     left = deadline - job.update_time.timestamp()

@@ -206,7 +206,7 @@ def test_postgres_entry_membership_after_worker_restart(
 
     stored = _restart_after_publications(add_store, project_db, hub)
     assert acceptance.status("t1", "member")["status"] == "completed"
-    assert calls.count("episode.assign") == 1 and calls.count("episode.metadata") == 2
+    assert calls.count("episode.assign") == 1 and calls.count("episode.metadata") == 4
     with add_store.transaction(readonly=True) as cur:
         cur.execute("SELECT entry_type,topic_ids FROM project_entries")
         rows = cur.fetchall()
