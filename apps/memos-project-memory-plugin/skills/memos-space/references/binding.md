@@ -70,7 +70,7 @@ A later bound state proves current association, not that a particular lost-respo
 
 1. Run `memos space list --scope project` and verify the project against the bind receipt. If the query fails, the project changes, or the new ID is missing, report the discrepancy without retrying the bind or offering to unbind.
 2. Number all distinct Space IDs, show each name and full ID, and mark the receipt's `data.spaceId` as newly bound. If it is the only Space, stop here.
-3. With two or more Spaces, ask once, for example: “为了方便管理，需要解绑哪些旧空间？请回复一个或多个旧空间的编号或 ID，或回复「跳过」保留全部绑定。”
+3. With two or more Spaces, ask once in the user’s language. For example, “Which older Spaces would you like to unbind? Reply with one or more numbers or IDs, or say ‘skip’ to keep all bindings.”
 4. Wait for explicit selections. In this prompt, “all” covers only the displayed older Spaces. Never include the new ID. On skip, make no changes. For selected targets, follow [Cross-turn selection](#cross-turn-selection) and unbind one ID at a time.
 
 ## Unbind
