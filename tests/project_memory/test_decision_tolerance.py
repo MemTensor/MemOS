@@ -334,3 +334,77 @@ def test_invalid_confirmation_cannot_authorize_an_unsupported_create():
         history_matches={k: [{"id": "d4", "pending": True}] for k in ("x", "y")},
     )
     assert "reject" in updates["x"] and "reject" in updates["y"]
+
+
+@pytest.mark.parametrize("write", ["overwrite", "create"])
+@pytest.mark.parametrize(
+    "selection",
+    [
+        {"x": "matched", "x:d4": "partial:d4.c1", "x:d3": []},
+        {"x": "matched", "x:d4": {"choice": "partial:d4.c1"}, "x:d3": []},
+        {"x": "matched", "x:d4": "partial:d4.c999"},
+        {"x": {"choice": "matched"}, "x:d4": {"choice": "partial:d4.c999"}},
+        {"x": "none", "x:ghost": "bad"},
+        {"x": {"choice": "none"}, "x:d4": "replace:d4.c1"},
+        {"x": "matched", "x:d4": "none"},
+        {"x": "matched", "x:d4": {"choice": "none"}},
+        {"answers": {"x": "incomplete"}, "junk": "extra"},
+        {"answers": {"x": {"choice": "none"}}, "x": "matched"},
+        {"answers": {"x": "matched", "x:d4": "partial:d4.c1"}, "extra": True},
+    ],
+)
+def test_recovery_cannot_upgrade_partial_or_negative_choices_to_whole_replacements(
+    selection, write
+):
+    hub = Mock()
+    old = [dict(event("d4", 1), content="Pool is 8. Timeout is 10 seconds."), event("d3", 1)]
+    incoming = [dict(event("x", 2), content="Pool is 4."), event("y", 3)]
+    hub.write.return_value = {
+        "selection": selection,
+        "actions": [
+            change("d4", "archived", "x"),
+            dict(change("x", "active"), write_type=write),
+            dict(change("y", "active"), write_type="create"),
+        ],
+        "partial_replacements": [],
+    }
+    updates = judge_batch(
+        hub,
+        old,
+        incoming,
+        history_matches={"x": [{"id": k, "pending": True} for k in ("d4", "d3")]},
+        isolate_actions=True,
+        retained={},
+    )
+    assert "d4" not in updates and "reject" in updates["x"]
+    assert updates["y"]["write_type"] == "create"
+    assert hub.write.call_count == 2
+    assert hub.write.call_args.args[2]["new_decisions"] == incoming[:1]
+
+
+@pytest.mark.parametrize("choice", ["partial:d4.c1", {"choice": "partial:d4.c1"}])
+def test_valid_partial_choice_survives_a_corrupt_sibling_pair_without_losing_its_constraints(
+    choice,
+):
+    from memos.project_memory.decision_select import status_matches
+
+    inputs = {
+        "history_candidates": {"x": ["d4", "d3"]},
+        "history_clauses": {"d4": {"d4.c1": "Pool is 8."}, "d3": {"d3.c1": "Other."}},
+        "existing_decisions": [event("d4", 1), event("d3", 1)],
+        "new_decisions": [event("x", 2)],
+    }
+    matches, invalid = status_matches(
+        inputs,
+        {"answers": {"x": "matched", "x:d4": choice, "x:d3": []}},
+        [change("d4", "archived", "x"), dict(change("x", "active"), write_type="overwrite")],
+    )
+    assert not invalid
+    assert matches["x"] == [
+        {
+            "id": "d4",
+            "clause": "d4.c1",
+            "clause_text": "Pool is 8.",
+            "relation": "possible_partial_replace",
+        }
+    ]
