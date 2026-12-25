@@ -124,3 +124,49 @@ def test_ambiguous_historical_selection_cannot_guess_between_same_rule_revisions
     assert hub.write.call_count == 2 and not changes["draft_entries"]["edit"]["entries"]
     db.commit(store, changes)
     assert fetch(store)["New rule"]["status"] == 0
+
+
+def test_overlapping_fixed_history_edits_rejudge_only_the_new_revision(setup, monkeypatch):
+    from unittest.mock import Mock
+
+    from memos.project_memory.add_merge import prepare_merge
+
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_SELECT", "false")
+    store, _, _, _, space, _ = setup
+    db.commit(store, prepare(store, db.stage(store, space, "seed", 1, "Old limit: 1")))
+    live = prepare(store, db.stage(store, space, "live", 2, "New limit: 10"), overwrite)
+    db.commit(store, live)
+
+    def fix(old, key):
+        alias = old[0]["history"][0]["id"]
+        return [
+            db.change(alias, "archived", key),
+            dict(db.change(key, "active"), write_type="modify", target_mode="fixed"),
+        ]
+
+    later = db.stage(store, space, "later", 4, "Old limit: 4")
+    waiting = prepare(store, later, fix)
+    first = prepare(store, db.stage(store, space, "first", 3, "Old limit: 3"), fix)
+    db.commit(store, first)
+    (failure,) = db.commit(store, waiting)["entries_failed"]
+    assert failure["roots"] == [root_of(first)]
+    later["staging_episode"]["drafts"][0]["decision_edit"] = failure["decision_edit"]
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_SELECT", "true")
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_STATUS_TOP_K", "3")
+    hub = Mock()
+
+    def retry(scope, prompt, inputs):
+        (revised,) = inputs["existing_decisions"]
+        (incoming,) = inputs["new_decisions"]
+        assert revised["content"] == "Old limit: 3"
+        assert incoming["required_target"] == revised["id"]
+        return {"actions": modify([revised], incoming["id"]), "partial_replacements": []}
+
+    hub.write.side_effect = retry
+    changes = prepare_merge(hub, later, store=store)
+    hub.judge.assert_not_called()
+    hub.write.assert_called_once()
+    with store.transaction() as cur:
+        assert not db.commit_changeset(cur, "later", changes, key="later:2").get("entries_failed")
+    assert fetch(store)["Old limit: 4"]["parent_decision_id"] == root_of(live)
+    assert fetch(store)["New limit: 10"]["status"] == 0
