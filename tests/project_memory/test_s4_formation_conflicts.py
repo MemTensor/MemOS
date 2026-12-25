@@ -1,0 +1,188 @@
+"""Detached Formation keeps the same operation gates as a worker-owned S4."""
+
+from unittest.mock import Mock
+
+import pytest
+
+from memos.project_dbs import sql
+from memos.project_memory import add_runtime
+from memos.project_memory.add_store import json_value
+from memos.project_memory.formation_run import FormationRun
+from tests.project_memory import test_add_runtime as queue
+from tests.project_memory.helpers import task_status
+
+
+store, add_store = queue.store, queue.add_store
+
+
+@pytest.fixture
+def pending(store, project_db, monkeypatch):
+    runtime = queue._settled_runtime(store, project_db, queue._staging_hub())
+    with monkeypatch.context() as m:
+        m.setattr(runtime, "_complete_formation", lambda plan, **kw: {"ran": False})
+        runtime.flush("test")
+    (plan,) = add_runtime.pending_formation_plans(store, "test")
+    return runtime, plan
+
+
+@pytest.mark.parametrize(
+    ("deferred", "reason"), [(False, "VERSION_CONFLICT"), (True, "HOT_QUEUE_WAIT")]
+)
+def test_formation_conflict_reclaims_do_not_spend_model_budget_or_split(
+    store, pending, monkeypatch, deferred, reason
+):
+    runtime, plan = pending
+    monkeypatch.setattr(add_runtime, "prepare_entries", Mock(return_value={}))
+    monkeypatch.setattr(
+        add_runtime,
+        "commit_formation",
+        Mock(
+            return_value={
+                "remaining_plan": plan,
+                "entries_failed": [{"reason": "version_conflict", "deferred": deferred}],
+            }
+        ),
+    )
+    log = Mock()
+    monkeypatch.setattr(add_runtime, "logger", log)
+    for _ in range(12):
+        outcome = runtime._complete_formation(plan)
+        assert outcome["reason"] == reason and not outcome["exhausted"]
+        data = store.load_episode(plan["attachment"]["owner"])["organize_result"]
+        assert data["formation_run"]["failures"] == 0
+        assert len(data["formation_plan"]["assignments"][0]["episodes"]) == 2
+    log.warning.assert_not_called()
+
+
+def test_upgrade_old_conflict_counter_cannot_preempt_the_new_clock(store, pending):
+    _, plan = pending
+    owner = plan["attachment"]["owner"]
+    with store.transaction() as cur:
+        cur.execute(
+            sql.MERGE_ORGANIZE_RESULT,
+            (
+                json_value(
+                    {
+                        "formation_run": {
+                            "key": plan["attachment"]["key"],
+                            "failures": 3,
+                            "reason": "VERSION_CONFLICT",
+                            "records": {"resume": True},
+                        }
+                    }
+                ),
+                owner,
+            ),
+        )
+    run = FormationRun(store, plan)
+    assert run.claim(False)[1] is None
+    assert run.state["failures"] == 0 and run.state["records"]["resume"]
+    run.release("MODEL_CALL_FAILED")
+    new = FormationRun(store, plan)
+    assert new.claim(False)[1] is None
+    new.release("VERSION_CONFLICT")
+    resumed = FormationRun(store, plan)
+    assert resumed.claim(False)[1] is None
+    assert resumed.state["failures"] == 1
+
+
+@pytest.mark.parametrize("failed_owner", [False, True])
+def test_formation_timeout_only_fails_affected_member_and_keeps_topic_receipts(
+    store, project_db, pending, failed_owner
+):
+    runtime, plan = pending
+    owner = plan["attachment"]["owner"]
+    with store.transaction() as cur:
+        cur.execute("SELECT episode_id, task_ids FROM add_jobs")
+        tasks = {row["episode_id"]: row["task_ids"][0] for row in cur.fetchall()}
+        other = next(eid for eid in tasks if eid != owner)
+        failed, ok = (owner, other) if failed_owner else (other, owner)
+        plan["s4_conflicts"] = {
+            "lost": {
+                "episode_id": failed,
+                "ops": {
+                    "retry_a": {
+                        "entry_id": "a",
+                        "state": "timed_out",
+                        "first_conflict_at": 0,
+                        "retries": 3,
+                    }
+                },
+            },
+            "saved": {
+                "episode_id": ok,
+                "ops": {
+                    "retry_b": {
+                        "entry_id": "b",
+                        "state": "committed",
+                        "retries": 0,
+                    }
+                },
+            },
+        }
+        cur.execute(sql.MERGE_ORGANIZE_RESULT, (json_value({"formation_plan": plan}), owner))
+    result = runtime._complete_formation(plan)
+    assert result["reason"] == "VERSION_CONFLICT_RETRY_EXHAUSTED" and result["exhausted"]
+    assert result["topic_ids"] and not add_runtime.pending_formation_plans(store, "test")
+    for eid in tasks:
+        state = task_status(store, project_db, tasks[eid])
+        assert state["status"] == ("failed" if eid == failed else "completed")
+        assert state["memory_views"]["project"]["memory_ids"] == result["topic_ids"]
+        episode = store.load_episode(eid)
+        assert episode["stage"] == 5 and not episode.get("error")
+        error = episode["organize_result"].get("formation_error")
+        if eid == failed:
+            assert error["reason"] == result["reason"] and error["attempt"] == 4
+            assert "retry_b" not in str(error)
+        else:
+            assert not error
+
+
+def test_real_partial_receipt_survives_reclaim_then_recovers(store, pending, monkeypatch):
+    from memos.project_memory import entry_publish
+
+    runtime, plan = pending
+    original = entry_publish._write_topics
+    attempted = []
+
+    def conflict(cursor, changes, *args):
+        decisions = {
+            did: item
+            for did, item in changes["draft_entries"].items()
+            if item["kind"] == "decision"
+        }
+        if not decisions:
+            return original(cursor, changes, *args)
+        attempted.append(set(decisions))
+        failures = []
+        for did, item in decisions.items():
+            (key,) = item["entries"]
+            item["modifications"] = {key: did}
+            failures.append(
+                {
+                    "entry_ids": [key],
+                    "draft_ids": [did],
+                    "entry_type": "decision",
+                    "write_type": "modify",
+                    "roots": [key],
+                    "reason": "version_conflict",
+                    "expected_version": 1,
+                    "actual_version": 2,
+                }
+            )
+        return {}, [], failures
+
+    with monkeypatch.context() as m:
+        m.setattr(entry_publish, "_write_topics", conflict)
+        for i in range(5):
+            result = runtime._complete_formation(plan)
+            assert result["reason"] == "VERSION_CONFLICT" and not result["exhausted"]
+            (plan,) = add_runtime.pending_formation_plans(store, "test")
+            ops = plan["s4_conflicts"]
+            assert len(ops) == 2
+            assert all(d["ops"][did]["retries"] == i for did, d in ops.items())
+            assert sum(d.get("warned", False) for d in ops.values()) == (2 if i == 4 else 0)
+    assert len(attempted) == 5 and all(ids == attempted[0] for ids in attempted)
+    result = runtime._complete_formation(plan)
+    assert result["ran"] and len(result["moved"]) == 2
+    assert not add_runtime.pending_formation_plans(store, "test")

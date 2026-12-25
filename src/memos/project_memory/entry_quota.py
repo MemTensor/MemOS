@@ -5,6 +5,25 @@ from typing import Any
 from .entry_conflicts import timed_out
 
 
+def formation_errors(plan: dict) -> dict[str, dict]:
+    """Keep a batch timeout local to its Episode, even after the plan is removed."""
+    errors = {}
+    for op in timed_out(plan):
+        eid = op["episode_id"]
+        error = errors.setdefault(
+            eid,
+            {
+                "reason": "VERSION_CONFLICT_RETRY_EXHAUSTED",
+                "retry_exhausted": True,
+                "attempt": 0,
+                "partial_result": {"commit_receipt": {"timed_out": []}},
+            },
+        )
+        error["attempt"] = max(error["attempt"], op["retries"] + 1)
+        error["partial_result"]["commit_receipt"]["timed_out"].append(op)
+    return errors
+
+
 def conflict_error(job: Any, plan: dict) -> dict | None:
     failed = timed_out(plan)
     if not failed:
