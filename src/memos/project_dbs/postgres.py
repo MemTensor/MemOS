@@ -53,7 +53,7 @@ from memos.project_dbs.item import (
 )
 from memos.project_dbs.lookup import execute_lookup, lookup_stage
 from memos.project_dbs.message_rows import rebuild_messages
-from memos.project_dbs.pool import ProjectConnectionPool, statement_ms
+from memos.project_dbs.pool import ProjectConnectionPool, checkout, statement_ms
 from memos.project_dbs.postgres_rows import (
     attach_entries,
     entries_from_rows,
@@ -280,7 +280,7 @@ class PostgresProjectDB(BaseProjectDB):
     @contextmanager
     def _tx(self) -> Generator[Any, None, None]:
         """One transaction per block: commit on success, rollback on error."""
-        conn = self.pool.getconn()
+        conn = checkout(self.pool)
         try:
             with conn, conn.cursor() as cur:
                 yield cur
@@ -302,7 +302,7 @@ class PostgresProjectDB(BaseProjectDB):
     def transaction(
         self, timeout_ms: float | None = None, *, snapshot: bool = True
     ) -> Generator[Any, None, None]:
-        conn = self.pool.getconn()
+        conn = checkout(self.pool)
         try:
             with conn, conn.cursor() as cur:
                 lookup_stage("setup")
