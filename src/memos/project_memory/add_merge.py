@@ -203,12 +203,13 @@ _BRIEF_REMINDER = (
     "Use evidence.timeline only to trim old context. "
     "Approach: include the exact governing value and unit when they define acceptance. "
     "Progress: one release note per distinct outcome or blocker, with its scope. "
-    "Exclude plans, future tasks and assignments from both sections. Stop after progress."
+    "Exclude plans, future tasks and assignments from both sections. Stop after progress. "
+    'Return a JSON object. Put the entire README in the "description" string with escaped newlines.'
 )
 
 _OUTPUT_FIELDS = {
     "summary": "<work and purpose>",
-    "description": "<README with an approach paragraph and progress bullets>",
+    "description": "<approach_prefix>\n<current approach>\n\n<progress_prefix>\n- <current progress>",
 }
 _KEY = re.compile(
     r"(?<![A-Za-z0-9_])(?:(?:[A-Za-z_][A-Za-z0-9_.-]*)?/[A-Za-z0-9_./-]*[A-Za-z0-9_-]"

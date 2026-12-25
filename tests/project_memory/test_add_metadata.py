@@ -897,3 +897,20 @@ def test_partial_overview_merges_preserve_the_other_field_and_ignore_a_joint_che
         (edit,) = prepare_merge(writer, out)["topics"]
         assert {k: edit["topic"][k] for k in old} == {**old, field: value}
         assert assignment["metadata"] == old
+
+
+def test_description_example_puts_both_sections_in_one_json_string():
+    import json
+
+    from memos.project_memory.judge import split_prompt
+
+    writer = Writer({"description": _status("已通过。")})
+    topic_metadata(writer, _topic(), _episodes(), field="topic_description")
+    system, _ = split_prompt(writer.prompts[0])
+    example = json.loads(system.splitlines()[-1])
+    assert set(example) == {"description"}
+    content = example["description"]
+    assert content.startswith("<approach_prefix>\n")
+    assert "\n\n<progress_prefix>\n- " in content
+    assert "<plan_prefix>" not in content
+    assert "JSON object" in writer.inputs[0]["briefing"]
