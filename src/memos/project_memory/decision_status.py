@@ -20,7 +20,8 @@ from .add_store import json_value
 from .config import decision_partial_enabled, decision_selection_enabled, decision_status_top_k
 from .decision_actions import discard, independent_actions, normalize_writes
 from .decision_evidence import decision_subject, decision_text, supporting_quotes
-from .decision_join import apply_joins, joined_replays, objection_replays, validate_joins
+from .decision_history import history_aliases, known_rows, recent_history
+from .decision_join import apply_joins, confirmed, joined_replays, objection_replays, validate_joins
 from .decision_prompts import RESOLUTION_RETRY, SPLIT_RETRY, status_prompt
 from .decision_rebase import recover_edits, retry_sources
 from .decision_recall import prepare_vectors, retrieve, retrieve_candidates, status_guard
@@ -47,6 +48,7 @@ _ACTION_STATUS = {"active": ACTIVE, "archived": ARCHIVED, "conflict": CONFLICT}
 def _history_pairs(matches: dict[str, list[dict]], old: list[dict]) -> set[frozenset[str]]:
     """An objection inherits the historical matches of the decision it concerns."""
     pairs = set()
+    aliases = {r["id"]: r.get("history", []) for r in old}
     objections: dict[str, list[str]] = {}
     for row in old:
         if row["status"] == CONFLICT:
@@ -55,6 +57,7 @@ def _history_pairs(matches: dict[str, list[dict]], old: list[dict]) -> set[froze
         for item in targets:
             parent = item["id"]
             pairs.add(frozenset((key, parent)))
+            pairs.update(frozenset((key, row["id"])) for row in aliases.get(parent, ()))
             for objection in objections.get(parent, []):
                 pairs.add(frozenset((key, objection)))
     return pairs
@@ -179,7 +182,7 @@ def _judge(
     if not new:
         return {}
     inputs = {"existing_decisions": old, "new_decisions": new}
-    known = {r["id"]: r for r in old + new}
+    known = known_rows(old, new)
     pending = {r["id"] for r in new}
     pairs = None
     if history_matches is not None:
@@ -306,7 +309,7 @@ def _judge(
             for field in ("history_matches", "history_candidates"):
                 if field in inputs:
                     inputs[field] = {k: v for k, v in inputs[field].items() if k in pending}
-            known = {r["id"]: r for r in old + new}
+            known = known_rows(old, new)
     raise AssertionError("unreachable")
 
 
@@ -363,6 +366,7 @@ def _actions_by_id(result: dict, known: dict, pending: set) -> dict[str, dict]:
         "scope_quote",
         "write_type",
         "target_mode",
+        "confirmed_content",
         "updated_content",
         "inherit_from",
     }
@@ -388,6 +392,8 @@ def _actions_by_id(result: dict, known: dict, pending: set) -> dict[str, dict]:
             )
         if item.get("target_id") is not None and not isinstance(item["target_id"], str):
             raise ModelError("dec.status invalid target_id")
+        if "confirmed_content" in item and action != "join":
+            raise ModelError("dec.status confirmed_content is only valid on join")
         if "target_mode" in item and (
             key not in pending or item["target_mode"] not in ("fixed", "latest")
         ):
@@ -474,6 +480,7 @@ def _validate_writes(changes: dict, known: dict, pending: set) -> None:
 def _validated_status(result, old, new, known, pending, pairs, retained, matches=None) -> dict:
     changes = {}
     joins = {}
+    confirmations = {}
     rejected = {}
     for key, item in _actions_by_id(result, known, pending).items():
         if {"updated_content", "inherit_from"} & item.keys() and (
@@ -485,7 +492,18 @@ def _validated_status(result, old, new, known, pending, pairs, retained, matches
         if item["action"] == "join":
             if "scope_from" in item or "scope_quote" in item:
                 raise ModelError(f"dec.status join cannot change scope for {key}")
-            joins[key] = item.get("target_id")
+            target = item.get("target_id")
+            if "confirmed_content" in item and (
+                target not in known
+                or not confirmed(known[target]["content"], item["confirmed_content"])
+            ):
+                raise ModelError("dec.status invalid confirmation scope")
+            confirmations[key] = {
+                k: item[k] for k in ("target_mode", "confirmed_content") if k in item
+            }
+            if known.get(target, {}).get("status") == ARCHIVED:
+                confirmations[key]["target_mode"] = "fixed"
+            joins[key] = target
             continue
         reason = item.get("reason")
         if not isinstance(reason, str) or not reason.strip() or len(reason) > 500:
@@ -621,7 +639,11 @@ def _validated_status(result, old, new, known, pending, pairs, retained, matches
     validate_updates(changes, known, pending, replacements, matches or {})
     if retained is not None:
         retained.update(parts)
-    return {**changes, **rejected, **{key: {"join": target} for key, target in joins.items()}}
+    return {
+        **changes,
+        **rejected,
+        **{key: {"join": target, **confirmations[key]} for key, target in joins.items()},
+    }
 
 
 def _scoped(content: str, quote: str | None) -> str:
@@ -912,6 +934,7 @@ def plan_status(
             for key, source in sources.items():
                 candidates[key] = [source]
         prior = _read(cur, space, ids, selected=selection)
+        history = recent_history(cur, space, prior) if candidate_rows else []
     # Match the original evidence independently of the history selected for the model.
     # Reuse the existing replay path for receipts, indexing and later Topic binding.
     replays.update(objection_replays(candidate_rows, prior))
@@ -920,9 +943,10 @@ def plan_status(
         for key in replays:
             candidate_rows.pop(key, None)
     extra["basis"] = {
-        r["id"]: {"content": r["content"], "subject": decision_subject(r)} for r in prior
+        r["id"]: {"content": r["content"], "subject": decision_subject(r)}
+        for r in [*prior, *history]
     }
-    snapshot = _snapshot(prior)
+    snapshot = _snapshot([*prior, *history])
     recovered = recover_edits(rows, prior, sources, snapshot)
     for key in recovered:
         candidate_rows.pop(key, None)
@@ -961,6 +985,7 @@ def plan_status(
     # Short prompt-local ids avoid copying UUIDs and grant no access to arbitrary rows.
     keys = [r["id"] for r in old + new]
     labels = {k: f"d{i}" for i, k in enumerate(keys)}
+    history_aliases(old, history, labels)
     by_label = {v: k for k, v in labels.items()}
     for r in old + new:
         if r["id"] in sources:
@@ -1009,6 +1034,7 @@ def plan_status(
     joins = {by_label[k]: by_label[c["join"]] for k, c in changes.items() if "join" in c}
     if joins:
         extra["joins"] = joins
+        extra["confirmations"] = {by_label[k]: c for k, c in changes.items() if "join" in c}
         changes = {k: c for k, c in changes.items() if "join" not in c}
     if retained:
         extra["retained"] = materialize_retained(space, retained, by_label, snapshot, rows)
@@ -1179,7 +1205,8 @@ def apply_status(
             }
     attach_sources(cur, space, pending, changes, witnesses)
     if joins := batch.get("joins"):
-        affected.update(apply_joins(cur, space, joins, pending, active, changes))
+        eligible = active | {r["id"] for r in prior if r["status"] == ARCHIVED}
+        affected.update(apply_joins(cur, space, joins, pending, eligible, changes))
     # Insert active parents first, including those targeted by an existing conflict.
     for key, r in sorted(pending.items(), key=lambda kv: changes[kv[0]]["status"]):
         affected.update(r["topic_ids"])

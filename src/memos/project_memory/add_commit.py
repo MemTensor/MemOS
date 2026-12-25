@@ -396,6 +396,8 @@ def _write_topics(
             from .entry_groups import apply_groups
 
             affected = apply_groups(cursor, space, batch, ids, scoped, failures)
+            for draft_id, targets in batch.get("join_results", {}).items():
+                changeset["draft_entries"][draft_id]["entries"] = targets
         else:
             affected = apply_status(cursor, space, batch, ids, scoped)
         if affected:

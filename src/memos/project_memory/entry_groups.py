@@ -47,7 +47,7 @@ def decision_groups(batch: dict) -> Iterator[set[str]]:
                 *extra.get("supersedes", []),
             ]
         )
-    edges.extend([key, value[1]] for key, value in batch["snapshot"].items())
+    edges.extend([key, value[1]] for key, value in batch["snapshot"].items() if value[0] == 2)
     edges.extend([key, value.get("target_id")] for key, value in batch["updates"].items())
     for key, value in batch.get("retained", {}).items():
         edges.append([key, value["old_id"], *value["replaced_by"]])
@@ -140,8 +140,10 @@ def _overwrite(
 def apply_groups(
     cur: Any, space: str, batch: dict, ids: dict, scoped: dict, failures: list[dict]
 ) -> set[str]:
+    from .decision_join import apply_existing_joins
     from .decision_status import _read, _snapshot, apply_status
 
+    batch, affected = apply_existing_joins(cur, space, batch, ids, scoped)
     rows, snapshot = batch["rows"], batch["snapshot"]
     groups = list(decision_groups(batch))
     targets = {key for group in groups for key in group if key in snapshot or key in rows}
@@ -156,7 +158,6 @@ def apply_groups(
     current = _snapshot(prior)
     changed = {k for k in targets if snapshot.get(k) != current.get(k)}
     dirty.update(changed)
-    affected = set()
     destinations = {**replays, **batch.get("joins", {})}
     for group in groups:
         incoming = sorted(group.intersection(rows))
