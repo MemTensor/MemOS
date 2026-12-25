@@ -2427,8 +2427,14 @@ def _edit_queues(schema: str, *, scoped: bool = False) -> str:
         SELECT episode_id,op,pos,min(pos) OVER q AS first_pos,
             max(pos) FILTER (WHERE held) OVER q AS holder
         FROM destinations WINDOW q AS (PARTITION BY space_id,id)
-    ), waiting_ops AS MATERIALIZED (
+    ), waiting_ops AS (
         SELECT episode_id,op FROM positions WHERE pos>first_pos OR pos<holder
+        UNION
+        -- Mirror entry_hot.defer_groups. Propagate only through resolved roots
+        -- of this job. UNION deduplicates operations and stops cycles.
+        SELECT peer.episode_id,peer.op FROM waiting_ops w
+        JOIN destinations d ON d.episode_id=w.episode_id AND d.op=w.op
+        JOIN destinations peer ON peer.episode_id=d.episode_id AND peer.id=d.id AND peer.op<>d.op
     )"""
 
 

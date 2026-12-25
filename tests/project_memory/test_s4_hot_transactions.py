@@ -327,3 +327,129 @@ def test_formation_and_s4_share_the_hot_queue_but_not_across_spaces(
             queues.release(space, job.lease_token)
         queues.release(space, run.token)
         queues.release(other, isolated.lease_token)
+
+
+def _edit_waiter(store, space, eid, entered, kind, roots, *, formation=False, persisted=True):
+    decisions.stage(store, space, eid, 5, "pool")
+    changes = {"draft_entries": {eid: {"kind": kind, "entries": list(roots)}}}
+    failures = [
+        {
+            "entry_type": kind,
+            "entry_ids": [key],
+            "write_type": "modify" if kind == "decision" else "update",
+            "roots": targets,
+            "reason": "version_conflict",
+            "chat_time": "2026-01-05T12:00:00+00:00",
+            "queued_at": entered,
+        }
+        for key, targets in roots.items()
+    ]
+    hot = entry_hot.registration(changes, failures, 0)
+    draft = {"draft_id": eid, "retry_entry_ids": sorted(roots)}
+    episode = {"id": eid, "drafts": [draft]}
+    plan = {
+        "space_id": space,
+        "attachment": {"owner": eid, "key": "assigned"},
+        "assignments": [{"episodes": [episode], "overview_done": True}],
+    }
+    data = {"s4_hot": hot}
+    if persisted:
+        data["formation_plan" if formation else "topic_plan"] = plan
+    with store.transaction() as cur:
+        cur.execute(
+            "UPDATE add_jobs SET stage=%s,organize_result=organize_result||%s WHERE episode_id=%s",
+            (5 if formation else 4, json_value(data), eid),
+        )
+    return plan, hot, draft
+
+
+@pytest.mark.parametrize("kind", ["decision", "experience"])
+@pytest.mark.parametrize("mode", ["worker", "formation", "without_plan"])
+def test_fully_blocked_multi_root_operations_are_never_claimed(
+    add_store, project_db, space, kind, mode
+):
+    _edit_waiter(add_store, space, "leader", 1, kind, {"first": ["a"]})
+    formation = mode == "formation"
+    plan, _, _ = _edit_waiter(
+        add_store,
+        space,
+        "follower",
+        2,
+        kind,
+        {"third": ["c"], "second": ["b", "c"], "first": ["a", "b"]},
+        formation=formation,
+        persisted=mode != "without_plan",
+    )
+    head = project_db.claim_job(STAGE, LEASE)
+    assert head.episode_id == "leader"
+    if formation:
+        run = FormationRun(add_store, plan)
+        assert run.claim(False) == (None, "HOT_QUEUE_WAIT")
+    else:
+        assert project_db.claim_job(STAGE, LEASE) is None
+    with add_store.transaction(readonly=True) as cur:
+        cur.execute("SELECT stage_events FROM add_jobs WHERE episode_id='follower'")
+        assert not cur.fetchone()["stage_events"]
+    project_db.advance_job(None, head, AddStage.DONE)
+    if formation:
+        assert run.claim(False) == (plan, None)
+    else:
+        assert project_db.claim_job(STAGE, LEASE).episode_id == "follower"
+
+
+def test_twice_superseded_key_defers_linked_groups_only_not_other_edits_of_same_draft(
+    add_store, project_db, space
+):
+    from tests.project_memory.test_decision_s4_targets import prepare, root_of
+
+    versions = []
+    for day in (1, 2, 3):
+        plan = decisions.stage(add_store, space, f"version-{day}", day, f"pool size {day}")
+        changes = prepare(add_store, plan, decisions.active if day == 1 else modify)
+        decisions.commit(add_store, changes)
+        versions.append(root_of(changes))
+    assert len(set(versions)) == 3
+    original, middle, live = versions
+    _edit_waiter(add_store, space, "leader", 1, "decision", {"x": [original]})
+    plan, hot, draft = _edit_waiter(
+        add_store,
+        space,
+        "follower",
+        2,
+        "decision",
+        {
+            "tail": ["extra"],
+            "sibling": ["shared", "extra"],
+            "first": [middle, "shared"],
+            "second": [live],
+            "free": ["free"],
+        },
+    )
+    first, second = (project_db.claim_job(STAGE, LEASE) for _ in range(2))
+    assert (first.episode_id, second.episode_id) == ("leader", "follower")
+    assert _take(add_store, first, "decision:" + original)
+    try:
+        assert queues.held(space, first.lease_token) == ["decision:" + live]
+        deferred = []
+        assert acquire(
+            add_store,
+            space,
+            second.episode_id,
+            second.lease_token,
+            hot["keys"],
+            plan=plan,
+            deferred=deferred,
+        )
+        assert queues.held(space, second.lease_token) == ["decision:free"]
+        assert draft["retry_entry_ids"] == ["free"]
+        assert {g["failure"]["entry_ids"][0] for g in deferred} == {
+            "first",
+            "second",
+            "sibling",
+            "tail",
+        }
+        with add_store.transaction(readonly=True) as cur:
+            assert entry_hot.reserved(cur, space, second.episode_id, []) == {"decision:" + live}
+    finally:
+        queues.release(space, first.lease_token)
+        queues.release(space, second.lease_token)
