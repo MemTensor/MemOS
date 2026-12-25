@@ -3,7 +3,7 @@
     <a href="https://memos.openmem.net/">
       <img src="https://statics.memtensor.com.cn/logo/memos_color_m.png" alt="MemOS Logo" width="48"/>
     </a>&nbsp;
-    MemOS 2.0&ensp;Stardust（星尘）
+    MemOS 3.0
   </h1>
 
   <p align="center">
@@ -16,7 +16,7 @@
   </p>
 
   <p align="center">
-    <strong>Give your Agent persistent memory and the ability to grow.</strong><br/>
+    <strong>From Individual Intelligence to Collective Evolution.</strong><br/>
   </p>
 
   <p align="center">
@@ -30,32 +30,51 @@
 
 
 <div align="center">
-  <img width="1660" alt="MemOS agent ecosystem: OpenClaw, Hermes, and DeepSeek Harness" src="./assets/readme/memos-agent-ecosystem.png" />
+  <img width="1660" alt="MemOS 3.0 Project Memory. Two engineers and their AI agents share a notebook as they turn a paper bird sketch into a working mechanical bird." src="./assets/readme/memos-project-memory.png" />
 </div>
 
 > [!TIP]
-> **New: Connect MemOS to DeepSeek Harness (`dsh`)**
+> **New in MemOS 3.0 · Project Memory**
 >
-> Add automatic recall, background capture, hybrid retrieval, and a local Memory Viewer to DeepSeek Harness—powered by the same MemOS core used across agent ecosystems.
+> A teammate working in Codex can find a solution you tested in Claude Code. Connect both agents to the same project Space so team members can search the project records they have permission to access.
 >
-> **[Get started →](#memos-plugin)**
+> [Explore Project Memory](#project-memory-overview) · [Set up the Project Memory plugin](#project-memory) · [Plugins for OpenClaw, Hermes, and DeepSeek Harness](#memos-plugin)
 
 ---
 
-## 👾 MemOS: Memory Operating System for LLM & AI Agents
+## 👾 MemOS — A Memory Operating System for LLMs and AI Agents
 
-**MemOS** is a Memory Operating System for LLMs and AI agents that unifies **store / retrieve / manage** for long-term memory, enabling **context-aware and personalized** interactions with **KB**, **multi-modal**, **tool memory**, and **enterprise-grade** optimizations built in.
+**MemOS** is an open-source memory operating system for large language models and AI agents. It provides a common API for storing, retrieving, and managing long-term memory. Agents can recall past conversations and user preferences, search documents and images in knowledge bases, and learn from previous tool calls.
 
 ### Key Features
 
-- **Unified Memory API**: A single API to add, retrieve, edit, and delete memory—structured as a graph, inspectable and editable by design, not a black-box embedding store.
-- **Multi-Modal Memory**: Natively supports text, images, tool traces, and personas, retrieved and reasoned together in one memory system.
-- **Multi-Cube Knowledge Base Management**: Manage multiple knowledge bases as composable memory cubes, enabling isolation, controlled sharing, and dynamic composition across users, projects, and agents.
-- **Asynchronous Ingestion via MemScheduler**: Run memory operations asynchronously with millisecond-level latency for production stability under high concurrency.
-- **Memory Feedback & Correction**: Refine memory with natural-language feedback—correcting, supplementing, or replacing existing memories over time.
+- The **unified memory API** lets you add, retrieve, update, and delete memories. You can inspect and edit memories organized as a graph.
+- **Multimodal memory** supports text, images, and tool traces. Retrieval can take user profiles and preferences into account.
+- **MemCubes** let you combine multiple knowledge bases and control which users, projects, and agents can access them.
+- **MemScheduler** extracts and updates memories asynchronously to reduce wait times under heavy load.
+- **Natural language feedback** lets users correct, expand, or replace existing memories.
+- **[Project Memory](#project-memory-overview)**, new in 3.0, lets people and agents share progress, decisions, and practical experience across a project.
 
+<a id="project-memory-overview"></a>
 
-### News
+## 🧠 Project Memory
+
+**Project Memory is the long-term memory a team and its AI agents build together as they work on a project.** It tracks how far the work has progressed, why the team made a decision, and which approaches worked under which conditions.
+
+Once team members connect their agents to the same project Space, MemOS extracts **progress updates, decisions, and lessons learned** from conversations and tool traces saved to that Space. MemOS groups related records by topic and preserves their sources. Team members and their agents can search for context relevant to the current task. Access depends on their permissions.
+
+### How Project Memory helps teams
+
+- **Spend less time on handoffs.** When someone takes over a task, switches agents, or starts a new session, they can pick up where work stopped and see which questions are still open.
+- **Keep track of changing decisions.** MemOS distinguishes current decisions from earlier versions and unresolved objections. When requirements change, you can trace the reasons and check which conditions still apply.
+- **Avoid repeating failed experiments.** Project Memory distinguishes verified methods, untested proposals, and failed attempts. Agents can use past results to judge whether an approach fits a new task.
+- **Connect independent discoveries.** An agent can draw on findings from teammates who worked on a problem separately and propose a solution that combines their work. The team can test the proposal and save the results for the next task.
+
+[Set up the plugin](#project-memory) · [How MemOS tracks decision history](./src/memos/project_memory/DECISION_STATUS.md) · [Self-host Project Memory](./docker/project-memory/README.md)
+
+## 📰 News
+
+- **MemOS 3.0** · The [Project Memory plugin](#project-memory) supports Claude Code, Codex CLI, and other clients. Browse decisions, lessons learned, and a timeline for each topic in the Viewer.
 
 - **2026-08-17** · 🐋 **MemOS Connects with DeepSeek Harness**
   MemOS now brings persistent memory to **DeepSeek Harness** through both local and cloud plugins. DSH can automatically recall relevant context before a task and retain new experience after a successful turn, without modifying its core.
@@ -74,7 +93,7 @@
 
 ## 📊 Performance
 
-MemOS leads across multiple benchmarks — evaluated against mainstream commercial memory products across 5 user memory and 5 agent memory tasks.
+These MemOS 2.0 results cover five user memory benchmarks and five agent tasks. This evaluation predates Project Memory.
 
 
 | Benchmark       | Score |
@@ -91,28 +110,25 @@ MemOS leads across multiple benchmarks — evaluated against mainstream commerci
 | BrowseComp-Plus | 23.85 |
 
 
-Evaluated via OmniMemEval — [https://github.com/MemTensor/OmniMemEval](https://github.com/MemTensor/OmniMemEval).
+[OmniMemEval](https://github.com/MemTensor/OmniMemEval) · [Evaluation guide](./docs/en/open_source/evaluation/overview.md)
 
 ## 🎯 What MemOS Is For
 
-MemOS gives AI agents long-term memory. Common uses:
-
-- AI assistants with consistent, context-rich conversations
-- Customer support that recalls past tickets and user history
-- Personalized agents that adapt to individual preferences
-- Multi-agent collaboration with shared or isolated memory
+- **AI assistants** can resume unfinished tasks across sessions.
+- **Customer support systems** can combine past tickets, user history, and knowledge base articles to answer questions.
+- **Personalized agents** can remember preferences and update them as users give feedback.
+- **Multi-agent applications** can share memory for a task or keep each agent's memory separate.
+- **Development teams** can look up experiments, design decisions, and known issues from their teammates' work.
 
 ## 🚀 Quick Start
 
-MemOS is built around four entry points. Pick the one that matches your scenario.
-
-
-|              | Cloud API               | Self-Host          | MemOS Cloud Plugin       | Local Plugin                                     |
-| ------------ | ----------------------- | ------------------ | ------------------------ | ------------------------------------------------ |
-| Best for     | Your app, fully managed | Teams on own infra | OpenClaw users, zero ops | DeepSeek Harness, Hermes, or OpenClaw; on-device |
-| Setup        | Get an API key          | docker compose up  | openclaw plugins install | npm install + agent-specific setup               |
-| Infra needed | None (hosted)           | Neo4j + Qdrant     | None (uses MemOS Cloud)  | None (local SQLite)                              |
-| Data lives   | MemOS Cloud             | Your servers       | MemOS Cloud              | Your machine                                     |
+| Option | Best for | Setup | Data storage |
+| --- | --- | --- | --- |
+| Cloud API | Adding managed memory to your own application | Get an API key | MemOS Cloud |
+| Self-hosted service | Running MemOS on your infrastructure | Docker Compose with Neo4j and Qdrant | Your servers |
+| [MemOS Cloud plugin](#memos-plugin) | Cloud memory for OpenClaw or DeepSeek Harness | Install the plugin in your agent | MemOS Cloud |
+| [Local plugin](#local-plugin) | Local memory for DeepSeek Harness, Hermes, or OpenClaw | Run the installer | Local SQLite database |
+| [Project Memory plugin](#project-memory) | Sharing project context across Claude Code, Codex, and other agents | Install the plugin and connect a Space | Local session traces and shared memory in the server-side Space |
 
 ### ☁️ Use the Cloud API (Hosted)
 
@@ -179,7 +195,7 @@ cd src
 uvicorn memos.api.server_api:app --host 0.0.0.0 --port 8000 --workers 1
 ```
 
-See [`docker/.env.example-full`](./docker/.env.example-full) for all configuration options (LLM provider, embedder, vector DB, graph DB, scheduler). The full deployment guide is at [https://memos-docs.openmem.net/open_source/getting_started/rest_api_server/](https://memos-docs.openmem.net/open_source/getting_started/rest_api_server/).
+See [`docker/.env.example`](./docker/.env.example) and the [REST API deployment guide](https://memos-docs.openmem.net/open_source/getting_started/rest_api_server/) for model, embedder, storage, and scheduler settings. To self-host Project Memory, use the [dedicated deployment configuration](./docker/project-memory/README.md).
 
 **Try the API:**
 
@@ -217,12 +233,11 @@ print(res.json())
 
 ### 🧠 MemOS Plugin: Persistent Memory for Your AI Agents ✨
 
-MemOS gives OpenClaw, Hermes, and DeepSeek Harness a shared local memory core; the managed ***MemOS Cloud Plugin*** is available for OpenClaw and DeepSeek Harness 🏃🏻
-
-| 🔌 Plugin                                                                                                     | 💡 Core Features | 🧩 Resources                                                                                                                                                                                                                                                                   |
-| ------------------------------------------------------------------------------------------------------------- | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| 🧠 **[memos-local-plugin 2.0](https://github.com/MemTensor/MemOS/tree/main/apps/memos-local-plugin)**         |                  | 🌐 [Website](https://memos-claw.openmem.net/) · 📖 [Docs](https://memos-docs.openmem.net/cn/openclaw/local_plugin) · 🐙 [GitHub](https://github.com/MemTensor/MemOS/tree/main/apps/memos-local-plugin) · 📦 [NPM](https://www.npmjs.com/package/@memtensor/memos-local-plugin) |
-| ☁️ **[MemOS Cloud Plugin](https://github.com/MemTensor/MemOS/tree/main/apps/MemOS-Cloud-OpenClaw-Plugin)**    |                  | 🖥️ [MemOS Dashboard](https://memos-dashboard.openmem.net/login/) · 📖 [Full Tutorial](https://memos-docs.openmem.net/openclaw/guide#_4-update-plugin)                                                                                                                         |
+| Plugin | Core features | Resources |
+| --- | --- | --- |
+| [MemOS Cloud plugin](./apps/MemOS-Cloud-OpenClaw-Plugin/README.md) | Recall memories before a conversation and save new messages afterward | [Dashboard](https://memos-dashboard.openmem.net/login/) · [Tutorial](https://memos-docs.openmem.net/openclaw/guide#_4-update-plugin) |
+| [memos-local-plugin 2.0](./apps/memos-local-plugin/README.md) | Local storage, hybrid retrieval, skill evolution, and a memory viewer | [Website](https://memos-claw.openmem.net/) · [Docs](./docs/en/openclaw/local_plugin.md) · [NPM](https://www.npmjs.com/package/@memtensor/memos-local-plugin) |
+| [Project Memory plugin](./apps/memos-project-memory-plugin/README.md) | Share decisions, progress, and lessons learned with links to their sources | [Setup](#project-memory) · [Decision history](./src/memos/project_memory/DECISION_STATUS.md) |
 
 #### 1. MemOS Cloud Plugin
 
@@ -274,6 +289,8 @@ Connect DeepSeek Harness to MemOS Cloud through its native plugin mechanism. Bef
 
 The cloud plugin is fail-open: a temporary MemOS Cloud outage does not interrupt the current DSH task.
 
+<a id="local-plugin"></a>
+
 #### 2. Local Plugin (OpenClaw, Hermes, and DeepSeek Harness)
 
 You use DeepSeek Harness, Hermes Agent, or OpenClaw and want 100% on-device memory — nothing leaves your machine.
@@ -305,6 +322,31 @@ irm https://raw.githubusercontent.com/MemTensor/MemOS/main/apps/memos-local-plug
 Requires Node.js and an already-installed DeepSeek Harness, OpenClaw, or Hermes. The installer deploys MemOS to the selected agent runtime; the DeepSeek Harness target installs it as an out-of-tree DSH bundle, while the OpenClaw and Hermes targets write the initial `config.yaml` in their respective agent homes.
 
 Features: hybrid retrieval (FTS5 + vector), smart dedup, tiered skill evolution (L1 traces / L2 policies / L3 world model), multi-agent collaboration, local-first SQLite storage.
+
+<a id="project-memory"></a>
+
+#### 3. Project Memory Plugin (Claude Code, Codex CLI, and more)
+
+You'll need Node.js 24.12.0 or later, npm, a MemOS service URL with Project Memory enabled, and an API key.
+
+> [!IMPORTANT]
+> During deployment, the plugin connects any agents it detects on its default list and starts recording their session traces locally. Once you configure a cloud connection, the plugin may automatically upload conversations, tool arguments, and results. By default, connecting a new Space also uploads up to 1,000 complete turns from the past 7 days. Review [data collection and uploads](./apps/memos-project-memory-plugin/README.md#数据与隐私) before installing.
+
+From the repository root on the `project-memory` branch, run the following commands.
+
+```bash
+cd apps/memos-project-memory-plugin
+npm ci
+npm run deploy
+npm run viewer
+```
+
+1. Open **Agent Integration** in the Viewer. Check which agents are connected, review their permissions, and remove any integrations you don't need.
+2. In **Settings**, adjust **Automatic History Upload** before configuring **Cloud Connection**.
+3. In **Projects & Spaces**, select an agent and a local project. Create a Space or connect an existing one. Connect each agent separately, even when the agents use the same directory.
+4. Reload the agent and start a new session in the project directory. MemOS processes new records in the background. Open **Memories** to see the results.
+
+[Supported clients and configuration](./apps/memos-project-memory-plugin/README.md) · [Self-host Project Memory](./docker/project-memory/README.md)
 
 ## 🤝 Community
 
