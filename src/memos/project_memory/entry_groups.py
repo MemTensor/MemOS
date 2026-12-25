@@ -170,7 +170,11 @@ def apply_groups(
         if blocked:
             failures.extend(blocked)
             continue
-        if not group.isdisjoint(dirty):
+        from .decision_targets import historical_edits
+
+        historical = historical_edits(batch, prior, incoming)
+        historical_ids = {r["id"] for r in historical.values()}
+        if not group.isdisjoint(dirty - historical_ids):
             if not set(incoming).intersection(actual):
                 applied = _overwrite(cur, space, batch, incoming, group, ids, scoped)
                 if applied is not None:
@@ -198,6 +202,9 @@ def apply_groups(
             field: {k: v for k, v in batch.get(field, {}).items() if k in group}
             for field in ("rows", "snapshot", "updates", "retained", "joins", "joined_replays")
         }
+        if historical:
+            part["historical"] = historical
+            part["snapshot"].update({source: current[source] for source in historical_ids})
         cur.execute(sql.savepoint("decision_group"))
         affected.update(
             apply_status(

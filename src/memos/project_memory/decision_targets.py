@@ -108,3 +108,31 @@ def modify_failure(cur: Any, space: str, batch: dict, key: str, current: dict) -
             }
         return failure
     return None
+
+
+def historical_edits(batch: dict, prior: list[dict], incoming: list[str]) -> dict:
+    """Run only after checking version, item queue and the message-time target."""
+    archived = {r["id"]: r for r in prior if r["status"] == 1 and r["parent_decision_id"]}
+    targets = {}
+    for key in incoming:
+        if batch["updates"].get(key, {}).get("write_type") != "modify":
+            continue
+        sources = batch["rows"][key]["extra"].get("supersedes", ())
+        if len(sources) == 1 and sources[0] in archived:
+            targets[key] = archived[sources[0]]
+    return targets
+
+
+def advance_history(cur: Any, space: str, source: str, target: str, version: int) -> None:
+    from .add_merge import StaleSnapshot
+    from .add_store import json_value
+
+    metadata = {"successor_kind": "modify", "successor_id": target, "item_version": version + 1}
+    cur.execute(
+        """UPDATE project_entries SET extra=extra || %s::jsonb,version=version+1,
+        update_time=clock_timestamp() WHERE space_id=%s AND id=%s
+        AND entry_type='decision' AND status=1""",
+        (json_value(metadata), space, source),
+    )
+    if cur.rowcount != 1:
+        raise StaleSnapshot("dec.status historical revision lost its predecessor")

@@ -170,3 +170,39 @@ def test_modify_conflict_diagnostics_distinguish_queue_from_version(setup, monke
     assert failure["actual_version"] == (2 if race == "modify" else 1)
     assert failure.get("deferred", False) == (race != "modify")
     assert "new" not in fetch(store)
+
+
+def test_locked_projection_uses_the_logical_version_without_reading_all_sources():
+    from unittest.mock import Mock
+
+    from memos.project_memory.decision_status import _read
+
+    cur = Mock()
+    cur.fetchall.return_value = [{"id": "d", "version": 7, "status": 0}]
+    assert _read(cur, "scope", ["d"], lock=True, selected=[])[0]["version"] == 7
+    cur.execute.assert_called_once()
+
+
+@pytest.mark.parametrize(("mode", "day"), [("latest", 2), ("fixed", 6)])
+def test_modify_stays_on_history_when_later_overwrite_wins(setup, mode, day):
+    store, _, _, _, space, _ = setup
+    seed = prepare(store, db.stage(store, space, "pool", 1, "pool"))
+    db.commit(store, seed)
+
+    def edit(old, key):
+        archive, action = modify(old, key)
+        return [
+            archive,
+            dict(action, target_mode=mode, updated_content="pool 16", inherit_from=[old[0]["id"]]),
+        ]
+
+    waiting = prepare(store, db.stage(store, space, "later", day, "pool 16"), edit)
+    current = prepare(store, db.stage(store, space, "current", 4, "pool 24"), overwrite)
+    db.commit(store, current)
+    assert not db.commit(store, waiting).get("entries_failed")
+    rows = fetch(store)
+    assert rows["pool 16"]["status"] == rows["pool"]["status"] == 1
+    assert rows["pool 16"]["parent_decision_id"] == root_of(current)
+    assert rows["pool 16"]["extra"]["item_version"] == 2
+    assert rows["pool 16"]["extra"]["sources"][-1]["quote"] == "pool"
+    assert rows["pool 24"]["status"] == 0 and rows["pool 24"]["extra"]["item_version"] == 1
