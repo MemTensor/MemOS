@@ -861,6 +861,7 @@ def test_read_and_list_contract(client, service):
         "space_id",
         "content",
         "create_time",
+        "chat_time",
         "user_ids",
         "sources",
         "relativity",
@@ -1354,7 +1355,7 @@ def test_timeline_hides_synthetic_and_repeated_facts_before_ranking(client, serv
         assert cur.fetchone()[0] == 4
 
 
-def test_timeline_search_projects_source_time_without_changing_entry_shape(client, service):
+def test_timeline_search_separates_creation_and_message_times(client, service):
     with sql(service.store) as cur:
         cur.execute("""
             UPDATE project_entries SET create_time='2026-12-12T12:00:00Z',
@@ -1364,14 +1365,41 @@ def test_timeline_search_projects_source_time_without_changing_entry_shape(clien
     project = search(client).json()["data"]["project_mem"]
     (event,) = project["timelines"]
     assert event["content"] == "release complete"
-    assert "chat_time" not in event
     assert datetime.fromisoformat(event["create_time"]) == datetime.fromisoformat(
+        "2026-12-12T12:00:00Z"
+    )
+    assert datetime.fromisoformat(event["chat_time"]) == datetime.fromisoformat(
         "2026-12-01T00:00:00Z"
     )
     assert datetime.fromisoformat(project["decisions"][0]["create_time"]) == datetime.fromisoformat(
         "2026-12-12T12:00:00Z"
     )
-    assert get(client, "event-1").json()["data"]["time"] == event["create_time"]
+    assert get(client, "event-1").json()["data"]["time"] == event["chat_time"]
+
+
+@pytest.mark.parametrize("filed", [True, False])
+def test_timeline_search_filters_on_returned_create_time(client, service, filed):
+    created = "2026-12-17T13:20:51.949192+08:00"
+    reported = "2026-12-17T06:19:50+08:00"
+    with sql(service.store) as cur:
+        cur.execute(
+            """UPDATE project_entries SET create_time=%s, chat_time=%s, topic_ids=%s
+               WHERE id='event-1'""",
+            (created, reported, ["topic_db"] if filed else []),
+        )
+
+    def timelines(**bounds):
+        response = search(client, filter={"project": {"and": [{"created_at": bounds}]}})
+        assert response.status_code == 200, response.text
+        return response.json()["data"]["project_mem"]["timelines"]
+
+    (event,) = timelines(gt="2026-12-17T05:20:51Z", lt="2026-12-17T05:20:52Z")
+    assert datetime.fromisoformat(event["create_time"]) == datetime.fromisoformat(created)
+    assert datetime.fromisoformat(event["chat_time"]) == datetime.fromisoformat(reported)
+    assert timelines(gte=created, lte=created) == [event]
+    assert timelines(eq=created) == [event]
+    assert not timelines(lt=created)
+    assert not timelines(gt=created)
 
 
 @pytest.mark.parametrize("filed", [True, False])

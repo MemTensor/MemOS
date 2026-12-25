@@ -475,11 +475,9 @@ def _search_source(evidence) -> dict:
 
 
 def _search_statement(card, evidence=None) -> dict:
-    # Timeline reports expose the quoted message time, as in Topic detail.
-    created = card.chat_time if isinstance(card, Timeline) else card.create_time
     data = {
         "content": card.content,
-        "create_time": created.isoformat(),
+        "create_time": card.create_time.isoformat(),
         "user_ids": card.user_ids,
     }
     if evidence is not None:
@@ -536,6 +534,8 @@ def _search_entry(entry, topic, score: float) -> dict:
             ]
         if entry.conflicts:
             data["conflicts"] = _search_conflicts(entry.conflicts)
+    elif isinstance(entry, Timeline):
+        data["chat_time"] = entry.chat_time.isoformat()
     elif isinstance(entry, Experience):
         # Keep the same lifecycle calculation as the detail view.
         view = entry_view("experience", entry_item(entry), False)
