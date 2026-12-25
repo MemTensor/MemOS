@@ -170,3 +170,58 @@ def test_join_cannot_become_an_active_parent_when_validating_the_other_actions()
     }
     changes = judge_batch(hub, [], [event("x", 3), event("y", 2)], isolate_actions=True)
     assert "reject" in changes["x"] and "reject" in changes["y"]
+
+
+@pytest.mark.parametrize("bounded", [True, False])
+@pytest.mark.parametrize("recover", [True, False])
+def test_decision_json_retried_once_across_adapter_and_status(bounded, recover, caplog):
+    import json
+
+    from memos.project_memory.entry_budget import guarded
+    from memos.project_memory.judge import ModelHub
+
+    malformed = '{"private_field":'
+    valid = json.dumps({"actions": [dict(change("x", "active"), write_type="create")]})
+    llm = Mock()
+    llm.generate.side_effect = [malformed, valid if recover else malformed]
+    hub = ModelHub(llm, jev={})
+
+    def judge():
+        return judge_batch(hub, [], [event("x", 3)], isolate_actions=True)
+
+    changes = guarded(judge, lambda: None, 120) if bounded else judge()
+    assert llm.generate.call_count == 2
+    assert "private_field" not in caplog.text and "private_field" not in str(llm.generate.call_args)
+    assert ("s4_invalid_action" in caplog.text) == (not recover)
+    if recover:
+        assert changes["x"]["write_type"] == "create"
+    else:
+        assert "reject" in changes["x"]
+
+
+@pytest.mark.parametrize("retries", [1, 2])
+def test_guarded_json_repair_shares_action_budget_and_keeps_valid_siblings(
+    monkeypatch, retries, caplog
+):
+    import json
+
+    from memos.project_memory.entry_budget import guarded
+    from memos.project_memory.judge import ModelHub
+
+    monkeypatch.setenv("PROJECT_MEMORY_ADD_S4_INVALID_ACTION_RETRIES", str(retries))
+    first = {"actions": [dict(change("x", "active"), write_type="create"), change("y", "broken")]}
+    corrected = {"actions": [dict(change("y", "active"), write_type="create")]}
+    llm = Mock()
+    llm.generate.side_effect = [json.dumps(first), '{"truncated":', json.dumps(corrected)]
+    hub = ModelHub(llm, jev={})
+    hub.write = Mock(wraps=hub.write)
+    x, y = event("x", 2), event("y", 3)
+    changes = guarded(lambda: judge_batch(hub, [], [x, y], isolate_actions=True), lambda: None, 120)
+    assert llm.generate.call_count == retries + 1
+    assert all(call.args[2]["new_decisions"] == [y] for call in hub.write.call_args_list[1:])
+    assert changes["x"]["write_type"] == "create"
+    assert ("s4_invalid_action" in caplog.text) == (retries == 1)
+    if retries == 1:
+        assert "reject" in changes["y"]
+    else:
+        assert changes["y"]["write_type"] == "create"

@@ -14,7 +14,7 @@ from memos.log import get_logger
 from memos.project_dbs import sql
 from memos.project_dbs.postgres_writer import stable_entry_id
 
-from . import entry_checkpoint
+from . import entry_budget, entry_checkpoint
 from .add_limits import LIMITS, count_units
 from .add_store import json_value
 from .config import decision_partial_enabled, decision_selection_enabled, decision_status_top_k
@@ -283,13 +283,24 @@ def _judge(
         try:
             output = hub.write("dec.status", request_prompt, {**inputs, **feedback})
         except ModelOutputError as exc:
-            # The adapter has already retried malformed JSON. Provider and
-            # programming failures must still reach the scheduler.
             if not isolate_actions:
                 raise
+            # Guarded preparation limits the adapter to one attempt. Spend
+            # the same correction budget as invalid actions on pending IDs.
+            # Outside the guard the adapter already owns decoding retries.
+            correcting = attempt < retries and entry_budget.remaining() is not None
             log_model_issue(
-                "dec.status", "invalid_output", action="skip", attempt=attempt + 1, error=exc
+                "dec.status",
+                "invalid_output",
+                action="retry" if correcting else "skip",
+                attempt=attempt + 1,
+                error=exc,
             )
+            if correcting:
+                retry["feedback"] = {
+                    "validation_error": "Return one complete Decision JSON object."
+                }
+                continue
             return {**accepted, **{key: discard(key) for key in sorted(pending)}}
         result = normalize_writes(output, pending) if isolate_actions else output
         selection_valid = "history_candidates" not in inputs
