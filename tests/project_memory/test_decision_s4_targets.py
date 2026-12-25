@@ -1,0 +1,67 @@
+"""Real PostgreSQL interleavings for S4 Decision commits."""
+
+import pytest
+
+from memos.project_dbs import sql
+from memos.project_memory.entry_groups import refresh_candidates
+from tests.project_memory import test_decision_status as db
+from tests.project_memory.test_decision_overwrite import overwrite
+
+
+setup = db.setup
+
+
+def create(old, key):
+    return [dict(db.change(key, "active"), write_type="create")]
+
+
+def prepare(store, plan, answer=create):
+    changes = db.prepare(store, plan, answer)
+    refresh_candidates(store, changes)
+    return changes
+
+
+def root_of(changes):
+    return next(iter(changes["decision_batch"]["rows"]))
+
+
+def fetch(store):
+    with store.transaction(readonly=True) as cur:
+        cur.execute(
+            "SELECT * FROM project_entries WHERE entry_type='decision' ORDER BY chat_time,id"
+        )
+        return {row["content"]: row for row in cur.fetchall()}
+
+
+@pytest.mark.parametrize("top_k", [0, 4])
+@pytest.mark.parametrize("concurrent", ["create", "bind", "delete"])
+def test_create_does_not_wait_for_unrelated_commits(setup, monkeypatch, top_k, concurrent):
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_STATUS_TOP_K", str(top_k))
+    store, _, _, _, space, _ = setup
+    first = prepare(store, db.stage(store, space, "museum", 1, "Museum exhibition title"))
+    if concurrent != "create":
+        db.commit(store, first)
+    later = prepare(store, db.stage(store, space, "floor", 2, "Flooring material: cork"))
+    key = root_of(first)
+    if concurrent == "create":
+        db.commit(store, first)
+    else:
+        with store.transaction() as cur:
+            if concurrent == "bind":
+                cur.execute(sql.BIND_DECISION_TOPICS, (space, key, ["museum"], ["museum"]))
+            else:
+                cur.execute("DELETE FROM project_entries WHERE id=%s", (key,))
+    assert not db.commit(store, later).get("entries_failed")
+    assert fetch(store)["Flooring material: cork"]["status"] == 0
+
+
+def test_busy_overwrite_goes_through_without_retry_or_rejudgment(setup, monkeypatch):
+    store, _, _, _, space, _ = setup
+    first = prepare(store, db.stage(store, space, "seed", 1, "pool"))
+    db.commit(store, first)
+    later = prepare(store, db.stage(store, space, "winner", 3, "new"), overwrite)
+    monkeypatch.setattr(
+        "memos.project_memory.entry_hot.reserved", lambda *a: {"decision:" + root_of(first)}
+    )
+    assert not db.commit(store, later).get("entries_failed")
+    assert fetch(store)["pool"]["parent_decision_id"] == root_of(later)

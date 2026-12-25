@@ -768,7 +768,7 @@ def test_status_refreshes_both_new_and_previous_topic_ranks(setup):
     assert ranks() == {original: 0, revised: 4}
 
 
-def test_grouped_commit_rejects_concurrent_add_and_preserves_unrelated_rows(setup):
+def test_grouped_commit_accepts_concurrent_add_and_preserves_unrelated_rows(setup):
     from memos.project_memory.entry_groups import refresh_candidates
 
     store, _, _, _, space, _ = setup
@@ -778,9 +778,13 @@ def test_grouped_commit_rejects_concurrent_add_and_preserves_unrelated_rows(setu
     ]
     refresh_candidates(store, b)
     commit(store, a)
-    failed = commit(store, b)["entries_failed"]
-    assert failed[0]["entry_ids"] == list(b["decision_batch"]["rows"])
-    assert failed[0]["roots"] == list(a["decision_batch"]["rows"])
+    assert not commit(store, b).get("entries_failed")
+    with store.transaction() as cur:
+        cur.execute("SELECT id FROM project_entries WHERE space_id=%s", (space,))
+        assert {r["id"] for r in cur.fetchall()} == {
+            *a["decision_batch"]["rows"],
+            *b["decision_batch"]["rows"],
+        }
 
 
 def test_twenty_hot_claims_use_accept_order_and_release(setup):
