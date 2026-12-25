@@ -189,6 +189,10 @@ class FormationRun:
                         self._write(cur)
                     return None, state["reason"]
                 state.update(failures=2)
+            if self.hot:
+                cur.execute(sql.FORMATION_EDIT_READY, (self.space, self.owner, self.owner))
+                if not cur.fetchone():
+                    return None, "HOT_QUEUE_WAIT"
             state.pop("expired", None)
             state.update(token=self.token, until=now + MAX_SECONDS + 15)
             self._write(cur)

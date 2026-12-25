@@ -2328,7 +2328,8 @@ def _edit_queues(schema: str, *, scoped: bool = False) -> str:
         FROM {prefix}add_jobs WHERE organize_result ? 's4_hot'
           {"AND space_id=%s" if scoped else ""}
           AND (stage=4 OR (stage=5 AND organize_result ? 'formation_plan'
-            AND coalesce((organize_result#>>'{{formation_run,failures}}')::int,0)<3))
+            AND (coalesce((organize_result#>>'{{formation_run,failures}}')::int,0)<3
+                {"OR episode_id=%s" if scoped else ""})))
     ), operations AS (
         SELECT w.space_id,w.episode_id,w.pos,w.holding,w.hot,g.pos AS op,
             g.item->'failure' AS f
@@ -2423,6 +2424,12 @@ def _ready_edit() -> str:
             SELECT 1 FROM work WHERE NOT EXISTS (SELECT FROM blocked)
                 OR (NOT EXISTS (SELECT FROM blocked WHERE op=0)
                     AND {_independent_work()})))"""
+
+
+# A forced manual retry includes its own previously exhausted owner, but
+# other exhausted plans must not block live work.
+FORMATION_EDIT_READY = f"""WITH {_edit_queues("", scoped=True)}
+SELECT 1 FROM add_jobs j WHERE j.episode_id=%s {_ready_edit()}"""
 
 
 def claim_job(schema: str, stage: AddStage, *, limit_inflight: bool) -> str:

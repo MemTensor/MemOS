@@ -352,13 +352,20 @@ class EpisodeAddRuntime:
         results = []
         try:
             resumed = set()
+            waiting = False
             for plan in pending_formation_plans(self.store, space_id):
                 result = self._complete_formation(plan, force=force)
                 results.append(result)
+                # Discovery order need not match edit FIFO. A later plan may
+                # be the very owner needed to unblock the current one.
+                if result.get("reason") == "HOT_QUEUE_WAIT":
+                    waiting = True
+                    continue
                 if not result["ran"] and not result.get("exhausted"):
                     return _formation_result(results)
                 resumed.update(u["episode_id"] for u in plan["staged_updates"])
-            if not force and any(r["ran"] for r in results):
+            # Never plan a new batch over the pending assignments.
+            if waiting or (not force and any(r["ran"] for r in results)):
                 return _formation_result(results)
 
             space = self.store.read_space(space_id)

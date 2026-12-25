@@ -227,3 +227,99 @@ def test_publishing_a_sibling_preserves_the_waiting_decision_route():
     hot = registration(changes(), [op], 0)
     next_ = _hot_progress(hot, {"draft_entries": {"other": {"entries": ["b"]}}}, [], 20)
     assert next_["routes"] == hot["routes"]
+
+
+def _formation(store, space, name, entered, *, other=False):
+    stage(store, space, name, 1, "edit")
+    plan = {
+        "space_id": space,
+        "attachment": {"owner": name, "key": "formation:" + name},
+        "assignments": [
+            {
+                "overview_done": True,
+                "episodes": [
+                    {
+                        "drafts": [
+                            {"draft_id": "d", "retry_entry_ids": ["a", "b"] if other else ["a"]}
+                        ]
+                    }
+                ],
+            }
+        ],
+        "staged_updates": [],
+    }
+    ops = [failure()] + ([failure("b")] if other else [])
+    hot = registration(changes(), ops, 0)
+    hot["entered"] = entered
+    with store.transaction() as cur:
+        cur.execute(
+            "UPDATE add_jobs SET stage=5, organize_result=organize_result || %s WHERE episode_id=%s",
+            (json_value({"formation_plan": plan, "s4_hot": hot}), name),
+        )
+    return plan
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_formation_does_not_issue_a_token_behind_an_s4_job(setup, force):
+    from memos.project_memory.formation_run import FormationRun
+
+    store, _, _, _, space, db = setup
+    _put(store, space, "head", ["a"], 1)
+    plan = _formation(store, space, "detached", 2)
+    before = _state(store, "detached")
+    for _ in range(11):
+        run = FormationRun(store, plan)
+        assert run.claim(force) == (None, "HOT_QUEUE_WAIT")
+    assert _state(store, "detached") == before
+    assert _take(db).episode_id == "head"
+    _release(store, "head")
+    run = FormationRun(store, plan)
+    assert run.claim(force) == (plan, None)
+    _put(store, space, "behind", ["a"], 3)
+    assert _take(db) is None
+    _release(store, "detached")
+    assert _take(db).episode_id == "behind"
+
+
+def test_formation_separate_operation_is_available_while_its_sibling_waits(setup):
+    from memos.project_memory.formation_run import FormationRun
+
+    store, _, _, _, space, _ = setup
+    _put(store, space, "head", ["a"], 1)
+    plan = _formation(store, space, "detached", 2, other=True)
+    assert FormationRun(store, plan).claim(False) == (plan, None)
+
+
+def test_waiting_formation_does_not_starve_an_earlier_queue_owner(setup, monkeypatch):
+    from unittest.mock import Mock
+
+    from memos.project_memory import add_runtime
+    from memos.project_memory.formation_run import FormationRun
+
+    store, _, _, _, space, _ = setup
+    head = _formation(store, space, "first", 1)
+    tail = _formation(store, space, "last", 2)
+    monkeypatch.setattr(add_runtime, "pending_formation_plans", lambda *args: [tail, head])
+    runtime = Mock()
+    runtime._formation_batches.return_value = []
+    taken = []
+
+    def complete(plan, force):
+        _, reason = FormationRun(store, plan).claim(force)
+        if reason:
+            return {"ran": False, "reason": reason}
+        taken.append(plan["attachment"]["owner"])
+        return {
+            "ran": True,
+            "staged": 1,
+            "moved": {},
+            "created_topic_ids": [],
+            "topic_ids": [],
+            "rejected": [],
+            "formation_version": 1,
+        }
+
+    runtime._complete_formation.side_effect = complete
+    add_runtime.EpisodeAddRuntime._form_locked(runtime, space, force=True)
+    assert taken == ["first"]
+    runtime._formation_batches.assert_not_called()
