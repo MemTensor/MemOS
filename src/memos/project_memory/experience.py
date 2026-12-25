@@ -214,6 +214,11 @@ def _clip(c: float) -> float:
     return round(max(0.0, min(CONF_MAX, c)), 4)
 
 
+def revision_id(card: ExperienceCard) -> str:
+    """Historical events are append-only, even when the content version stays the same."""
+    return f"{card.id}@{len(card.history)}"
+
+
 def _archive_version(
     store: ExperienceStore, k: ExperienceCard, reason: str, replaced_by: str
 ) -> None:
@@ -227,6 +232,13 @@ def _archive_version(
     k.history.append(
         {
             "version": k.version,
+            "revision_id": revision_id(k),
+            "user_ids": list(k.author_ids),
+            "confidence": k.confidence,
+            "exp_status": k.exp_status,
+            "source_count": len(k.sources),
+            "signal": k.signal,
+            "last_supported_at": k.last_supported_at,
             "memory": k.memory_text,
             "update_type": "duplicate",
             "archived_memory_id": snap.id,
@@ -321,6 +333,9 @@ def apply(
     seen_conv = {s.get("conversation_id") for s in k.sources}
     ev = _evidence(action, card, ep)
     before = k.confidence
+    if action in (EXP_CONFIRM, EXP_UPDATE, EXP_REFUTE):
+        # Snapshot the *previous* witnesses and effective time, before adding the new one.
+        _archive_version(store, k, reason, ev["message_id"])
     # PRD：归入已有经验时 time 取最近一次，user_ids 补充新的成员（证实、更新、反驳都算）
     k.time = later(k.time, card.time)
     for a in card.author_ids:
@@ -331,7 +346,6 @@ def apply(
         if not (ev["injected"] and not signaled) and ep.conversation_id not in seen_conv:
             k.confidence = _clip(k.confidence + 0.05)
     elif action in (EXP_UPDATE, EXP_REFUTE):
-        _archive_version(store, k, reason, ev["message_id"])
         for f in MERGE_CARD_FIELDS:
             if f != "validation" and merged and f in merged and merged[f] is not None:
                 setattr(k, f, merged[f])

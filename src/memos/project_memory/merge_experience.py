@@ -99,6 +99,7 @@ class _ExperienceSnapshot:
         # conversation are derived from confidence, user_ids and sources on read.
         return {
             "id": card.id,
+            "revision_id": experience.revision_id(card),
             "card": card.card(),
             "version": card.version,
             "exp_status": card.exp_status,
