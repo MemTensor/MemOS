@@ -172,7 +172,7 @@ def test_real_store_judges_first_add_then_selects_history_and_skips_replay(setup
         return index_changeset(prepare_merge(hub, plan, store=store, embedder=embed), embed, 3)
 
     hub.judge.side_effect = screen
-    hub.write.return_value = {"actions": [db.change("d0", "active")]}
+    hub.write.return_value = {"actions": [dict(db.change("d0", "active"), write_type="create")]}
     first = prepare(db.stage(store, space, "first", 1, OLD))
     hub.judge.assert_not_called()
     hub.write.assert_called_once()

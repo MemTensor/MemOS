@@ -48,7 +48,12 @@ def capture(store, plan, embedder=None):
 
     def answer(scope, prompt, request):
         assert scope == "dec.status"
-        return {"actions": [db.change(r["id"], "active") for r in request["new_decisions"]]}
+        return {
+            "actions": [
+                dict(db.change(r["id"], "active"), write_type="create")
+                for r in request["new_decisions"]
+            ]
+        }
 
     hub.write.side_effect = answer
     changes = prepare_merge(hub, plan, store=store, embedder=embedder)
@@ -173,7 +178,9 @@ def test_top_k_channels_and_drafts_share_one_budget(setup, monkeypatch):
     second = db.stage(store, space, "e2", 4, "Change paper notices")["staging_episode"]
     hub = Mock()
     hub.write.side_effect = lambda s, p, x: {
-        "actions": [db.change(r["id"], "active") for r in x["new_decisions"]]
+        "actions": [
+            dict(db.change(r["id"], "active"), write_type="create") for r in x["new_decisions"]
+        ]
     }
     monkeypatch.setenv(SETTING, "1")
     decision_status.plan_status(

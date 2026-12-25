@@ -1352,7 +1352,12 @@ def test_two_spaces_eighty_messages_publish_five_topics(
         if scope == "dec.status":
             return {
                 "actions": [
-                    {"id": r["id"], "action": "active", "reason": "独立规则"}
+                    {
+                        "id": r["id"],
+                        "action": "active",
+                        "write_type": "create",
+                        "reason": "独立规则",
+                    }
                     for r in inputs["new_decisions"]
                 ],
                 "partial_replacements": [],

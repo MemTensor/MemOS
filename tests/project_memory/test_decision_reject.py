@@ -113,7 +113,9 @@ def _question_hub(*, mixed=False, assign=None, progress=False):
         if scope == "dec.status":
             response = {
                 "actions": [
-                    change(r["id"], "active") if r["content"] == RULE else reject(r["id"])
+                    dict(change(r["id"], "active"), write_type="create")
+                    if r["content"] == RULE
+                    else reject(r["id"])
                     for r in inputs["new_decisions"]
                 ],
                 "partial_replacements": [],
