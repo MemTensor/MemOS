@@ -1,0 +1,75 @@
+"""Candidate context follows the actual Topic membership, including unfiled input."""
+
+from unittest.mock import Mock
+
+import pytest
+
+from memos.project_memory.topic_context import enrich_decisions, invalid_action_retries, topic_cards
+
+
+def test_topic_context_is_bounded_and_scoped(monkeypatch):
+    topics = {
+        "dev": {
+            "id": "dev",
+            "topic_name": "Developer guide",
+            "topic_summary": "x" * 500,
+            "timeline": [
+                {"content": "secret", "chat_time": "2025-01-01"},
+                {"content": "current", "chat_time": "2025-02-01"},
+            ],
+        },
+        "legal": {"topic_name": "Contracts", "topic_summary": "Terms"},
+    }
+    assert topic_cards(topics, ["dev", "dev", "gone"]) == [
+        {"id": "dev", "title": "Developer guide", "summary": "x" * 240}
+    ]
+    monkeypatch.setenv("PROJECT_MEMORY_ADD_S4_TOPIC_TIMELINE_LIMIT", "1")
+    monkeypatch.setenv("PROJECT_MEMORY_ADD_S4_TOPIC_TIMELINE_CHARS", "4")
+    monkeypatch.setenv("PROJECT_MEMORY_ADD_S4_TOPIC_SUMMARY_CHARS", "3")
+    assert topic_cards(topics, ["dev"]) == [
+        {"id": "dev", "title": "Developer guide", "summary": "xxx", "timeline": ["curr"]}
+    ]
+
+
+def test_decision_context_has_no_phantom_unfiled_topic():
+    cur = Mock()
+    cur.fetchall.return_value = [{"id": "dev", "topic_name": "Code", "topic_summary": "Editors"}]
+    plan = [
+        {
+            "topic": {"id": "unfiled"},
+            "topicless": True,
+            "episodes": [{"id": "e", "episode_summary": "docs"}],
+        }
+    ]
+    new = {"k": {"episode_id": "e", "topic_ids": []}}
+    prior = [{"id": "d", "topic_ids": ["dev"]}]
+    enrich_decisions(cur, "space", plan, new, prior)
+    assert new["k"]["episode_summary"] == "docs"
+    assert not new["k"].get("topics")
+    assert prior[0]["topics"] == [{"id": "dev", "title": "Code", "summary": "Editors"}]
+    assert cur.execute.call_args.args[1] == ("space", ["dev"])
+
+
+@pytest.mark.parametrize(
+    "setting,value",
+    [
+        ("TOPIC_TIMELINE_LIMIT", "6"),
+        ("TOPIC_TIMELINE_CHARS", "0"),
+        ("TOPIC_SUMMARY_CHARS", "-1"),
+        ("INVALID_ACTION_RETRIES", "oops"),
+    ],
+)
+def test_invalid_limits(monkeypatch, setting, value):
+    monkeypatch.setenv("PROJECT_MEMORY_ADD_S4_" + setting, value)
+    with pytest.raises(ValueError, match=setting):
+        if setting == "INVALID_ACTION_RETRIES":
+            invalid_action_retries()
+        else:
+            topic_cards({"x": {}}, ["x"])
+
+
+def test_configurable_repair(monkeypatch):
+    monkeypatch.delenv("PROJECT_MEMORY_ADD_S4_INVALID_ACTION_RETRIES", raising=False)
+    assert invalid_action_retries() == 1
+    monkeypatch.setenv("PROJECT_MEMORY_ADD_S4_INVALID_ACTION_RETRIES", "0")
+    assert invalid_action_retries() == 0
