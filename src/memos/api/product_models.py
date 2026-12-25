@@ -1235,6 +1235,11 @@ class ProjectExperienceHit(ProjectEntryHit):
     lifecycle: Literal["active", "stale"]
 
 
+class ProjectTimelineHit(ProjectEntryHit):
+    create_time: str = Field(description="Stored entry creation time used by the created_at filter")
+    chat_time: str = Field(description="Source message time shown as time in the timeline detail")
+
+
 class ProjectEpisodeHit(ProjectRankedHit):
     id: str
     topic_ids: list[str]
@@ -1252,7 +1257,7 @@ class ProjectMem(BaseModel):
     topics: list[ProjectTopicHit]
     decisions: list[ProjectDecisionHit]
     experiences: list[ProjectExperienceHit]
-    timelines: list[ProjectEntryHit]
+    timelines: list[ProjectTimelineHit]
     episodes: list[ProjectEpisodeHit]
     messages: list[ProjectMessageHit]
 

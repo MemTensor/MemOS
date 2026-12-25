@@ -4742,65 +4742,6 @@
         ],
         "title": "ProjectDecisionHit"
       },
-      "ProjectEntryHit": {
-        "properties": {
-          "content": {
-            "type": "string",
-            "title": "Content"
-          },
-          "relativity": {
-            "type": "number",
-            "maximum": 1.0,
-            "minimum": 0.0,
-            "title": "Relativity"
-          },
-          "id": {
-            "type": "string",
-            "title": "Id"
-          },
-          "space_id": {
-            "type": "string",
-            "title": "Space Id"
-          },
-          "create_time": {
-            "type": "string",
-            "title": "Create Time"
-          },
-          "user_ids": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array",
-            "title": "User Ids"
-          },
-          "sources": {
-            "items": {
-              "$ref": "#/components/schemas/ProjectSearchSource"
-            },
-            "type": "array",
-            "title": "Sources"
-          },
-          "topic_ids": {
-            "items": {
-              "type": "string"
-            },
-            "type": "array",
-            "title": "Topic Ids"
-          }
-        },
-        "type": "object",
-        "required": [
-          "content",
-          "relativity",
-          "id",
-          "space_id",
-          "create_time",
-          "user_ids",
-          "sources",
-          "topic_ids"
-        ],
-        "title": "ProjectEntryHit"
-      },
       "ProjectEntryListRequest": {
         "properties": {
           "page": {
@@ -5102,7 +5043,7 @@
           },
           "timelines": {
             "items": {
-              "$ref": "#/components/schemas/ProjectEntryHit"
+              "$ref": "#/components/schemas/ProjectTimelineHit"
             },
             "type": "array",
             "title": "Timelines"
@@ -5425,6 +5366,72 @@
         "type": "object",
         "title": "ProjectTaskView",
         "description": "任务在这个项目里留下的记忆视图（memory_views.project）。"
+      },
+      "ProjectTimelineHit": {
+        "properties": {
+          "content": {
+            "type": "string",
+            "title": "Content"
+          },
+          "relativity": {
+            "type": "number",
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "title": "Relativity"
+          },
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "space_id": {
+            "type": "string",
+            "title": "Space Id"
+          },
+          "create_time": {
+            "type": "string",
+            "title": "Create Time",
+            "description": "Stored entry creation time used by the created_at filter"
+          },
+          "user_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "User Ids"
+          },
+          "sources": {
+            "items": {
+              "$ref": "#/components/schemas/ProjectSearchSource"
+            },
+            "type": "array",
+            "title": "Sources"
+          },
+          "topic_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Topic Ids"
+          },
+          "chat_time": {
+            "type": "string",
+            "title": "Chat Time",
+            "description": "Source message time shown as time in the timeline detail"
+          }
+        },
+        "type": "object",
+        "required": [
+          "content",
+          "relativity",
+          "id",
+          "space_id",
+          "create_time",
+          "user_ids",
+          "sources",
+          "topic_ids",
+          "chat_time"
+        ],
+        "title": "ProjectTimelineHit"
       },
       "ProjectTopicHit": {
         "properties": {
