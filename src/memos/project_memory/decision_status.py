@@ -37,7 +37,7 @@ from .decision_select import inline_inputs, inline_instructions, inline_matches,
 from .decision_topics import plan_splits, split_topics, validate_scope
 from .decision_update import attach_sources, validate_updates
 from .entry_recall import _draft_anchor_keys
-from .judge import ModelError, ModelHub
+from .judge import ModelError, ModelHub, ModelOutputError, log_model_issue
 from .merge_common import citation_keys
 from .topic_context import enrich_decisions, invalid_action_retries
 from .types import time_key
@@ -171,14 +171,16 @@ def _feedback(output: Any, error: ModelError) -> dict:
         for field in ("actions", "selection", "partial_replacements", "retained_verified"):
             if field in output:
                 feedback[f"previous_{field}"] = output[field]
-    # A malformed model value must not break the JSONB checkpoint or the next request.
+    return feedback if _safe_json(feedback) else {"validation_error": str(error)}
+
+
+def _safe_json(value: Any) -> bool:
+    """Only well-formed UTF-8 without NUL can reach a JSONB checkpoint."""
     try:
-        encoded = json.dumps(feedback, ensure_ascii=False, allow_nan=False).encode()
+        encoded = json.dumps(value, ensure_ascii=False, allow_nan=False).encode()
     except (ValueError, TypeError):
-        return {"validation_error": str(error)}
-    if b"\\u0000" in encoded:
-        return {"validation_error": str(error)}
-    return feedback
+        return False
+    return b"\\u0000" not in encoded
 
 
 def _judge(
@@ -227,6 +229,32 @@ def _judge(
     disputed_splits = set(retry.get("disputed_splits", []))
     accepted = {}
     retries = invalid_action_retries() if isolate_actions else 1
+
+    def validate(plan, keys):
+        parts = {} if retained is not None else None
+        rows = [r for r in new if r["id"] in keys]
+        # A removed sibling (particularly an invalid join) is not an
+        # existing Decision and must not become a legal target on retry.
+        available = known if keys == pending else known_rows(old, rows)
+        changes = _validated_status(plan, old, rows, available, keys, pairs, parts, resolved)
+        parents = {part["old_id"] for part in (parts or {}).values()}
+        for key in disputed_splits - parents:
+            if changes.get(key, {}).get("status") == ARCHIVED:
+                raise ModelError(f"dec.status retry dropped an unverified retained scope for {key}")
+        if parts:
+            verified = plan.get("retained_verified")
+            if (
+                not isinstance(verified, dict)
+                or verified.keys() != parents
+                or any(v is not True for v in verified.values())
+            ):
+                raise ModelError(
+                    f"dec.status verify retained scope and coverage for {sorted(parents)}"
+                )
+        if not _safe_json((changes, parts)):
+            raise ModelError("dec.status invalid text in model response")
+        return changes, parts or {}
+
     for attempt in range(retries + 1):
         request_prompt = prompt
         feedback = retry.get("feedback", {})
@@ -241,18 +269,25 @@ def _judge(
             if disputed_splits and retained is not None:
                 correction.append(SPLIT_RETRY)
             request_prompt = prompt.replace("[user]", "\n".join([*correction, "[user]"]))
-        output = hub.write("dec.status", request_prompt, {**inputs, **feedback})
-        result = output
-        selection_valid = "history_candidates" not in inputs
-        if isinstance(result, dict) and result.get("needs_evidence"):
-            error = ModelError("dec.status requested missing evidence")
-            retry["feedback"] = {"validation_error": str(error), "previous_needs_evidence": True}
-            raise error
         try:
-            # Publish only the successful attempt. A rejected plan must not leave
-            # derived rows in the caller's output, even if the next reply differs.
-            parts = {} if retained is not None else None
-            resolved = inputs.get("history_matches")
+            output = hub.write("dec.status", request_prompt, {**inputs, **feedback})
+        except ModelOutputError as exc:
+            # The adapter has already retried malformed JSON. Provider and
+            # programming failures must still reach the scheduler.
+            if not isolate_actions:
+                raise
+            log_model_issue(
+                "dec.status", "invalid_output", action="skip", attempt=attempt + 1, error=exc
+            )
+            return {**accepted, **{key: discard(key) for key in sorted(pending)}}
+        result = normalize_writes(output, pending) if isolate_actions else output
+        selection_valid = "history_candidates" not in inputs
+        resolved = inputs.get("history_matches")
+        matched = {}
+
+        try:
+            if isinstance(result, dict) and result.get("needs_evidence"):
+                raise ModelError("dec.status requested missing evidence")
             if "history_candidates" in inputs:
                 if not isinstance(result, dict):
                     raise ModelError("dec.status requires an object")
@@ -263,32 +298,7 @@ def _judge(
                     resolved[key] = [*resolved.get(key, []), *items]
                 pairs = _history_pairs(resolved, old)
                 selection_valid = True
-            if isolate_actions:
-                result = normalize_writes(result, pending)
-            changes = _validated_status(result, old, new, known, pending, pairs, parts, resolved)
-            for key in disputed_splits:
-                if changes.get(key, {}).get("status") == ARCHIVED and not any(
-                    p["old_id"] == key for p in (parts or {}).values()
-                ):
-                    raise ModelError(
-                        f"dec.status retry dropped an unverified retained scope for {key}"
-                    )
-            if parts and retained is not None:
-                verified = result.get("retained_verified")
-                parents = {part["old_id"] for part in parts.values()}
-                if (
-                    not isinstance(verified, dict)
-                    or verified.keys() != parents
-                    or any(v is not True for v in verified.values())
-                ):
-                    raise ModelError(
-                        f"dec.status verify retained scope and coverage for {sorted(parents)}"
-                    )
-                retained.update(parts)
-            if dependencies is not None and "history_candidates" in inputs:
-                for key in inputs["history_candidates"]:
-                    dependencies[key] = [item["id"] for item in matched.get(key, [])]
-            return {**accepted, **changes}
+            valid, parts = validate(result, pending)
         except ModelError as exc:
             # A retry cannot turn a rejected split into a silent full retirement.
             splits = result.get("partial_replacements") if isinstance(result, dict) else None
@@ -302,22 +312,40 @@ def _judge(
                 )
             retry["disputed_splits"] = sorted(disputed_splits)
             retry["feedback"] = _feedback(output, exc)
+            if isinstance(result, dict) and result.get("needs_evidence"):
+                retry["feedback"]["previous_needs_evidence"] = True
             if not isolate_actions:
                 if attempt == retries:
                     raise
                 continue
-            # Freeze good operations and ask only for unresolved IDs. Invalid
-            # confirmations are terminal and never become modifications.
-            if selection_valid:
-                valid = independent_actions(
-                    result, old, new, known, pending, pairs, retained is not None, resolved
-                )
-                if disputed_splits.intersection(valid):
-                    valid = {}
-                accepted.update(valid)
-                pending -= valid.keys()
-            if not pending or attempt == retries:
-                return {**accepted, **{key: discard(key) for key in sorted(pending)}}
+            valid, parts = (
+                independent_actions(result, old, pending, validate) if selection_valid else ({}, {})
+            )
+            remaining = pending - valid.keys()
+            log_model_issue(
+                "dec.status",
+                "invalid_plan",
+                action="retry" if remaining and attempt < retries else "skip",
+                attempt=attempt + 1,
+                error=exc,
+                field="actions",
+                count=len(remaining),
+            )
+
+        # Freeze only validated components. Rebind retained references before
+        # accepting a subsequent correction, which may reuse local names.
+        if parts and retained is not None:
+            parts, valid = bind_references(parts, valid, retained.keys() | accepted.keys())
+            retained.update(parts)
+        accepted.update(valid)
+        if dependencies is not None:
+            for key in inputs.get("history_candidates", {}):
+                if key in valid or attempt == retries:
+                    dependencies[key] = [item["id"] for item in matched.get(key, [])]
+        pending -= valid.keys()
+        if not pending or attempt == retries:
+            return {**accepted, **{key: discard(key) for key in sorted(pending)}}
+        if valid:
             new = [row for row in new if row["id"] in pending]
             old = [row for row in old if row["id"] not in accepted]
             inputs.update(new_decisions=new, existing_decisions=old)

@@ -1,4 +1,80 @@
-"""Keep local references in a model plan separate from other replies."""
+"""Partition a failed model plan without separating dependent writes."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
+from .entry_groups import components
+
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+
+def independent_plans(
+    plan: Any, pending: set[str], old: list[dict]
+) -> Iterator[tuple[dict, set[str]]]:
+    """Include both ends of each write and every retained fragment in one component."""
+    if not isinstance(plan, dict) or not isinstance(plan.get("actions"), list):
+        return
+    if plan.keys() - {"actions", "partial_replacements", "retained_verified"}:
+        return
+    splits = plan.get("partial_replacements", [])
+    if not isinstance(splits, list):
+        return
+    edges = [[key] for key in pending]
+    edges.extend([row["id"], version["id"]] for row in old for version in row.get("history", []))
+    actions = []
+    for item in plan["actions"]:
+        if not isinstance(item, dict):
+            continue
+        # A malformed list/object can still name its intended successor.
+        # Keep those dependencies together for rejection, never for approval.
+        key, target = item.get("id"), item.get("target_id")
+        fields = (key, target)
+        # Confirmations of the same existing target do not depend on each
+        # other. An incoming target, by contrast, must itself be accepted.
+        if item.get("action") == "join" and isinstance(target, str) and target not in pending:
+            fields = (key,)
+        edge = [v for v in fields if isinstance(v, str) and v]
+        refs = [v for v in fields if isinstance(v, list | dict)]
+        while refs:
+            ref = refs.pop()
+            if isinstance(ref, str) and ref in pending:
+                edge.append(ref)
+            elif isinstance(ref, list):
+                refs.extend(ref)
+            elif isinstance(ref, dict):
+                refs.extend(ref.values())
+        if edge:
+            actions.append((edge[0], item))
+            edges.append(edge)
+    for split in splits:
+        # An unidentified split might describe any retirement. Do not turn an
+        # unverified partial change into a full one by dropping that split.
+        if not isinstance(split, dict) or not isinstance(split.get("old_id"), str):
+            return
+        edge = [split["old_id"]]
+        if isinstance(split.get("replaced_by"), list):
+            edge.extend(k for k in split["replaced_by"] if isinstance(k, str))
+        if isinstance(split.get("retained"), list):
+            edge.extend(
+                r["ref"]
+                for r in split["retained"]
+                if isinstance(r, dict) and isinstance(r.get("ref"), str)
+            )
+        edges.append(edge)
+    for group in components(edges):
+        keys = pending & group
+        if not keys:
+            continue
+        part = {"actions": [item for key, item in actions if key in group]}
+        if "partial_replacements" in plan:
+            part["partial_replacements"] = [s for s in splits if s["old_id"] in group]
+        verified = plan.get("retained_verified")
+        if isinstance(verified, dict):
+            part["retained_verified"] = {k: v for k, v in verified.items() if k in group}
+        yield part, keys
 
 
 def bind_references(parts: dict, updates: dict, reserved: set[str]) -> tuple[dict, dict]:
