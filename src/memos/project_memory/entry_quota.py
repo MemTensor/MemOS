@@ -5,6 +5,22 @@ from typing import Any
 from .entry_conflicts import timed_out
 
 
+def _committed(plan: dict, episode_id: str | None = None) -> dict[str, list[str]]:
+    """Union all successful publications, including those before the first conflict."""
+    saved = {
+        did: set(receipt["entries"])
+        for did, receipt in plan.get("s4_committed", {}).items()
+        if episode_id is None or receipt["episode_id"] == episode_id
+    }
+    for did, draft in plan.get("s4_conflicts", {}).items():
+        if episode_id is not None and draft["episode_id"] != episode_id:
+            continue
+        for op in draft["ops"].values():
+            if op["state"] == "committed":
+                saved.setdefault(did, set()).add(op["entry_id"])
+    return {did: sorted(entries) for did, entries in saved.items()}
+
+
 def formation_errors(plan: dict) -> dict[str, dict]:
     """Keep a batch timeout local to its Episode, even after the plan is removed."""
     errors = {}
@@ -21,6 +37,11 @@ def formation_errors(plan: dict) -> dict[str, dict]:
         )
         error["attempt"] = max(error["attempt"], op["retries"] + 1)
         error["partial_result"]["commit_receipt"]["timed_out"].append(op)
+    for eid, error in errors.items():
+        committed = _committed(plan, eid)
+        partial = error["partial_result"]
+        partial["commit_state"] = "partial" if committed else "not_committed"
+        partial["commit_receipt"]["committed"] = committed
     return errors
 
 
@@ -29,11 +50,7 @@ def conflict_error(job: Any, plan: dict) -> dict | None:
     if not failed:
         return None
     error = exhausted(job, "VERSION_CONFLICT_RETRY_EXHAUSTED", max(op["retries"] for op in failed))
-    committed = {}
-    for did, draft in plan["s4_conflicts"].items():
-        keys = sorted(op["entry_id"] for op in draft["ops"].values() if op["state"] == "committed")
-        if keys:
-            committed[did] = keys
+    committed = _committed(plan)
     error["partial_result"].update(
         commit_state="partial" if committed or job.topic_ids else "not_committed",
         commit_receipt={"committed": committed, "timed_out": failed},

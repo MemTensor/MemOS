@@ -97,6 +97,10 @@ def test_formation_timeout_only_fails_affected_member_and_keeps_topic_receipts(
         tasks = {row["episode_id"]: row["task_ids"][0] for row in cur.fetchall()}
         other = next(eid for eid in tasks if eid != owner)
         failed, ok = (owner, other) if failed_owner else (other, owner)
+        plan["s4_committed"] = {
+            "confirm": {"episode_id": failed, "entries": ["own_finished"]},
+            "independent": {"episode_id": ok, "entries": ["other_finished"]},
+        }
         plan["s4_conflicts"] = {
             "lost": {
                 "episode_id": failed,
@@ -134,6 +138,10 @@ def test_formation_timeout_only_fails_affected_member_and_keeps_topic_receipts(
         if eid == failed:
             assert error["reason"] == result["reason"] and error["attempt"] == 4
             assert "retry_b" not in str(error)
+            assert error["partial_result"]["commit_state"] == "partial"
+            committed = error["partial_result"]["commit_receipt"]["committed"]
+            assert committed["confirm"] == ["own_finished"]
+            assert "independent" not in committed and "saved" not in committed
         else:
             assert not error
 
@@ -186,3 +194,39 @@ def test_real_partial_receipt_survives_reclaim_then_recovers(store, pending, mon
     result = runtime._complete_formation(plan)
     assert result["ran"] and len(result["moved"]) == 2
     assert not add_runtime.pending_formation_plans(store, "test")
+
+
+def test_formation_isolation_only_carries_each_members_successes(store, pending):
+    _, plan = pending
+    owner = plan["attachment"]["owner"]
+    members = {ep["id"] for a in plan["assignments"] for ep in a["episodes"]}
+    plan["s4_committed"] = {
+        f"saved-{member}": {"episode_id": member, "entries": [f"item-{member}"]}
+        for member in members
+    }
+    with store.transaction() as cur:
+        cur.execute(
+            sql.MERGE_ORGANIZE_RESULT,
+            (
+                json_value(
+                    {
+                        "formation_plan": plan,
+                        "formation_run": {
+                            "key": plan["attachment"]["key"],
+                            "failures": 2,
+                            "reason": "MODEL_CALL_FAILED",
+                            "records": {},
+                        },
+                    }
+                ),
+                owner,
+            ),
+        )
+    run = FormationRun(store, plan)
+    assert run.claim(False)[1] == "FORMATION_SPLIT"
+    assert len(run.split) == len(members) == 2
+    for part in run.split:
+        member = part["attachment"]["owner"]
+        assert part["s4_committed"] == {
+            f"saved-{member}": {"episode_id": member, "entries": [f"item-{member}"]}
+        }

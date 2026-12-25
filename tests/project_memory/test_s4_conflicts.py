@@ -190,3 +190,19 @@ def test_one_logical_operation_can_have_two_receipt_keys_but_only_one_attempt():
         assert len(events) == 1
         assert events[0]["state"] == "conflict" and events[0]["retries"] == i
         assert events[0]["entry_id"] == "B"
+
+
+def test_nonmodify_receipt_is_scoped_to_its_draft_and_ignores_pending_writes():
+    plan = {}
+    writes = {
+        "ok": {"kind": "experience", "entries": ["shared"], "episode_id": "ep"},
+        "wait": {"kind": "experience", "entries": ["shared"], "modifications": {}},
+        "model": {"kind": "decision", "entries": ["placeholder"], "unresolved": True},
+        "failure": {"kind": "timeline", "entries": ["pending"]},
+    }
+    errors = [
+        conflict("shared", draft_ids=["wait"], deferred=True),
+        conflict("pending", reason="entry_failed"),
+    ]
+    event(plan, 0, writes=writes, failures=errors)
+    assert plan["s4_committed"] == {"ok": {"episode_id": "ep", "entries": ["shared"]}}
