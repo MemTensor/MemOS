@@ -101,3 +101,65 @@ def test_amendment_cannot_replace_another_members_or_another_rules_objection(aut
     }
     with pytest.raises(ModelError, match="objection amendment"):
         judge_batch(hub, old, [dict(event("second", day), user_ids=[author])])
+
+
+def replace(old, new):
+    return [
+        change(old[0]["id"], "archived", new),
+        dict(change(new, "active"), write_type="overwrite"),
+    ]
+
+
+@pytest.mark.parametrize("kind", ["join", "pending_join", "conflict", "overwrite"])
+def test_earlier_window_keeps_its_logical_target_when_a_later_window_replaces_it(
+    setup, monkeypatch, kind
+):
+    from unittest.mock import Mock
+
+    from memos.project_memory import entry_checkpoint
+    from memos.project_memory.decision_status import apply_status, plan_status
+
+    store, _, _, _, space, _ = setup
+    if kind != "pending_join":
+        write(store, space, "A", 1, active)
+    episodes = [
+        stage(store, space, text, i, text)["staging_episode"]
+        for i, text in enumerate("AXD" if kind == "pending_join" else "XD", 2)
+    ]
+    monkeypatch.setattr(entry_checkpoint, "windows", lambda rows: [[r] for r in rows])
+
+    def answer(scope, prompt, inputs):
+        (new,) = inputs["new_decisions"]
+        if new["content"] == "A":
+            return {"actions": active([], new["id"])}
+        parent = next(row for row in inputs["existing_decisions"] if row["status"] == 0)
+        if new["content"] == "X" and kind != "overwrite":
+            return {
+                "actions": [
+                    change(new["id"], "join" if kind == "pending_join" else kind, parent["id"])
+                ]
+            }
+        return {"actions": replace([parent], new["id"])}
+
+    hub = Mock()
+    hub.write.side_effect = answer
+    with entry_checkpoint.checkpoints({}, lambda _: None):
+        batch = plan_status(store, hub, space, [{"topicless": True, "episodes": episodes}])
+    with store.transaction() as cur:
+        apply_status(cur, space, batch, {}, {ep["id"]: ep for ep in episodes})
+        cur.execute(
+            "SELECT id,content,status,parent_decision_id,extra FROM project_entries WHERE space_id=%s",
+            (space,),
+        )
+        items = {r["content"]: r for r in cur.fetchall()}
+    assert items["D"]["status"] == 0 and items["A"]["parent_decision_id"] == items["D"]["id"]
+    if kind in ("join", "pending_join"):
+        assert len(items["A"]["extra"]["sources"]) == 2 and len(items) == 2
+    elif kind == "conflict":
+        assert items["X"]["status"] == 2 and items["X"]["parent_decision_id"] == items["A"]["id"]
+    else:
+        assert items["D"]["extra"]["supersedes"] == [items["X"]["id"]]
+        assert items["A"]["extra"]["successor_id"] == items["X"]["id"]
+        assert items["X"]["extra"]["successor_id"] == items["D"]["id"]
+        assert items["X"]["extra"]["supersedes"] == [items["A"]["id"]]
+        assert items["X"]["parent_decision_id"] == items["D"]["id"]

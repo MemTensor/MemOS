@@ -150,14 +150,8 @@ def judge_batch(
         for row in history:
             if row["status"] == CONFLICT and row["parent_decision_id"] not in live:
                 live.pop(row["id"], None)
-    # Collapse supersession chains so every newly written child points at a final parent.
-    for change in updates.values():
-        if change.get("status") != ARCHIVED:
-            continue
-        target = change.get("target_id")
-        while target in updates and updates[target].get("status") == ARCHIVED:
-            target = updates[target]["target_id"]
-            change["target_id"] = target
+    # Preserve immediate links for evidence and pending edits. Physical parent
+    # IDs are flattened only after the final head is known at commit.
     if retained is not None:
         retained.update(parts)
     return updates
@@ -1178,6 +1172,7 @@ def apply_status(
     """Write under the Space lock and return Topics whose ranking signals may have changed."""
     from .add_merge import StaleSnapshot
     from .decision_retained import prepare_retained
+    from .decision_rules import owner_of
 
     rows = batch["rows"]
     selection = None
@@ -1304,6 +1299,11 @@ def apply_status(
         metadata["item_version"] = (
             max(versions) + 1 if versions and c.get("write_type") == "modify" else 1
         )
+        if c["status"] == ARCHIVED and c["target_id"] in pending:
+            metadata.update(
+                successor_id=c["target_id"],
+                successor_kind=changes[c["target_id"]].get("write_type", "overwrite"),
+            )
         if historical := history.get(key):
             c = {**c, "status": ARCHIVED, "target_id": historical["parent_decision_id"]}
             metadata.update(
@@ -1318,7 +1318,7 @@ def apply_status(
                 space,
                 r["topic_ids"],
                 c["status"],
-                c["target_id"],
+                owner_of(c, changes),
                 r["content"],
                 r["chat_time"],
                 r["user_ids"],
@@ -1346,7 +1346,7 @@ def apply_status(
             continue
         # Physical ownership follows a replacement only for archived rows.
         # Unresolved objections remain attached to the version they dispute.
-        owner = c["target_id"]
+        owner = owner_of(c, changes)
         cur.execute(
             sql.REPARENT_DECISION_HISTORY,
             (owner, space, key),
@@ -1355,7 +1355,9 @@ def apply_status(
         if known[key]["status"] == CONFLICT:
             metadata["objection_to"] = known[key]["parent_decision_id"]
             if changes.get(owner, {}).get("status") == CONFLICT:
-                owner = metadata["objection_to"]
+                owner = owner_of(
+                    {"status": ARCHIVED, "target_id": metadata["objection_to"]}, changes
+                )
         if key in active and c["status"] == ARCHIVED:
             metadata.update(
                 successor_id=c["target_id"],

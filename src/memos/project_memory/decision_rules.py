@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from memos.project_dbs import sql
+from memos.project_dbs.item import EntryStatus
 
 from .decision_targets import at_or_after, historical_edits, lineage
 
@@ -101,3 +102,18 @@ def apply_rules(cur: Any, space: str, part: dict, prior: dict) -> dict:
                 updates[key] = {**action, "target_id": parent["parent_decision_id"]}
     part["snapshot"] = _snapshot(list(prior.values()))
     return prior
+
+
+def owner_of(change: dict, changes: dict) -> str | None:
+    """Only archived versions follow later swaps. An objection never does."""
+    from .add_merge import StaleSnapshot
+
+    owner = change["target_id"]
+    if change["status"] == EntryStatus.ARCHIVED:
+        seen = set()
+        while owner in changes and changes[owner]["status"] == EntryStatus.ARCHIVED:
+            if owner in seen:
+                raise StaleSnapshot("dec.status circular ownership")
+            seen.add(owner)
+            owner = changes[owner]["target_id"]
+    return owner
