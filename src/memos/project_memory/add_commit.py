@@ -637,12 +637,23 @@ def _bound_episodes(cursor: Any, changes: dict, plan: dict | None) -> dict:
     recalled = set(changes.get("recalled_topic_ids") or [])
     for tid, edit in edits.items():
         # A shared insert is written by one Topic on behalf of the whole Episode.
-        prior = {row["id"] for row in (edit.get("basis") or {}).get("experiences", [])}
+        prior = {row["id"]: row for row in (edit.get("basis") or {}).get("experiences", [])}
         for row in edit["topic"].get("experiences", []):
             if row["id"] in prior or not row.get("topic_ids"):
                 continue
-            eid = (row.get("sources") or [{}])[0].get("segment_id")
             members = row["topic_ids"]
+            if parent := prior.get(row.get("split_from")):
+                # A scoped copy inherits older sources. Only the new operation
+                # needs an Episode in this commit, and cannot expand the parent's scope.
+                witnesses = row["sources"][len(parent.get("sources") or []) :]
+                if (
+                    tid in members
+                    and set(members) < set(parent.get("topic_ids") or [])
+                    and any(s.get("segment_id") in scoped_ids for s in witnesses)
+                ):
+                    continue
+                raise EpisodeFenceError("Experience split exceeds its source scope")
+            eid = (row.get("sources") or [{}])[0].get("segment_id")
             if tid not in members or any(eid not in targets.get(t, ()) for t in members):
                 raise EpisodeFenceError("Shared experience exceeds its Episode assignments")
         if tid in targets:

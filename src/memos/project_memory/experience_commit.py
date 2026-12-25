@@ -11,6 +11,7 @@ from memos.project_dbs.postgres_writer import experience_content, tuple_cursor
 from . import experience, experience_history
 from .add_layout import current_schema, entry_item, entry_model
 from .experience_action import MODIFICATIONS, still_applies
+from .experience_scope import detach, follow_existing
 from .merge_experience import _card_from, _ExperienceSnapshot
 from .types import ROLE_MEMBER, Episode, ExperienceCard, Msg
 
@@ -134,8 +135,15 @@ def fence_experiences(
 ) -> tuple[set[str], list[dict]]:
     """Validate each action, not the batch that happened to select it."""
     actions = {}
+    splits = {}
     for did, item in changes.get("draft_entries", {}).items():
         for key, edit in item.get("experience_actions", {}).items():
+            if destination := edit.get("destination_id"):
+                if destination in held:
+                    follow_existing(item, edit, destination)
+                else:
+                    splits[destination] = key, edit["split_topics"]
+                key = destination
             actions.setdefault(key, []).append((did, edit))
     if not actions:
         return set(), []
@@ -144,10 +152,11 @@ def fence_experiences(
     refresh = set()
     for key in actions.keys() & operations.keys():
         tid, basis = operations[key]
-        if not basis:
+        source = splits[key][0] if key in splits else key
+        if not basis and source not in held and source in operations:
             # An earlier draft in this same commit created the target.
             continue
-        row = held.get(key)
+        row = held.get(source)
         managed.add(key)
         if (
             not row
@@ -159,7 +168,8 @@ def fence_experiences(
             logger.info("Missing experience action target=%s topic=%s", key, tid)
             blocked.add(key)
         elif (
-            row["version"] != basis[1].get("row_version", 1)
+            not basis
+            or row["version"] != basis[1].get("row_version", 1)
             or (
                 row.get("item_version") is not None
                 and int(row["item_version"]) != actions[key][0][1]["expected_version"]
@@ -173,7 +183,8 @@ def fence_experiences(
     current = {}
     if refresh:
         with tuple_cursor(cur) as reader:
-            current = load_entries_by_id(reader, sorted(refresh), schema=current_schema(cur))
+            keys = {splits[key][0] if key in splits else key for key in refresh}
+            current = load_entries_by_id(reader, sorted(keys), schema=current_schema(cur))
     for update in updates:
         entries = []
         for entry in update.upsert_entries:
@@ -181,10 +192,19 @@ def fence_experiences(
             if key in blocked:
                 continue
             if key in refresh:
-                busy = f"experience:{key}" in changes.get("busy_entries", ())
-                entry = _rebase(current[key], entry, actions[key], update.topic_id, failures, busy)
+                source = splits[key][0] if key in splits else key
+                busy = f"experience:{source}" in changes.get("busy_entries", ())
+                entry = _rebase(
+                    current[source], entry, actions[key], update.topic_id, failures, busy
+                )
                 if entry is None:
                     continue
+                if key in splits:
+                    detach(cur, held[source], entry, key, splits[key][1])
             entries.append(entry)
         update.upsert_entries = entries
+    for update in updates:
+        for entry in update.upsert_entries:
+            if entry.id in managed and entry.id in held:
+                entry.version = held[entry.id]["version"]
     return managed, failures

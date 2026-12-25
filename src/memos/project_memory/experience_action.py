@@ -55,6 +55,10 @@ def reuse(
         "card": merged,
         "reason": edit["reason"],
     }
+    if scope := edit.get("split_topics"):
+        if not set(scope).issubset(target.topic_ids):
+            return None
+        reply["split_topics"] = scope
     if action == EXP_CONFIRM:
         reply["confirmed_fields"] = list(edit["before"])
     return reply
