@@ -6,6 +6,8 @@ import os
 
 from typing import Any
 
+from memos.project_dbs import sql
+
 from .types import time_key
 
 
@@ -59,19 +61,14 @@ def topic_headers(cur: Any, space: str, ids: set[str]) -> dict[str, dict]:
     if not ids:
         return {}
     cur.execute(
-        "SELECT id,topic_name,topic_summary FROM topics WHERE space_id=%s AND id=ANY(%s)",
+        sql.S4_TOPIC_HEADERS,
         (space, sorted(ids)),
     )
     topics = {row["id"]: dict(row) for row in cur.fetchall()}
     limit = _recent_limit()
     if limit and topics:
         cur.execute(
-            """SELECT t.id, x.content, x.chat_time FROM topics t
-            CROSS JOIN LATERAL (
-              SELECT content, chat_time FROM project_entries e
-              WHERE e.space_id=t.space_id AND e.entry_type='timeline' AND e.status=0
-              AND e.topic_ids @> ARRAY[t.id] ORDER BY e.chat_time DESC, e.id LIMIT %s
-            ) x WHERE t.space_id=%s AND t.id=ANY(%s)""",
+            sql.S4_TOPIC_TIMELINE,
             (limit, space, sorted(topics)),
         )
         for r in cur.fetchall():

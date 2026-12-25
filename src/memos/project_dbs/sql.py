@@ -2488,6 +2488,15 @@ HOT_DECISION_PARENTS = """SELECT id,parent_decision_id FROM project_entries
 WHERE space_id=%s AND entry_type='decision' AND status=1 AND parent_decision_id IS NOT NULL
 AND id=ANY(%s::text[])"""
 
+S4_TOPIC_HEADERS = "SELECT id,topic_name,topic_summary FROM topics WHERE space_id=%s AND id=ANY(%s)"
+
+S4_TOPIC_TIMELINE = """SELECT t.id, x.content, x.chat_time FROM topics t
+            CROSS JOIN LATERAL (
+              SELECT content, chat_time FROM project_entries e
+              WHERE e.space_id=t.space_id AND e.entry_type='timeline' AND e.status=0
+              AND e.topic_ids @> ARRAY[t.id] ORDER BY e.chat_time DESC, e.id LIMIT %s
+            ) x WHERE t.space_id=%s AND t.id=ANY(%s)"""
+
 HOT_WAITERS = """SELECT episode_id, organize_result->'s4_hot' AS hot,
     CASE WHEN stage=4 AND lease_until>clock_timestamp() THEN lease_token
          WHEN stage=5 AND (organize_result->'formation_run'->>'until')::float8 >
