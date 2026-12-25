@@ -6,6 +6,7 @@ import json
 
 from typing import Any
 
+from memos.project_dbs import sql
 from memos.project_dbs.postgres_writer import stable_entry_id
 
 from .experience_action import MODIFICATIONS
@@ -87,8 +88,7 @@ def detach(cur: Any, current: dict, entry: Any, destination: str, scope: list[st
     if not others:
         return
     cur.execute(
-        """UPDATE project_entries SET topic_ids=%s, version=version+1,update_time=clock_timestamp()
-        WHERE id=%s AND space_id=%s AND entry_type='experience'""",
+        sql.DETACH_EXPERIENCE_BRANCH,
         (others, current["id"], current["space_id"]),
     )
     entry.extra = entry.extra.model_copy(
