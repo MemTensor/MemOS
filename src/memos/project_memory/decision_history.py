@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from memos.project_dbs import sql
+
 from .topic_context import _number
 
 
@@ -13,15 +15,7 @@ def recent_history(cur: Any, space: str, prior: list[dict]) -> list[dict]:
     if not roots or not limit:
         return []
     cur.execute(
-        """SELECT h.* FROM unnest(%s::text[]) AS root(id) CROSS JOIN LATERAL (
-            SELECT id,status,parent_decision_id,content,chat_time,user_ids,
-                   extra->>'subject' AS subject,extra->'sources'->0->>'quote' AS quote,
-                   COALESCE((extra->>'item_version')::bigint,1) AS version
-              FROM project_entries WHERE space_id=%s AND entry_type='decision'
-                AND parent_decision_id=root.id AND status=1
-                AND (extra ? 'successor_id' OR NOT extra ? 'status_updated_by')
-              ORDER BY chat_time DESC,id LIMIT %s
-        ) AS h""",
+        sql.RECENT_DECISION_HISTORY,
         (roots, space, limit),
     )
     return cur.fetchall()

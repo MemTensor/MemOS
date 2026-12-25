@@ -204,10 +204,7 @@ def apply_joins(
         combined = _combine(parents[target], confirmations)
         affected.update(combined["topic_ids"])
         cur.execute(
-            """UPDATE project_entries SET user_ids=%s, topic_ids=%s,
-                extra=extra || %s::jsonb, version=version+1,
-                update_time=GREATEST(clock_timestamp(), update_time + interval '1 microsecond')
-                WHERE space_id=%s AND id=%s AND entry_type='decision' AND status IN (0,1)""",
+            sql.APPEND_DECISION_CONFIRMATIONS,
             (
                 combined["user_ids"],
                 combined["topic_ids"],

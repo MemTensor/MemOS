@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from memos.project_dbs import sql
 from memos.project_dbs.postgres_writer import stable_entry_id
 
 from .add_store import json_value
@@ -72,18 +73,10 @@ def split_topics(cur: Any, space: str, source: str, split: dict) -> None:
         "scoped_from": source,
     }
     cur.execute(
-        """INSERT INTO project_entries
-           (id,space_id,topic_ids,entry_type,status,parent_decision_id,content,
-            chat_time,user_ids,extra,embedding)
-           SELECT %s,space_id,%s,'decision',1,%s,content,chat_time,user_ids,
-                  (extra - 'joined_drafts' - 'topic_successors') || %s::jsonb,embedding
-           FROM project_entries WHERE space_id=%s AND id=%s AND status=0 AND entry_type='decision'""",
+        sql.SPLIT_DECISION_HISTORY,
         (split["history"], split["topics"], target, json_value(metadata), space, source),
     )
     cur.execute(
-        """UPDATE project_entries SET topic_ids=%s, version=version+1,
-           update_time=clock_timestamp(), extra=jsonb_set(extra,'{topic_successors}',
-             COALESCE(extra->'topic_successors','{}'::jsonb) || %s::jsonb)
-           WHERE space_id=%s AND id=%s AND entry_type='decision' AND status=0""",
+        sql.SPLIT_DECISION_MEMBERSHIP,
         (split["remaining"], json_value(dict.fromkeys(split["topics"], target)), space, source),
     )

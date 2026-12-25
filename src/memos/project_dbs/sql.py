@@ -1201,12 +1201,6 @@ FROM project_entries WHERE space_id=%s AND entry_type='decision'
 AND (extra->'joined_drafts' ?| %s::text[] OR id=ANY(%s::text[]))"""
 
 
-APPEND_DECISION_CONFIRMATIONS = """UPDATE project_entries SET
-user_ids=%s, topic_ids=%s, extra=extra || %s::jsonb, version=version+1,
-update_time=GREATEST(clock_timestamp(), update_time + interval '1 microsecond')
-WHERE space_id=%s AND id=%s AND entry_type='decision' AND status=0
-AND parent_decision_id IS NULL"""
-
 DECISION_TEXT_ROOTS = """WITH q AS (SELECT websearch_to_tsquery(%s::regconfig,%s) AS query)
 SELECT COALESCE(parent_decision_id,id) AS root
 FROM project_entries, q WHERE space_id=%s AND entry_type='decision'
@@ -1222,6 +1216,57 @@ DECISION_FAMILIES = """SELECT id, parent_decision_id FROM project_entries
 WHERE space_id=%s AND entry_type='decision'
 AND ((status=0 AND id=ANY(%s::text[])) OR
      (status=2 AND parent_decision_id=ANY(%s::text[]))) ORDER BY id"""
+
+
+# Physical parents are flattened for retrieval. Each successor preserves the
+# immediate edge so a queued edit can stop at the correct historical version.
+DECISION_LINEAGE = """WITH RECURSIVE lineage AS (
+    SELECT id,status,chat_time,parent_decision_id,extra FROM project_entries
+    WHERE space_id=%s AND entry_type='decision' AND id=ANY(%s)
+    UNION
+    SELECT e.id,e.status,e.chat_time,e.parent_decision_id,e.extra FROM lineage l
+    JOIN project_entries e ON (
+        (l.status=1 AND e.id=COALESCE(l.extra->>'successor_id', l.parent_decision_id))
+        OR e.id IN (SELECT value FROM jsonb_each_text(l.extra->'topic_successors')))
+    WHERE e.space_id=%s AND e.entry_type='decision'
+)
+SELECT id, chat_time, extra->'message_seq' AS message_seq,
+    extra->>'conversation_id' AS conversation_id,
+    COALESCE(extra->>'successor_id',parent_decision_id) AS successor,
+    extra->'topic_successors' AS topic_successors,
+    COALESCE((extra->>'item_version')::bigint,1) AS version,
+    extra->>'successor_kind' AS kind FROM lineage"""
+
+ADVANCE_DECISION_HISTORY = """UPDATE project_entries SET extra=extra || %s::jsonb,version=version+1,
+update_time=clock_timestamp() WHERE space_id=%s AND id=%s
+AND entry_type='decision' AND status=1"""
+
+SPLIT_DECISION_HISTORY = """INSERT INTO project_entries
+(id,space_id,topic_ids,entry_type,status,parent_decision_id,content,
+ chat_time,user_ids,extra,embedding)
+SELECT %s,space_id,%s,'decision',1,%s,content,chat_time,user_ids,
+       (extra - 'joined_drafts' - 'topic_successors') || %s::jsonb,embedding
+FROM project_entries WHERE space_id=%s AND id=%s AND status=0 AND entry_type='decision'"""
+
+SPLIT_DECISION_MEMBERSHIP = """UPDATE project_entries SET topic_ids=%s, version=version+1,
+update_time=clock_timestamp(), extra=jsonb_set(extra,'{topic_successors}',
+  COALESCE(extra->'topic_successors','{}'::jsonb) || %s::jsonb)
+WHERE space_id=%s AND id=%s AND entry_type='decision' AND status=0"""
+
+APPEND_DECISION_CONFIRMATIONS = """UPDATE project_entries SET user_ids=%s, topic_ids=%s,
+extra=extra || %s::jsonb, version=version+1,
+update_time=GREATEST(clock_timestamp(), update_time + interval '1 microsecond')
+WHERE space_id=%s AND id=%s AND entry_type='decision' AND status IN (0,1)"""
+
+RECENT_DECISION_HISTORY = """SELECT h.* FROM unnest(%s::text[]) AS root(id) CROSS JOIN LATERAL (
+    SELECT id,status,parent_decision_id,content,chat_time,user_ids,
+           extra->>'subject' AS subject,extra->'sources'->0->>'quote' AS quote,
+           COALESCE((extra->>'item_version')::bigint,1) AS version
+      FROM project_entries WHERE space_id=%s AND entry_type='decision'
+        AND parent_decision_id=root.id AND status=1
+        AND (extra ? 'successor_id' OR NOT extra ? 'status_updated_by')
+      ORDER BY chat_time DESC,id LIMIT %s
+) AS h"""
 
 
 def decision_statements(*, lock: bool) -> str:

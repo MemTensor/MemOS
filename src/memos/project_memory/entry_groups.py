@@ -62,157 +62,65 @@ def refresh_candidates(store: Any, changes: dict) -> None:
         batch["grouped"] = True
 
 
-def _overwrite_edge(batch: dict, incoming: list[str]) -> dict | None:
-    from .decision_status import ACTIVE
-
-    if len(incoming) != 1:
-        return None
-    key = incoming[0]
-    action = batch["updates"].get(key, {})
-    if action.get("write_type") != "overwrite" or key in batch["snapshot"]:
-        return None
-    if key in batch.get("queued", {}):
-        return batch["queued"][key]
-    row = batch["rows"][key]
-    parents = (
-        row["extra"].get("supersedes", []) if action["status"] == ACTIVE else [action["target_id"]]
-    )
-    original = [k for k in parents if k in batch["snapshot"] and batch["snapshot"][k][0] == ACTIVE]
-    if len(original) != 1:
-        return None
-    return {"key": key, "source": original[0], "action": action}
-
-
-def _overwrite(
-    cur: Any, space: str, batch: dict, incoming: list[str], group: set[str], ids: dict, scoped: dict
-) -> set[str] | None:
-    """Rebind an independent overwrite to the current parent under the Space gate.
-
-    Keep the normal evidence, idempotency, history and ranking checks in apply_status.
-    Compound edits and unresolved splits still require the original dependency fence.
-    """
-    from .decision_status import ACTIVE, ARCHIVED, CONFLICT, _read, _snapshot, apply_status
-    from .types import time_key
-
-    edge = _overwrite_edge(batch, incoming)
-    if not edge:
-        return None
-    source, key, action = edge["source"], edge["key"], edge["action"]
-    row = batch["rows"][key]
-    # History rows all point directly to the live version, including after repeated swaps.
-    previous = _read(cur, space, [source, key], lock=True, selected=[])
-    if len(previous) != 1 or previous[0]["id"] != source:
-        return None
-    root = previous[0]["parent_decision_id"] or source
-    cur.execute(sql.DECISION_FAMILIES, (space, [root], [root]))
-    family = [r["id"] for r in cur.fetchall()]
-    prior = _read(cur, space, family, lock=True, selected=[])
-    current = next((r for r in prior if r["id"] == root and r["status"] == ACTIVE), None)
-    if not current:
-        return None
-    updates = {key: dict(action)}
-    row = {**row, "extra": dict(row["extra"])}
-    row["extra"].pop("supersedes", None)
-    if time_key(row["chat_time"]) >= time_key(current["chat_time"]):
-        updates[key].update(status=ACTIVE, target_id=None)
-        updates[root] = {"status": ARCHIVED, "reason": action["reason"], "target_id": key}
-        row["extra"]["supersedes"] = [root]
-        for r in prior:
-            if r["status"] == CONFLICT:
-                # Preserve concurrent objections. Only resolve an explicitly judged one.
-                judged = batch["updates"].get(r["id"], {})
-                resolved = (
-                    judged.get("status") == ARCHIVED
-                    and judged.get("target_id") == key
-                    and r["id"] in group
-                )
-                updates[r["id"]] = {
-                    "status": ARCHIVED if resolved else CONFLICT,
-                    "reason": judged.get("reason", "Pending objection"),
-                    "target_id": key,
-                }
-    else:
-        updates[key].update(status=ARCHIVED, target_id=root)
-    part = {"rows": {key: row}, "snapshot": _snapshot(prior), "updates": updates}
-    return apply_status(cur, space, part, ids, scoped, validated=prior)
-
-
 def apply_groups(
     cur: Any, space: str, batch: dict, ids: dict, scoped: dict, failures: list[dict]
 ) -> set[str]:
-    from .decision_join import apply_existing_joins
+    from .decision_join import apply_existing_joins, joined_replays, objection_replays
+    from .decision_rules import apply_rules
     from .decision_status import _read, _snapshot, apply_status
+    from .decision_targets import modify_failure
 
+    receipts = batch.setdefault("join_results", {})
     batch, affected = apply_existing_joins(cur, space, batch, ids, scoped)
     rows, snapshot = batch["rows"], batch["snapshot"]
+    if not rows:
+        return affected
     groups = list(decision_groups(batch))
     targets = {key for group in groups for key in group if key in snapshot or key in rows}
-    dirty = set(batch.get("queued", {}))
-    from .decision_join import joined_replays, objection_replays
-
-    replays = batch.get("joined_replays", {})
-    actual = joined_replays(cur, space, rows)
+    targets.update(edge["source"] for edge in batch.get("queued", {}).values())
     prior = _read(cur, space, sorted(targets), lock=True, selected=[])
-    actual = {**objection_replays(rows, prior), **actual}
-    dirty.update(key for key in rows if replays.get(key) != actual.get(key))
     current = _snapshot(prior)
-    changed = {k for k in targets if snapshot.get(k) != current.get(k)}
-    dirty.update(changed)
-    destinations = {**replays, **batch.get("joins", {})}
+    actual = {**objection_replays(rows, prior), **joined_replays(cur, space, rows)}
+    replays = batch.get("joined_replays", {})
     for group in groups:
         incoming = sorted(group.intersection(rows))
-        from .decision_targets import modify_failure
-
-        blocked = [
-            failure
-            for key in incoming
-            if (failure := modify_failure(cur, space, batch, key, current))
-        ]
+        blocked = set()
+        for key in incoming:
+            if key in replays and key not in actual:
+                # A user may already have settled a replayed objection. Do not
+                # revive it or turn that settlement into an amendment retry.
+                receipts[rows[key]["draft_id"]] = []
+                blocked.add(key)
+            elif key not in actual and key not in current:
+                failure = modify_failure(cur, space, batch, key, current)
+                if failure:
+                    failures.append(failure)
+                    blocked.add(key)
         if blocked:
-            failures.extend(blocked)
-            continue
-        from .decision_targets import historical_edits
-
-        historical = historical_edits(batch, prior, incoming)
-        historical_ids = {r["id"] for r in historical.values()}
-        if not group.isdisjoint(dirty - historical_ids):
-            if not set(incoming).intersection(actual):
-                applied = _overwrite(cur, space, batch, incoming, group, ids, scoped)
-                if applied is not None:
-                    affected.update(applied)
-                    continue
-            edge = _overwrite_edge(batch, incoming)
-            failures.append(
-                {
-                    "entry_type": "decision",
-                    **({"overwrite": edge} if edge else {}),
-                    # Draft receipts point to the root of a confirmation.
-                    "entry_ids": sorted({destinations.get(key, key) for key in incoming}),
-                    "reason": "version_conflict",
-                    "roots": sorted(
-                        {edge["source"]}
-                        if edge
-                        else {snapshot[k][1] or k for k in group.intersection(snapshot)}
-                        or {current[k][1] or k for k in changed if k in current}
-                        or incoming
-                    ),
-                }
-            )
-            continue
+            group -= blocked
+            incoming = [key for key in incoming if key not in blocked]
+            if not incoming:
+                continue
         part = {
             field: {k: v for k, v in batch.get(field, {}).items() if k in group}
-            for field in ("rows", "snapshot", "updates", "retained", "joins", "joined_replays")
+            for field in ("rows", "snapshot", "updates", "retained", "joins")
         }
-        if historical:
-            part["historical"] = historical
-            part["snapshot"].update({source: current[source] for source in historical_ids})
-        cur.execute(sql.savepoint("decision_group"))
+        part["joined_replays"] = {k: actual[k] for k in incoming if k in actual}
+        # Only an amendment touches a queue. Remove the blocked amendment's
+        # retirement edge while leaving independent draft actions untouched.
+        part["updates"] = {
+            k: v
+            for k, v in part["updates"].items()
+            if v.get("target_id") not in blocked and k not in actual
+        }
+        for key in incoming:
+            if key in actual:
+                receipts[rows[key]["draft_id"]] = [actual[key]]
+        locked = {r["id"]: r for r in prior if r["id"] in group}
+        locked = apply_rules(cur, space, part, locked)
         affected.update(
-            apply_status(
-                cur, space, part, ids, scoped, validated=[r for r in prior if r["id"] in group]
-            )
+            apply_status(cur, space, part, ids, scoped, validated=list(locked.values()))
         )
-        cur.execute(sql.release("decision_group"))
     return affected
 
 
