@@ -818,3 +818,82 @@ def test_legacy_cached_reply_cannot_restore_a_plan_or_change_the_validation_basi
     assert edit["topic"]["topic_description"] == _status("灰度通过。")
     assert edit["metadata_basis"]["topic_description"] == old
     assert assignment["metadata"]["topic_description"].endswith("周一发布。")
+
+
+def test_summary_requests_only_stable_goal_and_scores_candidates():
+    pending = [{"kind": "timeline", "draft_id": "d", "content": "灰度完成。"}]
+    scores = {}
+    writer = Writer(
+        {
+            "summary": "改进导出",
+            "description": ["invalid sibling"],
+            "timeline_matches": [{"n": 1, "confidence": 0.96}],
+        }
+    )
+    result, warning = topic_metadata(
+        writer, _topic(), _episodes(), field="topic_summary", pending=pending, scores=scores
+    )
+    assert result == {"topic_summary": "改进导出"} and warning is None
+    assert scores == {"d": (0.96, "")}
+    (prompt,) = writer.prompts
+    assert "## summary" in prompt and "## description" not in prompt
+    assert '"description"' not in prompt and "timeline_matches" in prompt
+    assert writer.inputs[0]["field"] == "topic_summary"
+    assert "progress_prefix" not in prompt and "README" not in writer.inputs[0]["briefing"]
+
+
+def test_description_never_scores_or_validates_a_sibling_summary():
+    status = _status("等待授权。")
+    pending = [{"kind": "timeline", "draft_id": "d", "content": "等待授权。"}]
+    scores = {}
+    writer = Writer(
+        {"summary": 99, "description": status, "timeline_matches": [{"n": 1, "confidence": 1}]}
+    )
+    result, warning = topic_metadata(
+        writer, _topic(), _episodes(), field="topic_description", pending=pending, scores=scores
+    )
+    assert result == {"topic_description": status} and warning is None
+    assert not scores
+    (prompt,) = writer.prompts
+    assert "## description" in prompt and "## summary" not in prompt
+    assert '"summary"' not in prompt and "timeline_matches" not in prompt
+    assert "Exclude plans" in prompt and "Exclude plans" in writer.inputs[0]["briefing"]
+    assert writer.inputs[0]["field"] == "topic_description"
+    assert "pending_timeline" not in writer.inputs[0]
+
+
+def test_independent_overview_retry_compression_and_fallback():
+    topic = dict(_topic(), topic_summary="改进导出", topic_description=_status("等待授权。"))
+    for key, long in (("summary", "甲" * 15), ("description", _status("甲" * 220))):
+        field = f"topic_{key}"
+        writer = Writer({key: long}, {key: topic[field]})
+        result, warning = topic_metadata(writer, topic, _episodes(), LIMITS, field=field)
+        assert not warning and result == {field: topic[field]}
+        first, second = writer.inputs
+        assert first["field"] == second["field"] == field
+        assert second["previous_output"] == {key: long}
+        assert second["previous_length"] == {key: count_units(long)}
+        writer = Writer({"other": "should be ignored"}, ModelError("down"))
+        result, warning = topic_metadata(writer, topic, _episodes(), field=field)
+        assert warning == "METADATA_FALLBACK:topic-1" and result == {field: topic[field]}
+        assert key in writer.inputs[1]["validation_error"]
+
+
+def test_partial_overview_merges_preserve_the_other_field_and_ignore_a_joint_checkpoint():
+    from memos.project_memory.add_merge import metadata_basis, prepare_merge
+    from tests.project_memory.test_add_merge import plan_for
+
+    plan = plan_for({"kind": "timeline", "content": "灰度通过。"})
+    assignment = plan["assignments"][0]
+    old = {"topic_summary": "导出", "topic_description": _status("等待授权。")}
+    assignment["topic"].update(old)
+    assignment["metadata_basis"] = metadata_basis(assignment["topic"])
+    assignment["metadata"] = old.copy()
+    for key, value in [("summary", "改进导出"), ("description", _status("灰度通过。"))]:
+        field = f"topic_{key}"
+        writer = Writer({key: value})
+        out = attach_metadata(writer, plan, field=field)
+        assert out["assignments"][0]["metadata"] == {field: value}
+        (edit,) = prepare_merge(writer, out)["topics"]
+        assert {k: edit["topic"][k] for k in old} == {**old, field: value}
+        assert assignment["metadata"] == old
