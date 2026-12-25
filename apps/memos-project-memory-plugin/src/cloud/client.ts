@@ -173,6 +173,9 @@ export class CloudClient extends MemoryPools {
             if (endpoint === 'get/status' && data.status === 'failed') report('processing', 'MemOS cloud task processing failed');
             return (projection === 'envelope' ? { ...result, data } : data) as T;
         } catch (error) {
+            // A closed Viewer response cancels its read; it is not a cloud timeout.
+            if (endpoint === 'get/memory' && budget.signal?.aborted && budget.signal.reason?.name === 'AbortError')
+                throw budget.signal.reason;
             const name = error instanceof Error ? error.name : '';
             const kind = error instanceof CloudRequestError ? error.kind : admittedSignal?.aborted || ['AbortError', 'TimeoutError'].includes(name) ? 'timeout' : 'network';
             const message = error instanceof Error ? error.message : String(error);

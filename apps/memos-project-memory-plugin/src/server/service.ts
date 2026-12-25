@@ -409,7 +409,8 @@ export class PluginService {
         const attention = this.store.rows(`SELECT sessionId,status,error ${where} AND ${needsAttention} ORDER BY createdAt DESC,rowid DESC LIMIT 4`, visible);
         const hidden = new Set(index.bindings.filter(scope => !scope.spaceIds.length).map(scope => scope.id));
         const sessions = index.sessions.filter(session => !hidden.has(String(session.objectId)));
-        const recent = sessions.slice().sort((a,b) => String(b.sourceStartedAt ?? b.createdAt).localeCompare(String(a.sourceStartedAt ?? a.createdAt))).slice(0,5);
+        const recent = sessions.slice().sort((a, b) =>
+            String(b.updatedAt).localeCompare(String(a.updatedAt)) || String(a.id).localeCompare(String(b.id))).slice(0, 10);
         const linked = new Set([...recent.map(s => s.id), ...attention.map(b => b.sessionId)]);
         return { ...index, sessions: sessions.filter(s => linked.has(s.id)), recent: recent.map(s => s.id), attention,
             counts: { ...counts, sessions: sessions.length, active: index.bindings.filter(scope => scope.active).length },

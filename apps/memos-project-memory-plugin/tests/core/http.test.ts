@@ -5,7 +5,7 @@ import { once } from 'node:events';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { PluginService, configureAgent } from '../helpers/configured-service.ts';
+import { PluginService, configureAgent, accountSpaces } from '../helpers/configured-service.ts';
 import { createLocalServer } from '../../src/server/http.ts';
 import { request, createServer, type Server } from 'node:http';
 import { PluginService as ProductionPluginService } from '../../src/server/service.ts';
@@ -39,7 +39,121 @@ import { defaultAdapterIds } from '../../src/adapters/registry.ts';
    const state=await (await fetch(base+'/api/state')).json() as any;assert.equal(state.projects.length,1);
    assert.equal((await fetch(base+'/')).status,200);
    const translations=await fetch(base+'/i18n.js');assert.equal(translations.status,200);assert.match(translations.headers.get('content-type')??'',/javascript/);
+   assert.equal((await fetch(base+'/topic-pager.js')).status,200);
    assert.equal((await fetch(base+'/unknown.js')).status,404);
+  });
+
+  test('Viewer scopes use local inventory and invalidate old readers on binding or access changes', async t => {
+    const { service, base } = await fixture(t);
+    const cloud = 'https://mock.invalid';
+    service.configure({ baseUrl: cloud, apiKey: 'fixture' });
+    const get = (path: string, tag?: string) => fetch(base + '/api/memories/' + path,
+      { headers: tag ? { 'If-Match': tag } : {} });
+    assert.equal((await get('topic-scope')).status, 409);
+    const first = service.store.bindProject('First', '/first', 'b', cloud, 'qwen-code');
+    const second = service.store.bindProject('Second', '/second', 'b', cloud, 'claude-code');
+    accountSpaces(service, 'b', 'a');
+    assert.ok((await service.spaceAccess.refresh()).ok);
+    service.personal.execute = async () => { throw new Error('Unexpected Space refresh'); };
+    const all = await get('topic-scope');
+    assert.deepEqual(await all.json(), { spaces: [
+      { space_id: 'a', space_name: '', project_roots: [] },
+      { space_id: 'b', space_name: '', project_roots: ['/first', '/second'] },
+    ] });
+    const filter = new URLSearchParams({agent: 'qwen-code', project: first.id});
+    const scope = 'topic-scope?' + filter;
+    const response = await get(scope);
+    assert.deepEqual(await response.json(), { spaces: [{ space_id: 'b', space_name: '', project_roots: ['/first', '/second'] }] });
+    const tag = response.headers.get('ETag');
+    assert.ok(tag);
+    assert.equal((await get(scope, tag)).status, 204);
+    assert.equal((await get('topic-scope', tag)).status, 412);
+    assert.deepEqual(await (await get('topic-scope?agent=qwen-code&project=' + second.id)).json(), {spaces: []});
+
+    const calls: unknown[] = [];
+    let data: unknown = { total: 1, topic_detail_list: [{ id: 't' }] };
+    service.cloud.call = async <T>(_endpoint: string, body: unknown) => { calls.push(body); return data as T; };
+    const path = 'topics?' + filter;
+    assert.equal((await get(path, tag)).status, 400);
+    assert.equal((await get(path + '&space_id=a', tag)).status, 412);
+    assert.equal(calls.length, 0);
+    const page = path + '&space_id=b&from=2026-12-25';
+    assert.deepEqual(await (await get(page, tag)).json(), { total: 1, current: 1, size: 10, pages: 1,
+      topic_detail_list: [{id: 't', space_id: 'b'}] });
+    assert.deepEqual(calls, [{ space_id: 'b', page: 1, size: 10,
+      filter: { and: [{ update_time: { gte: '2026-12-24 16:00:00' } }] } }]);
+    for (const bad of [{ total: 2 }, { current: 2 }, { size: 3 }, { space_id: 'a' }, { topic_detail_list: [{ id: 't', space_id: 'a' }] }]) {
+      data = { total: 1, topic_detail_list: [{id: 't'}], ...bad };
+      assert.equal((await get(page, tag)).status, 400);
+    }
+
+    for (const status of [401, 403, 500]) {
+      service.cloud.call = async () => { throw Object.assign(new Error('Request failed'), {httpStatus: status}); };
+      assert.equal((await get(page, tag)).status, status === 500 ? 400 : 412);
+    }
+    service.cloud.call = async <T>() => {
+      service.store.unbind(first.scopeId, 'b');
+      service.store.bind(first.scopeId, 'b', cloud);
+      return { total: 0, topic_detail_list: [] } as T;
+    };
+    assert.equal((await get(page, tag)).status, 412);
+    assert.equal((await get(scope, tag)).status, 412);
+    const newTag = (await get(scope)).headers.get('ETag');
+    assert.ok(newTag && newTag !== tag);
+    service.cloud.call = async <T>() => {
+      accountSpaces(service, 'a');
+      await service.spaceAccess.refresh();
+      return { total: 1, topic_detail_list: [{ id: 'secret' }] } as T;
+    };
+    assert.equal((await get(page, newTag)).status, 412);
+    assert.equal((await get(scope, newTag)).status, 412);
+    accountSpaces(service);
+    assert.ok((await service.spaceAccess.refresh()).ok);
+    assert.deepEqual(await (await get('topic-scope')).json(), {spaces: []});
+    service.configure({ apiKey: 'different' });
+    assert.equal((await get(scope, newTag)).status, 412);
+  });
+
+  test('a pre-upgrade Viewer can still read aggregate pages without If-Match or space_id', async t => {
+    const { service, base } = await fixture(t);
+    service.configure({ baseUrl:'https://mock.invalid', apiKey:'fixture' });
+    accountSpaces(service, 'b', 'a');
+    await service.spaceAccess.refresh();
+    service.cloud.call = async <T>(_endpoint: string, raw: unknown) => {
+      const {space_id} = raw as {space_id:string};
+      return {total:1, topic_detail_list:[{id:'topic-' + space_id}]} as T;
+    };
+    const response = await fetch(base + '/api/memories/topics?page=2&size=1');
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), {current:2, size:1, total:2, pages:2,
+      topic_detail_list:[{id:'topic-b',space_id:'b',space_name:'',project_roots:[]}]});
+  });
+
+  for (const scoped of [true, false]) test('closing a ' + (scoped ? 'scoped' : 'legacy') +
+    ' Viewer page cancels cloud I/O without logging a timeout', { timeout: 5000 }, async t => {
+    const { service, base } = await fixture(t);
+    const cloud = createServer(req => req.resume());
+    cloud.listen(0, '127.0.0.1');
+    await once(cloud, 'listening');
+    t.after(() => { cloud.closeAllConnections(); cloud.close(); });
+    const address = cloud.address();
+    assert.ok(address && typeof address !== 'string');
+    service.configure({ baseUrl: 'http://127.0.0.1:' + address.port, apiKey: 'fixture' });
+    accountSpaces(service, 'a');
+    await service.spaceAccess.refresh();
+    const tag = (await fetch(base + '/api/memories/topic-scope')).headers.get('ETag');
+    assert.ok(tag);
+    const controller = new AbortController();
+    const started = once(cloud, 'request');
+    const result = fetch(base + '/api/memories/topics' + (scoped ? '?space_id=a' : '?page=1&size=10'), {
+      headers: scoped ? { 'If-Match': tag } : {}, signal: controller.signal,
+    });
+    const [, response] = await started;
+    const closed = once(response, 'close');
+    controller.abort();
+    await assert.rejects(result, { name: 'AbortError' });
+    await closed;
+    assert.equal(service.store.cloudDiagnostics.list({endpoint: 'get/memory'}).total, 0);
   });
 
   test('Viewer can request only default integrations without narrowing the full adapter list', async t => {

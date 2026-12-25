@@ -13,7 +13,7 @@ import type { AgentEvent } from '../adapters/types.ts';
 import { LOCAL_API_VERSION, SUPPORTED_API_VERSIONS, currentRuntimeRevision } from '../runtime/revision.ts';
 import { maxBodyBytes, PayloadTooLarge } from '../adapters/_shared/client.ts';
 import { personalMemory, adminCommand } from './personal.ts';
-import { memoryFilters, memorySpaces, memoryPage } from './memory-browser.ts';
+import { memoryFilters, memorySpaces, memoryPage, scopedTopics, topicScope } from './memory-browser.ts';
 import { contextWorkMs, throwIfExpired } from '../adapters/_shared/deadline.ts';
 import { unifiedUrl } from '../config/config.ts';
 
@@ -43,6 +43,29 @@ export function createLocalServer(service: PluginService, lifecycle: () => strin
         try {
             if (req.method === 'GET' && !path.startsWith('/api/'))
                 return await serveAsset(path, res, json);
+            const match = req.headers['if-match'];
+            if (req.method === 'GET' && path === '/api/memories/topic-scope') {
+                const scope = await topicScope(service, url.searchParams);
+                if (match !== undefined && scope?.etag !== match) return json({ error: 'Space access changed; refresh the memory list' }, 412);
+                if (!scope) return json({ error: 'Refresh the account Space list to verify access' }, 409);
+                res.setHeader('ETag', scope.etag);
+                return match === undefined ? json({ spaces: scope.spaces }) : json(undefined, 204);
+            }
+            if (req.method === 'GET' && path === '/api/memories/topics') {
+                const controller = new AbortController();
+                const cancel = () => controller.abort();
+                res.once('close', cancel);
+                try {
+                    // A Viewer tab opened before a same-port upgrade still needs exact page totals.
+                    const result = match === undefined
+                        ? await memoryPage(service, url.searchParams, 'topics', controller.signal)
+                        : await scopedTopics(service, url.searchParams, match, controller.signal);
+                    if (!res.destroyed) json(result ?? { error: 'Space access changed; refresh the memory list' }, result ? 200 : 412);
+                } finally {
+                    res.off('close', cancel);
+                }
+                return;
+            }
             let body: Record<string, any> = {};
             if (req.method !== 'GET') {
                 const transfer = path === '/api/events' && req.method === 'POST' && req.headers['content-type'] === 'application/octet-stream'
@@ -92,7 +115,7 @@ type JsonResponse = (value: unknown, status?: number) => void;
 
 async function serveAsset(path: string, res: ServerResponse, json: JsonResponse) {
     const name = path === '/' ? 'index.html' : path.slice(1);
-    if (!['index.html', 'app.js', 'view.js', 'i18n.js', 'style.css'].includes(name))
+    if (!['index.html', 'app.js', 'topic-pager.js', 'view.js', 'i18n.js', 'style.css'].includes(name))
         return json({ error: 'Not found' }, 404);
     const content = await readFile(fileURLToPath(new URL(`viewer/${name}`, resourceRoot)));
     res.writeHead(200, { 'Content-Type': name.endsWith('.css') ? 'text/css' : name.endsWith('.js') ? 'text/javascript' : 'text/html; charset=utf-8', 'Content-Security-Policy': "default-src 'self'; img-src 'self' data:; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'", 'Cache-Control': 'no-store' });
@@ -123,8 +146,8 @@ async function dispatchApi(service: PluginService, method: string | undefined, u
         return json(memoryFilters(service));
     if (method === 'GET' && path === '/api/memories/spaces')
         return json(await memorySpaces(service));
-    if (method === 'GET' && (path === '/api/memories/topics' || path === '/api/memories/entries'))
-        return json(await memoryPage(service, url.searchParams, path === '/api/memories/topics' ? 'topics' : 'entries'));
+    if (method === 'GET' && path === '/api/memories/entries')
+        return json(await memoryPage(service, url.searchParams, 'entries'));
     if (path === '/api/upload-reviews' && method === 'GET')
         return json(service.deliveries.reviews(Number(url.searchParams.get('page') ?? 1)));
     if (path === '/api/upload-reviews' && method === 'POST')

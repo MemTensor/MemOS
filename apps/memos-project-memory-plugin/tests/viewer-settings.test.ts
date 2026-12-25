@@ -19,7 +19,7 @@ import { runInNewContext } from 'node:vm';
     const nodes = new Map<string, Element>();
     const node = (id: string) => { if (!nodes.has(id)) nodes.set(id, new Element()); return nodes.get(id)!; };
     const form = node('#config-form');
-    for (const name of ['baseUrl', 'apiKey', 'userId', 'historyLookbackCount', 'historyLookbackUnit', 'historyTurnLimit', 'submit']) {
+    for (const name of ['baseUrl', 'apiKey', 'historyLookbackCount', 'historyLookbackUnit', 'historyTurnLimit', 'submit']) {
       const field = new Element(); field.name = name; form.elements[name] = field;
     }
     const document = { querySelector: node, querySelectorAll: () => [], createElement: () => new Element(), addEventListener() {} };
@@ -29,7 +29,7 @@ import { runInNewContext } from 'node:vm';
     let savedKey = 'abcdefghijkl';
     let revealKey = async () => ({ apiKey: savedKey });
     const requests: { path: string; options: any }[] = [];
-    const source = (await readFile(new URL('../viewer/app.js', import.meta.url), 'utf8')).replace(/^import .*?;\n/, '').replace(/\nreload\(\)\.catch\([\s\S]*$/, '');
+    const source = (await readFile(new URL('../viewer/app.js', import.meta.url), 'utf8')).replace(/^import .*?;\n/gm, '').replace(/\nreload\(\)\.catch\([\s\S]*$/, '');
     const context: any = { ...view, document, window: { location: { hash: '' }, addEventListener() {} }, fetch: async (path: string, options: any) => {
       requests.push({ path, options });
       if (path === '/api/config/reveal-key') return { ok: true, json: revealKey };
@@ -115,13 +115,15 @@ import { runInNewContext } from 'node:vm';
 test('Viewer retires history controls, confirmation settings and dedicated binding polling', async () => {
   const html = await readFile(new URL('../viewer/index.html', import.meta.url), 'utf8');
   const app = await readFile(new URL('../viewer/app.js', import.meta.url), 'utf8');
+  assert.doesNotMatch(html, /name="userId"|用户标识|automatic-history-settings-hint|updated-at/);
+  assert.doesNotMatch(app, /elements\.userId|automatic-history-settings-hint|updated-at|新绑定的 Space 会自动上传/);
   assert.equal(/history-upload-dialog|historyUploadConfirmCount/.test(html), false);
   assert.equal(/changeHistory|confirmHistoryUpload|pollProjects|projectPoll|historyUploadConfirmCount/.test(app), false);
 });
 
 test('the automatic history settings heading switches between Chinese and English', async () => {
   const html = await readFile(new URL('../viewer/index.html', import.meta.url), 'utf8');
-  const title = html.match(/<h3>([^<]+)<\/h3>\s*<p class="hint" id="automatic-history-settings-hint"/)?.[1];
+  const title = html.match(/<h3>([^<]+)<\/h3>\s*<div class="inline-form">\s*<label[^>]*>时间范围/)?.[1];
   assert.ok(title, 'automatic history settings heading exists');
   const text = { nodeType: 3, data: title };
   const root = { tagName: 'DIV', childNodes: [text], getAttribute: () => null, querySelectorAll: () => [] };
@@ -160,7 +162,7 @@ test('the automatic history settings heading switches between Chinese and Englis
     let status = 'pending', unavailable = false;
     const requests: string[] = [];
     const source = (await readFile(new URL('../viewer/app.js', import.meta.url), 'utf8'))
-      .replace(/^import .*?;\n/, '').replace(/\nreload\(\)\.catch\([\s\S]*$/, '');
+      .replace(/^import .*?;\n/gm, '').replace(/\nreload\(\)\.catch\([\s\S]*$/, '');
     const context: any = { ...view, document, window: { location: { hash: '#agents' }, addEventListener() {} },
       fetch: async (path: string) => {
         requests.push(path);
@@ -228,7 +230,7 @@ test('the automatic history settings heading switches between Chinese and Englis
     (globalThis as any).document = document;
     // @ts-expect-error viewer is intentionally plain browser JavaScript
     const view = await import('../viewer/view.js');
-    const source = (await readFile(new URL('../viewer/app.js', import.meta.url), 'utf8')).replace(/^import .*?;\n/, '').replace(/\nreload\(\)\.catch\([\s\S]*$/, '');
+    const source = (await readFile(new URL('../viewer/app.js', import.meta.url), 'utf8')).replace(/^import .*?;\n/gm, '').replace(/\nreload\(\)\.catch\([\s\S]*$/, '');
     const context: any = { ...view, document, window: { location: { hash: '' }, scrollTo() {}, addEventListener() {}, alert(message: string) { alerts.push(message); } }, fetch: (path: string, options: any) => new Promise((resolve, reject) => requests.push({
       path, options, finish: (body, status = 200) => resolve({ ok: status < 400, status, json: async () => body }), fail: reject,
     })) };
