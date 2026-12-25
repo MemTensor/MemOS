@@ -6,7 +6,7 @@ from dataclasses import replace
 
 from . import experience
 from .add_entry_fields import experience_version
-from .types import CARD_FIELDS, ExperienceCard
+from .types import CARD_FIELDS, EXP_CONFIRM, ExperienceCard
 
 
 def _revisions(card: ExperienceCard):
@@ -14,11 +14,30 @@ def _revisions(card: ExperienceCard):
         yield record.get("revision_id") or f"{card.id}@{ordinal}", record
 
 
+def _confirmed_head(records: dict[str, dict], key: str) -> str:
+    """A confirmation extends the same evidence chain. An edit has its own content."""
+    for child, row in records.items():
+        if (
+            row.get("parent_revision_id") == key
+            and (row.get("source") or {}).get("action") == EXP_CONFIRM
+        ):
+            key = child
+    return key
+
+
 def candidates(card: ExperienceCard) -> dict:
     """Avoid sending citations, sources, or an unbounded chain of confirmations to the LLM."""
     recent = []
     seen = set()
-    for key, row in reversed(list(_revisions(card))):
+    records = dict(_revisions(card))
+    superseded = {
+        row.get("parent_revision_id")
+        for row in records.values()
+        if (row.get("source") or {}).get("action") == EXP_CONFIRM
+    }
+    for key, row in reversed(records.items()):
+        if key in superseded:
+            continue
         fields = row.get("card") or {}
         signature = (row.get("version"), row.get("parent_revision_id"))
         if not fields or signature in seen:
@@ -46,7 +65,7 @@ def select(card: ExperienceCard, key: str | None) -> ExperienceCard | None:
     if key is None or key == experience.revision_id(card):
         return card
     records = dict(_revisions(card))
-    row = records.get(key)
+    row = records.get(_confirmed_head(records, key))
     if not row or not row.get("card"):
         return None
     sources = []
@@ -77,7 +96,7 @@ def append(current: ExperienceCard, previous: str, updated: ExperienceCard) -> N
     current.history.append(
         experience_version(
             {
-                "parent_revision_id": previous,
+                "parent_revision_id": _confirmed_head(dict(_revisions(current)), previous),
                 "revision_id": f"{current.id}#history-{len(current.history)}",
                 "version": updated.version,
                 "time": updated.time,

@@ -310,3 +310,39 @@ def test_external_change_cannot_match_a_sibling_virtual_version(cards, space):
     assert all((f["expected_version"], f["actual_version"]) == (1, 2) for f in failures)
     assert stored(cards)["extra"]["item_version"] == 2
     assert stored(cards)["extra"]["card"]["why"] == "外部"
+
+
+def test_repeated_pins_accumulate_historical_confirmations_without_following_an_edit(cards, space):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from memos.project_memory.experience_history import select
+    from memos.project_memory.merge_experience import _card_from
+
+    reply = {**action("X"), "target_revision_id": "X@0"}
+    plans = [prepare(cards, space, str(i), reply) for i in range(12)]
+    assert not write(cards, prepare(cards, space, "new", change(apply_steps="新方法")))
+    ready = Barrier(4, timeout=15)
+
+    def publish(changes):
+        ready.wait()
+        return write(cards, changes)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        assert not any(pool.map(publish, plans))
+    update = {**change(apply_steps="旧方法的修正"), "target_revision_id": "X@0"}
+    assert not write(cards, prepare(cards, space, "fix", update))
+    assert not write(cards, prepare(cards, space, "last", reply))
+    row = next(r for r in cards.read_topics(space)[0]["experiences"] if r["id"] == "X")
+    current = _card_from(row, {"space_id": space}, "A")
+    assert current.apply_steps == "新方法"
+    assert len(current.sources) == 1 and current.version == 2
+    original = select(current, "X@0")
+    assert original.apply_steps == "检查连接池" and original.version == 1
+    assert len({s["conversation_id"] for s in original.sources}) == 13
+    assert original.sources[-1]["conversation_id"] == "last"
+    amended = select(current, current.history[-2]["revision_id"])
+    assert amended.apply_steps == "旧方法的修正" and amended.version == 2
+    assert len(amended.sources) == 13
+    assert amended.sources[-1]["conversation_id"] == "fix"
+    assert all("sources" not in version for version in current.history)
