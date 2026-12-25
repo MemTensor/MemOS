@@ -82,7 +82,6 @@ _SECTION_TARGET = 200  # Characters of prose, separate from the storage budget i
 _DESCRIPTION_PREFIXES = {
     "approach_prefix": "**当前做法**",
     "progress_prefix": "**最新进展**",
-    "plan_prefix": "**后续计划**",
 }
 
 _METADATA = (
@@ -125,7 +124,7 @@ does not imply dependency. Never copy unrelated clauses. Keep the filtering proc
 For each rule, method or milestone, match the same deliverable, environment and scope.
 Read episode_summaries from the end. Use the latest confirmed statement for that fact,
 even without words like "changed" or "replaced". Within a report follow the final choice.
-Keep still-valid facts and outstanding plans. A changed rule alone does not complete the work.
+Keep still-valid facts. A changed rule alone does not complete the work.
 If only a proposal, personal trial or different environment is new, omit it completely.
 Example: Production requires approval. A sandbox skips approval. For the production Topic,
 all sections must describe production only. Do not report sandbox progress.
@@ -150,10 +149,12 @@ that explain how this works and what changed. Keep one idea per sentence. Do not
 with commas or semicolons. Give each section its own soft target of at most {section_target}
 characters of prose, including all its items together. Never pad sparse evidence.
 
-Use these headings in order, each on a line by itself, with a blank line between sections.
-Use the literal markers <approach_prefix>, <progress_prefix> and <plan_prefix> exactly as
-shown, even in other languages. The application renders the headings. Write in the user's language.
-The first two sections are mandatory. No title or extra headings.
+Use exactly two headings in order, each on a line by itself, with a blank line between sections.
+Use the literal markers <approach_prefix> and <progress_prefix> exactly as shown, even in other languages.
+The application renders the headings. Write in the user's language. No title or extra headings.
+Exclude plans, future actions, assignments and to-do items from the entire description, even
+when they are explicit commitments or appear in previous_description. State current blockers
+without proposing how to resolve them. Stop after progress.
 
 1. Current approach (approach_prefix). Write a short paragraph explaining the adopted method.
    Show how the main steps fit together and what they enable. Include a concrete example,
@@ -164,13 +165,9 @@ The first two sections are mandatory. No title or extra headings.
    Lead with what people can now do, what was fixed or what is still blocked. Name the affected
    feature and scope. Keep independent outcomes. Merge intermediate steps
    leading to the same result. If only requirements are confirmed, say so. Never infer completion.
-3. Next steps (plan_prefix). Give each explicit outstanding task its own "- " bullet. Use an
-   action and object, retaining owner and timing or dependencies when stated. Carry forward
-   commitments until completed, cancelled or superseded. Omit speculative follow-ups. A gap
-   alone is not a task. If no explicit task remains, omit the entire section.
 
-Example with two changes, a blocker and two explicit assignments:
-"<approach_prefix>\\nThe exporter streams CSV rows in batches to keep memory use flat.\\n\\n<progress_prefix>\\n- Staging supports large downloads.\\n- Resuming a download no longer duplicates the first row.\\n- Production is blocked on storage access.\\n\\n<plan_prefix>\\n- Pat will request access on Monday.\\n- Lee will start the pilot after approval."
+Example with two changes and a blocker:
+"<approach_prefix>\\nThe exporter streams CSV rows in batches to keep memory use flat.\\n\\n<progress_prefix>\\n- Staging supports large downloads.\\n- Resuming a download no longer duplicates the first row.\\n- Production is blocked on storage access."
 
 Skip the goal, decision and experience recaps, rejected options, intermediate implementation
 steps, test logs and chronological narration. Preserve meaningful constraints and results.
@@ -185,7 +182,7 @@ to align them. If local testing reveals a release blocker, report the blocker an
 its scope. Include a setting only if the team adopted it or it explains that impact.
 
 Final edit: Read each clause on its own. Remove any clause that names a former method,
-a discarded option or an expired plan, including the fact of its cancellation. Lead with
+a discarded option or a future action, including the fact of its cancellation. Lead with
 the surviving approach directly. State a blocker once. Do not mention a replaced value
 even to contrast it with the current one. Never repeat the summary.
 
@@ -205,12 +202,12 @@ _BRIEF_REMINDER = (
     "Use evidence.timeline only to trim old context. "
     "Approach: include the exact governing value and unit when they define acceptance. "
     "Progress: one release note per distinct outcome or blocker, with its scope. "
-    "Plan is optional. Distinguish work requested from work actually delivered."
+    "Exclude plans, future tasks and assignments from both sections. Stop after progress."
 )
 
 _METADATA_OUTPUT = """## Output
 Return only this JSON object without explanations or code fences.
-{"summary": "<work and purpose>", "description": "<README with approach paragraph, progress bullets and optional task bullets>"}
+{"summary": "<work and purpose>", "description": "<README with an approach paragraph and progress bullets>"}
 [user]
 {inputs}"""
 _KEY = re.compile(
@@ -443,6 +440,9 @@ def prepare_merge(
             ):
                 raise StaleSnapshot("Refresh the Topic overview before merging")
             proposed.update(metadata)
+            # Pre-upgrade S4 checkpoints can already contain a generated description.
+            if "topic_description" in metadata:
+                proposed["topic_description"] = _without_plan(metadata["topic_description"])
         episodes = assignment["episodes"]
         episode_ids = [ep["id"] for ep in episodes]
         drafts, written = _apply_timeline(proposed, episodes, enabled)
@@ -635,7 +635,7 @@ def _metadata_inputs(
     inputs: dict[str, Any] = {
         "name": topic["topic_name"],
         "previous_summary": take(topic.get("topic_summary")),
-        "previous_description": take(topic.get("topic_description")),
+        "previous_description": take(_without_plan(topic.get("topic_description"))),
     }
     sample = next(
         (ep["user_language_sample"] for ep in ordered if ep.get("user_language_sample")), ""
@@ -711,19 +711,13 @@ def _summary_briefing(current: list[tuple[float, str]]) -> tuple[list[str], str]
             "disagree or no timeline event exists. It supersedes even an older 'final' decision "
             "or cancellation. Exclude other environments, proposals and superseded values "
             "from ALL sections. If the rule is confirmed, that alone is progress. "
-            "Before returning, delete every obsolete value even in plans and remove "
+            "Before returning, delete every obsolete value and remove "
             "all details outside the scope named by the Topic."
         )
     return summaries, (
         f"{_BRIEF_REMINDER} {priority} "
         "Check every bullet against this Topic only. A report on an unrelated deliverable "
-        "does not belong in any section. For each task in previous_description, "
-        "keep it unless a later report completed, replaced or cancelled it. A rule change "
-        "alone does not complete the task. Remove cancelled tasks silently. Add a new task "
-        "only for an explicit commitment or assignment. A suggestion, pending decision, "
-        "blocker or missing test is never enough. Without tasks, STOP after progress. "
-        "For example, if the only planned action was cancelled or is still a proposal, "
-        "return exactly two sections. Do not mention that action in either section. "
+        "does not belong in any section. "
         "Write summary and all body text in the language of user_language_sample. "
         "If that sample is English, write entirely in English even when prior text is Chinese."
     )
@@ -744,7 +738,18 @@ _PROGRESS = re.compile(
 )
 _DETAIL = re.compile(r"(?:错误码|每批|重试上限|阈值)\s*[:：为]?\s*\d|(?:^|\s)/[\w.-]+/")
 # Accept earlier inline labels too when a model reuses the previous overview.
-_SECTION_MARKER = re.compile(r"(?:\*\*)?(当前做法|当前进展|最新进展|后续计划)(?:\*\*|\s*[:：])")
+_SECTION_MARKER = re.compile(r"(?:\*\*)?(当前做法|当前进展|最新进展)(?:\*\*|\s*[:：])")
+
+
+_PLAN_SECTION = re.compile(
+    r"(?im)(?:^[ \t]*(?:[-#]+[ \t]+)?)?(?:<plan_prefix>|(?:\*\*)?"
+    r"(?:后续计划|下一步计划|Next steps|Future plans)(?:\*\*|[ \t]*[:：]))"
+)
+
+
+def _without_plan(description: str | None) -> str:
+    """Drop the obsolete final section without guessing intent from ordinary prose."""
+    return _PLAN_SECTION.split(description or "", maxsplit=1)[0].strip()
 
 
 def _description_parts(value: str) -> list[str] | None:
@@ -754,7 +759,7 @@ def _description_parts(value: str) -> list[str] | None:
     lead, *parts = _SECTION_MARKER.split(value.strip())
     labels = [label.replace("当前进展", "最新进展") for label in parts[::2]]
     expected = [prefix.strip("*") for prefix in _DESCRIPTION_PREFIXES.values()]
-    if lead or labels not in (expected[:2], expected):
+    if lead or labels != expected:
         return None
     bodies = []
     for index, body in enumerate(parts[1::2]):
@@ -790,7 +795,7 @@ def _fit_description(value: str, limit: int) -> str:
     remaining = limit - count_units(_render_description([""] * len(parts)))
     if remaining < len(parts):
         return ""
-    # Fit short sections first so a long approach cannot crowd out progress or the plan.
+    # Fit short sections first so a long approach cannot crowd out progress.
     for offset, index in enumerate(sorted(range(len(parts)), key=lambda i: count_units(parts[i]))):
         allowance = remaining // (len(parts) - offset)
         parts[index] = cut_at_sentence(parts[index], allowance)[0]
@@ -824,7 +829,7 @@ def _metadata_error(out: Any, inputs: dict) -> str | None:
     if not parts:
         return (
             "Write an approach paragraph and progress bullets under approach_prefix and progress_prefix, "
-            "in that order. Only explicit task bullets under plan_prefix may follow. "
+            "in that order. Stop after progress. "
             "Use the literal markers shown in the examples."
         )
     prose = "\n".join(parts)
@@ -857,7 +862,7 @@ def _metadata_error(out: Any, inputs: dict) -> str | None:
 
 def _fallback(topic: dict) -> dict[str, str]:
     summary = (topic.get("topic_summary") or "").strip()
-    description = (topic.get("topic_description") or "").strip()
+    description = _without_plan(topic.get("topic_description"))
     if not summary or _field_error(summary, summary=True):
         summary = (topic.get("deliverable") or "").strip() or topic["topic_name"]
     parts = _description_parts(description)
@@ -902,7 +907,7 @@ def _metadata_output(material: dict) -> str:
         return _METADATA_OUTPUT
     example: dict[str, Any] = {
         "summary": "<work and purpose>",
-        "description": "<README with approach paragraph, progress bullets and optional task bullets>",
+        "description": "<README with an approach paragraph and progress bullets>",
     }
     for name, _ in groups:
         example[name] = [{"n": 1, "confidence": 0.95, "joint_object": ""}]
@@ -918,7 +923,7 @@ def _metadata_output(material: dict) -> str:
 def _compressed_description(original: str, rewrite: list[str], limit: int) -> str:
     """Keep compliant sections verbatim unless the whole draft exceeds storage."""
     parts = _description_parts(original)
-    if not parts or len(parts) != len(rewrite):  # A retry must not add or drop the plan.
+    if not parts or len(parts) != len(rewrite):
         return original
     over_budget = count_units(original) > limit
     for index, (old, new) in enumerate(zip(parts, rewrite, strict=True)):
@@ -930,7 +935,7 @@ def _compressed_description(original: str, rewrite: list[str], limit: int) -> st
             and len(new) < len(old)
             and old.count("\n") == new.count("\n")
         ):
-            # A soft edit should shorten each item without dropping a result or task.
+            # A soft edit should shorten each item without dropping an outcome.
             parts[index] = new
     result = _render_description(parts)
     if not over_budget and count_units(result) > limit:
@@ -973,12 +978,12 @@ def _retry_inputs(
         feedback.append(
             "Preserve the latest confirmed changes from episode_summaries even if absent from "
             "evidence.timeline. Use these prior events only to prune old context. Keep both "
-            "required sections, distinct outcomes, unresolved blockers and the active plan with owner and timing."
+            "required sections, distinct outcomes and unresolved blockers. Exclude plans and future tasks."
         )
     elif error:
         feedback.append(
-            "Recheck episode_summaries for the latest outcome, unresolved blockers and active plan. "
-            "Keep them in the brief while correcting the error."
+            "Recheck episode_summaries for the latest outcome and unresolved blockers. "
+            "Keep them in the brief while correcting the error. Exclude plans and future tasks."
         )
     inputs["validation_error"] = " ".join(feedback)
     return inputs
@@ -1038,6 +1043,8 @@ def topic_metadata(
                 error=exc,
             )
             continue
+        if isinstance(metadata, dict) and isinstance(metadata.get("description"), str):
+            metadata = {**metadata, "description": _without_plan(metadata["description"])}
         if error := _metadata_error(metadata, material):
             log_model_issue("episode.metadata", "validation", action=action, attempt=attempt)
             raw = metadata.get("description") if isinstance(metadata, dict) else None

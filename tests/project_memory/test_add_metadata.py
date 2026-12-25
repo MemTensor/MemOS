@@ -104,18 +104,31 @@ def test_nothing_usable_falls_back_to_the_name_with_a_warning():
     assert warning == "METADATA_FALLBACK:topic-1"
 
 
-def test_next_action_is_in_a_separate_plan_section():
-    writer = Writer(
-        {
-            "summary": "导出重试",
-            "description": _status("灰度通过。") + "\n\n**后续计划**\n- 上线导出重试。",
-        }
-    )
-    metadata, _ = _meta(writer)
-    assert (
-        metadata["topic_description"]
-        == _status("灰度通过。") + "\n\n**后续计划**\n- 上线导出重试。"
-    )
+def test_strip_explicit_plans_without_retrying_or_counting_them_against_storage():
+    for heading in ["**后续计划**", "<plan_prefix>", "Next steps:", "**Future plans**"]:
+        writer = Writer(
+            {
+                "summary": "导出重试",
+                "description": _status("灰度通过。")
+                + "\n\n"
+                + heading
+                + "\n- 上线导出重试 99 次。" * 50,
+            }
+        )
+        metadata, warning = _meta(writer)
+        assert metadata["topic_description"] == _status("灰度通过。")
+        assert warning is None and len(writer.inputs) == 1
+
+
+def test_previous_description_does_not_reintroduce_a_plan_on_model_failure():
+    status = _status("等待审批。", "按计划任务触发导出。")
+    topic = dict(_topic(), topic_description=status + "\n\n**后续计划**\n- 周一发布。")
+    writer = Writer(ModelError("down"), ModelError("down"))
+    metadata, warning = _meta(writer, topic)
+    assert warning == "METADATA_FALLBACK:topic-1"
+    assert metadata["topic_description"] == status
+    assert [inputs["previous_description"] for inputs in writer.inputs] == [status, status]
+    assert topic["topic_description"].endswith("周一发布。")
 
 
 def _contested_topic():
@@ -428,31 +441,37 @@ def test_filter_other_deliverables_before_summarizing_or_reusing_prior_status():
     assert "Remove unrelated work from the old overview" in writer.prompts[0]
 
 
-def test_description_prompt_requires_a_standalone_snapshot_and_optional_final_plan():
-    writer = Writer({"summary": "改进导出", "description": _status("联调已完成。")})
-    _meta(writer)
-    (prompt,) = writer.prompts
-    assert (
-        prompt.index("Current approach")
-        < prompt.index("Current progress")
-        < prompt.index("Next steps")
-    )
-    assert "plan_prefix" in prompt and "even in other languages" in prompt
-    assert "first two sections are mandatory" in prompt
-    for key in ("approach_prefix", "progress_prefix", "plan_prefix"):
-        assert f"<{key}>" in prompt
-    assert "200" in prompt
-    assert "owner and timing" in prompt and "omit the entire section" in prompt
-    assert "README" in prompt and "release notes" in prompt
-    assert "Start with it, in a short paragraph" not in prompt
+def test_description_never_requests_plans_even_when_routing_drafts():
+    for pending in ([], [{"kind": "timeline", "draft_id": "d", "content": "灰度完成"}]):
+        writer = Writer({"summary": "改进导出", "description": _status("联调已完成。")})
+        topic_metadata(writer, _topic(), _episodes(), pending=pending)
+        (prompt,) = writer.prompts
+        assert prompt.index("Current approach") < prompt.index("Current progress")
+        assert "even in other languages" in prompt
+        for key in ("approach_prefix", "progress_prefix"):
+            assert f"<{key}>" in prompt
+        assert "200" in prompt and "README" in prompt and "release notes" in prompt
+        for text in (prompt, writer.inputs[0]["briefing"]):
+            assert "Exclude plans" in text
+            for old in (
+                "plan_prefix",
+                "Next steps",
+                "optional task bullets",
+                "owner and timing",
+                "outstanding plans",
+                "Plan is optional",
+                "For each task",
+                "Pat will request access",
+            ):
+                assert old not in text
 
 
-def test_description_allows_current_values_and_preserves_the_plan_separator():
+def test_description_allows_current_values_and_discards_inline_plans():
     status = _status("灰度已完成。", "导出采用 /api/export，阈值为 2。")
     plan = "小林周一跟进权限。"
     writer = Writer({"summary": "改进导出", "description": status + "后续计划: " + plan})
     result, warning = _meta(writer, episodes=_episodes(status + plan), limits=LengthSettings())
-    assert result["topic_description"] == status + "\n\n**后续计划**\n- " + plan
+    assert result["topic_description"] == status
     assert warning is None and len(writer.inputs) == 1
 
 
@@ -460,9 +479,6 @@ def test_invalid_plan_or_invented_parameter_gets_corrective_feedback():
     good = {"summary": "改进导出", "description": _status("灰度已完成。")}
     for bad in [
         "后续计划：等审批。",
-        "灰度已完成。\n\n**后续计划**\n- ",
-        "灰度已完成。\n后续计划：等审批。\n后续计划：等发布。",
-        "灰度已完成。\n\n**后续计划**\n- 等审批。\n\n旧接口已停用。",
         "已启用阈值 99。",
         "已启用阈值为99。",
         "已启用 /unknown。",
@@ -508,7 +524,8 @@ def test_correction_keeps_the_five_event_window_unless_compressing():
     _meta(writer, topic)
     first, retry = writer.inputs
     assert first["evidence"]["timeline"] == retry["evidence"]["timeline"] == list("01234")
-    assert "active plan" in retry["validation_error"]
+    assert "Exclude plans" in retry["validation_error"]
+    assert "active plan" not in retry["validation_error"]
     assert "previous_output" not in retry
 
 
@@ -596,7 +613,7 @@ def test_description_example_drops_former_methods_and_expired_plans_without_leak
         {"summary": "Improve exports", "description": status + "\n\n<plan_prefix>" + plan}
     )
     out, warning = _meta(writer, episodes=_episodes(status + plan), limits=LengthSettings())
-    assert out["topic_description"] == status + "\n\n**后续计划**\n- " + plan and warning is None
+    assert out["topic_description"] == status and warning is None
     assert "including the fact of its cancellation" in writer.prompts[0]
     assert "Only the pilot is ready." in writer.prompts[0]
 
@@ -619,7 +636,7 @@ def test_missing_reversed_empty_or_duplicate_sections_are_rewritten():
         assert writer.inputs[1]["validation_error"].isascii()
 
 
-def test_hard_limit_cannot_cut_away_current_progress_or_active_plan():
+def test_hard_limit_keeps_current_progress_and_discards_plans():
     initial = {
         "summary": "改进导出",
         "description": "当前做法："
@@ -629,7 +646,7 @@ def test_hard_limit_cannot_cut_away_current_progress_or_active_plan():
     out, warning = _meta(Writer(initial, ModelError("offline")))
     status = out["topic_description"]
     assert status.startswith("**当前做法**")
-    assert status.endswith("\n\n**最新进展**\n- 发布受阻。\n\n**后续计划**\n- 小林周一跟进。")
+    assert status.endswith("\n\n**最新进展**\n- 发布受阻。")
     assert count_units(status) <= 35 and warning == "METADATA_TRUNCATED:topic-1"
 
 
@@ -680,7 +697,7 @@ def test_incoming_progress_precedes_historical_timeline_on_both_attempts():
     assert "episode_summaries" in retry["validation_error"]
 
 
-def test_readme_keeps_distinct_release_notes_and_tasks_without_a_style_retry():
+def test_readme_keeps_distinct_release_notes_and_blockers_without_a_style_retry():
     description = (
         _status(
             "预发支持断点续传。\n- 修复重连时重复写入。\n- 生产等待授权。",
@@ -690,8 +707,8 @@ def test_readme_keeps_distinct_release_notes_and_tasks_without_a_style_retry():
     )
     writer = Writer({"summary": "优化导出", "description": description})
     out, warning = _meta(writer, limits=LengthSettings())
-    assert out["topic_description"] == description and warning is None
-    assert len(writer.inputs) == 1
+    assert out["topic_description"] == description.split("**后续计划**")[0].rstrip()
+    assert warning is None and len(writer.inputs) == 1
     assert (
         _meta(Writer({}, ModelError("offline")), dict(_topic(), **out), limits=LengthSettings())[0]
         == out
@@ -699,18 +716,18 @@ def test_readme_keeps_distinct_release_notes_and_tasks_without_a_style_retry():
 
 
 def test_only_oversized_section_is_edited_even_if_the_rewrite_changes_other_sections():
-    for i, name in enumerate(("approach", "progress", "plan")):
-        bodies = ["按游标读取。", "已支持续传。", "小林周一申请权限。"]
+    for i, name in enumerate(("approach", "progress")):
+        bodies = ["按游标读取。", "已支持续传。"]
         bodies[i] = "甲" * 201
 
         def status(parts):
-            return _status(parts[1], parts[0]) + "\n\n**后续计划**\n- " + parts[2]
+            return _status(parts[1], parts[0])
 
         initial = {"summary": "优化导出", "description": status(bodies)}
-        writer = Writer(initial, dict(initial, description=status(["改动", "上线", "待办"])))
+        writer = Writer(initial, dict(initial, description=status(["改动", "上线"])))
         out, warning = _meta(writer, limits=LengthSettings())
         assert name in writer.inputs[1]["validation_error"]
-        bodies[i] = ["改动", "上线", "待办"][i]
+        bodies[i] = ["改动", "上线"][i]
         assert out["topic_description"] == status(bodies) and warning is None
 
         writer = Writer(initial, ModelError("offline"))
@@ -718,7 +735,7 @@ def test_only_oversized_section_is_edited_even_if_the_rewrite_changes_other_sect
         assert out["topic_description"] == initial["description"] and warning is None
 
 
-def test_retry_cannot_drop_the_active_plan_or_add_a_new_one():
+def test_compression_cannot_restore_or_add_a_plan():
     plan = "\n\n**后续计划**\n- 小齐周一跟进审批。"
     for old, new in [(plan, ""), ("", plan)]:
         original = _status("甲" * 201) + old
@@ -727,7 +744,9 @@ def test_retry_cannot_drop_the_active_plan_or_add_a_new_one():
             {"summary": "优化导出", "description": _status("待审批。") + new},
         )
         out, warning = _meta(writer, limits=LengthSettings())
-        assert out["topic_description"] == original and warning is None
+        assert out["topic_description"] == _status("待审批。") and warning is None
+        assert "Exclude plans" in writer.inputs[1]["validation_error"]
+        assert "后续计划" not in writer.inputs[1]["previous_output"]["description"]
 
 
 def test_bullets_still_require_distinct_grounded_content():
@@ -767,18 +786,35 @@ def test_markers_render_a_readme_without_leaking_into_the_saved_description():
     assert warning is None
     assert result["topic_description"] == (
         "**当前做法**\n按游标读取。\n\n**最新进展**\n- 已支持续传。\n- 等待授权。"
-        "\n\n**后续计划**\n- 小齐周一申请权限。\n- 小周获批后灰度。"
     )
 
 
-def test_soft_edit_counts_the_whole_task_list_and_preserves_separate_tasks():
-    base = _status("等待授权。") + "\n\n**后续计划**\n- "
+def test_soft_edit_counts_the_whole_progress_list_and_preserves_separate_results():
+    base = _status("")
     initial = {"summary": "优化导出", "description": base + "甲" * 110 + "\n- " + "乙" * 110}
-    for tasks, expected in [
-        ("申请权限。", initial["description"]),
-        ("申请权限。\n- 灰度。", base + "申请权限。\n- 灰度。"),
+    for results, expected in [
+        ("已获权限。", initial["description"]),
+        ("已获权限。\n- 灰度通过。", base + "已获权限。\n- 灰度通过。"),
     ]:
-        writer = Writer(initial, dict(initial, description=base + tasks))
+        writer = Writer(initial, dict(initial, description=base + results))
         out, warning = _meta(writer, limits=LengthSettings())
-        assert "plan is too long" in writer.inputs[1]["validation_error"]
+        assert "progress is too long" in writer.inputs[1]["validation_error"]
         assert out["topic_description"] == expected and warning is None
+
+
+def test_legacy_cached_reply_cannot_restore_a_plan_or_change_the_validation_basis():
+    from memos.project_memory.add_merge import metadata_basis, prepare_merge
+    from tests.project_memory.test_add_merge import plan_for
+
+    plan = plan_for({"kind": "timeline", "content": "灰度通过。"})
+    assignment = plan["assignments"][0]
+    old = _status("等待审批。") + "\n\n**后续计划**\n- 等待审批后灰度。"
+    assignment["topic"]["topic_description"] = old
+    assignment["metadata_basis"] = metadata_basis(assignment["topic"])
+    assignment["metadata"] = {
+        "topic_description": _status("灰度通过。") + "\n\n**后续计划**\n- 周一发布。",
+    }
+    (edit,) = prepare_merge(Writer(), plan)["topics"]
+    assert edit["topic"]["topic_description"] == _status("灰度通过。")
+    assert edit["metadata_basis"]["topic_description"] == old
+    assert assignment["metadata"]["topic_description"].endswith("周一发布。")
