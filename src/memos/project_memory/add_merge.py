@@ -307,6 +307,7 @@ def _model_failure(out: dict, assignments: list[dict], kind: str, error: ModelEr
         {
             "entry_type": kind,
             "reason": "model_call_failed",
+            "category": model_failure_category(error),
             "entry_ids": [item["entries"][0] for item in pending.values()],
         }
     )

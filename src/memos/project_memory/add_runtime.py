@@ -51,9 +51,9 @@ from .entry_conflicts import emit, retry_reason, wait_events
 from .entry_groups import refresh_candidates
 from .entry_hot import acquire, carry_deferred, queues
 from .entry_publish import prepare_entries
-from .entry_retry import failure_reason
+from .entry_retry import failure_reason, request_outage
 from .formation_run import FormationPlanning, FormationRun, formation_session
-from .judge import ModelError
+from .judge import ModelError, ModelRequestError
 
 
 if TYPE_CHECKING:
@@ -571,7 +571,7 @@ class EpisodeAddRuntime:
                 )
             if reason:
                 return {**outcome, "reason": reason, "exhausted": run.state.get("failures", 0) >= 3}
-            terminal = deferred_only = False
+            terminal = deferred_only = outage = False
             deferred = []
             phase = "prepare"
             run.state.pop("failure_phase", None)
@@ -615,6 +615,7 @@ class EpisodeAddRuntime:
                 emit(wait_events(changeset, changeset.get("deferred_failures", [])))
                 if committed.get("remaining_plan"):
                     reason = retry_reason(committed, committed["entries_failed"])
+                    outage = request_outage(committed["entries_failed"])
                     deferred_only = reason in {"HOT_QUEUE_WAIT", "VERSION_CONFLICT"}
             except LeaseLostError:
                 return {**outcome, "reason": "FORMATION_CONFLICT"}
@@ -629,16 +630,17 @@ class EpisodeAddRuntime:
                     deferred_only = True
                 else:
                     reason = failure_reason(exc)
+                    outage = isinstance(exc, ModelRequestError)
                     run.state.update(failure_phase=phase, error_type=type(exc).__name__)
             finally:
                 queues.release(run.space, run.token)
             if reason:
                 try:
-                    run.release(reason, terminal=terminal, deferred=deferred_only)
+                    run.release(reason, terminal=terminal, deferred=deferred_only, outage=outage)
                 except LeaseLostError:
                     # Only the current owner may record a retry or a failure.
                     return {**outcome, "reason": "FORMATION_CONFLICT"}
-                if not deferred_only:
+                if not deferred_only and not outage:
                     logger.warning(
                         "Formation failed reason=%s attempt=%d episode_id=%s space_id=%s phase=%s error_type=%s",
                         reason,

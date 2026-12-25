@@ -5,11 +5,39 @@ from __future__ import annotations
 import random
 
 from datetime import timedelta
+from typing import TYPE_CHECKING
 
 from memos.project_dbs.exceptions import ProjectDBError
 
 from .config import s4_settings
 from .judge import ModelError
+
+
+if TYPE_CHECKING:
+    from memos.project_dbs.item import AddJob
+
+
+def request_outage(failures: list[dict]) -> bool:
+    """Only a failed provider request qualifies. Validation still has a finite retry count."""
+    models = [f for f in failures if f.get("reason") == "model_call_failed"]
+    return bool(models) and all(f.get("category") == "request" for f in models)
+
+
+def provider_deadline(job: AddJob) -> float:
+    """Continue the last failed request across workers, using DB claim time.
+
+    Only failure records start a window. A queued edit or a normal first
+    dispatch cannot time out just because a job spent hours waiting.
+    """
+    for event in reversed(job.stage_events):
+        if event.event == "stage_done":
+            detail = getattr(event, "detail", None) or {}
+            if detail.get("reason") == "POOL_BUSY":
+                continue
+            if until := detail.get("provider_deadline"):
+                return until
+            break
+    return job.update_time.timestamp() + s4_settings().provider_timeout_seconds
 
 
 def failure_reason(error: BaseException) -> str:

@@ -20,6 +20,7 @@ import random
 from datetime import timedelta
 from typing import Any
 
+from memos.log import get_logger
 from memos.project_dbs import sql
 from memos.project_dbs.exceptions import LeaseLostError
 from memos.project_dbs.item import AddJob, AddStage, JsonPart
@@ -45,7 +46,7 @@ from memos.project_memory.entry_progress import _failed_drafts
 from memos.project_memory.entry_progress import _mark_committed as _mark_committed
 from memos.project_memory.entry_publish import prepare_entries
 from memos.project_memory.entry_quota import conflict_error, exhausted
-from memos.project_memory.entry_retry import retry_delay
+from memos.project_memory.entry_retry import provider_deadline, request_outage, retry_delay
 from memos.project_memory.extract.repair import repair_draft
 from memos.project_memory.extract.timeline_checks import language_samples
 
@@ -61,6 +62,7 @@ from .common import (
 from .topics import commit_key
 
 
+logger = get_logger(__name__)
 SKIP_REPAIR = {"version_conflict", "entry_not_in_topic", "model_call_failed"}
 
 
@@ -328,7 +330,19 @@ class EntryStep(AddStep):
             other[reason] = other.get(reason, 0) + 1
             fields = {"failure_phase": "partial", "failure_count": other[reason]}
             result.data["failure_fields"] = fields
-            if other[reason] > s4_settings().prepare_retries:
+            last = other[reason] > s4_settings().prepare_retries
+            if request_outage(failures):
+                deadline = provider_deadline(job)
+                fields["provider_deadline"] = deadline
+                last = deadline <= job.update_time.timestamp()
+                if other[reason] == s4_settings().max_retries + 1:
+                    logger.warning(
+                        "Project Add event=s4_service_retry episode_id=%s reason=%s attempt=%d",
+                        job.episode_id,
+                        reason,
+                        other[reason],
+                    )
+            if last:
                 fields["retry_exhausted"] = True
                 result.error = exhausted(job, reason, other[reason] - 1)
                 return
@@ -338,6 +352,13 @@ class EntryStep(AddStep):
                 f.get("reason") == "version_conflict" for f in failures
             ):
                 delay = retry_delay(other[reason] - 1)
+                if "provider_deadline" in fields:
+                    delay = min(
+                        delay,
+                        timedelta(
+                            seconds=fields["provider_deadline"] - job.update_time.timestamp()
+                        ),
+                    )
             fields["retry_delay_ms"] = round(delay.total_seconds() * 1000) if delay else 0
         plan = _mark_committed(
             plan,

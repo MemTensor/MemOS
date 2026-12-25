@@ -300,6 +300,7 @@ class S4Settings:
     warn_retry_ratio: float = 3.0
 
     # Independent limits for preparation/model errors and rolled-back claims.
+    provider_timeout_seconds: int = 7200
     prepare_retries: int = 3
     max_retries: int = 10
     queue_size: int = 128

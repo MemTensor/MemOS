@@ -11,6 +11,7 @@ from memos.project_dbs import sql
 from memos.project_dbs.exceptions import LeaseLostError
 
 from .add_store import json_value, load_episode, read_space
+from .config import s4_settings
 from .entry_budget import MAX_SECONDS
 from .entry_conflicts import lock_space
 
@@ -149,6 +150,7 @@ class FormationRun:
             if not plan or plan["attachment"] != self.attachment:
                 return None, "FORMATION_CONFLICT"
             now = scope["commit_clock"].timestamp()
+            self.claimed_at = now
             state = data.get("formation_run") or {}
             if state.get("key") != self.attachment["key"]:
                 state = {"key": self.attachment["key"], "records": {}, "failures": 0}
@@ -173,6 +175,7 @@ class FormationRun:
             if (
                 state["failures"] >= 2
                 and not state.get("expired")
+                and "provider_deadline" not in state
                 and state.get("reason")
                 in {
                     "PREPARE_FAILED",
@@ -189,6 +192,7 @@ class FormationRun:
                         self._write(cur)
                     return None, state["reason"]
                 state.update(failures=2)
+                state.pop("provider_deadline", None)
             if self.hot:
                 cur.execute(sql.FORMATION_EDIT_READY, (self.space, self.owner, self.owner))
                 if not cur.fetchone():
@@ -212,10 +216,22 @@ class FormationRun:
             self.state["records"].update(delta)
             self._write(cur)
 
-    def release(self, reason: str, *, terminal: bool = False, deferred: bool = False) -> None:
+    def release(
+        self, reason: str, *, terminal: bool = False, deferred: bool = False, outage: bool = False
+    ) -> None:
         with self.store.transaction() as cur:
             self._check(cur)
             deferred = deferred or reason in {"VERSION_CONFLICT", "HOT_QUEUE_WAIT"}
+            # A provider outage says nothing about individual inputs. Preserve
+            # the batch and its checkpoints instead of isolating its members.
+            if outage:
+                until = self.state.setdefault(
+                    "provider_deadline", self.claimed_at + s4_settings().provider_timeout_seconds
+                )
+                terminal = self.claimed_at >= until
+                deferred = not terminal
+            elif reason != "POOL_BUSY":
+                self.state.pop("provider_deadline", None)
             count = self.state["failures"] + int(not deferred)
             self.state.update(reason=reason, token=None, failures=3 if terminal else count)
             self._write(cur)

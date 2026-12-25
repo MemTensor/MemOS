@@ -21,8 +21,8 @@ from memos.project_memory.entry_budget import guarded
 from memos.project_memory.entry_conflicts import emit
 from memos.project_memory.entry_hot import queues
 from memos.project_memory.entry_quota import exhausted
-from memos.project_memory.entry_retry import failure_reason, retry_delay
-from memos.project_memory.judge import ModelError, model_failure_category
+from memos.project_memory.entry_retry import failure_reason, provider_deadline, retry_delay
+from memos.project_memory.judge import ModelError, ModelRequestError, model_failure_category
 from memos.utils import timed_stage
 
 from .settings import QueueSettings
@@ -333,6 +333,13 @@ class Worker:
                 # Existing conflicts must not spend the model or store budget.
                 used = job.attempt
                 last = used >= s4_settings().max_retries
+                if isinstance(error, ModelRequestError):
+                    deadline = provider_deadline(job)
+                    run = {**run, "provider_deadline": deadline}
+                    left = deadline - job.update_time.timestamp()
+                    last = left <= 0
+                    if not last:
+                        delay = min(delay, timedelta(seconds=left))
                 run = {**run, "s4_attempt_limit": job.attempt + (1 if last else 2)}
                 if not isinstance(error, StaleSnapshot):
                     diagnostics = {
