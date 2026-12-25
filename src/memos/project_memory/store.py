@@ -490,6 +490,18 @@ def _search_statement(card, evidence=None) -> dict:
     return data
 
 
+def _search_conflicts(cards) -> list[dict]:
+    return [
+        {
+            **_search_statement(card, card.source),
+            "id": card.id,
+            "chat_time": card.chat_time.isoformat(),
+            "sources": [_search_source(card.source)] if card.source else [],
+        }
+        for card in cards
+    ]
+
+
 def _search_entry(entry, topic, score: float) -> dict:
     source = entry.extra.sources[0] if isinstance(entry, Decision) and entry.extra.sources else None
     data = {
@@ -514,6 +526,7 @@ def _search_entry(entry, topic, score: float) -> dict:
                     "id": card.id,
                     "chat_time": card.chat_time.isoformat(),
                     "reason": card.reason or None,
+                    **({"conflicts": _search_conflicts(card.conflicts)} if card.conflicts else {}),
                     "sources": [_search_source(s) for s in card.member_sources],
                     "change_sources": [_search_source(card.change_source)]
                     if card.change_source
@@ -522,15 +535,7 @@ def _search_entry(entry, topic, score: float) -> dict:
                 for card in entry.history
             ]
         if entry.conflicts:
-            data["conflicts"] = [
-                {
-                    **_search_statement(card, card.source),
-                    "id": card.id,
-                    "chat_time": card.chat_time.isoformat(),
-                    "sources": [_search_source(card.source)] if card.source else [],
-                }
-                for card in entry.conflicts
-            ]
+            data["conflicts"] = _search_conflicts(entry.conflicts)
     elif isinstance(entry, Experience):
         # Keep the same lifecycle calculation as the detail view.
         view = entry_view("experience", entry_item(entry), False)
@@ -779,6 +784,7 @@ class RetrievalStore:
                 for child in entry.history:
                     if child.change_source:
                         sources.append(child.change_source)
+                    sources.extend(c.source for c in child.conflicts if c.source)
             missing.extend(
                 (entry.space_id, source)
                 for source in sources

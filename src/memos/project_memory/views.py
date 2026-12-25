@@ -145,13 +145,19 @@ def entry_view(kind: str, payload: dict, full: bool) -> dict:
                 for version in sorted(versions, key=time_key):
                     item = {k: version[k] for k in ("content", "time", "user_ids")}
                     if full:
-                        item["sources"] = quote_sources(version)
+                        item["sources"] = quote_sources(version) or quote_sources(version, "source")
                     if key == "conflicts" and version.get("id"):
                         item["id"] = version["id"]
                     if key == "history":
                         item["reason"] = version.get("reason") or None
+                        if version.get("conflicts"):
+                            item["conflicts"] = entry_view(
+                                "decision", {"conflicts": version["conflicts"]}, full
+                            )["conflicts"]
                         if full:
-                            item["change_sources"] = quote_sources(version, "change_sources")
+                            item["change_sources"] = quote_sources(
+                                version, "change_sources"
+                            ) or quote_sources(version, "change_source")
                     rendered.append(item)
                 data[key] = rendered
     elif kind == "experience":

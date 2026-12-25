@@ -61,7 +61,7 @@ def test_objection_and_replacement_never_queue_each_other(setup, replace, first)
         assert not db.commit(store, change).get("entries_failed")
     rows = fetch(store)
     assert rows["appeal"]["status"] == 2
-    assert rows["appeal"]["parent_decision_id"] == root_of(replacement)
+    assert rows["appeal"]["parent_decision_id"] == rows["seed"]["id"]
     assert rows["seed"]["parent_decision_id"] == root_of(replacement)
 
 
