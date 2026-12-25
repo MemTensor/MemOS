@@ -63,6 +63,53 @@ def prepare_splits(
                 )
 
 
+def retry_candidates(draft: dict) -> list[str]:
+    """A preceding writer may already have materialized a requested branch."""
+    keys = draft["retry_entry_ids"]
+    actions = draft.get("experience_actions", {})
+    branches = [dest for k in keys if (dest := actions.get(k, {}).get("destination_id"))]
+    return list(dict.fromkeys([*keys, *branches]))
+
+
+def resolve_retries(draft: dict, rows: dict) -> dict:
+    """Keep the logical operation while restricting a queued edit to its original Topics."""
+    actions = dict(draft.get("experience_actions", {}))
+    if not actions:
+        return draft
+    keys = []
+    required = set(draft.get("required_entry_ids", ()))
+    for source in draft["retry_entry_ids"]:
+        edit = actions.get(source, {})
+        destination = edit.get("destination_id")
+        scope = set(edit.get("split_topics") or ())
+        if not destination and not scope:
+            keys.append(source)
+            continue
+        branch = rows.get(destination, {})
+        if scope and branch.get("split_from") == source and scope.issubset(branch["topic_ids"]):
+            updated = {**actions.pop(source), "target_id": destination}
+            updated.pop("destination_id")
+            if scope == set(branch["topic_ids"]):
+                updated.pop("split_topics")
+            actions[destination] = updated
+            keys.append(destination)
+            required.discard(source)
+            required.add(destination)
+        elif not branch and scope and scope.issubset(rows.get(source, {}).get("topic_ids", ())):
+            # No split yet. This operation can still create its proposed branch.
+            keys.append(source)
+        else:
+            # A missing branch must never turn an amendment into a new card or
+            # let the model rewrite the sibling left on the old ID.
+            required.add(source)
+    return {
+        **draft,
+        "retry_entry_ids": keys,
+        "required_entry_ids": sorted(required),
+        "experience_actions": actions,
+    }
+
+
 def source_ids(changes: dict) -> set[str]:
     return {
         edit["target_id"]

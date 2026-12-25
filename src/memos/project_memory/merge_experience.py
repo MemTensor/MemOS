@@ -24,7 +24,7 @@ from .config import experience_prefilter_enabled
 from .entry_checkpoint import memo
 from .entry_recall import DEFAULT_LIMIT
 from .experience_action import MODIFICATIONS, operation, reuse
-from .experience_scope import prepare_splits, select_scope
+from .experience_scope import prepare_splits, resolve_retries, select_scope
 from .judge import ModelError, noul
 from .merge_common import _submitters, citation_keys, cited_anchors, rejected_keys
 from .topic_context import _number, invalid_action_retries, topic_cards
@@ -697,6 +697,7 @@ def prepare_experiences(
         # because its rank changed. New in-memory cards are visible to later drafts.
         assigned = set(scope)
         if "retry_entry_ids" in draft:
+            draft = resolve_retries(draft, rows)
             ids = draft["retry_entry_ids"]
         elif mode == "recall":
             # Earlier drafts have no DB rank yet. Count their newest shared rows

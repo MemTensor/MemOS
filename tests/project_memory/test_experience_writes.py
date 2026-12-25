@@ -398,3 +398,90 @@ def test_split_authorizes_only_new_historical_revision_witnesses(cards, space, m
     assert a["item_version"] == b["item_version"] == 2
     assert a["history"][:-1] == b["history"]
     assert a["history"][-1]["card"]["apply_steps"] == "仅 A 适用的旧方法修订"
+
+
+def waiting_split(cards, space, monkeypatch):
+    from memos.project_memory import entry_hot
+    from memos.project_memory.entry_progress import advance_plan
+
+    share(cards)
+    pending = prepare(cards, space, "waiter", change(why="排队更新"))
+    with monkeypatch.context() as m:
+        m.setattr(entry_hot, "reserved", lambda *_: {"experience:X"})
+        (failure,) = write(cards, pending)
+    assert failure["deferred"]
+    plan = plan_with()
+    plan.update(
+        space_id=space, attachment={"created_topic_ids": []}, entry_routes={"waiter": ["A"]}
+    )
+    plan["assignments"] = plan["assignments"][:1]
+    ep = plan["assignments"][0]["episodes"][0]
+    ep.update(space_id=space, conversation_id="waiter")
+    ep["drafts"][0]["draft_id"] = "waiter"
+    return advance_plan(plan, pending, [failure])
+
+
+@pytest.mark.parametrize("overlap", [False, True])
+@pytest.mark.parametrize("unfiled", [False, True])
+def test_queued_edit_follows_topic_split_before_refresh(
+    cards, space, monkeypatch, overlap, unfiled
+):
+    from memos.project_memory.add_attachment import refresh_topic_plan
+
+    plan = waiting_split(cards, space, monkeypatch)
+    if unfiled:
+        plan["staging_episode"] = plan["assignments"].pop()["episodes"][0]
+        plan.pop("attachment")
+    # The queue head forks the shared row while the follower still has an edit for X.
+    previous = change(why="先更新") if overlap else change(failed_attempt="先更新")
+    assert not write(cards, prepare(cards, space, "leader", previous))
+    branch = under(cards, "A")["id"]
+    hub = Hub(lambda ids: [change(ids[0], why="排队更新")])
+    retry = prepare_merge(hub, refresh_topic_plan(cards, plan), store=cards)
+    assert not write(cards, retry)
+    assert not under(cards, "B")["extra"]["card"]["why"]
+    assert under(cards, "A")["extra"]["card"]["why"] == "排队更新"
+    assert retry["draft_entries"]["waiter"]["modifications"] == {branch: "X"}
+    assert hub.batches == ([[branch]] if overlap else [])
+    assert under(cards, "A")["extra"]["split_from"] == "X"
+
+
+@pytest.mark.parametrize("missing", ["scope", "branch", "origin", "destination"])
+def test_unresolved_split_cannot_redirect_to_another_topic(cards, space, monkeypatch, missing):
+    from memos.project_memory.add_attachment import refresh_topic_plan
+
+    plan = waiting_split(cards, space, monkeypatch)
+    assert not write(cards, prepare(cards, space, "leader", change(why="先更新")))
+    branch = under(cards, "A")["id"]
+    if missing in ("scope", "destination"):
+        ep = plan["assignments"][0]["episodes"][0]
+        ep["drafts"][0]["experience_actions"]["X"].pop(
+            "split_topics" if missing == "scope" else "destination_id"
+        )
+    else:
+        with cards.transaction() as cur:
+            if missing == "branch":
+                cur.execute("DELETE FROM project_entries WHERE id=%s", (branch,))
+            else:
+                cur.execute(
+                    "UPDATE project_entries SET extra=extra-'split_from' WHERE id=%s", (branch,)
+                )
+    hub = Hub(lambda ids: [change(ids[0], why="排队更新")])
+    retry = prepare_merge(hub, refresh_topic_plan(cards, plan), store=cards)
+    assert not write(cards, retry)
+    assert not under(cards, "B")["extra"]["card"]["why"]
+    assert not hub.batches
+    assert retry["draft_entries"]["waiter"]["dropped"]
+
+
+def test_queued_edit_can_still_create_its_branch_if_no_split_yet(cards, space, monkeypatch):
+    from memos.project_memory.add_attachment import refresh_topic_plan
+
+    plan = waiting_split(cards, space, monkeypatch)
+    retry = prepare_merge(
+        Hub(lambda _: pytest.fail("unchanged draft")), refresh_topic_plan(cards, plan), store=cards
+    )
+    assert not write(cards, retry)
+    assert under(cards, "B")["id"] == "X"
+    assert not under(cards, "B")["extra"]["card"]["why"]
+    assert under(cards, "A")["extra"]["card"]["why"] == "排队更新"
