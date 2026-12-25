@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 
 from memos.context.context import ContextThreadPoolExecutor, model_log_context
 from memos.log import get_logger
-from memos.project_dbs.exceptions import LeaseLostError
+from memos.project_dbs.exceptions import LeaseLostError, ProjectDBError
 from memos.project_dbs.item import AddStage
 from memos.project_dbs.pool import is_pool_busy, wait_for_capacity
 from memos.project_memory.add_commit import StaleSnapshot
@@ -22,7 +22,7 @@ from memos.project_memory.entry_conflicts import emit
 from memos.project_memory.entry_hot import queues
 from memos.project_memory.entry_quota import exhausted
 from memos.project_memory.entry_retry import failure_reason, retry_delay
-from memos.project_memory.judge import ModelError
+from memos.project_memory.judge import ModelError, model_failure_category
 from memos.utils import timed_stage
 
 from .settings import QueueSettings
@@ -42,6 +42,42 @@ logger = get_logger(__name__)
 # Episodes that conflicted together do not read and conflict together again.
 MODEL_RETRY_SECONDS = s4_settings().model_retry_seconds
 CONFLICT_RETRY_SECONDS = (s4_settings().wait_min_seconds, s4_settings().wait_max_seconds)
+
+
+def _stage_issue(job: AddJob, phase: str, error: Exception) -> None:
+    if isinstance(error, StaleSnapshot):
+        category = (
+            "snapshot_changed" if job.stage == AddStage.ORGANIZE_ENTRIES else "version_conflict"
+        )
+    elif isinstance(error, ModelError | TimeoutError):
+        category = model_failure_category(error)
+    elif phase == "write" or isinstance(error, ConnectionError | ProjectDBError):
+        category = "storage"
+    else:
+        category = "prepare"
+    # Only code location, never source lines, exception arguments or traceback locals.
+    source = error.__traceback__
+    while source and source.tb_next:
+        source = source.tb_next
+    timed_stage.emit_now(
+        "project_add",
+        stage_name(job.stage),
+        event="stage_issue",
+        phase=phase,
+        category=category,
+        task_id=(getattr(job, "task_ids", None) or ["-"])[0],
+        episode_id=job.episode_id,
+        attempt=getattr(job, "attempt", 0),
+        error_type=type(error).__name__,
+        operation=source.tb_frame.f_code.co_name if source else "-",
+        line=source.tb_lineno if source else 0,
+    )
+
+
+def _error_detail(error: Exception | RetryLater) -> dict[str, str]:
+    # Recovery keys on ModelError. Provider/driver messages may contain user input.
+    name = type(error).__name__
+    return {"type": "ModelError" if isinstance(error, ModelError) else name, "message": name}
 
 
 class Worker:
@@ -139,7 +175,12 @@ class Worker:
     def _run_claimed(self, job: AddJob) -> None:
         phase = "prepare"
         try:
-            with model_log_context(scene=stage_name(job.stage), episode_id=job.episode_id):
+            with model_log_context(
+                scene=stage_name(job.stage),
+                episode_id=job.episode_id,
+                task_id=(getattr(job, "task_ids", None) or ["-"])[0],
+                attempt=str(getattr(job, "attempt", 0)),
+            ):
                 if job.stage == AddStage.ORGANIZE_ENTRIES:
                     # Give the preparation its own copy: a late callback must not mutate
                     # the owner's retry payload after the deadline.
@@ -189,9 +230,11 @@ class Worker:
                 **({"applied": False} if job.stage == AddStage.ORGANIZE_ENTRIES else {}),
             )
         except StaleSnapshot as e:
+            _stage_issue(job, phase, e)
             delay = timedelta(seconds=random.uniform(*CONFLICT_RETRY_SECONDS))
             self._retry(job, delay, job.stage != AddStage.ORGANIZE_TOPICS, e)
         except ModelError as e:
+            _stage_issue(job, phase, e)
             delay = (
                 retry_delay(job.attempt)
                 if job.stage == AddStage.ORGANIZE_ENTRIES
@@ -205,7 +248,7 @@ class Worker:
                 delay = retry_delay(0)
                 self._retry(job, delay, False, e, phase=phase)
                 return
-            # Only the type in the log: messages may carry user content. add_jobs.error keeps it.
+            _stage_issue(job, "write" if phase == "commit" else phase, e)
             logger.warning("Project Add job %s failed in stage %s (%s)", job.episode_id,
                            int(job.stage), type(e).__name__)  # fmt: skip
             if job.stage == AddStage.ORGANIZE_ENTRIES:
@@ -253,7 +296,7 @@ class Worker:
             if not count_attempt
             or job.stage == AddStage.ORGANIZE_ENTRIES
             or isinstance(error, StaleSnapshot)
-            else {"type": type(error).__name__, "message": str(error)[:2000]}
+            else _error_detail(error)
         )
         try:
             if job.stage == AddStage.ORGANIZE_ENTRIES and count_attempt:
@@ -264,6 +307,8 @@ class Worker:
                 )
                 detail = stage_error(job, reason, "项目记忆整理失败")
             run = getattr(error, "entry_run", {})
+            if isinstance(error, ModelError | TimeoutError):
+                run = {**run, "category": model_failure_category(error)}
             if isinstance(error, RetryLater):
                 run = {**run, "reason": error.reason}
             elif not count_attempt and is_pool_busy(error):
@@ -355,9 +400,7 @@ class Worker:
     def _fail(self, job: AddJob, error: Exception) -> None:
         try:
             fields = {"entry_run": error.entry_run} if hasattr(error, "entry_run") else {}
-            self.db.fail_job(
-                job, {"type": type(error).__name__, "message": str(error)[:2000]}, **fields
-            )
+            self.db.fail_job(job, _error_detail(error), **fields)
         except LeaseLostError:
             timed_stage.emit_now(
                 "project_add",

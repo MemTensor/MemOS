@@ -203,7 +203,7 @@ class AddStep(BaseStep):
         reason = _terminal_reason(error)
         logger.warning("Project Add job %s ends failed in stage %s (%s)", job.episode_id,
                        int(job.stage), reason)  # fmt: skip
-        return AddResult(target=AddStage.DONE, error=stage_error(job, reason, str(error)))
+        return AddResult(target=AddStage.DONE, error=stage_error(job, reason, type(error).__name__))
 
     def _events(
         self,

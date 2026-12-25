@@ -198,7 +198,8 @@ class EpisodeAddRuntime:
                 "status": "completed",
             }
         accepted = self.acceptance.accept(request)
-        self._after_commit(accepted)
+        with model_log_context(task_id=accepted.task_id):
+            self._after_commit(accepted)
         return {
             "success": True,
             "task_id": accepted.task_id,

@@ -12,12 +12,13 @@ from memos.embedders.base import log_embedding_call
 from memos.llms.openai import OpenAILLM
 from memos.project_dbs.exceptions import LeaseLostError
 from memos.project_dbs.item import AddJob, AddStage, JsonPart
+from memos.project_memory import add_merge
 from memos.project_memory.add_acceptance import AddAcceptance
 from memos.project_memory.add_commit import EpisodeFenceError
 from memos.project_memory.add_queue.steps.common import AddResult, AddStep
 from memos.project_memory.add_queue.worker import Worker
 from memos.project_memory.add_runtime import EpisodeAddRuntime
-from memos.project_memory.judge import LLMBackend, ModelError
+from memos.project_memory.judge import LLMBackend, ModelError, ModelOutputError, ModelRequestError
 
 
 NOW = datetime(2026, 1, 1, tzinfo=timezone.utc)
@@ -246,6 +247,7 @@ def test_terminal_error_leaves_the_failed_fields_and_warns(job, caplog):
     assert result.log_fields["outcome"] == "failed"
     assert result.log_fields["reason"] == "SPACE_CLEARED"
     assert "private-text" not in caplog.text
+    assert "private-text" not in str(result.error)
     warnings = [r.message for r in caplog.records if r.levelname == "WARNING"]
     assert warnings == ["Project Add job ep ends failed in stage 2 (SPACE_CLEARED)"]
 
@@ -402,3 +404,81 @@ def test_s4_rollback_does_not_report_a_modify_conflict(worker, job, events):
     assert worker.db.retry_job.call_args.args[2]["reason"] == "SNAPSHOT_CHANGED"
     assert "StaleSnapshot" not in str(events)
     assert events[-1]["reason"] == "SNAPSHOT_CHANGED"
+
+
+@pytest.mark.parametrize(
+    ("phase", "exception", "category"),
+    [
+        ("prepare", ModelError, "validation"),
+        ("prepare", ModelOutputError, "parse"),
+        ("prepare", ModelRequestError, "request"),
+        ("prepare", TimeoutError, "stage_timeout"),
+        ("prepare", add_merge.StaleSnapshot, "version_conflict"),
+        ("write", RuntimeError, "storage"),
+        ("write", ConnectionError, "storage"),
+    ],
+)
+def test_correlates_phase_and_task_without_saving_exception_text(
+    worker, job, phase, exception, category, caplog
+):
+    job.attempt = 1
+    if phase == "write":
+        worker.step.save.side_effect = exception("private-error")
+    else:
+        worker.step.run.side_effect = exception("private-error")
+    with caplog.at_level("INFO"):
+        worker.run_job(job)
+    (line,) = [r.message for r in caplog.records if "event=stage_issue" in r.message]
+    assert f"phase={phase}" in line and f"category={category}" in line
+    assert "stage=extract" in line and "episode_id=ep" in line and "attempt=1" in line
+    assert "task_id=task" in line and "private-" not in caplog.text
+    if worker.db.retry_job.called:
+        detail = worker.db.retry_job.call_args.args[2]
+        if issubclass(exception, ModelError):
+            assert detail["type"] == "ModelError"  # replay still recognizes the public reason
+    else:
+        detail = worker.db.fail_job.call_args.args[1]
+    assert "private-error" not in str(detail)
+
+
+def test_worker_context_follows_provider_and_resets(worker, job):
+    captures = []
+
+    def run(job):
+        captures.append(get_model_log_fields().copy())
+        return AddResult(target=AddStage.DONE)
+
+    worker.step.run.side_effect = run
+    job.attempt = 2
+    for stage in (
+        AddStage.SEGMENT,
+        AddStage.EXTRACT,
+        AddStage.ORGANIZE_TOPICS,
+        AddStage.ORGANIZE_ENTRIES,
+    ):
+        job.stage = stage
+        worker.run_job(job)
+    assert len(captures) == 4
+    for fields in captures:
+        assert fields["task_id"] == "task" and fields["episode_id"] == "ep"
+        assert fields["attempt"] == "2"
+    assert not get_model_log_fields()
+
+
+@pytest.mark.parametrize(
+    ("exc", "category"),
+    [
+        (ModelError, "validation"),
+        (ModelOutputError, "parse"),
+        (ModelRequestError, "request"),
+        (TimeoutError, "stage_timeout"),
+    ],
+)
+def test_s4_keeps_the_failure_category_in_the_durable_attempt(worker, job, exc, category):
+    job.stage = AddStage.ORGANIZE_ENTRIES
+    worker.step.run.side_effect = exc("sensitive")
+    worker.run_job(job)
+    call = worker.db.retry_job.call_args
+    assert call.args[2]["reason"] == "MODEL_CALL_FAILED"
+    assert call.kwargs["entry_run"]["category"] == category
+    assert "sensitive" not in str(call)
