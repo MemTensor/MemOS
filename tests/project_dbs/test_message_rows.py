@@ -87,7 +87,14 @@ def world(pg_db):
         None,
         [row(ids["p"], ids["c"], seq, text, turn=(seq + 1) // 2) for seq, text in texts.items()],
     )
-    return ids
+    yield ids
+    # Unrestricted reads in other modules share this schema and also use m1.
+    with pg_db._tx() as cur:
+        cur.execute("DELETE FROM project_memory.messages WHERE project_id = %s", (ids["p"],))
+        cur.execute(
+            "DELETE FROM project_memory.spaces WHERE id = ANY(%s)",
+            ([ids["a"], ids["b"], ids["other"]],),
+        )
 
 
 def test_insert_assigns_conversation_chunk_seqs_and_reads_only_pending(pg_db, world):
@@ -150,6 +157,77 @@ def test_search_sees_rows_inside_an_episode_of_the_space(pg_db, world):
     assert pg_db.search_message_rows_by_fulltext(None, [world["other"]], "rollback") == []
     assert pg_db.search_message_rows_by_embedding(None, [], vec(1.0)) == []
     assert pg_db.search_message_rows_by_fulltext(None, [world["a"]], "  ") == []
+
+
+def test_evidence_reads_only_scan_visible_ranges(pg_db, world) -> None:
+    """A small space must not pay for the rest of a long conversation on any read."""
+    from memos.project_dbs import sql
+
+    def scanned(plan: dict) -> float:
+        rows = 0
+        if plan.get("Relation Name") == table:
+            per_loop = plan["Actual Rows"] + plan.get("Rows Removed by Filter", 0)
+            rows = per_loop * plan["Actual Loops"]
+        return rows + sum(scanned(child) for child in plan.get("Plans", []))
+
+    with pg_db.transaction() as cur:
+        table = "messages"
+        cur.execute("SAVEPOINT long_conversation")
+        cur.execute(
+            f"""INSERT INTO project_memory.{table}
+                (id, project_id, conversation_key, message_id, message_seq, turn_seq, chunk_seq,
+                 role, chunk_kind, source_path, source_start, source_end, content, token_count,
+                 chat_time, accept_time, task_id)
+                SELECT 'hidden-' || n, %s, %s, 'm' || n, n, n, n,
+                       'user', 'dialog', '/content', 0, 8, 'rollback', 1, now(), now(), 't'
+                FROM generate_series(5, 6000) n""",
+            (world["p"], world["c"]),
+        )
+        cur.execute(
+            f"""UPDATE project_memory.{table}
+                SET embedding = array_fill(1.0::real, ARRAY[%s])::vector,
+                    turn_embedding = array_fill(1.0::real, ARRAY[%s])::vector
+                WHERE message_seq <= 4 OR mod(message_seq, 50) = 0""",
+            (DIM, DIM),
+        )
+        cur.execute(f"ANALYZE project_memory.{table}")
+        counts = {}
+        for name, query in (("text", "rollback"), ("message", vec(1.0)), ("turn", vec(1.0))):
+            statement, params = sql.message_hits(
+                pg_db.schema, [world["a"]], query, 10, None, turns=name == "turn"
+            )
+            cur.execute("EXPLAIN (ANALYZE, FORMAT JSON, TIMING OFF) " + statement, params)
+            plan = cur.fetchone()[0][0]["Plan"]
+            assert plan["Actual Rows"] == (2 if name == "turn" else 3)
+            counts[name] = scanned(plan)
+        cur.execute("ROLLBACK TO SAVEPOINT long_conversation")
+        # Allow for rechecking pages and fetching the final hits, independent of CPU speed.
+        assert max(counts.values()) < 100, counts
+
+
+def test_evidence_deduplicates_overlapping_spaces_before_limit(pg_db, world) -> None:
+    from memos.project_dbs.item import TimeRange, TopicFilter
+
+    # Only rows 3 and 4 are in the time window. Row 3 occurs in both spaces,
+    # and belongs to the same turn as row 4. Reverse input order to check ties.
+    spaces = [world["b"], world["a"]]
+    filters = [TopicFilter(create_time=TimeRange(eq=NOW))]
+    with pg_db.transaction() as cur:
+        cur.execute(
+            """UPDATE project_memory.messages
+                SET create_time = %s, embedding = array_fill(1.0::real, ARRAY[%s])::vector,
+                    turn_embedding = array_fill(1.0::real, ARRAY[%s])::vector
+                WHERE conversation_key = %s AND message_seq >= 3""",
+            (NOW, DIM, DIM, world["c"]),
+        )
+        for search, query, expected in (
+            (pg_db.search_message_rows_by_fulltext, "result rollback", [3, 4]),
+            (pg_db.search_message_rows_by_embedding, vec(1.0), [3, 4]),
+            (pg_db.search_turns_by_embedding, vec(1.0), [3]),
+        ):
+            hits = search(cur, spaces, query, top_k=2, filters=filters)
+            assert [hit.row.message_seq for hit in hits] == expected
+            assert (hits[0].space_id, hits[0].episode_id) == (world["a"], f"{world['h']}_e2")
 
 
 def test_turn_search_returns_one_hit_per_turn_seq(pg_db, world):
