@@ -141,3 +141,13 @@ def test_membership_change_is_not_a_version_conflict(cards, space):
     assert write(cards, changes) == []
     assert stored(cards)["extra"]["item_version"] == 2
     assert set(stored(cards)["topic_ids"]) == {"A", "B"}
+
+
+def test_only_item_version_can_invalidate_an_edit(cards, space):
+    changes = prepare(cards, space, "mod", change(why="池满"))
+    with cards.transaction() as cur:
+        cur.execute("""UPDATE project_entries SET extra=jsonb_set(extra,'{item_version}','7')
+                       WHERE id='X'""")
+    (failure,) = write(cards, changes)
+    assert (failure["expected_version"], failure["actual_version"]) == (1, 7)
+    assert stored(cards)["extra"]["item_version"] == 7

@@ -2419,7 +2419,8 @@ def relink_episodes(schema: str) -> str:
 
 
 # Called under the Add Space lock, before any member of an operation is changed.
-LOCK_ENTRY_DEPENDENCIES = """SELECT id, space_id, entry_type, topic_ids, status, version
+LOCK_ENTRY_DEPENDENCIES = """SELECT id, space_id, entry_type, topic_ids, status, version,
+ CASE WHEN entry_type='experience' THEN COALESCE(extra->>'item_version', '1') END AS item_version
 FROM project_entries WHERE id=ANY(%s::text[]) ORDER BY id FOR UPDATE"""
 
 SAVE_ENTRY_REPAIR = """UPDATE add_jobs SET drafts=%s, organize_result=organize_result || %s::jsonb
