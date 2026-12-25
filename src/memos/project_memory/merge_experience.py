@@ -35,6 +35,7 @@ from .types import (
     EXP_CANDIDATE,
     EXP_CONFIRM,
     EXP_FAILED,
+    EXP_UPDATE,
     EXP_VERIFIED,
     MERGE_CARD_FIELDS,
     ROLE_MEMBER,
@@ -284,6 +285,10 @@ def _repair_actions(
         feedback = None
         for reply in replies if isinstance(replies, list) and replies else [None]:
             try:
+                if isinstance(reply, dict):
+                    kind = reply.get("action")
+                    if kind is None or (isinstance(kind, str) and not kind.strip()):
+                        reply = {**reply, "action": EXP_UPDATE}
                 _validate_batch([reply], available)
                 target = reply["target_id"]
                 if target is None and len(replies) > 1:
@@ -708,10 +713,19 @@ def prepare_experiences(
             for k in ids
             if k in rows and not experience_retired(rows[k])
         ]
-        if set(draft.get("required_entry_ids", ())) - {c.id for c in candidates}:
-            from .add_merge import StaleSnapshot
-
-            raise StaleSnapshot("Experience retry target is no longer active")
+        vanished = set(draft.get("required_entry_ids", ())) - {c.id for c in candidates}
+        if vanished:
+            logger.info(
+                "Missing experience retry target draft=%s targets=%s", did, sorted(vanished)
+            )
+            if not candidates:
+                written[did] = {
+                    "kind": "experience",
+                    "episode_id": ep["id"],
+                    "entries": [],
+                    "dropped": True,
+                }
+                continue
         actions = {}
         updates = _prepare_experience(
             hub,

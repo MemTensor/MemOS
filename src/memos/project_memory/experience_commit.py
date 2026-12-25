@@ -91,8 +91,10 @@ def _rebase(
     tid: str,
     failures: list[dict],
     busy: bool,
+    basis_version: int,
 ) -> Experience | None:
     latest = entry_item(now)
+    stored_version = latest["version"]
     applied = False
     for did, edit in actions:
         current = _card_from(latest, {"space_id": now.space_id}, tid)
@@ -100,6 +102,13 @@ def _rebase(
         if target is None:
             continue
         if edit["action"] in MODIFICATIONS:
+            # Siblings were prepared successively on a private snapshot. A
+            # virtual version from a preceding edit is never a database fence.
+            if not edit.get("target_revision_id") and (stored_version != basis_version or busy):
+                failures.append(
+                    _failure(did, {**edit, "expected_version": basis_version}, tid, stored_version)
+                )
+                continue
             if target.version != edit["expected_version"] or busy:
                 failures.append(_failure(did, edit, tid, target.version))
                 continue
@@ -194,8 +203,14 @@ def fence_experiences(
             if key in refresh:
                 source = splits[key][0] if key in splits else key
                 busy = f"experience:{source}" in changes.get("busy_entries", ())
+                basis = operations[key][1]
+                initial = (
+                    int(basis[1].get("version", 1))
+                    if basis
+                    else actions[key][0][1]["expected_version"]
+                )
                 entry = _rebase(
-                    current[source], entry, actions[key], update.topic_id, failures, busy
+                    current[source], entry, actions[key], update.topic_id, failures, busy, initial
                 )
                 if entry is None:
                     continue

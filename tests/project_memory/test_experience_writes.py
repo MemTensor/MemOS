@@ -265,3 +265,48 @@ def test_invalid_branch_scope_does_not_change_or_duplicate_a_card(cards, space):
     assert not write(cards, changes)
     assert changes["draft_entries"]["local"]["dropped"]
     assert under(cards, "A")["id"] == under(cards, "B")["id"] == "X"
+
+
+def test_two_deferred_edits_do_not_turn_queue_wait_into_a_conflict(cards, space, monkeypatch):
+    from memos.project_memory import entry_hot
+
+    monkeypatch.setattr(entry_hot, "reserved", lambda *_: {"experience:X"})
+    edits = prepare(
+        cards, space, "first", change(why="补充"), sibling=change(failed_attempt="失败")
+    )
+    failures = write(cards, edits)
+    assert len(failures) == 2
+    assert all(f.get("deferred") for f in failures)
+    assert stored(cards)["extra"]["item_version"] == 1
+
+
+def test_simultaneous_confirmation_writers_keep_all_sources(cards, space):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    plans = [prepare(cards, space, str(i), action("X")) for i in range(24)]
+    ready = Barrier(6, timeout=15)
+
+    def publish(changes):
+        ready.wait()
+        return write(cards, changes)
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        assert not any(pool.map(publish, plans))
+    row = stored(cards)
+    assert row["extra"]["item_version"] == 1
+    assert row["version"] == 25
+    assert len({s["conversation_id"] for s in row["extra"]["sources"]}) == 24
+    assert len(row["extra"]["history"]) == 24
+
+
+def test_external_change_cannot_match_a_sibling_virtual_version(cards, space):
+    edits = prepare(
+        cards, space, "first", change(why="补充"), sibling=change(failed_attempt="失败")
+    )
+    assert not write(cards, prepare(cards, space, "outside", change(why="外部")))
+    failures = write(cards, edits)
+    assert len(failures) == 2
+    assert all((f["expected_version"], f["actual_version"]) == (1, 2) for f in failures)
+    assert stored(cards)["extra"]["item_version"] == 2
+    assert stored(cards)["extra"]["card"]["why"] == "外部"
