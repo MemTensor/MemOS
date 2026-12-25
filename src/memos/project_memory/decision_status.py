@@ -27,11 +27,12 @@ from .decision_rebase import recover_edits, retry_sources
 from .decision_recall import prepare_vectors, retrieve, retrieve_candidates, status_guard
 from .decision_retained import materialize_retained, validate_partials
 from .decision_select import inline_inputs, inline_instructions, inline_matches, select_decisions
+from .decision_topics import plan_splits, split_topics, validate_scope
 from .decision_update import attach_sources, validate_updates
 from .entry_recall import _draft_anchor_keys
 from .judge import ModelError, ModelHub
 from .merge_common import citation_keys
-from .topic_context import invalid_action_retries
+from .topic_context import enrich_decisions, invalid_action_retries
 from .types import time_key
 
 
@@ -366,6 +367,7 @@ def _actions_by_id(result: dict, known: dict, pending: set) -> dict[str, dict]:
         "scope_quote",
         "write_type",
         "target_mode",
+        "target_topic_ids",
         "confirmed_content",
         "updated_content",
         "inherit_from",
@@ -392,6 +394,8 @@ def _actions_by_id(result: dict, known: dict, pending: set) -> dict[str, dict]:
             )
         if item.get("target_id") is not None and not isinstance(item["target_id"], str):
             raise ModelError("dec.status invalid target_id")
+        if "target_topic_ids" in item and (key not in pending or action != "active"):
+            raise ModelError("dec.status invalid Topic scope")
         if "confirmed_content" in item and action != "join":
             raise ModelError("dec.status confirmed_content is only valid on join")
         if "target_mode" in item and (
@@ -437,6 +441,7 @@ def _validate_writes(changes: dict, known: dict, pending: set) -> None:
             and v.get("target_id") == key
             and known[k].get("status") != CONFLICT
         ]
+        validate_scope(item, key, parents, known)
         if kind == "create":
             if parents or item["status"] != ACTIVE:
                 raise ModelError("dec.status create cannot retire another decision")
@@ -696,6 +701,7 @@ def _statement(r: dict) -> dict:
     subject = decision_subject(r)
     origin = (r.get("extra") or {}).get("origin")
     return {
+        **{k: r[k] for k in ("topics", "episode_summary") if r.get(k)},
         **({"subject": subject} if subject else {}),
         **({"origin": origin} if origin else {}),
         **({"adopted_proposals": r["adopted_proposals"]} if r.get("adopted_proposals") else {}),
@@ -934,6 +940,7 @@ def plan_status(
             for key, source in sources.items():
                 candidates[key] = [source]
         prior = _read(cur, space, ids, selected=selection)
+        enrich_decisions(cur, space, assignments, rows, prior)
         history = recent_history(cur, space, prior) if candidate_rows else []
     # Match the original evidence independently of the history selected for the model.
     # Reuse the existing replay path for receipts, indexing and later Topic binding.
@@ -1042,6 +1049,7 @@ def plan_status(
         by_label[i]: {
             **({"write_type": c["write_type"]} if "write_type" in c else {}),
             **({"target_mode": c["target_mode"]} if "target_mode" in c else {}),
+            **({"target_topic_ids": c["target_topic_ids"]} if "target_topic_ids" in c else {}),
             "status": c["status"],
             "reason": c["reason"],
             "target_id": by_label.get(c.get("target_id")),
@@ -1207,16 +1215,21 @@ def apply_status(
     if joins := batch.get("joins"):
         eligible = active | {r["id"] for r in prior if r["status"] == ARCHIVED}
         affected.update(apply_joins(cur, space, joins, pending, eligible, changes))
+    versions_by_key = {
+        k: [
+            batch["snapshot"][source][2]
+            for source in r["extra"].get("supersedes", ())
+            if source in batch["snapshot"] and batch["snapshot"][source][0] != CONFLICT
+        ]
+        for k, r in pending.items()
+    }
+    splits = plan_splits(prior, pending, changes)
     # Insert active parents first, including those targeted by an existing conflict.
     for key, r in sorted(pending.items(), key=lambda kv: changes[kv[0]]["status"]):
         affected.update(r["topic_ids"])
         c = changes[key]
         metadata = _metadata(c, links.get(key))
-        versions = [
-            batch["snapshot"][source][2]
-            for source in r["extra"].get("supersedes", ())
-            if source in batch["snapshot"] and batch["snapshot"][source][0] != CONFLICT
-        ]
+        versions = versions_by_key[key]
         metadata["item_version"] = (
             max(versions) + 1 if versions and c.get("write_type") == "modify" else 1
         )
@@ -1244,6 +1257,9 @@ def apply_status(
         )
     for key, c in changes.items():
         if key not in batch["snapshot"]:
+            continue
+        if key in splits:
+            split_topics(cur, space, key, splits[key])
             continue
         if history.get(c.get("target_id"), {}).get("id") == key:
             from .decision_targets import advance_history
