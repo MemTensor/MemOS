@@ -1226,7 +1226,10 @@ AND ((status=0 AND id=ANY(%s::text[])) OR
 
 def decision_statements(*, lock: bool) -> str:
     statement = """SELECT id, status, parent_decision_id, content, chat_time, user_ids, topic_ids,
-           version, extra->>'effective_time' AS effective_time,
+           COALESCE((extra->>'item_version')::bigint,1) AS version,
+           extra->'message_seq' AS message_seq, extra->>'conversation_id' AS conversation_id,
+           extra->>'successor_id' AS successor_id, extra->>'successor_kind' AS successor_kind,
+           extra->>'effective_time' AS effective_time,
            extra->'retained_history' AS retained_history,
            extra->'sources'->0->>'quote' AS quote,
            extra->'source'->>'quote' AS child_quote,
@@ -1694,6 +1697,8 @@ def update_decision(schema: str) -> str:
     return f"""WITH updated AS (
         UPDATE {schema}.project_entries SET content = %s,
             embedding = %s::vector, version = version + 1,
+            extra = jsonb_set(extra,'{{item_version}}',
+                to_jsonb(COALESCE((extra->>'item_version')::bigint,1)+1)),
             update_time = clock_timestamp()
         WHERE id = %s AND entry_type = 'decision' AND status = %s
           AND update_time = %s
