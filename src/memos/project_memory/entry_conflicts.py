@@ -15,6 +15,8 @@ from memos.log import get_logger
 
 from .add_store import read_space
 from .config import s4_settings
+from .entry_hot import _queued
+from .entry_progress import applies_to
 
 
 if TYPE_CHECKING:
@@ -58,10 +60,33 @@ def _failure_index(failures: list[dict]) -> dict:
 
 def _failure(index: dict, key: str, did: str) -> dict | None:
     for f in index.get(key, ()):
-        drafts = f.get("deferred_drafts") or f.get("draft_ids")
-        if not drafts or did in drafts:
+        if applies_to(f, did):
             return f
     return None
+
+
+def _modify_conflict(failure: dict, kind: str = "decision") -> bool:
+    # Old receipts sometimes have no type. Retain the modify default, but
+    # never turn a known create, overwrite or join into a timed modification.
+    return _queued({"entry_type": kind, **failure})
+
+
+def retry_reason(receipt: dict, failures: list[dict]) -> str:
+    """One scheduling reason for both workers and detached Formation.
+
+    Mixed batches still account for actual modifications separately in observe().
+    """
+    if receipt.get("metadata_failed") or any(
+        f.get("reason") == "model_call_failed" for f in failures
+    ):
+        return "MODEL_CALL_FAILED"
+    if receipt.get("pending_overviews"):
+        return "SNAPSHOT_CHANGED"
+    if failures and all(f.get("deferred") for f in failures):
+        return "HOT_QUEUE_WAIT"
+    if failures and all(f.get("deferred") or _modify_conflict(f) for f in failures):
+        return "VERSION_CONFLICT"
+    return "PREPARE_FAILED"
 
 
 def wait_events(changes: dict, failures: list[dict]) -> list[dict]:
@@ -83,6 +108,8 @@ def wait_events(changes: dict, failures: list[dict]) -> list[dict]:
                         "entry_id": key,
                         "kind": item.get("kind"),
                         "roots": failure.get("roots", []),
+                        "target_mode": failure.get("target_mode"),
+                        "write_type": failure.get("write_type") or "modify",
                         "warn": False,
                     }
                 )
@@ -116,6 +143,7 @@ def observe(
     for did, item in changes.get("draft_entries", {}).items():
         if item.get("kind") not in {"decision", "experience"}:
             continue
+        slots = {}
         for key in dict.fromkeys(item.get("entries", ())):
             failure = _failure(index, key, did)
             slot = item.get("modifications", {}).get(key)
@@ -125,17 +153,22 @@ def observe(
                 if (
                     "modifications" in item
                     or not failure
-                    or failure.get("reason") != "version_conflict"
+                    or not _modify_conflict(failure, item["kind"])
                 ):
                     continue
                 slot = key
+            # A retargeted edit can carry both old and new receipt keys.
+            # Count once and let an unresolved key override a successful alias.
+            if slot not in slots or failure:
+                slots[slot] = (key, failure)
+        for slot, (key, failure) in slots.items():
             source = item.get("episode_id") or owners.get(did) or changes.get("episode_id")
             draft = ledger.setdefault(did, {"episode_id": source, "ops": {}})
             op = draft["ops"].setdefault(slot, {"retries": 0, "state": "pending"})
             if op["state"] in {"committed", "timed_out"}:
                 continue
             op["entry_id"] = key
-            if failure and (failure.get("deferred") or failure.get("reason") != "version_conflict"):
+            if failure and (failure.get("deferred") or not _modify_conflict(failure, item["kind"])):
                 continue
             attempted.append((did, slot, item["kind"], failure))
     # A grant belongs to a distinct initial modification, even if its first
@@ -180,6 +213,8 @@ def observe(
                 "operation_id": slot,
                 "kind": kind,
                 "roots": details.get("roots", []),
+                "target_mode": details.get("target_mode"),
+                "write_type": details.get("write_type") or "modify",
                 "expected_version": details.get("expected_version"),
                 "actual_version": details.get("actual_version"),
                 **op,

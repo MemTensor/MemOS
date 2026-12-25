@@ -45,7 +45,7 @@ from .add_queue.steps import EntryStep, ExtractStep, SegmentStep, StepContext, T
 from .add_vectors import SourceVectors
 from .entry_budget import guarded
 from .entry_checkpoint import checkpoints
-from .entry_conflicts import emit, wait_events
+from .entry_conflicts import emit, retry_reason, wait_events
 from .entry_groups import refresh_candidates
 from .entry_hot import acquire, carry_deferred, queues
 from .entry_publish import prepare_entries
@@ -542,19 +542,7 @@ class EpisodeAddRuntime:
                 committed = commit_formation(self.store, changeset)
                 emit(wait_events(changeset, changeset.get("deferred_failures", [])))
                 if committed.get("remaining_plan"):
-                    failures = committed["entries_failed"]
-                    if committed.get("metadata_failed") or changeset.get("model_failures"):
-                        reason = "MODEL_CALL_FAILED"
-                    elif committed.get("pending_overviews"):
-                        reason = "SNAPSHOT_CHANGED"
-                    elif failures and all(f.get("deferred") for f in failures):
-                        reason = "HOT_QUEUE_WAIT"
-                    elif failures and all(
-                        f.get("deferred") or f.get("reason") == "version_conflict" for f in failures
-                    ):
-                        reason = "VERSION_CONFLICT"
-                    else:
-                        reason = "PREPARE_FAILED"
+                    reason = retry_reason(committed, committed["entries_failed"])
                     deferred_only = reason in {"HOT_QUEUE_WAIT", "VERSION_CONFLICT"}
             except LeaseLostError:
                 return {**outcome, "reason": "FORMATION_CONFLICT"}

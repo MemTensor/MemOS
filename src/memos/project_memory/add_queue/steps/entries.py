@@ -32,7 +32,7 @@ from memos.project_memory.add_merge import attach_metadata, prepare_merge
 from memos.project_memory.add_store import json_value
 from memos.project_memory.config import s4_settings
 from memos.project_memory.entry_checkpoint import online
-from memos.project_memory.entry_conflicts import observe, retryable, wait_events
+from memos.project_memory.entry_conflicts import observe, retry_reason, retryable, wait_events
 from memos.project_memory.entry_hot import (
     acquire,
     carry_deferred,
@@ -309,20 +309,7 @@ class EntryStep(AddStep):
         written = result.data["changeset"].get("draft_entries", {})
         mapped = {eid for item in written.values() for eid in item["entries"]}
         invalid = bool((failures and not drafts) or failed - mapped)
-        if invalid:
-            reason = "PREPARE_FAILED"
-        elif receipt.get("metadata_failed") or any(
-            f.get("reason") == "model_call_failed" for f in failures
-        ):
-            reason = "MODEL_CALL_FAILED"
-        elif pending:
-            reason = "SNAPSHOT_CHANGED"
-        elif all(f.get("deferred") for f in failures):
-            reason = "HOT_QUEUE_WAIT"
-        elif all(f.get("deferred") or f.get("reason") == "version_conflict" for f in failures):
-            reason = "VERSION_CONFLICT"
-        else:
-            reason = "PREPARE_FAILED"
+        reason = "PREPARE_FAILED" if invalid else retry_reason(receipt, failures)
         if invalid:
             result.error = stage_error(job, reason, "项目记忆整理失败")
             return
