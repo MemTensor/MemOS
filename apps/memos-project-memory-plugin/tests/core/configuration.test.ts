@@ -43,6 +43,21 @@ import { once } from 'node:events';
       assert.equal(config.public().keyConfigured, false);
   });
 
+  test('project upload username persists independently of the connection and search identity', t => {
+      const { directory, home } = fixture(t);
+      const config = new Configuration(directory, { env: {}, home });
+      const connection = connectionIdentity(config.value);
+      assert.equal(config.public().uploadUserId, 'memos-cli');
+      const name = 'Ab-_' + '1'.repeat(16);
+      config.update({ uploadUserId: name });
+      for (const invalid of ['', 'a b', '中文', 'a/b', name + 'x', null, 42])
+          assert.throws(() => config.update({ uploadUserId: invalid as string }), /upload username/i);
+      const reload = new Configuration(directory, { env: {}, home });
+      assert.equal(reload.public().uploadUserId, name);
+      assert.equal(reload.value.userId, 'memos-cli');
+      assert.equal(connectionIdentity(reload.value), connection);
+  });
+
   test('old cloud CLI scalar configuration migrates without overriding an existing plugin key', t => {
       const { directory, home } = fixture(t);
       mkdirSync(join(home, '.memos'), { recursive: true });
