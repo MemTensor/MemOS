@@ -44,14 +44,17 @@ from threading import BoundedSemaphore
 from typing import TYPE_CHECKING, Any
 
 from memos.project_dbs import sql
+from memos.project_dbs.exceptions import PoolCapacityError
 from memos.project_dbs.item import AddStage, add_outcome
 from memos.project_dbs.message_rows import rebuild_messages
+from memos.project_dbs.pool import checkout
 from memos.project_dbs.postgres import json_value as json_value
 from memos.project_dbs.sql import _INIT_LOCK_KEY as INIT_LOCK_KEY
 from memos.project_memory.types import as_list
 
 from .add_evidence import anchor_keys
 from .add_layout import aware_time, load_space_topics
+from .config import s4_settings
 from .entry_budget import remaining
 
 
@@ -278,8 +281,8 @@ class PostgresAddStore:
         self._search_path = sql.search_path(self.schema_name)
         self._cursor_factory = RealDictCursor
         self.pool = pool
-        # psycopg2 raises instead of waiting at maxconn. Leave a slot for a
-        # reader or lease renewal when all S4 results become ready together.
+        # Limit concurrent S4 publishers so readers and lease renewals
+        # can still borrow a connection when all results become ready.
         self._entry_slots = BoundedSemaphore(max(1, pool.maxconn - 1))
         with self.transaction() as cursor:
             # Same lock as memos.project_dbs, so the two installers never race.
@@ -324,8 +327,10 @@ class PostgresAddStore:
         if not active():
             yield
             return
-        if not self._entry_slots.acquire(timeout=remaining()):
-            raise TimeoutError("S4 deadline waiting for a database connection")
+        left = remaining()
+        wait = s4_settings().pool_wait_seconds
+        if not self._entry_slots.acquire(timeout=min(wait, left) if left is not None else wait):
+            raise PoolCapacityError("Waiting for an S4 database slot")
         try:
             remaining()
             yield
@@ -336,8 +341,10 @@ class PostgresAddStore:
     def transaction(self, *, readonly: bool = False) -> Iterator[Any]:
         """Yield a dictionary cursor and commit all writes as one unit."""
         with self._entry_slot():
-            connection = self.pool.getconn()
+            connection = checkout(self.pool)
             try:
+                # Cancellation or deadline expiry can race a long pool wait.
+                remaining()
                 with connection, connection.cursor(cursor_factory=self._cursor_factory) as cursor:
                     if readonly:
                         cursor.execute(sql.READ_ONLY)

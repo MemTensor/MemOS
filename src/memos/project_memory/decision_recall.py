@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 from memos.log import get_logger
 from memos.project_dbs import sql
+from memos.project_dbs.exceptions import LeaseLostError
 
 from .add_index import _vectors
 from .add_layout import current_schema
@@ -48,7 +49,11 @@ def prepare_vectors(store: Any, space: str, rows: dict, embedder: Callable | Non
     if not fresh:
         return
     try:
-        vectors = _vectors(embedder, [decision_text(row) for row in fresh], store.dim)
+        vectors = _vectors(
+            embedder, [decision_text(row) for row in fresh], store.dim, scope="embedding.decision"
+        )
+    except LeaseLostError:
+        raise
     except Exception as exc:
         logger.warning("Decision recall embedding unavailable (%s)", type(exc).__name__)
         return

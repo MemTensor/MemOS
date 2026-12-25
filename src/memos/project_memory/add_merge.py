@@ -29,7 +29,7 @@ from .entry_routing import (
     entry_text,
     routed_assignments,
 )
-from .judge import ModelError, fill
+from .judge import ModelError, fill, log_model_issue, model_failure_category
 from .merge_common import _extend, _identity
 from .merge_experience import prepare_experiences
 from .merge_timeline import prepare_timeline
@@ -78,10 +78,11 @@ def unfiled_topic_snapshot(space_id: str) -> dict:
     }
 
 
+_SECTION_TARGET = 200  # Characters of prose, separate from the storage budget in units.
 _DESCRIPTION_PREFIXES = {
-    "approach_prefix": "当前做法：",
-    "progress_prefix": "当前进展：",
-    "plan_prefix": "后续计划：",
+    "approach_prefix": "**当前做法**",
+    "progress_prefix": "**最新进展**",
+    "plan_prefix": "**后续计划**",
 }
 
 _METADATA = (
@@ -127,7 +128,7 @@ even without words like "changed" or "replaced". Within a report follow the fina
 Keep still-valid facts and outstanding plans. A changed rule alone does not complete the work.
 If only a proposal, personal trial or different environment is new, omit it completely.
 Example: Production requires approval. A sandbox skips approval. For the production Topic,
-both paragraphs must describe production only. Do not report sandbox progress.
+all sections must describe production only. Do not report sandbox progress.
 evidence.backfill predates the previous overview. Ignore it for current state. When the
 order is unknown, do not pick a winner by position. If the text cannot resolve a conflict,
 say that confirmation is needed.
@@ -143,34 +144,36 @@ parameters, entry conclusions and troubleshooting. Keep scope qualifiers such as
 assessment, prototype and pilot. Never turn an assessment into implementation.
 
 ## description
-Write a short briefing for a teammate who may see no progress entries in search results.
-Rewrite from scratch. Sum up what the events mean together. Never turn five events into five updates.
-Write one idea per sentence. Never join a list of facts with commas or semicolons to fit a sentence
-count. Replace a series of clauses with the one outcome they establish.
-Write separate paragraphs in the following order, separated by a blank line.
-The first two paragraphs are mandatory, including during compression. Begin each paragraph
-with its exact supplied prefix, even in other languages. Write the body in the user's language.
-Use each prefix once. No bullets, Markdown or extra headings.
+Write a compact README for a teammate who has not seen the conversation. Rewrite the current
+snapshot, even when the previous overview used plain paragraphs. Use the available specifics
+that explain how this works and what changed. Keep one idea per sentence. Do not chain events
+with commas or semicolons. Give each section its own soft target of at most {section_target}
+characters of prose, including all its items together. Never pad sparse evidence.
 
-1. Current approach (approach_prefix): Name the adopted method in one short sentence.
-   If none is stated, explicitly say the method is unspecified. Never infer one from an option.
-2. Current progress (progress_prefix): Give the most important current outcome or blocker first.
-   Use one or two sentences. Say what is now usable, underway, paused or blocked. Preserve limits
-   such as "only in staging". Omit intermediate results, implementation steps and checklists.
-   If only requirements are confirmed, say so. Never infer completion from a plan.
-3. Next steps (plan_prefix): Summarize the next explicit action with its owner and timing when
-   stated. Put future milestones here, never in progress. Omit expired plans. If no explicit
-   plan remains, omit the entire paragraph. A coverage gap alone is not a commitment.
+Use these headings in order, each on a line by itself, with a blank line between sections.
+Use the literal markers <approach_prefix>, <progress_prefix> and <plan_prefix> exactly as
+shown, even in other languages. The application renders the headings. Write in the user's language.
+The first two sections are mandatory. No title or extra headings.
 
-Replace each placeholder with the supplied literal. For example, collapse route changes, parser
-updates, passing checks and a staging rollout into the current delivery state:
-"<approach_prefix>Exports use streaming CSV.\\n\\n<progress_prefix>Exports work in staging. Production is blocked on access.\\n\\n<plan_prefix>Pat will request access on Monday."
+1. Current approach (approach_prefix). Write a short paragraph explaining the adopted method.
+   Show how the main steps fit together and what they enable. Include a concrete example,
+   governing value or boundary when it helps someone use the method and the evidence supplies it.
+   If no method is stated, say only that the method is unspecified. Never include progress
+   or a suggestion in this paragraph.
+2. Current progress (progress_prefix). Write release notes, one "- " bullet per distinct change.
+   Lead with what people can now do, what was fixed or what is still blocked. Name the affected
+   feature and scope. Keep independent outcomes. Merge intermediate steps
+   leading to the same result. If only requirements are confirmed, say so. Never infer completion.
+3. Next steps (plan_prefix). Give each explicit outstanding task its own "- " bullet. Use an
+   action and object, retaining owner and timing or dependencies when stated. Carry forward
+   commitments until completed, cancelled or superseded. Omit speculative follow-ups. A gap
+   alone is not a task. If no explicit task remains, omit the entire section.
 
-Use current API names, parameters, filenames, PR numbers or models only when essential to
-understand progress. Skip goals, rationale, decision and experience recaps, rejected options,
-obsolete values, workarounds, investigations, trials, discussions, test IDs and individual
-verification counts or results. Remove process details first. Avoid chronological transitions
-such as "recently", "this time", "latest iteration" and "in addition" in any language.
+Example with two changes, a blocker and two explicit assignments:
+"<approach_prefix>\\nThe exporter streams CSV rows in batches to keep memory use flat.\\n\\n<progress_prefix>\\n- Staging supports large downloads.\\n- Resuming a download no longer duplicates the first row.\\n- Production is blocked on storage access.\\n\\n<plan_prefix>\\n- Pat will request access on Monday.\\n- Lee will start the pilot after approval."
+
+Skip the goal, decision and experience recaps, rejected options, intermediate implementation
+steps, test logs and chronological narration. Preserve meaningful constraints and results.
 Distinguish actions from outcomes. “Reviewed” does not imply “approved”. Confirmed requirements
 say nothing about implementation. A proposal is not a decision. An explicit revocation followed
 by a new choice does not prove deployment. Partial success does not prove completion. Correct
@@ -187,28 +190,27 @@ the surviving approach directly. State a blocker once. Do not mention a replaced
 even to contrast it with the current one. Never repeat the summary.
 
 Source: "Stopped using A and switched to B. Pilot is ready. Full release was cancelled."
-Description: "<approach_prefix>B is in use.\\n\\n<progress_prefix>Only the pilot is ready."
-Source: "A proposal to extend the pilot was rejected. The report was reviewed."
-Description: "<approach_prefix>The method is unspecified.\\n\\n<progress_prefix>The report was reviewed."
+Description: "<approach_prefix>\\nB is in use.\\n\\n<progress_prefix>\\n- Only the pilot is ready."
+Source: "The report was reviewed. A pilot was proposed but there is no agreement yet."
+Description: "<approach_prefix>\\nThe method is unspecified.\\n\\n<progress_prefix>\\n- The report was reviewed."
 """
 )
 
 # Put the style cue after long evidence, keeping the entire user message a JSON object.
 _BRIEF_REMINDER = (
-    "Leave incidental personal settings out of all paragraphs. Keep shared impact, including blockers found locally. "
-    "Write an executive brief, about 100 Chinese characters or 40 English words TOTAL. "
-    "Use plain sentences of about 15-35 Chinese characters. No semicolons. Avoid a second comma. "
-    "Summary: stable goal only. Exclude values and progress. "
+    "Leave incidental personal settings out of all sections. Keep shared impact, including blockers found locally. "
+    f"Write a README with up to {_SECTION_TARGET} characters per section. Use the user's language for all prose. "
+    "Use the literal markers in the example. Explain how the approach works. "
+    "Summary: stable goal only. Remove all details of how it works, values and progress. "
     "Use evidence.timeline only to trim old context. "
     "Approach: include the exact governing value and unit when they define acceptance. "
-    "Progress: lead with one outcome. Add one sentence only for a blocker or scope limit. "
-    "Plan: keep explicit next actions with owners and dates. Drop obsolete conditions. "
-    "Omit if none. Distinguish work requested from work actually delivered."
+    "Progress: one release note per distinct outcome or blocker, with its scope. "
+    "Plan is optional. Distinguish work requested from work actually delivered."
 )
 
 _METADATA_OUTPUT = """## Output
 Return only this JSON object without explanations or code fences.
-{"summary": "<work and purpose>", "description": "<required labeled approach and progress paragraphs, optional labeled plan>"}
+{"summary": "<work and purpose>", "description": "<README with approach paragraph, progress bullets and optional task bullets>"}
 [user]
 {inputs}"""
 _KEY = re.compile(
@@ -277,7 +279,7 @@ def _recalled_edit(basis: dict, proposed: dict, episode_ids: list[str]) -> tuple
     )
 
 
-def _model_failure(out: dict, assignments: list[dict], kind: str) -> None:
+def _model_failure(out: dict, assignments: list[dict], kind: str, error: ModelError) -> None:
     """Unknown links within this lane require all its pending drafts to stay open."""
     pending = {}
     for a in assignments:
@@ -295,11 +297,19 @@ def _model_failure(out: dict, assignments: list[dict], kind: str) -> None:
                 }
     if not pending:
         raise ModelError("No source draft for failed entry judgment")
+    log_model_issue(
+        f"merge.{kind}",
+        model_failure_category(error),
+        action="retry",
+        error=error,
+        count=len(pending),
+    )
     out["draft_entries"].update(pending)
     out.setdefault("model_failures", []).append(
         {
             "entry_type": kind,
             "reason": "model_call_failed",
+            "category": model_failure_category(error),
             "entry_ids": [item["entries"][0] for item in pending.values()],
         }
     )
@@ -370,10 +380,10 @@ def prepare_merge(
                 embedder=embedder,
                 overwrites=plan.get("queued_overwrites"),
             )
-        except ModelError:
+        except ModelError as exc:
             if not active():
                 raise
-            _model_failure(out, assignments, "decision")
+            _model_failure(out, assignments, "decision", exc)
             batch = None
         if batch:
             out["draft_entries"].update(batch.pop("rejected", {}))
@@ -385,6 +395,11 @@ def prepare_merge(
                     "kind": "decision",
                     "episode_id": row["episode_id"],
                     "entries": [destinations.get(key, key)],
+                    **(
+                        {"modifications": {key: key}}
+                        if batch.get("updates", {}).get(key, {}).get("write_type") == "modify"
+                        else {}
+                    ),
                 }
             out["kind"] = "modify"
     # Topics recalled from elsewhere in the Space: a draft may revise an entry they own. Their
@@ -404,15 +419,16 @@ def prepare_merge(
                     proposals,
                     recalled_topics,
                     mode=plan.get("experience_mode", "all"),
+                    topic_context=plan.get("topic_context"),
                     warnings=out["warnings"],
                     revised=revised,
                 )
             )
-        except ModelError:
+        except ModelError as exc:
             if not active():
                 raise
             # prepare_experiences projects rows only after every verdict is valid.
-            _model_failure(out, assignments, "experience")
+            _model_failure(out, assignments, "experience", exc)
             revised.clear()
     for assignment in assignments:
         basis = assignment["topic"]
@@ -514,7 +530,8 @@ def prepare_merge(
         out["merged_draft_ids"] = [
             did
             for did, item in out["draft_entries"].items()
-            if item["entries"] and set(item["entries"]) <= existing
+            if (item["entries"] and set(item["entries"]) <= existing)
+            or (item.get("kind") == "experience" and item.get("dropped"))
         ]
     out["recalled_topic_ids"] = []
     for tid, snap in recalled_topics.items():
@@ -617,7 +634,6 @@ def _metadata_inputs(
     timeline = collect(row.get("content") for row in recent("timeline", "timeline")[:5])
     inputs: dict[str, Any] = {
         "name": topic["topic_name"],
-        **_DESCRIPTION_PREFIXES,
         "previous_summary": take(topic.get("topic_summary")),
         "previous_description": take(topic.get("topic_description")),
     }
@@ -694,11 +710,23 @@ def _summary_briefing(current: list[tuple[float, str]]) -> tuple[list[str], str]
             "Apply the latest confirmed change to the same scope even if stored decisions "
             "disagree or no timeline event exists. It supersedes even an older 'final' decision "
             "or cancellation. Exclude other environments, proposals and superseded values "
-            "from ALL paragraphs. If the rule is confirmed, that alone is progress. "
+            "from ALL sections. If the rule is confirmed, that alone is progress. "
             "Before returning, delete every obsolete value even in plans and remove "
             "all details outside the scope named by the Topic."
         )
-    return summaries, f"{_BRIEF_REMINDER} {priority}"
+    return summaries, (
+        f"{_BRIEF_REMINDER} {priority} "
+        "Check every bullet against this Topic only. A report on an unrelated deliverable "
+        "does not belong in any section. For each task in previous_description, "
+        "keep it unless a later report completed, replaced or cancelled it. A rule change "
+        "alone does not complete the task. Remove cancelled tasks silently. Add a new task "
+        "only for an explicit commitment or assignment. A suggestion, pending decision, "
+        "blocker or missing test is never enough. Without tasks, STOP after progress. "
+        "For example, if the only planned action was cancelled or is still a proposal, "
+        "return exactly two sections. Do not mention that action in either section. "
+        "Write summary and all body text in the language of user_language_sample. "
+        "If that sample is English, write entirely in English even when prior text is Chinese."
+    )
 
 
 def _active_entries(topic: dict, enabled: frozenset[str]) -> int:
@@ -715,38 +743,54 @@ _PROGRESS = re.compile(
     r"已(?:经)?(?:完成|上线|发布|部署|暂停|通过|合并|回滚)|正在(?:开发|联调|排查)|目前处于|下一步"
 )
 _DETAIL = re.compile(r"(?:错误码|每批|重试上限|阈值)\s*[:：为]?\s*\d|(?:^|\s)/[\w.-]+/")
-_SECTION_MARKER = re.compile(r"(当前做法|当前进展|后续计划)\s*[:：]")
+# Accept earlier inline labels too when a model reuses the previous overview.
+_SECTION_MARKER = re.compile(r"(?:\*\*)?(当前做法|当前进展|最新进展|后续计划)(?:\*\*|\s*[:：])")
 
 
 def _description_parts(value: str) -> list[str] | None:
-    """Parse exactly one approach, one progress paragraph and at most one final plan."""
+    """Strip presentation so validation and character counts apply to the prose."""
     for key, prefix in _DESCRIPTION_PREFIXES.items():
         value = value.replace(f"<{key}>", prefix)
     lead, *parts = _SECTION_MARKER.split(value.strip())
-    labels = [prefix[:-1] for prefix in _DESCRIPTION_PREFIXES.values()]
-    if lead or parts[::2] not in (labels[:2], labels):
+    labels = [label.replace("当前进展", "最新进展") for label in parts[::2]]
+    expected = [prefix.strip("*") for prefix in _DESCRIPTION_PREFIXES.values()]
+    if lead or labels not in (expected[:2], expected):
         return None
-    bodies = [body.strip() for body in parts[1::2]]
-    if any(not body or "\n" in body for body in bodies):
-        return None
+    bodies = []
+    for index, body in enumerate(parts[1::2]):
+        lines = [line.strip() for line in body.strip().splitlines()]
+        if not lines or (index == 0 and len(lines) != 1):
+            return None
+        if index and (len(lines) > 1 or lines[0].startswith("- ")):
+            if not all(line.startswith("- ") for line in lines):
+                return None
+            lines = [line[2:].strip() for line in lines]
+        if any(not line or line == "-" or line.startswith("#") for line in lines):
+            return None
+        bodies.append("\n".join(lines))
     return bodies
 
 
 def _render_description(parts: list[str]) -> str:
-    return "\n\n".join(
-        prefix + body for prefix, body in zip(_DESCRIPTION_PREFIXES.values(), parts, strict=False)
-    )
+    sections = []
+    for index, (prefix, body) in enumerate(
+        zip(_DESCRIPTION_PREFIXES.values(), parts, strict=False)
+    ):
+        if index:
+            body = "\n".join(f"- {line}" for line in body.splitlines())
+        sections.append(f"{prefix}\n{body}")
+    return "\n\n".join(sections)
 
 
 def _fit_description(value: str, limit: int) -> str:
     """Reserve room for every label and body when the compression attempt fails."""
     parts = _description_parts(value)
-    if not parts:  # Legacy overview preserved on model failure.
+    if not parts or count_units(value) <= limit:  # Preserve a valid legacy overview on failure.
         return cut_at_sentence(value, limit)[0]
     remaining = limit - count_units(_render_description([""] * len(parts)))
     if remaining < len(parts):
         return ""
-    # Fit short paragraphs first so a long approach cannot crowd out progress or the plan.
+    # Fit short sections first so a long approach cannot crowd out progress or the plan.
     for offset, index in enumerate(sorted(range(len(parts)), key=lambda i: count_units(parts[i]))):
         allowance = remaining // (len(parts) - offset)
         parts[index] = cut_at_sentence(parts[index], allowance)[0]
@@ -779,13 +823,16 @@ def _metadata_error(out: Any, inputs: dict) -> str | None:
     parts = _description_parts(description)
     if not parts:
         return (
-            "Write two nonempty paragraphs starting with approach_prefix and progress_prefix, "
-            "in that order. Only an explicit plan may follow, starting with plan_prefix. "
-            "Copy the literal prefix values from the input."
+            "Write an approach paragraph and progress bullets under approach_prefix and progress_prefix, "
+            "in that order. Only explicit task bullets under plan_prefix may follow. "
+            "Use the literal markers shown in the examples."
         )
-    if error := _field_error("\n".join(parts), summary=False):
+    prose = "\n".join(parts)
+    if error := _field_error(prose, summary=False):
         return error
-    if any(summary.rstrip("。.") == part.split("。", 1)[0].rstrip(".") for part in parts):
+    if any(
+        summary.rstrip("。.") == part.split("。", 1)[0].rstrip(".") for part in prose.splitlines()
+    ):
         return "Describe the approach and current state without repeating the summary."
     sources = [
         inputs["name"],
@@ -813,7 +860,9 @@ def _fallback(topic: dict) -> dict[str, str]:
     description = (topic.get("topic_description") or "").strip()
     if not summary or _field_error(summary, summary=True):
         summary = (topic.get("deliverable") or "").strip() or topic["topic_name"]
-    if _field_error(description, summary=False) or description == summary:
+    parts = _description_parts(description)
+    prose = "\n".join(parts) if parts else description
+    if _field_error(prose, summary=False) or description == summary:
         description = ""
     return {"summary": summary, "description": description}
 
@@ -853,7 +902,7 @@ def _metadata_output(material: dict) -> str:
         return _METADATA_OUTPUT
     example: dict[str, Any] = {
         "summary": "<work and purpose>",
-        "description": "<required labeled approach and progress paragraphs, optional labeled plan>",
+        "description": "<README with approach paragraph, progress bullets and optional task bullets>",
     }
     for name, _ in groups:
         example[name] = [{"n": 1, "confidence": 0.95, "joint_object": ""}]
@@ -866,53 +915,56 @@ def _metadata_output(material: dict) -> str:
     )
 
 
-# A reading-length target in characters, independent of the storage budget in units.
-_DESCRIPTION_TARGET = 800
-
-
-def _wordy_status(description: str) -> bool:
-    """A soft editing cue for the approach and progress, never a reason to discard a draft."""
-    for paragraph in (_description_parts(description) or [])[:2]:
-        # Count semicolon-separated clauses as sentences. Ignore decimals and digit grouping.
-        sentences = re.split(r"[。！？!?；;]+|\.(?=\s|$)", paragraph)
-        if sum(bool(sentence.strip()) for sentence in sentences) > 2:
-            return True
-        if any(len(re.findall(r"，|,(?!\d)", sentence)) >= 3 for sentence in sentences):
-            return True
-    return False
+def _compressed_description(original: str, rewrite: list[str], limit: int) -> str:
+    """Keep compliant sections verbatim unless the whole draft exceeds storage."""
+    parts = _description_parts(original)
+    if not parts or len(parts) != len(rewrite):  # A retry must not add or drop the plan.
+        return original
+    over_budget = count_units(original) > limit
+    for index, (old, new) in enumerate(zip(parts, rewrite, strict=True)):
+        if over_budget:
+            if count_units(new) < count_units(old):
+                parts[index] = new
+        elif (
+            len(old) > _SECTION_TARGET
+            and len(new) < len(old)
+            and old.count("\n") == new.count("\n")
+        ):
+            # A soft edit should shorten each item without dropping a result or task.
+            parts[index] = new
+    result = _render_description(parts)
+    if not over_budget and count_units(result) > limit:
+        return original
+    return result
 
 
 def _retry_inputs(
     material: dict,
     room: dict[str, int],
     previous: dict[str, str] | None,
-    size: int,
+    parts: list[str] | None,
     error: str | None,
 ) -> dict:
     """Return length feedback even for invalid drafts, without feeding their claims back."""
     inputs = dict(material)
     feedback = [error] if error else []
-    compress_description = size > _DESCRIPTION_TARGET
+    compress_description = False
+    for key, body in zip(_DESCRIPTION_PREFIXES, parts or [], strict=False):
+        if len(body) > _SECTION_TARGET:
+            compress_description = True
+            feedback.append(
+                f"{key.removesuffix('_prefix')} is too long ({len(body)} characters). "
+                f"Aim for at most {_SECTION_TARGET} characters in this section. Keep the same bullets."
+            )
     if previous is not None:
         lengths = {key: count_units(previous[key]) for key in room}
         compress_description |= lengths["description"] > room["description"]
-        if _wordy_status(previous["description"]):
-            compress_description = True
-            feedback.append(
-                "The description has too many sentences or linked clauses. Shorten it. "
-                "Give one outcome and at most one blocker. Drop intermediate results."
-            )
         inputs["previous_output"] = previous
         inputs["previous_length"] = lengths
         feedback.extend(
             f"{key} is too long ({lengths[key]} units). Shorten it to at most {limit} units."
             for key, limit in room.items()
             if lengths[key] > limit
-        )
-    if size > _DESCRIPTION_TARGET:
-        feedback.append(
-            f"description is too long ({size} characters). Rewrite it more briefly. "
-            f"Stay well below {_DESCRIPTION_TARGET} characters. Summarize the outcome in a few short sentences."
         )
     if compress_description:
         # Reuse scoped, budgeted evidence. Never promote unassigned drafts to recent events.
@@ -921,7 +973,7 @@ def _retry_inputs(
         feedback.append(
             "Preserve the latest confirmed changes from episode_summaries even if absent from "
             "evidence.timeline. Use these prior events only to prune old context. Keep both "
-            "labeled paragraphs, unresolved blockers and the active plan with owner and timing."
+            "required sections, distinct outcomes, unresolved blockers and the active plan with owner and timing."
         )
     elif error:
         feedback.append(
@@ -945,7 +997,7 @@ def topic_metadata(
     """Summary and description of `topic` once `episodes` are attached, before their drafts
     are merged; returns them with a METADATA_* warning when a fallback was used.
 
-    A valid but oversized or wordy answer gets one compression attempt. Invalid output
+    A valid answer over a section target or storage limit gets one compression attempt. Invalid output
     gets corrective feedback. Never use the entry list as a fallback overview.
     For multi-Topic Episodes, collect scores from the first usable reply. Missing scores
     never trigger a retry and the compression pass cannot change a scored assignment.
@@ -966,21 +1018,31 @@ def topic_metadata(
     prompt = fill(
         _METADATA + _metadata_output(material),
         {
+            "{section_target}": str(_SECTION_TARGET),
             "{summary_limit}": str(room["summary"]),
             "{description_limit}": str(room["description"]),
         },
     )
     usable, warning = None, None
     inputs = dict(material)
-    for _ in range(2):
+    for attempt in (1, 2):
+        action = "retry" if attempt == 1 else "fallback"
         try:
             metadata = hub.write("episode.metadata", prompt, {**inputs, "briefing": briefing})
-        except ModelError:
+        except ModelError as exc:
+            log_model_issue(
+                "episode.metadata",
+                model_failure_category(exc),
+                action=action,
+                attempt=attempt,
+                error=exc,
+            )
             continue
         if error := _metadata_error(metadata, material):
+            log_model_issue("episode.metadata", "validation", action=action, attempt=attempt)
             raw = metadata.get("description") if isinstance(metadata, dict) else None
-            size = len(raw.strip()) if isinstance(raw, str) else 0
-            inputs = _retry_inputs(material, room, None, size, error)
+            parts = _description_parts(raw) if isinstance(raw, str) else None
+            inputs = _retry_inputs(material, room, None, parts, error)
             continue
         if pending and scores is not None and usable is None:
             for key, field, _ in _MATCH_GROUPS:
@@ -1003,20 +1065,15 @@ def topic_metadata(
             # Compression cannot replace a compliant field or make the description longer.
             if count_units(usable["summary"]) <= room["summary"]:
                 candidate["summary"] = usable["summary"]
-            old, new = usable["description"], candidate["description"]
-            if len(parts) < len(_description_parts(old) or []):
-                # A shorter rewrite must not silently drop the active plan.
-                candidate["description"] = old
-            elif count_units(old) <= room["description"] and (
-                (len(old) <= _DESCRIPTION_TARGET and not _wordy_status(old))
-                or len(new) >= len(old)
-                or count_units(new) > room["description"]
-            ):
-                candidate["description"] = old
+            candidate["description"] = _compressed_description(
+                usable["description"], parts, room["description"]
+            )
             if _metadata_error(candidate, material):
                 continue
         usable = candidate
-        inputs = _retry_inputs(material, room, usable, len(usable["description"]), None)
+        inputs = _retry_inputs(
+            material, room, usable, _description_parts(usable["description"]), None
+        )
         if not inputs["validation_error"]:
             break
     else:

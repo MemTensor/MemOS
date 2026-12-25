@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 
 from .entry_checkpoint import active, memo, windows
-from .judge import ModelError, ModelHub, to_answers
+from .judge import ModelError, ModelHub, log_model_issue, to_answers
 
 
 MAX_TARGETS = 3
@@ -38,8 +38,13 @@ def inline_instructions() -> str:
     relations = "\n".join(f"{code}: {label}." for code, (_, label) in _RELATIONS.items())
     return f"""
 For each new ID in history_candidates, first identify affected historical parents from
-its own list only. Include their objections. Use history_clauses for clause IDs. Match actor,
+its own list only. Read objections as context. An objection ID or another new ID
+cannot be a selection target. For an explicitly cited archived alias, select the owning
+active parent, never its .h ID. For a same-batch revision use actions alone and
+mark "none" for history when no old parent is affected. Use history_clauses for clause IDs. Match actor,
 scope, object, action and condition. Mere topic overlap or applying a rule is not a match.
+Compare history_topics with incoming topics, episode summary and the original quote.
+Reject similar wording for unrelated deliverables, such as contracts versus software docs.
 Check narrower overrides of a general rule. Include a selection object alongside actions.
 For EVERY such new ID give "matched" or "none". For each match also add
 "incomingID:parentID":"relation:clauseID" for the main affected clause. Omit unrelated pairs.
@@ -78,7 +83,15 @@ def _clauses(row: dict) -> dict[str, str]:
 
 
 def _evidence(row: dict) -> dict:
-    fields = ("id", "subject", "author_name", "author_role", "chat_time")
+    fields = (
+        "id",
+        "subject",
+        "author_name",
+        "author_role",
+        "chat_time",
+        "topics",
+        "episode_summary",
+    )
     item = {key: row[key] for key in fields if row.get(key)}
     if row.get("quote") and row["quote"] != row["content"]:
         item["quote"] = row["quote"]
@@ -106,6 +119,9 @@ def _questions(state: dict) -> dict:
         for root in row["candidates"]:
             questions[f"{key}:{root}"] = choice(
                 f"How might {key} affect {root} or its objections? Pick the main clause. "
+                "Check history_topics against the incoming topics, episode_summary and original quote. "
+                "Shared terms alone do not establish relevance across different deliverables. "
+                "For cited_versions match the owning parent for that incoming ID only. "
                 "Compare subject with history_subjects to distinguish different objects. "
                 "Compare history_authors with author_name. Incompatible values from different "
                 "members conflict unless the quote changes the requirement or settles it.",
@@ -162,6 +178,9 @@ def inline_inputs(old: list[dict], matches: dict) -> dict:
     roots = {key for ids in candidates.values() for key in ids}
     return {
         "history_candidates": candidates,
+        "history_topics": {
+            r["id"]: r["topics"] for r in old if r["id"] in roots and r.get("topics")
+        },
         "history_clauses": {row["id"]: _clauses(row) for row in old if row["id"] in roots},
     }
 
@@ -180,6 +199,142 @@ def inline_matches(inputs: dict, selection: dict) -> dict:
     return _parse(state, questions, to_answers(answers, questions))
 
 
+def _action_targets(inputs: dict, actions: object) -> tuple[set[str], dict[str, set[str]]]:
+    """Identify explicit edges independently of selection. No fuzzy ID repair."""
+    drafts = {r["id"] for r in inputs["new_decisions"]}
+    parents = {r["id"]: r for r in inputs["existing_decisions"] if r["status"] == 0}
+    owners = {
+        version["id"]: root for root, row in parents.items() for version in row.get("history", [])
+    }
+    rows = [a for a in actions if isinstance(a, dict)] if isinstance(actions, list) else []
+    active = {a["id"] for a in rows if a.get("action") == "active" and isinstance(a.get("id"), str)}
+    local, explicit = set(), {}
+    for action in rows:
+        key, target = action.get("id"), action.get("target_id")
+        if not isinstance(key, str) or not isinstance(target, str):
+            continue
+        if action.get("action") == "archived" and target in active:
+            if key in drafts and target in drafts:
+                local.update((key, target))
+            parent = owners.get(key, key)
+            if parent in parents:
+                explicit.setdefault(target, set()).add(parent)
+    return local, explicit
+
+
+def _report_bad_pairs(inputs: dict, answers: dict) -> None:
+    """One event per kind, with the first zero-based position, never the model's ID."""
+    new = {r["id"] for r in inputs["new_decisions"]}
+    objections = {r["id"] for r in inputs["existing_decisions"] if r["status"] == 2}
+    positions: dict[str, list[int]] = {}
+    for index, key in enumerate(answers):
+        if not isinstance(key, str) or ":" not in key:
+            continue
+        source, _, target = key.partition(":")
+        if target in inputs["history_candidates"].get(source, ()):
+            continue
+        if target in new:
+            category = "same_batch_target"
+        elif target in objections:
+            category = "objection_target"
+        else:
+            category = "unknown_target"
+        positions.setdefault(category, []).append(index)
+    for category, indexes in positions.items():
+        log_model_issue(
+            "dec.status",
+            category,
+            action="filter",
+            field="selection",
+            index=indexes[0],
+            count=len(indexes),
+        )
+
+
+def _recover_pairs(inputs: dict, key: str, roots: list[str], answers: dict) -> list[dict]:
+    """Validate independent pairs without discarding the relation or the clause."""
+    recovered = []
+    for root in roots:
+        pair = f"{key}:{root}"
+        if pair not in answers:
+            continue
+        query = {
+            "history_candidates": {key: [root]},
+            "history_clauses": {root: inputs["history_clauses"][root]},
+        }
+        try:
+            matched = inline_matches(query, {key: "matched", pair: answers[pair]})
+        except ModelError:
+            continue
+        recovered.extend(matched[key])
+    return recovered if len(recovered) <= MAX_TARGETS else []
+
+
+def status_matches(inputs: dict, selection: object, actions: object) -> tuple[dict, set[str]]:
+    """Recover independent choices. Discarding a pair never grants a historical edge."""
+    if isinstance(selection, dict):
+        try:
+            return inline_matches(inputs, selection), set()
+        except ModelError:
+            pass
+    candidates = inputs["history_candidates"]
+    raw = selection if isinstance(selection, dict) else {}
+    if "answers" in raw:
+        if not isinstance(raw["answers"], dict) or len(raw) != 1:
+            # Mixed envelopes can contain contradictory answers. Treating
+            # them as absent would let an action override a negative choice.
+            return {}, set(candidates)
+        raw = raw["answers"]
+    _report_bad_pairs(inputs, raw)
+    local, explicit = _action_targets(inputs, actions)
+    matches, invalid = {}, set()
+    for key, roots in candidates.items():
+        choice = raw.get(key)
+        if isinstance(choice, dict):
+            choice = choice.get("choice")
+        if choice in ("incomplete", "overflow"):
+            invalid.add(key)
+            continue
+        allowed = {key, *(f"{key}:{root}" for root in roots)}
+        answers = {k: raw[k] for k in allowed if k in raw}
+        query = {**inputs, "history_candidates": {key: roots}}
+        try:
+            matched = inline_matches(query, answers)
+        except SelectionPendingError:
+            invalid.add(key)
+            continue
+        except ModelError:
+            pass
+        else:
+            # A spurious pair alongside "none" is not proof that no parent
+            # was affected. Do not let filtering promote a standalone create.
+            if matched or not any(
+                isinstance(k, str) and k.startswith(f"{key}:") and k not in allowed for k in raw
+            ):
+                matches.update(matched)
+                continue
+        if choice == "matched" and (recovered := _recover_pairs(inputs, key, roots, answers)):
+            matches[key] = recovered
+            continue
+        # A direct edge can fill a missing pair only. Never replace an
+        # explicit denial, a bad clause or a partial relation with it.
+        direct = explicit.get(key, set())
+        if (
+            len(direct) == 1
+            and direct.issubset(roots)
+            and (key not in raw or choice == "matched")
+            and not answers.keys() - {key}
+        ):
+            matches[key] = [{"id": next(iter(direct)), "direct": True}]
+        elif key not in local:
+            invalid.add(key)
+    if invalid:
+        log_model_issue(
+            "dec.status", "invalid_choice", action="filter", field="selection", count=len(invalid)
+        )
+    return matches, invalid
+
+
 def select_decisions(
     hub: ModelHub, old: list[dict], new: list[dict], candidates: dict[str, list[str]] | None = None
 ) -> tuple[list[dict], dict[str, list[dict]]]:
@@ -187,13 +342,26 @@ def select_decisions(
     if not new:
         return [], {}
     history = {r["id"]: _clauses(r) for r in old if r["status"] == 0}
+    # A reference may name a condition that the current rule no longer
+    # contains. Include it only for its citing draft and eligible parent.
+    citations: dict[str, dict[str, list[dict]]] = {}
+    for parent in old:
+        for alias in parent.get("history", ()):
+            for key in alias.get("referenced_by", ()):
+                citations.setdefault(key, {}).setdefault(parent["id"], []).append(
+                    {**alias, "referenced_by": [key]}
+                )
     incoming = []
     for row in new:
         roots = list(history) if candidates is None else candidates.get(row["id"])
         if roots is None or set(roots) - history.keys():
             raise ModelError("dec.select incomplete candidate map")
         if roots:
-            incoming.append({**_evidence(row), "content": row["content"], "candidates": roots})
+            draft = {**_evidence(row), "content": row["content"], "candidates": roots}
+            cited = {k: v for k, v in citations.get(row["id"], {}).items() if k in roots}
+            if cited:
+                draft["cited_versions"] = cited
+            incoming.append(draft)
     if not incoming:
         return [], {}
 
@@ -201,6 +369,9 @@ def select_decisions(
         roots = {k for row in drafts for k in row["candidates"]}
         return {
             "history": {k: v for k, v in history.items() if k in roots},
+            "history_topics": {
+                r["id"]: r["topics"] for r in old if r["id"] in roots and r.get("topics")
+            },
             "history_subjects": {
                 r["id"]: r["subject"] for r in old if r["id"] in roots and r.get("subject")
             },

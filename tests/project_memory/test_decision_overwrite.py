@@ -109,19 +109,17 @@ def test_stale_overwrites_follow_changed_parent_and_keep_all_history(setup):  # 
 def test_queued_overwrite_survives_new_parent_without_rejudging(setup):  # noqa: F811
     from memos.project_memory.add_index import index_changeset
     from memos.project_memory.add_merge import prepare_merge
-    from memos.project_memory.entry_groups import apply_groups
 
     store, _, _, _, space, _ = setup
     commit(store, prepare(store, stage(store, space, "seed", 1, "pool"), active))
     plan = stage(store, space, "waiting", 3, "new")
     batch = prepare(store, plan, overwrite)["decision_batch"]
     (source,) = batch["snapshot"]
-    batch["busy_entries"] = {"decision:" + source}
-    failures = []
-    with store.transaction() as cur:
-        assert not apply_groups(cur, space, batch, {}, {}, failures)
+    # In-flight jobs from older workers may still carry this descriptor.
+    (key,) = batch["rows"]
+    edge = {"source": source, "key": key, "action": batch["updates"][key]}
     commit(store, prepare(store, stage(store, space, "winner", 2, "other"), overwrite))
-    plan["queued_overwrites"] = [failures[0]["overwrite"]]
+    plan["queued_overwrites"] = [edge]
     hub = Mock()
     changes = prepare_merge(hub, plan, store=store)
     hub.write.assert_not_called()
@@ -136,3 +134,55 @@ def test_queued_overwrite_survives_new_parent_without_rejudging(setup):  # noqa:
             ("other", 1),
             ("new", 0),
         ]
+
+
+@pytest.mark.parametrize("redirect", [True, False])
+def test_replacement_does_not_require_or_migrate_objections(redirect):
+    hub = Mock()
+    old = [event("root", 1), dict(event("objection", 2, 2), parent_decision_id="root")]
+    actions = overwrite(old, "new")
+    if redirect:
+        actions.append(change("objection", "conflict", "new"))
+    hub.write.return_value = {"actions": actions}
+    result = judge_batch(hub, old, [event("new", 3)])
+    hub.write.assert_called_once()
+    assert set(result) == {"root", "new"}
+    assert result["root"]["target_id"] == "new" and result["new"]["status"] == 0
+
+
+def test_displaced_objection_is_not_carried_to_the_next_window():
+    from memos.project_memory.entry_checkpoint import checkpoints
+
+    old = [event("root", 1), dict(event("objection", 2, 2), parent_decision_id="root")]
+    batch = [event(f"d{i}", 3) for i in range(13)]
+    hub = Mock()
+    hub.write.side_effect = [
+        {"actions": [*overwrite(old, "d0"), *(change(f"d{i}", "active") for i in range(1, 12))]},
+        {"actions": [change("d12", "active")]},
+    ]
+    with checkpoints({}, lambda _: None):
+        judge_batch(hub, old, batch)
+    later = hub.write.call_args.args[2]["existing_decisions"]
+    assert {row["id"] for row in later} == {f"d{i}" for i in range(12)}
+
+
+@pytest.mark.parametrize("write", ["create", "overwrite"])
+def test_partial_change_does_not_silently_drop_unchanged_terms(write):
+    hub = Mock()
+    old = dict(event("d0", 1), content="Limit is 3, interval is 10 seconds.")
+    new = dict(event("d1", 2), content="Change only the interval to 20 seconds.")
+    hub.write.return_value = {
+        "selection": {"d1": "matched", "d1:d0": "partial:d0.c2"},
+        "actions": [change("d0", "archived", "d1"), dict(change("d1", "active"), write_type=write)],
+        "partial_replacements": [],
+    }
+    result = judge_batch(
+        hub,
+        [old],
+        [new],
+        isolate_actions=True,
+        retained={},
+        history_matches={"d1": [{"id": "d0", "pending": True}]},
+    )
+    assert "d0" not in result and "reject" in result["d1"]
+    assert hub.write.call_count == 2

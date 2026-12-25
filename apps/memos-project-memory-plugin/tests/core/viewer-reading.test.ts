@@ -49,6 +49,28 @@ test('Viewer reads saved titles while background title discovery is unfinished',
     assert.equal(index.sessions[0].title, 'Refreshed title');
 });
 
+test('overview ranks the ten most recently updated visible sessions and keeps full counts', async t => {
+    const { service, session, project } = await fixture(t);
+    const updateCreated = service.store.db.prepare('UPDATE sessions SET createdAt=? WHERE id=?');
+    const sessions = [session, ...Array.from({ length: 11 }, (_, i) => service.store.registerSession({
+        agentType: session.agentType, cwd: session.cwd, nativeSessionId: 'recent-' + i,
+    }))];
+    sessions.forEach((item, i) => updateCreated.run(new Date(Date.UTC(2026, 0, i + 1)).toISOString(), item.id));
+    const latest = '2026-02-01T00:00:00.000Z';
+    service.store.db.prepare('INSERT INTO traces(sessionId,sourceId,raw,message,createdAt) VALUES(?,?,?,?,?)')
+        .run(session.id, 'new-turn', '{}', '{"role":"user","content":"question"}', latest);
+    t.mock.method(service, 'visibleSession', (id: string) => id !== sessions.at(-1)!.id);
+
+    const overview = await service.viewerOverview();
+    assert.equal(overview.counts.sessions, 11);
+    assert.deepEqual(overview.recent, [session.id, ...sessions.slice(2, 11).reverse().map(item => item.id)]);
+    const first = overview.sessions.find(item => item.id === overview.recent[0])!;
+    assert.equal(first.updatedAt, latest);
+    assert.equal(first.turnCount, 1);
+    assert.equal(first.projectId, project.id);
+    assert.partialDeepStrictEqual(overview.projects, [{ id: first.projectId, name: 'Viewer' }]);
+});
+
 test('compact turn pages are opt-in and use the same session visibility check', async t => {
     const { service, session, base } = await fixture(t);
     const message = { role: 'user', content: 'question', chat_time: new Date().toISOString() };

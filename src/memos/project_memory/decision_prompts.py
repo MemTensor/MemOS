@@ -227,10 +227,24 @@ For "Move launch to Friday. Which demos should we show", d1 repeats the question
 d2 says "Move launch to Friday and finalize the demo list" and d3 states only the new day. Return
 {"actions":[{"id":"d1","action":"reject","target_id":null,"reason":"Open question."},
 {"id":"d2","action":"reject","target_id":null,"reason":"No commitment to finalize a list."},
-{"id":"d3","action":"active","target_id":null,"reason":"Launch moved to Friday."}]{empty_partials}}
+{"id":"d3","action":"active","target_id":null,"write_type":"create","reason":"Launch moved to Friday."}]{empty_partials}}
 
-Read each subject together with its content. Identical wording for different objects
-does not justify joining, replacing or disputing them. Resolve aliases from evidence.
+Read each subject together with its content. Check candidate topics, titles and
+summaries against the affected object, scope and deliverable of each draft. For
+an unfiled draft use episode_summary, source_message and its quote together.
+Do not change a contract-writing decision based on a request about software docs.
+For a shared rule, identify which topics actually CHANGE. Put only their IDs in
+target_topic_ids on the new active action. A topic mentioned as unchanged, excluded
+or for comparison must never appear in target_topic_ids or updated_content.
+The writer preserves its original rule separately. Do not combine both versions.
+If d0 covers A and B and the member says "Change A to Markdown. B keeps Word.",
+set target_topic_ids to ["A"] and write only the complete amended rule for A.
+When a new decision has no topics and changes multiple topics of one shared rule,
+include topic_change_quote on the new active action. Copy one verbatim instruction
+from source_message or quote applying the SAME change to all selected topics.
+If no such instruction exists, narrow the scope. Never concatenate sentences.
+Identical wording for different objects does not justify joining, replacing or
+disputing them. Resolve aliases from evidence.
 Keep the subject separate when writing updated_content.
 Compare the actor, condition, object and action of each rule. Use quote and its clause
 in source_message for intent. Use verified earlier member quotes in supporting_sources
@@ -249,9 +263,25 @@ Keep the established rule active and link objections to it. A final resolution r
 the displaced rule and retires the objections it settles. Archive the objection
 that proposed the winning value too. Never keep it as a conflict with itself.
 
-For each NEW decision that is active or superseded, include write_type:
+When required_target is present, modify that Decision only, or reject if the
+amendment no longer applies. Use its current terms as the basis of your update.
+On a new amendment, include target_mode "fixed" only when the source explicitly
+identifies a specific version. For an explicit latest reference or an unspecified
+version, use "latest". Never infer a fixed version from candidate rank.
+For an explicit correction to an archived history alias such as d0.h1, emit an
+archived edge from that exact alias to the new statement and set target_mode
+"fixed" on the new active action. The writer keeps this correction in history.
+For an objection only to a named historical version, set action "conflict" and
+target_id to its history alias. In selection, choose the owning active decision.
+Only an incoming ID listed in a history alias's referenced_by may use that alias.
+If a named archived revision is missing or ambiguous, reject the operation.
+Never redirect it to the current decision.
+For each NEW decision that is active or superseded, include write_type.
+An independent new rule MUST use "write_type":"create", even with no prior candidates.
+Omitting write_type means "modify" and requires an existing predecessor.
 - create: independent requirement, including weakly related information. A general
   daily backup rule is separate from a database choice. Both remain active.
+  Never use create if any old rule is archived in favor of this ID.
 - overwrite: the usual case for an explicit change. A complete replacement such
   as switching from MySQL to PostgreSQL retires conditions specific to MySQL.
   Use the incoming text as-is. Omit updated_content, inherit_from and scope_from.
@@ -261,6 +291,16 @@ For each NEW decision that is active or superseded, include write_type:
 - modify: rare. The user explicitly adjusts a constraint or inseparable detail
   of an existing decision. For example adding a MySQL-specific version limit is
   a modification. Preserve the other applicable constraints and their evidence.
+A member can revise another member's decision. Check the original quote first.
+"Change the retry limit from 3 to 5" replaces the whole limit even if an
+earlier objection proposed 5. A new default for the same scope replaces the old
+one. When d0 was the limit of 3 and d1 explicitly changes it to 5, return:
+{"actions":[{"id":"d0","action":"archived","target_id":"d1","reason":"Changed from 3 to 5."},
+{"id":"d1","action":"active","target_id":null,"write_type":"overwrite",
+"reason":"New retry limit."}]{empty_partials}}
+A different value alone does not establish a change. Use conflict for an
+unresolved disagreement and modify to carry forward unaffected constraints.
+
 Only explicit user change intent permits modify or overwrite. Never infer intent
 from similarity. Keep join and conflict separate and omit write_type on them and
 on existing IDs. A change of implementation does not revoke independent rules.
@@ -303,17 +343,24 @@ For example, if d0 already requires B and d1 confirms B again, return
 Match actor, object, scope, conditions, exceptions, force, value and units. Speakers
 and wording may differ. Never join a question, quotation, mere report, change,
 objection or resolution. If unsure, do not join. Among equivalent new statements,
-keep the earliest as active and join the others directly to it. Never join to a
-superseded version. Switching back to an earlier value is a change.
+keep the earliest as active and join the others directly to it. Switching back
+to an earlier value is a change. For a confirmation of a specific prior version,
+use its history ID and target_mode "fixed". This appends evidence to that version
+only and never revives an obsolete rule. If a member confirms only one clause,
+copy its exact complete wording from the target into confirmed_content. Include
+all applicable conditions. Omit confirmed_content when confirming the whole rule.
 
 Return only JSON. Use input IDs. Check that no id has two actions.
 - Use a null target_id for active and reject. Every other row points directly to a different
   final active ID. No cycles or intermediate targets. A new objection can target an
   existing active rule. A changed existing row must target a NEW active decision.
-- When retiring an existing active rule, include every existing conflict whose
-  parent_decision_id points to it. Link each to its new active replacement, using archived
-  for a settled objection or conflict if still unresolved. Only displaced conflicts may
-  remain unresolved with a new parent. Never redirect unrelated history.
+- When retiring a rule, omit its unresolved objections. Each stays attached to
+  its original parent_decision_id. Never move an existing conflict to a successor.
+  Only archive objections explicitly settled by a final decision (select resolve).
+- Exception for a member explicitly revising their OWN objection without settling
+  the rule: archive that objection targeting the NEW conflict. Point the new
+  conflict to the SAME active parent. Keep the parent unchanged. In selection,
+  match the active parent only. Never use this for another member's disagreement.
 - Check each continuing condition against the earlier policy and its evidence.
   Keep exclusive lists explicitly exclusive unless revoked. Check each exclusion.
   Include no fields beyond those shown.
@@ -327,7 +374,7 @@ RESOLUTION_RETRY = (
     "action and selection. Use its clause from history_clauses, never the objection ID. "
     "Only a new confirmation can join. When a final decision settles an objection, "
     "use archived for the existing objection and target the final active ID, even "
-    "when the objection proposed the winning value. Use conflict only if still open."
+    "when the objection proposed the winning value. Omit unresolved historical objections."
 )
 
 SPLIT_RETRY = (
@@ -363,8 +410,14 @@ on 5 and retired 8". Return:
   {"id":"d2","action":"active","target_id":null,"write_type":"overwrite","reason":"Final agreement."},
   {"id":"d0","action":"archived","target_id":"d2","reason":"Replaced by the ruling."},
   {"id":"d1","action":"archived","target_id":"d2","reason":"Objection settled."}]{empty_partials}}
-A personal endorsement ("I still support 5") leaves d1 open. Apply this example only
-to the scope explicitly settled. Preserve any other conditions and unresolved objections.
+A personal endorsement ("I still support 5") only joins d0 and leaves d1 open.
+"Change 5 to 7" replaces d0, but does not settle d1. Omit d1 in that case.
+Only archive an objection if the member explicitly settles that dispute.
+Changing a rule from 3 to 7, even officially or with immediate effect, does
+not settle a separate objection proposing 5. Select replace, omit that
+objection and keep it on the old rule. Use resolve only for a ruling on the dispute.
+Apply the ruling only to the scope explicitly settled. Preserve all other conditions
+and unresolved objections.
 Write reasons and updated content in the corresponding decision's language.
 """
 
@@ -446,8 +499,8 @@ Copy old_quote from the old quote or one of its supporting_sources quotes.
 Copy each change quote from the corresponding new quote. Use exact substrings
 in the source language. Use a unique R1, R2, ... per retained item. List all
 replacements in replaced_by and use one of them as the archive target.
-For an objection to that old decision only, target the replacement or retained
-ref that actually settles it or that it still disputes.
+Only explicitly settled objections may target the replacement or retained
+ref that settles them. Omit unresolved historical objections.
 Suppose two new decisions arrive together. The first says "All reports are due on Monday".
 The second cites the first and says "Finance reports are now due on Friday".
 In the same response, verify that all remainders together cover exactly the unchanged
@@ -456,7 +509,7 @@ and unit against old_quote. Use change_quotes only for excluded cases. Honor pre
 For each split old_id report true in retained_verified only after this check. If uncertain
 return needs_evidence instead. Both decisions above cover Finance. Return the following JSON.
 {"actions":[{"id":"d0","action":"archived","target_id":"d1","reason":"Finance changed."},
-{"id":"d1","action":"active","target_id":null,"reason":"Finance now reports on Friday."}],
+{"id":"d1","action":"active","target_id":null,"write_type":"modify","reason":"Finance now reports on Friday."}],
 "retained_verified":{"d0":true},"partial_replacements":[{"old_id":"d0","replaced_by":["d1"],"retained":[
 {"ref":"R1","content":"All non-finance reports are due on Monday.",
 "old_quote":"All reports are due on Monday","change_quotes":[

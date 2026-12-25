@@ -31,7 +31,7 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
-from memos.context.context import ContextThreadPoolExecutor
+from memos.context.context import ContextThreadPoolExecutor, model_log_context
 from memos.exceptions import MemOSError
 from memos.log import get_logger
 from memos.project_dbs import sql
@@ -82,6 +82,7 @@ class _NoEmbedding:
 def vision_image_parser(llm: Any) -> ImageParse:
     """Describe an image with `ImageParser.parse_fine` and the given vision LLM."""
 
+    @model_log_context(scope="attachment.image")
     def parse(url: str, context: str) -> str:
         from memos.mem_reader.read_multi_modal.image_parser import (
             ImageParser,
@@ -129,6 +130,7 @@ def vision_image_parser(llm: Any) -> ImageParse:
 def markdown_file_parser() -> FileParse:
     """Download a file and convert it to Markdown with `FileContentParser` (markitdown)."""
 
+    @model_log_context(scope="attachment.file")
     def parse(url: str, filename: str | None) -> str:
         from memos.mem_reader.read_multi_modal.file_content_parser import FileContentParser
         from memos.mem_reader.read_multi_modal.utils import get_parser

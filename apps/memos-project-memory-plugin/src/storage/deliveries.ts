@@ -93,7 +93,7 @@ function receiptLayout(row: Row, receipts: Message[]): Row[] {
 /** One immutable batch body, with independent receipts for each destination. */
 export class Deliveries {
     private store: Store;
-    private budget(sessionId: string, spaceId: string, userId = this.store.config?.value.userId ?? '') {
+    private budget(sessionId: string, spaceId: string, userId = this.store.config?.value.uploadUserId ?? '') {
         return uploadBudget(this.store.uploadMaxTokens, userId, this.store.session(sessionId)!, spaceId);
     }
     private projectCalls<T extends Row>(rows: T[], budget: UploadBudget) {
@@ -349,7 +349,7 @@ ORDER BY COALESCE(CASE WHEN m.traceId IS NOT NULL THEN json_extract(t.message,'$
         if (held && missing.length) throw new Error('此 Space 已有上传结果待核对的轨迹；已停止自动重试并保留原快照');
         return missing;
     }
-    request(sessionId: string, spaceId: string, messages: Message[], userId = this.store.config?.value.userId ?? '') {
+    request(sessionId: string, spaceId: string, messages: Message[], userId = this.store.config?.value.uploadUserId ?? '') {
         return messageRequest(userId, this.store.session(sessionId)!, spaceId, messages);
     }
     private time(row: Row): string {
@@ -705,26 +705,28 @@ ORDER BY COALESCE(CASE WHEN m.traceId IS NOT NULL THEN json_extract(t.message,'$
         }
         this.store.db.prepare('DELETE FROM batch_traces WHERE traceId IN (SELECT value FROM json_each(?))').run(keys);
     }
+    // A rename must not hide an uncertain upload for the same connection and binding.
     private reviewQuery() {
         return `FROM batch_deliveries d JOIN batches b ON b.id=d.batchId AND b.connectionId=d.connectionId
             JOIN bindings target ON target.objectId=b.objectId AND target.connectionId=d.connectionId AND target.spaceId=d.spaceId
             JOIN sessions s ON s.id=b.sessionId AND s.objectId=b.objectId
-            WHERE d.status='blocked' AND d.acceptanceUnknown=1 AND d.connectionId=? AND (d.userId IS NULL OR d.userId=?)`;
+            WHERE d.status='blocked' AND d.acceptanceUnknown=1 AND d.connectionId=?`;
     }
     reviews(page = 1) {
         if (!Number.isSafeInteger(page) || page < 1) throw new Error('无效页码');
-        const args = [this.store.connectionId(),this.store.config?.value.userId ?? ''];
+        const connectionId = this.store.connectionId();
         const size = 20;
-        const total = Number(this.store.row('SELECT COUNT(*) n '+this.reviewQuery(),...args)!.n);
+        const total = Number(this.store.row('SELECT COUNT(*) n '+this.reviewQuery(),connectionId)!.n);
         page = Math.min(page,Math.max(1,Math.ceil(total/size)));
-        const rows = this.store.rows(`SELECT d.batchId,d.connectionId,d.spaceId,d.kind,d.error,d.enqueuedAt,s.agentType,b.sessionId,b.messages
-            ${this.reviewQuery()} ORDER BY d.enqueuedAt,d.rowid LIMIT ? OFFSET ?`,...args,size,(page-1)*size);
-        const items = rows.map(({messages,...row}) => {
+        const rows = this.store.rows(`SELECT d.batchId,d.connectionId,d.spaceId,d.kind,d.error,d.enqueuedAt,d.userId,s.agentType,b.sessionId,b.messages
+            ${this.reviewQuery()} ORDER BY d.enqueuedAt,d.rowid LIMIT ? OFFSET ?`,connectionId,size,(page-1)*size);
+        const items = rows.map(({messages,userId: savedUserId,...row}) => {
+            const userId = typeof savedUserId === 'string' ? savedUserId : undefined;
             const body = JSON.parse(String(messages)) as Message[];
             const sessionId = String(row.sessionId), spaceId = String(row.spaceId);
-            const references = this.request(sessionId,spaceId,body).messages.map(({id,chat_time,role}) => ({id,chat_time,role}));
+            const references = this.request(sessionId,spaceId,body,userId).messages.map(({id,chat_time,role}) => ({id,chat_time,role}));
             return {...row,batchId:String(row.batchId),sessionId,spaceId,messageCount:body.length,references,
-                tokens:this.budget(sessionId,spaceId).tokens(body)};
+                tokens:this.budget(sessionId,spaceId,userId).tokens(body)};
         });
         return {items,page,size,total};
     }
@@ -737,7 +739,7 @@ ORDER BY COALESCE(CASE WHEN m.traceId IS NOT NULL THEN json_extract(t.message,'$
         let queued = 0;
         try {
             const current = this.store.row(`SELECT d.*,b.objectId,b.sessionId,target.boundAt,target.captureStartsAt
-                ${this.reviewQuery()} AND d.batchId=? AND d.spaceId=?`,connectionId,config?.userId ?? '',batchId,spaceId);
+                ${this.reviewQuery()} AND d.batchId=? AND d.spaceId=?`,connectionId,batchId,spaceId);
             if (!current) throw new Error('该批次已处理或绑定已变更，请刷新');
             if (decision === 'received') {
                 this.update(current,{status:'completed',processingStatus:'manually-confirmed',error:null});
@@ -859,7 +861,7 @@ WHERE d.batchId=? AND d.connectionId=? AND d.spaceId=? AND d.status='pending'`, 
         const keep = !current.attempts && this.rejectedResults(batch, current);
         const retained = keep && this.frozenRows(batch, automatic && !replay.length ? this.rowsForBatch(batch) : rows).filter(keep);
         const discarded = retained && retained.length < batch.messages.length;
-        const budget = this.budget(batch.sessionId, String(current.spaceId), current.userId ?? config?.userId);
+        const budget = this.budget(batch.sessionId, String(current.spaceId), current.userId ?? undefined);
         if (discarded || budget.tokens(batch.messages) > budget.limit) {
             if (Number(current.attempts) > 0) {
                 this.update(current, {status:'blocked',error:'当前配置容量小于已尝试请求；保留原快照，请恢复容量后核对'});

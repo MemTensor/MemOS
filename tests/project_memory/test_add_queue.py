@@ -105,7 +105,7 @@ def test_a_failed_save_rolls_the_stage_back_and_counts(pg_db, space):  # noqa: F
 
     stage, outcome, attempt, token, leased, error, drafts, *_ = job_row(pg_db, episode)
     assert (stage, outcome, attempt, token, leased) == (2, "pending", 1, None, False)
-    assert error == {"type": "RuntimeError", "message": "save broke"}
+    assert error == {"type": "RuntimeError", "message": "RuntimeError"}
     assert drafts == []
     assert summary_of(pg_db, episode) is None  # the save before the error rolled back
 
@@ -337,7 +337,7 @@ def test_the_loop_survives_claim_and_failure_errors():
             time.sleep(0.01)
     finally:
         worker.stop()
-    assert db.failed == [{"type": "RuntimeError", "message": "model down"}]
+    assert db.failed == [{"type": "RuntimeError", "message": "RuntimeError"}]
     worker.start()  # a stopped worker starts again
     try:
         claims = db.claims

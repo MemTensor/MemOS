@@ -57,6 +57,7 @@ def entry_snapshot(kind: str, item: dict) -> Entry | None:
                 "history": [
                     {
                         **_statement(h, "reason"),
+                        "conflicts": [_statement(c, "id") for c in h.get("conflicts") or []],
                         "change_sources": source_records(h, "change_source")
                         or source_records(h, "change_sources"),
                     }

@@ -266,10 +266,11 @@ def test_experience_confidence_follows_confirm_and_update():
     assert first.version == 2 and first.apply_steps == "1. 读之前入队"
     assert set(first.author_ids) == {"user_b", "user_d", "user_e"}
     assert first.time == "2026-11-03T10:00:00+08:00"
-    assert len(first.sources) == 3 and len(first.history) == 1
-    (archived,) = [c for c in store.cards.values() if c.node_status == "archived"]
-    assert archived.merged_into == first.id and archived.apply_steps == "1. 串行执行"
-    assert first.history[0]["archived_memory_id"] == archived.id
+    assert len(first.sources) == 3 and len(first.history) == 2
+    snapshots = [store.cards[v["archived_memory_id"]] for v in first.history]
+    assert [s.confidence for s in snapshots] == [0.5, 0.55]
+    assert all(s.node_status == "archived" and s.merged_into == first.id for s in snapshots)
+    assert all(s.apply_steps == "1. 串行执行" for s in snapshots)
 
 
 def test_empty_topic_routes_all_new_decisions_through_one_status_call():

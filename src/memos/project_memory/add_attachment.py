@@ -29,6 +29,7 @@ from .add_store import PostgresAddStore, json_value, load_episode, read_space
 from .config import enabled_entry_types, experience_topic_mode
 from .entry_recall import recall_entries
 from .entry_routing import entry_candidates, routed_assignments
+from .experience_scope import retry_candidates
 
 
 def _retain_bound_assignments(cur: Any, plan: dict) -> list[dict]:
@@ -182,11 +183,11 @@ def _attach_recall(
                 if draft.get("committed") or did in processed:
                     continue
                 processed.add(did)
-                if retry_ids := draft.get("retry_entry_ids"):
+                if draft.get("retry_entry_ids"):
                     # A changed rank must not orphan a failed cross-Topic update.
                     cur.execute(
                         sql.retry_experiences(schema),
-                        (space, retry_ids),
+                        (space, retry_candidates(draft)),
                     )
                     rows = cur.fetchall()
                 else:
@@ -215,6 +216,22 @@ def _attach_recall(
             assignment["recall"] = recalled
     others = sorted(homes - set(fresh))
     plan["recall_topics"] = _snapshots(cur, space, others) if others else {}
+    # Shared cards can also belong to a Topic outside the recalled set. Only load
+    # their headers for model context. This must never grant another write owner.
+    plan.pop("topic_context", None)
+    if assigned:
+        from .topic_context import topic_headers
+
+        snapshots = {**fresh, **plan["recall_topics"]}
+        missing = {
+            tid
+            for topic in snapshots.values()
+            for item in topic.get("experiences", ())
+            for tid in item.get("topic_ids") or ()
+            if tid not in snapshots
+        }
+        if missing:
+            plan["topic_context"] = topic_headers(cur, space, missing)
 
 
 def _attach_topics(cur: Any, plan: dict, episodes: dict) -> tuple[dict, list[str]]:

@@ -545,6 +545,16 @@ def test_search_conflict_id_reads_its_own_detail(client, service):
     assert client.get("/product/get_memory/decision-1", params=created).status_code == 404
     assert service.store.get(Scope("tenant", ("B",)), conflict["id"]) is None
 
+    # After replacement, the same ID leads to the current decision and its disputed history.
+    with sql(service.store) as cur:
+        cur.execute("""
+            UPDATE project_entries SET parent_decision_id='old' WHERE id='decision_objection';
+        """)
+    historical = get(client, conflict["id"]).json()["data"]
+    assert historical == get(client, "decision-1").json()["data"]
+    assert historical["id"] == "decision-1" and "conflicts" not in historical
+    assert historical["history"][0]["conflicts"] == current["conflicts"]
+
 
 def test_unfiled_conflict_cannot_expose_a_pending_parent(service):
     with sql(service.store) as cur:

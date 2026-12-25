@@ -4,7 +4,7 @@ See the [Space Skill](../SKILL.md) for current commands. Name and domain are opt
 
 ## Interaction
 
-The Agent handles necessary questions; the CLI validates and executes. Ask only for required targets or real ambiguity. Missing optional name/domain must not trigger a question.
+The Agent handles necessary questions; the CLI validates and executes. Apart from the optional unbind prompt after a new binding, ask only for required targets or real ambiguity. Missing optional name/domain must not trigger a question.
 
 Retain intent, original Agent/project scope, confirmed business arguments, and displayed target mappings in the conversation. Do not create extra persistent files or databases to track the interaction.
 
@@ -58,13 +58,20 @@ Use the full user-provided ID or clearly referenced trusted creation receipt. Ot
 memos space bind --space-id '<full Space ID>'
 ```
 
-- `BOUND`: show actual name, ID, Agent, project, and added association.
-- `ALREADY_BOUND`: no change needed; do not repeat or reset upload boundaries.
+- `BOUND`: show actual name, ID, Agent, project, and added association, then follow [After a new binding](#after-a-new-binding).
+- `ALREADY_BOUND`: no change needed; skip the unbind prompt. Do not repeat or reset upload boundaries.
 - `INVALID_INPUT`: correct only the target parameter.
 - `CONTEXT_MISSING`: stop without restoring historical identity.
 - `UNAVAILABLE` or lost response: report uncertainty; query project bindings before deciding next steps. Do not automatically retry bind.
 
 A later bound state proves current association, not that a particular lost-response call created it.
+
+### After a new binding
+
+1. Run `memos space list --scope project` and verify the project against the bind receipt. If the query fails, the project changes, or the new ID is missing, report the discrepancy without retrying the bind or offering to unbind.
+2. Number all distinct Space IDs, show each name and full ID, and mark the receipt's `data.spaceId` as newly bound. If it is the only Space, stop here.
+3. With two or more Spaces, ask once in the user’s language. For example, “Which older Spaces would you like to unbind? Reply with one or more numbers or IDs, or say ‘skip’ to keep all bindings.”
+4. Wait for explicit selections. In this prompt, “all” covers only the displayed older Spaces. Never include the new ID. On skip, make no changes. For selected targets, follow [Cross-turn selection](#cross-turn-selection) and unbind one ID at a time.
 
 ## Unbind
 

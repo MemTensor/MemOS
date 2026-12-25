@@ -126,7 +126,7 @@ def prepare(store, plan, answer, *, screen=None):
 
 
 def active(old, new):
-    return [change(new, "active")]
+    return [dict(change(new, "active"), write_type="create")]
 
 
 @pytest.mark.parametrize("select", [False, True])
@@ -180,15 +180,14 @@ def test_staged_conflict_resolution_and_retrieval(setup, monkeypatch, select):
     assert [r["id"] for r in current["history"]] == [r["id"] for r in rows[:2]]
 
 
-def test_concurrent_snapshot_must_retry(setup):
+def test_concurrent_create_can_commit_from_same_snapshot(setup):
     store, _, _, _, space, _ = setup
     a, b = [
         prepare(store, stage(store, space, e, e_num, "pool"), active)
         for e_num, e in enumerate(("a", "b"), 1)
     ]
     commit(store, a)
-    with pytest.raises(StaleSnapshot):
-        commit(store, b)
+    assert not commit(store, b).get("entries_failed")
 
 
 def test_compact_retrieval_survives_http_schema():
@@ -258,8 +257,12 @@ def test_other_space_and_replay_are_excluded(setup):
 
 def test_invalid_judgment_cannot_publish_default_active(setup):
     store, _, _, _, space, _ = setup
-    with pytest.raises(ModelError):
-        prepare(store, stage(store, space, "bad", 2, "pool"), lambda *_: [])
+    hub = Mock()
+    hub.write.return_value = {"actions": []}
+    changes = prepare_merge(hub, stage(store, space, "bad", 2, "pool"), store=store)
+    assert hub.write.call_count == 2
+    assert changes["draft_entries"]["bad"]["entries"] == []
+    commit(store, changes)
     with store.transaction(readonly=True) as cur:
         cur.execute("SELECT count(*) AS n FROM project_entries")
         assert cur.fetchone()["n"] == 0
@@ -279,7 +282,12 @@ def test_attached_and_staged_workers_preserve_ids(setup):
         if scope != "dec.status":
             return base(scope, prompt, inputs)
         seen.append(inputs)
-        return {"actions": [change(row["id"], "active") for row in inputs["new_decisions"]]}
+        return {
+            "actions": [
+                dict(change(row["id"], "active"), write_type="create")
+                for row in inputs["new_decisions"]
+            ]
+        }
 
     hub.write.side_effect = write
     runtime = queue._runtime(store, project_db, hub, formation_count=2)
@@ -313,47 +321,57 @@ def test_attached_and_staged_workers_preserve_ids(setup):
     assert not any(c.args[0] == "dec.update" for c in hub.write.call_args_list)
 
 
-def test_superseding_a_disputed_rule_requires_explicit_resolution():
-    hub = Mock()
-    old = [event("a", 1), {**event("b", 2, 2), "parent_decision_id": "a"}]
-    new = [event("c", 3)]
-    updates = [change("a", "archived", "c"), change("c", "active")]
-    hub.write.return_value = {"actions": updates}
-    with pytest.raises(ModelError):
-        judge_batch(hub, old, new)
-    updates.append(change("b", "conflict", "c"))
-    assert judge_batch(hub, old, new)["b"]["status"] == 2
+@pytest.mark.parametrize("explicit", [True, False])
+def test_displaced_conflict_stays_with_historical_version(setup, explicit):
+    from memos.project_memory.add_layout import entry_item
+    from memos.project_memory.decision_recall import status_guard
+    from memos.project_memory.entry_groups import refresh_candidates
+    from memos.project_memory.views import entry_view
 
-
-def test_conflict_survives_replace_then_resolves_without_losing_sources(setup):
-    store, _, _, _, space, _ = setup
+    store, _, retrieval, tenant, space, project = setup
 
     def conflict(old, new):
         return [change(new, "conflict", old[0]["id"])]
 
     def replace(old, new):
-        return [
-            change(new, "active"),
-            change(old[0]["id"], "archived", new),
-            change(old[1]["id"], "conflict", new),
-        ]
+        actions = [change(new, "active"), change(old[0]["id"], "archived", new)]
+        if explicit and len(old) == 2:
+            actions.append(change(old[1]["id"], "conflict", new))
+        return actions
 
-    def resolve(old, new):
-        assert [x["content"] for x in old] == ["pool 32", "pool 24"]
-        assert old[0]["parent_decision_id"] == old[1]["id"]
-        return [change(new, "active"), *(change(x["id"], "archived", new) for x in old)]
+    for day, answer in enumerate([active, conflict, replace, replace], 1):
+        plan = stage(store, space, str(day), day, f"pool size {day}")
+        changes = prepare(store, plan, answer)
+        refresh_candidates(store, changes)
+        assert not commit(store, changes).get("entries_failed")
+        if day == 3:
+            with store.transaction(readonly=True) as cur:
+                assert status_guard(cur, space, [])["eligible"] == 1
 
-    for day, (answer, n) in enumerate(
-        [(active, 16), (conflict, 32), (replace, 24), (resolve, 32)], 1
-    ):
-        commit(store, prepare(store, stage(store, space, str(day), day, f"pool {n}"), answer))
     with store.transaction(readonly=True) as cur:
         cur.execute("SELECT * FROM project_entries WHERE space_id=%s ORDER BY chat_time", (space,))
-        rows = cur.fetchall()
-    assert [r["status"] for r in rows] == [1, 1, 1, 0]
-    assert {r["parent_decision_id"] for r in rows[:-1]} == {rows[-1]["id"]}
-    assert rows[0]["extra"]["status_updated_by"] == rows[2]["id"]
-    assert [r["extra"]["sources"][0]["quote"] for r in rows] == [r["content"] for r in rows]
+        first, objection, second, current = cur.fetchall()
+    assert objection["parent_decision_id"] == first["id"]
+    assert objection["status"] == 2
+    assert first["parent_decision_id"] == second["parent_decision_id"] == current["id"]
+    root = project.get_entry(objection["id"])
+    assert root.id == current["id"] and root.conflicts == []
+    assert root.history[0].conflicts[0].id == objection["id"]
+    detail = entry_view("decision", entry_item(root), True)
+    assert detail["history"][0]["conflicts"][0]["content"] == "pool size 2"
+    assert "conflicts" not in detail
+    assert detail["history"][0]["sources"][0]["quote"] == "pool size 1"
+    assert detail["history"][0]["conflicts"][0]["sources"][0]["quote"] == "pool size 2"
+    reader = ProjectRetrieval(retrieval)
+    try:
+        result = asyncio.run(
+            reader.search(Scope(tenant, (space,)), "pool", None, ["project"], 10, threshold=0)
+        )
+    finally:
+        reader.close()
+    (hit,) = result["project_mem"]["decisions"]
+    assert hit["id"] == current["id"]
+    assert hit["history"][0]["conflicts"][0]["id"] == objection["id"]
 
 
 def test_decision_extraction_includes_scope_and_authority_checks():
@@ -686,7 +704,10 @@ def test_formation_files_retained_descendants_and_preserves_detail(setup, monkey
         (new,) = inputs["new_decisions"]
         key = new["id"]
         if new["content"] not in splits:
-            return {"actions": [change(key, "active")], "partial_replacements": []}
+            return {
+                "actions": [dict(change(key, "active"), write_type="create")],
+                "partial_replacements": [],
+            }
         parent, remaining = splits[new["content"]]
         prior = next(r["id"] for r in inputs["existing_decisions"] if r["content"] == parent)
         return {
@@ -768,7 +789,7 @@ def test_status_refreshes_both_new_and_previous_topic_ranks(setup):
     assert ranks() == {original: 0, revised: 4}
 
 
-def test_grouped_commit_rejects_concurrent_add_and_preserves_unrelated_rows(setup):
+def test_grouped_commit_accepts_concurrent_add_and_preserves_unrelated_rows(setup):
     from memos.project_memory.entry_groups import refresh_candidates
 
     store, _, _, _, space, _ = setup
@@ -778,9 +799,13 @@ def test_grouped_commit_rejects_concurrent_add_and_preserves_unrelated_rows(setu
     ]
     refresh_candidates(store, b)
     commit(store, a)
-    failed = commit(store, b)["entries_failed"]
-    assert failed[0]["entry_ids"] == list(b["decision_batch"]["rows"])
-    assert failed[0]["roots"] == list(a["decision_batch"]["rows"])
+    assert not commit(store, b).get("entries_failed")
+    with store.transaction() as cur:
+        cur.execute("SELECT id FROM project_entries WHERE space_id=%s", (space,))
+        assert {r["id"] for r in cur.fetchall()} == {
+            *a["decision_batch"]["rows"],
+            *b["decision_batch"]["rows"],
+        }
 
 
 def test_twenty_hot_claims_use_accept_order_and_release(setup):
@@ -889,12 +914,6 @@ def test_twenty_concurrent_replacements_commit_with_one_active_parent(setup, rec
 
 @pytest.mark.parametrize("recover", [True, False])
 def test_s4_reclaim_after_bad_json_keeps_validated_window(setup, recover, monkeypatch):
-    from memos.project_memory.config import S4Settings
-    from memos.project_memory.entry_quota import RetryQuota
-
-    monkeypatch.setattr(
-        "memos.project_memory.add_queue.steps.entries.quota", RetryQuota(S4Settings(retry_ratio=0))
-    )
     from datetime import timedelta
 
     from memos.project_dbs.item import AddStage
@@ -920,9 +939,9 @@ def test_s4_reclaim_after_bad_json_keeps_validated_window(setup, recover, monkey
         calls.append(len(rows))
         if len(calls) > 1 and (not recover or len(calls) == 2):
             raise ModelError("private-model-payload")
-        return {"actions": [change(row["id"], "active") for row in rows]}
+        return {"actions": [dict(change(row["id"], "active"), write_type="create") for row in rows]}
 
-    for i in range(2 if recover else 5):
+    for i in range(2 if recover else 4):
         hub = Mock()
         hub.write.side_effect = write
         runtime = queue._runtime(store, project, hub)

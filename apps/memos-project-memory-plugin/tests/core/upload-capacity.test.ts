@@ -286,16 +286,26 @@ const wireBudget = (limit: number) => uploadBudget(limit, 'user', { id: 'session
 
   for (const decision of ['received','retry'] as const) test('review an uncertain upload once with decision ' + decision, async t => {
       const f=fixture(t);
+      f.service.configure({uploadUserId:'Alice'});
       const text='preserved '.repeat(400);
       f.capture([{role:'assistant',content:text}]);
-      f.service.cloud.call=async()=>{throw Object.assign(new Error('limit'),{businessCode:40305});};
+      let uploadedAs;
+      f.service.cloud.call=async(_endpoint,body:any)=>{
+          uploadedAs=body.user_id;
+          throw Object.assign(new Error('limit'),{businessCode:40305});
+      };
       await f.service.sync();
       f.reopen();
+      assert.equal(uploadedAs,'Alice');
+      const originalTokens=f.service.deliveries.reviews().items[0]!.tokens;
+      const newName='Bob-0123456789012345';
+      f.service.configure({uploadUserId:newName});
       const {deliveries,store}=f.service;
       const [review]=deliveries.reviews().items;
       assert.ok(review);
       assert.equal(review.messageCount,1);
       assert.equal(review.sessionId,f.session.id);
+      assert.equal(review.tokens,originalTokens);
       assert.ok(review.tokens>180);
       assert.ok(!JSON.stringify(review).includes('preserved'));
       assert.throws(()=>deliveries.resolveReview({...review,spaceId:'other',decision}));
@@ -319,6 +329,8 @@ const wireBudget = (limit: number) => uploadBudget(limit, 'user', { id: 'session
       assert.equal(f.uploads.length,result.queued);
       if(decision==='retry'){
           assert.ok(f.uploads.length>1);
+          assert.deepEqual(f.service.store.rows('SELECT DISTINCT userId FROM batch_deliveries WHERE taskId IS NOT NULL').map(row=>row.userId),[newName]);
+          assert.ok(f.uploads.every(messages=>uploadBudget(180,newName,f.session,'space').tokens(messages)<=180));
           assert.equal(f.uploads.flat().map(m=>m.content).join(''),text);
       } else assert.deepEqual(f.uploads,[]);
       assert.equal(f.service.deliveries.reviews().items.length,0);

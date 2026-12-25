@@ -417,7 +417,8 @@ def _restated_decision(context):
     }
 
 
-def test_agent_reply_citing_the_member_cannot_become_their_decision():
+def test_agent_reply_citing_the_member_cannot_become_their_decision(caplog):
+    caplog.set_level("INFO")
     member = row("ask", "user", "dry-run 报告出来了，export 在月报里用不上。")
     reply = row(
         "reply", "assistant", "看了报告：月报用不上 export，那份拷贝不再恢复，也不往 ledger 搬。"
@@ -426,6 +427,8 @@ def test_agent_reply_citing_the_member_cannot_become_their_decision():
     result = extract_episode(writer, {"id": "episode"}, [member, reply], entry_types=["decision"])
     assert result["drafts"] == []
     assert result["draft_notes"][0]["reason"] == "decision_not_from_member"
+    events = [r.message for r in caplog.records if "scope=episode.extract.decision" in r.message]
+    assert len(events) == 1 and "action=skip" in events[0] and "count=1" in events[0]
     assert len(writer.inputs("episode.extract.decision")) == 1
 
 
@@ -1209,7 +1212,10 @@ def test_an_empty_summary_is_repaired_only_when_the_window_drafted():
         ("episode.extract.decision", "drafts", "schema"),
     ],
 )
-def test_extraction_retries_only_the_lane_that_returned_an_invalid_schema(scope, field, feedback):
+def test_extraction_retries_only_the_lane_that_returned_an_invalid_schema(
+    scope, field, feedback, caplog
+):
+    caplog.set_level("INFO")
     statement = "The team agreed to cap the connection pool at 16."
     valid = {
         "episode_summary": statement,
@@ -1234,6 +1240,8 @@ def test_extraction_retries_only_the_lane_that_returned_an_invalid_schema(scope,
     first, repaired = writer.inputs(scope)
     assert "validation_errors" not in first
     assert feedback in repaired["validation_errors"]
+    assert f"scope={scope}" in caplog.text and f"field={field}" in caplog.text
+    assert "action=retry" in caplog.text and statement not in caplog.text
     other = "episode.extract.decision" if scope == "episode.summary" else "episode.summary"
     assert len(writer.inputs(other)) == 1
 

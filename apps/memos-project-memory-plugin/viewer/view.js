@@ -1,4 +1,4 @@
-import { t, setText, attr, joinText, dateText, errorText } from './i18n.js';
+import { t, setText, attr, joinText, dateText } from './i18n.js';
 export { t, setText, attr, joinText, dateText, errorText, initTranslations } from './i18n.js';
 
 export function el(tag, text = '', className = '') {
@@ -584,36 +584,4 @@ export function taskTurnInline(group, number, startedAt, expanded = true) {
   show(expanded);
   toggle.addEventListener('click', () => show(steps.hidden));
   return article;
-}
-
-export const cloudOperations = {
-  'create/space': t("新建 Space"), 'get/space': t("读取 Space"), 'get/memory': t("读取记忆概览"),
-  'search/memory': t("记忆检索"), 'add/message': t("轨迹上传"), 'get/status': t("查询处理状态"),
-};
-export function cloudDiagnosticDetail(record) {
-  const root = el('div', '', 'cloud-error-detail'), context = record.context ?? {};
-  const summary = el('div', '', 'cloud-error-summary');
-  const kind = { http: t("HTTP 错误"), business: t("业务错误"), timeout: t("请求超时"), network: t("连接失败"), response: t("响应异常"), processing: t("云端处理失败") };
-  summary.append(el('span', record.httpStatus == null ? kind[record.kind] ?? t("调用失败") : 'HTTP ' + record.httpStatus, 'badge error'),
-    el('strong', errorText(record.message)), el('small', t("{0} · {1} 次", (cloudOperations[record.endpoint] ?? record.endpoint), (record.occurrences ?? 1))));
-  root.append(summary);
-  const section = title => { const node = el('section', '', 'cloud-error-section'); node.append(el('h3', title)); root.append(node); return node; };
-  const association = section(t("关联会话与轮次")), ids = el('dl', '', 'cloud-error-ids');
-  for (const [name, value] of [
-    ['Agent', context.agentType], [t("项目"), context.projectName ?? context.projectId],
-    [t("会话 ID"), context.sessionId ?? t("无关联会话")], [t("轮次 ID"), context.conversationId ?? t("无关联轮次")],
-    ...(context.batchId ? [[t("批次 ID"), context.batchId]] : []), ...(context.spaceId ? [['Space ID', context.spaceId]] : []),
-    ...(context.taskId ? [[t("云端任务 ID"), context.taskId]] : []),
-  ]) ids.append(el('dt', name), el('dd', value ?? '—', String(name).includes('ID') ? 'mono' : ''));
-  association.append(ids);
-  const request = section(t("云服务调用"));
-  request.append(el('div', (record.method ?? 'POST') + ' ' + (record.url ?? record.endpoint), 'cloud-error-endpoint mono'));
-  const dates = el('dl', '', 'cloud-error-ids');
-  for (const [name, value] of [[t("首次发生"), record.createdAt], [t("最近发生"), record.lastSeenAt]])
-    dates.append(el('dt', name), el('dd', value ? dateText(value) : '—'));
-  request.append(dates);
-  const response = section(t("云服务错误返回"));
-  response.append(el('p', record.httpStatus == null ? t("未收到 HTTP 响应") : t("HTTP 状态：{0}{1}", record.httpStatus, (record.businessCode == null ? '' : t(" · 业务返回码：{0}", record.businessCode))), 'hint'));
-  response.append(el('pre', record.responseBody == null ? t("无响应体。{0}", record.message) : record.responseBody === '' ? t("响应体为空。") : record.responseBody, 'cloud-error-response'));
-  return root;
 }

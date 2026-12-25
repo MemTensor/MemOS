@@ -20,7 +20,7 @@ import { Configuration } from '../../src/config/config.ts';
       service.store.db.prepare('UPDATE agent_capture_periods SET startedAt=?').run('2026-01-01T00:00:00.000Z');
       service.store.db.prepare('UPDATE capture_windows SET startedAt=? WHERE scopeId=?').run('2026-01-01T00:00:00.000Z', project.scopeId);
       service.store.db.prepare('UPDATE bindings SET boundAt=? WHERE objectId=?').run('2026-01-01T00:00:00.000Z', project.scopeId);
-      const uploads: { space_ids: string[]; messages: { content: string }[] }[] = [];
+      const uploads: { user_id: string; space_ids: string[]; messages: { content: string }[] }[] = [];
       service.cloud.call = async (path: string, input: any) => {
           if (path === 'get/memory') return { topic_detail_list: [] } as any;
           if (path === 'get/status') return { status: 'completed', memory_views: { project: { memory_ids: [] } } } as any;
@@ -75,6 +75,7 @@ import { Configuration } from '../../src/config/config.ts';
   test('failed history target retries without resending successful Space or silently expanding to a new Space', async t => {
       t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
       const { service, project, uploads, record } = setup(t);
+      service.configure({ uploadUserId: 'Alice' });
       const item = await record('history', '2026-02-01T00:00:00.000Z');
       await service.sync();
       service.store.bind(project.scopeId, 'B', service.config.value.baseUrl);
@@ -95,6 +96,7 @@ import { Configuration } from '../../src/config/config.ts';
       // A duplicate enqueue preserves the existing attempt and its retry deadline.
       for (const space of ['A', 'B']) [...service.deliveries.sessionHistoryBatches(project.scopeId, space, 'session', [item])];
       assert.deepEqual(service.store.rows("SELECT * FROM batch_deliveries WHERE spaceId='B'"), [queued]);
+      service.configure({ uploadUserId: 'Bob' });
       service.cloud.call = call;
       service.store.bind(project.scopeId, 'C', service.config.value.baseUrl);
       t.mock.timers.tick(Number(queued.nextRunAt) - Date.now() - 1);
@@ -102,6 +104,7 @@ import { Configuration } from '../../src/config/config.ts';
       t.mock.timers.tick(1);
       await service.sync();
       assert.deepEqual(uploads.map(upload => upload.space_ids), [['A'], ['B']]);
+      assert.deepEqual(uploads.map(upload => upload.user_id), ['Alice', 'Alice']);
       assert.equal(service.store.row("SELECT COUNT(*) n FROM batch_deliveries WHERE spaceId='B' AND status='accepted'")?.n, 1);
       assert.equal(service.store.row("SELECT COUNT(*) n FROM batch_deliveries WHERE spaceId='C'")?.n, 0);
   });

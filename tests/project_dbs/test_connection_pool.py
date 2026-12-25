@@ -159,3 +159,165 @@ def test_shared_pool_rejects_duplicate_returns_and_bounds_wait(monkeypatch):
         conn.close.assert_not_called()
     finally:
         pool.closeall()
+
+
+@pytest.fixture
+def single_slot(monkeypatch):
+    from memos.project_dbs.pool import ProjectConnectionPool
+
+    driver = pytest.importorskip("psycopg2")
+    conn = Mock(closed=False)
+    conn.info.transaction_status = 0
+    monkeypatch.setattr(driver, "connect", Mock(return_value=conn))
+    pool = ProjectConnectionPool(1, 1, wait_timeout=0.02)
+    try:
+        yield pool, pool.getconn()
+    finally:
+        pool.closeall()
+
+
+def test_capacity_wait_wakes_on_checkin_after_multiple_normal_timeouts(single_slot):
+    from memos.project_dbs.pool import checkout, wait_for_capacity
+
+    pool, held = single_slot
+    waiting = Event()
+
+    def acquire():
+        with wait_for_capacity(2):
+            waiting.set()
+            return checkout(pool)
+
+    with ThreadPoolExecutor(1) as workers:
+        future = workers.submit(acquire)
+        assert waiting.wait(1)
+        # The context must not change callers in another thread.
+        for _ in range(3):
+            with pytest.raises(TimeoutError):
+                checkout(pool)
+        assert not future.done()
+        pool.putconn(held)
+        assert future.result(timeout=1) is held
+        pool.putconn(held)
+
+
+def test_capacity_timeout_bounds_nested_wait_and_resets_on_exit(single_slot):
+    from memos.project_dbs.exceptions import PoolCapacityError
+    from memos.project_dbs.pool import checkout, wait_for_capacity
+
+    pool, held = single_slot
+    started = monotonic()
+    with wait_for_capacity(0.08), wait_for_capacity(2), pytest.raises(PoolCapacityError):
+        checkout(pool)
+    assert 0.06 < monotonic() - started < 0.8
+    with pytest.raises(TimeoutError) as caught:
+        checkout(pool)
+    assert not isinstance(caught.value, PoolCapacityError)
+    pool.putconn(held)
+    assert checkout(pool) is held
+
+
+def test_outer_db_deadline_wins_over_capacity_budget(single_slot):
+    from memos.project_dbs.exceptions import PoolCapacityError
+    from memos.project_dbs.pool import checkout, db_deadline, wait_for_capacity
+
+    pool, _ = single_slot
+    with (
+        db_deadline(monotonic() + 0.04),
+        wait_for_capacity(1),
+        pytest.raises(TimeoutError) as caught,
+    ):
+        checkout(pool)
+    assert not isinstance(caught.value, PoolCapacityError)
+
+
+def test_closing_a_busy_pool_releases_waiters(single_slot):
+    from memos.project_dbs.exceptions import ProjectDBError
+    from memos.project_dbs.pool import checkout, wait_for_capacity
+
+    pool, _ = single_slot
+    started = Event()
+
+    def acquire():
+        with wait_for_capacity(2):
+            started.set()
+            return checkout(pool)
+
+    with ThreadPoolExecutor(1) as workers:
+        future = workers.submit(acquire)
+        assert started.wait(1)
+        pool.closeall()
+        with pytest.raises(ProjectDBError, match="closed"):
+            future.result(timeout=0.5)
+
+
+def test_physical_connect_failure_does_not_use_capacity_retries(monkeypatch):
+    from memos.project_dbs.exceptions import ProjectDBError
+    from memos.project_dbs.pool import ProjectConnectionPool, checkout, wait_for_capacity
+
+    driver = pytest.importorskip("psycopg2")
+    monkeypatch.setattr(driver, "connect", Mock(side_effect=OSError("unavailable")))
+    pool = ProjectConnectionPool(0, 1)
+    try:
+        with wait_for_capacity(1), pytest.raises(ProjectDBError, match="connection failed"):
+            checkout(pool)
+        driver.connect.assert_called_once()
+    finally:
+        pool.closeall()
+
+
+def test_legacy_pool_only_retries_checkout_exhaustion():
+    from memos.project_dbs.pool import checkout, wait_for_capacity
+
+    driver = pytest.importorskip("psycopg2.pool")
+    pool = Mock()
+    held = object()
+    busy = driver.PoolError("connection pool exhausted")
+    pool.getconn.side_effect = [busy, busy, held, driver.PoolError("connection pool is closed")]
+    with wait_for_capacity(1):
+        assert checkout(pool) is held
+        with pytest.raises(driver.PoolError, match="closed"):
+            checkout(pool)
+    assert pool.getconn.call_count == 4
+
+
+def test_legacy_pool_has_a_bounded_backoff():
+    from memos.project_dbs.exceptions import PoolCapacityError
+    from memos.project_dbs.pool import checkout, wait_for_capacity
+
+    driver = pytest.importorskip("psycopg2.pool")
+    pool = Mock()
+    pool.getconn.side_effect = driver.PoolError("connection pool exhausted")
+    start = monotonic()
+    with wait_for_capacity(0.05), pytest.raises(PoolCapacityError):
+        checkout(pool)
+    assert 0.04 < monotonic() - start < 0.5
+    assert 1 <= pool.getconn.call_count <= 5
+
+
+def test_only_canonical_capacity_errors_are_retryable():
+    from memos.project_dbs.exceptions import PoolCapacityError
+    from memos.project_dbs.pool import is_pool_busy
+
+    driver = pytest.importorskip("psycopg2.pool")
+    assert is_pool_busy(PoolCapacityError("busy"))
+    assert is_pool_busy(driver.PoolError("connection pool exhausted"))
+    assert not is_pool_busy(driver.PoolError("connection pool is closed"))
+    assert not is_pool_busy(TimeoutError("connection pool exhausted"))
+    assert not is_pool_busy(OSError("connection pool exhausted"))
+
+
+def test_connect_timeout_is_not_extended_when_no_slot_is_borrowed(monkeypatch):
+    from memos.project_dbs.exceptions import PoolCapacityError
+    from memos.project_dbs.pool import ProjectConnectionPool, checkout, wait_for_capacity
+
+    driver = pytest.importorskip("psycopg2")
+    release = Event()
+    monkeypatch.setattr(driver, "connect", lambda: release.wait(1) and Mock())
+    pool = ProjectConnectionPool(0, 1, wait_timeout=0.04)
+    try:
+        with wait_for_capacity(2), pytest.raises(TimeoutError) as caught:
+            checkout(pool)
+        assert not isinstance(caught.value, PoolCapacityError)
+    finally:
+        release.set()
+        pool.closeall()

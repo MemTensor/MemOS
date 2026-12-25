@@ -562,6 +562,40 @@ def test_the_outcome_of_a_job_is_derived_from_its_columns(pg_db, space):
     assert job is None
 
 
+@pytest.mark.parametrize("count_attempt", [True, False])
+def test_s4_normal_release_breaks_lease_loss_streak_without_losing_progress(
+    pg_db, space, count_attempt
+):
+    stage = AddStage.ORGANIZE_ENTRIES
+    eid = add_job(pg_db, space, stage)
+    with pg_db._tx() as cur:
+        cur.execute(
+            """UPDATE project_memory.add_jobs SET organize_result='{
+                "s2_expirations":1, "s4_checkpoint":{"a":"saved"},
+                "s4_hot":{"keys":["experience:x"]}, "retry":{"round":8}
+            }' WHERE episode_id=%s""",
+            (eid,),
+        )
+    progress = job_row(pg_db, eid)[7]
+    expired = timedelta(seconds=-1)
+    claim(pg_db, stage, expired)
+    claim(pg_db, stage, expired)
+    replacement = claim(pg_db, stage)
+    assert replacement.organize_result.s4_expirations == 2
+    pg_db.retry_job(
+        replacement,
+        timedelta(),
+        {"reason": "MODEL_CALL_FAILED"} if count_attempt else None,
+        count_attempt=count_attempt,
+    )
+    fresh = claim(pg_db, stage, expired)
+    assert fresh.organize_result.model_dump() == progress
+    recovered = claim(pg_db, stage)
+    assert recovered.episode_id == eid
+    assert recovered.attempt == int(count_attempt)
+    assert job_row(pg_db, eid)[7] == {**progress, "s4_expirations": 1}
+
+
 def test_s4_lease_renewal_is_fenced_and_expiration_is_bounded(pg_db, space):
     stage = AddStage.ORGANIZE_ENTRIES
     eid = add_job(pg_db, space, stage)
@@ -588,6 +622,8 @@ def test_s4_lease_renewal_is_fenced_and_expiration_is_bounded(pg_db, space):
         and row[5]["reason"] == "PREPARE_FAILED"
         and row[5]["code"] == 50001
     )
+    last = pg_db.get_task_jobs("t")[0].stage_events[-1]
+    assert last.event == "finished" and last.detail["reason"] == "LEASE_EXPIRED"
     second = add_job(pg_db, space, stage, previous=eid)
     assert claim(pg_db, stage).episode_id == second
 
@@ -601,7 +637,7 @@ def test_s4_final_failure_releases_successor(pg_db, space):
     assert claim(pg_db, stage).episode_id == second
 
 
-def test_s4_retry_budget_survives_conflict_then_provider_failure(pg_db, space):
+def test_s4_conflicts_cannot_consume_the_provider_retry_budget(pg_db, space):
     stage = AddStage.ORGANIZE_ENTRIES
     eid = add_job(pg_db, space, stage)
     with pg_db._tx() as cur:
@@ -610,13 +646,17 @@ def test_s4_retry_budget_survives_conflict_then_provider_failure(pg_db, space):
                       WHERE episode_id=%s""",
             (eid,),
         )
-    job = claim(pg_db, stage)
-    pg_db.retry_job(job, timedelta(), {"reason": "MODEL_CALL_FAILED"}, entry_run={})
-    assert job_row(pg_db, eid)[0] == 6
+    for expected in [stage, stage, AddStage.FAILED]:
+        job = claim(pg_db, stage)
+        pg_db.retry_job(job, timedelta(), {"reason": "MODEL_CALL_FAILED"}, entry_run={})
+        assert job_row(pg_db, eid)[0] == expected
 
 
-def test_s4_cannot_commit_after_waiting_past_the_lease(pg_db, space):
-    stage = AddStage.ORGANIZE_ENTRIES
+@pytest.mark.parametrize(
+    "stage",
+    [AddStage.SEGMENT, AddStage.EXTRACT, AddStage.ORGANIZE_TOPICS, AddStage.ORGANIZE_ENTRIES],
+)
+def test_cannot_commit_after_waiting_past_the_lease(pg_db, space, stage):
     add_job(pg_db, space, stage)
     job = claim(pg_db, stage)
     with pg_db._tx() as cur:
@@ -679,6 +719,19 @@ def test_s2_rechecks_expiry_after_a_row_lock_wait(pg_db, space, operation):
     _assert_fenced_after_wait(pg_db, eid, job, action)
 
 
+@pytest.mark.parametrize("stage", [AddStage.SEGMENT, AddStage.ORGANIZE_TOPICS])
+@pytest.mark.parametrize("operation", ["advance", "retry", "fail"])
+def test_other_stages_recheck_after_waiting_on_an_unchanged_row(pg_db, space, stage, operation):
+    eid = add_job(pg_db, space, stage)
+    job = claim(pg_db, stage, timedelta(seconds=0.6))
+    action = {
+        "advance": lambda: pg_db.advance_job(None, job, AddStage.DONE),
+        "retry": lambda: pg_db.retry_job(job, timedelta(), {"type": "ModelError"}),
+        "fail": lambda: pg_db.fail_job(job, {"type": "TimeoutError"}),
+    }[operation]
+    _assert_fenced_after_wait(pg_db, eid, job, action)
+
+
 def _assert_fenced_after_wait(pg_db, eid, job, action):
     with ThreadPoolExecutor(max_workers=1) as executor:
         with pg_db._tx() as cur:
@@ -708,4 +761,5 @@ def _assert_fenced_after_wait(pg_db, eid, job, action):
     assert job_row(pg_db, eid)[2:6] == (0, job.lease_token, True, None)
     next_job = claim(pg_db, job.stage)
     assert next_job.lease_token != job.lease_token
-    assert getattr(next_job.organize_result, f"s{int(job.stage)}_expirations") == 1
+    if job.stage in (AddStage.EXTRACT, AddStage.ORGANIZE_ENTRIES):
+        assert getattr(next_job.organize_result, f"s{int(job.stage)}_expirations") == 1

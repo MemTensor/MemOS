@@ -1066,9 +1066,10 @@ WHERE episode_id = %s"""
 
 RETRY_ENTRIES = """UPDATE add_jobs
 SET stage = %s, attempt = 0, error = NULL, lease_token = NULL,
-    lease_until = NULL, next_retry_time = NULL,
+    lease_until = NULL,
     organize_result = (organize_result - 'retry' - 'entries_failed')
-        || %s::jsonb
+        || %s::jsonb,
+    next_retry_time = clock_timestamp() + %s::interval
 WHERE episode_id = %s AND stage = %s"""
 
 
@@ -1185,12 +1186,19 @@ def retry_experiences(schema: str) -> str:
 # ---------- Space-wide decision recall and status updates ----------
 
 
-DECISION_STATUS_GUARD = """SELECT count(*) FILTER (WHERE status IN (0,2)) AS eligible,
+# The disputed version can itself be archived. Its objections belong in history,
+# not the next round of active candidates, even for unfiltered Space-wide recall.
+_LIVE_DECISION = """(status=0 OR (status=2 AND EXISTS (
+    SELECT 1 FROM project_entries parent
+    WHERE parent.id=project_entries.parent_decision_id AND parent.status=0)))"""
+
+
+DECISION_STATUS_GUARD = f"""SELECT count(*) FILTER (WHERE {_LIVE_DECISION}) AS eligible,
   md5(string_agg(json_build_array(id,status,parent_decision_id,version,topic_ids)::text,
                  ',' ORDER BY id)) AS fingerprint,
   array_agg(id ORDER BY id) FILTER (WHERE id=ANY(%s::text[])) AS replay
 FROM project_entries WHERE space_id=%s AND entry_type='decision'
-  AND (status IN (0,2) OR id=ANY(%s::text[]))"""
+  AND ({_LIVE_DECISION} OR id=ANY(%s::text[]))"""
 
 EXISTING_ENTRY_IDS = "SELECT id FROM project_entries WHERE space_id=%s AND id=ANY(%s::text[])"
 
@@ -1201,21 +1209,15 @@ FROM project_entries WHERE space_id=%s AND entry_type='decision'
 AND (extra->'joined_drafts' ?| %s::text[] OR id=ANY(%s::text[]))"""
 
 
-APPEND_DECISION_CONFIRMATIONS = """UPDATE project_entries SET
-user_ids=%s, topic_ids=%s, extra=extra || %s::jsonb, version=version+1,
-update_time=GREATEST(clock_timestamp(), update_time + interval '1 microsecond')
-WHERE space_id=%s AND id=%s AND entry_type='decision' AND status=0
-AND parent_decision_id IS NULL"""
-
-DECISION_TEXT_ROOTS = """WITH q AS (SELECT websearch_to_tsquery(%s::regconfig,%s) AS query)
+DECISION_TEXT_ROOTS = f"""WITH q AS (SELECT websearch_to_tsquery(%s::regconfig,%s) AS query)
 SELECT COALESCE(parent_decision_id,id) AS root
 FROM project_entries, q WHERE space_id=%s AND entry_type='decision'
-AND status IN (0,2) AND search_tsv @@ q.query
+AND {_LIVE_DECISION} AND search_tsv @@ q.query
 ORDER BY ts_rank(search_tsv,q.query) DESC,chat_time DESC,id LIMIT %s"""
 
-DECISION_VECTOR_ROOTS = """SELECT COALESCE(parent_decision_id,id) AS root
+DECISION_VECTOR_ROOTS = f"""SELECT COALESCE(parent_decision_id,id) AS root
 FROM project_entries WHERE space_id=%s AND entry_type='decision'
-AND status IN (0,2) AND embedding IS NOT NULL
+AND {_LIVE_DECISION} AND embedding IS NOT NULL
 ORDER BY embedding <=> %s::vector, chat_time DESC,id LIMIT %s"""
 
 DECISION_FAMILIES = """SELECT id, parent_decision_id FROM project_entries
@@ -1224,16 +1226,114 @@ AND ((status=0 AND id=ANY(%s::text[])) OR
      (status=2 AND parent_decision_id=ANY(%s::text[]))) ORDER BY id"""
 
 
+# Physical parents are flattened for retrieval. Each successor preserves the
+# immediate edge so a queued edit can stop at the correct historical version.
+DECISION_LINEAGE = """WITH RECURSIVE lineage AS (
+    SELECT id,status,chat_time,parent_decision_id,extra FROM project_entries
+    WHERE space_id=%s AND entry_type='decision' AND id=ANY(%s)
+    UNION
+    SELECT e.id,e.status,e.chat_time,e.parent_decision_id,e.extra FROM lineage l
+    JOIN project_entries e ON (
+        (l.status=1 AND e.id=COALESCE(l.extra->>'successor_id', l.parent_decision_id))
+        OR e.id IN (SELECT value FROM jsonb_each_text(l.extra->'topic_successors')))
+    WHERE e.space_id=%s AND e.entry_type='decision'
+)
+SELECT id, chat_time, extra->'message_seq' AS message_seq,
+    extra->>'conversation_id' AS conversation_id,
+    COALESCE(extra->>'successor_id',parent_decision_id) AS successor,
+    extra->'topic_successors' AS topic_successors, extra->>'correction_id' AS correction_id,
+    COALESCE((extra->>'item_version')::bigint,1) AS version,
+    extra->>'successor_kind' AS kind FROM lineage"""
+
+# Only delayed writes need a view of predecessor edges. Never include retired
+# objections, which have the same physical parent but a different lineage.
+DECISION_LINEAGES = """SELECT id, parent_decision_id, chat_time,
+    extra->'message_seq' AS message_seq, extra->>'conversation_id' AS conversation_id,
+    extra->'supersedes' AS predecessors, extra->>'successor_kind' AS successor_kind
+FROM project_entries WHERE space_id=%s AND entry_type='decision'
+AND ((status=0 AND id=ANY(%s::text[])) OR (status=1 AND parent_decision_id=ANY(%s::text[])
+AND NOT (extra ? 'objection_to'))) ORDER BY id FOR UPDATE"""
+
+SET_DECISION_LINKS = """UPDATE project_entries SET extra=extra || %s::jsonb,version=version+1,
+update_time=GREATEST(clock_timestamp(),update_time + interval '1 microsecond')
+WHERE space_id=%s AND id=%s AND entry_type='decision'"""
+
+ADVANCE_DECISION_HISTORY = """UPDATE project_entries SET extra=extra || %s::jsonb,version=version+1,
+update_time=clock_timestamp() WHERE space_id=%s AND id=%s
+AND entry_type='decision' AND status=1"""
+
+SPLIT_DECISION_HISTORY = """INSERT INTO project_entries
+(id,space_id,topic_ids,entry_type,status,parent_decision_id,content,
+ chat_time,user_ids,extra,embedding)
+SELECT %s,space_id,%s,'decision',1,%s,content,chat_time,user_ids,
+       (extra - 'joined_drafts' - 'topic_successors') || %s::jsonb,embedding
+FROM project_entries WHERE space_id=%s AND id=%s AND status=0 AND entry_type='decision'"""
+
+SPLIT_DECISION_MEMBERSHIP = """UPDATE project_entries SET topic_ids=%s, version=version+1,
+update_time=clock_timestamp(), extra=jsonb_set(extra,'{topic_successors}',
+  COALESCE(extra->'topic_successors','{}'::jsonb) || %s::jsonb)
+WHERE space_id=%s AND id=%s AND entry_type='decision' AND status=0"""
+
+APPEND_DECISION_CONFIRMATIONS = """UPDATE project_entries SET user_ids=%s, topic_ids=%s,
+extra=extra || %s::jsonb, version=version+1,
+update_time=GREATEST(clock_timestamp(), update_time + interval '1 microsecond')
+WHERE space_id=%s AND id=%s AND entry_type='decision' AND status IN (0,1)"""
+
+REFERENCED_DECISION_HISTORY = """SELECT ref.draft,h.*
+FROM jsonb_to_recordset(%s::jsonb) AS ref(
+    draft text, roots text[], source text, ids text[], days text[], label text, previous boolean
+) CROSS JOIN LATERAL (
+    SELECT id,status,parent_decision_id,content,chat_time,user_ids,
+           extra->>'subject' AS subject,extra->'sources'->0->>'quote' AS quote,
+           COALESCE((extra->>'item_version')::bigint,1) AS version, score.strength
+    FROM project_entries AS prior
+    CROSS JOIN LATERAL (
+        SELECT strpos(lower(ref.source),nullif(lower(prior.content),''))>0
+            OR strpos(lower(ref.source),nullif(lower(prior.extra->'sources'->0->>'quote'),''))>0
+            AS quoted
+    ) evidence
+    CROSS JOIN LATERAL (
+        SELECT CASE
+            WHEN cardinality(ref.ids)>0 THEN CASE WHEN prior.id=ANY(ref.ids) THEN 4 END
+            WHEN cardinality(ref.days)>0 THEN CASE
+                WHEN to_char(prior.chat_time AT TIME ZONE 'UTC','YYYY-MM-DD')=ANY(ref.days)
+                  OR to_char(prior.chat_time AT TIME ZONE 'UTC','MM-DD')=ANY(ref.days)
+                THEN CASE WHEN quoted THEN 3 ELSE 2 END END
+            WHEN quoted THEN 2
+            WHEN lower(split_part(translate(prior.content,'：',':'),':',1))=lower(ref.label) THEN 1
+            WHEN ref.previous AND prior.extra->>'successor_id'=prior.parent_decision_id THEN 1
+        END AS strength
+    ) score
+    WHERE space_id=%s AND entry_type='decision'
+        AND parent_decision_id=ANY(ref.roots) AND status=1 AND score.strength IS NOT NULL
+        AND NOT (extra ? 'objection_to')
+        AND (extra ? 'successor_id' OR EXISTS (
+            -- Older writes did not distinguish a retired rule from a settled
+            -- objection. Require reciprocal, unambiguous evidence of succession.
+            SELECT 1 FROM project_entries successor
+            WHERE successor.space_id=prior.space_id AND successor.entry_type='decision'
+              AND successor.id=prior.extra->>'status_updated_by'
+              AND (successor.id=prior.parent_decision_id OR
+                   (successor.status=1 AND successor.parent_decision_id=prior.parent_decision_id))
+              AND successor.extra->'supersedes'=jsonb_build_array(prior.id)
+        ))
+    ORDER BY score.strength DESC, id LIMIT 2
+) AS h ORDER BY ref.draft,h.strength DESC,h.id"""
+
+
 def decision_statements(*, lock: bool) -> str:
-    statement = """SELECT id, status, parent_decision_id, content, chat_time, user_ids, topic_ids,
-           version, extra->>'effective_time' AS effective_time,
+    statement = f"""SELECT id, status, parent_decision_id, content, chat_time, user_ids, topic_ids,
+           COALESCE((extra->>'item_version')::bigint,1) AS version,
+           extra->'message_seq' AS message_seq, extra->>'conversation_id' AS conversation_id,
+           extra->>'successor_id' AS successor_id, extra->>'successor_kind' AS successor_kind,
+           extra->>'effective_time' AS effective_time,
            extra->'retained_history' AS retained_history,
            extra->'sources'->0->>'quote' AS quote,
            extra->'source'->>'quote' AS child_quote,
            extra->'sources'->0->>'author_name' AS author_name,
            extra->'sources'->0->>'author_role' AS author_role
     FROM project_entries WHERE space_id=%s AND entry_type='decision'
-    AND ((%s AND status IN (0,2)) OR id=ANY(%s::text[]))
+    AND ((%s AND {_LIVE_DECISION}) OR id=ANY(%s::text[]))
     ORDER BY chat_time,id"""
     return statement + (" FOR UPDATE" if lock else "")
 
@@ -1478,7 +1578,9 @@ def rank_signals(schema: str) -> str:
     return f"""
     SELECT t.id, t.last_chat_time,
         (SELECT count(*) FROM {schema}.project_entries e
-            WHERE t.id = ANY(e.topic_ids) AND e.status = 2),
+            WHERE t.id = ANY(e.topic_ids) AND e.status = 2 AND EXISTS (
+                SELECT 1 FROM {schema}.project_entries p
+                WHERE p.id=e.parent_decision_id AND p.status=0)),
         (SELECT count(*) FROM {schema}.project_entries e
             WHERE t.id = ANY(e.topic_ids) AND e.entry_type = 'decision' AND e.status = 0),
         (SELECT count(*) FROM {schema}.project_entries e
@@ -1667,10 +1769,20 @@ def _entry_visible(schema: str, alias: str) -> str:
           AND s.clear_time >= {alias}.create_time))"""
 
 
+def _decision_root(schema: str, alias: str, *, detail: bool = False) -> str:
+    """Historical objections resolve to the current owner. Only search groups live ones."""
+    parent = f"{alias}.parent_decision_id"
+    if detail:
+        parent = f"CASE WHEN {alias}.status={int(EntryStatus.ARCHIVED)} THEN {parent} END"
+    return f"""COALESCE(CASE WHEN {alias}.status={int(EntryStatus.CONFLICT)} THEN (
+        SELECT p.parent_decision_id FROM {schema}.project_entries p
+        WHERE p.id={alias}.parent_decision_id AND p.space_id={alias}.space_id
+    ) END, {parent}, {alias}.id)"""
+
+
 def get_entry(schema: str) -> str:
     return f"""SELECT {_public_entry(schema)} FROM {schema}.project_entries e
-    WHERE e.id = (SELECT CASE WHEN c.status = {int(EntryStatus.ARCHIVED)}
-                              THEN c.parent_decision_id ELSE c.id END
+    WHERE e.id = (SELECT {_decision_root(schema, "c", detail=True)}
                   FROM {schema}.project_entries c
                   WHERE c.id = %s
                     AND (c.status = %s OR c.parent_decision_id IS NOT NULL))
@@ -1694,6 +1806,8 @@ def update_decision(schema: str) -> str:
     return f"""WITH updated AS (
         UPDATE {schema}.project_entries SET content = %s,
             embedding = %s::vector, version = version + 1,
+            extra = jsonb_set(extra,'{{item_version}}',
+                to_jsonb(COALESCE((extra->>'item_version')::bigint,1)+1)),
             update_time = clock_timestamp()
         WHERE id = %s AND entry_type = 'decision' AND status = %s
           AND update_time = %s
@@ -1795,7 +1909,7 @@ def search_entries(
     where += " AND " + _entry_visible(schema, "x")
     if filters:
         # A history or conflict hit is filtered on its parent decision.
-        joins = f" JOIN {schema}.project_entries e ON e.id = COALESCE(x.parent_decision_id, x.id)"
+        joins = f" JOIN {schema}.project_entries e ON e.id = {_decision_root(schema, 'x')}"
         where += filters_sql(filters, params, ENTRY_TIME_COLUMNS)
     if topic_ids is not None:
         # An entry may belong to several Topics: any of the requested ones qualifies.
@@ -1807,7 +1921,7 @@ def search_entries(
     # One row per (entry, Topic it belongs to), so an entry filed under two Topics is ranked
     # in both and a Topic's per_topic budget counts it as its own. An entry not filed into
     # any Topic yet (a staged Episode's commit) ranks under one synthetic key per Space.
-    matches = f"""SELECT COALESCE(x.parent_decision_id, x.id) AS id, x.space_id,
+    matches = f"""SELECT {_decision_root(schema, "x")} AS id, x.space_id,
             COALESCE(owned.topic_id, 'unfiled:' || x.space_id) AS topic_id,
             CASE WHEN x.entry_type = 'timeline' THEN x.chat_time END AS report_time,
             {_timeline_position("x")} AS source_position,
@@ -2240,6 +2354,164 @@ def _predecessor_release(stage: AddStage) -> str:
         WHERE {passed} ORDER BY n DESC LIMIT 1)"""
 
 
+def _independent_work() -> str:
+    # Mirror mute_deferred on the persisted plan. A partial publication can leave
+    # queue_only=false even when a worker has already finished every free edit.
+    return """CASE WHEN plan IS NULL THEN j.organize_result#>>'{s4_hot,queue_only}'='false'
+            OR EXISTS (SELECT FROM destinations d WHERE d.episode_id=j.episode_id
+                AND NOT EXISTS (SELECT FROM blocked b WHERE b.op=d.op))
+        WHEN nullif(plan->'attachment','null'::jsonb)<>'{}'::jsonb AND EXISTS (
+            SELECT FROM jsonb_array_elements(plan->'assignments') a
+            WHERE a->>'overview_done' IS DISTINCT FROM 'true') THEN true
+        ELSE EXISTS (
+            WITH waiting AS (
+                SELECT d.key, jsonb_agg(e.id) AS entries FROM blocked b
+                CROSS JOIN LATERAL jsonb_each(
+                    j.organize_result#>'{s4_hot,groups}'->(b.op::int-1)->'drafts') d
+                CROSS JOIN LATERAL jsonb_array_elements_text(d.value->'entries') e(id)
+                GROUP BY d.key
+            ), drafts AS (
+                SELECT jsonb_array_elements(plan#>'{staging_episode,drafts}') AS draft
+                UNION ALL
+                SELECT jsonb_array_elements(ep->'drafts')
+                FROM jsonb_array_elements(plan->'assignments') a
+                CROSS JOIN LATERAL jsonb_array_elements(a->'episodes') ep
+                WHERE nullif(plan->'staging_episode','null'::jsonb) IS NULL
+            )
+            SELECT FROM drafts LEFT JOIN waiting w ON w.key=draft->>'draft_id'
+            WHERE draft->>'committed' IS DISTINCT FROM 'true' AND
+                (w.key IS NULL OR EXISTS (
+                    SELECT FROM jsonb_array_elements_text(draft->'retry_entry_ids') k(id)
+                    WHERE NOT w.entries ? k.id))
+        ) END"""
+
+
+def _edit_queues(schema: str, *, scoped: bool = False) -> str:
+    # Compute queue positions once per poll, including heads that are still backing off.
+    # Normal S4 and detached Formation share both the FIFO and the lease fence.
+    prefix = f"{schema}." if schema else ""
+    return f"""RECURSIVE waiters AS MATERIALIZED (
+        SELECT episode_id,space_id,organize_result->'s4_hot' AS hot,
+            row_number() OVER (PARTITION BY space_id ORDER BY
+                coalesce((organize_result#>>'{{s4_hot,entered}}')::float8,0),accept_time,episode_id) AS pos,
+            CASE WHEN stage=4 THEN lease_until>now()
+                AND lease_token=organize_result#>>'{{s4_hot,holder}}'
+            ELSE (organize_result#>>'{{formation_run,until}}')::float8>extract(epoch from now())
+                AND organize_result#>>'{{formation_run,token}}'=organize_result#>>'{{s4_hot,holder}}'
+            END AS holding
+        FROM {prefix}add_jobs WHERE organize_result ? 's4_hot'
+          {"AND space_id=%s" if scoped else ""}
+          AND (stage=4 OR (stage=5 AND organize_result ? 'formation_plan'
+            AND (coalesce((organize_result#>>'{{formation_run,failures}}')::int,0)<3
+                {"OR episode_id=%s" if scoped else ""})))
+    ), operations AS (
+        SELECT w.space_id,w.episode_id,w.pos,w.holding,w.hot,g.pos AS op,
+            g.item->'failure' AS f
+        FROM waiters w
+        CROSS JOIN LATERAL jsonb_array_elements(w.hot->'groups') WITH ORDINALITY g(item,pos)
+    ), roots AS (
+        SELECT *, (f->>'entry_type')||':'||k.id AS root,
+            f->'experience_actions'->k.id AS edit
+        FROM operations
+        CROSS JOIN LATERAL jsonb_array_elements_text(coalesce(f->'roots',f->'entry_ids')) k(id)
+        WHERE f->>'reason'='version_conflict'
+          AND coalesce(f->>'overwrite','false')='false'
+          AND (coalesce(f->>'write_type','') IN ('','modify')
+               OR (f->>'entry_type'='experience' AND f->>'write_type' IN ('update','refute')))
+    ), seeds(space_id,episode_id,pos,held,op,id,opts) AS MATERIALIZED (
+        -- Key-only leases cannot dispatch individual operations or follow successors.
+        SELECT space_id,episode_id,pos,holding AND coalesce(hot->'held',hot->'keys') ? k.id,
+            0::bigint,k.id,NULL::jsonb
+        FROM waiters CROSS JOIN LATERAL jsonb_array_elements_text(hot->'keys') k(id)
+        WHERE coalesce(jsonb_array_length(hot->'groups'),0)=0
+        UNION ALL
+        -- Decision routes are stored in group order per root. Old receipts may
+        -- predate that cache. Never parse free-form timestamps in a claim query.
+        SELECT space_id,episode_id,pos,holding AND hot->'held' ? root,op,root,
+            CASE WHEN f->>'entry_type'='decision' AND f ? 'roots' THEN coalesce(
+                hot->'routes'->root->(row_number() OVER (
+                    PARTITION BY episode_id,root ORDER BY op)::int-1),
+                jsonb_build_object('mode',f->'target_mode','historical',f->'historical_ref',
+                    'topics',coalesce(nullif(f->'topic_ids','null'::jsonb),'[]'::jsonb)))
+            WHEN edit->>'destination_id' IS NOT NULL AND jsonb_typeof(edit->'split_topics')='array'
+                THEN jsonb_build_object('destination',edit->'destination_id','topics',edit->'split_topics')
+            END
+        FROM roots
+    ), revisions(space_id,episode_id,pos,held,op,id,opts,path) AS (
+        SELECT space_id,episode_id,pos,held,op,id,opts,ARRAY[]::text[]
+        FROM seeds WHERE id LIKE 'decision:%%'
+        UNION ALL
+        SELECT r.space_id,r.episode_id,r.pos,r.held,r.op,'decision:'||n.id,r.opts,r.path||r.id
+        FROM revisions r
+        LEFT JOIN {prefix}project_entries e ON e.id=substr(r.id,10)
+            AND e.space_id=r.space_id AND e.entry_type='decision'
+        LEFT JOIN LATERAL (
+            SELECT e.extra->'topic_successors'->>t.id AS id
+            FROM jsonb_array_elements_text(r.opts->'topics') WITH ORDINALITY t(id,pos)
+            WHERE e.extra->'topic_successors' ? t.id ORDER BY pos LIMIT 1
+        ) branch ON true
+        LEFT JOIN {prefix}project_entries n ON n.space_id=r.space_id
+            AND r.opts IS NOT NULL AND n.entry_type='decision' AND n.id=coalesce(branch.id,
+                CASE WHEN e.status=1 THEN coalesce(e.extra->>'successor_id',e.parent_decision_id) END)
+            AND NOT ('decision:'||n.id=ANY(r.path))
+            AND (r.opts->>'historical' IS DISTINCT FROM 'true' OR e.extra ? 'correction_id')
+            AND (branch.id IS NOT NULL OR e.extra->>'successor_kind'='modify'
+                OR (r.opts->>'mode' IS DISTINCT FROM 'fixed' AND
+                    ((r.opts->>'epoch')::float8 > extract(epoch from n.chat_time)::float8
+                    OR ((r.opts->>'epoch')::float8 = extract(epoch from n.chat_time)::float8
+                        AND NOT coalesce(r.opts->>'conversation'=n.extra->>'conversation_id'
+                            AND jsonb_typeof(n.extra->'message_seq')='number'
+                            AND jsonb_typeof(r.opts->'seq')='number'
+                            AND r.opts->'seq'<n.extra->'message_seq',false)))))
+        WHERE r.id IS NOT NULL
+    ), destinations AS MATERIALIZED (
+        SELECT space_id,episode_id,pos,held,op,path[cardinality(path)] AS id
+        FROM revisions WHERE id IS NULL
+        UNION ALL
+        SELECT s.space_id,s.episode_id,s.pos,s.held,s.op,coalesce('experience:'||d.id,s.id)
+        FROM seeds s LEFT JOIN {prefix}project_entries d ON d.id=s.opts->>'destination'
+            AND d.space_id=s.space_id AND d.entry_type='experience' AND d.status=0
+            AND d.extra->>'split_from'=substr(s.id,12)
+            AND jsonb_array_length(s.opts->'topics')>0
+            AND d.topic_ids @> ARRAY(SELECT jsonb_array_elements_text(s.opts->'topics'))
+        WHERE s.id LIKE 'experience:%%'
+    ), positions AS (
+        SELECT episode_id,op,pos,min(pos) OVER q AS first_pos,
+            max(pos) FILTER (WHERE held) OVER q AS holder
+        FROM destinations WINDOW q AS (PARTITION BY space_id,id)
+    ), waiting_ops AS (
+        SELECT episode_id,op FROM positions WHERE pos>first_pos OR pos<holder
+        UNION
+        -- Mirror entry_hot.defer_groups. Propagate only through resolved roots
+        -- of this job. UNION deduplicates operations and stops cycles.
+        SELECT peer.episode_id,peer.op FROM waiting_ops w
+        JOIN destinations d ON d.episode_id=w.episode_id AND d.op=w.op
+        JOIN destinations peer ON peer.episode_id=d.episode_id AND peer.id=d.id AND peer.op<>d.op
+    )"""
+
+
+def _ready_edit() -> str:
+    # If a multi-root edit is blocked, only independent work in the saved
+    # plan may proceed. acquire() rechecks this snapshot under the Space lock.
+    return f"""AND (coalesce(jsonb_array_length(j.organize_result#>'{{s4_hot,keys}}'),0)=0
+        OR EXISTS (
+            WITH blocked AS MATERIALIZED (
+                SELECT DISTINCT op FROM waiting_ops WHERE episode_id=j.episode_id
+            ), work AS (
+                SELECT CASE WHEN j.stage=4 THEN j.organize_result->'topic_plan'
+                    ELSE j.organize_result->'formation_plan' END AS plan
+            )
+            SELECT 1 FROM work WHERE NOT EXISTS (SELECT FROM blocked)
+                OR (NOT EXISTS (SELECT FROM blocked WHERE op=0)
+                    AND {_independent_work()})))"""
+
+
+# A forced manual retry includes its own previously exhausted owner, but
+# other exhausted plans must not block live work.
+FORMATION_EDIT_READY = f"""WITH {_edit_queues("", scoped=True)}
+SELECT 1 FROM add_jobs j WHERE j.episode_id=%s {_ready_edit()}"""
+
+
 def claim_job(schema: str, stage: AddStage, *, limit_inflight: bool) -> str:
     # The stage is a literal, not a parameter, so the plan uses the partial claim index.
     # A previous Episode that failed keeps its failed stage in failed_stage (stage 6 says
@@ -2251,12 +2523,9 @@ def claim_job(schema: str, stage: AddStage, *, limit_inflight: bool) -> str:
     expiration = ""
     if stage in (AddStage.EXTRACT, AddStage.ORGANIZE_ENTRIES):
         counter = f"s{int(stage)}_expirations"
-        # Count only consecutive lost S2 leases. A normal release breaks that streak.
-        fresh = (
-            "j.organize_result - 's2_expirations'"
-            if stage == AddStage.EXTRACT
-            else "j.organize_result"
-        )
+        # Count consecutive lost leases for this stage only. A normal release
+        # breaks the streak without invalidating checkpoints or retry budgets.
+        fresh = f"j.organize_result - '{counter}'"
         expiration = f"""organize_result = CASE WHEN j.lease_until IS NULL THEN {fresh}
             ELSE COALESCE(j.organize_result,'{{}}'::jsonb) || jsonb_build_object(
                 '{counter}',COALESCE((j.organize_result->>'{counter}')::int,0)+1)
@@ -2279,12 +2548,14 @@ def claim_job(schema: str, stage: AddStage, *, limit_inflight: bool) -> str:
                 """
         busy_filter = "AND j.user_id NOT IN (SELECT user_id FROM busy)"
     prior = "p.stage_events" if gate else "NULL::jsonb"
-    return f"""WITH {busy_cte}claimable AS (
+    queues = _edit_queues(schema) + ", " if stage == AddStage.ORGANIZE_ENTRIES else ""
+    return f"""WITH {queues}{busy_cte}claimable AS (
         SELECT j.episode_id, {prior} AS prior_events FROM {schema}.add_jobs j
         {gate or "WHERE"} j.stage = {int(stage)}
           AND (j.lease_until IS NULL OR j.lease_until < now())
           AND (j.next_retry_time IS NULL OR j.next_retry_time <= now())
           {busy_filter}
+          {_ready_edit() if stage == AddStage.ORGANIZE_ENTRIES else ""}
         ORDER BY j.accept_time, j.episode_id
         LIMIT 1 FOR UPDATE OF j SKIP LOCKED)
     UPDATE {schema}.add_jobs j
@@ -2302,7 +2573,7 @@ def claim_job(schema: str, stage: AddStage, *, limit_inflight: bool) -> str:
 
 
 _HELD_JOB = """WHERE episode_id = %s AND stage = %s AND lease_token = %s
-    AND lease_until > CASE WHEN stage IN (2,4) THEN clock_timestamp() ELSE now() END"""
+    AND lease_until > clock_timestamp()"""
 
 
 SAVE_EXTRACT_CHECKPOINT = """UPDATE add_jobs SET drafts=%s,
@@ -2361,6 +2632,15 @@ def fail_job(schema: str) -> str:
                             ELSE failed_stage END,
         error = %s, lease_token = NULL, lease_until = NULL,
         next_retry_time = NULL, update_time = now()
+    {_HELD_JOB} RETURNING stage, next_retry_time"""
+
+
+def release_for_pool(schema: str) -> str:
+    # The claim's copy can predate a committed repair or publication.
+    # Leave all durable progress in place when no slot was available.
+    return f"""UPDATE {schema}.add_jobs
+    SET lease_token = NULL, lease_until = NULL, next_retry_time = now() + %s,
+        error = NULL, update_time = now()
     {_HELD_JOB} RETURNING stage, next_retry_time"""
 
 
@@ -2438,8 +2718,13 @@ def relink_episodes(schema: str) -> str:
 
 
 # Called under the Add Space lock, before any member of an operation is changed.
-LOCK_ENTRY_DEPENDENCIES = """SELECT id, space_id, entry_type, topic_ids, status, version
+LOCK_ENTRY_DEPENDENCIES = """SELECT id, space_id, entry_type, topic_ids, status, version,
+ CASE WHEN entry_type='experience' THEN COALESCE(extra->>'item_version', '1') END AS item_version
 FROM project_entries WHERE id=ANY(%s::text[]) ORDER BY id FOR UPDATE"""
+
+DETACH_EXPERIENCE_BRANCH = """UPDATE project_entries
+SET topic_ids=%s, version=version+1, update_time=clock_timestamp()
+WHERE id=%s AND space_id=%s AND entry_type='experience'"""
 
 SAVE_ENTRY_REPAIR = """UPDATE add_jobs SET drafts=%s, organize_result=organize_result || %s::jsonb
 WHERE episode_id=%s AND stage=4 AND lease_token=%s AND lease_until > clock_timestamp()"""
@@ -2456,6 +2741,18 @@ HOT_DECISION_PARENTS = """SELECT id,parent_decision_id FROM project_entries
 WHERE space_id=%s AND entry_type='decision' AND status=1 AND parent_decision_id IS NOT NULL
 AND id=ANY(%s::text[])"""
 
+S4_TOPIC_HEADERS = "SELECT id,topic_name,topic_summary FROM topics WHERE space_id=%s AND id=ANY(%s)"
+
+S4_TOPIC_TIMELINE = """SELECT t.id, x.content, x.chat_time FROM topics t
+            CROSS JOIN LATERAL (
+              SELECT content, chat_time FROM project_entries e
+              WHERE e.space_id=t.space_id AND e.entry_type='timeline' AND e.status=0
+              AND e.topic_ids @> ARRAY[t.id] ORDER BY e.chat_time DESC, e.id LIMIT %s
+            ) x WHERE t.space_id=%s AND t.id=ANY(%s)"""
+
+HOT_EXPERIENCE_BRANCHES = """SELECT id,topic_ids,extra->>'split_from' AS source
+FROM project_entries WHERE space_id=%s AND entry_type='experience' AND status=0 AND id=ANY(%s)"""
+
 HOT_WAITERS = """SELECT episode_id, organize_result->'s4_hot' AS hot,
     CASE WHEN stage=4 AND lease_until>clock_timestamp() THEN lease_token
          WHEN stage=5 AND (organize_result->'formation_run'->>'until')::float8 >
@@ -2464,7 +2761,7 @@ HOT_WAITERS = """SELECT episode_id, organize_result->'s4_hot' AS hot,
 FROM add_jobs WHERE space_id=%s AND organize_result ? 's4_hot'
 AND (stage=4 OR (stage=5 AND organize_result ? 'formation_plan'
     AND coalesce((organize_result->'formation_run'->>'failures')::int,0)<3))
-ORDER BY accept_time,episode_id"""
+ORDER BY COALESCE((organize_result#>>'{s4_hot,entered}')::float8,0),accept_time,episode_id"""
 
 HOT_HOLD = """UPDATE add_jobs SET organize_result=organize_result || %s::jsonb
 WHERE episode_id=%s AND ((stage=4 AND lease_token=%s AND lease_until>clock_timestamp())

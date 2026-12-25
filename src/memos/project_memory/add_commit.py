@@ -58,7 +58,6 @@ from .add_store import (
     PERSISTENT_KEYS,
     json_value,
     load_episode,
-    read_space,
 )
 from .config import s4_settings
 from .decision_evidence import (
@@ -69,7 +68,10 @@ from .decision_evidence import (
     member_support,
 )
 from .decision_status import apply_status
+from .entry_conflicts import lock_space
 from .entry_groups import fence_lanes
+from .entry_progress import _failed_drafts
+from .entry_quota import formation_errors
 from .types import time_key
 
 
@@ -172,12 +174,13 @@ def _assert_witnesses(cursor: Any, episode: dict) -> None:
         primary = []
         for ref in refs:
             # Timeline also stored the sequence on the draft before refs carried it.
+            lookup_ref = ref
             seq = draft.get("message_seq")
             if seq is not None:
                 if ref.get("message_seq", seq) != seq:
                     raise DraftWitnessError("Draft and source disagree on message sequence")
-                ref = {**ref, "message_seq": seq}
-            row = _witness(rows, ref, draft["quote"], episode["id"])
+                lookup_ref = {**ref, "message_seq": seq}
+            row = _witness(rows, lookup_ref, draft["quote"], episode["id"])
             if row is None or row["role"] == "system":
                 raise DraftWitnessError("Draft source must be a non-system message in its Episode")
             primary.append(row)
@@ -235,6 +238,15 @@ def _check_scope(edit: dict, space: str) -> None:
     """A Topic edit stays in the Episodes' Space."""
     if edit["topic"]["space_id"] != space or not edit["episode_ids"]:
         raise EpisodeFenceError("ChangeSet Topic is outside the Episode Space")
+
+
+def _failed_episodes(changes: dict, failures: list[dict]) -> set[str]:
+    """Two Episodes may address the same row and have different outcomes."""
+    return {
+        eid
+        for draft in _failed_drafts(changes, failures)
+        if (eid := changes["draft_entries"][draft["draft_id"]].get("episode_id"))
+    }
 
 
 def _write_topics(
@@ -394,6 +406,8 @@ def _write_topics(
             from .entry_groups import apply_groups
 
             affected = apply_groups(cursor, space, batch, ids, scoped, failures)
+            for draft_id, targets in batch.get("join_results", {}).items():
+                changeset["draft_entries"][draft_id]["entries"] = targets
         else:
             affected = apply_status(cursor, space, batch, ids, scoped)
         if affected:
@@ -402,11 +416,7 @@ def _write_topics(
     if "publishing" in changeset:
         blocked.update(set(ids) - set(changeset["publishing"]))
     failed_ids = {key for f in failures for key in f["entry_ids"]}
-    failed_episodes = {
-        item.get("episode_id")
-        for item in changeset.get("draft_entries", {}).values()
-        if failed_ids.intersection(item["entries"])
-    }
+    failed_episodes = _failed_episodes(changeset, failures)
     for edit in edits:
         tid = edit["topic"]["id"]
         base = committed.get(tid, {})
@@ -637,12 +647,30 @@ def _bound_episodes(cursor: Any, changes: dict, plan: dict | None) -> dict:
     recalled = set(changes.get("recalled_topic_ids") or [])
     for tid, edit in edits.items():
         # A shared insert is written by one Topic on behalf of the whole Episode.
-        prior = {row["id"] for row in (edit.get("basis") or {}).get("experiences", [])}
+        prior = {row["id"]: row for row in (edit.get("basis") or {}).get("experiences", [])}
         for row in edit["topic"].get("experiences", []):
             if row["id"] in prior or not row.get("topic_ids"):
                 continue
-            eid = (row.get("sources") or [{}])[0].get("segment_id")
             members = row["topic_ids"]
+            if parent := prior.get(row.get("split_from")):
+                # A scoped copy inherits older sources. Only the new operation
+                # needs an Episode in this commit, and cannot expand the parent's scope.
+                witnesses = row["sources"][len(parent.get("sources") or []) :]
+                # A pinned historical edit appends its own witness without
+                # changing the live card. Inherited history cannot authorize it.
+                revisions = (row.get("history") or [])[len(parent.get("history") or []) :]
+                witnesses.extend(r.get("source") for r in revisions if r.get("parent_revision_id"))
+                if (
+                    tid in members
+                    and set(members) < set(parent.get("topic_ids") or [])
+                    and witnesses
+                    and all(
+                        isinstance(s, dict) and s.get("segment_id") in scoped_ids for s in witnesses
+                    )
+                ):
+                    continue
+                raise EpisodeFenceError("Experience split exceeds its source scope")
+            eid = (row.get("sources") or [{}])[0].get("segment_id")
             if tid not in members or any(eid not in targets.get(t, ()) for t in members):
                 raise EpisodeFenceError("Shared experience exceeds its Episode assignments")
         if tid in targets:
@@ -861,12 +889,7 @@ def _receipt_moved(
     failures: list[dict] | None = None,
 ) -> None:
     """Publish all assigned Topics together, keeping failed Episodes' stand-ins for retry."""
-    failed = {key for f in failures or () for key in f.get("entry_ids", ())}
-    pending = {
-        item.get("episode_id")
-        for item in changes.get("draft_entries", {}).values()
-        if failed.intersection(item["entries"])
-    }
+    pending = _failed_episodes(changes, failures or [])
     recalled = set(changes.get("recalled_topic_ids", ()))
     destinations: dict[str, list[str]] = {}
     for edit in changes["topics"]:
@@ -921,7 +944,7 @@ def commit_changeset(cursor: Any, episode_id: str, changeset: dict, *, key: str)
     if changeset["episode_id"] != episode_id:
         raise EpisodeFenceError("ChangeSet belongs to a different Episode")
     # Lock in the same order as Space clear.
-    scope = read_space(cursor, space, lock=True)
+    scope = lock_space(cursor, space, episode_id, "commit")
     if scope is None:
         raise EpisodeFenceError("Space no longer exists")
     current = load_episode(cursor, episode_id, lock=True)
@@ -966,11 +989,9 @@ def commit_changeset(cursor: Any, episode_id: str, changeset: dict, *, key: str)
         if formation:
             _advance_formation(cursor, space, now)
     if failures and changeset.get("merged_draft_ids"):
-        failed_ids = {eid for failure in failures for eid in failure.get("entry_ids", [])}
+        failed_drafts = {d["draft_id"] for d in _failed_drafts(changeset, failures)}
         changeset["merged_draft_ids"] = [
-            did
-            for did in changeset["merged_draft_ids"]
-            if failed_ids.isdisjoint(changeset["draft_entries"][did]["entries"])
+            did for did in changeset["merged_draft_ids"] if did not in failed_drafts
         ]
     receipt = _finalize_episode(cursor, changeset, current, key, ids, created, now)
     if failures:
@@ -1012,7 +1033,9 @@ def commit_formation(store: PostgresAddStore, changeset: dict) -> dict:
     if changeset.get("episode_id") is not None or not formation:
         raise EpisodeFenceError("Space Formation needs a ChangeSet without a carrier Episode")
     with store.transaction() as cursor:
-        scope = read_space(cursor, space, lock=True)
+        scope = lock_space(
+            cursor, space, (changeset.get("attachment") or {}).get("owner"), "formation"
+        )
         if scope is None:
             raise EpisodeFenceError("Space no longer exists")
         attachment = changeset.get("attachment")
@@ -1037,6 +1060,13 @@ def commit_formation(store: PostgresAddStore, changeset: dict) -> dict:
             if scope["formation_version"] != formation["version"]:
                 raise StaleSnapshot("Default Topic Formation changed during preparation")
             scoped = _staged_episodes(cursor, changeset)
+            if planning_owner := changeset.get("planning_owner"):
+                # Waiting for a staged row may have outlived the planning lease.
+                cursor.execute(
+                    sql.PLANNING_HELD, (planning_owner, space, changeset["planning_token"])
+                )
+                if not cursor.fetchone():
+                    raise StaleSnapshot("Formation planning lost ownership")
         now = scope["commit_clock"]
         for row in scoped.values():
             _fence(scope, row["accept_time"])
@@ -1047,6 +1077,13 @@ def commit_formation(store: PostgresAddStore, changeset: dict) -> dict:
             accepted = min((row["accept_time"] for row in scoped.values()), key=time_key)
             ids, created, failures = _write_topics(cursor, changeset, scoped, accepted, key)
         if attachment:
+            # Record only the affected member. A sibling can have its own
+            # successful Topic even while this batch still has pending writes.
+            errors = formation_errors(data["formation_plan"])
+            for eid in scoped.keys() & errors.keys():
+                cursor.execute(
+                    sql.MERGE_ORGANIZE_RESULT, (json_value({"formation_error": errors[eid]}), eid)
+                )
             # Detached Formation has no repair job. Its existing retry loop must re-read
             # stale rows before any temporary cards or receipts are removed.
             if failures or changeset.get("pending_overviews"):
@@ -1102,6 +1139,8 @@ def commit_formation(store: PostgresAddStore, changeset: dict) -> dict:
         if failures:
             result["entries_failed"] = failures
         if attachment:
+            if errors:
+                result.update(reason="VERSION_CONFLICT_RETRY_EXHAUSTED", exhausted=True)
             cursor.execute(
                 sql.FORMATION_RECEIPT,
                 (

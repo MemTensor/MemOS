@@ -79,7 +79,7 @@ def test_slow_then_invalid_overview_hides_persisted_entries(add_store, project_d
     (published,) = add_store.read_topics(space)
     assert (
         published["topic_description"]
-        == "当前做法：Use a shared pool.\n\n当前进展：Connection pool sizing"
+        == "**当前做法**\nUse a shared pool.\n\n**最新进展**\n- Connection pool sizing"
     )
     assert [d["id"] for d in published["decisions"]] == [topic["decisions"][0]["id"]]
 
@@ -105,7 +105,7 @@ def test_single_slow_failing_entry_does_not_delay_or_replay_overview(
             assert topic["topic_summary"] == "Connection pool"
             assert (
                 topic["topic_description"]
-                == "当前做法：Use a shared pool.\n\n当前进展：Connection pool sizing"
+                == "**当前做法**\nUse a shared pool.\n\n**最新进展**\n- Connection pool sizing"
             )
             assert reader.list_topics(scope, 1, 10, {})["total"] == 1
             assert reader.get(scope, topic["id"])
@@ -158,10 +158,11 @@ def test_rewrite_publishes_only_labeled_status_and_plan(
 ):
     runtime, _ = _staged(add_store, project_db)
     write = runtime.hub.write.side_effect
-    first = "当前做法：Use a shared pool.\n\n当前进展：" + "Connection pooling " * 45
+    first = "**当前做法**\nUse a shared pool.\n\n**最新进展**\n- " + "Connection pooling " * 45
+    first = first.strip() + "\n\n**后续计划**\n- Pat will roll out on Monday."
     if missing_labels:
         first = "Use a shared pool. Staging passed."
-    final = "当前做法：Use a shared pool.\n\n当前进展：Staging passed.\n\n后续计划：Pat will roll out on Monday."
+    final = "**当前做法**\nUse a shared pool.\n\n**最新进展**\n- Staging passed.\n\n**后续计划**\n- Pat will roll out on Monday."
     calls = []
 
     def metadata(scope, prompt, inputs):
@@ -195,7 +196,7 @@ def test_original_task_tracks_published_topic_through_overview_exhaustion(
         if scope == "episode.metadata":
             return {
                 "summary": "Pool sizing",
-                "description": "当前做法：Use 999 connections.\n\n当前进展：Ready.",
+                "description": "**当前做法**\nUse 999 connections.\n\n**最新进展**\n- Ready.",
             }
         return write(scope, prompt, inputs)
 
