@@ -531,6 +531,8 @@ def _validated_status(result, old, new, known, pending, pairs, retained, matches
             rejected[key] = {"reject": reason}
             continue
         change = item.copy()
+        if key in pending and known[key].get("required_target"):
+            change["target_mode"] = known[key]["required_mode"]
         change["status"] = _ACTION_STATUS[change.pop("action")]
         changes[key] = change
     _validate_writes(changes, known, pending)
@@ -1004,11 +1006,18 @@ def plan_status(
     for r in old + new:
         if r["id"] in sources:
             r["required_target"] = labels.get(sources[r["id"]])
+            r["required_mode"] = rows[r["id"]]["decision_edit"]["action"].get(
+                "target_mode", "latest"
+            )
         r["id"] = labels[r["id"]]
         for index, source in enumerate(r.get("supporting_sources", []), 1):
             source["ref"] = f"{r['id']}.s{index}"
         r["parent_decision_id"] = labels.get(r["parent_decision_id"])
     retained = {} if decision_partial_enabled() else None
+    # A conflict has already selected a scoped target. The active-only selector
+    # cannot select a pinned historical alias and must not redirect to a sibling.
+    pinned = [r for r in new if "required_target" in r]
+    unbound = [r for r in new if "required_target" not in r]
     if use_judge:
         links = (
             None
@@ -1021,7 +1030,7 @@ def plan_status(
         )
         dependencies = {}
         with entry_checkpoint.decision_versions(labels, snapshot):
-            changes = _route(hub, old, new, links, retained, dependencies, isolate_actions=True)
+            changes = _route(hub, old, unbound, links, retained, dependencies, isolate_actions=True)
         extra.update(
             screened=True,
             matches={
@@ -1033,7 +1042,17 @@ def plan_status(
             rows[by_label[r["id"]]]["extra"]["status_route"] = "review"
     else:
         with entry_checkpoint.decision_versions(labels, snapshot):
-            changes = judge_batch(hub, old, new, retained=retained, isolate_actions=True)
+            changes = judge_batch(hub, old, unbound, retained=retained, isolate_actions=True)
+    for retry in pinned:
+        target = retry["required_target"]
+        if not target:
+            changes[retry["id"]] = discard(retry["id"])
+            continue
+        selected = [r for r in old if r["id"] == target or r["parent_decision_id"] == target]
+        with entry_checkpoint.decision_versions(labels, snapshot):
+            changes.update(
+                judge_batch(hub, selected, [retry], retained=retained, isolate_actions=True)
+            )
     # A rejection completes the draft without creating a row, status or source.
     for label, change in list(changes.items()):
         if "reject" in change:
