@@ -390,7 +390,7 @@ def _write_topics(
             ]
         _stamp_entries(update.upsert_entries, edit.get("embedding_model_id"))
         _retain_vectors(cursor, update, edit.get("basis") or committed[update.topic_id])
-        _repair_vectors(cursor, edit, update, committed[update.topic_id], failed)
+        _repair_vectors(cursor, edit, update, committed[update.topic_id], failed, lanes=lanes)
     try:
         results = write_change_set(
             cursor,
@@ -506,7 +506,9 @@ def _stamp_entries(entries: list, model: str | None) -> None:
         entry.extra = entry.extra.model_copy(update={"_projection_key": key})
 
 
-def _repair_vectors(cursor: Any, edit: dict, update: TopicUpdate, base: dict, failed: set) -> None:
+def _repair_vectors(
+    cursor: Any, edit: dict, update: TopicUpdate, base: dict, failed: set, *, lanes: bool
+) -> None:
     """Backfill unchanged rows omitted from the writer, fenced by the original version."""
     vectors = edit.get("item_embeddings")
     model = edit.get("embedding_model_id")
@@ -514,11 +516,16 @@ def _repair_vectors(cursor: Any, edit: dict, update: TopicUpdate, base: dict, fa
         return
     basis = edit.get("basis") or base
     skip = failed.union(e.id for e in update.upsert_entries)
+    # A same-model backfill is optional for rows outside this operation.
+    # Drop a superseded repair before SQL, retaining the final row guard.
+    versions = _entry_versions(base) if lanes and model == base.get("embedding_model_id") else None
     repairs = []
     for kind, field in ENTRY_FIELDS:
         for item in basis.get(field) or []:
             eid = item["id"]
             if eid in skip or eid not in vectors:
+                continue
+            if versions is not None and versions.get(eid) != item["row_version"]:
                 continue
             text = embedding_text(kind, item)
             vector = vectors[eid]
@@ -612,6 +619,10 @@ def _check_projection_basis(edit: dict, basis: dict, base: dict, *, lanes: bool)
     # an incremental batch under a different model or silently mix two rebuilds.
     if base.get("embedding_model_id") != basis.get("embedding_model_id"):
         raise ProjectionConflictError("Entry vector model changed before commit")
+    if lanes and model == base.get("embedding_model_id"):
+        # Upserts are fenced per entry and _retain_vectors reads the current
+        # matching vector. No vector from an unrelated row is being reinstalled.
+        return
     if model != base.get("embedding_model_id") and _entry_versions(base) != _entry_versions(basis):
         raise StaleSnapshot("Entry set changed during model switch")
     current = base.get("projection_keys") or {}
