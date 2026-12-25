@@ -5,6 +5,7 @@ import re
 
 from typing import TYPE_CHECKING, Any
 
+from memos.context.context import get_model_log_fields
 from memos.embedders.base import BaseEmbedder
 from memos.llms.base import BaseLLM
 from memos.log import get_logger
@@ -25,6 +26,13 @@ if TYPE_CHECKING:
 
 
 logger = get_logger(__name__)
+
+
+def _log_detail(value: str | Exception) -> str:
+    """Project Add errors can contain signed URLs, base64 images and message text."""
+    if get_model_log_fields().get("scope") == "attachment.image":
+        return type(value).__name__ if isinstance(value, Exception) else "redacted"
+    return str(value)
 
 
 def is_sendable_image_url(url: str) -> bool:
@@ -192,7 +200,7 @@ class ImageParser(BaseMessageParser):
         if not is_sendable_image_url(url):
             logger.warning(
                 "[ImageParser] Skip image URL that cannot be sent to the vision model: %s",
-                url[:200],
+                _log_detail(url[:200]),
             )
             return []
 
@@ -259,7 +267,9 @@ class ImageParser(BaseMessageParser):
             # Parse JSON response
             response_json = self._parse_json_result(response_text)
             if not response_json:
-                logger.warning(f"[ImageParser] Fail to parse response from LLM: {response_text}")
+                logger.warning(
+                    "[ImageParser] Fail to parse response from LLM: %s", _log_detail(response_text)
+                )
                 return []
 
             # Extract memory items from response
@@ -327,13 +337,13 @@ class ImageParser(BaseMessageParser):
                     )
                     memory_items.append(memory_item)
                 except Exception as e:
-                    logger.error(f"[ImageParser] Error creating memory item: {e}")
+                    logger.error("[ImageParser] Error creating memory item: %s", _log_detail(e))
                     continue
 
             return memory_items
 
         except Exception as e:
-            logger.error(f"[ImageParser] Error processing image in fine mode: {e}")
+            logger.error("[ImageParser] Error processing image in fine mode: %s", _log_detail(e))
             # Fallback: create a simple memory item
             fallback_value = f"Image analyzed: {url}"
             return [
@@ -395,7 +405,11 @@ class ImageParser(BaseMessageParser):
                     return json.loads(s)
                 except json.JSONDecodeError:
                     pass
-            logger.warning(f"[ImageParser] Failed to parse JSON: {e}\nResponse: {response_text}")
+            logger.warning(
+                "[ImageParser] Failed to parse JSON: %s\nResponse: %s",
+                _log_detail(e),
+                _log_detail(response_text),
+            )
 
     def _create_memory_item(
         self,
