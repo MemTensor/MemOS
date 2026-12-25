@@ -7,17 +7,15 @@ description: Search and trace MemOS records, and proactively retain useful exper
 
 Memory commands use the local server: `search/list/show/messages/add/correct/status/extract/feedback/delete/rerank/chat`, with `--format json|text`. Personal search `data.content` retains only content and `memory_id`; other personal commands retain raw cloud structures in `data`. `correct` packages the original memory ID, correction, and reason as a message and appends it through `add`. For a bound project, `search` retrieves personal memory and project memory from all bound Spaces; without bindings or in an independent terminal it searches personal memory only. `add/correct` choose their destination from bindings. Invalid identity or project failures return errors without falling back to personal search. For bound projects, `list` paginates topics across all bound Spaces; `--topic-id` and `--type decision|experience|timeline` together paginate entries of a Topic within those bindings. Without bindings, plain `list` retains personal-memory pagination.
 
-In Codex, Claude Code and WorkBuddy Desktop, run each MemOS operation as a standalone Shell command, such as `memos search 'question' --format json` or `memos add 'confirmed fact'`. The Bash hook binds the command and its literal arguments to the user turn that requested it. Quote text and JSON arguments. For structured writes, pass a JSON file with `--input`. Read the result before taking the next action. Pipelines, variable expansion, substitutions, and compound commands cannot use this route.
+Run each `memos` CLI command as a standalone shell command without chaining, pipes, redirection, variable expansion or command substitution.
+
+In Codex, Claude Code, Kimi Code and WorkBuddy Desktop, run each MemOS operation in the Shell, for example `memos search 'question' --format json` or `memos add 'confirmed fact'`. The Bash hook binds the command and its literal arguments to the user turn that requested it. Quote text and JSON arguments. For structured writes, pass a JSON file with `--input`. Read the result before taking the next action.
 
 On other hosts, prefer the native `memos` tool when supplied. Pass only business `args`, for example `{"args":["search","question"]}`. The command examples below map to the same argument arrays. Use the Shell CLI only when the host automatically supplies reliable hidden execution context for the current turn. If no reliable route exists, report the operation unavailable; do not fill in identities, add environment prefixes, or infer sessions from files.
 
-Use `search_project_memory` for project-only search. Optional `space_ids` narrow the search to bound Spaces. Omit `space_id` in `list_topics` to browse all bindings, or pass one bound ID. A single Space returns `data.topic_detail_list`. For multiple Spaces, inspect each page in `data.spaces` separately. Page, size, and total apply per Space. Use returned Topic IDs with `list_memories` and verified record IDs with `get_memory`.
+`memos messages` reads a historical `conversation_id` with cloud authorization and no Space selector. It defaults to 20 messages and allows up to 50. Source IDs never identify the current caller.
 
-Both `get_source_messages` and `memos messages` use cloud authorization for the historical `conversation_id` and require no Space selector. Both default to 20 messages and allow up to 50. Source IDs never identify the current caller.
-
-For active project tasks, `get_task_status` and `memos status` accept receipts from either interface under the same Agent, project, cloud connection, and active Space binding. On `SUCCESS`, check `data.data.status` for `running` or `completed`. A query error with `data.data.accepted=true` leaves processing unknown. Only `TASK_FAILED` confirms processing failure.
-
-For `add_materials` and `add_conclusions`, omit `space_id` to write to every Space bound to the current Agent and project. To write to just one, pass its exact bound `space_id`. With no bindings, MCP returns `NOT_BOUND`. Never change bindings to select a write target. Check each entry in `data.deliveries`, including on `PARTIAL`. Use each accepted entry’s `taskId` as `task_id` for `get_task_status`. Do not automatically retry uncertain writes or resend the whole batch.
+For project tasks, run `memos status` with the accepted task ID under the same Agent, project, cloud connection, and active Space binding. On `SUCCESS`, check `data.data.status` for `running` or `completed`. A query error with `data.data.accepted=true` leaves processing unknown. Only `TASK_FAILED` confirms processing failure.
 
 ## Retrieval in this plugin
 
@@ -42,11 +40,11 @@ memos add 'The mobile release window is Thursday.' --space-id '<bound Space ID>'
 
 Save concise conclusions, applicable conditions, and necessary evidence. Distinguish facts from assumptions. Avoid unverified claims, duplicates, sensitive credentials, and information the user explicitly excludes from retention.
 
-Only attach images or documents the user asks to retain. Verify the target Spaces and files before sending. For CLI or native `memos`, put optional text before `--attach` followed by paths or HTTP(S) URLs. Use absolute local paths with the native tool. For CLI `--input` and MCP `add_materials` or `add_conclusions`, put paths or URLs in `messages[].attachments` and keep `content` textual. The plugin creates the cloud image or file blocks. See [attachment examples](references/writing.md#attachments).
+Only attach images or documents the user asks to retain. Verify the target Spaces and files before sending. For CLI or native `memos`, put optional text before `--attach` followed by paths or HTTP(S) URLs. Use absolute local paths with the native tool. For CLI `--input`, put paths or URLs in `messages[].attachments` and keep `content` textual. The plugin creates the cloud image or file blocks. See [attachment examples](references/writing.md#attachments).
 
 Without `--space-id`, the server submits to every Space bound to the current Agent and project, or personal memory for an ordinary unbound project. When a session loses its last Space through revocation, stop memory operations in that session. Never redirect them to personal memory or another Space, including after a key change or rebind. With it, the server verifies the binding and submits only to that Space; unbound targets are rejected. The plugin determines the write scope.
 
-Report accepted, failed, and unknown destinations per Space. Keep real task IDs for accepted submissions; do not resend an entire batch after partial success or timeout. See [writing.md](references/writing.md) for files, standard input, and receipts.
+Never change bindings to select a write target. Check each project receipt in `data.deliveries`, including on `PARTIAL`. Report accepted, failed, and unknown destinations per Space. Keep each accepted `taskId` for `memos status`. Do not resend an entire batch after partial success or timeout. See [writing.md](references/writing.md) for files, standard input, and receipts.
 
 Personal writes return `data.scope=personal`, a real `taskId`, and raw `response`; project writes return per-Space `data.deliveries`. Acceptance does not mean extraction completed. Keep uncertain receipts and avoid blind retries.
 

@@ -9,6 +9,7 @@ from memos.project_memory.add_commit import DraftWitnessError
 from memos.project_memory.add_extraction import extract_episode
 from memos.project_memory.add_merge import StaleSnapshot, prepare_merge
 from memos.project_memory.add_store import json_value
+from memos.project_memory.decision_status import _collect, _statement, judge_batch
 from memos.project_memory.judge import Answer
 from tests.project_memory import test_decision_status as db
 from tests.project_memory.helpers import insert_message
@@ -20,6 +21,19 @@ DEFAULT = "所有 API 超时时间统一为 30 秒。"
 PAYMENT = "支付 API 超时时间改为 60 秒。"
 MERGED = "Payment APIs time out after 60 seconds. Other APIs time out after 30 seconds."
 CONTEXT = {"message_id": "m1", "quote": DEFAULT}
+
+
+def _status_input(draft: dict) -> dict:
+    assignment = {"topicless": True, "episodes": [{"id": "e", "drafts": [draft]}]}
+    (candidate,) = _collect("space", [assignment]).values()
+    statement = _statement(candidate)
+    hub = Mock()
+    hub.write.return_value = {
+        "actions": [{"id": "d0", "action": "active", "target_id": None, "reason": "Agreed."}]
+    }
+    judge_batch(hub, [], [dict(statement, id="d0")])
+    hub.write.assert_called_once()
+    return hub.write.call_args.args[2]["new_decisions"][0]
 
 
 @pytest.fixture(autouse=True)
@@ -54,6 +68,48 @@ def test_statement_keeps_verified_context_without_a_second_model_call():
     (draft,) = result["drafts"]
     assert draft["content"] == MERGED and draft["quote"] == PAYMENT
     assert [s["quote"] for s in draft["supporting_sources"]] == [original]
+
+
+@pytest.mark.parametrize("already_required", [False, True])
+@pytest.mark.parametrize("extra", ["季度报告单独归档。", "季度报告单独归档，财务复核。"])
+def test_direct_rule_cannot_copy_an_extra_clause_from_the_agent(already_required, extra):
+    rule = "周报每周五发布。" + (extra if already_required else "")
+    content = "周报定于周五发布。" + extra
+    draft = {"kind": "decision", "message_id": "ask", "quote": rule, "content": content}
+    writer = Writer({"episode_summary": "报告要求", "drafts": [draft]})
+    (kept,) = extract_episode(
+        writer,
+        {"id": "e"},
+        [
+            row("ask", "user", rule),
+            row("reply", "assistant", "已排期。" + extra.replace("财务复核", "财务负责复核")),
+        ],
+        entry_types=["decision"],
+    )["drafts"]
+    assert kept["content"] == (content if already_required else rule)
+    assert len(writer.inputs("episode.extract.decision")) == 1
+
+
+def test_follow_up_question_does_not_discard_an_independent_member_rule():
+    rule = "低于底线的优惠券一律排除。"
+    message = rule + "上线前怎么验收？"
+    draft = {
+        "kind": "decision",
+        "message_id": "ask",
+        "quote": rule,
+        "content": "低于底线 300 元的优惠券一律排除。",
+    }
+    writer = Writer({"episode_summary": "优惠券条件", "drafts": [draft]})
+    result = extract_episode(
+        writer,
+        {"id": "e"},
+        [row("ask", "user", message), row("reply", "assistant", "按 300 元验收。")],
+        entry_types=["decision"],
+    )
+    (kept,) = result["drafts"]
+    assert kept["quote"] == kept["content"] == rule
+    assert _status_input(kept)["source_message"] == message
+    assert len(writer.inputs("episode.extract.decision")) == 1
 
 
 def test_statement_sees_a_value_beyond_the_first_400_characters():
@@ -255,7 +311,42 @@ def test_adoption_gate_sees_verified_proposal_and_explicit_citations_once(with_c
     assert [item["quote"] for item in draft["evidence"][1:]] == [proposal] + (
         ["Keep the retry policy."] if with_current else []
     )
+    statement = _status_input(draft)
+    assert statement["origin"] == "adopted"
+    assert statement["quote"] == final["content"]
+    assert statement["adopted_proposals"] == [proposal] + (
+        ["Keep the retry policy."] if with_current else []
+    )
     assert all(scope == "episode.chatter" for scope, *_ in hub.asked)
+
+
+@pytest.mark.parametrize("field", ["context", "agent_citations"])
+def test_direct_rule_cannot_inherit_an_unaccepted_agent_suggestion(field):
+    proposal = "只有支付 API 超时 30 秒。"
+    messages = [
+        row("q1", "user", "超时怎么设？", turn_id="t1"),
+        row("a1", "assistant", proposal, turn_id="t1"),
+        row("q2", "user", DEFAULT, turn_id="t2"),
+        row("a2", "assistant", "已修改。另外建议启用重试。", turn_id="t2"),
+        row("q3", "user", "现在怎么样了？", turn_id="t3"),
+        row("a3", "assistant", "已验证。", turn_id="t3"),
+    ]
+    rule = {
+        "kind": "decision",
+        "message_id": "q2",
+        "quote": DEFAULT,
+        "content": proposal,
+        field: [{"message_id": "a1", "quote": proposal}],
+    }
+    writer = Writer({"episode_summary": "Timeout", "drafts": [rule]})
+    (draft,) = extract_episode(writer, {"id": "e"}, messages, entry_types=["decision"])["drafts"]
+    (request,) = writer.inputs("episode.extract.decision")
+    assert [m["id"] for m in request["episode"]] == [m["message_id"] for m in messages]
+    assert draft["content"] == DEFAULT
+    assert not draft["agent_citations"] and not draft["context_refs"]
+    assert draft["authorizing_evidence_refs"] == draft["source_refs"]
+    statement = _status_input(draft)
+    assert statement["origin"] == "member" and "adopted_proposals" not in statement
 
 
 @pytest.mark.parametrize(
@@ -386,6 +477,7 @@ def test_late_citation_allows_supported_adoption_paraphrases_only(prior_episode,
     (draft,) = result["drafts"]
     assert draft["content"] == rule["content"] and draft["quote"] == "同意。"
     assert [item["ref"]["message_id"] for item in draft["evidence"]] == ["yes", "offer"]
+    assert _status_input(draft)["adopted_proposals"] == [PAYMENT]
     assert all(scope == "episode.chatter" for scope, *_ in hub.asked)
 
 

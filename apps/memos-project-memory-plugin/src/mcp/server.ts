@@ -2,11 +2,13 @@ import { createInterface } from 'node:readline';
 import { serviceRequest } from '../adapters/_shared/client.ts';
 import { object } from '../adapters/_shared/transcript.ts';
 import { qwenworkMcpRequest } from '../adapters/qwenwork-cn/tools.ts';
+import { kimiMcpRequest } from '../adapters/kimi-code/tools.ts';
 import { cursorMcpRequest } from '../adapters/cursor-cli/mcp.ts';
 import { grokMcpRequest } from '../adapters/grok-build/mcp.ts';
 import { resolveMcpContext } from './context.ts';
 import { mcpTools, validateMcpCall } from './tools.ts';
 export interface McpDependencies {
+    agentType?: string;
     context(metadata: unknown): Promise<string>;
     run(name: string, args: Record<string, unknown>, context: string): Promise<unknown>;
 }
@@ -46,13 +48,17 @@ export async function handleMcp(input: unknown, dependencies: McpDependencies = 
         return { jsonrpc: '2.0', id, error: { code: -32601, message: 'Method not found' } };
     const params = object(request.params);
     const args = params.arguments === undefined ? {} : params.arguments;
+    const cursor = dependencies.agentType === 'cursor-cli';
+    const cursorHint = 'This server uses --agent cursor-cli. For Grok Build, check GROK_HOME and grok mcp list --json, repair the --agent grok-build integration and restart Grok. Keep separate legacy Cursor settings.';
+    if (cursor && Object.hasOwn(object(args), '__memos_grok_call'))
+        return reply(toolError(cursorHint, 'CONTEXT_MISMATCH'));
     const error = validateMcpCall(params.name, args);
     if (error)
         return reply(toolError(error));
     try {
         const context = await dependencies.context(params._meta);
         if (!context)
-            return reply(toolError('This execution lacks valid host context.', 'CONTEXT_MISSING'));
+            return reply(toolError('This execution lacks valid host context.' + (cursor ? ' ' + cursorHint : ''), 'CONTEXT_MISSING'));
         const result = await dependencies.run(String(params.name), object(args), context);
         return reply({ content: [{ type: 'text', text: JSON.stringify(result) }], structuredContent: result, ...(object(result).ok === false ? { isError: true } : {}) });
     }
@@ -66,7 +72,7 @@ export async function handleMcp(input: unknown, dependencies: McpDependencies = 
 
 export async function serveMcp(agentType = 'codex-cli') {
     if (agentType === 'doubao-work') throw new Error('Doubao Work supports CLI commands only.');
-    const dependencies = {...defaults, context:(metadata:unknown)=>resolveMcpContext(metadata,agentType)};
+    const dependencies = {...defaults, agentType, context:(metadata:unknown)=>resolveMcpContext(metadata,agentType)};
     const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
     // dsh supplies an opaque, per-turn context. Order only dependent calls from that
     // context. The shared service owns the actual cloud concurrency limits.
@@ -77,7 +83,8 @@ export async function serveMcp(agentType = 'codex-cli') {
     const dispatch = async (input: unknown) => {
         let reply: Reply | undefined;
         try {
-            const adapted = agentType === 'cursor-cli' ? cursorMcpRequest(input)
+            const adapted = agentType === 'kimi-code' ? kimiMcpRequest(input)
+                : agentType === 'cursor-cli' ? cursorMcpRequest(input)
                 : agentType === 'qwenwork-cn' ? qwenworkMcpRequest(input)
                 : agentType === 'grok-build' ? grokMcpRequest(input) : undefined;
             reply = adapted ? await handleMcp(adapted.input, { ...dependencies, context: adapted.context }) : await handleMcp(input, dependencies);

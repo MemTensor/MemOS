@@ -11,7 +11,7 @@ interface Context {
  tool?:{hook(name:string,callback:(input:Data)=>Promise<void>|void):Promise<Registration>;transform(callback:(editor:{add(tool:Data):void;remove(id:string):void})=>void):Promise<Registration>};
  event:{subscribe(options:{signal:AbortSignal}):AsyncIterable<Data>};
 }
-/** Plugin.define is an identity function at the pinned v2 commit; structural export avoids runtime SDK dependency. */
+/** OpenCode v2 accepts a plain plugin object without a runtime SDK import. */
 export function createPlugin(send?:Send,mcp:NativeMcp=createNativeMcp('opencode-v2')){return {id:'memos-project-memory',async setup(ctx:Context){
  const {bridge,parents}=captureBridge('opencode-v2',ctx.location.directory,send);const controller=new AbortController();
  const admitted=new Map<string,string>();
@@ -29,8 +29,7 @@ export function createPlugin(send?:Send,mcp:NativeMcp=createNativeMcp('opencode-
  const context=await ctx.session.hook('context',async input=>{
   const active=await bridge.active(input.sessionID);
   if(active)await bridge.dispatch(input.sessionID,'trace-available');
-  // No verified per-tool environment API exists at this pinned v2 surface.
-  // Never publish a routing token as model text or fall back to session latest.
+  // Keep routing tokens out of model input. Resolve each tool call against its own turn.
   const text=active?withMemoryGuidance(bridge.overview(input.sessionID),bridge.context(input.sessionID)):'';if(text){if(!input.system.some((part:Data)=>part.type==='text'&&part.text===text))input.system.push({type:'text',text});if(active)await bridge.delivered(input.sessionID);}
  });
  if(ctx.tool){

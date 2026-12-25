@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { once } from 'node:events';
-import { PluginService } from '../helpers/configured-service.ts';
+import { codexProject, PluginService } from '../helpers/configured-service.ts';
 import { createLocalServer } from '../../src/server/http.ts';
 
 async function fixture(t: TestContext) {
@@ -91,7 +91,8 @@ test('external search accepts a token and rejects raw IDs while internal search 
 
 test('Codex exact tool context tolerates consistent prefix copies but rejects conflicting source evidence', async t => {
     const f = await fixture(t);
-    f.service.store.bindProject('fixture', f.home, 'codex-space', f.service.config.value.baseUrl, 'codex-cli');
+    const nativeProject = codexProject(f.service.store, f.home, ['native'], 'fixture');
+    f.service.store.bindProject('fixture', f.home, 'codex-space', f.service.config.value.baseUrl, 'codex-cli', '', false, nativeProject);
     f.service.store.db.exec("UPDATE agent_capture_periods SET startedAt='2025-01-01T00:00:00.000Z'; UPDATE capture_windows SET startedAt='2025-01-01T00:00:00.000Z'");
     const at = Date.now(), rows = [
         { type: 'session_meta', payload: { id: 'native', cwd: f.home, source: 'cli' } },

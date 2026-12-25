@@ -153,7 +153,8 @@ class DecisionExtra(JsonPart):  # extra column of the current conclusion
     user_labels: dict[str, str] = Field(default_factory=dict)  # member id -> display name
 
 
-class Decision(Entry):  # the current conclusion row plus child rows assembled on read
+class Decision(Entry):  # active conclusion with children, or a single conflict read by ID
+    parent_decision_id: str | None = Field(default=None, exclude=True)
     entry_type: Literal["decision"] = "decision"
     extra: DecisionExtra = Field(default_factory=DecisionExtra)
     history: list[DecisionCard] = Field(default_factory=list)  # ARCHIVED rows, oldest first

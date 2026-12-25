@@ -1,6 +1,6 @@
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { accountSpaces, Store, PluginService } from '../helpers/configured-service.ts';
+import { accountSpaces, codexProject, Store, PluginService } from '../helpers/configured-service.ts';
 import { Deliveries, type HistoryRecord } from '../../src/storage/deliveries.ts';
 import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -145,7 +145,8 @@ import { captureUploads } from '../helpers/capture-uploads.ts';
       const home = await mkdtemp(join(tmpdir(),'pm-auto-history-codex-')), root='/project';
       const store = new Store(':memory:'), history = new HistoryService(store,{codexRoots:[home]});
       t.after(async()=>{history.close();store.close();await rm(home,{recursive:true,force:true});});
-      const {scopeId} = store.bindProject('P',root,'space','http://fixture','codex-cli');
+      const native = codexProject(store, root, ['parent'], 'P');
+      const {scopeId} = store.bindProject('P',root,'space','http://fixture','codex-cli','',false,native);
       const stamp=(n:number)=>'2026-12-01T00:00:'+String(n).padStart(2,'0')+'.000Z';
       const row=(type:string,payload:object,n:number)=>JSON.stringify({type,payload,ordinal:n,timestamp:stamp(n)})+'\n';
       const msg=(role:string,text:string,n:number)=>row('response_item',{type:'message',id:text,role,content:text},n);
@@ -192,7 +193,7 @@ import { captureUploads } from '../helpers/capture-uploads.ts';
 
   });
 
-  test('a WorkBuddy native final reply cannot reimport its expired Stop fallback under a second ID', async t => {
+  test('WorkBuddy reuses a native receipt after trace expiry for the same destination', async t => {
       const home = await mkdtemp(join(tmpdir(),'pm-history-workbuddy-')), directory = join(home,'.workbuddy/projects/test');
       await mkdir(directory,{recursive:true});
       const store = new Store(':memory:'), history = new HistoryService(store,{home}), deliveries = new Deliveries(store);
@@ -202,29 +203,30 @@ import { captureUploads } from '../helpers/capture-uploads.ts';
       const session = store.registerSession({agentType:'workbuddy',nativeSessionId:sessionId,cwd});
       const turn = store.startTurn(session.id,generation_id);
       store.db.prepare('INSERT INTO traces(sessionId,conversationId,sourceId,raw,message,createdAt,isLive) VALUES(?,?,?,?,?,?,1)')
-          .run(session.id,String(turn.id),'workbuddy:s:t:answer','{"hook_event_name":"Stop"}',
-              JSON.stringify({role:'assistant',content:'expired reply',chat_time:time}),time);
+          .run(session.id,String(turn.id),'workbuddy:s:message:a','{"type":"message","id":"a","status":"completed","workBuddyEnd":"final"}',
+              JSON.stringify({role:'assistant',id:'a',content:'expired reply',chat_time:time}),time);
       await writeFile(join(directory,'source.jsonl'),[
           {id:sessionId,sessionId,cwd},
-          {id:'q',type:'message',role:'user',sessionId,generation_id,timestamp:time,content:'prompt',providerData:{startsNewUserRequest:true}},
-          {id:'a',type:'message',role:'assistant',sessionId,generation_id,timestamp:time,status:'completed',content:'expired reply'},
+          {id:'q',type:'message',role:'user',sessionId,generation_id,timestamp:time,content:'prompt',providerData:{startsNewUserRequest:true,conversationRequestId:generation_id}},
+          {id:'a',type:'message',role:'assistant',sessionId,generation_id,timestamp:time,status:'completed',content:'expired reply',providerData:{conversationRequestId:generation_id}},
+          {type:'acp-terminal-state',requestId:generation_id,parentId:'a',stopReason:'end_turn',timestamp:time},
       ].map(row=>JSON.stringify(row)).join('\n'));
       t.mock.timers.enable({apis:['Date'],now:Date.parse('2025-05-01T00:00:00.000Z')});
       store.db.prepare('UPDATE turns SET completedAt=? WHERE id=?').run(time,turn.id);
       const queue = (space:string, records:HistoryRecord[]) => [...deliveries.sessionHistoryBatches(scopeId,space,sessionId,records,true)]
           .filter(id=>typeof id==='string').flatMap(id=>store.batch(id)!.messages.map(message=>message.content));
-      assert.deepEqual(queue('S',[{nativeSessionId:sessionId,sourceId:'workbuddy:s:t:answer'}]),['expired reply']);
-      deliveries.update(deliveries.nextPending()!,{status:'accepted',taskId:'hook'});
+      assert.deepEqual(queue('S',[{nativeSessionId:sessionId,sourceId:'workbuddy:s:message:a'}]),['expired reply']);
+      deliveries.update(deliveries.nextPending()!,{status:'accepted',taskId:'native'});
       const selected = await history.selectTurns(scopeId,time,time,1);
       assert.equal(selected.turns.length,1);
       assert.equal(store.expireLiveTraces(deliveries),1);
       const result = await history.materializeSelected(scopeId,selected.turns,time);
-      assert.deepEqual(result,{records:[{nativeSessionId:'s',sourceId:'workbuddy:s:t:user'}],skipped:0});
+      assert.deepEqual(result,{records:[{nativeSessionId:'s',sourceId:'workbuddy:s:message:q'}],skipped:0});
       const replay = await history.materializeSelected(scopeId,selected.turns,time,undefined,undefined,true);
       assert.deepEqual(queue('S',replay.records),['prompt']);
       store.bind(scopeId,'other','http://fixture');
       assert.deepEqual(queue('other',replay.records),['prompt','expired reply']);
-      assert.deepEqual(store.rows('SELECT sourceId FROM traces').map(row=>row.sourceId),['workbuddy:s:t:user']);
+      assert.deepEqual(store.rows('SELECT sourceId FROM traces').map(row=>row.sourceId),['workbuddy:s:message:q']);
   });
 
   test('local-only turns use stored message.chat_time and skip an entire turn with missing time', async t => {
@@ -315,8 +317,9 @@ import { captureUploads } from '../helpers/capture-uploads.ts';
           }
           await writeFile(join(roots,'rollout-'+id+'.jsonl'),rows.map(row=>JSON.stringify(row)).join('\n')+'\n');
       }
-      return {get service(){return service;},root,roots,time,sent,
-          bind: (id:string) => service.bindProject({root,agentType:'codex-cli',spaceId:id}),
+      const { id: hostProjectId } = codexProject(service.store, root, ['A', 'B']);
+      return {get service(){return service;},hostProjectId,roots,time,sent,
+          bind: (id:string) => service.bindProject({hostProjectId,agentType:'codex-cli',spaceId:id}),
           failNext(){failOnce=true;},async reopen(){await service.stop();service=open();mockCloud();}};
   }
 
@@ -387,7 +390,7 @@ import { captureUploads } from '../helpers/capture-uploads.ts';
       const local = await listen(createLocalServer(f.service));
       f.service.start();
       const response = await fetch(local+'/api/projects',{method:'POST',headers:{'Content-Type':'application/json'},
-          body:JSON.stringify({root:f.root,agentType:'codex-cli',spaceId:'fixture'})});
+          body:JSON.stringify({hostProjectId:f.hostProjectId,agentType:'codex-cli',spaceId:'fixture'})});
       assert.equal(response.status,200,await response.text());
       await t.waitFor(() => assert.equal(f.service.store.row('SELECT phase FROM auto_history_jobs')?.phase,'done'),{timeout:10000});
       assert.deepEqual(batches.flatMap(b => b.messages.map(m=>m.chat_time)),
@@ -460,7 +463,8 @@ import { captureUploads } from '../helpers/capture-uploads.ts';
    const data=join(dir,'data');let service=new PluginService(data,{home:dir,codexRoots:[sources]});
    t.after(async()=>{await service.stop();await rm(dir,{recursive:true,force:true});});
    service.configure({apiKey:'fixture-key',uploadMaxTokens:800}); accountSpaces(service, 'A','B');
-   const project=await service.bindProject({root,spaceId:'A',agentType:'codex-cli'});
+   const { id: hostProjectId } = codexProject(service.store, root, ['old', 'new']);
+   const project=await service.bindProject({hostProjectId,spaceId:'A',agentType:'codex-cli'});
    assert.equal(service.store.row('SELECT phase FROM auto_history_jobs')?.phase,'scan');
    assert.equal(service.store.rows('SELECT id FROM traces').length,0);
    let pauseAfterFirst = true;
@@ -507,7 +511,7 @@ import { captureUploads } from '../helpers/capture-uploads.ts';
    assert.ok(messages.every(message=>message.chat_time===originals.find(original=>original.content.startsWith(String(message.content).slice(0,4)))?.chat_time));
    await service.sync();assert.equal(uploads.length,4);
    service.unbind(project.scopeId,'B');
-   await service.bindProject({root,spaceId:'B',agentType:'codex-cli'});
+   await service.bindProject({hostProjectId,spaceId:'B',agentType:'codex-cli'});
    await service.sync();assert.equal(uploads.length,8);
    assert.ok(uploads.slice(4).every(body=>body.space_ids[0]==='B'));
    const frozen=service.store.rows("SELECT id,messages,attempts,status FROM batches WHERE uploaded=1 ORDER BY id");

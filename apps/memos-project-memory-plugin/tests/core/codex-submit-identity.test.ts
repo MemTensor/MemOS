@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, writeFile, appendFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { PluginService } from '../helpers/configured-service.ts';
+import { codexProject, PluginService } from '../helpers/configured-service.ts';
 import type { AgentEvent } from '../../src/adapters/types.ts';
 
 const timestamp = (n: number) => `2026-12-10T01:00:${String(n).padStart(2, '0')}.000Z`;
@@ -19,7 +19,8 @@ async function setup(t: TestContext) {
   await mkdir(root); await mkdir(sources);
   const service = new PluginService(join(home, 'data'), { home, codexRoots: [sources] });
   t.after(async () => { await service.stop(); await rm(home, { recursive: true, force: true }); });
-  service.store.bindProject('Project', root, 'space', service.config.value.baseUrl, 'codex-cli');
+  const native = codexProject(service.store, root, ['native']);
+  service.store.bindProject(native.name, root, 'space', service.config.value.baseUrl, 'codex-cli', '', false, native);
   service.store.db.exec("UPDATE agent_capture_periods SET startedAt='2025-01-01T00:00:00.000Z'; UPDATE capture_windows SET startedAt='2025-01-01T00:00:00.000Z'");
   const path = join(sources, 'rollout-native.jsonl');
   await writeFile(path, jsonl([row('session_meta', { id: 'native', cwd: root, source: 'cli' }, 0), start('old', 1), user('old', 2), end('old', 3)]));

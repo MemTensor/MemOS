@@ -8,7 +8,7 @@ import { type AgentEvent, type EventResult } from '../../src/adapters/types.ts';
 import { setTimeout as delay } from 'node:timers/promises';
 import { CloudClient } from '../../src/cloud/client.ts';
 import { Configuration } from '../../src/config/config.ts';
-import { PluginService, configureAgent } from '../helpers/configured-service.ts';
+import { PluginService, configureAgent, accountSpaces } from '../helpers/configured-service.ts';
 import { createLocalServer } from '../../src/server/http.ts';
 
 // hook-retrieval
@@ -33,6 +33,8 @@ import { createLocalServer } from '../../src/server/http.ts';
       { request: f.request, env: { HOME: '/nonexistent' }, emit: () => {} });
       assert.equal((f.events[0] as any).userInput, '  original input\nsecond line  ', agent);
       assert.match(typeof output === 'string' ? output : output.hookSpecificOutput.additionalContext, /MATCHED MEMORY/, agent);
+      assert.match(JSON.stringify(output), /standalone shell command without chaining/, agent);
+      assert.doesNotMatch(JSON.stringify(output), /retry once|retry hint/i, agent);
     }
   });
 
@@ -46,46 +48,47 @@ import { createLocalServer } from '../../src/server/http.ts';
     assert.ok(result.modifiedTransformedPrompt.endsWith('\n\nMATCHED MEMORY'));
   });
 
-  test('Grok submit emits recalled context through the shared retrieval path without repeating a same-turn search', async t => {
-    const home = await mkdtemp(join(tmpdir(), 'pm-grok-submit-retrieval-'));
+  test('Grok captures turns without automatic memory reads and still accepts explicit search', async t => {
+    const home = await mkdtemp(join(tmpdir(), 'pm-grok-capture-'));
     const service = new PluginService(join(home, 'data'), { home, codexRoots: [] });
     t.after(async () => { await service.stop(); await rm(home, { recursive: true, force: true }); });
     service.configure({ apiKey: 'fixture-key' });
+    accountSpaces(service, 'space');
     const cwd = join(home, 'project');
     service.store.bindProject('Project', cwd, 'space', service.config.value.baseUrl, 'grok-build');
-    const queries: string[] = [];
-    const recall = '个人记忆\nPERSONAL_RECALL\n\n项目记忆\nPROJECT_RECALL';
-    service.cloud.call = async (endpoint, body, identity) => {
-      assert.equal(endpoint, 'search/memory');
-      assert.equal(identity?.agentType, 'grok-build');
+    const calls: string[] = [];
+    service.cloud.call = async (endpoint, body) => {
+      calls.push(endpoint);
+      if (endpoint === 'get/memory') return { topic_detail_list: [] } as any;
       assert.deepEqual((body as any).space_ids, ['space']);
-      queries.push((body as any).query);
-      return { content: recall } as any;
+      assert.equal((body as any).query, 'explicit query');
+      return { content: 'PROJECT_RECALL' } as any;
     };
-    const request = Object.assign((event: AgentEvent) => service.event(event), {
-      activation: () => service.activation({ agentType: 'grok-build', nativeSessionId: 'native', cwd }),
-    });
-    const input = { sessionId: 'native', cwd, hookEventName: 'UserPromptSubmit', promptId: 'turn-one', prompt: '  Grok original question  ' };
-    for (let i = 0; i < 2; i++) {
-      const output: any = await processHook('grok-build', input, { request });
-      assert.equal(output.hookSpecificOutput.hookEventName, 'UserPromptSubmit');
-      assert.ok(output.hookSpecificOutput.additionalContext.endsWith(recall));
-      assert.match(output.hookSpecificOutput.additionalContext, /MemOS usage guidance/);
+    const request = (event: AgentEvent) => service.event(event);
+    const input = { sessionId: 'native', cwd, promptId: 'turn-one' };
+    const hook = (hookEventName: string, fields = {}) =>
+      processHook('grok-build', { ...input, hookEventName, ...fields }, { request });
+    await hook('SessionStart');
+    await hook('UserPromptSubmit', { prompt: 'ordinary question' });
+    await hook('PostToolUse', { toolName: 'read_file', toolUseId: 'call', toolResult: 'source' });
+    assert.deepEqual(calls, []);
+    const session = service.store.row("SELECT id,currentTurnId FROM sessions WHERE nativeSessionId='native'")!;
+    const result = await service.search({ sessionId: String(session.id), conversationId: String(session.currentTurnId), query: 'explicit query' });
+    assert.equal(result.data?.content, 'PROJECT_RECALL');
+    await hook('Stop', { lastAssistantMessage: 'answer' });
+    await hook('SessionEnd');
+    assert.deepEqual(calls, ['search/memory']);
+    assert.ok(service.store.row("SELECT 1 FROM traces WHERE message LIKE '%ordinary question%'"));
+  });
+
+  test('Grok never emits hook guidance or memory, even with a cached service response', async () => {
+    const f = fixture();
+    for (const hookEventName of ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'PostToolUseFailure', 'Stop']) {
+      const output = await processHook('grok-build', { sessionId: 'native', cwd: '/project', hookEventName,
+        promptId: 'turn', prompt: 'question' }, { request: f.request, emit: () => assert.fail(hookEventName) });
+      assert.equal(output, '');
     }
-    assert.deepEqual(queries, [input.prompt]);
-    const tool: any = await processHook('grok-build', { sessionId: 'native', cwd, promptId: input.promptId,
-      hookEventName: 'PostToolUse', toolName: 'read_file', toolCallId: 'call', toolResult: 'source' }, { request });
-    assert.ok(tool.hookSpecificOutput.additionalContext.endsWith(recall));
-    assert.equal(queries.length, 1, 'tool events reuse the shared current-turn retrieval cache');
-    await processHook('grok-build', { ...input, promptId: 'turn-two', prompt: 'next question' }, { request });
-    assert.deepEqual(queries, [input.prompt, 'next question']);
-    await processHook('grok-build', { ...input, promptId: 'turn-three', prompt: '   ' }, { request });
-    assert.equal(queries.length, 2, 'empty user input does not query the cloud');
-    await processHook('grok-build', { ...input, promptId: 'turn-four', isMeta: true }, { request });
-    assert.equal(queries.length, 2, 'injected messages do not query the cloud');
-    service.cloud.call = async () => { throw new Error('fixture cloud unavailable'); };
-    const failed: any = await processHook('grok-build', { ...input, promptId: 'turn-five' }, { request });
-    assert.doesNotMatch(JSON.stringify(failed), /PERSONAL_RECALL|PROJECT_RECALL/, 'a failed new turn never reuses earlier recall');
+    assert.ok(f.events.every(event => event.userInput === undefined));
   });
 
   test('empty or synthetic submissions do not carry a search query', async () => {
@@ -94,6 +97,72 @@ import { createLocalServer } from '../../src/server/http.ts';
       await processHook('qwen-code', { session_id: 'native', cwd: '/project', hook_event_name: 'UserPromptSubmit', ...input }, { request: f.request });
       assert.equal((f.events[0] as any).userInput, undefined);
     }
+  });
+
+  for (const agent of ['workbuddy', 'codebuddy-cli', 'kimi-code']) test(`${agent} emits a structured startup overview before acknowledging delivery`, async () => {
+    const input = { session_id: 'native', hook_event_name: 'SessionStart', source: 'startup',
+      ...(agent === 'kimi-code' ? { cwd: '/project' } : {}) };
+    const env = agent === 'kimi-code' ? { HOME: '/nonexistent' } : { CODEBUDDY_PROJECT_DIR: '/project' };
+    const calls: string[] = [];
+    const request = Object.assign(async (event: AgentEvent) => {
+      calls.push(event.event, event.cwd);
+      return { sessionId: '', conversationId: null, overview: 'STARTUP OVERVIEW', context: '' };
+    }, {
+      activation: async (_agent: string, cwd: string) => cwd === '/project',
+      delivered: async () => { calls.push('delivered'); },
+    });
+    await processHook(agent, input, { env, request, emit: output => {
+      const { hookSpecificOutput } = output as { hookSpecificOutput: { hookEventName: string; additionalContext: string } };
+      assert.equal(hookSpecificOutput.hookEventName, 'SessionStart');
+      assert.match(hookSpecificOutput.additionalContext, /STARTUP OVERVIEW/);
+      calls.push('emitted');
+    } });
+    assert.deepEqual(calls, ['session-start', '/project', 'emitted', 'delivered']);
+  });
+
+  test('CodeBuddy delivers first-turn retrieval only on submit even when startup sees the same cached result', async () => {
+    const { request } = fixture();
+    const input = { session_id: 'native', cwd: '/project' };
+    const submit = await processHook('codebuddy-cli', { ...input, hook_event_name: 'UserPromptSubmit', prompt: 'question' }, { request });
+    const start = await processHook('codebuddy-cli', { ...input, hook_event_name: 'SessionStart', source: 'startup' }, { request });
+    assert.match(JSON.stringify(start), /OLD OVERVIEW/);
+    assert.doesNotMatch(JSON.stringify(start), /MATCHED MEMORY/);
+    assert.equal(JSON.stringify(submit).match(/MATCHED MEMORY/g)?.length, 1);
+  });
+
+  test('CodeBuddy preserves cached retrieval on resume and unspecified sources, and leaves other agents unchanged', async () => {
+    const { request } = fixture();
+    const input = { session_id: 'native', cwd: '/project', hook_event_name: 'SessionStart' };
+    for (const source of ['resume', 'compact', 'unknown', undefined]) {
+      const output = await processHook('codebuddy-cli', { ...input, source }, { request });
+      assert.match(JSON.stringify(output), /OLD OVERVIEW.*MATCHED MEMORY/);
+    }
+    const other = await processHook('workbuddy', { ...input, source: 'startup' }, { request });
+    assert.match(JSON.stringify(other), /OLD OVERVIEW.*MATCHED MEMORY/);
+  });
+
+  test('Kimi retains plain text for prompts and silent output for other hooks', () => {
+    const result = { sessionId: 's', conversationId: 't', overview: '', context: 'RETRIEVAL' };
+    assert.equal(hookOutput('kimi-code', 'UserPromptSubmit', result), 'RETRIEVAL');
+    assert.equal(hookOutput('kimi-code', 'Stop', result), '');
+    assert.equal(hookOutput('kimi-code', 'SessionStart', { ...result, context: '' }), '');
+  });
+
+  for (const agent of ['workbuddy', 'codebuddy-cli']) test(`${agent} directory fallback is limited to unambiguous startup events`, async () => {
+    const f = fixture();
+    const input = { session_id: 'native', hook_event_name: 'SessionStart' };
+    const options = { request: f.request, env: { CODEBUDDY_PROJECT_DIR: '/fallback' } };
+    for (const fields of [{ cwd: '/explicit' }, { workspaceRoot: '/explicit' }, { workspace_roots: ['/explicit'] }]) {
+      await processHook(agent, { ...input, ...fields }, options);
+      assert.equal(f.events.at(-1)?.cwd, '/explicit');
+    }
+    const missing = /unambiguous workspace path required/;
+    for (const env of [{}, { CODEBUDDY_PROJECT_DIR: 'relative' }, { CLAUDE_PROJECT_DIR: '/other' }])
+      await assert.rejects(processHook(agent, input, { ...options, env }), missing);
+    await assert.rejects(processHook(agent, { ...input, workspacePaths: ['/one', '/two'] }, options), missing);
+    await assert.rejects(processHook(agent, { ...input, hook_event_name: 'UserPromptSubmit' }, options), missing);
+    await assert.rejects(processHook('qwen-code', input, options), missing);
+    assert.equal(f.events.length, 3);
   });
 
   test('WorkBuddy search input excludes its native user envelope', async () => {

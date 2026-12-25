@@ -460,7 +460,7 @@ class PostgresProjectDB(BaseProjectDB):
                     # An entry may belong to several Topics: fan it out once per Topic so the
                     # newest N are picked per Topic, then append it to each Topic of the page.
                     sql.preview_entries(self.schema),
-                    (list(topics), int(EntryStatus.ACTIVE), preview_size),
+                    (space_id, list(topics), int(EntryStatus.ACTIVE), preview_size),
                 )
                 attach_entries(
                     topics, entries_from_rows(cur, cur.fetchall(), False, schema=self.schema)
@@ -505,7 +505,7 @@ class PostgresProjectDB(BaseProjectDB):
 
     def get_entry(self, entry_id: str, *, cur: Any | None = None) -> AnyEntry | None:
         with self._cursor(cur) as cur:
-            # A child row id resolves to its decision in the same statement.
+            # Only archived IDs redirect. Search exposes conflicts as individual decisions.
             execute_lookup(cur, sql.get_entry(self.schema), (entry_id, int(EntryStatus.ACTIVE)))
             rows = cur.fetchall()
             if not rows and entry_id.startswith("decision_"):

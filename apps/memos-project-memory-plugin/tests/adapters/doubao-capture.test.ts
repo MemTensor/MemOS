@@ -142,3 +142,15 @@ test('2.41 task snapshot can complete a missing journal final after task evictio
   assert.equal(await read(task(4),empty),'complete');
   assert.equal(store.batches()[0]?.messages.at(-1)?.content,'recovered');
 });
+
+test('Doubao ignores standalone reasoning between a call and its result without shifting native positions',async t=>{
+  const {home,store,first,save}=await fixture(t);
+  await save([call,{role:'assistant',reasoning_content:'PRIVATE_REASONING_MARKER'},result,
+    {role:'assistant',content:'done',reasoning_content:'PRIVATE_REASONING_MARKER'},boundary]);
+  assert.equal(await captureDoubaoTurn(store,first,home),'complete');
+  assert.equal(await captureDoubaoTurn(store,first,home),'complete');
+  const traces=store.rows('SELECT sourceId,raw,message FROM traces ORDER BY id');
+  assert.deepEqual(traces.map(row=>row.sourceId),[0,1,3,4].map(i=>'doubao:200:'+i));
+  assert.doesNotMatch(JSON.stringify([traces,store.batches()]),/PRIVATE_REASONING_MARKER/);
+  assert.deepEqual(store.batches()[0]!.messages.map(m=>m.role),['user','assistant','tool','assistant']);
+});

@@ -59,9 +59,9 @@ test('WorkBuddy removes internal records before attribution and keeps a unique r
   t.after(()=>rm(dir,{recursive:true,force:true}));
   const path=join(dir,'s.jsonl');
   await writeFile(path,[
-    {type:'message',id:'q',sessionId:'s',...question},
+    {type:'message',id:'q',sessionId:'s',...question,timestamp:Date.now(),providerData:{startsNewUserRequest:true,conversationRequestId:'real'}},
     {...summary,turn_id:'wrong'},
-    {type:'message',id:'a',sessionId:'s',...answer,providerData:{conversationRequestId:'real'}},
+    {type:'message',id:'a',sessionId:'s',...answer,timestamp:Date.now(),providerData:{conversationRequestId:'real'}},
   ].map(row=>JSON.stringify(row)).join('\n')+'\n');
   const event=await normalizeHook('workbuddy',{...hook,transcript_path:path});
   assert.deepEqual(event.records?.filter(r=>r.message).map(r=>[r.nativeTurnId,r.message!.content]),[['real',question.content],['real',answer.content]]);
@@ -119,12 +119,14 @@ test('WorkBuddy keeps an earlier answer out of the next unanswered turn across c
   store.bindProject('P',dir,'space','http://fixture','workbuddy');
   const path=join(dir,'s.jsonl'), now=Date.now()+100;
   const rows=[
-    {id:'u1',role:'user',content:'first'},
-    {id:'a1',role:'assistant',content:'first answer',status:'completed'},
+    {id:'u1',role:'user',content:'first',providerData:{startsNewUserRequest:true,conversationRequestId:'t1'}},
+    {id:'a1',role:'assistant',content:'first answer',status:'completed',providerData:{conversationRequestId:'t1'}},
+    {type:'acp-terminal-state',requestId:'t1',parentId:'a1',stopReason:'end_turn'},
     {...summary,id:'internal',providerData:{...summary.providerData,compactType:'pre-message-auto'}},
-    {id:'u2',role:'user',content:'second',generation_id:'second'},
+    {id:'u2',role:'user',content:'second',providerData:{startsNewUserRequest:true,conversationRequestId:'second'}},
   ];
   await writeFile(path,rows.map((r,i)=>JSON.stringify({type:'message',sessionId:'s',timestamp:now+i,...r})).join('\n')+'\n');
+  captureTurn(store,await normalizeHook('workbuddy',{...hook,hook_event_name:'SessionEnd',cwd:dir,transcript_path:path}),true);
   for(let i=0;i<2;i++){
     const event=await normalizeHook('workbuddy',{...hook,cwd:dir,transcript_path:path,generation_id:'second'});
     captureTurn(store,event,true);
@@ -140,7 +142,7 @@ test('WorkBuddy defers the whole ambiguous fragment, including unkeyed tool outp
   t.after(()=>rm(dir,{recursive:true,force:true}));
   const path=join(dir,'s.jsonl');
   const rows=[question,summary,{...answer,generation_id:'one'},{type:'function_call_result',callId:'tool',output:'private'},
-    {...answer,generation_id:'two'},{role:'user',content:'next',generation_id:'next'}];
+    {...answer,generation_id:'two'},{type:'message',role:'user',content:'next',timestamp:Date.now(),providerData:{startsNewUserRequest:true,conversationRequestId:'next'}}];
   await writeFile(path,rows.map((r,i)=>JSON.stringify({id:String(i),sessionId:'s',...r})).join('\n')+'\n');
   const e=await normalizeHook('workbuddy',{...hook,transcript_path:path,generation_id:'next'});
   assert.deepEqual(e.records?.filter(r=>r.message).map(r=>r.message!.content),['next']);
@@ -152,17 +154,19 @@ test('WorkBuddy reuses the same first request when a submit is followed by compa
   store.bindProject('P',dir,'space','http://fixture','workbuddy');
   const path=join(dir,'s.jsonl'),now=Date.now()+100;
   const rows=[
-    {id:'u1',role:'user',content:'first'},
-    {id:'a1',role:'assistant',content:'first answer',status:'completed',generation_id:'t1'},
+    {id:'u1',role:'user',content:'first',providerData:{startsNewUserRequest:true,conversationRequestId:'t1'}},
+    {id:'a1',role:'assistant',content:'first answer',status:'completed',providerData:{conversationRequestId:'t1'}},
+    {type:'acp-terminal-state',requestId:'t1',parentId:'a1',stopReason:'end_turn'},
     {...summary,id:'internal'},
     {id:'u2',role:'user',content:'second',providerData:{startsNewUserRequest:true,conversationRequestId:'t2'}},
-    {id:'a2',role:'assistant',content:'second answer',status:'completed',generation_id:'t2'},
+    {id:'a2',role:'assistant',content:'second answer',status:'completed',providerData:{conversationRequestId:'t2'}},
+    {type:'acp-terminal-state',requestId:'t2',parentId:'a2',stopReason:'end_turn'},
   ];
   const write=(n:number)=>writeFile(path,rows.slice(0,n).map((r,i)=>JSON.stringify({type:'message',sessionId:'s',timestamp:now+i,...r})).join('\n')+'\n');
   const event={...hook,cwd:dir,transcript_path:path,generation_id:'t2'};
-  await write(2);
+  await write(3);
   captureTurn(store,await normalizeHook('workbuddy',{...event,hook_event_name:'UserPromptSubmit',prompt:'second'}),true);
-  await write(5);
+  await write(rows.length);
   captureTurn(store,await normalizeHook('workbuddy',event),true);
   const saved=store.rows("SELECT u.nativeKey,json_extract(t.message,'$.content') AS content FROM traces t JOIN turns u ON t.conversationId=u.id ORDER BY t.id");
   assert.deepEqual(saved.map(r=>[r.nativeKey,r.content]),[['t1','first'],['t1','first answer'],['t2','second'],['t2','second answer']]);

@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { readCodexRollout } from '../../src/adapters/codex-cli/rollout.ts';
-import { PluginService } from '../helpers/configured-service.ts';
+import { codexProject, PluginService } from '../helpers/configured-service.ts';
 import { createLocalServer } from '../../src/server/http.ts';
 
 const row = (type: string, payload: object, ordinal: number) => ({ type, payload, ordinal, timestamp: new Date(Date.UTC(2026, 0, 1) + ordinal * 1000).toISOString() });
@@ -18,20 +18,21 @@ const turn = (id: string, ordinal: number, content = id) => [
   row('event_msg', { type: 'task_complete', turn_id: id }, ordinal + 3),
 ];
 const jsonl = (rows: unknown[]) => rows.map(value => JSON.stringify(value)).join('\n') + '\n';
-async function fixture(t: test.TestContext, configure = false) {
+async function fixture(t: test.TestContext, sessions: string[], configure = false) {
   const directory = await mkdtemp(join(tmpdir(), 'pm-codex-incremental-'));
   const sources = join(directory, 'sources'), project = join(directory, 'project');
   await mkdir(sources); await mkdir(project);
   const service = new PluginService(join(directory, 'data'), { codexRoots: [sources] });
   if (configure) service.configure({apiKey:'fixture'});
-  service.store.bindProject('Project', project, 'A', service.config.value.baseUrl, 'codex-cli');
+  const native = codexProject(service.store, project, sessions);
+  const { scopeId } = service.store.bindProject(native.name, project, 'A', service.config.value.baseUrl, 'codex-cli', '', false, native);
   service.store.db.exec("UPDATE agent_capture_periods SET startedAt='2025-01-01T00:00:00.000Z'; UPDATE capture_windows SET startedAt='2025-01-01T00:00:00.000Z'");
   t.after(async () => { await service.stop(); await rm(directory, { recursive: true, force: true }); });
-  return { service, sources, project };
+  return { service, sources, project, scopeId };
 }
 
 test('a Codex rollout appended after acceptance queues just the late record at its source time', async t => {
-  const {service,sources,project}=await fixture(t,true);
+  const {service,sources,project}=await fixture(t, ['accepted'], true);
   const path=join(sources,'rollout-accepted.jsonl');
   service.store.db.exec("UPDATE bindings SET boundAt='2025-01-01T00:00:00.000Z',captureStartsAt='2025-01-01T00:00:00.000Z'");
   await writeFile(path,jsonl([meta('accepted',project),...turn('first',1)]));
@@ -52,7 +53,7 @@ test('a Codex rollout appended after acceptance queues just the late record at i
 });
 
 test('an appended Codex turn leaves unrelated rounds, trace ownership and batches untouched', async t => {
-  const { service, sources, project } = await fixture(t);
+  const { service, sources, project } = await fixture(t, ['active', 'unrelated']);
   const path = join(sources, 'rollout-active.jsonl');
   await writeFile(path, jsonl([meta('active', project), ...turn('first', 1)]));
   await writeFile(join(sources, 'rollout-unrelated.jsonl'), jsonl([meta('unrelated', project), ...turn('untouched', 1)]));
@@ -60,6 +61,7 @@ test('an appended Codex turn leaves unrelated rounds, trace ownership and batche
   const other = service.store.row("SELECT * FROM codex_rounds WHERE rootTurnId='untouched'")!;
   const old = service.store.row("SELECT * FROM codex_rounds WHERE rootTurnId='first'")!;
   const snapshots = service.store.rows('SELECT * FROM batches ORDER BY id');
+  assert.equal(snapshots.length, 2);
   service.store.db.exec(`CREATE TEMP TRIGGER unrelated_trace_update BEFORE UPDATE ON traces
     WHEN OLD.conversationId IN ('${other.conversationId}','${old.conversationId}')
     BEGIN SELECT RAISE(ABORT,'unrelated trace was rewritten'); END`);
@@ -75,7 +77,7 @@ test('an appended Codex turn leaves unrelated rounds, trace ownership and batche
 });
 
 test('unchanged polling never fetches every persisted reader body or prepares every historical upload', async t => {
-  const { service, sources, project } = await fixture(t);
+  const { service, sources, project } = await fixture(t, ['stable']);
   await writeFile(join(sources, 'rollout-stable.jsonl'), jsonl([meta('stable', project), ...turn('stable-turn', 1)]));
   await service.codex.flush(true);
   const read = service.store.rows.bind(service.store);
@@ -88,7 +90,7 @@ test('unchanged polling never fetches every persisted reader body or prepares ev
 });
 
 test('cold Codex recovery keeps real HTTP health probes responsive during parsing and commits', { timeout: 60000 }, async t => {
-  const { service, sources, project } = await fixture(t);
+  const { service, sources, project } = await fixture(t, ['large']);
   await writeFile(join(sources, 'rollout-large.jsonl'), jsonl([meta('large', project),
     ...Array.from({ length: 300 }, (_, index) => turn('large-' + index, index * 4 + 1, 'x'.repeat(24000))).flat()]));
   const server = createLocalServer(service);
@@ -111,11 +113,11 @@ test('cold Codex recovery keeps real HTTP health probes responsive during parsin
 });
 
 test('a binding change during background parsing preserves the local checkpoint without authorizing a new destination', async t => {
-  const { service, sources, project } = await fixture(t);
+  const { service, sources, project } = await fixture(t, ['rebound']);
   const path = join(sources, 'rollout-rebind.jsonl');
   await writeFile(path, jsonl([meta('rebound', project), ...turn('before-rebind', 1)]));
   const work = service.codex.flush(true);
-  const scope = service.store.memory.resolve('codex-cli', project)!;
+  const scope = service.store.memory.resolve('codex-cli', project, true, 'rebound')!;
   service.store.unbind(scope.id, 'A');
   await work;
   assert.equal(service.store.rows('SELECT * FROM traces').length, 2);
@@ -128,7 +130,7 @@ test('a binding change during background parsing preserves the local checkpoint 
 });
 
 test('a partially committed recovery replays canonical messages once after restarting', async t => {
-  const { service, sources, project } = await fixture(t);
+  const { service, sources, project } = await fixture(t, ['restart']);
   const path = join(sources, 'rollout-restart.jsonl');
   await writeFile(path, jsonl([meta('restart', project), ...turn('one', 1), ...turn('two', 10)]));
   const apply = service.store.codex.apply.bind(service.store.codex);
@@ -153,7 +155,7 @@ test('a partially committed recovery replays canonical messages once after resta
 });
 
 test('an offline source move and a recovered read error keep canonical rounds complete', async t => {
-  const { service, sources, project } = await fixture(t);
+  const { service, sources, project } = await fixture(t, ['offline']);
   const path = join(sources, 'rollout-offline.jsonl'), archived = join(sources, 'rollout-archive.jsonl');
   const content = jsonl([meta('offline', project), ...turn('offline-turn', 1)]);
   await writeFile(path, content);
@@ -178,7 +180,7 @@ test('an offline source move and a recovered read error keep canonical rounds co
 });
 
 test('retention invalidates the Worker checkpoint cache and an append cannot restore expired message bodies', async t => {
-  const { service, sources, project } = await fixture(t);
+  const { service, sources, project } = await fixture(t, ['expiry']);
   const path = join(sources, 'rollout-expiry.jsonl');
   await writeFile(path, jsonl([meta('expiry', project), ...turn('expired-turn', 1, 'EXPIRED_BODY_MARKER')]));
   await service.codex.flush(true);
@@ -194,7 +196,7 @@ test('retention invalidates the Worker checkpoint cache and an append cannot res
 });
 
 test('completing a partial JSON line restores existing rounds and their upload batches, including after restart', async t => {
-  const { service, sources, project } = await fixture(t);
+  const { service, sources, project } = await fixture(t, ['partial']);
   const path = join(sources, 'rollout-partial-recovery.jsonl');
   await writeFile(path, jsonl([meta('partial', project), ...turn('one', 1), ...turn('two', 10)]));
   await service.codex.flush(true);
@@ -210,6 +212,7 @@ test('completing a partial JSON line restores existing rounds and their upload b
   try {
     await reopened.codex.flush(true);
     assert.ok(reopened.store.rows('SELECT captureStatus FROM codex_rounds').every(r => r.captureStatus === 'complete'));
+    assert.equal(reopened.store.batches().length, 2);
     assert.ok(reopened.store.batches().every(batch => batch.status === 'pending'));
     assert.deepEqual(reopened.store.rows('SELECT id,sourceId FROM traces ORDER BY id'), ids);
     await reopened.codex.flush(true);
@@ -218,7 +221,7 @@ test('completing a partial JSON line restores existing rounds and their upload b
 });
 
 test('late root attribution moves an execution atomically and preserves canonical message identities', async t => {
-  const { service, sources, project } = await fixture(t);
+  const { service, sources, project } = await fixture(t, ['root-correction']);
   const path = join(sources, 'rollout-root-correction.jsonl');
   await writeFile(path, jsonl([meta('root-correction', project), ...turn('execution', 1)]));
   await service.codex.flush(true);
@@ -236,7 +239,7 @@ test('late root attribution moves an execution atomically and preserves canonica
 });
 
 test('a new-session Hook arriving during capture is processed before its context returns', async t => {
-  const { service, sources, project } = await fixture(t);
+  const { service, sources, project } = await fixture(t, ['before-hook', 'concurrent-hook']);
   await writeFile(join(sources, 'rollout-before-hook.jsonl'), jsonl([meta('before-hook', project), ...turn('before', 1)]));
   await service.codex.flush(true);
   const capture = service.codex as unknown as {read(force: boolean): Promise<unknown>};
@@ -266,7 +269,7 @@ test('a new-session Hook arriving during capture is processed before its context
 });
 
 test('a warmed Hook validates only relevant sources when an unrelated directory is unreadable', async t => {
-  const { service, sources, project } = await fixture(t);
+  const { service, sources, project } = await fixture(t, ['hook-local']);
   const unrelated = join(sources, 'unrelated');
   await mkdir(unrelated);
   await writeFile(join(sources, 'rollout-hook-local.jsonl'), jsonl([meta('hook-local', project), ...turn('local', 1).slice(0, 2)]));
@@ -279,7 +282,7 @@ test('a warmed Hook validates only relevant sources when an unrelated directory 
 });
 
 test('native tool identity and initialization parse task bodies outside the HTTP event loop', async t => {
-  const { service, sources, project } = await fixture(t);
+  const { service, sources, project } = await fixture(t, ['tool-off-thread']);
   const path = join(sources, 'rollout-tool-off-thread.jsonl');
   const marker = 'TASK_BODY_WORKER_REGRESSION';
   await writeFile(path, jsonl([meta('tool-off-thread', project), ...turn('live-tool', 1, marker.repeat(3000)).slice(0, 2)]));
@@ -296,7 +299,7 @@ test('native tool identity and initialization parse task bodies outside the HTTP
 });
 
 test('host title metadata refreshes during idle capture without new Codex messages', async t => {
-  const { service, sources, project } = await fixture(t);
+  const { service, sources, project } = await fixture(t, ['title-only']);
   const index = join(sources, '..', 'session_index.jsonl');
   await writeFile(join(sources, 'rollout-title-only.jsonl'), jsonl([meta('title-only', project), ...turn('title-turn', 1)]));
   const title = (name: string, time: string) => JSON.stringify({id:'title-only', thread_name:name, updated_at:time}) + '\n';
@@ -309,7 +312,7 @@ test('host title metadata refreshes during idle capture without new Codex messag
 });
 
 test('concurrent identity requests share the Worker without mixing their replies', async t => {
-  const { service, sources, project } = await fixture(t);
+  const { service, sources, project } = await fixture(t, ['alpha', 'beta']);
   for (const id of ['alpha', 'beta']) await writeFile(join(sources, 'rollout-' + id + '.jsonl'),
     jsonl([meta(id, project), ...turn('live-' + id, id === 'alpha' ? 1 : 10).slice(0, 2)]));
   const [first, second, directory, started] = await Promise.all([
@@ -324,9 +327,8 @@ test('concurrent identity requests share the Worker without mixing their replies
 });
 
 test('DSH title metadata refreshes when there is no active Codex binding', async t => {
-  const { service, sources, project } = await fixture(t);
-  const scope = service.store.memory.resolve('codex-cli', project)!;
-  service.store.unbind(scope.id, 'A');
+  const { service, sources, project, scopeId } = await fixture(t, []);
+  service.store.unbind(scopeId, 'A');
   service.store.bindProject('DSH project', project, 'A', service.config.value.baseUrl, 'deepseek-harness');
   const session = service.store.registerSession({agentType:'deepseek-harness', nativeSessionId:'dsh-title', cwd:project});
   const home = join(sources, '..', 'dsh-home'), directory = join(home, 'storages/session_projcache/sessions');
@@ -344,7 +346,7 @@ test('DSH title metadata refreshes when there is no active Codex binding', async
 });
 
 test('late root attribution also migrates safely when the reader checkpoint must be rebuilt', async t => {
-  const {service, sources, project} = await fixture(t);
+  const {service, sources, project} = await fixture(t, ['root-reader-rebuild']);
   const path = join(sources, 'rollout-root-reader-rebuild.jsonl');
   await writeFile(path, jsonl([meta('root-reader-rebuild', project), ...turn('execution', 1)]));
   await service.codex.flush(true);
@@ -365,7 +367,7 @@ test('late root attribution also migrates safely when the reader checkpoint must
 });
 
 test('old unresolved receipts wait for regular polling, but a fresh Hook wakes the reader immediately', async t => {
-  const { service, sources, project } = await fixture(t);
+  const { service, sources, project } = await fixture(t, ['notices']);
   t.mock.timers.enable({apis:['Date'], now:Date.UTC(2026,1,1)});
   const path = join(sources,'rollout-notices.jsonl');
   await writeFile(path,jsonl([meta('notices',project), ...turn('first',1)]));
@@ -393,7 +395,7 @@ test('old unresolved receipts wait for regular polling, but a fresh Hook wakes t
 });
 
 test('background polling throttles only titles, leaving explicit refresh and capture immediate', async t => {
-  const { service } = await fixture(t);
+  const { service } = await fixture(t, []);
   t.mock.timers.enable({apis:['Date'], now:Date.UTC(2026,1,1)});
   const titles = t.mock.method(service,'refreshSessionTitles',async () => {});
   const reads = t.mock.method(service.codex,'flush',async () => false);
@@ -409,18 +411,18 @@ test('background polling throttles only titles, leaving explicit refresh and cap
   assert.equal(titles.mock.callCount(),3);
 });
 
-test('Codex reuses directory ownership only during selection and filters all records at the current window', async t => {
-  const { service, sources, project } = await fixture(t);
+test('Codex checks native session ownership during selection and filters all records at the current window', async t => {
+  const sessions = Array.from({ length: 4 }, (_, i) => 'same-dir-' + i);
+  const { service, sources, project } = await fixture(t, sessions);
   const { store, codex } = service;
   const start = row('event_msg',{},10).timestamp;
   store.db.prepare('UPDATE agent_capture_periods SET startedAt=?').run(start);
-      store.db.prepare('UPDATE capture_windows SET startedAt=?').run(start);
-  for (let i=0;i<4;i++) {
-    const id = 'same-dir-' + i;
+  store.db.prepare('UPDATE capture_windows SET startedAt=?').run(start);
+  for (const id of sessions) {
     await writeFile(join(sources,'rollout-' + id + '.jsonl'), jsonl([meta(id,project), ...turn(id+'-old',1), ...turn(id+'-at',9),
       ...Array.from({length:12},(_,j)=>turn(id+'-new-'+j,20+j*4)).flat()]));
   }
-  const resolve = t.mock.method(store.memory,'resolve');
+  const local = t.mock.method(store.memory,'local');
   const get = t.mock.method(store.memory,'get');
   const plan = await codex.plan(true);
   assert.equal(plan?.changedSnapshots.length,4);
@@ -429,16 +431,17 @@ test('Codex reuses directory ownership only during selection and filters all rec
     assert.equal(source.turns[0]!.records[0]!.message.chat_time,start);
     assert.ok(source.turns.every(item=>item.records.every(record=>record.message.chat_time! >= start)));
   }
-  // One directory lookup during selection and a fresh check before and after each file read.
-  assert.ok(resolve.mock.callCount() <= 1+4*2);
+  // Each session is checked during selection and around the file read, never per message.
+  assert.deepEqual(new Set(local.mock.calls.map(call => call.arguments[3])), new Set(sessions));
+  assert.ok(local.mock.callCount() <= sessions.length * 3);
   assert.ok(get.mock.callCount() < 30);
-  const scope = store.memory.resolve('codex-cli',project)!;
+  const scope = store.memory.resolve('codex-cli',project,true,sessions[0])!;
   store.unbind(scope.id,'A');
   assert.ok(await codex.plan(true));
 });
 
 test('incremental parsing keeps pending input and late turn corrections isolated from earlier checkpoints', async t => {
-  const { sources, project } = await fixture(t);
+  const { sources, project } = await fixture(t, ['isolation']);
   const path = join(sources, 'rollout-isolation.jsonl');
   const prompt = row('response_item', { type: 'message', id: 'prompt', role: 'user', content: 'question' }, 1);
   await writeFile(path, jsonl([meta('isolation', project), prompt]));
@@ -474,7 +477,7 @@ test('incremental parsing keeps pending input and late turn corrections isolated
 });
 
 test('an append skips serializing unchanged turns and still detects a correction to an earlier answer', async t => {
-  const { service, sources, project } = await fixture(t);
+  const { service, sources, project } = await fixture(t, ['compare']);
   const path = join(sources, 'rollout-compare.jsonl');
   await writeFile(path, jsonl([meta('compare', project), ...turn('stable', 1), ...turn('revised', 5)]));
   await service.codex.flush(true);
@@ -488,4 +491,38 @@ test('an append skips serializing unchanged turns and still detects a correction
   assert.deepEqual(plan?.changedSnapshots[0]?.turns.map(item => item.nativeTurnId), ['revised', 'new']);
   assert.equal(plan?.changedSnapshots[0]?.turns[0]?.records[1]?.message.content, 'corrected');
   assert.ok(!stringify.mock.calls.some(call => call.arguments[0]?.nativeTurnId === 'stable'));
+});
+
+test('Codex resumes an older checkpoint without copying reasoning into new rounds or retrying an accepted answer', async t => {
+  const {service,sources,project}=await fixture(t, ['filtered'], true);
+  const {store,deliveries}=service;
+  store.db.exec("UPDATE bindings SET boundAt='2025-01-01T00:00:00.000Z',captureStartsAt='2025-01-01T00:00:00.000Z'");
+  const path=join(sources,'rollout-filter.jsonl');
+  await writeFile(path,jsonl([meta('filtered',project),...turn('first',1)]));
+  await service.codex.flush(true);
+  deliveries.queueLive();
+  const original=deliveries.nextPending()!;
+  deliveries.update(original,{status:'accepted',attempts:1,taskId:'first'});
+  const checkpoint=JSON.parse(String(store.row('SELECT state FROM codex_sources WHERE path=?',path)!.state));
+  const old=checkpoint.parser.snapshot.turns[0];
+  const reasoning={type:'reasoning',summary:[{type:'summary_text',text:'PRIVATE_REASONING_MARKER'}]};
+  old.records.push({...old.records[1],sourceId:'legacy-reasoning',raw:row('response_item',reasoning,3),
+    message:{role:'assistant',channel:'analysis',content:[{type:'reasoning',text:'PRIVATE_REASONING_MARKER'}]}});
+  store.db.prepare("UPDATE codex_sources SET state=?,updatedAt='2026-01-02' WHERE path=?").run(JSON.stringify(checkpoint),path);
+  await appendFile(path,jsonl([
+    row('event_msg',{type:'task_started',turn_id:'next'},5),
+    row('response_item',{type:'message',role:'user',id:'q',content:'next'},6),
+    row('response_item',reasoning,7),
+    row('response_item',{type:'message',role:'assistant',phase:'commentary',id:'p',content:'working'},8),
+    row('response_item',{type:'message',role:'assistant',phase:'final_answer',id:'a',content:'done'},9),
+    row('event_msg',{type:'task_complete',turn_id:'next'},10),
+  ]));
+  for(let i=0;i<2;i++){ await service.codex.flush(true); deliveries.queueLive(); }
+  const session=store.row("SELECT id FROM sessions WHERE nativeSessionId='filtered'")!;
+  const detail=store.sessionDetail(String(session.id),1,10,'turn');
+  assert.equal(detail.total,2);
+  assert.doesNotMatch(JSON.stringify([detail,store.rows('SELECT state FROM codex_sources'),store.rows('SELECT raw,message FROM traces')]),/PRIVATE_REASONING_MARKER/);
+  assert.equal(store.row('SELECT messages FROM batches WHERE id=?',original.batchId)?.messages,original.messages);
+  const pending=deliveries.pending().flatMap(batch=>JSON.parse(batch.messages));
+  assert.deepEqual(pending.map(m=>[m.content,m.chat_time]),['next','working','done'].map((text,i)=>[text,row('',{},[6,8,9][i]!).timestamp]));
 });

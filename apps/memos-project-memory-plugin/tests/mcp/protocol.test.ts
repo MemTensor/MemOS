@@ -1,6 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { handleMcp } from '../../src/mcp/server.ts';
+test('MCP write and status descriptions distinguish partial acceptance from processing failure', async () => {
+    const list = await handleMcp({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
+    const descriptions = new Map<string, string>(list!.result.tools.map((tool: {name: string; description: string}) => [tool.name, tool.description]));
+    for (const name of ['add_materials', 'add_conclusions']) {
+        const description = descriptions.get(name)!;
+        assert.match(description, /data\.deliveries.*PARTIAL/);
+        assert.match(description, /Do not resubmit accepted or uncertain writes/i);
+    }
+    const status = descriptions.get('get_task_status')!;
+    assert.match(status, /TASK_FAILED/);
+    assert.match(status, /query error does not establish that the original submission failed/i);
+});
 test('MCP exposes exactly the eight project tools and rejects the former CLI dispatcher', async () => {
     const list = await handleMcp({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
     assert.deepEqual(list!.result.tools.map((tool: {

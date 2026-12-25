@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
 import type { Message } from '../types.ts';
+import { withoutReasoning, reasoningTypes } from '../_shared/reasoning.ts';
 import { stripImages } from '../_shared/image-content.ts';
 import { normalizeCodexContent, codexRecordRaw } from './content-normalizer.ts';
 import { filterBindRecords } from '../_shared/bind-records.ts';
@@ -18,6 +19,29 @@ const controlEvents = new Set(['token_count', 'thread_settings_applied', 'agent_
 
 function initialState(sourcePath = ''): CodexParserState {
     return { snapshot: { nativeSessionId: '', cwd: '', sourceKind: 'unknown', sourcePath, turns: [], gaps: [] }, pending: [], lineNumber: 0 };
+}
+/** Filter the in-memory copy when resuming an older reader. Keep its offsets and
+ * native ordinals so the next append does not replay already accepted turns. */
+export function filterRecoveredReasoning(parser: CodexParserState) {
+    for (const turn of parser.snapshot.turns) {
+        turn.records = turn.records.flatMap(record => {
+            const message = withoutReasoning(record.message);
+            if (message === record.message) return [record];
+            if (!nonempty(message.content) && !message.tool_calls?.length) return [];
+            return [{ ...record, message, raw: codexRecordRaw(record.raw, message) }];
+        });
+    }
+    parser.pending = parser.pending.filter(entry => {
+        const raw = object(entry.raw), payload = object(raw.payload);
+        const item = payload.type === 'item_completed' ? object(payload.item) : payload;
+        if (reasoningTypes.has(String(item.type))) return false;
+        if (item.role !== 'assistant' && !['AgentMessage', 'agent_message'].includes(item.type)) return true;
+        const content = item.type === 'agent_message' ? item.message : item.content;
+        const message = withoutReasoning({ ...item, role: 'assistant', content });
+        if (!nonempty(message.content) && !message.tool_calls?.length) return false;
+        entry.raw = { ...codexRecordRaw(raw, message), timestamp: raw.timestamp };
+        return true;
+    });
 }
 // Late events can revise turn ownership, child status and message timestamps.
 // Raw payloads, message content and tool calls are only read or replaced on append.
@@ -69,13 +93,6 @@ function ensureTurn(state: CodexParserState, id: string, payload: Record<string,
     return turn;
 }
 function nonempty(value: unknown): boolean { return Array.isArray(value) ? value.length > 0 : typeof value === 'string' ? value.length > 0 : value != null; }
-function renderText(value: unknown): string {
-    if (typeof value === 'string') return value;
-    if (Array.isArray(value)) return value.map(renderText).join('');
-    const part = object(value);
-    if (part.type === 'encrypted_content') return '';
-    return typeof part.text === 'string' ? part.text : '';
-}
 function comparisonContent(value: unknown): string {
     if (!Array.isArray(value)) return JSON.stringify(typeof value === 'string' ? [{ type: 'text', text: value }] : value);
     return JSON.stringify(value.map(part => {
@@ -178,14 +195,9 @@ function parseItem(state: CodexParserState, raw: Record<string, any>, payload: R
         appendRecord(state, turn, raw, payload, { role, content, ...(payload.phase ? { phase: payload.phase } : {}), ...(payload.channel ? { channel: payload.channel } : {}) }, ordinal, timestamp, 'message');
         return;
     }
-    if (type === 'reasoning' || type === 'Reasoning') {
-        const summary = payload.summary ?? payload.summary_text;
-        const readable = renderText(summary);
-        appendRecord(state, turn, raw, payload, { role: 'assistant', channel: 'analysis', content: readable ? [{ type: 'reasoning', text: readable }] : [{ type: 'redacted_thinking' }] }, ordinal, timestamp, 'reasoning');
-        return;
-    }
     if (type === 'agent_message') {
-        const content = normalizeCodexContent({ ...payload, role: 'assistant' }).content;
+        const normalized = normalizeCodexContent({ ...payload, role: 'assistant' });
+        const content = withoutReasoning({ role: 'assistant', content: normalized.content }, payload).content;
         if (nonempty(content)) appendRecord(state, turn, raw, payload, { role: 'assistant', channel: 'agent_message', content, agent_author: payload.author, agent_recipient: payload.recipient }, ordinal, timestamp, 'agent-message');
         return;
     }
@@ -298,7 +310,8 @@ function consume(state: CodexParserState, value: unknown, ordinal: number): void
         addGap(state, `unknown_event:${String(raw.type)}:${String(payload.type ?? '')}:${ordinal}`, findTurn(state, explicitTurn ?? state.activeTurnId));
         return;
     }
-    if (controlItems.has(String(item.type)) || item.type === 'message' && !['user', 'assistant'].includes(String(item.role))) return;
+    if (reasoningTypes.has(String(item.type)) || controlItems.has(String(item.type))
+        || item.type === 'message' && !['user', 'assistant'].includes(String(item.role))) return;
     const itemMeta = object(item.internal_chat_message_metadata_passthrough);
     const turnId = text(item.turn_id) ?? text(itemMeta.turn_id) ?? explicitTurn ?? state.activeTurnId;
     if (!turnId) { state.pending.push({ raw, ordinal }); return; }
@@ -329,6 +342,7 @@ function consumeLines(state: CodexParserState, content: string): void {
             const role = item.type === 'UserMessage' ? 'user' : item.type === 'AgentMessage' ? 'assistant' : item.role;
             if (role !== 'user' && role !== 'assistant') continue;
             const normalized = normalizeCodexContent({ ...item, role });
+            if (role === 'assistant') normalized.content = withoutReasoning({ role, content: normalized.content }, item).content;
             if (normalized.unresolved) {
                 const turnId = text(item.turn_id) ?? text(object(item.internal_chat_message_metadata_passthrough).turn_id) ?? text(payload.turn_id) ?? state.activeTurnId;
                 addGap(state, `content_unresolved:${ordinal}`, findTurn(state, turnId));

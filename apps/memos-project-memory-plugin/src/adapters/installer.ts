@@ -8,6 +8,8 @@ import { dirname, join, delimiter } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { warn } from '../runtime/deploy-log.ts';
+import { checkGrokRoute, grokHome, grokWarnings, moveGrokHooks } from './grok-build/install.ts';
 import { cursorCutoverDate } from './cursor-cli/profile.ts';
 import { profiles, getProfile, defaultAdapterIds } from './registry.ts';
 import { skillBundle } from './_shared/skill-bundle.ts';
@@ -30,6 +32,7 @@ async function exists(path:string):Promise<boolean>{try{await access(path);retur
 async function json(path:string):Promise<Record<string,unknown>>{try{return object(JSON.parse(await readFile(path,'utf8')));}catch(error){if(object(error).code==='ENOENT')return {};throw error;}}
 function targetPath(profile:AdapterProfile,relative:string,options:Options):string{
  const home=options.home ?? homedir();
+ if(profile.id==='grok-build'&&relative.startsWith('.grok/'))return join(grokHome(home),relative.slice(6));
  if(!options.home){
   const overrides:Record<string,[string,string]>={'codex-cli':['CODEX_HOME','.codex'],'copilot-cli':['COPILOT_HOME','.copilot'],'kimi-code':['KIMI_CODE_HOME','.kimi-code'],'workbuddy':['WORKBUDDY_CONFIG_DIR','.workbuddy'],'codebuddy-cli':['CODEBUDDY_CONFIG_DIR','.codebuddy']};
   const override=overrides[profile.id];
@@ -81,6 +84,7 @@ function stripKimi(text:string):string{return text.replace(new RegExp(`(?:\\n)?#
 async function prepareSkills(profile:AdapterProfile,options:Options,previous:Record<string,unknown>):Promise<Array<{path:string;text:string}>>{
  const root=profile.id==='qwenwork-cn'
   ? await qwenworkSkills(options.home??homedir(),skillRoot(previous,'')||options.skillDirectory)
+  : profile.id==='grok-build' ? targetPath(profile,profile.skillPath,options)
   : skillRoot(previous,targetPath(profile,profile.skillPath,options));
  if(profile.id==='qwenwork-cn'&&options.skillDirectory!==undefined
   &&await installPath(root)!==await installPath(await qwenworkSkills(options.home??homedir(),options.skillDirectory)))
@@ -101,7 +105,8 @@ async function prepareAdapterBase(id:string,options:Options):Promise<InstallPlan
  const manifest:Manifest={skillFile:skill.path,skillHash:skill.hash,skillFiles:skills,installedAt:typeof previous.installedAt==='string'?previous.installedAt:new Date().toISOString()};
  const configs:InstallPlan['configs']=[];
  if(profile.configPath){
-  const path=typeof previous.configPath==='string'?previous.configPath:targetPath(profile,profile.configPath,options);
+  const path=id!=='grok-build'&&typeof previous.configPath==='string'?previous.configPath:targetPath(profile,profile.configPath,options);
+  if(id==='grok-build')await moveGrokHooks(previous,path,configs);
   manifest.configPath=path;
   const before=await readText(path);
   let text:string;
@@ -176,6 +181,32 @@ async function withInstallLock<T>(home:string,action:()=>Promise<T>):Promise<T>{
  finally{await lock.close();await rm(path,{force:true});}
 }
 
+function hostVersion(version: string | null) {
+  return version?.match(/(?:^|\s)v?(\d+\.\d+\.\d+)(?=$|\s|\+)/)?.[1];
+}
+
+function meetsMinimumVersion(version: string | null, minimumVersion: string): boolean {
+  const actual = hostVersion(version)?.split('.').map(Number);
+  if (!actual) return false;
+  for (const [index,minimum] of minimumVersion.split('.').map(Number).entries()) {
+    if (actual[index]!==minimum) return actual[index]!>minimum;
+  }
+  return true;
+}
+
+async function warnHostVersion(profile: AdapterProfile, version: string | null) {
+ const detected=hostVersion(version)??'unknown';
+ const message=`${profile.name} ${profile.minimumVersion} or newer is required. Detected version: ${detected}. Integration left unchanged.`;
+ await warn(`${profile.id}: ${message}`);
+ return message;
+}
+
+async function verifyGrok(plan:InstallPlan,command:string|undefined,home:string){
+ const route=await checkGrokRoute(command,home,await hookNodeExecutable(),fileURLToPath(packageModule('mcp/server')));
+ if(route!=='verified')plan.instructions.push(grokWarnings[route]);
+ return {...object(plan.manifest?.mcp),route};
+}
+
 export async function installAdapter(id:string,options:Options={}):Promise<InstallResult>{
  const home=options.home??homedir();
  return withInstallLock(home,async()=>{
@@ -183,12 +214,18 @@ export async function installAdapter(id:string,options:Options={}):Promise<Insta
   if(id==='cursor-cli'&&!hosts?.legacy)throw new Error(hosts?.unified
    ?'This CLI uses Grok Build. Install grok-build instead.'
    :`Legacy Cursor CLI requires a verified build before ${cursorCutoverDate}.`);
+  const profile=getProfile(id);
+  if(profile.minimumVersion){
+   const {version}=await detectAgent(profile);
+   if(!meetsMinimumVersion(version,profile.minimumVersion))throw new Error(await warnHostVersion(profile,version));
+  }
   const plan=await prepareAdapter(id,options);
   const others=await Promise.all(profiles.filter(profile=>profile.id!==id).map(profile=>json(manifestPath(profile,home))));
   await commitInstallPlans([plan],others);
-  if(id==='grok-build'&&hosts?.unified&&!hosts.legacy&&object(plan.manifest?.mcp).status==='configured')
+  const mcp=id==='grok-build'?await verifyGrok(plan,hosts?.grokCommand,home):plan.manifest?.mcp;
+  if(id==='grok-build'&&hosts?.canRetireCursor&&object(mcp).route==='verified')
    await removeAdapter('cursor-cli',options);
-  return {installed:true,files:[...plan.writes,...plan.configs].map(file=>file.path),instructions:plan.instructions,mcp:plan.manifest?.mcp};
+  return {installed:true,files:[...plan.writes,...plan.configs].map(file=>file.path),instructions:plan.instructions,mcp};
  });
 }
 
@@ -215,9 +252,15 @@ export async function deployAdapters(options:Options={}){
     const profile=getProfile(id);
     const host=await detectAgent(profile,hosts);
     if(!host.detected){
-     results.push({id,status:'skipped',instructions:[id==='cursor-cli'&&hosts.unified
+     results.push({id,status:'skipped',instructions:[id==='cursor-cli'&&hosts.unknownCursor
+      ?'Cursor version could not be verified. Existing integration was left unchanged.'
+      :id==='cursor-cli'&&hosts.unified
       ?'Unified CLI detected. Grok Build owns this integration.'
       :'Host command not found; existing integration was left unchanged.']});
+     continue;
+    }
+    if(profile.minimumVersion&&!meetsMinimumVersion(host.version,profile.minimumVersion)){
+     results.push({id,status:'skipped',instructions:[await warnHostVersion(profile,host.version)]});
      continue;
     }
     // Both OpenCode profiles share configuration and must never be enabled together.
@@ -250,8 +293,10 @@ export async function deployAdapters(options:Options={}){
     for(const update of group)results.push({id:update.id,status:changed.has(update.id)?'updated':'unchanged',instructions:update.plan!.instructions});
    }catch(error){for(const update of group)results.push({id:update.id,status:'failed',error:String(error)});}
   }
-  if(hosts.unified&&!hosts.legacy&&results.some(r=>r.id==='grok-build'&&['updated','unchanged'].includes(r.status))
-     &&object(updates.find(u=>u.id==='grok-build')?.plan?.manifest?.mcp).status==='configured'
+  const grok=updates.find(u=>u.id==='grok-build')?.plan;
+  const checked=grok&&results.some(r=>r.id==='grok-build'&&['updated','unchanged'].includes(r.status))
+    ?await verifyGrok(grok,hosts.grokCommand,home):undefined;
+  if(hosts.canRetireCursor&&checked?.route==='verified'
      &&await adapterInstalled(getProfile('cursor-cli'),options)){
    const result=results.find(r=>r.id==='cursor-cli')!;
    try{
@@ -328,7 +373,8 @@ export async function listInstalledAgents(options:Options={}):Promise<Array<Adap
 // 3564be9 is a build hash, not an ordered version. Only earlier dated builds are legacy.
 async function detectCursorHosts(){
  const seen=new Set<string>();
- let grokPath:string|undefined;
+ let unknownCursor=false;
+ let grokPath:string|undefined,grokCommand:string|undefined;
  let legacy:string|undefined, unified:string|undefined, grok:string|undefined, cursorUnified:string|undefined;
  for(const command of ['grok','agent','cursor-agent']){
   let path:string|undefined;
@@ -345,21 +391,24 @@ async function detectCursorHosts(){
   try{
    const output=await run(command,['--version'],{timeout:2500,maxBuffer:8192});
    const version=(output.stdout||output.stderr).trim().split('\n')[0];
-   if(!version)continue;
+   if(!version){if(command!=='grok')unknownCursor=true;continue;}
    const date=version.match(/\b(20\d\d\.\d\d\.\d\d)-[a-f0-9]+\b/i)?.[1];
-   if(command==='grok'){grok=version;grokPath=path;}
+   if(command==='grok'){grok=version;grokPath=path;grokCommand=command;}
    if(/\[unified\]/i.test(version)||path.includes('/.grok/')||date&&date>=cursorCutoverDate
      ||command!=='grok'&&/\bgrok\b/i.test(version)){
-    unified??=version;
+    unified??=version;grokCommand??=command;
     if(command!=='grok'&&(!cursorUnified||date))cursorUnified=version;
    }else if(command!=='grok'&&date)legacy??=version;
-  }catch{/* An unverified command cannot establish ownership. */}
+   else if(command!=='grok')unknownCursor=true;
+  }catch{if(command!=='grok')unknownCursor=true;}
  }
- return {legacy,unified,grok:grok??unified,cursorUnified};
+ // A failed version probe must never retire a potentially independent installation.
+ const canRetireCursor=!!unified&&!legacy&&!unknownCursor;
+ return {legacy,unified,grok:grok??unified,cursorUnified,grokCommand,unknownCursor,canRetireCursor};
 }
-async function detectAgent(profile:AdapterProfile,hosts:Awaited<ReturnType<typeof detectCursorHosts>> | ReturnType<typeof detectCursorHosts>):Promise<{detected:boolean;version:string|null}>{
+async function detectAgent(profile:AdapterProfile,hosts?:Awaited<ReturnType<typeof detectCursorHosts>> | ReturnType<typeof detectCursorHosts>):Promise<{detected:boolean;version:string|null}>{
   if(profile.id==='cursor-cli'||profile.id==='grok-build'){
-   const {legacy,grok}=await hosts;
+   const {legacy,grok}=await (hosts??detectCursorHosts());
    const version=(profile.id==='cursor-cli'?legacy:grok)??null;
    return {detected:!!version,version};
   }
@@ -388,6 +437,8 @@ export async function listAgents(options:Options & {defaultsOnly?:boolean}={}):P
    return {...profile,route:profile.kind,installed,detected:!!cursorVersion,version:cursorVersion,versionBefore:cursorCutoverDate,
     support:legacy?'range-matched':cursorUnified?'incompatible':'not-detected'};
   }
+  if(profile.minimumVersion)return {...profile,route:profile.kind,detected,version,installed,
+    support:!detected?'not-detected':meetsMinimumVersion(version,profile.minimumVersion)?'range-matched':'incompatible'};
   const matched=version!==null&&profile.versions.some(candidate=>version!.split(/\s+/).includes(candidate)||version!.split(/\s+/).includes(`v${candidate}`));
   return {...profile,route:profile.kind,detected,version,installed,support:!detected?'not-detected':matched?'version-matched':'unverified'};
  }));

@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHmac } from 'node:crypto';
-import { Store, seedLegacyBatch } from '../helpers/configured-service.ts';
+import { codexProject, Store, seedLegacyBatch } from '../helpers/configured-service.ts';
 import { Configuration } from '../../src/config/config.ts';
 import { Deliveries } from '../../src/storage/deliveries.ts';
 import { parseCodexRollout } from '../../src/adapters/codex-cli/rollout.ts';
@@ -75,7 +75,8 @@ import { repairRejectedMessageIds } from '../../src/storage/repair-message-ids.t
 
   test('legacy source and turn migration preserves native replay, Codex JSON parsing and upload identities', t => {
     const f = fixture(t), native = 'codex-session-' + 's'.repeat(80), key = 'codex-turn-' + 't'.repeat(80);
-    f.store.bindProject('Project', '/project', 'space', f.config.value.baseUrl, 'codex-cli');
+    const nativeProject = codexProject(f.store, '/project', [native]);
+    f.store.bindProject('Project', '/project', 'space', f.config.value.baseUrl, 'codex-cli', '', false, nativeProject);
     const rows = [
       { type: 'session_meta', payload: { id: native, cwd: '/project', source: 'cli' } },
       { type: 'event_msg', payload: { type: 'task_started', turn_id: key } },
@@ -211,7 +212,8 @@ import { repairRejectedMessageIds } from '../../src/storage/repair-message-ids.t
       const store = new Store(':memory:');
       try {
           const deliveries = new Deliveries(store), baseUrl = 'http://fixture';
-          const project = store.bindProject('Project', '/project', 'space', baseUrl, 'codex-cli');
+          const nativeProject = codexProject(store, '/project', ['native']);
+          const project = store.bindProject('Project', '/project', 'space', baseUrl, 'codex-cli', '', false, nativeProject);
           const session = store.registerSession({ agentType: 'codex-cli', nativeSessionId: 'native', cwd: '/project' });
           store.startTurn(session.id, 'turn');
           const message = { role: 'assistant', id: 'execution', content: '', chat_time: new Date(Date.now() + 1000).toISOString(),

@@ -254,7 +254,7 @@ import { defaultAdapterIds } from '../../src/adapters/registry.ts';
           rmSync(directory, { recursive: true, force: true });
       });
       const get = (path: string) => fetch(localUrl + '/api/memories/' + path);
-      assert.deepEqual(await (await get('filters')).json(), { agents: [], agent_names: {}, projects: [] });
+      assert.deepEqual(await (await get('filters')).json(), { agents: [], agent_names: {}, projects: [], space_bindings: [] });
       const spaces = [{ space_id: 'space', space_name: 'Cloud' }];
       data = { list: spaces };
       assert.deepEqual(await (await get('spaces')).json(), { list: spaces });
@@ -269,6 +269,8 @@ import { defaultAdapterIds } from '../../src/adapters/registry.ts';
       data = { topic_detail_list: [topic], total: 2, current: 2, pages: 2, size: 1 };
       assert.deepEqual(await (await get('topics?space_id=space&page=2&size=1')).json(), data);
       assert.deepEqual(calls.at(-1), { path: '/get/memory', body: { space_id: 'space', page: 2, size: 1 } });
+      data = { topic_detail_list: [{ ...topic, space_id: 'another-space' }], total: 1 };
+      assert.equal((await get('topics?space_id=space')).ok, false);
       data = { topic_detail_list: [], total: 0 };
       assert.deepEqual(await (await get('topics?space_id=space')).json(), { topic_detail_list: [], total: 0, current: 1, pages: 0, size: 10 });
 
@@ -312,6 +314,8 @@ import { defaultAdapterIds } from '../../src/adapters/registry.ts';
       const filters = memoryFilters(service);
       assert.deepEqual(filters.agents, ['codex-cli', 'qwen-code']);
       assert.deepEqual(filters.agent_names, { 'codex-cli': 'ChatGPT', 'qwen-code': 'Qwen Code' });
+      assert.deepEqual(new Set(filters.space_bindings.map(binding => `${binding.space_id}/${binding.project_id}/${binding.agent_type}`)),
+          new Set([`b/${chatgpt.id}/codex-cli`, `b/${current.id}/qwen-code`, `b/${secondProject.id}/codex-cli`]));
       assert.deepEqual(new Map(filters.projects.map(project => [project.id, project])), new Map([
           [chatgpt.id, { id: chatgpt.id, name: 'Current', root: '/current', agent_types: ['codex-cli'] }],
           [current.id, { id: current.id, name: 'Current', root: '/current', agent_types: ['qwen-code'] }],

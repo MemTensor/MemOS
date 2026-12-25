@@ -32,7 +32,7 @@ function transport() {
     return send;
 }
 
-for (const agent of Object.keys(hookEvents)) test(`${agent}: startup and submit carriers contain recall, never routing identities`, async t => {
+for (const agent of Object.keys(hookEvents)) test(`${agent}: memory hooks respect the host delivery policy and never expose routing identities`, async t => {
     const home = await mkdtemp(join(tmpdir(), 'pm-no-model-identities-'));
     t.after(() => rm(home, { recursive: true, force: true }));
     const transcript = join(home, 'source.jsonl');
@@ -47,7 +47,8 @@ for (const agent of Object.keys(hookEvents)) test(`${agent}: startup and submit 
     for (const hook_event_name of [start, submit, 'PostToolUse']) {
         const output = await processHook(agent, { ...input, hook_event_name }, { request: send, env: { HOME: home } });
         visible(output);
-        if (hook_event_name === submit) assert.match(JSON.stringify(output), /PERSONAL_RECALL[\s\S]*PROJECT_RECALL/);
+        if (agent === 'grok-build') assert.equal(output, '');
+        else if (hook_event_name === submit) assert.match(JSON.stringify(output), /PERSONAL_RECALL[\s\S]*PROJECT_RECALL/);
     }
     send.activation = async () => false;
     visible(await processHook(agent, { ...input, hook_event_name: submit }, { request: send, env: { HOME: home } }));

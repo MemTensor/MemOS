@@ -228,6 +228,13 @@ def _kind(
         dropped = len(raw) - foreign - len(drafts)
         if drafts or (not failed and not raw):
             break
+        # Retrying an Agent-only attribution invites a fabricated member quote.
+        if (
+            kind == decision.KIND
+            and notes
+            and all(note["reason"] == "decision_not_from_member" for note in notes)
+        ):
+            break
         failed = True
     # A draft of another kind was never this lane's candidate, so it is not a dropped draft
     # of this lane either: keep the reason out of the Episode's notes.
