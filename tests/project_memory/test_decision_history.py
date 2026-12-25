@@ -163,3 +163,70 @@ def test_earlier_window_keeps_its_logical_target_when_a_later_window_replaces_it
         assert items["X"]["extra"]["successor_id"] == items["D"]["id"]
         assert items["X"]["extra"]["supersedes"] == [items["A"]["id"]]
         assert items["X"]["parent_decision_id"] == items["D"]["id"]
+
+
+def seed(store, space):
+    write(store, space, "C", 1, active)
+    write(store, space, "B", 3, replace)
+    return write(store, space, "A", 5, replace)
+
+
+def test_historical_conflict_remains_reachable_after_another_replacement(setup):
+    store, _, _, _, space, project = setup
+    seed(store, space)
+
+    def dispute(old, new):
+        (root,) = old
+        (version,) = root["history"]
+        assert version["content"] == "C"
+        return [change(new, "conflict", version["id"])]
+
+    quote = "I object to the January 1 rule"
+    write(store, space, quote, 6, dispute)
+    items = write(store, space, "D", 7, replace)
+    assert items[quote]["parent_decision_id"] == items["C"]["id"]
+    assert items["D"]["extra"]["supersedes"] == [items["A"]["id"]]
+    assert items["D"]["status"] == 0
+    assert all(items[k]["parent_decision_id"] == items["D"]["id"] for k in "ABC")
+    assert items[quote]["status"] == 2
+    root = project.get_entry(items[quote]["id"])
+    assert root.id == items["D"]["id"] and not root.conflicts
+    assert root.history[0].conflicts[0].source.quote == quote
+
+
+@pytest.mark.parametrize(("draft", "day"), [("d2", 3), ("d1", 1)])
+def test_historical_conflict_rejects_foreign_or_newer_references(draft, day):
+    from unittest.mock import Mock
+
+    from memos.project_memory.decision_status import judge_batch
+    from tests.project_memory.test_decision_status import event
+
+    hub = Mock()
+    current = event("d0", 4)
+    current["history"] = [dict(event("d0.h1", 2, 1), referenced_by=["d1"], parent_decision_id="d0")]
+    new = [event("d1", day), event("d2", 3)]
+    actions = [change(draft, "conflict", "d0.h1")]
+    sibling = "d1" if draft == "d2" else "d2"
+    actions += active([], sibling)
+    hub.write.return_value = {"actions": actions}
+    result = judge_batch(hub, [current], new, isolate_actions=True)
+    assert "reject" in result[draft] and result[sibling]["status"] == 0
+
+
+def test_closed_objection_with_a_legacy_edge_is_not_a_rule_alias(setup):
+    from memos.project_memory.decision_history import referenced_history
+
+    store, _, _, _, space, _ = setup
+    items = seed(store, space)
+    with store.transaction() as cur:
+        cur.execute(
+            "UPDATE project_entries SET extra=extra||jsonb_build_object('objection_to', parent_decision_id) WHERE id=%s",
+            (items["C"]["id"],),
+        )
+        rows = referenced_history(
+            cur,
+            space,
+            [{"id": items["A"]["id"], "status": 0}],
+            {"incoming": {"source_message": "I object to the January 1 rule"}},
+        )
+    assert not rows

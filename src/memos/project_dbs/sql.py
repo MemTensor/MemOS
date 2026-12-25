@@ -1293,6 +1293,7 @@ FROM jsonb_to_recordset(%s::jsonb) AS ref(
     ) score
     WHERE space_id=%s AND entry_type='decision'
         AND parent_decision_id=ANY(ref.roots) AND status=1 AND score.strength IS NOT NULL
+        AND NOT (extra ? 'objection_to')
         AND (extra ? 'successor_id' OR EXISTS (
             -- Older writes did not distinguish a retired rule from a settled
             -- objection. Require reciprocal, unambiguous evidence of succession.

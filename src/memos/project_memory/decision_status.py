@@ -660,6 +660,14 @@ def _validated_status(result, old, new, known, pending, pairs, retained, matches
                 ):
                     continue
                 raise ModelError("dec.status objection amendment must keep author and parent")
+        if status == CONFLICT and known.get(target, {}).get("status") == ARCHIVED:
+            version = known[target]
+            if "referenced_by" not in version or time_key(prior["chat_time"]) < time_key(
+                version["chat_time"]
+            ):
+                raise ModelError("dec.status objection needs an explicitly cited earlier revision")
+            require_specific_history(version, prior, known)
+            continue
         if status == ACTIVE:
             if target is not None:
                 raise ModelError("dec.status active decision cannot have a target")
@@ -1144,6 +1152,7 @@ def plan_status(
             row.pop("embedding", None)  # A scope addition changes the text to be indexed.
     # History aliases are evidence, not implicit write dependencies.
     used = rows.keys() | updates.keys() | set(joins.values()) | set(replays.values())
+    used.update(c["target_id"] for c in updates.values() if c["status"] == CONFLICT)
     for r in history:
         if r["id"] not in used:
             snapshot.pop(r["id"], None)
