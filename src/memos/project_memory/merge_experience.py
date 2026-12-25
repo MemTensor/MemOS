@@ -111,13 +111,23 @@ class _ExperienceSnapshot:
         reason: str,
         revision: str | None,
     ) -> None:
+        snapshot = self
         if target is not None and revision and self.cards[target.id] is not target:
-            branch = _ExperienceSnapshot([target], self.evidence)
-            experience.apply(branch, episode, incoming, action, target, merged, reason)
+            snapshot = _ExperienceSnapshot([target], self.evidence)
+        experience.apply(
+            snapshot,
+            episode,
+            incoming,
+            action,
+            target,
+            merged,
+            reason,
+            message_seq=self.evidence.get("message_seq"),
+        )
+        if snapshot is not self:
+            assert target is not None and revision
             experience_history.append(self.cards[target.id], revision, target)
             self.modified.add(target.id)
-        else:
-            experience.apply(self, episode, incoming, action, target, merged, reason)
 
     def export(self, card: ExperienceCard) -> dict:
         history = []

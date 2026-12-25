@@ -268,3 +268,50 @@ def test_batch_keeps_other_conversations_and_unknown_sequences_in_place():
         "unknown",
         "later",
     ]
+
+
+@pytest.mark.parametrize("action_type", ["confirm", "update"])
+@pytest.mark.parametrize("same_time", [True, False])
+def test_late_witness_cannot_replace_a_newer_verified_result(cards, space, action_type, same_time):
+    def witnessed(text, seq):
+        return {
+            "message_seq": seq,
+            "card": {
+                "validation": text,
+                "validation_witnessed": True,
+                "status": "verified",
+                "signal": "test",
+            },
+        }
+
+    publish(cards, space, "start", OLDER, change(why="已确认的原因"))
+    publish(
+        cards,
+        space,
+        "newest",
+        LATEST,
+        action("X"),
+        conversation_id="thread",
+        draft=witnessed("全量成功", 1),
+    )
+    edit = (
+        action("X")
+        if action_type == "confirm"
+        else change(failed_attempt="失败案例", validation="初步成功")
+    )
+    publish(
+        cards,
+        space,
+        "late",
+        LATEST if same_time else NEWER,
+        edit,
+        conversation_id="thread",
+        draft=witnessed("初步成功", 0),
+    )
+    extra = pg.stored(cards)["extra"]
+    assert extra["last_supported_at"] == LATEST
+    assert extra["card"]["validation"] == "全量成功"
+    assert extra["card"]["why"] == "已确认的原因"
+    if action_type == "update":
+        assert extra["card"]["failed_attempt"] == "失败案例"
+    assert [s["conversation_id"] for s in extra["sources"]] == ["start", "thread", "thread"]
