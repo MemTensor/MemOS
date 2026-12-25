@@ -11,7 +11,7 @@ import pytest
 from memos.project_dbs.postgres_writer import stable_entry_id
 from memos.project_memory.add_merge import prepare_merge
 from memos.project_memory.extract import experience
-from memos.project_memory.judge import LLMBackend, ModelError
+from memos.project_memory.judge import LLMBackend, ModelError, ModelRequestError
 from tests.project_memory.test_add_merge import _card_row, _experience_plan
 
 
@@ -159,7 +159,9 @@ def test_invalid_experience_prefilter_setting(monkeypatch):
         prepare_merge(Hub(lambda ids: [action("X")]), plan_with("X"))
 
 
-def test_bad_batch_only_retries_itself():
+def test_bad_batch_only_retries_itself(caplog):
+    caplog.set_level("INFO")
+
     def respond(ids):
         if len(ids) == 1:
             if hub.batches.count(ids) == 1:
@@ -170,6 +172,9 @@ def test_bad_batch_only_retries_itself():
     hub = Hub(respond)
     change = prepare_merge(hub, plan_with(*map(str, range(11))))
     assert sorted(map(len, hub.batches)) == [1, 1, 10]
+    (issue,) = [r.message for r in caplog.records if "event=model_issue" in r.message]
+    assert "scope=exp.merge" in issue and "action=retry" in issue and "category=validation" in issue
+    assert "index=1" in issue and "count=1" in issue and "out-of-batch" not in caplog.text
     assert change["draft_entries"]["draft"]["entries"] == ["10"]
 
 
@@ -180,6 +185,35 @@ def test_invalid_batch_fails_closed(bad):
     assert hub.batches == [["X"], ["X"]]
     assert result["draft_entries"]["draft"]["dropped"]
     assert not any(edit["append"]["experiences"] for edit in result["topics"])
+
+
+def test_failed_request_propagates_with_batch_context_only(caplog):
+    def unavailable(_):
+        raise ModelRequestError("private-response")
+
+    hub = Hub(unavailable)
+    with caplog.at_level("INFO"), pytest.raises(ModelRequestError):
+        prepare_merge(hub, plan_with("private-card"))
+    assert len(hub.batches) == 1
+    (issue,) = [r.message for r in caplog.records if "event=model_issue" in r.message]
+    assert "scope=exp.merge" in issue and "category=request" in issue
+    assert "action=propagate" in issue and "index=0" in issue and "count=1" in issue
+    assert "private-" not in caplog.text
+
+
+@pytest.mark.parametrize(("op", "attempts"), [("confirm", 1), ("update", 2)])
+def test_rejected_actions_report_actual_attempts_without_card_ids(op, attempts, caplog):
+    hub = Hub(lambda _: [action("private-wrong", op)])
+    with caplog.at_level("INFO"):
+        change = prepare_merge(hub, plan_with("private-card"))
+    assert change["draft_entries"]["draft"]["dropped"]
+    issues = [r.message for r in caplog.records if "event=model_issue" in r.message]
+    assert len(issues) == len(hub.batches) == attempts
+    assert "action=skip" in issues[-1] and f"call_attempt={attempts}" in issues[-1]
+    if attempts == 2:
+        assert "action=retry" in issues[0] and "call_attempt=1" in issues[0]
+        assert "Invalid experience action dropped" in caplog.text
+    assert "private-" not in caplog.text
 
 
 def test_duplicate_confirmation_is_applied_once():

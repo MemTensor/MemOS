@@ -14,6 +14,7 @@ from memos.project_dbs.exceptions import LeaseLostError
 from .add_store import json_value, read_space
 from .config import s4_settings
 from .decision_targets import follow_target, lineage
+from .entry_groups import components
 from .entry_progress import applies_to
 from .types import time_key
 
@@ -270,7 +271,15 @@ def mute_deferred(plan: dict, groups: list[dict]) -> None:
 
 
 def defer_groups(plan: dict, hot: dict, blocked: set[str]) -> list[dict]:
-    pending = [g for g in hot.get("groups", ()) if not blocked.isdisjoint(targets([g["failure"]]))]
+    # _live_waiters has already resolved each operation's destination. A multi-root
+    # edit must hold all its roots or none. Sharing a draft alone creates no dependency.
+    groups = hot.get("groups", ())
+    links = [targets([g["failure"]]) for g in groups]
+    busy = set(blocked)
+    for related in components(links):
+        if not busy.isdisjoint(related):
+            busy.update(related)
+    pending = [g for g, keys in zip(groups, links, strict=True) if not busy.isdisjoint(keys)]
     if not pending:
         return []
     mute_deferred(plan, pending)

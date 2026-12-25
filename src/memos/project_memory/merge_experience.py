@@ -24,7 +24,7 @@ from .entry_checkpoint import memo
 from .entry_recall import DEFAULT_LIMIT
 from .experience_action import MODIFICATIONS, operation, reuse
 from .experience_scope import prepare_splits, resolve_retries, select_scope
-from .judge import ModelError, noul
+from .judge import ModelError, log_model_issue, model_failure_category, noul
 from .merge_common import _submitters, citation_keys, cited_anchors, rejected_keys
 from .topic_context import _number, invalid_action_retries, topic_cards
 from .types import (
@@ -265,6 +265,8 @@ def _repair_actions(
     lang: str,
     quote: str | None,
     context: dict | None = None,
+    *,
+    index: int,
 ) -> list[dict]:
     """Keep valid siblings and repair only the outstanding candidate(s).
 
@@ -275,14 +277,37 @@ def _repair_actions(
     pending = batch
     feedback = None
     dropped = False
-    for _ in range(1 + invalid_action_retries()):
-        replies = experience.merge(
-            hub, card, pending, lang=lang, quote=quote, validation_error=feedback, context=context
+    attempts = 1 + invalid_action_retries()
+
+    def report(action: str, error: ModelError) -> None:
+        log_model_issue(
+            "exp.merge",
+            model_failure_category(error),
+            action=action,
+            attempt=attempt,
+            error=error,
+            index=index,
+            count=len(pending),
         )
+
+    for attempt in range(1, attempts + 1):
+        try:
+            replies = experience.merge(
+                hub,
+                card,
+                pending,
+                lang=lang,
+                quote=quote,
+                validation_error=feedback,
+                context=context,
+            )
+        except ModelError as exc:
+            report("propagate", exc)
+            raise
         available = {c.id for c in pending}
         invalid = set()
         unaddressed = False
-        feedback = None
+        failure = None
         for reply in replies if isinstance(replies, list) and replies else [None]:
             try:
                 if isinstance(reply, dict):
@@ -325,26 +350,31 @@ def _repair_actions(
                 target = item.get("target_id")
                 if item.get("action") == EXP_CONFIRM:
                     dropped = True
-                    logger.info("Invalid experience confirmation skipped draft=%s", card.id)
+                    report("skip", exc)
                     continue
-                feedback = str(exc)
+                failure = exc
                 if isinstance(target, str) and target in available:
                     invalid.add(target)
                 else:
                     unaddressed = True
-        if not feedback:
+        if failure is None:
             break
-        pending = [c for c in pending if c.id not in accepted and (unaddressed or c.id in invalid)]
-        if not pending:
+        remaining = [
+            c for c in pending if c.id not in accepted and (unaddressed or c.id in invalid)
+        ]
+        if not remaining or attempt == attempts:
+            report("skip", failure)
+            dropped = True
+            logger.warning(
+                "Invalid experience action dropped index=%d count=%d attempt=%d",
+                index,
+                len(pending),
+                attempt,
+            )
             break
-    if feedback:
-        dropped = True
-        logger.warning(
-            "Invalid experience action dropped draft=%s targets=%s reason=%s",
-            card.id,
-            [c.id for c in pending],
-            feedback,
-        )
+        report("retry", failure)
+        feedback = str(failure)
+        pending = remaining
     return [*accepted.values(), *([{"action": _DROPPED}] if dropped else [])]
 
 
@@ -356,6 +386,7 @@ def _merge_batch(
     quote: str | None,
     context: dict | None = None,
     retries: dict[str, str] | None = None,
+    index: int = 0,
 ) -> list[dict]:
     def invoke():
         for candidate in batch:
@@ -365,7 +396,7 @@ def _merge_batch(
                     did,
                     candidate.id,
                 )
-        return _repair_actions(hub, card, batch, lang, quote, context)
+        return _repair_actions(hub, card, batch, lang, quote, context, index=index)
 
     return memo(
         "exp.merge",
@@ -404,6 +435,7 @@ def _merge_replies(
                 quote,
                 context,
                 retries,
+                i // _BATCH_SIZE,
             )
             for i in range(0, len(candidates), _BATCH_SIZE)
         ]
