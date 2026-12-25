@@ -307,6 +307,7 @@ class S4Settings:
     wait_min_seconds: float = 1.0
     wait_max_seconds: float = 5.0
     model_retry_seconds: float = 5.0
+    retry_max_seconds: float = 60.0
     prepare_seconds: int = 1200
 
     @classmethod

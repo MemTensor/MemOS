@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, Any
 from memos.context.context import model_log_context
 from memos.llms.usage import EMBEDDING, expect_usage
 from memos.log import get_logger
-from memos.project_dbs.exceptions import LeaseLostError, ProjectDBError
+from memos.project_dbs.exceptions import LeaseLostError
 
 from .add_acceptance import AddAcceptance
 from .add_algorithm import (
@@ -49,6 +49,7 @@ from .entry_conflicts import emit, retry_reason, wait_events
 from .entry_groups import refresh_candidates
 from .entry_hot import acquire, carry_deferred, queues
 from .entry_publish import prepare_entries
+from .entry_retry import failure_reason
 from .formation_run import FormationPlanning, FormationRun, formation_session
 from .judge import ModelError
 
@@ -515,6 +516,9 @@ class EpisodeAddRuntime:
                 return {**outcome, "reason": reason, "exhausted": run.state.get("failures", 0) >= 3}
             terminal = deferred_only = False
             deferred = []
+            phase = "prepare"
+            run.state.pop("failure_phase", None)
+            run.state.pop("error_type", None)
             try:
                 if not acquire(
                     self.store,
@@ -546,6 +550,7 @@ class EpisodeAddRuntime:
                 changeset["formation_token"] = run.token
                 changeset["hot_until"] = run.hot_until
                 carry_deferred(changeset, deferred)
+                phase = "commit"
                 committed = commit_formation(self.store, changeset)
                 emit(wait_events(changeset, changeset.get("deferred_failures", [])))
                 if committed.get("remaining_plan"):
@@ -558,20 +563,22 @@ class EpisodeAddRuntime:
             except (EpisodeFenceError, DraftWitnessError):
                 reason = "FORMATION_REJECTED"
                 terminal = True
-            except (ModelError, TimeoutError):
-                reason = "MODEL_CALL_FAILED"
-            except (ConnectionError, ProjectDBError):
-                reason = "STORE_UNAVAILABLE"
             except Exception as exc:
-                logger.warning("Formation preparation failed (%s)", type(exc).__name__)
-                reason = "PREPARE_FAILED"
+                reason = failure_reason(exc)
+                run.state.update(failure_phase=phase, error_type=type(exc).__name__)
             finally:
                 queues.release(run.space, run.token)
             if reason:
                 run.release(reason, terminal=terminal, deferred=deferred_only)
                 if not deferred_only:
                     logger.warning(
-                        "Formation failed reason=%s attempt=%d", reason, run.state["failures"]
+                        "Formation failed reason=%s attempt=%d episode_id=%s space_id=%s phase=%s error_type=%s",
+                        reason,
+                        run.state["failures"],
+                        run.owner,
+                        run.space,
+                        phase,
+                        run.state.get("error_type"),
                     )
                 return {**outcome, "reason": reason, "exhausted": run.state["failures"] >= 3}
         return {

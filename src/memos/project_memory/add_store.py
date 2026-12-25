@@ -44,6 +44,7 @@ from threading import BoundedSemaphore
 from typing import TYPE_CHECKING, Any
 
 from memos.project_dbs import sql
+from memos.project_dbs.exceptions import ProjectDBError
 from memos.project_dbs.item import AddStage, add_outcome
 from memos.project_dbs.message_rows import rebuild_messages
 from memos.project_dbs.postgres import json_value as json_value
@@ -325,7 +326,7 @@ class PostgresAddStore:
             yield
             return
         if not self._entry_slots.acquire(timeout=remaining()):
-            raise TimeoutError("S4 deadline waiting for a database connection")
+            raise ProjectDBError("S4 deadline waiting for a database connection")
         try:
             remaining()
             yield
