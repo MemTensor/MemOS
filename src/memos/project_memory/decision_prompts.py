@@ -310,8 +310,12 @@ For example, if d0 already requires B and d1 confirms B again, return
 Match actor, object, scope, conditions, exceptions, force, value and units. Speakers
 and wording may differ. Never join a question, quotation, mere report, change,
 objection or resolution. If unsure, do not join. Among equivalent new statements,
-keep the earliest as active and join the others directly to it. Never join to a
-superseded version. Switching back to an earlier value is a change.
+keep the earliest as active and join the others directly to it. Switching back
+to an earlier value is a change. For a confirmation of a specific prior version,
+use its history ID and target_mode "fixed". This appends evidence to that version
+only and never revives an obsolete rule. If a member confirms only one clause,
+copy its exact complete wording from the target into confirmed_content. Include
+all applicable conditions. Omit confirmed_content when confirming the whole rule.
 
 Return only JSON. Use input IDs. Check that no id has two actions.
 - Use a null target_id for active and reject. Every other row points directly to a different

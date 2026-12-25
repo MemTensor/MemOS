@@ -31,7 +31,7 @@ def validate_joins(
         else:
             if pairs is not None and frozenset((key, target)) not in pairs:
                 raise ModelError("dec.status unselected join")
-            active = target not in changes and known[target]["status"] == EntryStatus.ACTIVE
+            active = known[target]["status"] in (EntryStatus.ACTIVE, EntryStatus.ARCHIVED)
         if not active:
             raise ModelError("dec.status join requires a final active decision")
         # Concurrent sessions can persist the later confirmation first. Only a
@@ -115,9 +115,17 @@ def _combine(root: dict, confirmations: list[dict]) -> dict:
     seen = {_source_key(s) for s in sources if s.get("type") != "supporting"}
     labels = dict(extra.get("user_labels") or {})
     joined = list(extra.get("joined_drafts") or [])
+    # Sources and joined IDs are append-only. Prefix lengths recover earlier
+    # evidence revisions without copying all historical quotes on each append.
+    revisions = list(extra.get("confirmation_revisions") or [])
+    revision = extra.get("confirmation_revision", 1)
     evidence = {k: list(extra.get(k) or []) for k in ("citations", "anchor_keys")}
     users, topics = list(root["user_ids"]), list(root["topic_ids"])
     for row in sorted(confirmations, key=lambda r: (time_key(r["chat_time"]), r["id"])):
+        revisions.append(
+            {"revision": revision, "source_count": len(sources), "joined_count": len(joined)}
+        )
+        revision += 1
         joined.append(row["id"])
         users.extend(row["user_ids"])
         topics.extend(row["topic_ids"])
@@ -136,6 +144,12 @@ def _combine(root: dict, confirmations: list[dict]) -> dict:
                 {
                     **primary,
                     "type": "confirmation",
+                    "revision": revision,
+                    **(
+                        {"confirmed_content": data["confirmed_content"]}
+                        if data.get("confirmed_content")
+                        else {}
+                    ),
                     "chat_time": row["chat_time"],
                     **({"supporting_sources": support} if support else {}),
                     **(
@@ -152,6 +166,8 @@ def _combine(root: dict, confirmations: list[dict]) -> dict:
             "sources": sources,
             "user_labels": labels,
             "joined_drafts": joined,
+            "confirmation_revision": revision,
+            "confirmation_revisions": revisions,
             **{field: list(dict.fromkeys(values)) for field, values in evidence.items() if values},
         },
     }
@@ -188,7 +204,10 @@ def apply_joins(
         combined = _combine(parents[target], confirmations)
         affected.update(combined["topic_ids"])
         cur.execute(
-            sql.APPEND_DECISION_CONFIRMATIONS,
+            """UPDATE project_entries SET user_ids=%s, topic_ids=%s,
+                extra=extra || %s::jsonb, version=version+1,
+                update_time=GREATEST(clock_timestamp(), update_time + interval '1 microsecond')
+                WHERE space_id=%s AND id=%s AND entry_type='decision' AND status IN (0,1)""",
             (
                 combined["user_ids"],
                 combined["topic_ids"],
@@ -200,3 +219,70 @@ def apply_joins(
         if cur.rowcount != 1:
             raise StaleSnapshot("dec.status lost join target")
     return affected
+
+
+def confirmed(content: str, witness: str) -> bool:
+    """Compare a full rule, or one exact and unique complete clause."""
+    import re
+
+    if not isinstance(witness, str) or not witness.strip():
+        return False
+    if content == witness:
+        return True
+    clauses = [s.strip() for s in re.split(r"[。；;！？!?\n]|\.(?=\s|$)", content)]
+    return not witness.strip().isnumeric() and clauses.count(witness.strip()) == 1
+
+
+def apply_existing_joins(
+    cur: Any, space: str, batch: dict, ids: dict, scoped: dict
+) -> tuple[dict, set]:
+    """Independent confirmations never join the dependency graph of a queued edit."""
+    from .decision_actions import discard
+    from .decision_status import _read, _snapshot, apply_status
+    from .decision_targets import follow_target, lineage
+
+    existing = {k: t for k, t in batch.get("joins", {}).items() if t in batch["snapshot"]}
+    if not existing:
+        return batch, set()
+    affected = set()
+    chain = lineage(cur, space, list(set(existing.values())))
+    resolved = {}
+    for key, source in existing.items():
+        row = batch["rows"][key]
+        operation = batch.get("confirmations", {}).get(key, {})
+        target = (
+            source if operation.get("target_mode") == "fixed" else follow_target(chain, source, row)
+        )
+        resolved[key] = target
+    prior = _read(cur, space, sorted(set(resolved.values())), lock=True, selected=[])
+    current = {r["id"]: r for r in prior}
+    receipts = batch.setdefault("join_results", {})
+    joins = {}
+    for key, target in resolved.items():
+        row = batch["rows"][key]
+        operation = batch.get("confirmations", {}).get(key, {})
+        witness = operation.get("confirmed_content") or batch["basis"][existing[key]]["content"]
+        if (
+            target not in current
+            or current[target]["status"] not in (0, 1)
+            or not confirmed(current[target]["content"], witness)
+        ):
+            discard(key, join=True)
+            receipts[row["draft_id"]] = []
+            continue
+        row["extra"]["confirmed_content"] = witness
+        joins[key] = target
+        receipts[row["draft_id"]] = [target]
+    if joins:
+        part = {
+            "rows": {k: batch["rows"][k] for k in joins},
+            "snapshot": _snapshot(prior),
+            "joins": joins,
+            "updates": {},
+        }
+        affected.update(apply_status(cur, space, part, ids, scoped, validated=prior))
+    return {
+        **batch,
+        "rows": {k: r for k, r in batch["rows"].items() if k not in existing},
+        "joins": {k: v for k, v in batch["joins"].items() if k not in existing},
+    }, affected

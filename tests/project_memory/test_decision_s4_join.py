@@ -1,0 +1,92 @@
+"""Confirmations preserve evidence and never queue behind a content edit."""
+
+from unittest.mock import Mock
+
+import pytest
+
+from memos.project_memory.add_merge import prepare_merge
+from tests.project_memory import test_decision_status as db
+from tests.project_memory.test_decision_join import join, member
+from tests.project_memory.test_decision_overwrite import overwrite
+from tests.project_memory.test_decision_routing import _same_batch_plan
+from tests.project_memory.test_decision_s4_targets import fetch, modify, prepare, root_of
+
+
+setup = db.setup
+
+RULE = "Access: auditors; validity: 1 day"
+
+
+@pytest.mark.parametrize("kind", ["modify", "overwrite"])
+@pytest.mark.parametrize("changed", [False, True])
+def test_join_validates_only_exact_content_before_appending(setup, monkeypatch, kind, changed):
+    store, _, _, _, space, _ = setup
+    seed = prepare(store, member(store, space, "seed", 1, RULE))
+    db.commit(store, seed)
+
+    def confirm(old, key):
+        return [dict(join(key, old[0]["id"]), confirmed_content="validity: 1 day")]
+
+    later = prepare(store, member(store, space, "bob", 5, "I confirm validity: 1 day"), confirm)
+    text = "Access: staff; validity: " + ("10 days" if changed else "1 day")
+    race = prepare(
+        store, member(store, space, "alice", 3, text), modify if kind == "modify" else overwrite
+    )
+    db.commit(store, race)
+    monkeypatch.setattr(
+        "memos.project_memory.entry_hot.reserved", lambda *a: {"decision:" + root_of(race)}
+    )
+    assert not db.commit(store, later).get("entries_failed")
+    rows = fetch(store)
+    assert ("bob" in rows[text]["user_ids"]) == (not changed)
+    assert "bob" not in rows[RULE]["user_ids"]
+    assert rows[text]["extra"]["item_version"] == (2 if kind == "modify" else 1)
+    assert later["draft_entries"]["bob"]["entries"] == ([] if changed else [root_of(race)])
+    if not changed:
+        extra = rows[text]["extra"]
+        assert extra["sources"][-1]["confirmed_content"] == "validity: 1 day"
+        assert extra["confirmation_revision"] == 2
+        assert extra["confirmation_revisions"][0]["source_count"] == 1
+
+
+def test_fixed_join_can_confirm_a_previously_archived_version(setup):
+    store, _, _, _, space, _ = setup
+    seed = prepare(store, member(store, space, "seed", 1, RULE))
+    db.commit(store, seed)
+    race = prepare(store, member(store, space, "alice", 3, "No access"), overwrite)
+    db.commit(store, race)
+
+    def confirm(old, key):
+        (history,) = old[0]["history"]
+        assert history["content"] == RULE
+        return [dict(join(key, history["id"]), target_mode="fixed")]
+
+    later = prepare(
+        store, member(store, space, "bob", 5, "I confirm the earlier rule " + RULE), confirm
+    )
+    assert not db.commit(store, later).get("entries_failed")
+    rows = fetch(store)
+    assert rows[RULE]["status"] == 1 and "bob" in rows[RULE]["user_ids"]
+    assert rows["No access"]["status"] == 0 and "bob" not in rows["No access"]["user_ids"]
+
+
+def test_busy_modify_does_not_hold_back_confirmation(setup, monkeypatch):
+    store, plan = _same_batch_plan(
+        setup, monkeypatch, False, "Change access to staff", "Confirmed " + RULE
+    )
+    space = plan["space_id"]
+    seed = prepare(store, member(store, space, "seed", 1, RULE))
+    db.commit(store, seed)
+    hub = Mock()
+    hub.write.return_value = {
+        "actions": [*modify([{"id": "d0"}], "d1"), dict(join("d2", "d0"), target_mode="fixed")],
+        "partial_replacements": [],
+    }
+    changes = prepare_merge(hub, plan, store=store)
+    monkeypatch.setattr(
+        "memos.project_memory.entry_hot.reserved", lambda *a: {"decision:" + root_of(seed)}
+    )
+    changes["decision_batch"]["busy_entries"] = {"decision:" + root_of(seed)}
+    (failed,) = db.commit(store, changes)["entries_failed"]
+    assert failed["draft_ids"] == ["both"] and failed["deferred"]
+    assert fetch(store)[RULE]["extra"]["sources"][-1]["type"] == "confirmation"
