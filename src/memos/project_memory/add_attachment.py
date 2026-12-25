@@ -29,6 +29,7 @@ from .add_store import PostgresAddStore, json_value, load_episode, read_space
 from .config import enabled_entry_types, experience_topic_mode
 from .entry_recall import recall_entries
 from .entry_routing import entry_candidates, routed_assignments
+from .experience_scope import retry_candidates
 
 
 def _retain_bound_assignments(cur: Any, plan: dict) -> list[dict]:
@@ -182,11 +183,11 @@ def _attach_recall(
                 if draft.get("committed") or did in processed:
                     continue
                 processed.add(did)
-                if retry_ids := draft.get("retry_entry_ids"):
+                if draft.get("retry_entry_ids"):
                     # A changed rank must not orphan a failed cross-Topic update.
                     cur.execute(
                         sql.retry_experiences(schema),
-                        (space, retry_ids),
+                        (space, retry_candidates(draft)),
                     )
                     rows = cur.fetchall()
                 else:
