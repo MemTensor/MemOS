@@ -505,7 +505,7 @@ class PostgresProjectDB(BaseProjectDB):
 
     def get_entry(self, entry_id: str, *, cur: Any | None = None) -> AnyEntry | None:
         with self._cursor(cur) as cur:
-            # Only archived IDs redirect. Search exposes conflicts as individual decisions.
+            # Live conflicts have their own details. Historical ones resolve via the owner.
             execute_lookup(cur, sql.get_entry(self.schema), (entry_id, int(EntryStatus.ACTIVE)))
             rows = cur.fetchall()
             if not rows and entry_id.startswith("decision_"):

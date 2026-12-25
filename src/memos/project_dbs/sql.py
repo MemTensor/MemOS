@@ -1186,12 +1186,19 @@ def retry_experiences(schema: str) -> str:
 # ---------- Space-wide decision recall and status updates ----------
 
 
-DECISION_STATUS_GUARD = """SELECT count(*) FILTER (WHERE status IN (0,2)) AS eligible,
+# The disputed version can itself be archived. Its objections belong in history,
+# not the next round of active candidates, even for unfiltered Space-wide recall.
+_LIVE_DECISION = """(status=0 OR (status=2 AND EXISTS (
+    SELECT 1 FROM project_entries parent
+    WHERE parent.id=project_entries.parent_decision_id AND parent.status=0)))"""
+
+
+DECISION_STATUS_GUARD = f"""SELECT count(*) FILTER (WHERE {_LIVE_DECISION}) AS eligible,
   md5(string_agg(json_build_array(id,status,parent_decision_id,version,topic_ids)::text,
                  ',' ORDER BY id)) AS fingerprint,
   array_agg(id ORDER BY id) FILTER (WHERE id=ANY(%s::text[])) AS replay
 FROM project_entries WHERE space_id=%s AND entry_type='decision'
-  AND (status IN (0,2) OR id=ANY(%s::text[]))"""
+  AND ({_LIVE_DECISION} OR id=ANY(%s::text[]))"""
 
 EXISTING_ENTRY_IDS = "SELECT id FROM project_entries WHERE space_id=%s AND id=ANY(%s::text[])"
 
@@ -1202,15 +1209,15 @@ FROM project_entries WHERE space_id=%s AND entry_type='decision'
 AND (extra->'joined_drafts' ?| %s::text[] OR id=ANY(%s::text[]))"""
 
 
-DECISION_TEXT_ROOTS = """WITH q AS (SELECT websearch_to_tsquery(%s::regconfig,%s) AS query)
+DECISION_TEXT_ROOTS = f"""WITH q AS (SELECT websearch_to_tsquery(%s::regconfig,%s) AS query)
 SELECT COALESCE(parent_decision_id,id) AS root
 FROM project_entries, q WHERE space_id=%s AND entry_type='decision'
-AND status IN (0,2) AND search_tsv @@ q.query
+AND {_LIVE_DECISION} AND search_tsv @@ q.query
 ORDER BY ts_rank(search_tsv,q.query) DESC,chat_time DESC,id LIMIT %s"""
 
-DECISION_VECTOR_ROOTS = """SELECT COALESCE(parent_decision_id,id) AS root
+DECISION_VECTOR_ROOTS = f"""SELECT COALESCE(parent_decision_id,id) AS root
 FROM project_entries WHERE space_id=%s AND entry_type='decision'
-AND status IN (0,2) AND embedding IS NOT NULL
+AND {_LIVE_DECISION} AND embedding IS NOT NULL
 ORDER BY embedding <=> %s::vector, chat_time DESC,id LIMIT %s"""
 
 DECISION_FAMILIES = """SELECT id, parent_decision_id FROM project_entries
@@ -1301,7 +1308,7 @@ FROM jsonb_to_recordset(%s::jsonb) AS ref(
 
 
 def decision_statements(*, lock: bool) -> str:
-    statement = """SELECT id, status, parent_decision_id, content, chat_time, user_ids, topic_ids,
+    statement = f"""SELECT id, status, parent_decision_id, content, chat_time, user_ids, topic_ids,
            COALESCE((extra->>'item_version')::bigint,1) AS version,
            extra->'message_seq' AS message_seq, extra->>'conversation_id' AS conversation_id,
            extra->>'successor_id' AS successor_id, extra->>'successor_kind' AS successor_kind,
@@ -1312,7 +1319,7 @@ def decision_statements(*, lock: bool) -> str:
            extra->'sources'->0->>'author_name' AS author_name,
            extra->'sources'->0->>'author_role' AS author_role
     FROM project_entries WHERE space_id=%s AND entry_type='decision'
-    AND ((%s AND status IN (0,2)) OR id=ANY(%s::text[]))
+    AND ((%s AND {_LIVE_DECISION}) OR id=ANY(%s::text[]))
     ORDER BY chat_time,id"""
     return statement + (" FOR UPDATE" if lock else "")
 
@@ -1557,7 +1564,9 @@ def rank_signals(schema: str) -> str:
     return f"""
     SELECT t.id, t.last_chat_time,
         (SELECT count(*) FROM {schema}.project_entries e
-            WHERE t.id = ANY(e.topic_ids) AND e.status = 2),
+            WHERE t.id = ANY(e.topic_ids) AND e.status = 2 AND EXISTS (
+                SELECT 1 FROM {schema}.project_entries p
+                WHERE p.id=e.parent_decision_id AND p.status=0)),
         (SELECT count(*) FROM {schema}.project_entries e
             WHERE t.id = ANY(e.topic_ids) AND e.entry_type = 'decision' AND e.status = 0),
         (SELECT count(*) FROM {schema}.project_entries e
@@ -1746,10 +1755,20 @@ def _entry_visible(schema: str, alias: str) -> str:
           AND s.clear_time >= {alias}.create_time))"""
 
 
+def _decision_root(schema: str, alias: str, *, detail: bool = False) -> str:
+    """Historical objections resolve to the current owner. Only search groups live ones."""
+    parent = f"{alias}.parent_decision_id"
+    if detail:
+        parent = f"CASE WHEN {alias}.status={int(EntryStatus.ARCHIVED)} THEN {parent} END"
+    return f"""COALESCE(CASE WHEN {alias}.status={int(EntryStatus.CONFLICT)} THEN (
+        SELECT p.parent_decision_id FROM {schema}.project_entries p
+        WHERE p.id={alias}.parent_decision_id AND p.space_id={alias}.space_id
+    ) END, {parent}, {alias}.id)"""
+
+
 def get_entry(schema: str) -> str:
     return f"""SELECT {_public_entry(schema)} FROM {schema}.project_entries e
-    WHERE e.id = (SELECT CASE WHEN c.status = {int(EntryStatus.ARCHIVED)}
-                              THEN c.parent_decision_id ELSE c.id END
+    WHERE e.id = (SELECT {_decision_root(schema, "c", detail=True)}
                   FROM {schema}.project_entries c
                   WHERE c.id = %s
                     AND (c.status = %s OR c.parent_decision_id IS NOT NULL))
@@ -1876,7 +1895,7 @@ def search_entries(
     where += " AND " + _entry_visible(schema, "x")
     if filters:
         # A history or conflict hit is filtered on its parent decision.
-        joins = f" JOIN {schema}.project_entries e ON e.id = COALESCE(x.parent_decision_id, x.id)"
+        joins = f" JOIN {schema}.project_entries e ON e.id = {_decision_root(schema, 'x')}"
         where += filters_sql(filters, params, ENTRY_TIME_COLUMNS)
     if topic_ids is not None:
         # An entry may belong to several Topics: any of the requested ones qualifies.
@@ -1888,7 +1907,7 @@ def search_entries(
     # One row per (entry, Topic it belongs to), so an entry filed under two Topics is ranked
     # in both and a Topic's per_topic budget counts it as its own. An entry not filed into
     # any Topic yet (a staged Episode's commit) ranks under one synthetic key per Space.
-    matches = f"""SELECT COALESCE(x.parent_decision_id, x.id) AS id, x.space_id,
+    matches = f"""SELECT {_decision_root(schema, "x")} AS id, x.space_id,
             COALESCE(owned.topic_id, 'unfiled:' || x.space_id) AS topic_id,
             CASE WHEN x.entry_type = 'timeline' THEN x.chat_time END AS report_time,
             {_timeline_position("x")} AS source_position,

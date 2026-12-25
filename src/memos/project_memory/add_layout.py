@@ -113,6 +113,20 @@ def current_schema(cursor: Any) -> str:
 
 
 # ---------- read: models -> Add dicts ----------
+def _conflict_items(cards: list[ConflictCard]) -> list[dict]:
+    return [
+        {
+            "id": card.id,
+            "seq": seq,
+            "content": card.content,
+            "time": _iso(card.chat_time),
+            "user_ids": list(card.user_ids),
+            "source": _card_source(card.source),
+        }
+        for seq, card in enumerate(cards, 1)
+    ]
+
+
 def _decision_item(entry: Decision) -> dict:
     extra = entry.extra.model_dump(mode="json")
     sources = extra.pop("sources", [])
@@ -144,20 +158,11 @@ def _decision_item(entry: Decision) -> dict:
                     else {}
                 ),
                 "change_source": _card_source(card.change_source),
+                **({"conflicts": _conflict_items(card.conflicts)} if card.conflicts else {}),
             }
             for seq, card in enumerate(entry.history, 1)
         ],
-        "conflicts": [
-            {
-                "id": card.id,
-                "seq": seq,
-                "content": card.content,
-                "time": _iso(card.chat_time),
-                "user_ids": list(card.user_ids),
-                "source": _card_source(card.source),
-            }
-            for seq, card in enumerate(entry.conflicts, 1)
-        ],
+        "conflicts": _conflict_items(entry.conflicts),
     }
 
 
