@@ -443,3 +443,38 @@ def test_concurrent_fields_reproject_combined_text_without_repeating_llm(
     assert texts.count(header) == 1
     assert topic["embedding"] == "[0,1,0]"
     assert topic["extra"]["topic_projection_key"] == projection_key(header, "test", 3)
+
+
+@pytest.mark.parametrize("failed", ["topic_description", "topic_summary"])
+def test_one_field_outage_does_not_spend_validation_retries_or_replay_its_sibling(
+    add_store, project_db, space, failed
+):
+    from collections import Counter
+
+    from memos.project_memory.judge import ModelRequestError
+
+    runtime, eid = _staged(add_store, project_db)
+    base = runtime.hub.write.side_effect
+    attempts = Counter()
+    other = "topic_summary" if failed == "topic_description" else "topic_description"
+
+    def offline(scope, prompt, inputs):
+        if scope == "episode.metadata":
+            field = inputs["field"]
+            attempts[field] += 1
+            if failed == field and attempts[field] <= 8:
+                raise ModelRequestError("unavailable")
+        return base(scope, prompt, inputs)
+
+    runtime.hub.write.side_effect = offline
+    for _ in range(4):
+        result = runtime.form_space(space, force=True)
+        assert result["reason"] == "MODEL_CALL_FAILED" and not result["exhausted"]
+        data = add_store.load_episode(eid)["organize_result"]
+        assert data["formation_run"]["failures"] == 0
+        assert data["formation_run"]["provider_deadline"]
+        assert data["formation_plan"]["assignments"][0]["overview_fields"] == [other]
+        assert not _ids(runtime)
+    assert runtime.form_space(space, force=True)["ran"]
+    assert attempts == {failed: 9, other: 1}
+    assert _ids(runtime)

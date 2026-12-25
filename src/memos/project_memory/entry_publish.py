@@ -116,7 +116,9 @@ def _overview(ctx: StepContext, local: dict) -> dict:
     changes = prepare_merge(ctx.hub, local)
     changes["overview_only"] = True
     changes["overview_field"] = target
-    if scores is not None:
+    # A failed summary must not freeze an empty routing decision. A valid
+    # summary with omitted scores can still use the normal conservative fallback.
+    if scores is not None and not changes["topics"][0].get("metadata_failed"):
         changes["route_scores"] = scores
     return changes
 
@@ -452,7 +454,7 @@ def prepare_entries(
                     error = error or exc
     if error:
         raise error
-    if plan.get("pending_routes") and not waiting:
+    if plan.get("pending_routes") and not waiting and not invalid:
         raise EpisodeFenceError("Cannot finalize drafts with unresolved destinations")
     # Suppress all model calls in the final pass. Failed operations are retried
     # from the durable plan, not from this temporary copy.
