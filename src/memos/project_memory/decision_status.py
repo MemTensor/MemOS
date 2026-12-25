@@ -33,7 +33,13 @@ from .decision_prompts import RESOLUTION_RETRY, SPLIT_RETRY, status_prompt
 from .decision_rebase import recover_edits, retry_sources
 from .decision_recall import prepare_vectors, retrieve, retrieve_candidates, status_guard
 from .decision_retained import materialize_retained, validate_partials
-from .decision_select import inline_inputs, inline_instructions, inline_matches, select_decisions
+from .decision_select import (
+    inline_inputs,
+    inline_instructions,
+    inline_matches,
+    select_decisions,
+    status_matches,
+)
 from .decision_topics import plan_splits, split_topics, validate_scope
 from .decision_update import attach_sources, validate_updates
 from .entry_recall import _draft_anchor_keys
@@ -231,6 +237,11 @@ def _judge(
     retries = invalid_action_retries() if isolate_actions else 1
 
     def validate(plan, keys):
+        if invalid & keys:
+            raise ModelError(
+                f"dec.select incomplete or invalid choices for {sorted(invalid & keys)}. "
+                "Use history_candidates for these IDs and clauses from history_clauses."
+            )
         parts = {} if retained is not None else None
         rows = [r for r in new if r["id"] in keys]
         # A removed sibling (particularly an invalid join) is not an
@@ -283,7 +294,7 @@ def _judge(
         result = normalize_writes(output, pending) if isolate_actions else output
         selection_valid = "history_candidates" not in inputs
         resolved = inputs.get("history_matches")
-        matched = {}
+        matched, invalid = {}, set()
 
         try:
             if isinstance(result, dict) and result.get("needs_evidence"):
@@ -292,7 +303,11 @@ def _judge(
                 if not isinstance(result, dict):
                     raise ModelError("dec.status requires an object")
                 result = dict(result)
-                matched = inline_matches(inputs, result.pop("selection", None))
+                selection = result.pop("selection", None)
+                if isolate_actions:
+                    matched, invalid = status_matches(inputs, selection, result.get("actions"))
+                else:
+                    matched = inline_matches(inputs, selection)
                 resolved = dict(resolved)
                 for key, items in matched.items():
                     resolved[key] = [*resolved.get(key, []), *items]
