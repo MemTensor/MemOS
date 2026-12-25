@@ -29,7 +29,7 @@ from .entry_routing import (
     entry_text,
     routed_assignments,
 )
-from .judge import ModelError, fill
+from .judge import ModelError, fill, log_model_issue, model_failure_category
 from .merge_common import _extend, _identity
 from .merge_experience import prepare_experiences
 from .merge_timeline import prepare_timeline
@@ -277,7 +277,7 @@ def _recalled_edit(basis: dict, proposed: dict, episode_ids: list[str]) -> tuple
     )
 
 
-def _model_failure(out: dict, assignments: list[dict], kind: str) -> None:
+def _model_failure(out: dict, assignments: list[dict], kind: str, error: ModelError) -> None:
     """Unknown links within this lane require all its pending drafts to stay open."""
     pending = {}
     for a in assignments:
@@ -295,6 +295,13 @@ def _model_failure(out: dict, assignments: list[dict], kind: str) -> None:
                 }
     if not pending:
         raise ModelError("No source draft for failed entry judgment")
+    log_model_issue(
+        f"merge.{kind}",
+        model_failure_category(error),
+        action="retry",
+        error=error,
+        count=len(pending),
+    )
     out["draft_entries"].update(pending)
     out.setdefault("model_failures", []).append(
         {
@@ -370,10 +377,10 @@ def prepare_merge(
                 embedder=embedder,
                 overwrites=plan.get("queued_overwrites"),
             )
-        except ModelError:
+        except ModelError as exc:
             if not active():
                 raise
-            _model_failure(out, assignments, "decision")
+            _model_failure(out, assignments, "decision", exc)
             batch = None
         if batch:
             out["draft_entries"].update(batch.pop("rejected", {}))
@@ -414,11 +421,11 @@ def prepare_merge(
                     revised=revised,
                 )
             )
-        except ModelError:
+        except ModelError as exc:
             if not active():
                 raise
             # prepare_experiences projects rows only after every verdict is valid.
-            _model_failure(out, assignments, "experience")
+            _model_failure(out, assignments, "experience", exc)
             revised.clear()
     for assignment in assignments:
         basis = assignment["topic"]
@@ -979,12 +986,21 @@ def topic_metadata(
     )
     usable, warning = None, None
     inputs = dict(material)
-    for _ in range(2):
+    for attempt in (1, 2):
+        action = "retry" if attempt == 1 else "fallback"
         try:
             metadata = hub.write("episode.metadata", prompt, {**inputs, "briefing": briefing})
-        except ModelError:
+        except ModelError as exc:
+            log_model_issue(
+                "episode.metadata",
+                model_failure_category(exc),
+                action=action,
+                attempt=attempt,
+                error=exc,
+            )
             continue
         if error := _metadata_error(metadata, material):
+            log_model_issue("episode.metadata", "validation", action=action, attempt=attempt)
             raw = metadata.get("description") if isinstance(metadata, dict) else None
             size = len(raw.strip()) if isinstance(raw, str) else 0
             inputs = _retry_inputs(material, room, None, size, error)

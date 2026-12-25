@@ -9,8 +9,16 @@ import requests
 
 from memos.context.context import model_log_context
 from memos.project_dbs.exceptions import LeaseLostError
+from memos.project_memory import add_merge
 from memos.project_memory.add_boundary import judge_switch
-from memos.project_memory.judge import JevBackend, LLMBackend, ModelError
+from memos.project_memory.entry_checkpoint import checkpoints
+from memos.project_memory.judge import (
+    JevBackend,
+    LLMBackend,
+    ModelError,
+    ModelOutputError,
+    ModelRequestError,
+)
 
 
 @pytest.mark.parametrize(
@@ -158,3 +166,50 @@ def test_embedding_does_not_reclassify_loss_of_ownership():
 
     with pytest.raises(LeaseLostError):
         summary_vector(Mock(side_effect=LeaseLostError("lost")), "private-summary", 3)
+
+
+@pytest.mark.parametrize(
+    ("kind", "op"), [("decision", "plan_status"), ("experience", "prepare_experiences")]
+)
+def test_per_lane_diagnostics_distinguish_invalid_output_from_outage(monkeypatch, kind, op, caplog):
+    monkeypatch.setattr(add_merge, op, Mock(side_effect=ModelOutputError("private-output")))
+    episode = {
+        "space_id": "sp",
+        "id": "ep",
+        "drafts": [{"draft_id": "draft", "kind": kind, "authors": ["test"], "content": "test"}],
+    }
+    plan = {
+        "space_id": "sp",
+        "episode_id": "ep",
+        "staging": {},
+        "formation": None,
+        "assignments": [],
+        "staged_updates": [],
+        "warnings": [],
+        "staging_episode": episode,
+    }
+    with checkpoints({}, Mock()), caplog.at_level("INFO"):
+        changes = add_merge.prepare_merge(Mock(), plan)
+    assert changes["model_failures"][0]["reason"] == "model_call_failed"
+    assert f"scope=merge.{kind}" in caplog.text and "category=parse" in caplog.text
+    assert "count=1" in caplog.text and "private-output" not in caplog.text
+
+
+def test_metadata_and_segment_fallback_include_the_failed_operation(caplog):
+    from memos.project_memory.add_boundary import judge_segment
+    from tests.project_memory.test_add_metadata import Writer, _episodes, _topic
+
+    hub = Mock()
+    hub.judge.side_effect = ModelError("private-error")
+    with caplog.at_level("INFO"):
+        judge_segment(hub, [{}, {}], 0, None)
+        add_merge.topic_metadata(
+            Writer(ModelRequestError("private-http"), {"foo": "private-answer"}),
+            _topic(),
+            _episodes(),
+        )
+    assert "scope=episode.switch" in caplog.text
+    lines = [r.message for r in caplog.records if "scope=episode.metadata" in r.message]
+    assert "category=request" in lines[0] and "action=retry" in lines[0]
+    assert "category=validation" in lines[1] and "action=fallback" in lines[1]
+    assert "private-" not in caplog.text
