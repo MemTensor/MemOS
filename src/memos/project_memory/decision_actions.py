@@ -14,21 +14,29 @@ def normalize_writes(result: dict, pending: set) -> dict:
     """A missing type never silently authorizes insertion or unconditional replacement."""
     if not isinstance(result, dict) or not isinstance(result.get("actions"), list):
         return result
+    plan = dict(result)
+    if plan.get("needs_evidence") is False:
+        del plan["needs_evidence"]
     actions = []
-    for action in result["actions"]:
+    for raw in result["actions"]:
+        if not isinstance(raw, dict):
+            actions.append(raw)
+            continue
+        action = {k: v for k, v in raw.items() if v is not None or k == "target_id"}
+        for field in ("action", "write_type"):
+            if isinstance(action.get(field), str):
+                action[field] = action[field].strip().lower()
         if (
-            isinstance(action, dict)
-            and isinstance(action.get("id"), str)
+            isinstance(action.get("id"), str)
             and action["id"] in pending
+            and action.get("write_type") in (None, "")
         ):
-            kind = action.get("write_type")
-            if kind is None or (isinstance(kind, str) and not kind.strip()):
-                action = dict(action)
-                action.pop("write_type", None)
-                if action.get("action") in ("active", "archived"):
-                    action["write_type"] = "modify"
+            action.pop("write_type", None)
+            if action.get("action") in ("active", "archived"):
+                action["write_type"] = "modify"
         actions.append(action)
-    return {**result, "actions": actions}
+    plan["actions"] = actions
+    return plan
 
 
 def discard(key: str, *, join: bool = False) -> dict:

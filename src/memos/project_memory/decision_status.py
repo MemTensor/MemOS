@@ -466,9 +466,13 @@ def _validate_writes(changes: dict, known: dict, pending: set) -> None:
                 item["historical_ref"] = True
         validate_scope(item, key, parents, known)
         if kind == "create":
-            if parents or item["status"] != ACTIVE:
-                raise ModelError("dec.status create cannot retire another decision")
-            continue
+            if item["status"] != ACTIVE:
+                raise ModelError("dec.status create must be active")
+            if not parents:
+                continue
+            # Only an explicit retirement edge establishes a replacement.
+            # Run the same scope, evidence and chronology checks as overwrite.
+            item["write_type"] = "overwrite"
         if kind == "modify":
             if item["status"] == ACTIVE and not parents:
                 raise ModelError(
