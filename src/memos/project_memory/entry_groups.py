@@ -144,7 +144,7 @@ def apply_groups(
 
     rows, snapshot = batch["rows"], batch["snapshot"]
     groups = list(decision_groups(batch))
-    targets = {key for group in groups for key in group}
+    targets = {key for group in groups for key in group if key in snapshot or key in rows}
     dirty = set(batch.get("queued", {}))
     from .decision_join import joined_replays, objection_replays
 
@@ -160,16 +160,18 @@ def apply_groups(
     destinations = {**replays, **batch.get("joins", {})}
     for group in groups:
         incoming = sorted(group.intersection(rows))
-        busy = any(
-            batch["updates"].get(key, {}).get("write_type") == "modify"
-            and any(
-                "decision:" + source in batch.get("busy_entries", ())
-                for source in rows[key]["extra"].get("supersedes", ())
-            )
+        from .decision_targets import modify_failure
+
+        blocked = [
+            failure
             for key in incoming
-        )
-        if busy or not group.isdisjoint(dirty):
-            if not busy and not set(incoming).intersection(actual):
+            if (failure := modify_failure(cur, space, batch, key, current))
+        ]
+        if blocked:
+            failures.extend(blocked)
+            continue
+        if not group.isdisjoint(dirty):
+            if not set(incoming).intersection(actual):
                 applied = _overwrite(cur, space, batch, incoming, group, ids, scoped)
                 if applied is not None:
                     affected.update(applied)

@@ -467,8 +467,9 @@ def _cursor(old):
     }
     cur = Mock()
     cur.rowcount = 1
-    # No confirmation replays, then the locked snapshot and the full retained parent.
-    cur.fetchall.side_effect = [[], [old], [dict(old, extra=extra, topic_ids=["T1"])]]
+    # Confirmation replays, locked row, logical version and full retained parent.
+    parent = dict(old, extra={**extra, "item_version": old["version"]}, topic_ids=["T1"])
+    cur.fetchall.side_effect = [[], [old], [parent], [parent]]
     return cur
 
 

@@ -203,7 +203,8 @@ def test_claims_refresh_recall_and_carry_feedback_until_recovery_or_quota_exhaus
             cur.execute("UPDATE add_jobs SET next_retry_time=NULL WHERE episode_id='batch'")
             if index == 1 and bump_version:
                 cur.execute(
-                    "UPDATE project_entries SET version=version+1 WHERE entry_type='decision'"
+                    "UPDATE project_entries SET version=version+1,"
+                    "extra=jsonb_set(extra, '{item_version}', '2') WHERE entry_type='decision'"
                 )
         Worker(project, step, 1, lease).run_job(project.claim_job(step.stage, lease))
         episode = store.load_episode("batch")

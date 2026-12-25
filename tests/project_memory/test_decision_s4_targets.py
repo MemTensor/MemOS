@@ -123,3 +123,50 @@ def test_ties_only_compare_original_sequences_in_same_conversation(
         assert resolve_target(cur, space, root_of(before), operation) == root_of(
             after if expected else before
         )
+
+
+def modify(old, key):
+    source = old[0]["id"]
+    return [db.change(source, "archived", key), dict(db.change(key, "active"), write_type="modify")]
+
+
+def test_binding_does_not_change_modify_version(setup):
+    store, _, _, _, space, _ = setup
+    seed = prepare(store, db.stage(store, space, "pool", 1, "pool"))
+    db.commit(store, seed)
+    after = prepare(store, db.stage(store, space, "change", 3, "new"), modify)
+    with store.transaction() as cur:
+        cur.execute(sql.BIND_DECISION_TOPICS, (space, root_of(seed), ["docs"], ["docs"]))
+    assert not db.commit(store, after).get("entries_failed")
+    rows = fetch(store)
+    assert rows["new"]["extra"]["item_version"] == 2
+    assert rows["pool"]["status"] == 1
+
+
+@pytest.mark.parametrize("race", ["busy", "modify", "overwrite"])
+def test_modify_conflict_diagnostics_distinguish_queue_from_version(setup, monkeypatch, race):
+    store, _, _, _, space, _ = setup
+    seed = prepare(store, db.stage(store, space, "pool", 1, "pool"))
+    db.commit(store, seed)
+    after = prepare(store, db.stage(store, space, "change", 4, "new"), modify)
+    if race == "busy":
+        winner = seed
+        monkeypatch.setattr(
+            "memos.project_memory.entry_hot.reserved", lambda *a: {"decision:" + root_of(seed)}
+        )
+    else:
+        winner = prepare(
+            store,
+            db.stage(store, space, "race", 2, "winner"),
+            modify if race == "modify" else overwrite,
+        )
+        db.commit(store, winner)
+    (failure,) = db.commit(store, after)["entries_failed"]
+    assert failure["roots"] == [root_of(winner)]
+    assert failure["entry_ids"] == [root_of(after)]
+    assert failure["write_type"] == "modify"
+    assert failure["decision_edit"]["source"] == root_of(winner)
+    assert failure["expected_version"] == 1
+    assert failure["actual_version"] == (2 if race == "modify" else 1)
+    assert failure.get("deferred", False) == (race != "modify")
+    assert "new" not in fetch(store)

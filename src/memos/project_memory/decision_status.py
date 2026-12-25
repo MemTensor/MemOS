@@ -586,18 +586,21 @@ def _read(
     rows = cur.fetchall()
     # Read subject and original sources together. Active replays also need the
     # stored subject when Formation refreshes vectors using another model.
-    # At commit only objections need their source checked against the retry.
-    history = {
-        r["id"]: r for r in rows if r["status"] == CONFLICT or (not lock and r["status"] == ACTIVE)
-    }
+    # Physical version also changes for membership, confirmations and ranking.
+    # Only the logical revision is a concurrency token for an S4 content edit.
+    history = {r["id"]: r for r in rows}
     if history:
         cur.execute(sql.RETAINED_DECISION_PARENTS, (space, list(history)))
         for parent in cur.fetchall():
-            history[parent["id"]]["extra"] = {
+            row = history[parent["id"]]
+            row["version"] = parent["extra"].get("item_version", 1)
+            row["extra"] = {
                 key: parent["extra"][key]
-                for key in ("subject", "sources")
+                for key in ("subject", "sources", "successor_id", "successor_kind")
                 if key in parent["extra"]
             }
+            for field in ("message_seq", "conversation_id"):
+                row[field] = parent["extra"].get(field)
     return rows
 
 
@@ -850,7 +853,9 @@ def plan_status(
         extra["joined_replays"] = replays
         for key in replays:
             candidate_rows.pop(key, None)
-    extra["membership"] = {r["id"]: sorted(r.get("topic_ids") or []) for r in prior}
+    extra["basis"] = {
+        r["id"]: {"content": r["content"], "subject": decision_subject(r)} for r in prior
+    }
     snapshot = _snapshot(prior)
     # The first validated edge survives waiting behind a hot writer. Always rebuild
     # evidence from this plan, and resolve the live parent in the commit transaction.
@@ -969,7 +974,7 @@ def plan_status(
             )
             row["content"] = _scoped(row["content"], change["scope_quote"])
             row.pop("embedding", None)  # A scope addition changes the text to be indexed.
-    return {"snapshot": snapshot, "rows": rows, "updates": updates, **extra}
+    return {"grouped": True, "snapshot": snapshot, "rows": rows, "updates": updates, **extra}
 
 
 def _metadata(change: dict, split: dict | None) -> dict:
@@ -1101,6 +1106,14 @@ def apply_status(
         affected.update(r["topic_ids"])
         c = changes[key]
         metadata = _metadata(c, links.get(key))
+        versions = [
+            batch["snapshot"][source][2]
+            for source in r["extra"].get("supersedes", ())
+            if source in batch["snapshot"] and batch["snapshot"][source][0] != CONFLICT
+        ]
+        metadata["item_version"] = (
+            max(versions) + 1 if versions and c.get("write_type") == "modify" else 1
+        )
         cur.execute(
             sql.INSERT_DECISION,
             (
@@ -1131,6 +1144,8 @@ def apply_status(
                 successor_id=c["target_id"],
                 successor_kind=changes.get(c["target_id"], {}).get("write_type", "overwrite"),
             )
+            if metadata["successor_kind"] == "modify":
+                metadata["item_version"] = batch["snapshot"][key][2] + 1
         cur.execute(
             sql.UPDATE_DECISION_STATUS,
             (c["status"], c["target_id"], json_value(metadata), space, key),
