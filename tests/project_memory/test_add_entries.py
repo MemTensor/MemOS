@@ -143,7 +143,7 @@ def _lane_hub():
         if scope == "episode.metadata":
             return {
                 "summary": "Connection pool",
-                "description": "当前做法：Use a shared pool.\n\n当前进展：Connection pool sizing",
+                "description": "**当前做法**\nUse a shared pool.\n\n**最新进展**\n- Connection pool sizing",
             }
         raise AssertionError(f"Unexpected model operation {scope}")
 
@@ -546,7 +546,7 @@ def test_s4_publishes_ready_entries_before_slow_kind(
             if scope == "episode.metadata":
                 return {
                     "summary": "Updated pool",
-                    "description": "当前做法：Use a shared pool.\n\n当前进展：Updated pool sizing",
+                    "description": "**当前做法**\nUse a shared pool.\n\n**最新进展**\n- Updated pool sizing",
                 }
             return write(scope, prompt, inputs)
 
@@ -591,7 +591,7 @@ def test_s4_publishes_ready_entries_before_slow_kind(
             assert topic["topic_summary"] == summary
             assert (
                 topic["topic_description"]
-                == f"当前做法：Use a shared pool.\n\n当前进展：{summary} sizing"
+                == f"**当前做法**\nUse a shared pool.\n\n**最新进展**\n- {summary} sizing"
             )
             assert reader.get(scope, topic["id"])
             hits, _ = reader.recall(scope, "pool", None, None, 10, 0)
@@ -687,7 +687,7 @@ def test_s4_model_failure_retries_only_unpublished_kind(add_store, project_db, s
         if scope == "episode.metadata":
             return {
                 "summary": "Updated pool",
-                "description": "当前做法：Use a shared pool.\n\n当前进展：Updated pool sizing",
+                "description": "**当前做法**\nUse a shared pool.\n\n**最新进展**\n- Updated pool sizing",
             }
         return write(scope, prompt, inputs)
 
