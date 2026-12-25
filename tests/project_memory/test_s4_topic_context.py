@@ -73,3 +73,33 @@ def test_configurable_repair(monkeypatch):
     assert invalid_action_retries() == 1
     monkeypatch.setenv("PROJECT_MEMORY_ADD_S4_INVALID_ACTION_RETRIES", "0")
     assert invalid_action_retries() == 0
+
+
+def test_select_compares_topic_context_before_routing():
+    from unittest.mock import Mock
+
+    from memos.project_memory.decision_select import (
+        inline_inputs,
+        inline_instructions,
+        select_decisions,
+    )
+    from memos.project_memory.judge import Answer
+    from tests.project_memory.test_decision_select import history, incoming, model
+
+    old = [
+        dict(history("a"), topics=[{"title": "Contracts"}]),
+        dict(history("b"), topics=[{"title": "Development"}]),
+    ]
+    new = [dict(incoming("c"), episode_summary="Development", topics=[{"title": "Code"}])]
+    hub = Mock()
+    hub.judge.return_value = {"c": Answer("c", "none")}
+    select_decisions(hub, old, new)
+    payload = hub.judge.call_args.args[1]
+    assert payload["history_topics"] == {"a": old[0]["topics"], "b": old[1]["topics"]}
+    assert payload["incoming"][0]["episode_summary"] == "Development"
+    assert payload["incoming"][0]["topics"] == new[0]["topics"]
+    local, engine = model({})
+    selected, pending = select_decisions(local, old, new)
+    engine.generate.assert_not_called()
+    assert inline_inputs(selected, pending)["history_topics"] == payload["history_topics"]
+    assert "history_topics" in inline_instructions()
