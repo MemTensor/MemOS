@@ -33,7 +33,13 @@ from memos.project_memory.add_merge import attach_metadata, prepare_merge
 from memos.project_memory.add_store import json_value
 from memos.project_memory.config import s4_settings
 from memos.project_memory.entry_checkpoint import online
-from memos.project_memory.entry_conflicts import observe, retry_reason, retryable, wait_events
+from memos.project_memory.entry_conflicts import (
+    observe,
+    retry_reason,
+    retryable,
+    start_s4,
+    wait_events,
+)
 from memos.project_memory.entry_hot import (
     acquire,
     carry_deferred,
@@ -291,6 +297,7 @@ class EntryStep(AddStep):
         changes = result.data["changeset"]
         plan = receipt.get("remaining_plan") or data.get("topic_plan") or {}
         failures = receipt.get("entries_failed") or []
+        start_s4(plan, self.ctx.clock().timestamp(), getattr(job, "stage_events", None))
         if not changes.get("conflict_accounted"):
             result.data["conflict_events"] = observe(
                 plan, changes, failures, self.ctx.clock().timestamp()

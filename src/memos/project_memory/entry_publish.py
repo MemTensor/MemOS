@@ -25,7 +25,7 @@ from .add_merge import attach_metadata, prepare_merge
 from .add_store import json_value, load_episode
 from .config import enabled_entry_types, s4_settings
 from .entry_budget import remaining
-from .entry_conflicts import emit, lock_space, observe, retryable
+from .entry_conflicts import emit, lock_space, observe, retryable, start_s4
 from .entry_groups import refresh_candidates
 from .entry_hot import carry_deferred, registration, routes, targets
 from .entry_progress import _failed_drafts, _mark_committed
@@ -148,6 +148,8 @@ def _progress(ctx: StepContext, changes: dict, job: AddJob | None, run: Formatio
             raise EpisodeFenceError("S4 owner no longer belongs to this Space")
         _fence(scope, row["accept_time"])
         plan = row["organize_result"].get(field) if run else row["topic_plan"]
+        if plan:
+            start_s4(plan, scope["commit_clock"].timestamp(), getattr(job, "stage_events", None))
         bound = plan
         assignment = None
         if changes.get("overview_only"):

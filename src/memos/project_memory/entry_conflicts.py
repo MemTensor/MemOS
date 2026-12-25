@@ -17,6 +17,7 @@ from .add_store import read_space
 from .config import s4_settings
 from .entry_hot import _queued
 from .entry_progress import applies_to
+from .types import time_key
 
 
 if TYPE_CHECKING:
@@ -24,6 +25,31 @@ if TYPE_CHECKING:
 
 
 logger = get_logger(__name__)
+
+
+def start_s4(plan: dict, now: float, events: list | None = None) -> float:
+    """Keep the S3 handoff across claims. Recover pre-upgrade jobs from their events."""
+    if "s4_started_at" not in plan:
+        for item in events or ():
+            event = item if isinstance(item, dict) else item.model_dump()
+            if (
+                event.get("stage") == "organize_topics"
+                and event.get("event") == "stage_done"
+                and (event.get("detail") or {}).get("next_stage") == "organize_entries"
+            ) or (event.get("stage") == "organize_entries" and event.get("event") == "claimed"):
+                entered = time_key(event.get("at"))
+                if entered != float("-inf"):
+                    now = entered
+                    break
+        plan["s4_started_at"] = now
+    return plan["s4_started_at"]
+
+
+def conflict_expired(started: float, now: float, retries: int, settings: S4Settings) -> bool:
+    return (
+        now - started >= settings.conflict_timeout_seconds
+        and retries >= settings.min_conflict_retries
+    )
 
 
 def lock_space(cursor: Any, space: str, owner: str | None, phase: str) -> dict | None:
@@ -219,11 +245,8 @@ def observe(
             op["retries"] += 1
             spent += 1
             draft_spent[did] += 1
-        if (
-            failure
-            and now - first >= settings.conflict_timeout_seconds
-            and op["retries"] >= settings.min_conflict_retries
-        ):
+        started = plan.get("s4_started_at", first)
+        if failure and conflict_expired(started, now, op["retries"], settings):
             op["state"] = "timed_out"
         over = draft_spent[did] > settings.warn_retries or spent > quota
         warn = retry and over and not draft.get("warned")
@@ -243,6 +266,8 @@ def observe(
                 "actual_version": details.get("actual_version"),
                 **op,
                 "elapsed_ms": max(0, round((now - first) * 1000)),
+                "s4_started_at": started,
+                "s4_elapsed_ms": max(0, round((now - started) * 1000)),
                 "task_retries": spent,
                 "draft_retries": draft_spent[did],
                 "quota": quota,
