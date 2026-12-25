@@ -226,7 +226,7 @@ def test_postgres_replays_only_the_planned_timeline_destinations(
                            WHERE episode_id='previous'""")
         assert drain(project_db, steps[3:]) == 1
         partial = add_store.load_episode(eid)
-        assert partial["stage"] == 4 and calls.count("episode.metadata") == 1
+        assert partial["stage"] == 4 and calls.count("episode.metadata") == 2
         assert partial["organize_result"]["retry"]["reason"] == "OVERVIEW_QUEUE_WAIT"
         assert set(partial["topic_plan"]["route_scores"]) == {"search"}
         assert did in partial["topic_plan"]["pending_routes"]
@@ -238,7 +238,7 @@ def test_postgres_replays_only_the_planned_timeline_destinations(
         )
         _release(add_store, "previous")
     plan = _restart_after_publications(add_store, project_db, hub)["topic_plan"]
-    assert calls.count("episode.assign") == 1 and calls.count("episode.metadata") == 2
+    assert calls.count("episode.assign") == 1 and calls.count("episode.metadata") == 4
     status = acceptance.status("t1", "member")
     assert status["status"] == "completed"
     assert set(status["memory_views"]["project"]["memory_ids"]) == {"search", "export"}

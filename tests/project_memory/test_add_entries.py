@@ -56,7 +56,9 @@ def test_formation_episodes_commit_their_entries_and_receipts(add_store, project
     runtime.embedding_model_id = "m"
     assert runtime.form_space("s")["ran"]
     # The reserved Topic's end time comes from this batch, not a previous overview.
-    (overview,) = [inputs for scope, inputs in hub.calls if scope == "episode.metadata"]
+    fields = [inputs for scope, inputs in hub.calls if scope == "episode.metadata"]
+    assert sorted(item["field"] for item in fields) == ["topic_description", "topic_summary"]
+    overview = next(item for item in fields if item["field"] == "topic_description")
     assert overview["episode_summaries"] == [
         "connection pool sizing Pool size is 8 connections.",
         "[latest] connection pool sizing Keep the pool at 8 per worker.",
@@ -103,7 +105,7 @@ def _lane_hub():
     a timeline record and an experience."""
     hub = model_hub()
 
-    def write(scope, _prompt, inputs):
+    def write(scope, _prompt, inputs, *_):
         if scope == "episode.review.experience":
             return review_reply(inputs)
         if scope == "episode.summary" or scope.startswith("episode.extract."):

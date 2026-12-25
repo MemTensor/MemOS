@@ -249,6 +249,15 @@ def _failed_episodes(changes: dict, failures: list[dict]) -> set[str]:
     }
 
 
+class OverviewProjectionChangedError(StaleSnapshot):
+    """Only the sibling field of a combined Topic vector changed."""
+
+    def __init__(self, field: str, value: str):
+        super().__init__("Rebuild the Topic vector with its latest sibling field")
+        self.field = field
+        self.value = value
+
+
 def _write_topics(
     cursor: Any, changeset: dict, scoped: dict[str, dict], accept_time: Any, key: str
 ) -> tuple[dict[str, str], list[str], list[dict]]:
@@ -295,6 +304,17 @@ def _write_topics(
             stale = "metadata_basis" in edit and (
                 renamed or edit["metadata_basis"] != metadata_basis(base)
             )
+            field = changeset.get("overview_field")
+            if field and stale and not renamed:
+                # Each generator owns one column. Never restore its input copy of the
+                # sibling. A vector, however, belongs to the exact pair of texts.
+                current = metadata_basis(base)
+                stale = edit["metadata_basis"][field] != current[field]
+                if not stale:
+                    sibling = "topic_description" if field == "topic_summary" else "topic_summary"
+                    if edit.get("embedding") is not None:
+                        raise OverviewProjectionChangedError(sibling, current[sibling])
+                    edit["topic"][sibling] = old[sibling] = current[sibling]
             if (
                 base.get("extra", {}).get("topic_embedding_model_id")
                 or base.get("embedding_model_id")

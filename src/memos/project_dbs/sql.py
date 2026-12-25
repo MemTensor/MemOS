@@ -2355,7 +2355,7 @@ def _predecessor_release(stage: AddStage) -> str:
 
 
 def _overview_queues(schema: str, *, scoped: bool = False) -> str:
-    """One durable ticket per unfinished assigned Topic, shared with Formation.
+    """One durable ticket per assigned Topic and field, shared with Formation.
 
     A live holder keeps priority even if an older failed job is manually replayed.
     Publishing overview_done removes only this Topic, in the header transaction.
@@ -2376,18 +2376,20 @@ def _overview_queues(schema: str, *, scoped: bool = False) -> str:
             AND (coalesce((organize_result#>>'{{formation_run,failures}}')::int,0)<3
                  {"OR episode_id=%s" if scoped else ""})))
     ), overview_positions AS MATERIALIZED (
-        SELECT episode_id,a#>>'{{topic,id}}' AS tid,
-            row_number() OVER (PARTITION BY space_id,a#>>'{{topic,id}}' ORDER BY
-                (holder->>'token'=token AND holder->'topics' ? (a#>>'{{topic,id}}')) IS TRUE DESC,
+        SELECT episode_id,a#>>'{{topic,id}}' AS tid,field,
+            row_number() OVER (PARTITION BY space_id,a#>>'{{topic,id}}',field ORDER BY
+                (holder->>'token'=token AND holder->'fields'->(a#>>'{{topic,id}}') ? field) IS TRUE DESC,
                 (plan->>'s4_started_at')::float8 NULLS FIRST,accept_time,episode_id) AS pos
         FROM active_jobs CROSS JOIN LATERAL jsonb_array_elements(plan->'assignments') a
+        CROSS JOIN (VALUES ('topic_summary'),('topic_description')) f(field)
         WHERE nullif(plan->'attachment','null'::jsonb)<>'{{}}'::jsonb
           AND a->>'overview_done' IS DISTINCT FROM 'true' AND a#>>'{{topic,id}}' IS NOT NULL
+          AND NOT coalesce(a->'overview_fields' ? field,false)
     )"""
 
 
 OVERVIEW_HEADS = f"""WITH {_overview_queues("", scoped=True)}
-SELECT tid FROM overview_positions WHERE episode_id=%s AND pos=1"""
+SELECT tid,field FROM overview_positions WHERE episode_id=%s AND pos=1"""
 
 
 def _independent_work() -> str:
@@ -2398,9 +2400,9 @@ def _independent_work() -> str:
                 AND NOT EXISTS (SELECT FROM blocked b WHERE b.op=d.op))
         WHEN nullif(plan->'attachment','null'::jsonb)<>'{}'::jsonb AND EXISTS (
             SELECT FROM jsonb_array_elements(plan->'assignments') a
-            WHERE a->>'overview_done' IS DISTINCT FROM 'true' AND NOT EXISTS (
+            WHERE a->>'overview_done' IS DISTINCT FROM 'true' AND (a#>>'{topic,id}' IS NULL OR EXISTS (
                 SELECT FROM overview_positions p WHERE p.episode_id=j.episode_id
-                AND p.tid=a#>>'{topic,id}' AND p.pos>1)) THEN true
+                AND p.tid=a#>>'{topic,id}' AND p.pos=1))) THEN true
         ELSE EXISTS (
             WITH waiting AS (
                 SELECT d.key, jsonb_agg(e.id) AS entries FROM blocked b

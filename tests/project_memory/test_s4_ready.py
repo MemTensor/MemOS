@@ -389,7 +389,14 @@ def test_replayed_earlier_job_cannot_displace_a_running_header_or_block_another_
                 cur.execute(
                     sql.HOT_HOLD,
                     (
-                        json_value({"s4_overview_holder": {"token": token, "topics": ["X"]}}),
+                        json_value(
+                            {
+                                "s4_overview_holder": {
+                                    "token": token,
+                                    "fields": {"X": ["topic_summary", "topic_description"]},
+                                }
+                            }
+                        ),
                         eid,
                         token,
                         token,
@@ -398,7 +405,7 @@ def test_replayed_earlier_job_cannot_displace_a_running_header_or_block_another_
         if eid == "other":
             with store.transaction() as cur:
                 cur.execute("""UPDATE add_jobs SET organize_result=organize_result ||
-                    '{"s4_overview_holder":{"token":"old","topics":["Y"]}}'
+                    '{"s4_overview_holder":{"token":"old","fields":{"Y":["topic_summary"]}}}'
                     WHERE episode_id='other'""")
     assert _take(db) is None
     _release(store, "active")
