@@ -260,6 +260,10 @@ amendment no longer applies. Use its current terms as the basis of your update.
 On a new amendment, include target_mode "fixed" only when the source explicitly
 identifies a specific version. For an explicit latest reference or an unspecified
 version, use "latest". Never infer a fixed version from candidate rank.
+For an explicit correction to an archived history alias such as d0.h1, emit an
+archived edge from that exact alias to the new statement and set target_mode
+"fixed" on the new active action. The writer keeps this correction in history.
+If multiple earlier revisions match, reject unless the message identifies one.
 For each NEW decision that is active or superseded, include write_type.
 An independent new rule MUST use "write_type":"create", even with no prior candidates.
 Omitting write_type means "modify" and requires an existing predecessor.

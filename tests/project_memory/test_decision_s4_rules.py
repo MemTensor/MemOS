@@ -63,3 +63,64 @@ def test_objection_and_replacement_never_queue_each_other(setup, replace, first)
     assert rows["appeal"]["status"] == 2
     assert rows["appeal"]["parent_decision_id"] == root_of(replacement)
     assert rows["seed"]["parent_decision_id"] == root_of(replacement)
+
+
+@pytest.mark.parametrize("kind", ["overwrite", "modify"])
+@pytest.mark.parametrize("winner", [modify, overwrite])
+def test_explicit_history_alias_writes_only_the_selected_revision(setup, kind, winner):
+    store, _, _, _, space, _ = setup
+    seed = prepare(store, db.stage(store, space, "seed", 1, "Export limit 1"))
+    db.commit(store, seed)
+    active = prepare(store, db.stage(store, space, "active", 2, "Export limit 10"), winner)
+    db.commit(store, active)
+
+    def target(old, key):
+        (prior,) = old[0]["history"]
+        edge = db.change(prior["id"], "archived", key)
+        change = dict(db.change(key, "active"), write_type=kind, target_mode="fixed")
+        if kind == "modify":
+            change.update(updated_content="Export limit 3", inherit_from=[prior["id"]])
+        return [edge, change]
+
+    edit = prepare(
+        store,
+        db.stage(store, space, "edit", 3, "Correction to the January 1 rule: Export limit 3"),
+        target,
+    )
+    assert not db.commit(store, edit).get("entries_failed")
+    with store.transaction() as cur:
+        cur.execute("SELECT * FROM project_entries WHERE entry_type='decision'")
+        rows = {r["id"]: r for r in cur.fetchall()}
+    assert (
+        rows[root_of(active)]["status"] == 0
+        and rows[root_of(active)]["content"] == "Export limit 10"
+    )
+    row = rows[root_of(edit)]
+    assert row["status"] == 1 and row["parent_decision_id"] == root_of(active)
+    assert rows[root_of(seed)]["status"] == 1 and row["extra"]["supersedes"] == [root_of(seed)]
+    if kind == "modify":
+        assert row["extra"]["sources"][-1]["quote"] == "Export limit 1"
+
+
+def test_ambiguous_historical_selection_cannot_guess_between_same_rule_revisions(setup):
+    from unittest.mock import Mock
+
+    from memos.project_memory.add_merge import prepare_merge
+
+    store, _, _, _, space, _ = setup
+    for i, text in enumerate(["Old rule", "Old rule", "New rule"], 1):
+        plan = db.stage(store, space, str(i), i, text)
+        db.commit(store, prepare(store, plan, overwrite) if i > 1 else prepare(store, plan))
+    hub = Mock()
+    hub.write.return_value = {
+        "actions": [
+            db.change("d0.h1", "archived", "d1"),
+            dict(db.change("d1", "active"), write_type="modify", target_mode="fixed"),
+        ],
+        "partial_replacements": [],
+    }
+    plan = db.stage(store, space, "edit", 5, "Correct the old rule")
+    changes = prepare_merge(hub, plan, store=store)
+    assert hub.write.call_count == 2 and not changes["draft_entries"]["edit"]["entries"]
+    db.commit(store, changes)
+    assert fetch(store)["New rule"]["status"] == 0

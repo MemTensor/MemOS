@@ -1233,7 +1233,7 @@ DECISION_LINEAGE = """WITH RECURSIVE lineage AS (
 SELECT id, chat_time, extra->'message_seq' AS message_seq,
     extra->>'conversation_id' AS conversation_id,
     COALESCE(extra->>'successor_id',parent_decision_id) AS successor,
-    extra->'topic_successors' AS topic_successors,
+    extra->'topic_successors' AS topic_successors, extra->>'correction_id' AS correction_id,
     COALESCE((extra->>'item_version')::bigint,1) AS version,
     extra->>'successor_kind' AS kind FROM lineage"""
 
