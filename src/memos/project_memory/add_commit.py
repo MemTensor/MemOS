@@ -656,10 +656,17 @@ def _bound_episodes(cursor: Any, changes: dict, plan: dict | None) -> dict:
                 # A scoped copy inherits older sources. Only the new operation
                 # needs an Episode in this commit, and cannot expand the parent's scope.
                 witnesses = row["sources"][len(parent.get("sources") or []) :]
+                # A pinned historical edit appends its own witness without
+                # changing the live card. Inherited history cannot authorize it.
+                revisions = (row.get("history") or [])[len(parent.get("history") or []) :]
+                witnesses.extend(r.get("source") for r in revisions if r.get("parent_revision_id"))
                 if (
                     tid in members
                     and set(members) < set(parent.get("topic_ids") or [])
-                    and any(s.get("segment_id") in scoped_ids for s in witnesses)
+                    and witnesses
+                    and all(
+                        isinstance(s, dict) and s.get("segment_id") in scoped_ids for s in witnesses
+                    )
                 ):
                     continue
                 raise EpisodeFenceError("Experience split exceeds its source scope")

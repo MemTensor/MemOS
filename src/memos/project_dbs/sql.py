@@ -2473,6 +2473,10 @@ LOCK_ENTRY_DEPENDENCIES = """SELECT id, space_id, entry_type, topic_ids, status,
  CASE WHEN entry_type='experience' THEN COALESCE(extra->>'item_version', '1') END AS item_version
 FROM project_entries WHERE id=ANY(%s::text[]) ORDER BY id FOR UPDATE"""
 
+DETACH_EXPERIENCE_BRANCH = """UPDATE project_entries
+SET topic_ids=%s, version=version+1, update_time=clock_timestamp()
+WHERE id=%s AND space_id=%s AND entry_type='experience'"""
+
 SAVE_ENTRY_REPAIR = """UPDATE add_jobs SET drafts=%s, organize_result=organize_result || %s::jsonb
 WHERE episode_id=%s AND stage=4 AND lease_token=%s AND lease_until > clock_timestamp()"""
 
