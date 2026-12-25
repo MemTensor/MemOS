@@ -199,7 +199,7 @@ class SourceVectors:
         if not texts:
             return []
         try:
-            vectors = _vectors(self.embedder, texts, self.store.dim)
+            vectors = _vectors(self.embedder, texts, self.store.dim, scope="embedding.source")
             return [vector_values(vector) for vector in vectors]
         except Exception as exc:
             logger.warning("Project vector batch of %d failed (%s)", len(texts), type(exc).__name__)

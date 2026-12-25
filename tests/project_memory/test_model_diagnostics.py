@@ -122,3 +122,39 @@ def test_project_model_timer_and_adapter_never_log_payloads(caplog, mode):
     if mode == "error":
         assert "ConnectionError" in caplog.text
     response.model_dump_json.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("reply", "category"),
+    [
+        (ValueError("private-service"), "request"),
+        (TimeoutError("private-request"), "request_timeout"),
+        ([["private-value"]], "validation"),
+        ([], "validation"),
+    ],
+)
+def test_summary_embedding_diagnostics_split_failed_requests_and_invalid_vectors(
+    reply, category, caplog
+):
+    from memos.project_memory.add_index import summary_vector
+    from memos.project_memory.judge import model_failure_category
+
+    with (
+        model_log_context(scene="extract", episode_id="ep"),
+        caplog.at_level("INFO"),
+        pytest.raises(ModelError) as caught,
+    ):
+        summary_vector(Mock(side_effect=[reply]), "private-summary", 3)
+    assert model_failure_category(caught.value) == (
+        "validation" if category == "validation" else "request"
+    )
+    assert "scope=embedding.summary" in caplog.text and f"category={category}" in caplog.text
+    assert "episode_id=ep" in caplog.text and "count=1" in caplog.text
+    assert "private-" not in caplog.text + str(caught.value)
+
+
+def test_embedding_does_not_reclassify_loss_of_ownership():
+    from memos.project_memory.add_index import summary_vector
+
+    with pytest.raises(LeaseLostError):
+        summary_vector(Mock(side_effect=LeaseLostError("lost")), "private-summary", 3)
