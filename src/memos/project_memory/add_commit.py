@@ -68,7 +68,7 @@ from .decision_evidence import (
     member_support,
 )
 from .decision_status import apply_status
-from .entry_conflicts import lock_space
+from .entry_conflicts import lock_space, snapshot_progress
 from .entry_groups import fence_lanes
 from .entry_progress import _failed_drafts
 from .entry_quota import formation_errors
@@ -980,7 +980,7 @@ def commit_changeset(cursor: Any, episode_id: str, changeset: dict, *, key: str)
     ids, created, failures = _write_topics(cursor, changeset, scoped, accepted, key)
     if attached and (failures or changeset.get("pending_overviews")):
         return _partial(
-            cursor, current["topic_plan"], changeset, failures, episode_id, "topic_plan"
+            cursor, current["topic_plan"], changeset, failures, episode_id, "topic_plan", now
         )
     if attached:
         _receipt_moved(cursor, changeset, ids, now, skip=current["id"], failures=failures)
@@ -1003,11 +1003,12 @@ def commit_changeset(cursor: Any, episode_id: str, changeset: dict, *, key: str)
     return receipt
 
 
-def _partial(cursor, plan, changes, failures, owner, field, now=None):
+def _partial(cursor, plan, changes, failures, owner, field, now):
     from .entry_hot import registration
     from .entry_progress import advance_plan
 
     remaining = advance_plan(plan, changes, failures)
+    snapshots = snapshot_progress(remaining, changes, now.timestamp())
     payload = {field: remaining}
     if field == "formation_plan":
         payload["s4_hot"] = registration(
@@ -1020,6 +1021,7 @@ def _partial(cursor, plan, changes, failures, owner, field, now=None):
         "topic_ids": [],
         "entries_failed": failures,
         "remaining_plan": remaining,
+        **snapshots,
         "pending_overviews": changes.get("pending_overviews", []),
         "waiting_overviews": changes.get("waiting_overviews", []),
         "metadata_failed": changes.get("metadata_failed")

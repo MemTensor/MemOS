@@ -51,7 +51,7 @@ from memos.project_memory.entry_hot import (
 from memos.project_memory.entry_progress import _failed_drafts
 from memos.project_memory.entry_progress import _mark_committed as _mark_committed
 from memos.project_memory.entry_publish import prepare_entries
-from memos.project_memory.entry_quota import conflict_error, exhausted
+from memos.project_memory.entry_quota import conflict_error, exhausted, snapshot_error
 from memos.project_memory.entry_retry import provider_deadline, request_outage, retry_delay
 from memos.project_memory.extract.repair import repair_draft
 from memos.project_memory.extract.timeline_checks import language_samples
@@ -334,7 +334,22 @@ class EntryStep(AddStep):
             return
         delay = None
         other = retry.get("other_attempts", {})
-        if reason not in {"VERSION_CONFLICT", "HOT_QUEUE_WAIT", "OVERVIEW_QUEUE_WAIT"}:
+        if reason == "SNAPSHOT_CHANGED":
+            snapshots = receipt["snapshot_attempts"]
+            last = receipt["snapshot_exhausted"] and not failures
+            if not last and not failures:
+                delay = retry_delay(min(snapshots.values()) - 1)
+            result.data["failure_fields"] = {
+                "failure_phase": "partial",
+                "snapshot_attempts": snapshots,
+                "s4_elapsed_ms": receipt["s4_elapsed_ms"],
+                "retry_exhausted": last,
+                "retry_delay_ms": round(delay.total_seconds() * 1000) if delay else 0,
+            }
+            if last:
+                result.error = snapshot_error(job, plan, snapshots)
+                return
+        elif reason not in {"VERSION_CONFLICT", "HOT_QUEUE_WAIT", "OVERVIEW_QUEUE_WAIT"}:
             other[reason] = other.get(reason, 0) + 1
             fields = {"failure_phase": "partial", "failure_count": other[reason]}
             result.data["failure_fields"] = fields

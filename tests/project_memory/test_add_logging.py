@@ -394,14 +394,38 @@ def test_deferred_work_has_no_exception_or_failure_event(worker, job, caplog):
     worker.step.save.assert_not_called()
 
 
-def test_s4_rollback_does_not_report_a_modify_conflict(worker, job, events):
+@pytest.mark.parametrize(
+    ("age", "previous", "terminal"), [(7199, 14, False), (7200, 2, False), (7200, 3, True)]
+)
+def test_s4_rollback_does_not_report_a_modify_conflict(
+    worker, job, events, age, previous, terminal
+):
     from memos.project_memory.add_merge import StaleSnapshot
     from memos.project_memory.config import s4_settings
 
     job.stage = AddStage.ORGANIZE_ENTRIES
     job.attempt = s4_settings().max_retries
+    job.organize_result = JsonPart(topic_plan={"s4_started_at": NOW.timestamp() - age})
+    job.stage_events = [
+        JsonPart(
+            event="stage_done",
+            stage="organize_entries",
+            detail={"reason": "SNAPSHOT_CHANGED", "failure_phase": "partial"},
+        ),
+        JsonPart(event="stage_done", stage="organize_entries", detail={"reason": "HOT_QUEUE_WAIT"}),
+    ] + [
+        JsonPart(
+            event="stage_done", stage="organize_entries", detail={"reason": "SNAPSHOT_CHANGED"}
+        )
+        for _ in range(previous)
+    ]
     worker._retry(job, timedelta(seconds=1), True, StaleSnapshot("moved"))
-    assert worker.db.retry_job.call_args.args[2]["reason"] == "SNAPSHOT_CHANGED"
+    error = worker.db.retry_job.call_args.args[2]
+    assert worker.db.retry_job.call_args.kwargs["count_attempt"] is terminal
+    if terminal:
+        assert error["reason"] == "SNAPSHOT_CHANGED" and error["attempt"] == previous + 1
+    else:
+        assert error is None
     assert "StaleSnapshot" not in str(events)
     assert events[-1]["reason"] == "SNAPSHOT_CHANGED"
 

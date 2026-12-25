@@ -317,3 +317,71 @@ def test_same_topic_waits_through_header_write_but_independent_entries_run(
     (topic,) = add_store.read_topics(space)
     assert topic["topic_summary"] == "Shorter idle timeout"
     assert len(topic["timeline"]) == len(topic["experiences"]) == 2
+
+
+@pytest.mark.parametrize("expired", [False, True])
+def test_four_stale_headers_recover_unless_s4_is_already_two_hours_old(
+    add_store, project_db, space, monkeypatch, expired
+):
+    from datetime import timedelta
+
+    from memos.project_memory import entry_publish
+    from memos.project_memory.add_queue import Worker
+    from tests.project_memory.test_s4_claim import _take
+
+    hub = entries._lane_hub()
+    ctx, ids, topic = entries._two_attached(
+        add_store, project_db, hub, "Lowered the idle timeout.", "Raised the pool."
+    )
+    with add_store.transaction() as cur:
+        cur.execute(
+            "UPDATE add_jobs SET next_retry_time=now()+interval '1 hour' WHERE episode_id=%s",
+            (ids[1],),
+        )
+        if expired:
+            cur.execute(
+                """UPDATE add_jobs SET organize_result=jsonb_set(organize_result,
+                '{topic_plan,s4_started_at}',to_jsonb(extract(epoch from now())-7201))
+                WHERE episode_id=%s""",
+                (ids[0],),
+            )
+    publish = entry_publish._publish
+    attempts = []
+
+    def race(context, changes, job, run):
+        if (
+            changes.get("overview_only")
+            and changes.get("overview_field", "topic_summary") == "topic_summary"
+            and len(attempts) < 4
+        ):
+            attempts.append(job.episode_id)
+            with add_store.transaction() as cur:
+                cur.execute(
+                    "UPDATE topics SET topic_summary=%s WHERE id=%s",
+                    (f"External edit {len(attempts)}", topic["id"]),
+                )
+        return publish(context, changes, job, run)
+
+    monkeypatch.setattr(entry_publish, "_publish", race)
+    for i in range(4 if expired else 5):
+        with add_store.transaction() as cur:
+            cur.execute("UPDATE add_jobs SET next_retry_time=NULL WHERE episode_id=%s", (ids[0],))
+        job = _take(project_db)
+        assert job.episode_id == ids[0]
+        Worker(project_db, entries.EntryStep(project_db, ctx), 1, timedelta(seconds=90)).run_job(
+            job
+        )
+        ep = add_store.load_episode(ids[0])
+        if i < 3 or (not expired and i == 3):
+            assert ep["stage"] == 4
+            assert ep["organize_result"]["retry"]["reason"] == "SNAPSHOT_CHANGED"
+            assert "SNAPSHOT_CHANGED" not in ep["organize_result"]["retry"]["other_attempts"]
+    assert attempts == [ids[0]] * 4
+    if expired:
+        assert ep["stage"] == 6 and ep["error"]["attempt"] == 4
+        assert ep["error"]["reason"] == "SNAPSHOT_CHANGED"
+        assert ep["error"]["partial_result"]["commit_state"] == "partial"
+    else:
+        assert ep["stage"] == 5
+    (current,) = add_store.read_topics(space)
+    assert len(current["timeline"]) == len(current["experiences"]) == 1

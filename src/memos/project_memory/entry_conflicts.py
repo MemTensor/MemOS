@@ -97,6 +97,49 @@ def _modify_conflict(failure: dict, kind: str = "decision") -> bool:
     return _queued({"entry_type": kind, **failure})
 
 
+def snapshot_progress(plan: dict, changes: dict, now: float) -> dict:
+    """Only count stale publications. Waiting and model validation have no snapshot cost."""
+    waiting = set(changes.get("waiting_overviews", ()))
+    conflicts = changes.get("stale_overviews")
+    if conflicts is None:
+        if changes.get("metadata_failed") or any(
+            t.get("metadata_failed") for t in changes["topics"]
+        ):
+            return {}
+        conflicts = set(changes.get("pending_overviews", ())) - waiting
+    if not conflicts:
+        return {}
+    attempts = plan.setdefault("snapshot_attempts", {})
+    started = start_s4(plan, now)
+    for key in conflicts:
+        attempts[key] = attempts.get(key, 0) + 1
+    retries = min(attempts[key] for key in conflicts) - 1
+    return {
+        "snapshot_attempts": {key: attempts[key] for key in conflicts},
+        "s4_elapsed_ms": max(0, round((now - started) * 1000)),
+        "snapshot_exhausted": not waiting
+        and conflict_expired(started, now, retries, s4_settings()),
+    }
+
+
+def rollback_progress(job: Any) -> tuple[int, float, bool]:
+    """A rolled-back write has no partial receipt. Its fenced events survive worker replacement."""
+    plan = getattr(job.organize_result, "topic_plan", None) or {}
+    now = job.update_time.timestamp()
+    started = start_s4(plan, now, job.stage_events)
+    retries = 0
+    for event in job.stage_events:
+        detail = getattr(event, "detail", None) or {}
+        if (
+            getattr(event, "stage", None) == "organize_entries"
+            and event.event == "stage_done"
+            and detail.get("reason") == "SNAPSHOT_CHANGED"
+            and detail.get("failure_phase") != "partial"
+        ):
+            retries += 1
+    return retries, started, conflict_expired(started, now, retries, s4_settings())
+
+
 def retry_reason(receipt: dict, failures: list[dict]) -> str:
     """One scheduling reason for both workers and detached Formation.
 
@@ -106,7 +149,9 @@ def retry_reason(receipt: dict, failures: list[dict]) -> str:
         f.get("reason") == "model_call_failed" for f in failures
     ):
         return "MODEL_CALL_FAILED"
-    if set(receipt.get("pending_overviews", ())) - set(receipt.get("waiting_overviews", ())):
+    if receipt.get("snapshot_attempts") or set(receipt.get("pending_overviews", ())) - set(
+        receipt.get("waiting_overviews", ())
+    ):
         return "SNAPSHOT_CHANGED"
     if not failures and receipt.get("waiting_overviews"):
         return "OVERVIEW_QUEUE_WAIT"
