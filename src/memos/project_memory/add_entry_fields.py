@@ -23,6 +23,8 @@ EXPERIENCE_VERSION_FIELDS = (
     "time",
     "commit_key",
     "revision_id",
+    "parent_revision_id",
+    "source",
     "source_count",
     "exp_status",
     "user_ids",

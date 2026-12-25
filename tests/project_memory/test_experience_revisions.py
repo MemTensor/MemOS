@@ -203,3 +203,52 @@ def test_confirming_specific_fields_validates_the_fields_and_original_values():
     assert confirmations["X"]["before"] == {"apply_steps": "检查连接池"}
     result = prepared(matching_plan("X"), {**action("X"), "confirmed_fields": ["unsafe"]})
     assert result["draft_entries"]["draft"]["dropped"]
+
+
+@pytest.mark.parametrize("op", ["confirm", "update"])
+def test_historical_operations_never_replace_the_current_experience(op):
+    import json
+
+    plan = matching_plan("X")
+    for a in plan["assignments"]:
+        row = a["topic"]["experiences"][0]
+        row.update(
+            version=2,
+            history=[
+                {
+                    "version": 1,
+                    "card": {**change()["card"], "apply_steps": "旧方法"},
+                    "time": row["time"],
+                    "revision_id": "X@0",
+                    "source_count": 0,
+                }
+            ],
+        )
+    reply = action("X") if op == "confirm" else change(apply_steps="旧方法修订")
+    reply["target_revision_id"] = "X@0"
+
+    class Historical(Hub):
+        def write(self, scope, prompt, inputs, placeholders):
+            (old,) = json.loads(placeholders["{{candidates}}"])
+            assert old["revision_id"] == "X@1"
+            assert old["history"][0]["revision_id"] == "X@0"
+            assert "target_revision_id" in prompt
+            return super().write(scope, prompt, inputs, placeholders)
+
+    result = prepare_merge(Historical(lambda ids: [reply]), plan)
+    row = result["topics"][0]["topic"]["experiences"][0]
+    assert row["revision_id"] == "X@1" and row["version"] == 2
+    assert row["card"]["apply_steps"] == "检查连接池" and not row["sources"]
+    first, revision = row["history"]
+    assert first["card"]["apply_steps"] == "旧方法"
+    assert revision["parent_revision_id"] == "X@0"
+    assert revision["source"]["action"] == op
+    assert revision["version"] == (1 if op == "confirm" else 2)
+    assert revision["card"]["apply_steps"] == ("旧方法" if op == "confirm" else "旧方法修订")
+
+
+def test_unknown_historical_confirmation_drops_without_fallback():
+    hub = Hub(lambda ids: [{**action("X"), "target_revision_id": "X@17"}])
+    result = prepare_merge(hub, matching_plan("X"))
+    assert hub.batches == [["X"]]
+    assert result["draft_entries"]["draft"]["dropped"]

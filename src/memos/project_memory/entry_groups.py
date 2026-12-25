@@ -215,50 +215,16 @@ def apply_groups(
     return affected
 
 
-def _new_candidates(edits: list[dict], committed: dict, operations: dict) -> dict[str, set[str]]:
-    """Recheck overlapping assigned cards, including multi-Topic Experience inserts."""
-    seen = {
-        r["id"]
-        for e in edits
-        for field in ("experiences", "decisions")
-        for r in (e.get("basis") or {}).get(field, [])
-    }
-    hits = {}
-
-    def keys(item, field):
-        if field == "decisions":
-            return {item["content"].casefold().strip()} if item.get("content") else set()
-        card = item.get("card", {})
-        return {
-            (k, str(card[k]).strip().casefold()) for k in ("problem", "apply_steps") if card.get(k)
-        }
-
-    for edit in edits:
-        topic = edit["topic"]
-        for field in ("experiences", "decisions"):
-            for item in topic.get(field, []):
-                if item["id"] not in operations:
-                    continue
-                signature = keys(item, field)
-                for tid in item.get("topic_ids") or [topic["id"]]:
-                    for row in committed.get(tid, {}).get(field, []):
-                        if (
-                            row["id"] not in seen
-                            and not row.get("archived")
-                            and not signature.isdisjoint(keys(row, field))
-                        ):
-                            hits.setdefault(item["id"], set()).add(row["id"])
-    return hits
-
-
 def fence_lanes(
     cur: Any, changes: dict, edits: list[dict], updates: list, committed: dict | None = None
 ) -> list[dict]:
-    """Lock all targets in order. Reject the full component before any of its writes.
+    """Lock targets in order. Native Experience operations have independent fences.
 
-    Stable inserts and deletes participate in the same fence as overwrites. A
-    deleted update target must never fall through to the writer's insert branch.
+    Older snapshots without action metadata still need the whole-row safety check.
     """
+    from .experience_commit import fence_experiences
+
+    del committed
     bases = {edit["topic"]["id"]: edit.get("basis") or {} for edit in edits}
     operations = {}
     unsafe = set()
@@ -279,11 +245,12 @@ def fence_lanes(
             operations[key] = (tid, baseline.get(key))
     if not operations:
         return []
-    candidates = _new_candidates(edits, committed or {}, operations)
-    unsafe.update(candidates)
     cur.execute(sql.LOCK_ENTRY_DEPENDENCIES, (sorted(operations),))
     held = {r["id"]: r for r in cur.fetchall()}
+    managed, failures = fence_experiences(cur, changes, held, operations, updates)
     for key, (tid, expected) in operations.items():
+        if key in managed:
+            continue
         row = held.get(key)
         if expected and f"{expected[0]}:{key}" in changes.get("busy_entries", ()):
             unsafe.add(key)
@@ -303,24 +270,18 @@ def fence_lanes(
         ):
             unsafe.add(key)
     if not unsafe:
-        return []
+        return failures
     edges = [[key] for key in operations]
     for item in changes.get("draft_entries", {}).values():
-        if item["kind"] == "experience":
+        if item["kind"] == "experience" and not item.get("experience_actions"):
             edges.append(item["entries"])
         elif item["kind"] == "decision":
             edges.extend(item.get("owners", {}).values() or [item["entries"]])
-    failures = []
     for group in components(edges):
         if group.isdisjoint(unsafe):
             continue
         roots = sorted(group & unsafe)
         tid, expected = operations[roots[0]]
-        new_targets = {k for op in group for k in candidates.get(op, ())}
-        if new_targets:
-            for item in changes.get("draft_entries", {}).values():
-                if not group.isdisjoint(item["entries"]):
-                    item["refresh_candidates"] = True
         failures.append(
             {
                 "entry_ids": sorted(group),
@@ -332,7 +293,7 @@ def fence_lanes(
                     "entry",
                 ),
                 "topic_id": tid,
-                "roots": sorted(new_targets) or roots,
+                "roots": roots,
                 "required": sorted(k for k in group if k in operations and operations[k][1]),
             }
         )

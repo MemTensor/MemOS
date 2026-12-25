@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 from memos.log import get_logger
 from memos.project_dbs.postgres_writer import stable_entry_id
 
-from . import experience
+from . import experience, experience_history
 from .add_entry_fields import (
     experience_conversation_id,
     experience_retired,
@@ -93,6 +93,24 @@ class _ExperienceSnapshot:
         self.modified.add(card.id)
         if card.sources:
             card.sources[-1].update({key: value for key, value in self.evidence.items() if value})
+
+    def apply(
+        self,
+        episode: Episode,
+        incoming: ExperienceCard,
+        action: str,
+        target: ExperienceCard | None,
+        merged: dict | None,
+        reason: str,
+        revision: str | None,
+    ) -> None:
+        if target is not None and revision and self.cards[target.id] is not target:
+            branch = _ExperienceSnapshot([target], self.evidence)
+            experience.apply(branch, episode, incoming, action, target, merged, reason)
+            experience_history.append(self.cards[target.id], revision, target)
+            self.modified.add(target.id)
+        else:
+            experience.apply(self, episode, incoming, action, target, merged, reason)
 
     def export(self, card: ExperienceCard) -> dict:
         history = []
@@ -180,7 +198,10 @@ def _validate_batch(replies: object, ids: set[str]) -> list[dict]:
         raise ModelError("exp.merge returned no actions")
     seen = set()
     for reply in replies:
-        if not isinstance(reply, dict) or set(reply) - {"confirmed_fields"} != {
+        if not isinstance(reply, dict) or set(reply) - {
+            "confirmed_fields",
+            "target_revision_id",
+        } != {
             "action",
             "target_id",
             "card",
@@ -267,9 +288,18 @@ def _repair_actions(
                     raise ModelError("ordinary add cannot accompany a match")
                 if target in accepted:
                     raise ModelError("only one action per target is allowed")
-                if reply.get("confirmed_fields"):
-                    candidate = next(c for c in pending if c.id == target)
-                    if any(not getattr(candidate, f) for f in reply["confirmed_fields"]):
+                if reply.get("confirmed_fields") or reply.get("target_revision_id") is not None:
+                    revision = reply.get("target_revision_id")
+                    if reply["action"] == EXP_ADD or (
+                        revision is not None and not isinstance(revision, str)
+                    ):
+                        raise ModelError("invalid experience revision")
+                    candidate = experience_history.select(
+                        next(c for c in pending if c.id == target), revision
+                    )
+                    if not candidate:
+                        raise ModelError("unknown experience revision")
+                    if any(not getattr(candidate, f) for f in reply.get("confirmed_fields", [])):
                         raise ModelError("exp.merge cannot confirm absent content")
                 accepted[target] = reply
             except ModelError as exc:
@@ -307,11 +337,22 @@ def _merge_batch(
     lang: str,
     quote: str | None,
     context: dict | None = None,
+    retries: dict[str, str] | None = None,
 ) -> list[dict]:
+    def invoke():
+        for candidate in batch:
+            if did := (retries or {}).get(candidate.id):
+                logger.info(
+                    "s4_modify_model_retry entry_type=experience draft_id=%s target=%s",
+                    did,
+                    candidate.id,
+                )
+        return _repair_actions(hub, card, batch, lang, quote, context)
+
     return memo(
         "exp.merge",
         [asdict(card), [asdict(c) for c in batch], lang, quote, context],
-        lambda: _repair_actions(hub, card, batch, lang, quote, context),
+        invoke,
     )
 
 
@@ -322,12 +363,13 @@ def _merge_replies(
     *,
     quote: str | None = None,
     context: dict | None = None,
+    retries: dict[str, str] | None = None,
 ) -> list[dict]:
     if not candidates:
         return [{"action": EXP_ADD}]
     lang = experience.card_language(card)
     if len(candidates) <= _BATCH_SIZE:
-        return _merge_batch(hub, card, candidates, lang, quote, context)
+        return _merge_batch(hub, card, candidates, lang, quote, context, retries)
     with ThreadPoolExecutor(max_workers=_MAX_WORKERS) as pool:
         futures = [
             pool.submit(
@@ -339,6 +381,7 @@ def _merge_replies(
                 lang,
                 quote,
                 context,
+                retries,
             )
             for i in range(0, len(candidates), _BATCH_SIZE)
         ]
@@ -390,7 +433,10 @@ def _prepare_experience(
     reference = draft["source_refs"][0]
     source_quote = draft.get("quote") or ""
     redacted = experience.redact(source_quote)
-    context = {c.id: {"topics": topic_cards(topics, c.topic_ids)} for c in candidates}
+    context = {
+        c.id: {"topics": topic_cards(topics, c.topic_ids), **experience_history.candidates(c)}
+        for c in candidates
+    }
     context[card.id] = {
         "topics": topic_cards(topics, topic_ids),
         "episode_summary": experience.redact(episode.get("episode_summary") or "")[:400],
@@ -416,13 +462,19 @@ def _prepare_experience(
     for candidate in candidates:
         edit = (draft.get("experience_actions") or {}).get(candidate.id)
         if edit and (reply := reuse(edit, card, candidate, quote)):
+            logger.info(
+                "s4_modify_reuse entry_type=experience draft_id=%s target=%s",
+                draft["draft_id"],
+                candidate.id,
+            )
             replies.append(reply)
         else:
             pending.append(candidate)
     if experience_prefilter_enabled():
         pending = _relevant_cards(hub, card, pending, context)
+    retries = dict.fromkeys(draft.get("experience_actions", {}), draft["draft_id"])
     if pending or not replies:
-        replies += _merge_replies(hub, card, pending, quote=quote, context=context)
+        replies += _merge_replies(hub, card, pending, quote=quote, context=context, retries=retries)
     by_id = {c.id: c for c in candidates}
     operations: list[tuple[str, ExperienceCard | None, dict | None, str]] = []
     # A plain add reports a miss in one batch. An evidence veto requires a separate
@@ -436,6 +488,8 @@ def _prepare_experience(
             dropped = True
             continue
         target = by_id.get(reply.get("target_id"))
+        if target is not None:
+            target = experience_history.select(target, reply.get("target_revision_id"))
         if action == EXP_ADD and target is None:
             continue
         merged = reply["card"]
@@ -509,7 +563,8 @@ def _prepare_experience(
         incoming = deepcopy(card)
         if action == EXP_ADD and blocked:
             incoming.exp_status = EXP_CANDIDATE
-        experience.apply(scratch, legacy, incoming, action, target, merged, reason)
+        revision = actions[target.id].get("target_revision_id") if target else None
+        scratch.apply(legacy, incoming, action, target, merged, reason, revision)
     # The new card, or every card this draft confirmed, updated or refuted, gains its citations.
     cited_ids = {
         card.id if action in (EXP_ADD, "add_opposed") else target.id
@@ -525,7 +580,11 @@ def _prepare_experience(
         result["topic_ids"] = list(prior.get("topic_ids", topic_ids))
         if "row_version" in prior:
             result["row_version"] = prior["row_version"]
-        cited = draft.get("citations") or [] if key in cited_ids else []
+        cited = (
+            draft.get("citations") or []
+            if key in cited_ids and not actions.get(key, {}).get("target_revision_id")
+            else []
+        )
         if citations := list(dict.fromkeys([*(prior.get("citations") or []), *cited])):
             result["citations"] = citations
             locations = list(dict.fromkeys(updated.anchors))
@@ -539,6 +598,16 @@ def _prepare_experience(
         keys = set(prior.get("anchor_keys") or []) | set(citation_keys(citations, *anchors))
         if keys:
             result["anchor_keys"] = sorted(keys)
+        if key in actions:
+            for name in ("citations", "anchor_keys"):
+                if delta := sorted(set(result.get(name) or []) - set(prior.get(name) or [])):
+                    actions[key]["input"][name] = delta
+            if anchors_added := [
+                a
+                for a in result["card"].get("anchors", [])
+                if a not in prior.get("card", {}).get("anchors", [])
+            ]:
+                actions[key]["input"]["anchors"] = anchors_added
         changed[key] = result
     return changed
 
