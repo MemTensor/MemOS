@@ -112,12 +112,25 @@ def _rebase(
             if target.version != edit["expected_version"] or busy:
                 failures.append(_failure(did, edit, tid, target.version))
                 continue
-        elif not still_applies(edit, target):
+        if edit["action"] != "add_opposed" and target is current:
+            # Check the version first. Only a valid edit or independent
+            # confirmation may follow its message-time target under the lock.
+            source = edit["input"]["evidence"]
+            target, revision = experience_history.as_of(
+                current, source, edit.get("target_revision_id")
+            )
+            if target is None:
+                continue
+            edit = {**edit, "target_revision_id": revision}
+        if edit["action"] not in MODIFICATIONS and not still_applies(edit, target):
             logger.info(
                 "Invalid experience confirmation skipped draft=%s target=%s", did, target.id
             )
             continue
         latest.update(_apply(current, target, edit))
+        applied = True
+        if target is not current:
+            continue
         for key in ("citations", "anchor_keys"):
             if keys := edit["input"].get(key):
                 latest[key] = list(dict.fromkeys([*latest.get(key, ()), *keys]))
@@ -125,7 +138,6 @@ def _rebase(
             latest["card"]["anchors"] = list(dict.fromkeys([*target.anchors, *locations]))[
                 : experience.MAX_ANCHORS
             ]
-        applied = True
     if not applied:
         return None
     # The storage writer checks its own row version. We already hold that row.

@@ -93,7 +93,13 @@ class _ExperienceSnapshot:
         self.cards[card.id] = card
         self.modified.add(card.id)
         if card.sources:
-            card.sources[-1].update({key: value for key, value in self.evidence.items() if value})
+            card.sources[-1].update(
+                {
+                    key: value
+                    for key, value in self.evidence.items()
+                    if value or key == "message_seq"
+                }
+            )
 
     def apply(
         self,
@@ -509,18 +515,18 @@ def _prepare_experience(
         and reference.get("end") == start + len(source_quote)
     ):
         quote = redacted
+    message = {
+        "chat_time": draft["chat_time"],
+        "conversation_id": episode.get("conversation_id") or "",
+    }
+    seq = draft.get("message_seq", reference.get("message_seq"))
+    if type(seq) is int:
+        message["message_seq"] = seq
     replies = []
     pending = []
+    unavailable = set()
     for candidate in candidates:
         edit = (draft.get("experience_actions") or {}).get(candidate.id)
-        if edit and (reply := reuse(edit, card, candidate, quote)):
-            logger.info(
-                "s4_modify_reuse entry_type=experience draft_id=%s target=%s",
-                draft["draft_id"],
-                candidate.id,
-            )
-            replies.append(reply)
-            continue
         view, pinned = experience_history.addressed(
             candidate, redacted, (edit or {}).get("target_revision_id")
         )
@@ -531,6 +537,33 @@ def _prepare_experience(
                 draft["draft_id"],
                 candidate.id,
             )
+            continue
+        if view is candidate:
+            view, pinned = experience_history.as_of(candidate, message, pinned)
+            if view is None:
+                # An independent add is still legal. A late match with no
+                # predecessor cannot be turned into a second active card.
+                unavailable.add(candidate.id)
+                if edit:
+                    replies.append({"action": _DROPPED})
+                    continue
+                view = candidate
+        if pinned:
+            logger.info(
+                "s4_experience_revision draft_id=%s target=%s revision=%s",
+                draft["draft_id"],
+                candidate.id,
+                pinned,
+            )
+        if edit and (
+            reply := reuse({**edit, "target_revision_id": pinned}, card, candidate, quote)
+        ):
+            logger.info(
+                "s4_modify_reuse entry_type=experience draft_id=%s target=%s",
+                draft["draft_id"],
+                candidate.id,
+            )
+            replies.append(reply)
             continue
         context[candidate.id] = {
             "topics": topic_cards(topics, candidate.topic_ids),
@@ -554,6 +587,15 @@ def _prepare_experience(
     for reply in replies:
         action = reply["action"]
         if action == _DROPPED:
+            dropped = True
+            continue
+        if reply.get("target_id") in unavailable and action != EXP_ADD:
+            logger.info(
+                "Older experience action skipped draft=%s target=%s action=%s",
+                draft["draft_id"],
+                reply["target_id"],
+                action,
+            )
             dropped = True
             continue
         target = by_id.get(reply.get("target_id"))
@@ -585,8 +627,8 @@ def _prepare_experience(
         operations.append((EXP_ADD, None, None, blocked))
     author = draft["authors"][0]
     evidence = {
+        **message,
         "message_id": reference["message_id"],
-        "chat_time": draft["chat_time"],
         "content": redacted,
         "user_ids": _submitters(draft, reference["message_id"]),
         "role": "assistant" if draft.get("origin") == "delegated" else "user",
