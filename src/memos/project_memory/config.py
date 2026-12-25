@@ -292,7 +292,12 @@ def enabled_entry_types(selected: Iterable[str] | None = None) -> frozenset[str]
 
 @dataclass(frozen=True)
 class S4Settings:
-    """Process-local policy. Environment keys are PROJECT_MEMORY_ADD_S4_<FIELD>."""
+    """Environment keys are PROJECT_MEMORY_ADD_S4_<FIELD>."""
+
+    conflict_timeout_seconds: int = 7200
+    min_conflict_retries: int = 3
+    warn_retries: int = 10
+    warn_retry_ratio: float = 3.0
 
     retry_ratio: float = 0.10
     window_seconds: int = 600
@@ -317,7 +322,11 @@ class S4Settings:
                 value = type(field.default)(raw)
             except ValueError as exc:
                 raise ValueError(f"Invalid number for {name}") from exc
-            if not isfinite(value) or value < 0 or (not value and field.name != "retry_ratio"):
+            if (
+                not isfinite(value)
+                or value < 0
+                or (not value and field.name not in {"retry_ratio", "warn_retry_ratio"})
+            ):
                 raise ValueError(f"Invalid range for {name}")
             values[field.name] = value
         settings = cls(**values)
