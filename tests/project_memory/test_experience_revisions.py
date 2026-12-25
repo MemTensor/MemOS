@@ -252,3 +252,58 @@ def test_unknown_historical_confirmation_drops_without_fallback():
     result = prepare_merge(hub, matching_plan("X"))
     assert hub.batches == [["X"]]
     assert result["draft_entries"]["draft"]["dropped"]
+
+
+@pytest.mark.parametrize("missing", [None, "", "  ", "absent"])
+def test_untyped_experience_edit_defaults_to_native_update(missing):
+    reply = change(why="补充")
+    if missing == "absent":
+        del reply["action"]
+    else:
+        reply["action"] = missing
+    hub = Hub(lambda ids: [reply])
+    changes = prepare_merge(hub, matching_plan("X"))
+    assert hub.batches == [["X"]]
+    assert changes["draft_entries"]["draft"]["modifications"] == {"X": "X"}
+
+
+@pytest.mark.parametrize("others", [(), ("Y",)])
+def test_retry_skips_removed_target_without_resurrecting_or_blocking_others(others):
+    plan = matching_plan(*others)
+    for a in plan["assignments"]:
+        a["episodes"][0]["drafts"][0].update(
+            retry_entry_ids=["X", *others], required_entry_ids=["X", *others]
+        )
+    hub = Hub(lambda ids: [change("Y", why="补充")])
+    changes = prepare_merge(hub, plan)
+    assert hub.batches == ([["Y"]] if others else [])
+    assert changes["draft_entries"]["draft"]["entries"] == list(others)
+    assert not any(edit["append"]["experiences"] for edit in changes["topics"])
+
+
+def test_retry_log_distinguishes_reuse_from_actual_model_calls():
+    from unittest.mock import patch
+
+    from memos.project_memory.entry_checkpoint import checkpoints
+
+    plan = matching_plan("X", "Y")
+    edits = prepared(plan, change("X", why="补充"), change("Y", why="补充"))["draft_entries"][
+        "draft"
+    ]["experience_actions"]
+    for a in plan["assignments"]:
+        a["episodes"][0]["drafts"][0].update(retry_entry_ids=["X", "Y"], experience_actions=edits)
+        for row in a["topic"]["experiences"]:
+            row["version"] += 1
+            if row["id"] == "Y":
+                row["card"]["why"] = "更新"
+    hub = Hub(lambda ids: [change("Y", why="修订")])
+    with (
+        patch("memos.project_memory.merge_experience.logger.info") as info,
+        checkpoints({}, lambda delta: None),
+    ):
+        prepare_merge(hub, plan)
+        prepare_merge(hub, plan)
+    assert hub.batches == [["Y"]]
+    records = [c.args[0] % c.args[1:] for c in info.call_args_list]
+    assert records.count("s4_modify_model_retry entry_type=experience draft_id=draft target=Y") == 1
+    assert records.count("s4_modify_reuse entry_type=experience draft_id=draft target=X") == 2
