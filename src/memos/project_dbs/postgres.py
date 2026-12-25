@@ -460,7 +460,7 @@ class PostgresProjectDB(BaseProjectDB):
                     # An entry may belong to several Topics: fan it out once per Topic so the
                     # newest N are picked per Topic, then append it to each Topic of the page.
                     sql.preview_entries(self.schema),
-                    (list(topics), int(EntryStatus.ACTIVE), preview_size),
+                    (space_id, list(topics), int(EntryStatus.ACTIVE), preview_size),
                 )
                 attach_entries(
                     topics, entries_from_rows(cur, cur.fetchall(), False, schema=self.schema)

@@ -618,12 +618,14 @@ def _statement(r: dict) -> dict:
     ]
     support = supporting_quotes(r)
     subject = decision_subject(r)
+    origin = (r.get("extra") or {}).get("origin")
     return {
         **({"subject": subject} if subject else {}),
+        **({"origin": origin} if origin else {}),
+        **({"adopted_proposals": r["adopted_proposals"]} if r.get("adopted_proposals") else {}),
         **({"supporting_sources": support} if support else {}),
         **({"previous_changes": exclusions} if exclusions else {}),
         "id": r["id"],
-        "content": r["content"],
         "user_ids": r["user_ids"],
         "chat_time": str(r["chat_time"]),
         **({"effective_time": str(r["effective_time"])} if r.get("effective_time") else {}),
@@ -631,6 +633,7 @@ def _statement(r: dict) -> dict:
         "author_role": r.get("author_role"),
         **({"source_message": r["source_message"]} if r.get("source_message") else {}),
         "quote": r.get("quote") or r.get("child_quote"),
+        "content": r["content"],
         "status": r.get("status"),
         "parent_decision_id": r.get("parent_decision_id"),
     }
@@ -708,6 +711,14 @@ def _collect(space: str, assignments: list[dict], *, with_anchors: bool = False)
                 name = d.get("author_name") or d["authors"][0]
                 role = d.get("author_role")
                 subject = decision_subject(d)
+                # Only verified proposal spans may explain a member's acceptance.
+                # Keep them separate from the speaker and the persisted member sources.
+                proposals = [
+                    item["quote"]
+                    for item in d.get("evidence") or []
+                    if d.get("origin") == "adopted"
+                    and item.get("kind") in {"assistant_proposal", "agent_citation"}
+                ]
                 row = rows.setdefault(
                     key,
                     {
@@ -722,6 +733,7 @@ def _collect(space: str, assignments: list[dict], *, with_anchors: bool = False)
                         "author_role": role,
                         "source_message": d.get("message_text") or d["quote"],
                         "quote": d["quote"],
+                        **({"adopted_proposals": proposals} if proposals else {}),
                         "extra": {
                             **({"subject": subject} if subject else {}),
                             "decision_mode": "all",
