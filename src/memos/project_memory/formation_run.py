@@ -105,10 +105,13 @@ class FormationRun:
             part = {
                 **plan,
                 "assignments": assignments,
-                "s4_conflicts": {
-                    did: draft
-                    for did, draft in plan.get("s4_conflicts", {}).items()
-                    if draft["episode_id"] == eid
+                **{
+                    field: {
+                        did: draft
+                        for did, draft in plan.get(field, {}).items()
+                        if draft["episode_id"] == eid
+                    }
+                    for field in ("s4_conflicts", "s4_committed")
                 },
                 "staged_updates": [u for u in plan["staged_updates"] if u["episode_id"] == eid],
                 "attachment": {

@@ -141,12 +141,21 @@ def observe(
         for draft in ep.get("drafts", ())
     }
     for did, item in changes.get("draft_entries", {}).items():
-        if item.get("kind") not in {"decision", "experience"}:
+        if item.get("dropped") or item.get("unresolved") or "rejection_reason" in item:
             continue
+        source = item.get("episode_id") or owners.get(did) or changes.get("episode_id")
         slots = {}
+        successful = set()
         for key in dict.fromkeys(item.get("entries", ())):
             failure = _failure(index, key, did)
             slot = item.get("modifications", {}).get(key)
+            if not slot and not failure:
+                # Successful creates, confirmations, overwrites and timeline
+                # writes contribute to the receipt, never the conflict quota.
+                successful.add(key)
+                continue
+            if item.get("kind") not in {"decision", "experience"}:
+                continue
             if not slot:
                 # A pre-upgrade plan can lack operation IDs. Never infer an
                 # earlier clock or attempts from its old mixed failure counter.
@@ -161,8 +170,12 @@ def observe(
             # Count once and let an unresolved key override a successful alias.
             if slot not in slots or failure:
                 slots[slot] = (key, failure)
+        if successful:
+            receipt = plan.setdefault("s4_committed", {}).setdefault(
+                did, {"episode_id": source, "entries": []}
+            )
+            receipt["entries"] = sorted(successful.union(receipt["entries"]))
         for slot, (key, failure) in slots.items():
-            source = item.get("episode_id") or owners.get(did) or changes.get("episode_id")
             draft = ledger.setdefault(did, {"episode_id": source, "ops": {}})
             op = draft["ops"].setdefault(slot, {"retries": 0, "state": "pending"})
             if op["state"] in {"committed", "timed_out"}:

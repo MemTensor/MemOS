@@ -28,7 +28,17 @@ def test_config_validation(monkeypatch):
                 S4Settings.from_env()
 
 
-def _write(monkeypatch, data, failed, *, targets=("a",), reason="version_conflict", deferred=False):
+def _write(
+    monkeypatch,
+    data,
+    failed,
+    *,
+    targets=("a",),
+    reason="version_conflict",
+    deferred=False,
+    extra=None,
+    topics=("topic",),
+):
     step = _step(entries.EntryStep)
     changes = {
         "space_id": "s",
@@ -41,8 +51,9 @@ def _write(monkeypatch, data, failed, *, targets=("a",), reason="version_conflic
             }
         },
     }
+    changes["draft_entries"].update(extra or {})
     receipt = {
-        "topic_ids": ["topic"],
+        "topic_ids": list(topics),
         "entries_failed": [
             {"entry_ids": [key], "reason": reason, "deferred": deferred} for key in failed
         ],
@@ -102,3 +113,50 @@ def test_nonconflict_failures_still_have_their_own_limit(monkeypatch):
     result, _ = _write(monkeypatch, data, "a", reason="model_call_failed")
     assert result.error["reason"] == "MODEL_CALL_FAILED"
     assert result.error["attempt"] == 4
+
+
+def test_staged_non_modify_successes_survive_later_timeout_without_growing_quota(monkeypatch):
+    additional = {
+        "create": {"kind": "decision", "entries": ["created"]},
+        "overwrite": {"kind": "decision", "entries": ["replaced"]},
+        "join": {"kind": "decision", "entries": ["historical"]},
+        "confirm": {"kind": "experience", "entries": ["confirmed"], "modifications": {}},
+        "timeline": {"kind": "timeline", "entries": ["tick"]},
+        "discarded": {"kind": "decision", "entries": ["bad"], "rejection_reason": "invalid"},
+        "invalid": {"kind": "experience", "entries": ["bad"], "dropped": True},
+    }
+    data = _initial()
+    result, data = _write(monkeypatch, data, ["a"], topics=(), extra=additional)
+    assert result.data["conflict_events"][0]["quota"] == 3
+    data["topic_plan"]["s4_conflicts"]["d"]["ops"]["a"]["first_conflict_at"] -= 7200
+    for _ in range(3):
+        result, data = _write(monkeypatch, data, ["a"], topics=())
+    partial = result.error["partial_result"]
+    assert partial["topic_ids"] == []
+    assert partial["commit_state"] == "partial"
+    assert partial["commit_receipt"]["committed"] == {
+        "create": ["created"],
+        "overwrite": ["replaced"],
+        "join": ["historical"],
+        "confirm": ["confirmed"],
+        "timeline": ["tick"],
+    }
+    assert not result.data["conflict_events"][0]["warn"]
+
+
+def test_one_draft_can_confirm_and_modify_without_losing_either_receipt(monkeypatch):
+    extra = {
+        "d": {
+            "kind": "experience",
+            "entries": ["a", "b", "c"],
+            "modifications": {"a": "a", "c": "c"},
+        }
+    }
+    result, data = _write(monkeypatch, _initial(), ["a"], topics=(), extra=extra)
+    assert result.data["conflict_events"][0]["quota"] == 6
+    extra["d"]["entries"] = ["a", "b", "d"]
+    result, data = _write(monkeypatch, data, ["a"], topics=(), extra=extra)
+    data["topic_plan"]["s4_conflicts"]["d"]["ops"]["a"]["first_conflict_at"] -= 7200
+    for _ in range(2):
+        result, data = _write(monkeypatch, data, ["a"], topics=())
+    assert result.error["partial_result"]["commit_receipt"]["committed"] == {"d": ["b", "c", "d"]}
