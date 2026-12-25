@@ -307,11 +307,22 @@ def _merge_batch(
     lang: str,
     quote: str | None,
     context: dict | None = None,
+    retries: dict[str, str] | None = None,
 ) -> list[dict]:
+    def invoke():
+        for candidate in batch:
+            if did := (retries or {}).get(candidate.id):
+                logger.info(
+                    "s4_modify_model_retry entry_type=experience draft_id=%s target=%s",
+                    did,
+                    candidate.id,
+                )
+        return _repair_actions(hub, card, batch, lang, quote, context)
+
     return memo(
         "exp.merge",
         [asdict(card), [asdict(c) for c in batch], lang, quote, context],
-        lambda: _repair_actions(hub, card, batch, lang, quote, context),
+        invoke,
     )
 
 
@@ -322,12 +333,13 @@ def _merge_replies(
     *,
     quote: str | None = None,
     context: dict | None = None,
+    retries: dict[str, str] | None = None,
 ) -> list[dict]:
     if not candidates:
         return [{"action": EXP_ADD}]
     lang = experience.card_language(card)
     if len(candidates) <= _BATCH_SIZE:
-        return _merge_batch(hub, card, candidates, lang, quote, context)
+        return _merge_batch(hub, card, candidates, lang, quote, context, retries)
     with ThreadPoolExecutor(max_workers=_MAX_WORKERS) as pool:
         futures = [
             pool.submit(
@@ -339,6 +351,7 @@ def _merge_replies(
                 lang,
                 quote,
                 context,
+                retries,
             )
             for i in range(0, len(candidates), _BATCH_SIZE)
         ]
@@ -416,13 +429,19 @@ def _prepare_experience(
     for candidate in candidates:
         edit = (draft.get("experience_actions") or {}).get(candidate.id)
         if edit and (reply := reuse(edit, card, candidate, quote)):
+            logger.info(
+                "s4_modify_reuse entry_type=experience draft_id=%s target=%s",
+                draft["draft_id"],
+                candidate.id,
+            )
             replies.append(reply)
         else:
             pending.append(candidate)
     if experience_prefilter_enabled():
         pending = _relevant_cards(hub, card, pending, context)
+    retries = dict.fromkeys(draft.get("experience_actions", {}), draft["draft_id"])
     if pending or not replies:
-        replies += _merge_replies(hub, card, pending, quote=quote, context=context)
+        replies += _merge_replies(hub, card, pending, quote=quote, context=context, retries=retries)
     by_id = {c.id: c for c in candidates}
     operations: list[tuple[str, ExperienceCard | None, dict | None, str]] = []
     # A plain add reports a miss in one batch. An evidence veto requires a separate
@@ -539,6 +558,16 @@ def _prepare_experience(
         keys = set(prior.get("anchor_keys") or []) | set(citation_keys(citations, *anchors))
         if keys:
             result["anchor_keys"] = sorted(keys)
+        if key in actions:
+            for name in ("citations", "anchor_keys"):
+                if delta := sorted(set(result.get(name) or []) - set(prior.get(name) or [])):
+                    actions[key]["input"][name] = delta
+            if anchors_added := [
+                a
+                for a in result["card"].get("anchors", [])
+                if a not in prior.get("card", {}).get("anchors", [])
+            ]:
+                actions[key]["input"]["anchors"] = anchors_added
         changed[key] = result
     return changed
 

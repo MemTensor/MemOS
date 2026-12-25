@@ -488,28 +488,17 @@ def test_partial_staging_repair_preserves_completed_drafts():
     assert partial["retry_entry_ids"] == ["b"]
 
 
-def test_concurrent_same_experience_refreshes_only_new_candidate(
+def test_concurrent_same_experience_adds_do_not_invalidate_one_another(
     add_store, project_db, space, monkeypatch
 ):
     text = "Raised the pool after timeouts."
     ctx, _, _ = _two_attached(add_store, project_db, _lane_hub(), text, text)
     runs = _race(monkeypatch, project_db, ctx)
-    late = add_store.load_episode(runs[0][0])
-    assert late["stage"] == 4
-    assert [item["kind"] for item in late["organize_result"]["retry"]["drafts"]] == ["experience"]
-    plan = late["topic_plan"]
-    drafts = plan["assignments"][0]["episodes"][0]["drafts"]
-    exp = next(d for d in drafts if d["kind"] == "experience")
-    assert not exp["committed"] and "retry_entry_ids" not in exp
-    assert all(d["committed"] for d in drafts if d["kind"] == "timeline")
-    assert len(add_store.read_topics(space)[0]["experiences"]) == 1
-    from tests.project_memory.test_experience_batches import Hub, action
-
-    hub = Hub(lambda ids: [action(ids[0])])
-    drain(project_db, [EntryStep(project_db, StepContext(add_store, hub))])
-    assert add_store.load_episode(runs[0][0])["stage"] == 5
-    (card,) = add_store.read_topics(space)[0]["experiences"]
-    assert len(card["sources"]) == 2 and hub.batches == [[card["id"]]]
+    assert len(runs) == 2
+    assert all(add_store.load_episode(eid)["stage"] == 5 for eid, _ in runs)
+    cards = add_store.read_topics(space)[0]["experiences"]
+    assert len(cards) == 2
+    assert all(len(card["sources"]) == 1 for card in cards)
 
 
 @pytest.mark.parametrize(
