@@ -27,7 +27,7 @@ def invalid_action_retries() -> int:
 
 
 def _recent_limit() -> int:
-    return _number("TOPIC_TIMELINE_LIMIT", 0, 0, 5)
+    return _number("TOPIC_TIMELINE_LIMIT", 5, 0, 5)
 
 
 def topic_cards(topics: dict[str, dict], topic_ids: list[str]) -> list[dict]:
