@@ -70,9 +70,9 @@ All of these count as contributions. We're happy to recognize non-code
 
 *   Read the [project overview](https://github.com/MemTensor/MemOS#readme) to get a sense of what MemOS does
 
-*   Try the [Quickstart](https://memos-docs.openmem.net/open_source/getting_started/installation)to set up a local instance
+*   Try the [Quickstart](https://memos.memtensor.com/docs/en/open_source/getting_started/installation/)to set up a local instance
 
-*   Skim [Core Concepts](https://memos-docs.openmem.net/open_source/home/core_concepts)— especially the distinction between Plaintext, Activation, and Parametric memory
+*   Skim [Core Concepts](https://memos.memtensor.com/docs/en/open_source/home/core_concepts/)— especially the distinction between Plaintext, Activation, and Parametric memory
 
 
 ### Found something to work on?
@@ -188,7 +188,7 @@ cd MemOS
 touch .env
 ```
 
-For the contents, refer to the [`.env` configuration guide](https://memos-docs.openmem.net/open_source/getting_started/installation#2.-.env-content). You'll need API keys for your chosen LLM provider — these can be obtained from [BaiLian](https://bailian.console.aliyun.com/) (for `OPENAI_API_KEY`, `MOS_EMBEDDER_API_KEY`, `MEMRADER_API_KEY`, etc.) or any compatible provider.
+For the contents, refer to the [`.env` configuration guide](https://memos.memtensor.com/docs/en/open_source/getting_started/installation/#_2-env-contents). You'll need API keys for your chosen LLM provider — these can be obtained from [BaiLian](https://bailian.console.aliyun.com/) (for `OPENAI_API_KEY`, `MOS_EMBEDDER_API_KEY`, `MEMRADER_API_KEY`, etc.) or any compatible provider.
 
 ### Start dependent services
 
@@ -210,7 +210,7 @@ make serve
 
 The API server will start on `http://localhost:8000`.
 
-For more deployment options (full Docker setup, slim/full image variants, ARM/x86 builds), see the [full Setting Up guide](https://memos-docs.openmem.net/open_source/contribution/setting_up).
+For more deployment options (full Docker setup, slim/full image variants, ARM/x86 builds), see the [full Setting Up guide](https://memos.memtensor.com/docs/en/open_source/contribution/setting_up/).
 
 ---
 
@@ -397,7 +397,7 @@ Guidelines:
 *   Avoid relying on external services in unit tests — mock them or use fixtures
 
 
-For detailed conventions, see [How to Write Unit Tests](https://memos-docs.openmem.net/open_source/contribution/writing_tests).
+For detailed conventions, see [How to Write Unit Tests](https://memos.memtensor.com/docs/en/open_source/contribution/writing_tests/).
 
 ---
 
@@ -414,7 +414,7 @@ If you want to:
 *   **Document a new feature you're adding** — please update both the code (in this repo) and the docs (in MemOS-Docs) as part of your change
 
 
-For style and structure conventions, see [Documentation Writing Guidelines](https://memos-docs.openmem.net/open_source/contribution/writing_docs).
+For style and structure conventions, see [Documentation Writing Guidelines](https://memos.memtensor.com/docs/en/open_source/contribution/writing_docs/).
 
 ---
 

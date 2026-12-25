@@ -1,13 +1,13 @@
 <div align="center">
   <h1 align="center">
-    <a href="https://memos.openmem.net/">
+    <a href="https://memos.memtensor.com/">
       <img src="https://statics.memtensor.com.cn/logo/memos_color_m.png" alt="MemOS Logo" width="48"/>
     </a>&nbsp;
     MemOS 2.0&ensp;Stardust（星尘）
   </h1>
 
   <p align="center">
-    <a href="https://memos-docs.openmem.net/home/overview/"><img src="https://img.shields.io/badge/Docs-Get--Start-002FA7?labelColor=gray&style=for-the-badge&logo=googledocs&logoColor=white" alt="Docs"></a>
+    <a href="https://memos.memtensor.com/docs/"><img src="https://img.shields.io/badge/Docs-Get--Start-002FA7?labelColor=gray&style=for-the-badge&logo=googledocs&logoColor=white" alt="Docs"></a>
     <a href="https://arxiv.org/abs/2507.03724"><img src="https://img.shields.io/badge/ArXiv-2507.03724-B31B1B?labelColor=gray&style=for-the-badge&logo=arxiv&logoColor=white" alt="ArXiv"></a>
     <a href="https://x.com/MemOS_dev"><img src="https://img.shields.io/badge/Follow-MemOS-000000?labelColor=gray&style=for-the-badge&logo=x&logoColor=white" alt="X"></a>
     <a href="https://discord.gg/Txbx3gebZR"><img src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fdiscord.com%2Fapi%2Fv10%2Finvites%2FTxbx3gebZR%3Fwith_counts%3Dtrue&query=%24.approximate_presence_count&suffix=%20online&label=Discord&color=404EED&labelColor=gray&style=for-the-badge&logo=discord&logoColor=white" alt="Discord"></a>
@@ -148,8 +148,8 @@ print(res.json())
 
 **下一步：**
 
-- [MemOS Cloud 快速开始](https://memos-docs.openmem.net/memos_cloud/quick_start/)——几分钟内接入 MemOS Cloud 并启用记忆。
-- [MemOS Cloud 平台](https://memos.openmem.net/?from=/quickstart/)——探索云端控制台、功能与工作流。
+- [MemOS Cloud 快速开始](https://memos.memtensor.com/docs/memos_cloud/getting_started/quick_start/)——几分钟内接入 MemOS Cloud 并启用记忆。
+- [MemOS Cloud 平台](https://memos.memtensor.com/?from=/quickstart/)——探索云端控制台、功能与工作流。
 
 ### 🖥️ 本地部署 MemOS 服务
 
@@ -178,7 +178,7 @@ cd src
 uvicorn memos.api.server_api:app --host 0.0.0.0 --port 8000 --workers 1
 ```
 
-所有配置项（LLM、embedder、向量库、图库、调度器）见 `[docker/.env.example](./docker/.env.example)`。完整部署指南：[https://memos-docs.openmem.net/open_source/getting_started/rest_api_server/](https://memos-docs.openmem.net/open_source/getting_started/rest_api_server/)。
+所有配置项（LLM、embedder、向量库、图库、调度器）见 `[docker/.env.example](./docker/.env.example)`。完整部署指南：[https://memos.memtensor.com/docs/open_source/getting_started/rest_api_server/](https://memos.memtensor.com/docs/open_source/getting_started/rest_api_server/)。
 
 **试用 API：**
 
@@ -223,8 +223,8 @@ OpenClaw、Hermes 与 DeepSeek Harness 均可接入同一套 MemOS 本地记忆�
 
 | 🔌 插件                                                                                                 | 💡 核心特性 | 🧩 资源                                                                                                                                                                                                                                                                   |
 | ----------------------------------------------------------------------------------------------------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 🧠 **[memos-local-plugin 2.0](https://github.com/MemTensor/MemOS/tree/main/apps/memos-local-plugin)** |         | 🌐 [官网](https://memos-claw.openmem.net/) · 📖 [文档](https://memos-docs.openmem.net/cn/openclaw/local_plugin) · 🐙 [GitHub](https://github.com/MemTensor/MemOS/tree/main/apps/memos-local-plugin) · 📦 [NPM](https://www.npmjs.com/package/@memtensor/memos-local-plugin) |
-| ☁️ **[MemOS 云插件](https://github.com/MemTensor/MemOS/tree/main/apps/MemOS-Cloud-OpenClaw-Plugin)**     |         | 🖥️ [MemOS 控制台](https://memos-dashboard.openmem.net/login/) · 📖 [完整教程](https://memos-docs.openmem.net/openclaw/guide#_4-update-plugin)                                                                                                                                 |
+| 🧠 **[memos-local-plugin 2.0](https://github.com/MemTensor/MemOS/tree/main/apps/memos-local-plugin)** |         | 🌐 [官网](https://memos-claw.memtensor.com/) · 📖 [文档](https://memos.memtensor.com/docs/openclaw/local_plugin/) · 🐙 [GitHub](https://github.com/MemTensor/MemOS/tree/main/apps/memos-local-plugin) · 📦 [NPM](https://www.npmjs.com/package/@memtensor/memos-local-plugin) |
+| ☁️ **[MemOS 云插件](https://github.com/MemTensor/MemOS/tree/main/apps/MemOS-Cloud-OpenClaw-Plugin)**     |         | 🖥️ [MemOS 控制台](https://memos-dashboard.openmem.net/login/) · 📖 [完整教程](https://memos.memtensor.com/docs/openclaw/guide/#_4-更新插件)                                                                                                                                 |
 
 
 
@@ -236,7 +236,7 @@ OpenClaw、Hermes 与 DeepSeek Harness 均可接入同一套 MemOS 本地记忆�
 - **仓库：** [MemTensor/MemOS ·](https://github.com/MemTensor/MemOS/tree/main/apps/MemOS-Cloud-OpenClaw-Plugin) `apps/MemOS-Cloud-OpenClaw-Plugin`
 - **NPM：** `[@memtensor/memos-cloud-openclaw-plugin](https://www.npmjs.com/package/@memtensor/memos-cloud-openclaw-plugin)`
 - **控制台：** [https://memos-dashboard.openmem.net/](https://memos-dashboard.openmem.net/)
-- **教程：** [https://memos-docs.openmem.net/openclaw/guide](https://memos-docs.openmem.net/openclaw/guide)
+- **教程：** [https://memos.memtensor.com/docs/openclaw/guide/](https://memos.memtensor.com/docs/openclaw/guide/)
 
 安装：
 
@@ -285,7 +285,7 @@ openclaw gateway restart
 
 - **仓库：** [MemTensor/MemOS ·](https://github.com/MemTensor/MemOS/tree/main/apps/memos-local-plugin) `apps/memos-local-plugin`
 - **NPM：** `[@memtensor/memos-local-plugin](https://www.npmjs.com/package/@memtensor/memos-local-plugin)`
-- **文档：** [https://memos-docs.openmem.net/cn/openclaw/local_plugin](https://memos-docs.openmem.net/cn/openclaw/local_plugin)
+- **文档：** [https://memos.memtensor.com/docs/openclaw/local_plugin/](https://memos.memtensor.com/docs/openclaw/local_plugin/)
 - **DeepSeek Harness：** [接入说明](./apps/memos-local-plugin/adapters/deepseek-harness/README.md)
 - **查看器面板：** 见 `apps/memos-local-plugin/viewer/`
 
