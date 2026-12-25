@@ -562,6 +562,40 @@ def test_the_outcome_of_a_job_is_derived_from_its_columns(pg_db, space):
     assert job is None
 
 
+@pytest.mark.parametrize("count_attempt", [True, False])
+def test_s4_normal_release_breaks_lease_loss_streak_without_losing_progress(
+    pg_db, space, count_attempt
+):
+    stage = AddStage.ORGANIZE_ENTRIES
+    eid = add_job(pg_db, space, stage)
+    with pg_db._tx() as cur:
+        cur.execute(
+            """UPDATE project_memory.add_jobs SET organize_result='{
+                "s2_expirations":1, "s4_checkpoint":{"a":"saved"},
+                "s4_hot":{"keys":["experience:x"]}, "retry":{"round":8}
+            }' WHERE episode_id=%s""",
+            (eid,),
+        )
+    progress = job_row(pg_db, eid)[7]
+    expired = timedelta(seconds=-1)
+    claim(pg_db, stage, expired)
+    claim(pg_db, stage, expired)
+    replacement = claim(pg_db, stage)
+    assert replacement.organize_result.s4_expirations == 2
+    pg_db.retry_job(
+        replacement,
+        timedelta(),
+        {"reason": "MODEL_CALL_FAILED"} if count_attempt else None,
+        count_attempt=count_attempt,
+    )
+    fresh = claim(pg_db, stage, expired)
+    assert fresh.organize_result.model_dump() == progress
+    recovered = claim(pg_db, stage)
+    assert recovered.episode_id == eid
+    assert recovered.attempt == int(count_attempt)
+    assert job_row(pg_db, eid)[7] == {**progress, "s4_expirations": 1}
+
+
 def test_s4_lease_renewal_is_fenced_and_expiration_is_bounded(pg_db, space):
     stage = AddStage.ORGANIZE_ENTRIES
     eid = add_job(pg_db, space, stage)
@@ -588,6 +622,8 @@ def test_s4_lease_renewal_is_fenced_and_expiration_is_bounded(pg_db, space):
         and row[5]["reason"] == "PREPARE_FAILED"
         and row[5]["code"] == 50001
     )
+    last = pg_db.get_task_jobs("t")[0].stage_events[-1]
+    assert last.event == "finished" and last.detail["reason"] == "LEASE_EXPIRED"
     second = add_job(pg_db, space, stage, previous=eid)
     assert claim(pg_db, stage).episode_id == second
 
