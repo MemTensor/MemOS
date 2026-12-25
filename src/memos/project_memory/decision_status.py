@@ -146,8 +146,14 @@ def judge_batch(
                     "status": c["status"],
                     "parent_decision_id": c.get("target_id"),
                 }
+        # Never send an objection about an archived rule to the next window.
+        for row in history:
+            if row["status"] == CONFLICT and row["parent_decision_id"] not in live:
+                live.pop(row["id"], None)
     # Collapse supersession chains so every newly written child points at a final parent.
     for change in updates.values():
+        if change.get("status") != ARCHIVED:
+            continue
         target = change.get("target_id")
         while target in updates and updates[target].get("status") == ARCHIVED:
             target = updates[target]["target_id"]
@@ -504,6 +510,10 @@ def _validated_status(result, old, new, known, pending, pairs, retained, matches
     confirmations = {}
     rejected = {}
     for key, item in _actions_by_id(result, known, pending).items():
+        if key not in pending and known[key]["status"] == CONFLICT and item["action"] == "conflict":
+            # An unresolved objection always belongs to the version it disputes.
+            # Older prompts asked the model to move it to the successor.
+            continue
         if {"updated_content", "inherit_from"} & item.keys() and (
             item["action"] != "active" or {"scope_from", "scope_quote"} & item.keys()
         ):
@@ -545,6 +555,24 @@ def _validated_status(result, old, new, known, pending, pairs, retained, matches
             change["target_mode"] = known[key]["required_mode"]
         change["status"] = _ACTION_STATUS[change.pop("action")]
         changes[key] = change
+    # Replacing a rule alone cannot close a dispute. In screened mode require
+    # the explicit resolution relation as well as the archive action. A member
+    # revising their own objection is checked separately below.
+    if matches is not None:
+        for key, item in list(changes.items()):
+            target = item.get("target_id")
+            if (
+                known[key].get("status") == CONFLICT
+                and isinstance(target, str)
+                and changes.get(target, {}).get("status") == ACTIVE
+                and not any(
+                    m["id"] == known[key]["parent_decision_id"]
+                    and m.get("relation") == "possible_resolution"
+                    for m in matches.get(target, [])
+                )
+            ):
+                del changes[key]
+                logger.info("dec.status unsettled_objection action=preserve")
     _validate_writes(changes, known, pending)
     for key in pending:
         required = known[key].get("required_target")
@@ -579,13 +607,6 @@ def _validated_status(result, old, new, known, pending, pairs, retained, matches
             and any(frozenset((parent, key)) not in pairs for key in part["replaced_by"])
         ):
             raise ModelError("dec.status unselected replacement")
-    for row in old:
-        if (
-            row["status"] == CONFLICT
-            and row["parent_decision_id"] in changes
-            and row["id"] not in changes
-        ):
-            raise ModelError("dec.status missing resolution for a displaced conflict")
     for key, item in changes.items():
         target, status = item.get("target_id"), item["status"]
         if target is not None and (
@@ -617,16 +638,8 @@ def _validated_status(result, old, new, known, pending, pairs, retained, matches
             and frozenset((key, target)) not in pairs
         ):
             raise ModelError("dec.status unselected decision pair")
-        if key not in pending:
-            replaced = changes.get(parent)
-            ongoing = (
-                status == CONFLICT
-                and prior["status"] == CONFLICT
-                and replaced
-                and (replaced.get("target_id") == target or target in replacements.get(parent, ()))
-            )
-            if target not in pending or (status != ARCHIVED and not ongoing):
-                raise ModelError("dec.status existing changes need a new superseding decision")
+        if key not in pending and (target not in pending or status != ARCHIVED):
+            raise ModelError("dec.status existing changes need a new superseding decision")
         if "scope_from" in item or "scope_quote" in item:
             source, quote = item.get("scope_from"), item.get("scope_quote")
             if (
@@ -638,6 +651,21 @@ def _validated_status(result, old, new, known, pending, pairs, retained, matches
                 item.pop("scope_quote", None)
                 item.pop("scope_from", None)
                 item["scope_omitted"] = True
+        if prior.get("status") == CONFLICT and key not in pending:
+            successor = changes.get(target, {})
+            if successor.get("status") == CONFLICT:
+                # An amendment replaces *only* that member's objection. Its
+                # logical predecessor and the physical owner are different.
+                if (
+                    successor.get("target_id") == parent
+                    and parent not in changes
+                    and set(prior.get("user_ids") or ()).intersection(
+                        known[target].get("user_ids") or ()
+                    )
+                    and time_key(prior["chat_time"]) <= time_key(known[target]["chat_time"])
+                ):
+                    continue
+                raise ModelError("dec.status objection amendment must keep author and parent")
         if status == ACTIVE:
             if target is not None:
                 raise ModelError("dec.status active decision cannot have a target")
@@ -1316,13 +1344,18 @@ def apply_status(
                 changes[c["target_id"]].get("write_type", "modify"),
             )
             continue
-        # Preserve archived history when replacing the parent. Each open conflict
-        # has an explicit judgment, applied by its own update below.
+        # Physical ownership follows a replacement only for archived rows.
+        # Unresolved objections remain attached to the version they dispute.
+        owner = c["target_id"]
         cur.execute(
             sql.REPARENT_DECISION_HISTORY,
-            (c["target_id"], space, key),
+            (owner, space, key),
         )
         metadata = _metadata(c, links.get(key))
+        if known[key]["status"] == CONFLICT:
+            metadata["objection_to"] = known[key]["parent_decision_id"]
+            if changes.get(owner, {}).get("status") == CONFLICT:
+                owner = metadata["objection_to"]
         if key in active and c["status"] == ARCHIVED:
             metadata.update(
                 successor_id=c["target_id"],
@@ -1332,7 +1365,7 @@ def apply_status(
                 metadata["item_version"] = batch["snapshot"][key][2] + 1
         cur.execute(
             sql.UPDATE_DECISION_STATUS,
-            (c["status"], c["target_id"], json_value(metadata), space, key),
+            (c["status"], owner, json_value(metadata), space, key),
         )
         if cur.rowcount != 1:
             raise StaleSnapshot("dec.status lost the expected prior decision")

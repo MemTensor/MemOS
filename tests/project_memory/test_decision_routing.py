@@ -57,7 +57,7 @@ def test_reject_history_selected_only_for_a_different_draft():
         status.judge_batch(hub, old, new, history_matches={"x": [{"id": "a"}], "y": [{"id": "b"}]})
 
 
-def test_displaced_conflict_can_follow_only_the_correct_retained_scope():
+def test_displaced_conflict_stays_with_archived_rule_after_a_split():
     hub = Mock()
     hub.judge.return_value = {"a": Answer("a", "yes")}
     response = _partial("a", "x")
@@ -68,10 +68,9 @@ def test_displaced_conflict_can_follow_only_the_correct_retained_scope():
     new = [_event("x", 2, NEW)]
     parts = {}
     changes = status.judge_batch(hub, old, new, retained=parts)
-    assert parts[changes["conflict"]["target_id"]]["old_id"] == "a"
-    conflict["parent_decision_id"] = "b"
-    with pytest.raises(ModelError, match="displaced"):
-        status.judge_batch(hub, old, new, retained={})
+    assert parts["R1"]["old_id"] == "a"
+    assert set(changes) == {"a", "x"}
+    hub.write.assert_called_once()
 
 
 def test_no_history_still_judges_every_incoming_decision_together():

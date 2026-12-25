@@ -67,11 +67,8 @@ def _overwrite(cur: Any, space: str, part: dict, key: str, prior: dict) -> dict:
     for r in family.values():
         if r["status"] == 2:
             judged = part["updates"].get(r["id"], {})
-            updates[r["id"]] = {
-                "status": 1 if judged.get("status") == 1 and judged.get("target_id") == key else 2,
-                "target_id": head,
-                "reason": judged.get("reason", "Pending objection"),
-            }
+            if judged.get("status") == 1 and judged.get("target_id") == key:
+                updates[r["id"]] = judged
     part["updates"] = updates
     extra = dict(row["extra"])
     if head == key:
@@ -83,7 +80,7 @@ def _overwrite(cur: Any, space: str, part: dict, key: str, prior: dict) -> dict:
 
 
 def apply_rules(cur: Any, space: str, part: dict, prior: dict) -> dict:
-    """A new objection follows its parent. A moved parent carries its open objections."""
+    """Preserve each objection on the version considered by the judge."""
     from .decision_status import _snapshot
 
     updates = part["updates"]
@@ -98,23 +95,9 @@ def apply_rules(cur: Any, space: str, part: dict, prior: dict) -> dict:
         if action.get("write_type") == "overwrite" and len(incoming) == 1:
             prior = _overwrite(cur, space, part, key, prior)
             break
-        if action.get("status") in (1, 2):
+        if action.get("status") == 1:
             parent = prior.get(action.get("target_id"))
             if parent and parent["status"] == 1:
                 updates[key] = {**action, "target_id": parent["parent_decision_id"]}
-        if action.get("status") != 0:
-            continue
-        roots = {
-            source
-            for source in part["rows"][key]["extra"].get("supersedes", [])
-            if source in prior and prior[source]["status"] == 0
-        }
-        for source, row in _heads(cur, space, roots).items():
-            if row["status"] != 2:
-                continue
-            prior[source] = row
-            updates.setdefault(
-                source, {"status": 2, "target_id": key, "reason": "Pending objection"}
-            )
     part["snapshot"] = _snapshot(list(prior.values()))
     return prior
