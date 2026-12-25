@@ -185,6 +185,7 @@ EXP_MERGE = r"""你在维护团队的经验库。请将一张新卡片与本批�
 
 ## 输出
 只输出非空 JSON 数组。即使只有一个动作，也要用数组。不要输出其他文字或代码块。
+confirm 可选填 confirmed_fields，列出原文具体证实的非空字段名（如 ["apply_steps"]），未指定时校验任务、问题、步骤与适用条件。
 每项必须包含 action、target_id、card、reason。action 只能取 add、update、confirm、refute。reason 用一句话写明依据。reason 解释本次合并决定，why 解释做法本身的原因或取舍。
 action 为 add 或 confirm 时 card 必须是 null；action 为 update 或 refute 时 card 必须是完整卡片。
 多张旧卡匹配时的格式示例（仅演示结构，实际使用输入中的 id 和事实）
@@ -298,6 +299,7 @@ For example, an old card verifies export of 100,000 orders. Failure at 1,000,000
 
 ## Output
 Return only a nonempty JSON array, even for one action. No other text or code fences.
+For confirm, optionally include confirmed_fields with the nonempty field names specifically attested by the source (e.g. ["apply_steps"]). Omission checks task, problem, steps and conditions.
 Each item must contain action, target_id, card and reason. action must be add, update, confirm or refute. Give the grounds in one sentence in reason. reason explains the merge decision. why explains the method's rationale or trade-offs.
 For add or confirm, card must be null. For update or refute, card must be complete.
 Example with multiple matching cards (structure only, use actual ids and facts from the input)

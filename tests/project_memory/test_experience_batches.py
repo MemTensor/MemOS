@@ -251,7 +251,10 @@ def test_each_draft_sees_previous_changes_in_time_order():
     (row,) = result["topics"][0]["topic"]["experiences"]
     assert hub.seen == [[stable_entry_id("experience", "draft")]]
     assert len(row["sources"]) == 2
-    assert result["draft_entries"]["draft"] == result["draft_entries"]["later"]
+    assert (
+        result["draft_entries"]["draft"]["entries"] == result["draft_entries"]["later"]["entries"]
+    )
+    assert result["draft_entries"]["later"]["modifications"] == {}
 
 
 def test_recalled_old_card_keeps_original_membership_and_citation():

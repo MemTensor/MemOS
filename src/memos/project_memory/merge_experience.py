@@ -23,6 +23,7 @@ from .add_entry_fields import (
 from .config import experience_prefilter_enabled
 from .entry_checkpoint import memo
 from .entry_recall import DEFAULT_LIMIT
+from .experience_action import MODIFICATIONS, operation, reuse
 from .judge import ModelError, noul
 from .merge_common import _submitters, citation_keys, cited_anchors, rejected_keys
 from .topic_context import invalid_action_retries, topic_cards
@@ -179,7 +180,12 @@ def _validate_batch(replies: object, ids: set[str]) -> list[dict]:
         raise ModelError("exp.merge returned no actions")
     seen = set()
     for reply in replies:
-        if not isinstance(reply, dict) or set(reply) != {"action", "target_id", "card", "reason"}:
+        if not isinstance(reply, dict) or set(reply) - {"confirmed_fields"} != {
+            "action",
+            "target_id",
+            "card",
+            "reason",
+        }:
             raise ModelError("exp.merge returned an incomplete action")
         action, target, merged = reply["action"], reply["target_id"], reply["card"]
         if (
@@ -197,6 +203,15 @@ def _validate_batch(replies: object, ids: set[str]) -> list[dict]:
         elif target not in ids:
             raise ModelError("exp.merge returned an out-of-batch target")
         seen.add(target)
+        if "confirmed_fields" in reply:
+            fields = reply["confirmed_fields"]
+            if (
+                action != EXP_CONFIRM
+                or not isinstance(fields, list)
+                or not fields
+                or any(not isinstance(f, str) or f not in MERGE_CARD_FIELDS for f in fields)
+            ):
+                raise ModelError("exp.merge returned invalid confirmed_fields")
         if action in (EXP_CONFIRM, EXP_ADD):
             if merged is not None:
                 raise ModelError("add/confirm require a null card")
@@ -252,6 +267,10 @@ def _repair_actions(
                     raise ModelError("ordinary add cannot accompany a match")
                 if target in accepted:
                     raise ModelError("only one action per target is allowed")
+                if reply.get("confirmed_fields"):
+                    candidate = next(c for c in pending if c.id == target)
+                    if any(not getattr(candidate, f) for f in reply["confirmed_fields"]):
+                        raise ModelError("exp.merge cannot confirm absent content")
                 accepted[target] = reply
             except ModelError as exc:
                 item = reply if isinstance(reply, dict) else {}
@@ -337,6 +356,7 @@ def _prepare_experience(
     anchors: list[dict],
     warnings: list[str],
     topics: dict[str, dict],
+    actions: dict[str, dict],
 ) -> dict[str, dict]:
     """Apply one draft to a detached set of cards. Return only the changed rows."""
     payload = draft.get("card") or {}
@@ -376,8 +396,6 @@ def _prepare_experience(
         "episode_summary": experience.redact(episode.get("episode_summary") or "")[:400],
         "source_excerpt": redacted[:400],
     }
-    if experience_prefilter_enabled():
-        candidates = _relevant_cards(hub, card, candidates, context)
     # S2 resolves the quote to an original span. Check its coordinates before
     # allowing the redacted text to support a correction, never as validation.
     start = reference.get("start")
@@ -393,7 +411,18 @@ def _prepare_experience(
         and reference.get("end") == start + len(source_quote)
     ):
         quote = redacted
-    replies = _merge_replies(hub, card, candidates, quote=quote, context=context)
+    replies = []
+    pending = []
+    for candidate in candidates:
+        edit = (draft.get("experience_actions") or {}).get(candidate.id)
+        if edit and (reply := reuse(edit, card, candidate, quote)):
+            replies.append(reply)
+        else:
+            pending.append(candidate)
+    if experience_prefilter_enabled():
+        pending = _relevant_cards(hub, card, pending, context)
+    if pending or not replies:
+        replies += _merge_replies(hub, card, pending, quote=quote, context=context)
     by_id = {c.id: c for c in candidates}
     operations: list[tuple[str, ExperienceCard | None, dict | None, str]] = []
     # A plain add reports a miss in one batch. An evidence veto requires a separate
@@ -420,6 +449,8 @@ def _prepare_experience(
             blocked = guard_reason
             separate = True
             continue
+        if target is not None:
+            actions[target.id] = operation(target, action, merged, reply)
         operations.append((action, target, merged, reply["reason"] or guard_reason))
     # A prior successful match still suppresses ordinary adds on a partial retry.
     missed = not dropped and not operations and not draft.get("committed_entry_ids")
@@ -437,6 +468,19 @@ def _prepare_experience(
         # Based on the Agent's <experience_note> and not verified by a result: the evidence says
         # so. A test, build, review or member signal is stronger and stays the signal.
         evidence["signal"] = "agent_note"
+    for edit in actions.values():
+        # Only the in-flight commit needs the source. A retry reads the original draft.
+        edit["input"] = {
+            "id": card.id,
+            "signal": signal,
+            "validation": card.validation,
+            "exp_status": status,
+            "author": author,
+            "conversation_id": episode.get("conversation_id") or "",
+            "episode_id": episode["id"],
+            "evidence": evidence,
+            "topic_ids": [tid for tid in topic_ids if tid in topics],
+        }
     scratch = _ExperienceSnapshot(candidates, evidence)
     legacy = Episode(
         id=episode["id"],
@@ -585,6 +629,7 @@ def prepare_experiences(
             from .add_merge import StaleSnapshot
 
             raise StaleSnapshot("Experience retry target is no longer active")
+        actions = {}
         updates = _prepare_experience(
             hub,
             ep,
@@ -595,6 +640,7 @@ def prepare_experiences(
             [ep, *(snapshots[t] for t in scope)],
             warnings,
             headers,
+            actions,
         )
         for key, row in updates.items():
             if key not in owners:
@@ -604,6 +650,13 @@ def prepare_experiences(
                 revised.setdefault(owner, set()).add(ep["id"])
             rows[key] = changed[key] = row
         written[did] = {"kind": "experience", "episode_id": ep["id"], "entries": sorted(updates)}
+        if actions:
+            written[did]["experience_actions"] = actions
+            written[did]["modifications"] = {
+                k: edit["target_id"]
+                for k, edit in actions.items()
+                if edit["action"] in MODIFICATIONS
+            }
         if not updates and not draft.get("committed_entry_ids"):
             written[did]["dropped"] = True
     # Do not remove the unchanged copy from another Topic's diff: a removal is a DELETE.

@@ -150,3 +150,56 @@ def test_recall_and_merge_both_see_topics_and_original_context(topicless):
     for old in [hub.judgment["candidates"][0], hub.old[0]]:
         assert {"id": "C", "title": "合同", "summary": "法律文书"} in old["topics"]
         assert len(old["topics"]) == (1 if topicless else 3)
+
+
+def matching_plan(*ids):
+    plan = plan_with(*ids)
+    for assignment in plan["assignments"]:
+        for row in assignment["topic"]["experiences"]:
+            row["card"]["problem"] = "连接超时"
+    return plan
+
+
+def test_modify_count_is_per_target_and_excludes_confirmations():
+    result = prepared(matching_plan("X", "Y"), change(why="池已满"), action("Y"))
+    item = result["draft_entries"]["draft"]
+    assert item["modifications"] == {"X": "X"}
+    edit = item["experience_actions"]["X"]
+    assert edit["expected_version"] == 1
+    assert edit["patch"] == {"why": "池已满"}
+    assert edit["before"]["why"] is None
+    assert item["experience_actions"]["Y"]["action"] == "confirm"
+
+
+@pytest.mark.parametrize("touch", ["why", "failed_attempt", "apply_steps"])
+def test_replay_only_regenerates_touched_patch_or_changed_context(touch):
+    plan = matching_plan("X", "Y")
+    result = prepared(plan, change(why="池已满"), action("Y"))
+    edit = result["draft_entries"]["draft"]["experience_actions"]["X"]
+    for assignment in plan["assignments"]:
+        x = assignment["topic"]["experiences"][0]
+        x["version"] += 1
+        x["card"][touch] = "其他修改"
+        assignment["episodes"][0]["drafts"][0].update(
+            retry_entry_ids=["X"], experience_actions={"X": edit}, committed_entry_ids=["Y"]
+        )
+    hub = Hub(lambda ids: [change(why="修复")])
+    retry = prepare_merge(hub, plan)
+    changed = retry["topics"][0]["topic"]["experiences"][0]
+    assert changed["version"] == 3
+    if touch == "failed_attempt":
+        assert hub.batches == hub.seen == []
+        assert changed["card"][touch] == "其他修改"
+        assert changed["card"]["why"] == "池已满"
+    else:
+        assert hub.batches == [["X"]]
+        assert changed["card"]["why"] == "修复"
+
+
+def test_confirming_specific_fields_validates_the_fields_and_original_values():
+    reply = {**action("X"), "confirmed_fields": ["apply_steps"]}
+    result = prepared(matching_plan("X"), reply)
+    confirmations = result["draft_entries"]["draft"]["experience_actions"]
+    assert confirmations["X"]["before"] == {"apply_steps": "检查连接池"}
+    result = prepared(matching_plan("X"), {**action("X"), "confirmed_fields": ["unsafe"]})
+    assert result["draft_entries"]["draft"]["dropped"]
