@@ -70,6 +70,7 @@ from .decision_evidence import (
 from .decision_status import apply_status
 from .entry_conflicts import lock_space
 from .entry_groups import fence_lanes
+from .entry_progress import _failed_drafts
 from .entry_quota import formation_errors
 from .types import time_key
 
@@ -239,6 +240,15 @@ def _check_scope(edit: dict, space: str) -> None:
         raise EpisodeFenceError("ChangeSet Topic is outside the Episode Space")
 
 
+def _failed_episodes(changes: dict, failures: list[dict]) -> set[str]:
+    """Two Episodes may address the same row and have different outcomes."""
+    return {
+        eid
+        for draft in _failed_drafts(changes, failures)
+        if (eid := changes["draft_entries"][draft["draft_id"]].get("episode_id"))
+    }
+
+
 def _write_topics(
     cursor: Any, changeset: dict, scoped: dict[str, dict], accept_time: Any, key: str
 ) -> tuple[dict[str, str], list[str], list[dict]]:
@@ -406,11 +416,7 @@ def _write_topics(
     if "publishing" in changeset:
         blocked.update(set(ids) - set(changeset["publishing"]))
     failed_ids = {key for f in failures for key in f["entry_ids"]}
-    failed_episodes = {
-        item.get("episode_id")
-        for item in changeset.get("draft_entries", {}).values()
-        if failed_ids.intersection(item["entries"])
-    }
+    failed_episodes = _failed_episodes(changeset, failures)
     for edit in edits:
         tid = edit["topic"]["id"]
         base = committed.get(tid, {})
@@ -876,12 +882,7 @@ def _receipt_moved(
     failures: list[dict] | None = None,
 ) -> None:
     """Publish all assigned Topics together, keeping failed Episodes' stand-ins for retry."""
-    failed = {key for f in failures or () for key in f.get("entry_ids", ())}
-    pending = {
-        item.get("episode_id")
-        for item in changes.get("draft_entries", {}).values()
-        if failed.intersection(item["entries"])
-    }
+    pending = _failed_episodes(changes, failures or [])
     recalled = set(changes.get("recalled_topic_ids", ()))
     destinations: dict[str, list[str]] = {}
     for edit in changes["topics"]:
@@ -981,11 +982,9 @@ def commit_changeset(cursor: Any, episode_id: str, changeset: dict, *, key: str)
         if formation:
             _advance_formation(cursor, space, now)
     if failures and changeset.get("merged_draft_ids"):
-        failed_ids = {eid for failure in failures for eid in failure.get("entry_ids", [])}
+        failed_drafts = {d["draft_id"] for d in _failed_drafts(changeset, failures)}
         changeset["merged_draft_ids"] = [
-            did
-            for did in changeset["merged_draft_ids"]
-            if failed_ids.isdisjoint(changeset["draft_entries"][did]["entries"])
+            did for did in changeset["merged_draft_ids"] if did not in failed_drafts
         ]
     receipt = _finalize_episode(cursor, changeset, current, key, ids, created, now)
     if failures:
