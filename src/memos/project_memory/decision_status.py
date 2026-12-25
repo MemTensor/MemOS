@@ -362,7 +362,7 @@ def _judge(
             return {**accepted, **{key: discard(key) for key in sorted(pending)}}
         if valid:
             new = [row for row in new if row["id"] in pending]
-            old = [row for row in old if row["id"] not in accepted]
+            old = visible_history([row for row in old if row["id"] not in accepted], pending)
             inputs.update(new_decisions=new, existing_decisions=old)
             for field in ("history_matches", "history_candidates"):
                 if field in inputs:

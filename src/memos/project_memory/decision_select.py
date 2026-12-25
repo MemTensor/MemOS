@@ -39,7 +39,8 @@ def inline_instructions() -> str:
     return f"""
 For each new ID in history_candidates, first identify affected historical parents from
 its own list only. Read objections as context. An objection ID or another new ID
-cannot be a selection target. For a same-batch revision use actions alone and
+cannot be a selection target. For an explicitly cited archived alias, select the owning
+active parent, never its .h ID. For a same-batch revision use actions alone and
 mark "none" for history when no old parent is affected. Use history_clauses for clause IDs. Match actor,
 scope, object, action and condition. Mere topic overlap or applying a rule is not a match.
 Compare history_topics with incoming topics, episode summary and the original quote.
@@ -120,6 +121,7 @@ def _questions(state: dict) -> dict:
                 f"How might {key} affect {root} or its objections? Pick the main clause. "
                 "Check history_topics against the incoming topics, episode_summary and original quote. "
                 "Shared terms alone do not establish relevance across different deliverables. "
+                "For cited_versions match the owning parent for that incoming ID only. "
                 "Compare subject with history_subjects to distinguish different objects. "
                 "Compare history_authors with author_name. Incompatible values from different "
                 "members conflict unless the quote changes the requirement or settles it.",
@@ -310,13 +312,26 @@ def select_decisions(
     if not new:
         return [], {}
     history = {r["id"]: _clauses(r) for r in old if r["status"] == 0}
+    # A reference may name a condition that the current rule no longer
+    # contains. Include it only for its citing draft and eligible parent.
+    citations: dict[str, dict[str, list[dict]]] = {}
+    for parent in old:
+        for alias in parent.get("history", ()):
+            for key in alias.get("referenced_by", ()):
+                citations.setdefault(key, {}).setdefault(parent["id"], []).append(
+                    {**alias, "referenced_by": [key]}
+                )
     incoming = []
     for row in new:
         roots = list(history) if candidates is None else candidates.get(row["id"])
         if roots is None or set(roots) - history.keys():
             raise ModelError("dec.select incomplete candidate map")
         if roots:
-            incoming.append({**_evidence(row), "content": row["content"], "candidates": roots})
+            draft = {**_evidence(row), "content": row["content"], "candidates": roots}
+            cited = {k: v for k, v in citations.get(row["id"], {}).items() if k in roots}
+            if cited:
+                draft["cited_versions"] = cited
+            incoming.append(draft)
     if not incoming:
         return [], {}
 
