@@ -251,6 +251,25 @@ def _report_bad_pairs(inputs: dict, answers: dict) -> None:
         )
 
 
+def _recover_pairs(inputs: dict, key: str, roots: list[str], answers: dict) -> list[dict]:
+    """Validate independent pairs without discarding the relation or the clause."""
+    recovered = []
+    for root in roots:
+        pair = f"{key}:{root}"
+        if pair not in answers:
+            continue
+        query = {
+            "history_candidates": {key: [root]},
+            "history_clauses": {root: inputs["history_clauses"][root]},
+        }
+        try:
+            matched = inline_matches(query, {key: "matched", pair: answers[pair]})
+        except ModelError:
+            continue
+        recovered.extend(matched[key])
+    return recovered if len(recovered) <= MAX_TARGETS else []
+
+
 def status_matches(inputs: dict, selection: object, actions: object) -> tuple[dict, set[str]]:
     """Recover independent choices. Discarding a pair never grants a historical edge."""
     if isinstance(selection, dict):
@@ -261,7 +280,11 @@ def status_matches(inputs: dict, selection: object, actions: object) -> tuple[di
     candidates = inputs["history_candidates"]
     raw = selection if isinstance(selection, dict) else {}
     if "answers" in raw:
-        raw = raw["answers"] if isinstance(raw["answers"], dict) and len(raw) == 1 else {}
+        if not isinstance(raw["answers"], dict) or len(raw) != 1:
+            # Mixed envelopes can contain contradictory answers. Treating
+            # them as absent would let an action override a negative choice.
+            return {}, set(candidates)
+        raw = raw["answers"]
     _report_bad_pairs(inputs, raw)
     local, explicit = _action_targets(inputs, actions)
     matches, invalid = {}, set()
@@ -290,11 +313,18 @@ def status_matches(inputs: dict, selection: object, actions: object) -> tuple[di
             ):
                 matches.update(matched)
                 continue
-        # Only a single explicit edge to this draft's own candidate can
-        # substitute for a malformed selection. It must still pass all
-        # chronology, evidence and final-state checks in the status validator.
+        if choice == "matched" and (recovered := _recover_pairs(inputs, key, roots, answers)):
+            matches[key] = recovered
+            continue
+        # A direct edge can fill a missing pair only. Never replace an
+        # explicit denial, a bad clause or a partial relation with it.
         direct = explicit.get(key, set())
-        if len(direct) == 1 and direct.issubset(roots):
+        if (
+            len(direct) == 1
+            and direct.issubset(roots)
+            and (key not in raw or choice == "matched")
+            and not answers.keys() - {key}
+        ):
             matches[key] = [{"id": next(iter(direct)), "direct": True}]
         elif key not in local:
             invalid.add(key)
