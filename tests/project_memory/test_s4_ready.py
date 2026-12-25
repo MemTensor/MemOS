@@ -436,3 +436,25 @@ def test_formation_waits_for_s4_overview_without_charging_a_model_failure(setup)
     assert _take(db).episode_id == "episode"
     _release(store, "episode")
     assert FormationRun(store, plan).claim(False) == (plan, None)
+
+
+@pytest.mark.parametrize("late", [None, 1])
+def test_successor_cannot_deadlock_a_recovered_or_reattached_predecessor(setup, late):
+    store, _, _, _, space, db = setup
+    for name, start, previous in [("A", 3, None), ("B", late, "A"), ("C", 2, "B")]:
+        stage(store, space, name, 1, "edit")
+        plan = {
+            "attachment": {"owner": name},
+            "assignments": [{"topic": {"id": "shared"}, "episodes": []}],
+        }
+        if start is not None:
+            plan["s4_started_at"] = start
+        _save(store, name, {}, plan)
+        with store.transaction() as cur:
+            cur.execute(
+                "UPDATE add_jobs SET previous_episode_id=%s WHERE episode_id=%s", (previous, name)
+            )
+    for name in ("A", "B", "C"):
+        assert _take(db).episode_id == name
+        assert _take(db) is None
+        _release(store, name)

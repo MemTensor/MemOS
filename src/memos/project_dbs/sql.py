@@ -2363,6 +2363,7 @@ def _overview_queues(schema: str, *, scoped: bool = False) -> str:
     prefix = f"{schema}." if schema else ""
     return f"""active_jobs AS (
         SELECT episode_id,space_id,accept_time,organize_result->'s4_hot' AS hot,
+            CASE WHEN stage=4 THEN previous_episode_id END AS prior,
             CASE WHEN stage=4 THEN organize_result->'topic_plan'
                  ELSE organize_result->'formation_plan' END AS plan,
             organize_result->'s4_overview_holder' AS holder,
@@ -2375,12 +2376,22 @@ def _overview_queues(schema: str, *, scoped: bool = False) -> str:
           (stage=4 OR (stage=5 AND organize_result ? 'formation_plan'
             AND (coalesce((organize_result#>>'{{formation_run,failures}}')::int,0)<3
                  {"OR episode_id=%s" if scoped else ""})))
+    ), overview_order(episode_id,entered,depth) AS (
+        -- A restored or reattached predecessor may now have a later timestamp
+        -- than its successor. Never let that successor block its own S4 gate.
+        SELECT j.episode_id,(j.plan->>'s4_started_at')::float8,0
+        FROM active_jobs j
+        WHERE NOT EXISTS (SELECT FROM active_jobs p WHERE p.episode_id=j.prior)
+        UNION ALL
+        SELECT j.episode_id,greatest(p.entered,(j.plan->>'s4_started_at')::float8),p.depth+1
+        FROM active_jobs j JOIN overview_order p ON p.episode_id=j.prior
     ), overview_positions AS MATERIALIZED (
         SELECT episode_id,a#>>'{{topic,id}}' AS tid,field,
             row_number() OVER (PARTITION BY space_id,a#>>'{{topic,id}}',field ORDER BY
                 (holder->>'token'=token AND holder->'fields'->(a#>>'{{topic,id}}') ? field) IS TRUE DESC,
-                (plan->>'s4_started_at')::float8 NULLS FIRST,accept_time,episode_id) AS pos
-        FROM active_jobs CROSS JOIN LATERAL jsonb_array_elements(plan->'assignments') a
+                entered NULLS FIRST,depth,accept_time,episode_id) AS pos
+        FROM active_jobs JOIN overview_order USING (episode_id)
+        CROSS JOIN LATERAL jsonb_array_elements(plan->'assignments') a
         CROSS JOIN (VALUES ('topic_summary'),('topic_description')) f(field)
         WHERE nullif(plan->'attachment','null'::jsonb)<>'{{}}'::jsonb
           AND a->>'overview_done' IS DISTINCT FROM 'true' AND a#>>'{{topic,id}}' IS NOT NULL
@@ -2388,7 +2399,7 @@ def _overview_queues(schema: str, *, scoped: bool = False) -> str:
     )"""
 
 
-OVERVIEW_HEADS = f"""WITH {_overview_queues("", scoped=True)}
+OVERVIEW_HEADS = f"""WITH RECURSIVE {_overview_queues("", scoped=True)}
 SELECT tid,field FROM overview_positions WHERE episode_id=%s AND pos=1"""
 
 
