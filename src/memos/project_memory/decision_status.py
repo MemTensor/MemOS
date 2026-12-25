@@ -1083,6 +1083,12 @@ def plan_status(
             )
             row["content"] = _scoped(row["content"], change["scope_quote"])
             row.pop("embedding", None)  # A scope addition changes the text to be indexed.
+    # History aliases are evidence, not implicit write dependencies.
+    used = rows.keys() | updates.keys() | set(joins.values()) | set(replays.values())
+    for r in history:
+        if r["id"] not in used:
+            snapshot.pop(r["id"], None)
+            extra["basis"].pop(r["id"], None)
     return {"grouped": True, "snapshot": snapshot, "rows": rows, "updates": updates, **extra}
 
 
