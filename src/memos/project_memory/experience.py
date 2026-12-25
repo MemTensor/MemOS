@@ -91,11 +91,14 @@ def merge(
     cands: list[ExperienceCard],
     *,
     lang: str | None = None,
+    validation_error: str | None = None,
     quote: str | None = None,
 ) -> list[dict[str, Any]]:
     import json
 
     new, olds = merge_payload(card, cands, quote=quote)
+    if validation_error:
+        new["validation_error"] = validation_error
     return hub.write(
         "exp.merge",
         EXP_MERGE_EN if (lang or card_language(card)) == "en" else EXP_MERGE,

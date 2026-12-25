@@ -9,6 +9,7 @@ from copy import deepcopy
 from dataclasses import asdict
 from typing import TYPE_CHECKING
 
+from memos.log import get_logger
 from memos.project_dbs.postgres_writer import stable_entry_id
 
 from . import experience
@@ -20,10 +21,11 @@ from .add_entry_fields import (
     experience_version,
 )
 from .config import experience_prefilter_enabled
-from .entry_checkpoint import active, memo
+from .entry_checkpoint import memo
 from .entry_recall import DEFAULT_LIMIT
 from .judge import ModelError, noul
 from .merge_common import _submitters, citation_keys, cited_anchors, rejected_keys
+from .topic_context import invalid_action_retries
 from .types import (
     CARD_FIELDS,
     EXP_ACTIONS,
@@ -39,6 +41,9 @@ from .types import (
     Msg,
     time_key,
 )
+
+
+logger = get_logger(__name__)
 
 
 if TYPE_CHECKING:
@@ -161,7 +166,7 @@ _BATCH_SIZE = 10
 _MAX_WORKERS = 4
 
 
-def _validate_batch(replies: object, ids: set[str], *, retry: bool = False) -> list[dict]:
+def _validate_batch(replies: object, ids: set[str]) -> list[dict]:
     """Reject a partial/invalid batch before any of its actions reach the evidence guard."""
     if not isinstance(replies, list) or not replies:
         raise ModelError("exp.merge returned no actions")
@@ -171,7 +176,8 @@ def _validate_batch(replies: object, ids: set[str], *, retry: bool = False) -> l
             raise ModelError("exp.merge returned an incomplete action")
         action, target, merged = reply["action"], reply["target_id"], reply["card"]
         if (
-            action not in EXP_ACTIONS
+            not isinstance(action, str)
+            or action not in EXP_ACTIONS
             or not isinstance(reply["reason"], str)
             or not reply["reason"].strip()
         ):
@@ -182,11 +188,7 @@ def _validate_batch(replies: object, ids: set[str], *, retry: bool = False) -> l
         elif not isinstance(target, str) or not target or target in seen:
             raise ModelError("exp.merge returned a duplicate or invalid target")
         elif target not in ids:
-            if not retry or action == EXP_ADD:
-                raise ModelError("exp.merge returned an out-of-batch target")
-            # Never let the model address another batch. A still-missing target
-            # goes through guard()'s separate-add fallback after one retry.
-            reply["target_id"] = None
+            raise ModelError("exp.merge returned an out-of-batch target")
         seen.add(target)
         if action in (EXP_CONFIRM, EXP_ADD):
             if merged is not None:
@@ -207,24 +209,74 @@ def _validate_batch(replies: object, ids: set[str], *, retry: bool = False) -> l
     return replies
 
 
+_DROPPED = "dropped"
+
+
+def _repair_actions(
+    hub: ModelHub, card: ExperienceCard, batch: list[ExperienceCard], lang: str, quote: str | None
+) -> list[dict]:
+    """Keep valid siblings and repair only the outstanding candidate(s).
+
+    A malformed confirmation is terminal. A failed action must not turn into the
+    default add merely because no match survived validation.
+    """
+    accepted = {}
+    pending = batch
+    feedback = None
+    dropped = False
+    for _ in range(1 + invalid_action_retries()):
+        replies = experience.merge(
+            hub, card, pending, lang=lang, quote=quote, validation_error=feedback
+        )
+        available = {c.id for c in pending}
+        invalid = set()
+        unaddressed = False
+        feedback = None
+        for reply in replies if isinstance(replies, list) and replies else [None]:
+            try:
+                _validate_batch([reply], available)
+                target = reply["target_id"]
+                if target is None and len(replies) > 1:
+                    raise ModelError("ordinary add cannot accompany a match")
+                if target in accepted:
+                    raise ModelError("only one action per target is allowed")
+                accepted[target] = reply
+            except ModelError as exc:
+                item = reply if isinstance(reply, dict) else {}
+                target = item.get("target_id")
+                if item.get("action") == EXP_CONFIRM:
+                    dropped = True
+                    logger.info("Invalid experience confirmation skipped draft=%s", card.id)
+                    continue
+                feedback = str(exc)
+                if isinstance(target, str) and target in available:
+                    invalid.add(target)
+                else:
+                    unaddressed = True
+        if not feedback:
+            break
+        pending = [c for c in pending if c.id not in accepted and (unaddressed or c.id in invalid)]
+        if not pending:
+            break
+    if feedback:
+        dropped = True
+        logger.warning(
+            "Invalid experience action dropped draft=%s targets=%s reason=%s",
+            card.id,
+            [c.id for c in pending],
+            feedback,
+        )
+    return [*accepted.values(), *([{"action": _DROPPED}] if dropped else [])]
+
+
 def _merge_batch(
     hub: ModelHub, card: ExperienceCard, batch: list[ExperienceCard], lang: str, quote: str | None
 ) -> list[dict]:
-    ids = {candidate.id for candidate in batch}
-    if active():
-        return memo(
-            "exp.merge",
-            [asdict(card), [asdict(c) for c in batch], lang, quote],
-            lambda: _validate_batch(
-                experience.merge(hub, card, batch, lang=lang, quote=quote), ids
-            ),
-        )
-    try:
-        return _validate_batch(experience.merge(hub, card, batch, lang=lang, quote=quote), ids)
-    except ModelError:
-        return _validate_batch(
-            experience.merge(hub, card, batch, lang=lang, quote=quote), ids, retry=True
-        )
+    return memo(
+        "exp.merge",
+        [asdict(card), [asdict(c) for c in batch], lang, quote],
+        lambda: _repair_actions(hub, card, batch, lang, quote),
+    )
 
 
 def _merge_replies(
@@ -322,8 +374,12 @@ def _prepare_experience(
     # card even if another batch matched. Keep all opposed targets for their sources.
     separate = False
     blocked = ""
+    dropped = False
     for reply in replies:
         action = reply["action"]
+        if action == _DROPPED:
+            dropped = True
+            continue
         target = by_id.get(reply.get("target_id"))
         if action == EXP_ADD and target is None:
             continue
@@ -340,7 +396,7 @@ def _prepare_experience(
             continue
         operations.append((action, target, merged, reply["reason"] or guard_reason))
     # A prior successful match still suppresses ordinary adds on a partial retry.
-    missed = not operations and not draft.get("committed_entry_ids")
+    missed = not dropped and not operations and not draft.get("committed_entry_ids")
     if missed or (separate and not any(op[0] == "add_opposed" for op in operations)):
         operations.append((EXP_ADD, None, None, blocked))
     author = draft["authors"][0]
@@ -509,6 +565,8 @@ def prepare_experiences(
                 revised.setdefault(owner, set()).add(ep["id"])
             rows[key] = changed[key] = row
         written[did] = {"kind": "experience", "episode_id": ep["id"], "entries": sorted(updates)}
+        if not updates and not draft.get("committed_entry_ids"):
+            written[did]["dropped"] = True
     # Do not remove the unchanged copy from another Topic's diff: a removal is a DELETE.
     for key, row in changed.items():
         items = snapshots[owners[key]].setdefault("experiences", [])
