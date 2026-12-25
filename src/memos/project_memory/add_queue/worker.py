@@ -17,6 +17,7 @@ from memos.project_memory.add_commit import StaleSnapshot
 from memos.project_memory.add_store import stage_name
 from memos.project_memory.config import s4_settings
 from memos.project_memory.entry_budget import guarded
+from memos.project_memory.entry_conflicts import emit
 from memos.project_memory.entry_hot import queues
 from memos.project_memory.entry_quota import exhausted
 from memos.project_memory.judge import ModelError
@@ -188,6 +189,8 @@ class Worker:
                 self._fail(job, e)
         else:
             # Only a committed stage is logged; a rolled-back one never happened.
+            if isinstance(result, AddResult):
+                emit(result.data.get("conflict_events", []))
             if result.log_fields:
                 timed_stage.emit_now(
                     "project_add",
@@ -222,7 +225,7 @@ class Worker:
             if job.stage == AddStage.ORGANIZE_ENTRIES and count_attempt:
                 reason = "PREPARE_FAILED"
                 if isinstance(error, StaleSnapshot):
-                    reason = "VERSION_CONFLICT"
+                    reason = "SNAPSHOT_CHANGED"
                 elif isinstance(error, ConnectionError | ProjectDBError):
                     reason = "STORE_UNAVAILABLE"
                 elif isinstance(error, ModelError | TimeoutError):
@@ -232,18 +235,18 @@ class Worker:
             if isinstance(error, RetryLater):
                 run = {**run, "reason": error.reason}
             if isinstance(error, StaleSnapshot):
-                run = {**run, "reason": "VERSION_CONFLICT"}
+                run = {
+                    **run,
+                    "reason": "SNAPSHOT_CHANGED"
+                    if job.stage == AddStage.ORGANIZE_ENTRIES
+                    else "VERSION_CONFLICT",
+                }
                 run.pop("error", None)
                 detail = None
             if job.stage == AddStage.ORGANIZE_ENTRIES and count_attempt:
-                # Abort-only snapshot checks roll back their whole transaction.
-                # Do not also spend the old three-attempt database budget.
-                retry = (
-                    (job.organize_result.model_dump().get("retry") or {})
-                    if job.organize_result
-                    else {}
-                )
-                used = min(retry.get("draft_counts", {}).values(), default=0) + job.attempt
+                # Rolled-back transactions never published a modification.
+                # Existing conflicts must not spend the model or store budget.
+                used = job.attempt
                 last = used >= s4_settings().max_retries
                 run = {**run, "s4_attempt_limit": job.attempt + (1 if last else 2)}
                 if last:

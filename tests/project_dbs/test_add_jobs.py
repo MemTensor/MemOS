@@ -601,7 +601,7 @@ def test_s4_final_failure_releases_successor(pg_db, space):
     assert claim(pg_db, stage).episode_id == second
 
 
-def test_s4_retry_budget_survives_conflict_then_provider_failure(pg_db, space):
+def test_s4_conflicts_cannot_consume_the_provider_retry_budget(pg_db, space):
     stage = AddStage.ORGANIZE_ENTRIES
     eid = add_job(pg_db, space, stage)
     with pg_db._tx() as cur:
@@ -610,9 +610,10 @@ def test_s4_retry_budget_survives_conflict_then_provider_failure(pg_db, space):
                       WHERE episode_id=%s""",
             (eid,),
         )
-    job = claim(pg_db, stage)
-    pg_db.retry_job(job, timedelta(), {"reason": "MODEL_CALL_FAILED"}, entry_run={})
-    assert job_row(pg_db, eid)[0] == 6
+    for expected in [stage, stage, AddStage.FAILED]:
+        job = claim(pg_db, stage)
+        pg_db.retry_job(job, timedelta(), {"reason": "MODEL_CALL_FAILED"}, entry_run={})
+        assert job_row(pg_db, eid)[0] == expected
 
 
 def test_s4_cannot_commit_after_waiting_past_the_lease(pg_db, space):
