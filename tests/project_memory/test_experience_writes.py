@@ -24,11 +24,12 @@ def cards(add_store, space):
                 first_chat_time,last_chat_time) VALUES (%s,%s,'dev','','',now(),now())""",
                 (key, space),
             )
+        # Both January staging jobs and November Experience drafts amend these cards.
         for key in "XY":
             cur.execute(
                 """INSERT INTO project_entries
                 (id, topic_ids, space_id, entry_type, content, chat_time, extra)
-                VALUES (%s,%s,%s,'experience','pool','2026-11-19 01:00:00+00',%s::jsonb)""",
+                VALUES (%s,%s,%s,'experience','pool','2025-12-31 00:00:00+00',%s::jsonb)""",
                 (
                     key,
                     ["A"],
