@@ -174,6 +174,20 @@ def inherits_duration(value: str, previous: str, missing: list[str]) -> bool:
     )
 
 
+def copied_reply_clause(content: str, evidence: str, replies: list[str]) -> bool:
+    """Compare whole clauses, without judging a paraphrase by word overlap."""
+
+    def clauses(text: str) -> set[str]:
+        parts = re.split(r"[。！？，；\n]|[.!?,;](?=\s|$)", text)
+        return {part.strip() for part in parts if part.strip()}
+
+    parts = clauses(content)
+    if len(parts) < 2:
+        return False
+    extra = {part for part in parts if part not in evidence}
+    return bool(extra) and any(extra.intersection(clauses(reply)) for reply in replies)
+
+
 def unsupported_values(content: str, evidence: str, *, space_decision: bool) -> list[str]:
     """Require evidence for each numeric literal, allowing known equivalent forms."""
     missing = unwitnessed_tokens(content, evidence, check_numbers=not space_decision)

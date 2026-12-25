@@ -1630,6 +1630,7 @@ def entry_page(
 
 
 def preview_entries(schema: str) -> str:
+    # Scope both the preview and its timeline deduplication to the requested space.
     return f"""SELECT {_public_entry(schema)} FROM (
         SELECT e.*, owned.topic_id AS owner_topic_id,
                row_number() OVER (
@@ -1638,7 +1639,8 @@ def preview_entries(schema: str) -> str:
                ) AS rn
         FROM {schema}.project_entries e
         CROSS JOIN LATERAL unnest(e.topic_ids) AS owned(topic_id)
-        WHERE owned.topic_id = ANY(%s) AND e.status = %s AND {_visible_progress(schema)}) e
+        WHERE e.space_id = %s AND owned.topic_id = ANY(%s) AND e.status = %s
+          AND {_visible_progress(schema)}) e
     WHERE e.rn <= %s
     ORDER BY e.owner_topic_id, e.entry_type, e.rn"""
 

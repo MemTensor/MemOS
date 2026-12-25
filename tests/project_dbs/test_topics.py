@@ -597,6 +597,41 @@ def test_list_topics_previews_latest_chat_time_entries_per_type(db, space):
     assert empty.decisions == [] and empty.timeline == []
 
 
+def test_list_topics_previews_shared_decision_once_per_topic(pg_db):
+    space = pg_db.create_space("p", "s")
+    first = create(pg_db, space, entries=[decision("shared", 12)], updated=30)
+    second = create(pg_db, space, entries=[decision("second")], updated=20)
+    create(pg_db, space, entries=[decision("off page")], updated=10)
+    with pg_db._tx() as cur:
+        cur.execute(
+            "UPDATE project_memory.project_entries SET topic_ids = %s WHERE topic_ids = %s",
+            ([first, second], [first]),
+        )
+
+    page = pg_db.list_topics(space.id, size=2)
+    assert [t.id for t in page.items] == [first, second]
+    assert [[d.content for d in t.decisions] for t in page.items] == [
+        ["shared"],
+        ["shared", "second"],
+    ]
+
+
+def test_list_topics_preview_ignores_stale_cross_space_membership(pg_db):
+    space = pg_db.create_space("p", "s")
+    other = pg_db.create_space("p", "other")
+    local = create(pg_db, space, entries=[decision("local", 10)])
+    remote = create(pg_db, other, entries=[decision("other", 20)])
+    # A newer entry from another space must not take the local preview slot.
+    with pg_db._tx() as cur:
+        cur.execute(
+            "UPDATE project_memory.project_entries SET topic_ids = %s WHERE topic_ids = %s",
+            ([remote, local], [remote]),
+        )
+
+    page = pg_db.list_topics(space.id, preview_size=1)
+    assert [d.content for d in page.items[0].decisions] == ["local"]
+
+
 def test_list_topics_filters_compare_stored_timestamps(db, space):
     a = create(db, space, name="a", updated=600)
     b = create(db, space, name="b", updated=10)

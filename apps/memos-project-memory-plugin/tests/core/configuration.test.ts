@@ -36,6 +36,13 @@ import { once } from 'node:events';
       return { root, directory: join(root, 'plugin'), home: join(root, 'home') };
   }
 
+  test('new configurations default to the MemOS Cloud API', t => {
+      const { directory, home } = fixture(t);
+      const config = new Configuration(directory, { env: {}, home });
+      assert.equal(config.public().baseUrl, 'https://memos.memtensor.cn/api/openmem/v1');
+      assert.equal(config.public().keyConfigured, false);
+  });
+
   test('old cloud CLI scalar configuration migrates without overriding an existing plugin key', t => {
       const { directory, home } = fixture(t);
       mkdirSync(join(home, '.memos'), { recursive: true });
