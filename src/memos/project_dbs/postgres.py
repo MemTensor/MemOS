@@ -1197,6 +1197,10 @@ class PostgresProjectDB(BaseProjectDB):
             entry_run = dict(entry_run)
             budget = entry_run.pop("s4_attempt_limit")
         with self._tx() as cur:
+            if not count_attempt and entry_run and entry_run.get("reason") == "POOL_BUSY":
+                self._update_held_job(cur, job, sql.release_for_pool(self.schema), (delay,))
+                self._record_release(cur, job, None, entry_run, count_attempt=False)
+                return
             self._update_held_job(
                 cur,
                 job,
@@ -1236,6 +1240,8 @@ class PostgresProjectDB(BaseProjectDB):
         }
         if not count_attempt:
             detail.pop("error", None)
+            if detail["reason"] == "POOL_BUSY":
+                detail["next_stage"] = "pool_wait"
         cur.execute(
             sql.job_event(self.schema),
             ("stage_done", label, job.attempt, json_value(detail), job.episode_id),

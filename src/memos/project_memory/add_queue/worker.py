@@ -13,6 +13,7 @@ from memos.context.context import ContextThreadPoolExecutor, model_log_context
 from memos.log import get_logger
 from memos.project_dbs.exceptions import LeaseLostError
 from memos.project_dbs.item import AddStage
+from memos.project_dbs.pool import is_pool_busy, wait_for_capacity
 from memos.project_memory.add_commit import StaleSnapshot
 from memos.project_memory.add_store import stage_name
 from memos.project_memory.config import s4_settings
@@ -95,14 +96,17 @@ class Worker:
                 limit = self.settings.user_inflight_limit or None
                 started = time.perf_counter()
                 try:
-                    job = self.db.claim_job(
-                        self.step.stage,
-                        self.lease,
-                        user_inflight_limit=limit,
-                    )
+                    with wait_for_capacity(min(30.0, s4_settings().pool_wait_seconds)):
+                        job = self.db.claim_job(
+                            self.step.stage,
+                            self.lease,
+                            user_inflight_limit=limit,
+                        )
                 except Exception as e:
-                    logger.warning("Project Add claim of stage %s failed (%s)", stage,
-                                   type(e).__name__)  # fmt: skip
+                    if not is_pool_busy(e):
+                        logger.warning(
+                            "Project Add claim of stage %s failed (%s)", stage, type(e).__name__
+                        )
                     job = None
                 if job is None:
                     self._stopping.wait(idle * random.uniform(0.8, 1.2))
@@ -125,6 +129,14 @@ class Worker:
 
     def run_job(self, job: AddJob) -> None:
         """Run one claimed job: run, then advance and save in one transaction."""
+        # Shared Add pool: leave time for heartbeats and a fenced release
+        # even on short leases. Only checkout changes for earlier stages.
+        with wait_for_capacity(
+            min(s4_settings().pool_wait_seconds, self.lease.total_seconds() / 3)
+        ):
+            self._run_claimed(job)
+
+    def _run_claimed(self, job: AddJob) -> None:
         phase = "prepare"
         try:
             with model_log_context(scene=stage_name(job.stage), episode_id=job.episode_id):
@@ -187,6 +199,12 @@ class Worker:
             )
             self._retry(job, delay, True, e, phase=phase)
         except Exception as e:
+            if is_pool_busy(e):
+                # Checkout, not a business attempt. Never spend model, storage
+                # or conflict retries, even at an otherwise terminal attempt.
+                delay = retry_delay(0)
+                self._retry(job, delay, False, e, phase=phase)
+                return
             # Only the type in the log: messages may carry user content. add_jobs.error keeps it.
             logger.warning("Project Add job %s failed in stage %s (%s)", job.episode_id,
                            int(job.stage), type(e).__name__)  # fmt: skip
@@ -248,6 +266,14 @@ class Worker:
             run = getattr(error, "entry_run", {})
             if isinstance(error, RetryLater):
                 run = {**run, "reason": error.reason}
+            elif not count_attempt and is_pool_busy(error):
+                diagnostics = {
+                    "reason": "POOL_BUSY",
+                    "wait_phase": phase,
+                    "retry_delay_ms": round(delay.total_seconds() * 1000),
+                }
+                run = {k: run[k] for k in ("run_ms", "usage") if k in run}
+                run.update(diagnostics)
             if isinstance(error, StaleSnapshot):
                 run = {
                     **run,
@@ -297,7 +323,13 @@ class Worker:
             timed_stage.emit_now(
                 "project_add",
                 stage_name(job.stage),
-                event="job_deferred" if not count_attempt else "job_retry",
+                event=(
+                    "pool_wait"
+                    if diagnostics.get("reason") == "POOL_BUSY"
+                    else "job_deferred"
+                    if not count_attempt
+                    else "job_retry"
+                ),
                 episode_id=job.episode_id,
                 attempt=job.attempt,
                 **diagnostics,

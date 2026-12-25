@@ -2577,6 +2577,15 @@ def fail_job(schema: str) -> str:
     {_HELD_JOB} RETURNING stage, next_retry_time"""
 
 
+def release_for_pool(schema: str) -> str:
+    # The claim's copy can predate a committed repair or publication.
+    # Leave all durable progress in place when no slot was available.
+    return f"""UPDATE {schema}.add_jobs
+    SET lease_token = NULL, lease_until = NULL, next_retry_time = now() + %s,
+        error = NULL, update_time = now()
+    {_HELD_JOB} RETURNING stage, next_retry_time"""
+
+
 def retry_job(schema: str) -> str:
     return f"""UPDATE {schema}.add_jobs
     SET attempt = CASE WHEN %s THEN attempt + 1 ELSE attempt END,

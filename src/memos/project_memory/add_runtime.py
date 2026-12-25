@@ -26,6 +26,7 @@ from memos.context.context import model_log_context
 from memos.llms.usage import EMBEDDING, expect_usage
 from memos.log import get_logger
 from memos.project_dbs.exceptions import LeaseLostError
+from memos.project_dbs.pool import is_pool_busy, wait_for_capacity
 
 from .add_acceptance import AddAcceptance
 from .add_algorithm import (
@@ -43,6 +44,7 @@ from .add_queue import AddQueue, QueueSettings
 from .add_queue.recovery import AddRecovery
 from .add_queue.steps import EntryStep, ExtractStep, SegmentStep, StepContext, TopicStep
 from .add_vectors import SourceVectors
+from .config import s4_settings
 from .entry_budget import guarded
 from .entry_checkpoint import checkpoints
 from .entry_conflicts import emit, retry_reason, wait_events
@@ -359,7 +361,7 @@ class EpisodeAddRuntime:
                 results.append(result)
                 # Discovery order need not match edit FIFO. A later plan may
                 # be the very owner needed to unblock the current one.
-                if result.get("reason") == "HOT_QUEUE_WAIT":
+                if result.get("reason") in {"HOT_QUEUE_WAIT", "POOL_BUSY"}:
                     waiting = True
                     continue
                 if not result["ran"] and not result.get("exhausted"):
@@ -502,6 +504,22 @@ class EpisodeAddRuntime:
         return changeset
 
     def _complete_formation(self, plan: dict, *, force: bool = False) -> dict[str, Any]:
+        try:
+            with wait_for_capacity(s4_settings().pool_wait_seconds):
+                return self._run_formation(plan, force=force)
+        except Exception as exc:
+            if not is_pool_busy(exc):
+                raise
+            # No ownership was granted, or the database was still full at
+            # release. A later scan rechecks the actual lease in storage.
+            return {
+                "space_id": plan["space_id"],
+                "ran": False,
+                "reason": "POOL_BUSY",
+                "exhausted": False,
+            }
+
+    def _run_formation(self, plan: dict, *, force: bool) -> dict[str, Any]:
         outcome = {"space_id": plan["space_id"], "ran": False}
         if not plan.get("attachment"):
             committed = commit_formation(self.store, self._prepare_formation(plan))
@@ -564,8 +582,12 @@ class EpisodeAddRuntime:
                 reason = "FORMATION_REJECTED"
                 terminal = True
             except Exception as exc:
-                reason = failure_reason(exc)
-                run.state.update(failure_phase=phase, error_type=type(exc).__name__)
+                if is_pool_busy(exc):
+                    reason = "POOL_BUSY"
+                    deferred_only = True
+                else:
+                    reason = failure_reason(exc)
+                    run.state.update(failure_phase=phase, error_type=type(exc).__name__)
             finally:
                 queues.release(run.space, run.token)
             if reason:
