@@ -163,3 +163,105 @@ def test_pinned_confirmation_follows_its_archived_revision(cards, space):
     assert len(data["history"]) == 2
     assert data["history"][-1]["source"]["action"] == "confirm"
     assert data["history"][-1]["card"]["apply_steps"] == "检查连接池"
+
+
+def share(store):
+    with store.transaction() as cur:
+        cur.execute("""UPDATE project_entries SET topic_ids=ARRAY['A','B'] WHERE id='X'""")
+
+
+def under(store, topic):
+    with store.transaction(readonly=True) as cur:
+        cur.execute("SELECT * FROM project_entries WHERE id <> 'Y' AND %s=ANY(topic_ids)", (topic,))
+        (row,) = cur.fetchall()
+        return row
+
+
+@pytest.mark.parametrize(("topics", "scope"), [("A", "A"), ("AB", "B")])
+def test_split_updates_only_its_assigned_topics(cards, space, topics, scope):
+    share(cards)
+    reply = change(why="仅此项目")
+    if topics == "AB":
+        reply["topic_ids"] = [scope]
+    changes = prepare(cards, space, "edit", reply, topics=topics)
+    assert not write(cards, changes)
+    original = under(cards, ({"A", "B"} - {scope}).pop())
+    branch = under(cards, scope)
+    assert original["id"] == "X" and not original["extra"]["card"]["why"]
+    assert original["extra"]["item_version"] == 1
+    assert branch["id"] != "X" and branch["extra"]["card"]["why"] == "仅此项目"
+    assert branch["extra"]["item_version"] == 2
+    assert len(branch["extra"]["history"]) == 1
+    assert branch["extra"]["split_from"] == "X"
+
+
+def test_busy_split_leaves_all_memberships_in_place(cards, space, monkeypatch):
+    from memos.project_memory import entry_hot
+
+    share(cards)
+    monkeypatch.setattr(entry_hot, "reserved", lambda *_: {"experience:X"})
+    changes = prepare(cards, space, "edit", change(why="仅此项目"), change("Y", why="独立"))
+    (failure,) = write(cards, changes)
+    assert failure["roots"] == failure["entry_ids"] == ["X"]
+    assert failure["deferred"]
+    assert under(cards, "A")["id"] == under(cards, "B")["id"] == "X"
+    assert stored(cards, "Y")["extra"]["card"]["why"] == "独立"
+
+
+def test_stale_scoped_edit_is_retried_on_the_existing_branch(cards, space):
+    share(cards)
+    edit = prepare(cards, space, "edit", change(why="仅此项目"))
+    stale = prepare(cards, space, "stale", change(failed_attempt="失败案例"))
+    assert not write(cards, edit)
+    branch = under(cards, "A")
+    (failure,) = write(cards, stale)
+    assert failure["roots"] == failure["entry_ids"] == [branch["id"]]
+    assert failure["draft_ids"] == ["stale"]
+    assert stale["draft_entries"]["stale"]["modifications"] == {branch["id"]: "X"}
+    assert stored(cards, "X")["extra"]["item_version"] == 1
+    assert not under(cards, "A")["extra"]["card"]["failed_attempt"]
+
+
+def test_two_disjoint_modifications_of_a_shared_card_are_independent(cards, space):
+    share(cards)
+    a = prepare(cards, space, "a", change(why="适用 A"), topics="A")
+    b = prepare(cards, space, "b", change(why="适用 B"), topics="B")
+    assert not write(cards, a)
+    assert not write(cards, b)
+    assert under(cards, "A")["extra"]["card"]["why"] == "适用 A"
+    assert under(cards, "B")["extra"]["card"]["why"] == "适用 B"
+
+
+def test_split_authorizes_new_evidence_without_requiring_historical_episode(
+    cards, space, monkeypatch
+):
+    from memos.project_memory import add_commit
+
+    share(cards)
+    assert not write(cards, prepare(cards, space, "proof", action("X"), topics="AB"))
+    changes = prepare(cards, space, "scoped", change(why="局部"))
+    (edit,) = changes["topics"]
+    (child,) = edit["append"]["experiences"]
+    child["sources"][0]["segment_id"] = "a-previous-episode"
+    eid = child["sources"][-1]["segment_id"]
+    plan = {
+        "attachment": changes["attachment"],
+        "assignments": [{"topic": {"id": "A"}, "episodes": [{"id": eid}]}],
+    }
+    monkeypatch.setattr(
+        add_commit, "load_episode", lambda *args, **kwargs: {"space_id": space, "topic_ids": ["A"]}
+    )
+    with cards.transaction() as cur:
+        assert eid in add_commit._bound_episodes(cur, changes, plan)
+        branch = next(x for x in edit["topic"]["experiences"] if x.get("split_from"))
+        branch["sources"][-1]["segment_id"] = "unauthorized"
+        with pytest.raises(add_commit.EpisodeFenceError):
+            add_commit._bound_episodes(cur, changes, plan)
+
+
+def test_invalid_branch_scope_does_not_change_or_duplicate_a_card(cards, space):
+    share(cards)
+    changes = prepare(cards, space, "local", {**change(why="仅限 A"), "topic_ids": ["C"]})
+    assert not write(cards, changes)
+    assert changes["draft_entries"]["local"]["dropped"]
+    assert under(cards, "A")["id"] == under(cards, "B")["id"] == "X"

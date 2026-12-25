@@ -223,6 +223,7 @@ def fence_lanes(
     Older snapshots without action metadata still need the whole-row safety check.
     """
     from .experience_commit import fence_experiences
+    from .experience_scope import source_ids
 
     del committed
     bases = {edit["topic"]["id"]: edit.get("basis") or {} for edit in edits}
@@ -245,7 +246,7 @@ def fence_lanes(
             operations[key] = (tid, baseline.get(key))
     if not operations:
         return []
-    cur.execute(sql.LOCK_ENTRY_DEPENDENCIES, (sorted(operations),))
+    cur.execute(sql.LOCK_ENTRY_DEPENDENCIES, (sorted(operations.keys() | source_ids(changes)),))
     held = {r["id"]: r for r in cur.fetchall()}
     managed, failures = fence_experiences(cur, changes, held, operations, updates)
     for key, (tid, expected) in operations.items():

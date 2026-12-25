@@ -24,6 +24,7 @@ from .config import experience_prefilter_enabled
 from .entry_checkpoint import memo
 from .entry_recall import DEFAULT_LIMIT
 from .experience_action import MODIFICATIONS, operation, reuse
+from .experience_scope import prepare_splits, select_scope
 from .judge import ModelError, noul
 from .merge_common import _submitters, citation_keys, cited_anchors, rejected_keys
 from .topic_context import invalid_action_retries, topic_cards
@@ -201,6 +202,7 @@ def _validate_batch(replies: object, ids: set[str]) -> list[dict]:
         if not isinstance(reply, dict) or set(reply) - {
             "confirmed_fields",
             "target_revision_id",
+            "topic_ids",
         } != {
             "action",
             "target_id",
@@ -301,6 +303,13 @@ def _repair_actions(
                         raise ModelError("unknown experience revision")
                     if any(not getattr(candidate, f) for f in reply.get("confirmed_fields", [])):
                         raise ModelError("exp.merge cannot confirm absent content")
+                if reply["action"] in MODIFICATIONS:
+                    candidate = next(c for c in pending if c.id == target)
+                    assigned = [t["id"] for t in (context or {}).get(card.id, {}).get("topics", ())]
+                    reply = {
+                        **reply,
+                        "split_topics": select_scope(reply, candidate.topic_ids, assigned),
+                    }
                 accepted[target] = reply
             except ModelError as exc:
                 item = reply if isinstance(reply, dict) else {}
@@ -504,7 +513,11 @@ def _prepare_experience(
             separate = True
             continue
         if target is not None:
-            actions[target.id] = operation(target, action, merged, reply)
+            edit = actions[target.id] = operation(target, action, merged, reply)
+            prior = draft.get("experience_actions", {}).get(target.id, {})
+            edit["operation_id"] = prior.get("operation_id", target.id)
+            if scope := reply.get("split_topics"):
+                edit["split_topics"] = scope
         operations.append((action, target, merged, reply["reason"] or guard_reason))
     # A prior successful match still suppresses ordinary adds on a partial retry.
     missed = not dropped and not operations and not draft.get("committed_entry_ids")
@@ -578,8 +591,9 @@ def _prepare_experience(
         prior = rows.get(key, {})
         result = scratch.export(updated)
         result["topic_ids"] = list(prior.get("topic_ids", topic_ids))
-        if "row_version" in prior:
-            result["row_version"] = prior["row_version"]
+        for field in ("row_version", "split_from"):
+            if field in prior:
+                result[field] = prior[field]
         cited = (
             draft.get("citations") or []
             if key in cited_ids and not actions.get(key, {}).get("target_revision_id")
@@ -711,18 +725,20 @@ def prepare_experiences(
             headers,
             actions,
         )
+        receipts = sorted(updates)
+        prepare_splits(actions, updates, rows, owners, snapshots, positions)
         for key, row in updates.items():
-            if key not in owners:
+            if key not in rows:
                 new_ids.append(key)
             owner = owners.setdefault(key, scope[0])
             if owner in recalled:
                 revised.setdefault(owner, set()).add(ep["id"])
             rows[key] = changed[key] = row
-        written[did] = {"kind": "experience", "episode_id": ep["id"], "entries": sorted(updates)}
+        written[did] = {"kind": "experience", "episode_id": ep["id"], "entries": receipts}
         if actions:
             written[did]["experience_actions"] = actions
             written[did]["modifications"] = {
-                k: edit["target_id"]
+                k: edit["operation_id"]
                 for k, edit in actions.items()
                 if edit["action"] in MODIFICATIONS
             }
