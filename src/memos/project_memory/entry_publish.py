@@ -27,7 +27,7 @@ from .config import enabled_entry_types, s4_settings
 from .entry_budget import remaining
 from .entry_conflicts import emit, lock_space, observe, retryable
 from .entry_groups import refresh_candidates
-from .entry_hot import carry_deferred, registration, targets
+from .entry_hot import carry_deferred, registration, routes, targets
 from .entry_progress import _failed_drafts, _mark_committed
 from .entry_routing import record_scores, routed_assignments
 from .types import time_key
@@ -121,6 +121,9 @@ def _hot_progress(previous: dict, changes: dict, failures: list[dict], now: floa
             hot["groups"].append({"failure": failure, "drafts": untouched})
     pending = [group["failure"] for group in hot["groups"]]
     hot["keys"] = targets(pending)
+    # Rebuild after restoring sibling groups. A missing source timestamp
+    # would send a moving waiter to the wrong side of an overwrite.
+    hot["routes"] = routes(hot["groups"])
     # The final pass alone knows whether anything besides queued edits remains.
     hot["queue_only"] = False
     if pending:

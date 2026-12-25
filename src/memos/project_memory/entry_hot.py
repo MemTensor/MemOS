@@ -103,7 +103,7 @@ def targets(failures: list[dict]) -> list[str]:
     )
 
 
-def _routes(groups: list[dict]) -> dict:
+def routes(groups: list[dict]) -> dict:
     """Compact inputs to the SQL equivalent of follow_target, keyed by current queue."""
     routes = {}
     for group in groups:
@@ -187,7 +187,7 @@ def _live_waiters(cur: Any, space: str) -> list[dict]:
                 resolved.update(targets([failure]))
         state["keys"] = targets([g["failure"] for g in state["groups"]])
         state["held"] = sorted(resolved)
-        state["routes"] = _routes(state["groups"])
+        state["routes"] = routes(state["groups"])
     return rows
 
 
@@ -230,7 +230,7 @@ def registration(changes: dict, failures: list[dict], until: float) -> dict:
     keys = targets([g["failure"] for g in groups])
     state = {"keys": keys, "groups": groups, "until": until}
     if keys:
-        state["routes"] = _routes(groups)
+        state["routes"] = routes(groups)
         state["entered"] = min(g["failure"].get("queued_at", time()) for g in groups)
         state["queue_only"] = len(groups) == len(failures) and not changes.get("pending_overviews")
     return state

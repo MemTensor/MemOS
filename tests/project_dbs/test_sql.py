@@ -46,7 +46,9 @@ def test_claim_uses_only_jobs_for_stage_ordering():
     ):
         for limited in (False, True):
             statement = sql.claim_job("sandbox", stage, limit_inflight=limited)
-            assert "episodes" not in statement
+            # A plan contains an "episodes" JSON array. Claiming still cannot
+            # depend on the episodes table for stage ordering.
+            assert not re.search(r"\b(?:FROM|JOIN)\s+(?:sandbox\.)?episodes\b", statement, re.I)
             assert ("p.episode_id = j.previous_episode_id" in statement) == (
                 stage != AddStage.EXTRACT
             )
