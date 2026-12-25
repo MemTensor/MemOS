@@ -69,6 +69,10 @@ def task_result(cursor: Any, jobs: list[AddJob]) -> tuple[str, list[str], dict |
             continue
 
         data = job.organize_result.model_extra if job.organize_result else {}
+        if data.get("formation_error") and not data.get("formation_partial"):
+            states.add("failed")
+            error = error or data["formation_error"]
+            continue
         staged = data.get("staged") or {}
         plan = data.get("formation_plan")
         # A batch owner may already have settled its own assignments while
@@ -94,7 +98,7 @@ def task_result(cursor: Any, jobs: list[AddJob]) -> tuple[str, list[str], dict |
     for space, members in pending.items():
         for published, run in _formation_members(cursor, space, members):
             topics.update(published)
-            if run and run.get("failures", 0) >= 3:
+            if run and run.get("reason") != "VERSION_CONFLICT" and run.get("failures", 0) >= 3:
                 states.add("failed")
                 error = error or {"reason": run.get("reason") or "FORMATION_FAILED"}
             else:

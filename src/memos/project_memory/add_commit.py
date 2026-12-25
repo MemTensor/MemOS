@@ -70,6 +70,7 @@ from .decision_evidence import (
 from .decision_status import apply_status
 from .entry_conflicts import lock_space
 from .entry_groups import fence_lanes
+from .entry_quota import formation_errors
 from .types import time_key
 
 
@@ -1050,6 +1051,13 @@ def commit_formation(store: PostgresAddStore, changeset: dict) -> dict:
             accepted = min((row["accept_time"] for row in scoped.values()), key=time_key)
             ids, created, failures = _write_topics(cursor, changeset, scoped, accepted, key)
         if attachment:
+            # Record only the affected member. A sibling can have its own
+            # successful Topic even while this batch still has pending writes.
+            errors = formation_errors(data["formation_plan"])
+            for eid in scoped.keys() & errors.keys():
+                cursor.execute(
+                    sql.MERGE_ORGANIZE_RESULT, (json_value({"formation_error": errors[eid]}), eid)
+                )
             # Detached Formation has no repair job. Its existing retry loop must re-read
             # stale rows before any temporary cards or receipts are removed.
             if failures or changeset.get("pending_overviews"):
@@ -1105,6 +1113,8 @@ def commit_formation(store: PostgresAddStore, changeset: dict) -> dict:
         if failures:
             result["entries_failed"] = failures
         if attachment:
+            if errors:
+                result.update(reason="VERSION_CONFLICT_RETRY_EXHAUSTED", exhausted=True)
             cursor.execute(
                 sql.FORMATION_RECEIPT,
                 (

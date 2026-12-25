@@ -12,6 +12,7 @@ from memos.project_dbs.exceptions import LeaseLostError
 
 from .add_store import json_value, load_episode, read_space
 from .entry_budget import MAX_SECONDS
+from .entry_conflicts import lock_space
 
 
 if TYPE_CHECKING:
@@ -104,6 +105,11 @@ class FormationRun:
             part = {
                 **plan,
                 "assignments": assignments,
+                "s4_conflicts": {
+                    did: draft
+                    for did, draft in plan.get("s4_conflicts", {}).items()
+                    if draft["episode_id"] == eid
+                },
                 "staged_updates": [u for u in plan["staged_updates"] if u["episode_id"] == eid],
                 "attachment": {
                     "owner": eid,
@@ -129,7 +135,7 @@ class FormationRun:
 
     def claim(self, force: bool) -> tuple[dict | None, str | None]:
         with self.store.transaction() as cur:
-            scope = read_space(cur, self.space, lock=True)
+            scope = lock_space(cur, self.space, self.owner, "formation_claim")
             owner = load_episode(cur, self.owner, lock=True)
             if not scope or not owner or owner["space_id"] != self.space:
                 return None, "FORMATION_REJECTED"
@@ -143,6 +149,11 @@ class FormationRun:
             state = data.get("formation_run") or {}
             if state.get("key") != self.attachment["key"]:
                 state = {"key": self.attachment["key"], "records": {}, "failures": 0}
+            # Legacy counters mixed version conflicts, claims and provider
+            # errors. They are not evidence that an operation has timed out.
+            if state.get("reason") == "VERSION_CONFLICT" and not state.get("operation_limits"):
+                state["failures"] = 0
+            state["operation_limits"] = True
             self.state = state
             expired = bool(state.get("token"))
             if expired:
@@ -163,7 +174,6 @@ class FormationRun:
                 in {
                     "PREPARE_FAILED",
                     "MODEL_CALL_FAILED",
-                    "VERSION_CONFLICT",
                     "FORMATION_REJECTED",
                 }
             ):
@@ -198,6 +208,7 @@ class FormationRun:
     def release(self, reason: str, *, terminal: bool = False, deferred: bool = False) -> None:
         with self.store.transaction() as cur:
             self._check(cur)
+            deferred = deferred or reason in {"VERSION_CONFLICT", "HOT_QUEUE_WAIT"}
             count = self.state["failures"] + int(not deferred)
             self.state.update(reason=reason, token=None, failures=3 if terminal else count)
             self._write(cur)

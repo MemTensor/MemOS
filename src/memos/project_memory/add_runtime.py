@@ -45,6 +45,7 @@ from .add_queue.steps import EntryStep, ExtractStep, SegmentStep, StepContext, T
 from .add_vectors import SourceVectors
 from .entry_budget import guarded
 from .entry_checkpoint import checkpoints
+from .entry_conflicts import emit, wait_events
 from .entry_groups import refresh_candidates
 from .entry_hot import acquire, carry_deferred, queues
 from .entry_publish import prepare_entries
@@ -517,7 +518,7 @@ class EpisodeAddRuntime:
                     plan=plan,
                     deferred=deferred,
                 ):
-                    run.release("VERSION_CONFLICT", deferred=True)
+                    run.release("HOT_QUEUE_WAIT", deferred=True)
                     return {**outcome, "reason": "FORMATION_RUNNING"}
                 with checkpoints(run.state["records"], run.persist):
                     changeset = guarded(
@@ -539,21 +540,26 @@ class EpisodeAddRuntime:
                 changeset["hot_until"] = run.hot_until
                 carry_deferred(changeset, deferred)
                 committed = commit_formation(self.store, changeset)
+                emit(wait_events(changeset, changeset.get("deferred_failures", [])))
                 if committed.get("remaining_plan"):
-                    deferred_only = bool(
-                        deferred
-                        and not committed.get("pending_overviews")
-                        and all(f.get("deferred") for f in committed["entries_failed"])
-                    )
-                    reason = (
-                        "MODEL_CALL_FAILED"
-                        if committed.get("metadata_failed") or changeset.get("model_failures")
-                        else "VERSION_CONFLICT"
-                    )
+                    failures = committed["entries_failed"]
+                    if committed.get("metadata_failed") or changeset.get("model_failures"):
+                        reason = "MODEL_CALL_FAILED"
+                    elif committed.get("pending_overviews"):
+                        reason = "SNAPSHOT_CHANGED"
+                    elif failures and all(f.get("deferred") for f in failures):
+                        reason = "HOT_QUEUE_WAIT"
+                    elif failures and all(
+                        f.get("deferred") or f.get("reason") == "version_conflict" for f in failures
+                    ):
+                        reason = "VERSION_CONFLICT"
+                    else:
+                        reason = "PREPARE_FAILED"
+                    deferred_only = reason in {"HOT_QUEUE_WAIT", "VERSION_CONFLICT"}
             except LeaseLostError:
                 return {**outcome, "reason": "FORMATION_CONFLICT"}
             except StaleSnapshot:
-                reason = "VERSION_CONFLICT"
+                reason = "SNAPSHOT_CHANGED"
             except (EpisodeFenceError, DraftWitnessError):
                 reason = "FORMATION_REJECTED"
                 terminal = True
@@ -568,9 +574,10 @@ class EpisodeAddRuntime:
                 queues.release(run.space, run.token)
             if reason:
                 run.release(reason, terminal=terminal, deferred=deferred_only)
-                logger.warning(
-                    "Formation failed reason=%s attempt=%d", reason, run.state["failures"]
-                )
+                if not deferred_only:
+                    logger.warning(
+                        "Formation failed reason=%s attempt=%d", reason, run.state["failures"]
+                    )
                 return {**outcome, "reason": reason, "exhausted": run.state["failures"] >= 3}
         return {
             **outcome,
