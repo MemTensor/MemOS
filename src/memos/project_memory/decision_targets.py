@@ -95,6 +95,7 @@ def modify_failure(cur: Any, space: str, batch: dict, key: str, current: dict) -
             "draft_ids": [row["draft_id"]],
             "reason": "version_conflict",
             "roots": [target],
+            "source_id": source,
             "expected_version": expected,
             "actual_version": actual,
         }

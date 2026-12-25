@@ -108,6 +108,9 @@ def wait_events(changes: dict, failures: list[dict]) -> list[dict]:
                         "entry_id": key,
                         "kind": item.get("kind"),
                         "roots": failure.get("roots", []),
+                        "original_target": failure.get("source_id", key),
+                        "expected_version": failure.get("expected_version"),
+                        "actual_version": failure.get("actual_version"),
                         "target_mode": failure.get("target_mode"),
                         "write_type": failure.get("write_type") or "modify",
                         "warn": False,
@@ -134,12 +137,15 @@ def observe(
     index = _failure_index(failures)
     ledger = plan.setdefault("s4_conflicts", {})
     attempted = []
-    owners = {
-        draft["draft_id"]: ep.get("id")
-        for assignment in plan.get("assignments", ())
-        for ep in assignment["episodes"]
-        for draft in ep.get("drafts", ())
-    }
+    episodes = [ep for assignment in plan.get("assignments", ()) for ep in assignment["episodes"]]
+    if staged := plan.get("staging_episode"):
+        episodes.append(staged)
+    owners = {}
+    tasks = {}
+    for ep in episodes:
+        for draft in ep.get("drafts", ()):
+            owners[draft["draft_id"]] = ep.get("id")
+            tasks[draft["draft_id"]] = draft.get("origin_task_id")
     for did, item in changes.get("draft_entries", {}).items():
         if item.get("dropped") or item.get("unresolved") or "rejection_reason" in item:
             continue
@@ -181,6 +187,13 @@ def observe(
             if op["state"] in {"committed", "timed_out"}:
                 continue
             op["entry_id"] = key
+            if failure and _modify_conflict(failure, item["kind"]):
+                op.setdefault("original_target", failure.get("source_id", key))
+                op["roots"] = failure.get("roots", [key])
+                op["target_mode"] = failure.get("target_mode")
+            elif not failure and op.get("roots"):
+                row = changes.get("decision_batch", {}).get("rows", {}).get(key, {})
+                op["roots"] = row.get("extra", {}).get("supersedes") or op["roots"]
             if failure and (failure.get("deferred") or not _modify_conflict(failure, item["kind"])):
                 continue
             attempted.append((did, slot, item["kind"], failure))
@@ -225,8 +238,6 @@ def observe(
                 "draft_id": did,
                 "operation_id": slot,
                 "kind": kind,
-                "roots": details.get("roots", []),
-                "target_mode": details.get("target_mode"),
                 "write_type": details.get("write_type") or "modify",
                 "expected_version": details.get("expected_version"),
                 "actual_version": details.get("actual_version"),
@@ -238,6 +249,13 @@ def observe(
                 "warn": warn,
             }
         )
+    for event in events:
+        did = event["draft_id"]
+        event["task_id"] = tasks.get(did)
+        event["episode_id"] = event.get("episode_id") or owners.get(did)
+        slot = event["operation_id"]
+        if original := ledger.get(did, {}).get("ops", {}).get(slot, {}).get("original_target"):
+            event["original_target"] = original
     return events
 
 

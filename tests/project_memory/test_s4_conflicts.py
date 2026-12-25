@@ -206,3 +206,33 @@ def test_nonmodify_receipt_is_scoped_to_its_draft_and_ignores_pending_writes():
     ]
     event(plan, 0, writes=writes, failures=errors)
     assert plan["s4_committed"] == {"ok": {"episode_id": "ep", "entries": ["shared"]}}
+
+
+@pytest.mark.parametrize("staging", [True, False])
+def test_retry_diagnostics_link_task_and_physical_targets_without_text(staging):
+    ep = {
+        "id": "ep",
+        "drafts": [{"draft_id": "a", "origin_task_id": "task", "content": "private draft"}],
+    }
+    plan = {"staging_episode": ep} if staging else {"assignments": [{"episodes": [ep]}]}
+    failures = [
+        conflict(
+            "A",
+            source_id="old",
+            roots=["live"],
+            expected_version=1,
+            actual_version=2,
+            target_mode="latest",
+            decision_edit={"before": "private source"},
+        )
+    ]
+    first = event(plan, 0, failures=failures)[0]
+    wait = event(plan, 1, failures=[{**failures[0], "deferred": True}])[0]
+    success = event(json.loads(json.dumps(plan)), 2, failures=[])[0]
+    for record in (first, wait, success):
+        assert record["task_id"] == "task" and record["episode_id"] == "ep"
+        assert record["original_target"] == "old" and record["roots"] == ["live"]
+        assert record["target_mode"] == "latest"
+        assert "private" not in str(record)
+    assert wait["expected_version"] == 1 and wait["actual_version"] == 2
+    assert success["reason"] == "RETRY_SUCCEEDED" and success["retries"] == 1
