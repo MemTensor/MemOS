@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from memos.project_dbs import sql
+
 from .types import time_key
 
 
@@ -21,27 +23,6 @@ def at_or_after(operation: dict, existing: dict) -> bool:
     return True
 
 
-# The physical parent is flattened for retrieval. Retain each immediate replacement
-# separately so an earlier edit can stop at B when A, B and C now point to D.
-# Only a modification continues the same logical Decision for a fixed reference.
-_CHAIN = """WITH RECURSIVE lineage AS (
-    SELECT id,status,chat_time,parent_decision_id,extra FROM project_entries
-    WHERE space_id=%s AND entry_type='decision' AND id=ANY(%s)
-    UNION
-    SELECT e.id,e.status,e.chat_time,e.parent_decision_id,e.extra FROM lineage l
-    JOIN project_entries e ON (
-        (l.status=1 AND e.id=COALESCE(l.extra->>'successor_id', l.parent_decision_id))
-        OR e.id IN (SELECT value FROM jsonb_each_text(l.extra->'topic_successors')))
-    WHERE e.space_id=%s AND e.entry_type='decision'
-)
-SELECT id, chat_time, extra->'message_seq' AS message_seq,
-    extra->>'conversation_id' AS conversation_id,
-    COALESCE(extra->>'successor_id',parent_decision_id) AS successor,
-    extra->'topic_successors' AS topic_successors,
-    COALESCE((extra->>'item_version')::bigint,1) AS version,
-    extra->>'successor_kind' AS kind FROM lineage"""
-
-
 def resolve_target(cur: Any, space: str, source: str, operation: dict) -> str:
     """Used both before entering a queue and under the final write gate."""
     return follow_target(lineage(cur, space, [source]), source, operation)
@@ -49,7 +30,7 @@ def resolve_target(cur: Any, space: str, source: str, operation: dict) -> str:
 
 def lineage(cur: Any, space: str, sources: list[str]) -> dict:
     """Load the union of all chains once under the Space gate."""
-    cur.execute(_CHAIN, (space, sources, space))
+    cur.execute(sql.DECISION_LINEAGE, (space, sources, space))
     return {row["id"]: row for row in cur.fetchall()}
 
 
@@ -151,9 +132,7 @@ def advance_history(cur: Any, space: str, source: str, target: str, version: int
 
     metadata = {"successor_kind": "modify", "successor_id": target, "item_version": version + 1}
     cur.execute(
-        """UPDATE project_entries SET extra=extra || %s::jsonb,version=version+1,
-        update_time=clock_timestamp() WHERE space_id=%s AND id=%s
-        AND entry_type='decision' AND status=1""",
+        sql.ADVANCE_DECISION_HISTORY,
         (json_value(metadata), space, source),
     )
     if cur.rowcount != 1:
