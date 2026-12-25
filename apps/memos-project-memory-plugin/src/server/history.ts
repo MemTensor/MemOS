@@ -34,13 +34,15 @@ import { historyTime as dshTime } from '../adapters/deepseek-harness/history.ts'
 import { historyTime as piTime } from '../adapters/pi/history.ts';
 import { historyTime as claudeTime } from '../adapters/claude-code/history.ts';
 import { historyTime as kimiTime } from '../adapters/kimi-code/history.ts';
-import { historyTime as workbuddyTime, normalizeWorkBuddyRecord, workBuddyRequestIds } from '../adapters/workbuddy/normalize.ts';
+import { KimiTranscript } from '../adapters/kimi-code/turn.ts';
+import { WorkBuddyTranscript } from '../adapters/workbuddy/turn.ts';
+import { historyTime as workbuddyTime } from '../adapters/workbuddy/normalize.ts';
 
 const historyTimes: Record<string, (raw: Record<string, unknown>) => string | undefined> = {
-    'deepseek-harness': dshTime, 'pi': piTime, 'claude-code': claudeTime, 'kimi-code': kimiTime, 'workbuddy': workbuddyTime,
+    'deepseek-harness': dshTime, 'pi': piTime, 'claude-code': claudeTime, 'kimi-code': kimiTime,
 };
 
-const fileAgents = [...Object.keys(historyTimes),'opencode-v1','opencode-v2'];
+const fileAgents = [...Object.keys(historyTimes),'workbuddy','opencode-v1','opencode-v2'];
 type Source = { path: string; nativeSessionId: string; cwd: string; startedAt?: string; parentNativeSessionId?: string; doubao?: CompletedDoubaoTurn[]; modifiedAt?: number; latestCompletedAt?: string };
 type HistoricalTurn = { outcome?: 'cancelled'|'failed'|'interrupted'; key: string; records: TraceInput[]; completedAt: string; missingCompletionTime?: boolean };
 type SessionTurn = HistoricalTurn & { source?: Source; localId?: string };
@@ -397,6 +399,7 @@ export class HistoryService {
             });
             if (!records.some(record => !isTraceControl(record) && allowed.has(JSON.stringify({nativeSessionId:source.nativeSessionId,sourceId:record.sourceId})))) continue;
             const existing = records.map(record => this.store.row('SELECT id,conversationId,raw,message FROM traces WHERE sessionId=? AND sourceId=source_key(?)', session.id, record.sourceId));
+            if (scope.agentType==='workbuddy' && this.store.workBuddyConflicts(session.id,records).size) return false;
             if (source.doubao) this.checkStoredDoubao(session.id, item);
             const conversations = new Set(existing.flatMap(record => record?.conversationId ? [String(record.conversationId)] : []));
             const knownTurn = conversations.size === 1 ? this.store.row('SELECT id FROM turns WHERE id=?', [...conversations][0]!) : undefined;
@@ -528,23 +531,40 @@ export class HistoryService {
         }
         yield* this.fileSources(scope.agentType,cwd=>this.store.memory.resolve(scope.agentType,cwd)?.id===scope.id);
     }
+    // Coalesce Stop/SessionEnd on the existing capture tick. A later append or a
+    // restart is still covered by the normal fingerprint-based gap scan.
+    private workBuddyGaps = new Map<string,Source & {start:string}>();
+    queueWorkBuddy(sessionId: string, path: string) {
+        const session = this.store.session(sessionId), start = this.store.memory.captureStart('workbuddy');
+        if (!start || session?.agentType !== 'workbuddy' || !this.store.row(`SELECT 1 FROM turns u JOIN local_turn_state l ON l.conversationId=u.id
+            WHERE u.sessionId=? AND l.captureStatus='incomplete' AND l.outcome IS NULL LIMIT 1`,sessionId)) return;
+        this.workBuddyGaps.set(sessionId,{path,nativeSessionId:session.nativeSessionId,cwd:session.cwd,start});
+    }
+    async flushWorkBuddy() {
+        if (!this.workBuddyGaps.size) return;
+        const sources = [...this.workBuddyGaps.values()];
+        this.workBuddyGaps.clear();
+        await this.recoverNative(true,sources);
+    }
     // Service startup and interrupted captures share the native history readers.
     // No binding, history job, recall request or automatic creation is involved.
-    async recoverNative(onlyGaps=false) {
-        for (const agentType of fileAgents) {
+    async recoverNative(onlyGaps=false, workBuddySources?: (Source & {start:string})[]) {
+        for (const agentType of workBuddySources ? ['workbuddy'] : fileAgents) {
             if (this.closed) return;
             const start = this.store.memory.captureStart(agentType);
             if (!start) continue;
             const gaps = onlyGaps && new Set(this.store.rows(`SELECT DISTINCT s.nativeSessionId FROM sessions s
                 JOIN turns u ON u.sessionId=s.id LEFT JOIN local_turn_state l ON l.conversationId=u.id
-                WHERE s.agentType=? AND l.captureStatus='incomplete' AND l.outcome IS NULL`,
+                WHERE s.agentType=? AND l.outcome IS NULL AND (l.captureStatus='incomplete'
+                    OR (s.agentType='kimi-code' AND u.completedAt IS NULL))`,
                 agentType).map(row=>String(row.nativeSessionId)));
             if (gaps && !gaps.size) continue;
             const check = () => {
                 if (this.closed || this.store.memory.captureStart(agentType)!==start) throw new Error('CAPTURE_INSTALLATION_CHANGED');
             };
             try {
-                for await (const source of this.fileSources(agentType,isAbsolute,Date.parse(start))) {
+                const sources = workBuddySources?.filter(source=>source.start===start) ?? this.fileSources(agentType,isAbsolute,Date.parse(start));
+                for await (const source of sources) {
                     check();
                     if (gaps && !gaps.has(source.nativeSessionId)) continue;
                     const fingerprint = async () => {
@@ -561,13 +581,20 @@ export class HistoryService {
                         check();
                         if (this.store.row('SELECT revision FROM native_checkpoints WHERE agentType=? AND source=?',agentType,key)?.revision===before) continue;
                         const scope = this.store.memory.local(agentType,source.cwd,false);
-                        if (!scope) continue;
+                        if (!scope || workBuddySources && !await this.sameSource(scope,source)) continue;
                         const turns: HistoricalTurn[] = [];
-                        for await (const turn of this.fileTurns(scope,source,new Date().toISOString(),check))
+                        const cutoff = new Date().toISOString();
+                        const native = agentType==='workbuddy' ? this.workBuddyTurns(source,check) : this.fileTurns(scope,source,cutoff,check);
+                        let deferred = false;
+                        for await (const turn of native) {
+                            if (agentType==='workbuddy' && turn.completedAt>cutoff) { deferred=true; continue; }
                             if (turn.completedAt>=start) turns.push(turn);
+                        }
                         if (await fingerprint()!==before) continue;
                         check();
                         for (const turn of turns) restoreNativeTurn(this.store,{agentType,...source},turn,start);
+                        // An unchanged JSONL can become eligible when the host clock catches up.
+                        if (deferred) continue;
                         this.store.db.prepare('INSERT OR REPLACE INTO native_checkpoints VALUES(?,?,?)').run(agentType,key,before);
                     } catch (error) {
                         check();
@@ -724,26 +751,34 @@ export class HistoryService {
         }
         yield* this.fileTurns(scope,source,cutoff,()=>{ assertActive?.(); this.active(scope.id,scope); });
     }
+    private async *workBuddyTurns(source: Source, check: ()=>void, cutoff?: string): AsyncGenerator<HistoricalTurn> {
+        const reader = new WorkBuddyTranscript(source.nativeSessionId);
+        let count = 0;
+        for await (const input of transcriptRows(transcriptLines(source.path),'workbuddy:'+source.nativeSessionId)) {
+            if (++count%64===0) { await new Promise<void>(resolve=>setImmediate(resolve)); check(); }
+            if (cutoff && (workbuddyTime(object(input.raw)) ?? '')>cutoff) continue;
+            reader.add(input);
+        }
+        for (const turn of reader.turns()) if (turn.completedAt) yield {...turn,completedAt:turn.completedAt};
+    }
     private async *fileTurns(scope: Pick<MemoryScope,'agentType'|'id'>, source: Source, cutoff: string, check: ()=>void): AsyncGenerator<HistoricalTurn> {
         if (scope.agentType.startsWith('opencode-')) {yield* this.openCodeTurns(scope,source,cutoff);return;}
-        const rows = ['claude-code','kimi-code','workbuddy'].includes(scope.agentType)
+        if (scope.agentType==='workbuddy') {yield* this.workBuddyTurns(source,check,cutoff);return;}
+        if (scope.agentType==='kimi-code') {
+            const reader = new KimiTranscript();
+            let count = 0;
+            for await (const input of transcriptRows(transcriptLines(source.path),'kimi-code:'+source.nativeSessionId)) {
+                if (++count%64===0) { await new Promise<void>(resolve=>setImmediate(resolve)); check(); }
+                if ((kimiTime(object(input.raw)) ?? '')<=cutoff) reader.add(input);
+            }
+            for (const turn of reader.turns()) if (turn.completedAt) yield {...turn,completedAt:turn.completedAt};
+            return;
+        }
+        const rows = scope.agentType==='claude-code'
             ? transcriptRows(transcriptLines(source.path),`${scope.agentType}:${source.nativeSessionId}`)
             : this.nativeRows(scope.agentType,source.path);
         let records: TraceInput[] = [], key = '', completedAt: string | undefined, missingCompletionTime = false, outcome: HistoricalTurn['outcome'];
-        let compactedAt: number | undefined, unkeyedPrompt: TraceInput | undefined;
         const finish = (): HistoricalTurn | undefined => {
-            if (unkeyedPrompt && completedAt) {
-                const ids = workBuddyRequestIds(records);
-                if (ids.size === 1) {
-                    key = ids.values().next().value!;
-                    records[0]!.sourceId = normalizeWorkBuddyRecord({...unkeyedPrompt,nativeTurnId:key}).sourceId;
-                } else if (ids.size > 1 && compactedAt !== undefined && compactedAt < records.length) {
-                    // A trailing marker cannot invalidate a turn which was already complete.
-                    key = '';
-                }
-            }
-            compactedAt = undefined;
-            unkeyedPrompt = undefined;
             const turn = key && records.length && completedAt ? {key,records,completedAt,outcome,...(missingCompletionTime?{missingCompletionTime}:{})} : undefined;
             outcome=undefined;missingCompletionTime=false;records=[];key='';completedAt=undefined;return turn;
         };
@@ -755,10 +790,7 @@ export class HistoryService {
             const time=historyTimes[scope.agentType]?.(raw);
             if (time && time > cutoff) continue;
             // Internal stop/status fields must not complete, fail or split a real turn.
-            if (claudeInternal ? claudeInternal(raw) : isInternalTranscriptRecord(scope.agentType,raw)) {
-                if (unkeyedPrompt) compactedAt ??= records.length;
-                continue;
-            }
+            if (claudeInternal ? claudeInternal(raw) : isInternalTranscriptRecord(scope.agentType,raw)) continue;
             const record=normalizeTaskTrace(scope.agentType,input);
             if(record?.message) {
                 const {chat_time:_inferred,...body}=record.message;
@@ -767,7 +799,6 @@ export class HistoryService {
             }
             if (record?.message?.role === 'user') {
                 const turn=finish();if(turn)yield turn;
-                if (scope.agentType === 'workbuddy' && !record.nativeTurnId) unkeyedPrompt = input;
                 key = record.nativeTurnId ?? textField(object(raw.data), 'id') ?? textField(raw, 'uuid', 'id') ?? record.sourceId;
             }
             if (record && key) { records.push(record); completedAt = undefined; }
@@ -776,7 +807,7 @@ export class HistoryService {
             if (stop==='error' || raw.status==='failed') outcome='failed';
             else if (stop==='aborted' || raw.status==='cancelled') outcome='cancelled';
             else if (raw.status==='interrupted') outcome='interrupted';
-            if (['turn/end', 'turn.end', 'turn.completed', 'turn.finished'].includes(String(raw.type)) || ['end_turn', 'stop', 'error', 'aborted'].includes(String(stop)) || scope.agentType === 'workbuddy' && record?.message?.role === 'assistant' && raw.status === 'completed') { completedAt = time ?? cutoff; missingCompletionTime = !time; }
+            if (['turn/end', 'turn.end', 'turn.completed', 'turn.finished'].includes(String(raw.type)) || ['end_turn', 'stop', 'error', 'aborted'].includes(String(stop))) { completedAt = time ?? cutoff; missingCompletionTime = !time; }
         }
         const turn=finish();if(turn)yield turn;
     }

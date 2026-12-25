@@ -1,4 +1,5 @@
 import { codexProjectKey, isCodexProjectKey } from '../adapters/codex-cli/projects.ts';
+import { KimiCalls } from './kimi-calls.ts';
 import { captureTurn } from '../storage/turn-capture.ts';
 import { recoverCaptures } from '../adapters/_shared/capture-inbox.ts';
 import { createHmac, timingSafeEqual } from 'node:crypto';
@@ -119,6 +120,7 @@ export class PluginService {
     readonly codex: CodexCapture;
     readonly keyedMcpCalls = new ShellCalls(input => this.bindMcpContext(input), mcpCallSignature);
     readonly grokMcpCalls = new ShellCalls(input => this.bindMcpContext(input), mcpCallSignature);
+    readonly kimiCalls: KimiCalls;
     readonly shellCalls = new ShellCalls(input => this.bindContext(input));
     readonly claude: ClaudeCapture;
     readonly cursor: CursorCapture;
@@ -138,6 +140,7 @@ export class PluginService {
     private creations = new Map<string, Promise<CreateResult>>();
     constructor(dataDir: string, options: CodexCaptureOptions & { home?: string } = {}) {
         this.home = options.home;
+        this.kimiCalls = new KimiCalls(this,options.home);
         this.dataDirectory = dataDir;
         this.recallDirectory = resolve(dataDir, 'recall-files');
         this.config = new Configuration(dataDir, { home: options.home }); this.store = new Store(join(dataDir, 'memory.sqlite'), this.config, options.home); this.cloud = new CloudClient(this.config, failure => this.store.cloudDiagnostics.record(failure));
@@ -182,6 +185,7 @@ export class PluginService {
         this.closed = true;
         const checking = this.spaceAccess.inFlight;
         this.spaceAccess.close();
+        this.kimiCalls.clear();
         this.shellCalls.clear();
         this.grokMcpCalls.clear();
         this.keyedMcpCalls.clear();
@@ -267,6 +271,7 @@ export class PluginService {
                 await capture.flush();
             }
             if (this.closed) return;
+            await this.history.flushWorkBuddy();
             if (this.background && Date.now()>=this.nextRecovery) {
                 await this.history.recoverNative(this.nextRecovery!==0);
                 this.nextRecovery=Date.now()+60000;
@@ -625,10 +630,14 @@ export class PluginService {
         if (this.closed) return empty;
         const context = this.store.creation.observe(input);
         // A late Stop must not revoke a newer turn. Follow the accepted lifecycle in storage.
-        if (['turn-start', 'turn-end', 'session-end'].includes(input.event))
-            for (const calls of [this.shellCalls, this.grokMcpCalls, this.keyedMcpCalls]) calls.reconcile(input.agentType, input.nativeSessionId, () => this.store.row(
+        if (['turn-start', 'turn-end', 'session-end'].includes(input.event)) {
+            const currentTurn = () => this.store.row(
                 'SELECT nativeTurnId FROM create_contexts WHERE agentType=? AND nativeSessionId=? AND current=1 AND endedAt IS NULL',
-                input.agentType, input.nativeSessionId)?.nativeTurnId);
+                input.agentType, input.nativeSessionId)?.nativeTurnId;
+            if (input.agentType === 'kimi-code') this.kimiCalls.reconcile(input.nativeSessionId, currentTurn());
+            else for (const calls of [this.shellCalls, this.grokMcpCalls, this.keyedMcpCalls])
+                calls.reconcile(input.agentType, input.nativeSessionId, currentTurn);
+        }
         await this.initializeNativeSpace(input, { deadlineAt, signal });
         throwIfExpired(deadlineAt);
         if (this.closed || !context.createContext || !(input.nativeTurnId ?? input.turnKey)
@@ -926,6 +935,12 @@ export class PluginService {
         const {userInput,deadlineAt,...event} = input;
         const empty = {sessionId:'',conversationId:null,context:'',overview:''};
         if (this.closed || event.agentType==='doubao-work' || !await this.activation(event)) return empty;
+        // Grok registers lifecycle identity via createContext. Only explicit tool calls read memory.
+        if (event.agentType === 'grok-build') {
+            if (event.event === 'session-start') return empty;
+            const capture = await this.persistCapture(event, true, deadlineAt);
+            return capture ? { ...empty, ...capture, captured: true } : empty;
+        }
         if (event.event==='session-start') return this.sessionStarted(event,deadlineAt);
         if (event.event==='session-end') {
             const known = this.store.row('SELECT id FROM sessions WHERE agentType=? AND nativeSessionId=?',event.agentType,event.nativeSessionId);
@@ -981,7 +996,12 @@ export class PluginService {
             event.records=qwenworkRecords(this.store,event,!live);
             if (!event.records.length && original?.length && event.event!=='turn-start') return;
         }
-        return captureTurn(this.store,event,live);
+        const context = captureTurn(this.store,event,live);
+        if (context && event.agentType==='workbuddy' && (event.event==='turn-end' || event.event==='session-end')) {
+            const raw = object(event.raw), path = raw.transcript_path ?? raw.transcriptPath;
+            if (typeof path==='string' && isAbsolute(path)) this.history.queueWorkBuddy(context.sessionId,path);
+        }
+        return context;
     }
     private retrievalScope(sessionId: string, conversationId: string): string | undefined {
         if (this.closed || !this.store.validContext(sessionId, conversationId)) return;

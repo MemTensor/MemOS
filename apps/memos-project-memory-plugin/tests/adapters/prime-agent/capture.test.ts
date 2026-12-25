@@ -49,7 +49,8 @@ test('Prime native terminal conversation uploads full tool trace once after idle
   assert.deepEqual(f.uploads[0]?.space_ids, ['space']);
   const messages = f.uploads[0]!.messages;
   assert.deepEqual(messages.map((m: { role: string }) => m.role), ['user', 'assistant', 'tool', 'assistant']);
-  assert.deepEqual(messages[1]!.content, [{ type: 'text', text: 'inspect it' }]);
+  assert.deepEqual(messages[1]!.content, []);
+  assert.doesNotMatch(JSON.stringify([messages,f.service.store.rows('SELECT raw,message FROM traces')]), /inspect it/);
   assert.deepEqual(messages[1]!.tool_calls, [{ id: 'call', type: 'function', function: { name: 'python_repl', arguments: '{"code":"print(1)"}' } }]);
   assert.equal(messages[2]!.tool_call_id, 'call');
   assert.equal(messages[2]!.content, '1');

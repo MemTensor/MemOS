@@ -1,6 +1,7 @@
 import { codexNativeIdentity } from '../adapters/codex-cli/identity.ts';
 import { primeMcpIdentity } from '../adapters/prime-agent/mcp.ts';
 import { qwenMcpIdentity } from '../adapters/qwen-code/identity.ts';
+import { zcodeMcpIdentity } from '../adapters/zcode/identity.ts';
 import { serviceRequest } from '../adapters/_shared/client.ts';
 import { object, textField } from '../adapters/_shared/transcript.ts';
 import { getProfile } from '../adapters/registry.ts';
@@ -18,6 +19,9 @@ export async function resolveMcpContext(metadata:unknown,agentType='codex-cli',e
         if(!native)return '';
     } else if (agentType==='qwen-code' && 'qwen-code/invocation' in meta) {
         native=qwenMcpIdentity(meta);
+        if(!native)return '';
+    } else if (agentType==='zcode' && ('session_id' in meta || 'turn_id' in meta || 'com.zcode/request-context' in meta)) {
+        native=zcodeMcpIdentity(meta);
         if(!native)return '';
     }
     for(const key of ['nativeSessionId','nativeTurnId']) {

@@ -14,7 +14,7 @@ def test_decision_views_keep_each_quote_and_its_submitters():
         "content": "choice",
         "sources": quotes,
         "history": [{"content": "previous", "sources": quotes[:1], "change_sources": quotes}],
-        "conflicts": [{"content": "other", "sources": quotes}],
+        "conflicts": [{"id": "decision_y", "content": "other", "sources": quotes}],
     }
     topic = topic_snapshot(
         {
@@ -35,4 +35,5 @@ def test_decision_views_keep_each_quote_and_its_submitters():
         assert "source" not in section
     assert [s["user_ids"] for s in out["sources"]] == [["alice", "bob"], ["c"]]
     assert [s["user_ids"] for s in out["history"][0]["change_sources"]] == [["alice", "bob"], ["c"]]
+    assert out["conflicts"][0]["id"] == "decision_y"
     assert len(out["conflicts"][0]["sources"]) == 2

@@ -46,7 +46,11 @@ class Writer:
         return [inputs for mine, inputs in self.calls if mine == scope]
 
     def prompts_for(self, scope):
-        return [prompt for mine, prompt in self.calls if mine == scope]
+        return [
+            prompt
+            for (mine, _), prompt in zip(self.calls, self.prompts, strict=True)
+            if mine == scope
+        ]
 
 
 def row(mid, role, content, task="task-current", **extra):
@@ -413,17 +417,16 @@ def _restated_decision(context):
     }
 
 
-def test_agent_restated_decision_is_anchored_to_the_member_instruction():
+def test_agent_reply_citing_the_member_cannot_become_their_decision():
     member = row("ask", "user", "dry-run 报告出来了，export 在月报里用不上。")
     reply = row(
         "reply", "assistant", "看了报告：月报用不上 export，那份拷贝不再恢复，也不往 ledger 搬。"
     )
     writer = Writer(_restated_decision([{"message_id": "ask", "quote": "export 在月报里用不上"}]))
-    (draft,) = extract_episode(writer, {"id": "episode"}, [member, reply])["drafts"]
-    assert draft["origin"] == "member"
-    assert draft["quote"] == "export 在月报里用不上"
-    assert draft["source_refs"][0]["message_id"] == "ask"
-    assert draft["authorizing_evidence_refs"] == draft["source_refs"]
+    result = extract_episode(writer, {"id": "episode"}, [member, reply], entry_types=["decision"])
+    assert result["drafts"] == []
+    assert result["draft_notes"][0]["reason"] == "decision_not_from_member"
+    assert len(writer.inputs("episode.extract.decision")) == 1
 
 
 def test_agent_decision_without_the_member_instruction_is_still_dropped():
@@ -433,6 +436,34 @@ def test_agent_decision_without_the_member_instruction_is_still_dropped():
     result = extract_episode(writer, {"id": "episode"}, [member, reply])
     assert result["drafts"] == []
     assert result["dropped_drafts"] == 1
+
+
+def test_fix_report_stays_on_timeline_alongside_a_real_member_rule():
+    rule = "报表每周五发布。"
+    issue = "导出为什么卡住了，修一下。"
+    fix = "已将导出改为异步执行。"
+    messages = [row("ask", "user", rule + issue), row("reply", "assistant", fix)]
+    report = {"message_id": "reply", "quote": fix, "content": fix}
+    writer = Writer(
+        {
+            "episode_summary": "报表发布与导出修复",
+            "drafts": [
+                {"kind": "decision", "message_id": "ask", "quote": rule, "content": rule},
+                {
+                    **report,
+                    "kind": "decision",
+                    "context": [{"message_id": "ask", "quote": issue}],
+                },
+                {**report, "kind": "timeline"},
+            ],
+        }
+    )
+    result = extract_episode(writer, {"id": "e"}, messages, entry_types=["decision", "timeline"])
+    assert [(d["kind"], d["content"]) for d in result["drafts"]] == [
+        ("decision", rule),
+        ("timeline", fix),
+    ]
+    assert len(writer.inputs("episode.extract.decision")) == 1
 
 
 def test_delegated_result_cannot_use_a_different_callers_member_witness():

@@ -10,6 +10,6 @@ export const profile: AdapterProfile = {
   ],
   "skillPath": ".grok/skills",
   "retention": "history",
-  "limitations": ["UserPromptSubmit retrieves memory through the shared search module and emits additionalContext. Grok 1.0.92 discards allowing submit-hook output, so pre-model delivery still requires host support; emitting context alone does not verify injection."],
+  "limitations": ["Grok Build captures conversations automatically. Memory reads require explicit MCP or CLI calls. Hooks do not fetch or inject memory."],
   "configPath": ".grok/hooks/memos-project-memory.json"
 };

@@ -28,7 +28,7 @@ async function setup(t: import('node:test').TestContext) {
   return { path, uploads, hook, get service() { return service; }, restart() { service.close(); service = new PluginService(dir, { home: dir, codexRoots: [] }); service.cloud.call = call; } };
 }
 
-test('Claude captures each native message once, waits for Stop flush and uploads MemOS Skill pairs together with reasoning and search', async t => {
+test('Claude captures each native message once, waits for Stop flush and uploads MemOS Skill pairs with search but without thinking', async t => {
   const s = await setup(t);
   await s.hook('UserPromptSubmit', { prompt: 'same question' });
   await writeFile(s.path, line(user('u1', 'p1')));
@@ -58,7 +58,8 @@ test('Claude captures each native message once, waits for Stop flush and uploads
   assert.equal(raw.length, 8); assert.equal(new Set(raw.map(r => r.sourceId)).size, 8);
   assert.equal(batch.messages.filter(m => m.role === 'user').length, 1);
   assert.deepEqual(batch.messages.map(m => m.role), ['user','assistant','tool','assistant','tool','assistant','tool','assistant']);
-  for (const expected of ['visible task reasoning','BUSINESS_RESULT','finished','MEMORY_RESULT','memos search']) assert.ok(JSON.stringify(batch.messages).includes(expected));
+  assert.doesNotMatch(JSON.stringify([raw,batch.messages,s.uploads]), /visible task reasoning/);
+  for (const expected of ['BUSINESS_RESULT','finished','MEMORY_RESULT','memos search']) assert.ok(JSON.stringify(batch.messages).includes(expected));
   assert.match(JSON.stringify(raw), /SKILL_BODY/);
   assert.equal(batch.messages.find(m => m.tool_call_id === 'skill')!.content, 'SKILL_BODY');
   assert.ok(batch.messages.some(m => m.tool_calls?.some(c => (c as { id?: string }).id === 'skill')));

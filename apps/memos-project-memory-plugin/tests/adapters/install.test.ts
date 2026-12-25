@@ -4,7 +4,7 @@ import fs, { mkdtemp, readFile, readdir, rm, lstat, stat, symlink, writeFile, mk
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
-import { installAdapter, uninstallAdapter, deployAdapters, adapterInstalled, listInstalledAgents, listAgents } from '../../src/adapters/installer.ts';
+import { hookNodeExecutable, installAdapter, uninstallAdapter, deployAdapters, adapterInstalled, listInstalledAgents, listAgents } from '../../src/adapters/installer.ts';
 import { profiles, getProfile, defaultAdapterIds } from '../../src/adapters/registry.ts';
 import { hookEvents } from '../../src/adapters/_shared/hooks.ts';
 import { createHash } from 'node:crypto';
@@ -43,6 +43,11 @@ import { isNativeInstalled, prepareNative } from '../../src/adapters/_shared/nat
   });
 
   test('Representative installer families install the four formal Skills, their references and unified commands', async t => {
+    const { home } = await fixture(t);
+    await writeFile(join(home,'kimi'), '#!/bin/sh\necho 2.8.1\n', { mode: 0o755 });
+    const previousPath = process.env.PATH;
+    process.env.PATH = home;
+    t.after(() => { process.env.PATH = previousPath; });
     for (const profile of profiles.filter(profile => ['qwen-code', 'kimi-code', 'opencode-v2', 'qwenwork-cn'].includes(profile.id))) {
       const options = await fixture(t);
       const installOptions = { ...options, ...(profile.id === 'qwenwork-cn' ? { skillDirectory: join(options.home, '.qwenworkcn/identities', 'a'.repeat(64), 'skills') } : {}) };
@@ -94,8 +99,11 @@ import { isNativeInstalled, prepareNative } from '../../src/adapters/_shared/nat
     const home = await mkdtemp(join(tmpdir(), 'pm-deploy-'));
     const bin = join(home, 'bin'), previousPath = process.env.PATH;
     await mkdir(bin);
-    for (const command of commands) await writeFile(join(bin, command), `#!/bin/sh\nprintf '%s\\n' '${command} ${command === 'dsh' ? '0.2.2-rc.4' : command === 'agent' ? '2026.12.03-a123456' : '0.149.0'}'\n`, { mode: 0o755 });
+    for (const command of commands) await writeFile(join(bin, command), `#!/bin/sh\nprintf '%s\\n' '${command} ${command === 'kimi' ? '2.8.1' : command === 'workbuddy' ? '5.13.1' : command === 'dsh' ? '0.2.2-rc.4' : command === 'agent' ? '2026.12.03-a123456' : '0.149.0'}'\n`, { mode: 0o755 });
     process.env.PATH = bin;
+    const previous = process.env.MEMOS_PM_DATA_DIR;
+    process.env.MEMOS_PM_DATA_DIR = home;
+    t.after(()=>{ if(previous===undefined) delete process.env.MEMOS_PM_DATA_DIR; else process.env.MEMOS_PM_DATA_DIR=previous; });
     t.after(async () => { process.env.PATH = previousPath; await rm(home, { recursive: true, force: true }); });
     return { home, cwd: home };
   }
@@ -145,9 +153,9 @@ import { isNativeInstalled, prepareNative } from '../../src/adapters/_shared/nat
   });
 
   test('default deployment detects only the configured targets and installs complete Skills and MCP on the first run', async t => {
-    assert.deepEqual(defaultAdapterIds, ['codex-cli', 'deepseek-harness', 'claude-code', 'cursor-cli', 'copilot-cli', 'grok-build', 'workbuddy', 'opencode-v1', 'opencode-v2', 'pi', 'prime-agent', 'doubao-work', 'qwenwork-cn']);
+    assert.deepEqual(defaultAdapterIds, ['codex-cli', 'deepseek-harness', 'claude-code', 'cursor-cli', 'copilot-cli', 'grok-build', 'workbuddy', 'opencode-v1', 'opencode-v2', 'pi', 'prime-agent', 'doubao-work', 'qwenwork-cn', 'kimi-code']);
     assert.equal(new Set(defaultAdapterIds).size, defaultAdapterIds.length);
-    for (const commands of [[], ['codex'], ['dsh'], ['codex', 'dsh']]) await t.test(commands.join('+') || 'neither host', async t => {
+    for (const commands of [[], ['codex'], ['dsh'], ['codex', 'dsh'], ['kimi']]) await t.test(commands.join('+') || 'neither host', async t => {
       const options = await fixture(t, commands);
       const results = await deployAdapters(options);
       assert.equal(results.length, defaultAdapterIds.length);
@@ -166,6 +174,65 @@ import { isNativeInstalled, prepareNative } from '../../src/adapters/_shared/nat
     });
   });
 
+  test('Kimi Code 2.8.1 is the inclusive minimum for detection, deployment and manual installation', async t => {
+    const options = await fixture(t,['kimi']);
+    const bin = join(options.home,'bin/kimi');
+    const version = (value: string) => writeFile(bin, '#!/bin/sh\necho "' + value + '"\n');
+    const agent = async () => (await listAgents({...options,defaultsOnly:true})).find(r=>r.id==='kimi-code')!;
+    const deploy = async () => (await deployAdapters(options)).find(r=>r.id==='kimi-code')!;
+    const current = await agent();
+    assert.equal(current.minimumVersion,'2.8.1');
+    assert.deepEqual(current.versions,['2.8.1']);
+    assert.equal(current.support,'range-matched');
+    for (const value of ['2.6.2','2.8.0','2.8.1-rc.1','unknown']) {
+      await version(value);
+      assert.equal((await agent()).support,'incompatible',value);
+      const result = await deploy();
+      assert.equal(result.status,'skipped',value);
+      assert.match(result.instructions!.join(' '),/2\.8\.1 or newer/);
+      await assert.rejects(installAdapter('kimi-code',options),/Kimi Code 2\.8\.1 or newer/);
+      await assert.rejects(stat(join(options.home,'.kimi-code')),{code:'ENOENT'});
+    }
+    await version('Kimi Code v2.8.1');
+    assert.ok((await installAdapter('kimi-code',options)).installed);
+    for (const value of ['2.8.2','2.10.0','3.0.0']) {
+      await version(value);
+      assert.equal((await agent()).support,'range-matched',value);
+      assert.equal((await deploy()).status,'unchanged',value);
+    }
+    const config = join(options.home,'.kimi-code/config.toml');
+    const before = await readFile(config,'utf8');
+    await version('2.6.2');
+    assert.equal((await deploy()).status,'skipped');
+    await assert.rejects(installAdapter('kimi-code',options),/2\.8\.1.*2\.6\.2/);
+    assert.equal(await readFile(config,'utf8'),before);
+    assert.ok((await agent()).installed);
+    await uninstallAdapter('kimi-code',options);
+    assert.equal((await agent()).installed,false);
+    await rm(bin);
+    assert.equal((await agent()).support,'not-detected');
+    await assert.rejects(installAdapter('kimi-code',options),/2\.8\.1/);
+  });
+
+  test('Kimi Code deployment preserves user config and skips legacy kimi-cli', async t => {
+    const options=await fixture(t,['kimi']);
+    const dir=join(options.home,'.kimi-code'), config=join(dir,'config.toml');
+    await mkdir(dir);
+    const original='default_model = "custom"\n[[hooks]]\nevent = "Stop"\ncommand = "custom-hook"\n';
+    await writeFile(config,original);
+    await deployAdapters(options);
+    const first=await readFile(config,'utf8');
+    assert.ok(first.startsWith(original));
+    assert.match(first,/event = "PreToolUse"/);
+    assert.equal((await deployAdapters(options)).find(x=>x.id==='kimi-code')?.status,'unchanged');
+    assert.equal(await readFile(config,'utf8'),first);
+    await uninstallAdapter('kimi-code',options);
+    assert.equal(await readFile(config,'utf8'),original);
+    await writeFile(join(options.home,'bin/kimi'),'#!/bin/sh\necho "kimi, version 1.20.0"\n');
+    assert.equal((await deployAdapters(options)).find(x=>x.id==='kimi-code')?.status,'skipped');
+    assert.equal(await readFile(config,'utf8'),original);
+  });
+
   test('Cursor migrates once at 3564be9, preserving user hooks and rejecting malformed JSON', async t => {
     const options = await fixture(t, ['agent']), {home} = options;
     const path = join(home,'.cursor/hooks.json');
@@ -181,7 +248,11 @@ import { isNativeInstalled, prepareNative } from '../../src/adapters/_shared/nat
     config.hooks.stop.push({command:'custom'});
     await writeFile(path,JSON.stringify(config));
     for(const version of ['2026.12.04-3564be9','2026.12.05-0123456','grok 2.0.21 [unified]']) {
-      await writeFile(join(home,'bin/agent'), '#!/bin/sh\necho "'+version+'"\n');
+      const route = [{name:'memos', enabled:true, command:await hookNodeExecutable(),
+        args:[fileURLToPath(new URL('../../src/mcp/server.ts',import.meta.url)),'--agent','grok-build']}];
+      await writeFile(join(home,'bin/agent'), `#!/bin/sh
+if [ "$*" = "mcp list --json" ]; then echo '${JSON.stringify(route)}'; else echo "${version}"; fi
+`);
       const results=await deployAdapters(options);
       assert.ok(['updated','unchanged'].includes(results.find(x=>x.id==='grok-build')!.status), JSON.stringify(results));
       await assert.rejects(readManifest(home,'cursor-cli'),{code:'ENOENT'});
@@ -257,6 +328,33 @@ exit 1
     const results=await deployAdapters(options);
     assert.equal(results.find(r=>r.id==='grok-build')?.status,'failed');
     assert.ok(await readManifest(options.home,'cursor-cli'));
+  });
+
+  test('WorkBuddy requires a verified 5.13.1 or newer desktop for manual install and deployment',async t=>{
+    const options=await fixture(t,['workbuddy']);
+    const version=(v:string)=>writeFile(join(options.home,'bin/workbuddy'),`#!/bin/sh\necho "WorkBuddy v${v}"\n`);
+    const log=join(options.home,'service.log');
+    await version('5.13.0');
+    const agent=(await listAgents(options)).find(r=>r.id==='workbuddy');
+    assert.equal(agent?.minimumVersion,'5.13.1');
+    assert.equal(agent?.support,'incompatible');
+    await assert.rejects(readFile(log),{code:'ENOENT'});
+    await assert.rejects(installAdapter('workbuddy',options),/5\.13\.1.*5\.13\.0/);
+    assert.equal((await deployAdapters(options)).find(r=>r.id==='workbuddy')?.status,'skipped');
+    const warnings=await readFile(log,'utf8');
+    assert.equal(warnings.match(/\[warning\] workbuddy: .*5\.13\.1.*5\.13\.0/g)?.length,2);
+    await version('unknown');
+    await assert.rejects(installAdapter('workbuddy',options),/Detected version: unknown/);
+    const afterUnknown=await readFile(log,'utf8');
+    assert.match(afterUnknown,/\[warning\] workbuddy: .*5\.13\.1.*unknown/);
+    await version('5.13.1');
+    assert.equal((await installAdapter('workbuddy',options)).installed,true);
+    const plugin=join(options.home,'.workbuddy/plugins/memos-project-memory/.codebuddy-plugin/plugin.json');
+    assert.match(JSON.parse(await readFile(plugin,'utf8')).description,/5\.13\.1 or newer/);
+    await version('5.14.0');
+    assert.equal((await listAgents(options)).find(r=>r.id==='workbuddy')?.support,'range-matched');
+    assert.equal((await installAdapter('workbuddy',options)).installed,true);
+    assert.equal(await readFile(log,'utf8'),afterUnknown);
   });
 
   test('new defaults install their host integration, complete Skills and MCP without changing the list', async t => {

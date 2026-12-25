@@ -1,8 +1,8 @@
 import { stageCapture } from './capture-inbox.ts';
 import { randomUUID, createHash } from 'node:crypto';
 import { homedir } from 'node:os';
-import { join, resolve, sep, basename } from 'node:path';
-import { readFile, readdir } from 'node:fs/promises';
+import { isAbsolute, join, resolve, sep } from 'node:path';
+import { kimiHook } from '../kimi-code/capture.ts';
 import { statSync, type Stats } from 'node:fs';
 import type { AgentEvent, EventResult, Message, TraceInput } from '../types.ts';
 import { object, textField, readTranscript, captureEvent, isoTime } from './transcript.ts';
@@ -12,8 +12,8 @@ import { withHookAgent } from './client.ts';
 import { contextWorkMs, withDeadline, throwIfExpired } from './deadline.ts';
 import { claudeNotification, claudeToolEvents, exportClaudeSession } from '../claude-code/hooks.ts';
 import { engineTurn } from '../qwenwork-cn/engine.ts';
-import { normalizeWorkBuddyRecord, workBuddyRequestIds } from '../workbuddy/normalize.ts';
-import { compactUploadMessage } from './message-content.ts';
+import { normalizeWorkBuddyRecord } from '../workbuddy/normalize.ts';
+import { WorkBuddyTranscript } from '../workbuddy/turn.ts';
 import { cursorSource, cursorTranscript } from '../cursor-cli/source.ts';
 import { copilotEvent, copilotNotification } from '../copilot-cli/capture.ts';
 import { retrievalNotice, withMemoryGuidance } from './memory-guidance.ts';
@@ -26,7 +26,7 @@ export const hookEvents: Record<string,string[]> = {
  'cursor-cli':['sessionStart','sessionEnd','beforeSubmitPrompt','preToolUse','beforeMCPExecution','postToolUse','postToolUseFailure','afterAgentResponse','stop','preCompact','subagentStart','subagentStop'],
  'copilot-cli':['sessionStart','userPromptTransformed','postToolUse','postToolUseFailure','agentStop','sessionEnd'],
  'grok-build':[...standardEvents,'PreToolUse','PostToolUseFailure','SubagentStop'], 'qwen-code':[...standardEvents,'PostToolUseFailure','MessageDisplay'],
- 'kimi-code':[...standardEvents,'Interrupt'], 'factory-droid':[...standardEvents,'SubagentStop','Notification'],
+ 'kimi-code':[...standardEvents,'PreToolUse','PostToolUseFailure','Interrupt','StopFailure'], 'factory-droid':[...standardEvents,'SubagentStop','Notification'],
  'zcode':['SessionStart','UserPromptSubmit','PostToolUse','PostToolUseFailure','Stop'],
  'trae':['SessionStart','UserPromptSubmit','PostToolUse','Stop','Notification'],
  'antigravity-cli':['SessionStart','PreInvocation','PostInvocation','PreToolUse','PostToolUse','Stop'],
@@ -39,26 +39,6 @@ const normalizedName = (name:string):string => name.replace(/_/g,'').toLowerCase
 const isEnd = (name:string):boolean => ['stop','agentstop'].includes(normalizedName(name));
 const isStart = (name:string):boolean => normalizedName(name)==='sessionstart';
 const isPrompt = (name:string):boolean => ['userpromptsubmit','userpromptsubmitted','userprompttransformed','beforesubmitprompt'].includes(normalizedName(name));
-
-async function kimiTranscript(sessionId: string, env: NodeJS.ProcessEnv): Promise<string | undefined> {
- const base=env.KIMI_CODE_HOME ?? join(env.HOME ?? homedir(),'.kimi-code');
- // Official session index maps sessionId directly to sessionDir, without recency guesses.
- try {
-  const index=await readFile(join(base,'session_index.jsonl'),'utf8');
-  for(const line of index.trim().split('\n').reverse()){
-   if(!line)continue;const record=object(JSON.parse(line));
-   if(record.sessionId!==sessionId||typeof record.sessionDir!=='string')continue;
-   const directory=resolve(record.sessionDir);const sessions=resolve(base,'sessions');
-   if(directory.startsWith(sessions+sep)&&basename(directory)===sessionId)return join(directory,'agents','main','wire.jsonl');
-  }
- } catch(error) { if(object(error).code!=='ENOENT')throw error; }
- // Older local index may not yet be flushed; exact ID directory lookup stays unambiguous.
- try { for (const key of await readdir(join(base,'sessions'))) {
-   const path=join(base,'sessions',key,sessionId,'agents','main','wire.jsonl');
-   try { await readFile(path); return path; } catch(error) { if (object(error).code!=='ENOENT') throw error; }
- } } catch(error) { if (object(error).code!=='ENOENT') throw error; }
- return undefined;
-}
 
 // Grok also executes compatible Claude hooks, including before a transcript exists.
 function foreignHook(agent:string,input:unknown,env:NodeJS.ProcessEnv) {
@@ -79,13 +59,18 @@ function foreignHook(agent:string,input:unknown,env:NodeJS.ProcessEnv) {
  return false;
 }
 
-function hookIdentity(agentType:string,input:unknown,env:NodeJS.ProcessEnv) {
+function hookIdentity(agentType:string,input:unknown,env:NodeJS.ProcessEnv,name:string) {
  const raw=object(input);
  const camel=['copilot-cli','grok-build','antigravity-cli'].includes(agentType);
  const nativeSessionId=agentType==='cursor-cli' ? textField(raw,'conversation_id','session_id') : camel ? textField(raw,'sessionId','conversationId','session_id') : textField(raw,'session_id','sessionId');
  if (!nativeSessionId) throw new Error(`${agentType}: hook has no native session ID`);
  const roots=raw.workspace_roots ?? raw.workspacePaths;
- const cwd=textField(raw,'cwd','workspaceRoot') ?? env.DEVIN_PROJECT_DIR ?? (Array.isArray(roots)&&roots.length===1&&typeof roots[0]==='string'?roots[0]:undefined);
+ // WorkBuddy and CodeBuddy CLI can omit cwd from SessionStart and pass it via the environment.
+ const startupDir=(agentType==='workbuddy'||agentType==='codebuddy-cli') && isStart(name) && roots==null
+   ? env.CODEBUDDY_PROJECT_DIR : undefined;
+ const cwd=textField(raw,'cwd','workspaceRoot') ?? env.DEVIN_PROJECT_DIR
+   ?? (Array.isArray(roots)&&roots.length===1&&typeof roots[0]==='string'?roots[0]:undefined)
+   ?? (startupDir && isAbsolute(startupDir) ? startupDir : undefined);
  if (!cwd) throw new Error(`${agentType}: unambiguous workspace path required`);
  return {nativeSessionId,cwd};
 }
@@ -94,14 +79,20 @@ export async function normalizeHook(agentType:string,input:unknown,options:{even
  return normalizeCapturedHook(agentType,captureEvent(object(input)),options);
 }
 
+function hookRequestId(agentType:string,raw:Record<string,unknown>,name:string) {
+ if (agentType==='kimi-code' && Number.isSafeInteger(raw.turn_id) && Number(raw.turn_id)>=0) return String(raw.turn_id);
+ if (agentType==='workbuddy') return normalizedName(name)==='sessionend' ? undefined : textField(raw,'generation_id');
+ return textField(raw,'prompt_id','promptId','generation_id','turn_id','turnId');
+}
+
 async function normalizeCapturedHook(agentType:string,raw:Record<string,any>,options:{event?:string;env?:NodeJS.ProcessEnv}):Promise<AgentEvent> {
  const env=options.env ?? process.env; const name=eventName(raw,options.event);
- const {nativeSessionId,cwd}=hookIdentity(agentType,raw,env);
+ const {nativeSessionId,cwd}=hookIdentity(agentType,raw,env,name);
  const compact=['precompact','postcompact','postcompaction'].includes(normalizedName(name)) || isStart(name) && raw.source==='compact';
  // A compaction callback can wake the reader, but neither its text nor its ID owns a task.
  if(compact)raw={hook_event_name:name,createdAt:raw.createdAt,timestamp:raw.timestamp,source:raw.source,
    transcript_path:raw.transcript_path??raw.transcriptPath,agent_transcript_path:raw.agent_transcript_path};
- const nativeTurnId=textField(raw,'prompt_id','promptId','generation_id','turn_id','turnId');
+ const nativeTurnId=hookRequestId(agentType,raw,name);
  const event:AgentEvent={agentType,nativeSessionId,cwd,event:isStart(name)?'session-start':isPrompt(name)?'turn-start':normalizedName(name)==='sessionend'?'session-end':isEnd(name)?'turn-end':'trace-available',raw};
  if (nativeTurnId) event.nativeTurnId=nativeTurnId;
  if (agentType==='copilot-cli') return ['agentStop','sessionEnd'].includes(name) ? copilotNotification(event,name,env) : copilotEvent(event,name,env);
@@ -116,12 +107,14 @@ async function normalizeCapturedHook(agentType:string,raw:Record<string,any>,opt
    event.records = [];
    return event;
  }
+ if (agentType==='workbuddy' && event.event==='turn-start' && !nativeTurnId) event.event='trace-available';
  if (event.event==='turn-start'&&!nativeTurnId) {
    const identity=textField(raw,'message_id','messageId','event_id') ?? (raw.timestamp!==undefined?String(raw.timestamp):undefined);
    event.turnKey=identity ? `${name}:${identity}` : `${name}:${randomUUID()}`;
  }
+ if (agentType==='kimi-code') return kimiHook(event,name,env);
  if (agentType==='claude-code') return claudeNotification(event,name,env);
- const transcriptPath=textField(raw,'transcript_path','transcriptPath') ?? (agentType==='cursor-cli'?env.CURSOR_TRANSCRIPT_PATH:undefined) ?? (agentType==='kimi-code'?await kimiTranscript(nativeSessionId,env):undefined);
+ const transcriptPath=textField(raw,'transcript_path','transcriptPath') ?? (agentType==='cursor-cli'?env.CURSOR_TRANSCRIPT_PATH:undefined);
  const records:TraceInput[]=[];
  const needsTranscript = event.event!=='session-start' && agentType!=='cursor-cli'
    && !(agentType==='qwenwork-cn' && engineTurn(raw) && isPrompt(name));
@@ -149,6 +142,14 @@ async function normalizeCapturedHook(agentType:string,raw:Record<string,any>,opt
    // The host writes each task record before invoking the command. Never synthesize a second copy.
    event.records=records;return event;
  }
+ if(agentType==='workbuddy'){
+   delete raw.last_assistant_message;
+   const reader=new WorkBuddyTranscript(nativeSessionId);
+   for(const record of records)reader.add(record);
+   const turns=[...reader.turns()].filter(turn=>event.event!=='turn-end'||!nativeTurnId||turn.key===nativeTurnId);
+   if(turns.some(turn=>turn.invalid))raw.workBuddyConflict=true;
+   return {...event,records:turns.flatMap(turn=>turn.records)};
+ }
  attributeTranscriptTurns(records, event, agentType==='antigravity-cli'&&name==='PreInvocation');
  if(compact)return {...event,records};
  const prompt=textField(raw,'submitted_prompt','prompt');
@@ -175,29 +176,18 @@ async function normalizeCapturedHook(agentType:string,raw:Record<string,any>,opt
  let sourceKey=textField(raw,'event_id','message_id','messageId') ?? callId ?? (raw.timestamp!==undefined?String(raw.timestamp):undefined) ?? event.turnKey ?? randomUUID();
  if(name==='MessageDisplay')sourceKey+=`:${createHash('sha256').update(JSON.stringify({...raw,createdAt:undefined})).digest('hex')}`;
  // The storage boundary keeps task messages only; lifecycle hooks still establish identity.
- let hookRecord:TraceInput={sourceId:agentType==='cursor-cli'&&toolEvent.startsWith('posttooluse')&&callId?`hook:${nativeSessionId}:tool-result:${callId}`:`hook:${nativeSessionId}:${name}:${sourceKey}`,raw,message,nativeTurnId};
- if(agentType==='workbuddy'){
-   hookRecord=normalizeWorkBuddyRecord(hookRecord);
-   const duplicate=records.some(record=>record.message&&record.nativeTurnId===hookRecord.nativeTurnId&&(record.sourceId===hookRecord.sourceId
-     || ['stop','sessionend'].includes(toolEvent)&&record.message.role==='assistant'&&object(record.raw).status==='completed'
-       &&JSON.stringify(compactUploadMessage(record.message))===JSON.stringify(compactUploadMessage(hookRecord.message??{role:'',content:''}))));
-   if(!duplicate)records.push(hookRecord);
- }else records.push(hookRecord);
+ const hookRecord:TraceInput={sourceId:agentType==='cursor-cli'&&toolEvent.startsWith('posttooluse')&&callId?`hook:${nativeSessionId}:tool-result:${callId}`:`hook:${nativeSessionId}:${name}:${sourceKey}`,raw,message,nativeTurnId};
+ records.push(hookRecord);
  event.records=records;
  return event;
 }
 
 /** Preserve prior transcript rounds; latest records use the hook's active user round. */
 function attributeTranscriptTurns(records:TraceInput[],event:AgentEvent,latestIsPrompt=false):void {
- const starts:number[]=[], compacted=new Set<number>();
+ const starts:number[]=[];
  let kept=0;
- for(const input of records){
-  // Even a row with no task message can otherwise change the active native ID.
-  if(isInternalTranscriptRecord(event.agentType,object(input.raw))){
-   if(event.agentType==='workbuddy'&&starts.length)compacted.add(starts.at(-1)!);
-   continue;
-  }
-  const record=event.agentType==='workbuddy'?normalizeWorkBuddyRecord(input):input;
+ for(const record of records){
+  if(isInternalTranscriptRecord(event.agentType,object(record.raw)))continue;
   if(normalizeTaskTrace(event.agentType,record)?.message?.role==='user')starts.push(kept);
   records[kept++]=record;
  }
@@ -210,17 +200,6 @@ function attributeTranscriptTurns(records:TraceInput[],event:AgentEvent,latestIs
   if(index===starts[next]){
    const historical=++next<starts.length || (event.event==='turn-start'&&!latestIsPrompt);
    key=record.nativeTurnId;
-   if(event.agentType==='workbuddy'&&!key){
-    const end=starts[next]??records.length;
-    const ids=workBuddyRequestIds(records.slice(index,end));
-    // A later compact notification must not change an already attributed request.
-    if(ids.size===1)key=ids.values().next().value;
-    if(compacted.has(index)&&(ids.size>1||(!historical&&(!key||event.nativeTurnId&&key!==event.nativeTurnId)))){
-     // Defer every row up to the next real prompt. Otherwise Stop can adopt orphan replies.
-     index=end-1;
-     continue;
-    }
-   }
    key??=historical?`transcript:${record.sourceId}`:event.nativeTurnId ?? (latestIsPrompt?event.turnKey:undefined);
   } else if(record.nativeTurnId) key=record.nativeTurnId;
   if(!record.nativeTurnId&&key)record.nativeTurnId=key;
@@ -236,9 +215,8 @@ function cursorContext(context: string): string {
 }
 
 export function hookOutput(agentType:string,name:string,result:EventResult,input:unknown={}):unknown {
- if((agentType==='cursor-cli'||agentType==='grok-build')&&normalizedName(name)==='pretooluse'){
-  return agentType==='cursor-cli'?{permission:'allow'}:'';
- }
+ if(agentType==='grok-build')return '';
+ if(agentType==='cursor-cli'&&normalizedName(name)==='pretooluse')return {permission:'allow'};
  if (agentType==='cursor-cli'&&name==='beforeSubmitPrompt') {
   const context=cursorContext(result.context);
   return context?{continue:true,additional_context:context}:{continue:true};
@@ -250,13 +228,13 @@ export function hookOutput(agentType:string,name:string,result:EventResult,input
    if(name==='userPromptTransformed')return {modifiedTransformedPrompt:`${textField(object(input),'transformedPrompt','prompt') ?? ''}\n\n${result.context}`};
    return '';
  }
- if (agentType==='grok-build') return isPrompt(name)||normalizedName(name).startsWith('posttooluse')?{hookSpecificOutput:{hookEventName:name,additionalContext:result.context}}:'';
  if (agentType==='antigravity-cli') {
    if(name==='SessionStart')return {injectSteps:[{systemMessage:{systemMessage:result.context}}]};
    if(name==='PreInvocation')return {injectSteps:[{ephemeralMessage:result.context}]};
    return '';
  }
- if(agentType==='kimi-code')return isPrompt(name)?result.context:'';
+ // Kimi accepts structured startup context but expects plain text on prompt submission.
+ if(agentType==='kimi-code'&&!isStart(name))return isPrompt(name)?result.context:'';
  if(isStart(name)||isPrompt(name)||['PostCompact','PostCompaction'].includes(name))return {hookSpecificOutput:{hookEventName:name,additionalContext:result.context}};
  return '';
 }
@@ -280,6 +258,7 @@ function hookUserInput(event: AgentEvent, name: string): string {
  if (!isPrompt(name)) return '';
  const value = ['copilot-cli','cursor-cli'].includes(event.agentType) ? raw.prompt
   : typeof raw.submitted_prompt === 'string' ? raw.submitted_prompt : raw.prompt;
+ if (event.agentType==='kimi-code' && Array.isArray(value)) return userInputText(value);
  if (typeof value !== 'string') return '';
  if (event.agentType === 'workbuddy') {
   const message = normalizeWorkBuddyRecord({ sourceId: 'retrieval-input', raw: { type: 'message', role: 'user', content: value } }).message;
@@ -299,7 +278,7 @@ export async function processHook(agentType:string,input:unknown,options:HookOpt
 async function processHookWork(agentType:string,input:unknown,options:HookOptions):Promise<unknown> {
  const name=eventName(object(input),options.event), env=options.env??process.env;
  if(isPrompt(name)&&isInternalTranscriptRecord(agentType,object(input)))return '';
- const identity=hookIdentity(agentType,input,env);
+ const identity=hookIdentity(agentType,input,env,name);
  const createRequest=options.request?options.request.createContext:requestCreateContext;
  if(agentType==='qwenwork-cn'&&engineTurn(input)){
    if(isPrompt(name)&&!textField(object(input),'submitted_prompt'))return '';
@@ -317,8 +296,8 @@ async function processHookWork(agentType:string,input:unknown,options:HookOption
  const receipt=captureEvent(object(input));
  const preparedCopilot=agentType==='copilot-cli'?await normalizeCapturedHook(agentType,receipt,options):undefined;
  if(agentType==='claude-code'&&isStart(name))await exportClaudeSession(identity.nativeSessionId,env).catch(()=>{});
- const rawInput=object(input),nativeTurnId=textField(rawInput,'prompt_id','promptId','generation_id','turn_id','turnId');
- const submissionKey=isPrompt(name)&&!nativeTurnId?`${name}:${textField(rawInput,'message_id','messageId','event_id')??String(receipt.timestamp??receipt.createdAt)}`:undefined;
+ const rawInput=object(input),nativeTurnId=hookRequestId(agentType,rawInput,name);
+ const submissionKey=agentType!=='workbuddy'&&isPrompt(name)&&!nativeTurnId?`${name}:${textField(rawInput,'message_id','messageId','event_id')??String(receipt.timestamp??receipt.createdAt)}`:undefined;
  let metadata=createIdentity({agentType,...identity,event:isStart(name)?'session-start':isPrompt(name)?'turn-start':normalizedName(name)==='sessionend'?'session-end':isEnd(name)?'turn-end':'trace-available',
   nativeTurnId:preparedCopilot?.nativeTurnId??nativeTurnId,turnKey:preparedCopilot?.turnKey??submissionKey,createdAt:isoTime(rawInput.chat_time ?? rawInput.timestamp ?? object(rawInput.message).chat_time) ?? receipt.createdAt});
 
@@ -339,7 +318,8 @@ async function processHookWork(agentType:string,input:unknown,options:HookOption
  throwIfExpired(options.deadlineAt);
  event.deadlineAt=options.deadlineAt;
  if(submissionKey&&!event.nativeTurnId&&!preparedCopilot)event.turnKey=submissionKey;
- const userInput=hookUserInput(event,name);
+ if(agentType==='kimi-code')metadata=createIdentity({...event,createdAt:metadata.createdAt});
+ const userInput=agentType==='grok-build'?'':hookUserInput(event,name);
  if(userInput)event.userInput=userInput;
  if(agentType==='cursor-cli') {
    event.raw={...object(event.raw),hook_event_name:name,transcript_path:cursorPath};
@@ -412,7 +392,9 @@ async function processHookWork(agentType:string,input:unknown,options:HookOption
  throwIfExpired(options.deadlineAt);
  const enabled=!!(result.sessionId||result.conversationId||result.overview);
  const notice=enabled&&event.event==='turn-start'&&userInput.trim()?retrievalNotice(result.retrieval?.status):'';
- const context=isStart(name)?[result.overview,result.retrieval?.content].filter(Boolean).join('\n\n'):notice||result.context;
+ // CodeBuddy can submit the first prompt concurrently with startup. Only submit owns that turn's recall.
+ const overviewOnly=agentType==='codebuddy-cli'&&isStart(name)&&rawInput.source==='startup';
+ const context=isStart(name)?[result.overview,overviewOnly?'':result.retrieval?.content].filter(Boolean).join('\n\n'):notice||result.context;
  const output=hookOutput(agentType,name,{...result,context:enabled?withMemoryGuidance(context):context},input);
  if(output!==''&&options.emit){
   options.emit(output);
@@ -449,6 +431,7 @@ async function dispatchHook(agentType: string, toolHook?: ToolHook): Promise<voi
    }
    if(toolHook && (normalizedName(name)==='pretooluse'||normalizedName(name).startsWith('posttooluse'))){
      const decision=await toolHook(name,input);
+     if(agentType==='kimi-code')return;
      if(normalizedName(name)==='pretooluse'&&(decision||agentType==='codex-cli'||agentType==='workbuddy')) {
        if(decision) process.stdout.write(JSON.stringify(decision));
        return;

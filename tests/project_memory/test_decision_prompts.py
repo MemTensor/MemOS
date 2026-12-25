@@ -53,11 +53,15 @@ def test_decision_templates_preserve_source_and_time(monkeypatch, partial):
     assert "each rule" in text
     assert "another member or agent taking over the work" in text
     assert "committed" in text and "single milestone" in text
+    assert "assignment of responsibility for a milestone" not in text
     assert "even if the question has no question mark" in text
     assert "the theme change" in text
     assert "If no target or several fit" in text
     assert "essential condition or required unit is missing" in text
     assert "Keep clear decisions from the same or earlier messages" in text
+    assert 'Only roles "user" and "member"' in text
+    assert "cited member quotes alone" in text
+    assert "explicitly accepted proposal" in text
     assert "surrounding messages" not in text
     for term in (
         "137",
@@ -159,6 +163,9 @@ def test_status_contract_and_scope_label():
         assert field in system
     assert "unchanged" in system.lower()
     assert "turns an open question into a commitment" in system
+    assert "adopted_proposals" in system and "explicit acceptance" in system
+    assert "for a particular milestone counts" not in system
+    assert "one-off tasks" in system and "pause a task" in system
     assert '"actions"' in system and '"action":"join"' in system
     assert '"updates"' not in system and '"joins"' not in system
     assert "language of the corresponding decision" in system
@@ -217,7 +224,7 @@ def test_status_example_is_valid_and_carries_only_the_missing_condition():
 def test_action_examples_share_one_contract(partial, screened):
     prompt = decision_prompts.status_prompt(partial=partial, screened=screened)
     examples = _status_examples(prompt)
-    assert len(examples) == (5 if partial else 4)
+    assert len(examples) == (6 if partial else 5)
     mixed = next(item for item in examples if item["actions"][0]["action"] == "reject")
     assert [row["action"] for row in mixed["actions"]] == ["reject", "reject", "active"]
     assert all(row["target_id"] is None and row["reason"] for row in mixed["actions"])

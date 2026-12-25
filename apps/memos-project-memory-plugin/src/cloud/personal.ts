@@ -247,7 +247,6 @@ function failure(message: string, status = 'UNAVAILABLE'): PersonalResult {
     return { ok: false, status, data: null, error: { message } };
 }
 
-/** Engineering cloud operations issued by the local server. */
 export class PersonalCloud {
     config: Configuration;
     private lifetime = new AbortController();

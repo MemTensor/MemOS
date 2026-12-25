@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { PluginService } from '../helpers/configured-service.ts';
+import { codexProject, PluginService } from '../helpers/configured-service.ts';
 import { memoryPage } from '../../src/server/memory-browser.ts';
 import { readSourceMessages } from '../../src/server/personal.ts';
 import { addMemory } from '../../src/server/add.ts';
@@ -64,7 +64,8 @@ test('revocation unbinds every project and Agent on this connection, preserves A
     const first = f.bind('A');
     await f.service.bind(first, 'B');
     const second = f.bind('B', '/two', 'deepseek-harness');
-    const third = f.bind('B', '/access', 'codex-cli');
+    const native = codexProject(f.store, '/access', []);
+    const third = f.store.bindProject(native.name, native.root, 'B', f.service.config.value.baseUrl, 'codex-cli', '', false, native).scopeId;
     const time = f.store.row("SELECT boundAt FROM bindings WHERE objectId=? AND spaceId='A'", first)!.boundAt;
     assert.ok(f.store.row("SELECT 1 FROM auto_history_jobs WHERE spaceId='B'"));
     f.set('A');
@@ -277,7 +278,10 @@ test('a local rollback pauses denied destinations only and successful resync rel
     f.set('A');
     assert.equal((await f.access.refresh()).ok, false);
     const calls:string[]=[];
-    f.service.cloud.call = async <T>(path:string) => {calls.push(path);return {total:0,task_id:'wrong'} as T;};
+    f.service.cloud.call = async <T>(path: string) => {
+        calls.push(path);
+        return (path === 'get/memory' ? { total: 0, topic_detail_list: [] } : { task_id: 'wrong' }) as T;
+    };
     assert.equal((await f.service.add({context,text:'private'})).ok,false);
     assert.deepEqual(calls,[]);
     await memoryPage(f.service,new URLSearchParams({space_id:'A'}),'topics');

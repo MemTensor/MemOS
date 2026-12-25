@@ -22,15 +22,17 @@ function currentBindings(service: PluginService) {
 export function memoryFilters(service: PluginService) {
     const agents = new Set<string>();
     const projects = new Map<string, { id: string; name: string; root: string; agent_types: string[] }>();
+    const spaceBindings = [];
     for (const row of currentBindings(service)) {
         const id = String(row.projectId), agent = String(row.agentType);
         agents.add(agent);
         const project = projects.get(id) ?? { id, name: String(row.name), root: String(row.root), agent_types: [] };
         if (!project.agent_types.includes(agent)) project.agent_types.push(agent);
         projects.set(id, project);
+        spaceBindings.push({ space_id: String(row.spaceId), project_id: id, agent_type: agent });
     }
     const agentNames = Object.fromEntries(profiles.filter(profile => agents.has(profile.id)).map(profile => [profile.id, profile.name]));
-    return { agents: [...agents].sort(), agent_names: agentNames, projects: [...projects.values()] };
+    return { agents: [...agents].sort(), agent_names: agentNames, projects: [...projects.values()], space_bindings: spaceBindings };
 }
 
 function dateSelector(params: URLSearchParams) {
@@ -78,7 +80,9 @@ async function accountTopics(service: PluginService, page: number, size: number,
     if (spaceId) {
         if ((agent || project) && !currentBindings(service).some(row => row.spaceId === spaceId && matches(row)))
             return { topic_detail_list: [], total: 0, current: page, size, pages: 0 };
-        return readPage(service, { space_id: spaceId, ...dates }, page, size);
+        const data = await readPage(service, { space_id: spaceId, ...dates }, page, size);
+        verifyPage(data.topic_detail_list, spaceId);
+        return data;
     }
     const revision = service.config.revision;
     if (service.spaceAccess.inFlight) await service.spaceAccess.settle();

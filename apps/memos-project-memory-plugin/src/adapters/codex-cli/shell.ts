@@ -1,4 +1,4 @@
-import { commandArgs } from '../_shared/shell-command.ts';
+import { commandArgs, missingShellContextMessage } from '../_shared/shell-command.ts';
 import { nativeMemos, routingEnvironmentKeys } from '../_shared/native-memos-tool.ts';
 import { isCliCommand } from '../../cli/personal.ts';
 import { serviceRequest } from '../_shared/client.ts';
@@ -52,14 +52,14 @@ async function missingShellContext(request: Request): Promise<CliResult> {
     // attribute this failure to their authorization or guess from pending alone.
     const issue = authorization.status === 'pending' && authorization.issues?.find(issue => issue.eventName === 'PreToolUse');
     if (issue && issue.reason === 'untrusted') return shellContextFailure('CODEX_HOOK_APPROVAL_REQUIRED',
-      'The MemOS Codex PreToolUse hook is not trusted or its definition has changed. Review and trust MemOS in ChatGPT Settings > Hooks / Review hooks (CLI: /hooks), then reload the session and retry.');
+      'The MemOS Codex PreToolUse hook is not trusted or its definition has changed. Review and trust MemOS in ChatGPT Settings > Hooks / Review hooks (CLI: /hooks), then reload the session.');
     if (issue && issue.reason === 'disabled') return shellContextFailure('CODEX_HOOK_DISABLED',
-      'The MemOS Codex PreToolUse hook is disabled. Enable it in ChatGPT Settings > Hooks (CLI: /hooks), then reload the session and retry.');
+      'The MemOS Codex PreToolUse hook is disabled. Enable it in ChatGPT Settings > Hooks (CLI: /hooks), then reload the session.');
     if (issue && issue.reason === 'missing') return shellContextFailure('CODEX_HOOK_MISSING',
-      'The MemOS Codex PreToolUse hook is missing or differs from the installed definition. Update the MemOS integration for ChatGPT, review its hooks, then reload the session and retry.');
+      'The MemOS Codex PreToolUse hook is missing or differs from the installed definition. Update the MemOS integration for ChatGPT, review its hooks, then reload the session.');
   } catch { /* An unavailable inventory is not evidence of an authorization problem. */ }
   return shellContextFailure('CODEX_SHELL_CONTEXT_MISSING',
-    'This command lacks a matching Codex tool call in the current user turn. Its execution context may be missing, expired or already used. Run a standalone literal memos command in the current turn; if this persists, inspect the PreToolUse hook execution.');
+    missingShellContextMessage + ' If the issue persists, inspect the Codex PreToolUse hook.');
 }
 
 /** Only the Codex hook's business-argument-matched receipt can select this route. */
@@ -71,7 +71,7 @@ export async function codexShellCommand(args: string[], env: NodeJS.ProcessEnv, 
       (env.CODEX_TOOL_CALL_ID !== undefined && env.CODEX_TOOL_CALL_ID !== callId) ||
       (env.CODEX_SESSION_ID !== undefined && env.CODEX_SESSION_ID !== sessionId) ||
       routingEnvironmentKeys.some(key => key !== 'CODEX_THREAD_ID' && env[key] !== undefined)) return shellContextFailure(
-        'CODEX_IDENTITY_MISMATCH', 'This tool execution has missing, invalid or conflicting Codex identity metadata. Retry through the current host tool without manually supplying identity environment variables.');
+        'CODEX_IDENTITY_MISMATCH', 'This tool execution has missing, invalid or conflicting Codex identity metadata. Do not set identity environment variables manually.');
   if (callId === undefined) return await missingShellContext(request);
   try {
     const receipt = await request<{context?: string}>('/api/codex-shell-context', {sessionId, callId, args});
