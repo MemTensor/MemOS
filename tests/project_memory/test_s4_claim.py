@@ -95,3 +95,39 @@ def test_a_fixed_historical_queue_does_not_wake_on_each_claim(setup):
     assert _take(db).episode_id == "latest"
     assert _take(db) is None
     queues.release(space, first.lease_token)
+
+
+def test_late_model_reply_does_not_form_second_queue_for_same_edit_chain(setup):
+    from tests.project_memory.test_decision_s4_targets import modify, prepare, root_of
+    from tests.project_memory.test_decision_status import commit
+
+    store, _, _, _, space, db = setup
+    seed = prepare(store, stage(store, space, "seed", 1, "pool"))
+    commit(store, seed)
+    latest = seed
+    for index in range(3):
+        key = f"n{index}"
+        latest = prepare(store, stage(store, space, key, index + 2, key), modify)
+        commit(store, latest)
+    for n, (name, prior) in enumerate([("early", seed), ("late", latest)]):
+        stage(store, space, name, 7, "edit")
+        action = failure(
+            "a",
+            "modify",
+            entry_type="decision",
+            roots=[root_of(prior)],
+            target_mode="latest",
+            chat_time="2026-01-07T12:00:00+00:00",
+        )
+        hot = registration(changes(), [action], 0)
+        hot["entered"] = n + 1
+        with store.transaction() as cur:
+            cur.execute(
+                "UPDATE add_jobs SET organize_result=organize_result||%s WHERE episode_id=%s",
+                (json_value({"s4_hot": hot}), name),
+            )
+    assert _take(db).episode_id == "early"
+    assert _take(db) is None
+    with store.transaction() as cur:
+        cur.execute("UPDATE add_jobs SET stage=5,organize_result='{}' WHERE episode_id='early'")
+    assert _take(db).episode_id == "late"

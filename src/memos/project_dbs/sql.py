@@ -2227,27 +2227,47 @@ def _predecessor_release(stage: AddStage) -> str:
 
 
 def _ready_edit(schema: str) -> str:
-    # Prevent polling an occupied queue on every Worker. A mixed job only needs
-    # one free key. A moved Decision may need to split, so let acquire re-route it.
+    # Only jobs waiting exclusively for edits need this gate. While a late model
+    # response is in flight, several physical revisions may have become history.
+    # Follow modify edges only. Overwrite and scoped splits can have two distinct
+    # valid destinations, which acquire resolves under the Space lock.
     return f"""AND (j.organize_result#>>'{{s4_hot,queue_only}}' IS DISTINCT FROM 'true'
         OR EXISTS (
-            SELECT 1 FROM jsonb_array_elements_text(j.organize_result#>'{{s4_hot,keys}}') AS k(id)
-            WHERE NOT EXISTS (
-                SELECT 1 FROM {schema}.add_jobs h WHERE h.space_id=j.space_id
-                  AND h.episode_id<>j.episode_id
+            WITH RECURSIVE earlier AS MATERIALIZED (
+                SELECT h.organize_result->'s4_hot' AS hot,
+                    (COALESCE((h.organize_result#>>'{{s4_hot,entered}}')::float8,0),
+                     h.accept_time,h.episode_id) <
+                    ((j.organize_result#>>'{{s4_hot,entered}}')::float8,
+                     j.accept_time,j.episode_id) AS ahead,
+                    h.lease_until>now() AND h.lease_token=h.organize_result#>>'{{s4_hot,holder}}'
+                        AS holding
+                FROM {schema}.add_jobs h WHERE h.space_id=j.space_id
+                  AND h.episode_id<>j.episode_id AND h.organize_result ? 's4_hot'
                   AND (h.stage=4 OR (h.stage=5 AND h.organize_result ? 'formation_plan'
                     AND coalesce((h.organize_result#>>'{{formation_run,failures}}')::int,0)<3))
-                  AND h.organize_result#>'{{s4_hot,keys}}' ? k.id
-                  AND ((COALESCE((h.organize_result#>>'{{s4_hot,entered}}')::float8,0),
-                        h.accept_time,h.episode_id) <
-                       ((j.organize_result#>>'{{s4_hot,entered}}')::float8,
-                        j.accept_time,j.episode_id)
-                    OR (h.lease_until>now() AND h.lease_token=h.organize_result#>>'{{s4_hot,holder}}'
-                        AND h.organize_result#>'{{s4_hot,held}}' ? k.id)))
+            ), busy AS (
+                SELECT DISTINCT k.id FROM earlier e, jsonb_array_elements_text(
+                    CASE WHEN e.ahead THEN e.hot->'keys' WHEN e.holding THEN e.hot->'held' END) k(id)
+            ), requested AS (
+                SELECT jsonb_array_elements_text(j.organize_result#>'{{s4_hot,keys}}') AS id
+            ), revisions(original,id) AS (
+                SELECT id,id FROM (SELECT id FROM busy UNION SELECT id FROM requested) r
+                WHERE id LIKE 'decision:%%'
+                UNION
+                SELECT r.original,'decision:'||(e.extra->>'successor_id')
+                FROM revisions r JOIN {schema}.project_entries e ON e.id=substr(r.id,10)
+                WHERE e.space_id=j.space_id AND e.entry_type='decision' AND e.status=1
+                  AND e.extra->>'successor_kind'='modify'
+            )
+            SELECT 1 FROM requested k
+            WHERE (NOT EXISTS (SELECT 1 FROM busy b WHERE b.id=k.id)
+                AND NOT EXISTS (
+                    SELECT 1 FROM revisions a JOIN revisions b USING(id)
+                    JOIN busy occupied ON occupied.id=b.original WHERE a.original=k.id))
             OR (j.organize_result#>'{{s4_hot,moving}}' ? k.id AND EXISTS (
-                SELECT 1 FROM {schema}.project_entries e WHERE e.space_id=j.space_id
-                AND e.id=substr(k.id,10) AND e.entry_type='decision' AND e.status=1
-                AND e.extra->>'successor_kind' IS DISTINCT FROM 'modify'))))"""
+                SELECT 1 FROM revisions r JOIN {schema}.project_entries e ON e.id=substr(r.id,10)
+                WHERE r.original=k.id AND e.space_id=j.space_id AND e.entry_type='decision'
+                AND e.status=1 AND e.extra->>'successor_kind' IS DISTINCT FROM 'modify'))))"""
 
 
 def claim_job(schema: str, stage: AddStage, *, limit_inflight: bool) -> str:
