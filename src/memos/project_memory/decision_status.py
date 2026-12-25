@@ -20,7 +20,13 @@ from .add_store import json_value
 from .config import decision_partial_enabled, decision_selection_enabled, decision_status_top_k
 from .decision_actions import discard, independent_actions, normalize_writes
 from .decision_evidence import decision_subject, decision_text, supporting_quotes
-from .decision_history import history_aliases, known_rows, recent_history, require_specific_history
+from .decision_history import (
+    history_aliases,
+    known_rows,
+    referenced_history,
+    require_specific_history,
+    visible_history,
+)
 from .decision_join import apply_joins, confirmed, joined_replays, objection_replays, validate_joins
 from .decision_prompts import RESOLUTION_RETRY, SPLIT_RETRY, status_prompt
 from .decision_rebase import recover_edits, retry_sources
@@ -182,9 +188,10 @@ def _judge(
     """Validate the complete result before it can reach a write transaction."""
     if not new:
         return {}
+    pending = {r["id"] for r in new}
+    old = visible_history(old, pending)
     inputs = {"existing_decisions": old, "new_decisions": new}
     known = known_rows(old, new)
-    pending = {r["id"] for r in new}
     pairs = None
     if history_matches is not None:
         inputs.update(_shared_sources(new))
@@ -953,7 +960,7 @@ def plan_status(
                 candidates[key] = [source]
         prior = _read(cur, space, ids, selected=selection)
         enrich_decisions(cur, space, assignments, rows, prior)
-        history = recent_history(cur, space, prior) if candidate_rows else []
+        history = referenced_history(cur, space, prior, candidate_rows, candidates)
     # Match the original evidence independently of the history selected for the model.
     # Reuse the existing replay path for receipts, indexing and later Topic binding.
     replays.update(objection_replays(candidate_rows, prior))
