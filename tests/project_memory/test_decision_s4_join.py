@@ -90,3 +90,39 @@ def test_busy_modify_does_not_hold_back_confirmation(setup, monkeypatch):
     (failed,) = db.commit(store, changes)["entries_failed"]
     assert failed["draft_ids"] == ["both"] and failed["deferred"]
     assert fetch(store)[RULE]["extra"]["sources"][-1]["type"] == "confirmation"
+
+
+def test_legacy_revision_requires_a_single_verified_replacement_edge(setup):
+    store, _, _, _, space, _ = setup
+    first = prepare(store, member(store, space, "first", 1, RULE))
+    db.commit(store, first)
+    replacement = prepare(store, member(store, space, "replacement", 2, "No access"), overwrite)
+    db.commit(store, replacement)
+    with store.transaction() as cur:
+        # Earlier workers kept status_updated_by and the successor's supersedes
+        # array. A settled objection can have the same physical parent.
+        cur.execute(
+            "UPDATE project_entries SET extra=extra-'successor_id'-'successor_kind' WHERE id=%s",
+            (root_of(first),),
+        )
+        cur.execute(
+            """INSERT INTO project_entries(id,space_id,entry_type,status,parent_decision_id,
+                    content,chat_time,user_ids,extra)
+                    SELECT 'objection',space_id,'decision',1,parent_decision_id,
+                    'Settled dispute',chat_time,user_ids,extra FROM project_entries WHERE id=%s""",
+            (root_of(first),),
+        )
+
+    def confirm(old, key):
+        (version,) = old[0]["history"]
+        assert version["content"] == RULE
+        return [dict(join(key, version["id"]), target_mode="fixed")]
+
+    edit = prepare(
+        store, member(store, space, "bob", 3, "I agree with the old rule " + RULE), confirm
+    )
+    db.commit(store, edit)
+    rows = fetch(store)
+    assert "bob" in rows[RULE]["user_ids"]
+    assert "bob" not in rows["No access"]["user_ids"]
+    assert "bob" not in rows["Settled dispute"]["user_ids"]

@@ -1262,9 +1262,18 @@ RECENT_DECISION_HISTORY = """SELECT h.* FROM unnest(%s::text[]) AS root(id) CROS
     SELECT id,status,parent_decision_id,content,chat_time,user_ids,
            extra->>'subject' AS subject,extra->'sources'->0->>'quote' AS quote,
            COALESCE((extra->>'item_version')::bigint,1) AS version
-      FROM project_entries WHERE space_id=%s AND entry_type='decision'
+      FROM project_entries AS prior WHERE space_id=%s AND entry_type='decision'
         AND parent_decision_id=root.id AND status=1
-        AND (extra ? 'successor_id' OR NOT extra ? 'status_updated_by')
+        AND (extra ? 'successor_id' OR EXISTS (
+            -- Older writes did not distinguish a retired rule from a settled
+            -- objection. Require reciprocal, unambiguous evidence of succession.
+            SELECT 1 FROM project_entries successor
+            WHERE successor.space_id=prior.space_id AND successor.entry_type='decision'
+              AND successor.id=prior.extra->>'status_updated_by'
+              AND (successor.id=root.id OR
+                   (successor.status=1 AND successor.parent_decision_id=root.id))
+              AND successor.extra->'supersedes'=jsonb_build_array(prior.id)
+        ))
       ORDER BY chat_time DESC,id LIMIT %s
 ) AS h"""
 
