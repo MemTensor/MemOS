@@ -346,3 +346,55 @@ def test_repeated_pins_accumulate_historical_confirmations_without_following_an_
     assert len(amended.sources) == 13
     assert amended.sources[-1]["conversation_id"] == "fix"
     assert all("sources" not in version for version in current.history)
+
+
+def test_split_authorizes_only_new_historical_revision_witnesses(cards, space, monkeypatch):
+    from copy import deepcopy
+
+    from memos.project_memory import add_commit
+
+    share(cards)
+    assert not write(
+        cards, prepare(cards, space, "seed", change(apply_steps="新方法"), topics="AB")
+    )
+    pinned = {**action("X"), "target_revision_id": "X@0"}
+    assert not write(cards, prepare(cards, space, "proof", pinned, topics="AB"))
+    edit = {**change(apply_steps="仅 A 适用的旧方法修订"), "target_revision_id": "X@0"}
+    changes = prepare(cards, space, "local", edit)
+    (proposal,) = changes["topics"]
+    (child,) = proposal["append"]["experiences"]
+    eid = child["history"][-1]["source"]["segment_id"]
+    assert child["history"][-2]["source"]["segment_id"] == eid
+    plan = {
+        "attachment": changes["attachment"],
+        "assignments": [{"topic": {"id": "A"}, "episodes": [{"id": eid}]}],
+    }
+    monkeypatch.setattr(
+        add_commit, "load_episode", lambda *args, **kwargs: {"space_id": space, "topic_ids": ["A"]}
+    )
+    with cards.transaction() as cur:
+        assert eid in add_commit._bound_episodes(cur, changes, plan)
+        for invalid in ("other-episode", "mixed", "missing", "expanded", "wrong-owner"):
+            forged = deepcopy(changes)
+            branch = next(
+                row for row in forged["topics"][0]["topic"]["experiences"] if row.get("split_from")
+            )
+            if invalid == "other-episode":
+                branch["history"][-1]["source"]["segment_id"] = "unauthorized"
+            elif invalid == "mixed":
+                branch["sources"].append({"segment_id": "unauthorized"})
+            elif invalid == "missing":
+                branch["history"][-1].pop("source")
+            elif invalid == "expanded":
+                branch["topic_ids"] = ["A", "B"]
+            else:
+                branch["topic_ids"] = ["B"]
+            with pytest.raises(add_commit.EpisodeFenceError, match="split exceeds"):
+                add_commit._bound_episodes(cur, forged, plan)
+    assert not write(cards, changes)
+    a, b = (under(cards, tid)["extra"] for tid in "AB")
+    assert a["card"] == b["card"]
+    assert a["sources"] == b["sources"]
+    assert a["item_version"] == b["item_version"] == 2
+    assert a["history"][:-1] == b["history"]
+    assert a["history"][-1]["card"]["apply_steps"] == "仅 A 适用的旧方法修订"
