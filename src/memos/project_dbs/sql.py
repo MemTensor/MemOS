@@ -1870,10 +1870,6 @@ def search_episodes(
 # ---------- Message and Turn search, visible through Episode ranges ----------
 
 
-# A row read through the first Episode visible in the given spaces.
-_HIT_COLS = f"{MESSAGE_COLS}, e.id AS episode_id, e.space_id, e.topic_ids"
-
-
 # A message or Turn is read through the first Episode visible in the given spaces, ordered
 # by space id and Episode id. clear_space deletes a space's Episodes, so no
 # Episode from before a clear is left to hide.
@@ -1892,36 +1888,6 @@ def covering_episode(schema: str, space_ids: list[str] | None) -> tuple[str, lis
             ORDER BY e.space_id, e.id LIMIT 1) e ON true""",
         params,
     )
-
-
-def _text_rows(schema: str, covering: str, time_clause: str) -> str:
-    return f"""SELECT {_HIT_COLS}, ts_rank_cd(m.search_tsv, q.value) AS measure
-    FROM {schema}.messages m
-    {_QUERY_TERMS}
-    {covering}
-    WHERE m.search_tsv @@ q.value{time_clause}
-    ORDER BY measure DESC, m.conversation_key, m.chunk_seq
-    LIMIT %s"""
-
-
-def _vector_rows(schema: str, covering: str, time_clause: str) -> str:
-    return f"""SELECT {_HIT_COLS}, 1 - (m.embedding <=> %s::vector) AS measure
-    FROM {schema}.messages m {covering}
-    WHERE m.embedding IS NOT NULL{time_clause}
-    ORDER BY m.embedding <=> %s::vector, m.conversation_key, m.chunk_seq
-    LIMIT %s"""
-
-
-def _vector_turns(schema: str, covering: str, time_clause: str) -> str:
-    return f"""WITH hit AS (
-        SELECT DISTINCT ON (m.project_id, m.conversation_key, m.turn_seq)
-               {_HIT_COLS}, 1 - (m.turn_embedding <=> %s::vector) AS measure
-        FROM {schema}.messages m {covering}
-        WHERE m.turn_embedding IS NOT NULL{time_clause}
-        ORDER BY m.project_id, m.conversation_key, m.turn_seq,
-                 m.turn_embedding <=> %s::vector, m.message_seq, m.chunk_seq)
-    SELECT * FROM hit ORDER BY measure DESC, conversation_key, turn_seq
-    LIMIT %s"""
 
 
 def search_messages(schema: str, covering: str) -> str:
@@ -2014,13 +1980,66 @@ def message_hits(
     *,
     turns: bool = False,
 ) -> tuple[str, list[Any]]:
-    covering, params = covering_episode(schema, space_ids)
-    time_clause = filters_sql(filters, params, MESSAGE_TIME_COLUMNS)
+    """Rank only rows in visible Episode ranges, then load the winning messages."""
+    visible, params = visible_episodes(space_ids)
+    messages = f"{schema}.messages"
+    episodes = f"{schema}.episodes"
     if isinstance(query, str):
-        return _text_rows(schema, covering, time_clause), [f"{schema}.zh", query, *params, top_k]
-    statement = _vector_turns if turns else _vector_rows
-    vector = vector_text(query)
-    return statement(schema, covering, time_clause), [vector, *params, vector, top_k]
+        query_cte = f", q AS (SELECT {_ANY_TERMS} AS value)"
+        params.extend([f"{schema}.zh", query])
+        # Match inside the projection so a common term does not cause a scan
+        # of the entire GIN posting list for every visible Episode.
+        score = """CASE WHEN m.search_tsv @@ (SELECT value FROM q)
+                        THEN ts_rank_cd(m.search_tsv, (SELECT value FROM q)) END"""
+        direction = "DESC"
+        measure = "hit.rank_value"
+    else:
+        query_cte = ""
+        column = "m.turn_embedding" if turns else "m.embedding"
+        params.append(vector_text(query))
+        score = f"{column} <=> %s::vector"
+        direction = "ASC"
+        measure = "1 - hit.rank_value"
+    time_clause = filters_sql(filters, params, MESSAGE_TIME_COLUMNS)
+    sequence = "turn_seq" if turns else "chunk_seq"
+
+    # Within one space Episode ranges cannot overlap. Across spaces keep the same
+    # first covering Episode as covering_episode(), before applying the global limit.
+    distinct = tie_break = ""
+    if turns:
+        distinct = "DISTINCT ON (r.project_id, r.conversation_key, r.turn_seq)"
+        tie_break = """ORDER BY r.project_id, r.conversation_key, r.turn_seq,
+                          r.rank_value, r.message_seq, r.chunk_seq, e.space_id, e.id"""
+    elif space_ids is None or len(space_ids) > 1:
+        distinct = "DISTINCT ON (r.project_id, r.row_id)"
+        tie_break = "ORDER BY r.project_id, r.row_id, e.space_id, e.id"
+
+    # OFFSET 0 keeps PostgreSQL from flattening the range lookup into a scan of
+    # the entire messages table. Use (project_id, conversation_key, message_seq).
+    statement = f"""WITH visible AS (
+        SELECT s.project_id, e.conversation_key, e.message_seq_start, e.message_seq_end,
+               e.id, e.space_id, e.topic_ids
+        FROM {episodes} e JOIN {schema}.spaces s ON s.id = e.space_id
+        WHERE {visible}){query_cte},
+    candidates AS (
+        SELECT {distinct} r.*, e.id AS episode_id, e.space_id, e.topic_ids
+        FROM visible e JOIN LATERAL (
+            SELECT m.id AS row_id, m.project_id, m.conversation_key, m.message_seq,
+                   m.chunk_seq, m.turn_seq, {score} AS rank_value
+            FROM {messages} m
+            WHERE m.project_id = e.project_id
+              AND m.conversation_key = e.conversation_key
+              AND m.message_seq BETWEEN e.message_seq_start AND e.message_seq_end{time_clause}
+            OFFSET 0
+        ) r ON r.rank_value IS NOT NULL
+        {tie_break}),
+    hit AS (
+        SELECT * FROM candidates ORDER BY rank_value {direction}, conversation_key, {sequence}
+        LIMIT %s)
+    SELECT {MESSAGE_COLS}, hit.episode_id, hit.space_id, hit.topic_ids, {measure} AS measure
+    FROM hit JOIN {messages} m ON m.project_id = hit.project_id AND m.id = hit.row_id
+    ORDER BY hit.rank_value {direction}, hit.conversation_key, hit.{sequence}"""
+    return statement, [*params, top_k]
 
 
 # ---------- Episode and message storage, embedding updates ----------
