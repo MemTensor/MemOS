@@ -2226,6 +2226,30 @@ def _predecessor_release(stage: AddStage) -> str:
         WHERE {passed} ORDER BY n DESC LIMIT 1)"""
 
 
+def _ready_edit(schema: str) -> str:
+    # Prevent polling an occupied queue on every Worker. A mixed job only needs
+    # one free key. A moved Decision may need to split, so let acquire re-route it.
+    return f"""AND (j.organize_result#>>'{{s4_hot,queue_only}}' IS DISTINCT FROM 'true'
+        OR EXISTS (
+            SELECT 1 FROM jsonb_array_elements_text(j.organize_result#>'{{s4_hot,keys}}') AS k(id)
+            WHERE NOT EXISTS (
+                SELECT 1 FROM {schema}.add_jobs h WHERE h.space_id=j.space_id
+                  AND h.episode_id<>j.episode_id
+                  AND (h.stage=4 OR (h.stage=5 AND h.organize_result ? 'formation_plan'
+                    AND coalesce((h.organize_result#>>'{{formation_run,failures}}')::int,0)<3))
+                  AND h.organize_result#>'{{s4_hot,keys}}' ? k.id
+                  AND ((COALESCE((h.organize_result#>>'{{s4_hot,entered}}')::float8,0),
+                        h.accept_time,h.episode_id) <
+                       ((j.organize_result#>>'{{s4_hot,entered}}')::float8,
+                        j.accept_time,j.episode_id)
+                    OR (h.lease_until>now() AND h.lease_token=h.organize_result#>>'{{s4_hot,holder}}'
+                        AND h.organize_result#>'{{s4_hot,held}}' ? k.id)))
+            OR (k.id LIKE 'decision:%%' AND EXISTS (
+                SELECT 1 FROM {schema}.project_entries e WHERE e.space_id=j.space_id
+                AND e.id=substr(k.id,10) AND e.entry_type='decision' AND e.status=1
+                AND e.extra->>'successor_kind' IS DISTINCT FROM 'modify'))))"""
+
+
 def claim_job(schema: str, stage: AddStage, *, limit_inflight: bool) -> str:
     # The stage is a literal, not a parameter, so the plan uses the partial claim index.
     # A previous Episode that failed keeps its failed stage in failed_stage (stage 6 says
@@ -2271,6 +2295,7 @@ def claim_job(schema: str, stage: AddStage, *, limit_inflight: bool) -> str:
           AND (j.lease_until IS NULL OR j.lease_until < now())
           AND (j.next_retry_time IS NULL OR j.next_retry_time <= now())
           {busy_filter}
+          {_ready_edit(schema) if stage == AddStage.ORGANIZE_ENTRIES else ""}
         ORDER BY j.accept_time, j.episode_id
         LIMIT 1 FOR UPDATE OF j SKIP LOCKED)
     UPDATE {schema}.add_jobs j
@@ -2450,7 +2475,7 @@ HOT_WAITERS = """SELECT episode_id, organize_result->'s4_hot' AS hot,
 FROM add_jobs WHERE space_id=%s AND organize_result ? 's4_hot'
 AND (stage=4 OR (stage=5 AND organize_result ? 'formation_plan'
     AND coalesce((organize_result->'formation_run'->>'failures')::int,0)<3))
-ORDER BY accept_time,episode_id"""
+ORDER BY COALESCE((organize_result#>>'{s4_hot,entered}')::float8,0),accept_time,episode_id"""
 
 HOT_HOLD = """UPDATE add_jobs SET organize_result=organize_result || %s::jsonb
 WHERE episode_id=%s AND ((stage=4 AND lease_token=%s AND lease_until>clock_timestamp())
