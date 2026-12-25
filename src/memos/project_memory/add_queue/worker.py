@@ -300,7 +300,24 @@ class Worker:
                     run.update(diagnostics, error=type(error).__name__)
                 if last:
                     detail = exhausted(job, reason, used)
-            self.db.retry_job(job, delay, detail, count_attempt=count_attempt, entry_run=run)
+            # Releasing the claim also needs a slot. Keep trying the fenced
+            # release only, never the business write. A real DB error, stale
+            # token or stop signal ends this wait immediately after checkout.
+            until = time.monotonic() + self.lease.total_seconds() / 2
+            while True:
+                try:
+                    with wait_for_capacity(max(0.001, until - time.monotonic())):
+                        self.db.retry_job(
+                            job, delay, detail, count_attempt=count_attempt, entry_run=run
+                        )
+                    break
+                except Exception as exc:
+                    if (
+                        not is_pool_busy(exc)
+                        or time.monotonic() >= until
+                        or self._stopping.wait(0.05)
+                    ):
+                        raise
         except LeaseLostError:
             timed_stage.emit_now(
                 "project_add",

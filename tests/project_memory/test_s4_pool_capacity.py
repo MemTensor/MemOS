@@ -237,3 +237,62 @@ def test_full_pool_does_not_poison_formation_planning(store, project_db, monkeyp
                 assert any(s.get("reason") == "POOL_BUSY" for s in states)
     assert runtime.form_space("test", force=True)["ran"]
     assert store.staged_count("test") == 0
+
+
+def test_sustained_pressure_waits_to_release_job_without_replaying_work(setup):
+    from memos.project_dbs.pool import wait_for_capacity
+
+    store, _, _, _, space, db = setup
+    enqueue(store, space, "decision", 0)
+    lease = timedelta(seconds=6)
+    job = db.claim_job(AddStage.ORGANIZE_ENTRIES, lease)
+    held = [db.pool.getconn() for _ in range(db.pool.maxconn)]
+    step = Mock()
+    started = Event()
+
+    def borrow(pending):
+        started.set()
+        with db.transaction():
+            pytest.fail("expected all slots to be occupied")
+
+    step.run.side_effect = borrow
+    worker = Worker(db, step, 1, lease)
+
+    def run():
+        with wait_for_capacity(0.025):
+            worker.run_job(job)
+
+    with ThreadPoolExecutor(1) as pool:
+        future = pool.submit(run)
+        try:
+            assert started.wait(timeout=3)
+            with pytest.raises(TimeoutError):
+                future.result(timeout=0.22)
+        finally:
+            for conn in held:
+                db.pool.putconn(conn)
+        future.result(timeout=3)
+    step.run.assert_called_once()
+    with store.transaction() as cur:
+        cur.execute(
+            "SELECT stage,attempt,error,lease_token,stage_events FROM add_jobs WHERE episode_id=%s",
+            (job.episode_id,),
+        )
+        row = cur.fetchone()
+    assert row["stage"] == 4 and row["attempt"] == 0 and row["error"] is None
+    assert row["lease_token"] is None
+    assert row["stage_events"][-1]["detail"]["next_stage"] == "pool_wait"
+
+
+def test_stale_release_and_physical_failure_cannot_loop(worker, job, events):
+    from memos.project_dbs.exceptions import LeaseLostError, PoolCapacityError, ProjectDBError
+
+    job.stage = AddStage.ORGANIZE_ENTRIES
+    worker.step.run.side_effect = PoolCapacityError("busy")
+    worker.db.retry_job.side_effect = [PoolCapacityError("busy"), LeaseLostError("expired")]
+    worker.run_job(job)
+    assert worker.db.retry_job.call_count == 2
+    assert events[-1]["event"] == "lease_lost"
+    worker.db.retry_job.side_effect = ProjectDBError("connection failed")
+    worker.run_job(job)
+    assert worker.db.retry_job.call_count == 3
