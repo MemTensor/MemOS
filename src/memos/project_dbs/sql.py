@@ -2464,12 +2464,9 @@ def claim_job(schema: str, stage: AddStage, *, limit_inflight: bool) -> str:
     expiration = ""
     if stage in (AddStage.EXTRACT, AddStage.ORGANIZE_ENTRIES):
         counter = f"s{int(stage)}_expirations"
-        # Count only consecutive lost S2 leases. A normal release breaks that streak.
-        fresh = (
-            "j.organize_result - 's2_expirations'"
-            if stage == AddStage.EXTRACT
-            else "j.organize_result"
-        )
+        # Count consecutive lost leases for this stage only. A normal release
+        # breaks the streak without invalidating checkpoints or retry budgets.
+        fresh = f"j.organize_result - '{counter}'"
         expiration = f"""organize_result = CASE WHEN j.lease_until IS NULL THEN {fresh}
             ELSE COALESCE(j.organize_result,'{{}}'::jsonb) || jsonb_build_object(
                 '{counter}',COALESCE((j.organize_result->>'{counter}')::int,0)+1)
