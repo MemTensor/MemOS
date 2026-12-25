@@ -150,3 +150,25 @@ def emit(events: list[dict]) -> None:
     for event in events:
         method = logger.warning if event["warn"] else logger.info
         method("S4 conflict %s", event)
+
+
+def retryable(plan: dict, failures: list[dict]) -> list[dict]:
+    """Remove only timed-out operations. Other drafts may share the same target."""
+    expired = timed_out(plan)
+    if not expired:
+        return failures
+    blocked = defaultdict(set)
+    for op in expired:
+        blocked[op["entry_id"]].add(op["draft_id"])
+    result = []
+    for failure in failures:
+        owners = failure.get("deferred_drafts") or failure.get("draft_ids")
+        if not any(key in blocked for key in failure["entry_ids"]):
+            result.append(failure)
+            continue
+        for key in failure["entry_ids"]:
+            if not blocked[key]:
+                result.append({**failure, "entry_ids": [key]})
+            elif owners and (remaining := set(owners) - blocked[key]):
+                result.append({**failure, "entry_ids": [key], "draft_ids": sorted(remaining)})
+    return result

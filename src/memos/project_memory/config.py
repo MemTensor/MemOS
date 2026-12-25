@@ -299,9 +299,8 @@ class S4Settings:
     warn_retries: int = 10
     warn_retry_ratio: float = 3.0
 
-    retry_ratio: float = 0.10
-    window_seconds: int = 600
-    guaranteed_retries: int = 3
+    # Independent limits for preparation/model errors and rolled-back claims.
+    prepare_retries: int = 3
     max_retries: int = 10
     queue_size: int = 128
     hot_seconds: int = 1200
@@ -322,16 +321,10 @@ class S4Settings:
                 value = type(field.default)(raw)
             except ValueError as exc:
                 raise ValueError(f"Invalid number for {name}") from exc
-            if (
-                not isfinite(value)
-                or value < 0
-                or (not value and field.name not in {"retry_ratio", "warn_retry_ratio"})
-            ):
+            if not isfinite(value) or value < 0 or (not value and field.name != "warn_retry_ratio"):
                 raise ValueError(f"Invalid range for {name}")
             values[field.name] = value
         settings = cls(**values)
-        if settings.retry_ratio > 1 or settings.max_retries < settings.guaranteed_retries:
-            raise ValueError("Invalid S4 retry ratio or retry limits")
         if settings.wait_min_seconds > settings.wait_max_seconds:
             raise ValueError("S4 minimum wait exceeds maximum wait")
         return settings

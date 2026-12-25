@@ -32,11 +32,12 @@ from memos.project_memory.add_merge import attach_metadata, prepare_merge
 from memos.project_memory.add_store import json_value
 from memos.project_memory.config import s4_settings
 from memos.project_memory.entry_checkpoint import online
+from memos.project_memory.entry_conflicts import observe, retryable
 from memos.project_memory.entry_hot import acquire, carry_deferred, counts, queues, registration
 from memos.project_memory.entry_progress import _failed_drafts
 from memos.project_memory.entry_progress import _mark_committed as _mark_committed
 from memos.project_memory.entry_publish import prepare_entries
-from memos.project_memory.entry_quota import exhausted, quota
+from memos.project_memory.entry_quota import conflict_error, exhausted
 from memos.project_memory.extract.repair import repair_draft
 from memos.project_memory.extract.timeline_checks import language_samples
 
@@ -53,7 +54,6 @@ from .topics import commit_key
 
 
 SKIP_REPAIR = {"version_conflict", "entry_not_in_topic", "model_call_failed"}
-MAX_ENTRY_RETRIES = s4_settings().max_retries
 
 
 class EntryStep(AddStep):
@@ -74,7 +74,7 @@ class EntryStep(AddStep):
                         s4_settings().wait_min_seconds, s4_settings().wait_max_seconds
                     )
                 ),
-                reason="VERSION_CONFLICT",
+                reason="HOT_QUEUE_WAIT",
             ),
         )
 
@@ -103,42 +103,6 @@ class EntryStep(AddStep):
             else episode.get("organize_result") or {}
         )
         retry = data.get("retry") or {}
-        # Only count assigned work, once even if the same draft spans Topics.
-        previous = retry.get("draft_counts", {})
-        prior = getattr(job, "attempt", 0)
-        rounds = {
-            d["draft_id"]: previous.get(d["draft_id"], 0) + prior
-            for ep in plan_episodes(plan)
-            for d in ep["drafts"]
-            if not d.get("committed") and d.get("kind") in {"decision", "experience"}
-        }
-        denied = quota.reserve(rounds)
-        if denied and len(denied) == len(rounds):
-            if deferred:
-                return self._wait()
-            return AddResult(
-                target=AddStage.DONE,
-                error=exhausted(
-                    job, retry.get("reason") or "VERSION_CONFLICT", max(rounds.values()) - 1
-                ),
-            )
-        if denied:
-            # Keep the exhausted operations in the receipt until all independent
-            # siblings have had their own guaranteed retries.
-            for failure in data.get("entries_failed", ()):
-                group = {}
-                for did in denied:
-                    entries = sorted(
-                        set(retry.get("entries", {}).get(did, ())) & set(failure["entry_ids"])
-                    )
-                    if entries:
-                        group[did] = {
-                            "kind": failure["entry_type"],
-                            "entries": entries,
-                            "unresolved": True,
-                        }
-                if group:
-                    deferred.append({"failure": failure, "drafts": group})
         skipped = {did for group in deferred for did in group["drafts"]}
         if retry.get("status") != "repaired" and any(
             item.get("reason") not in SKIP_REPAIR and item["draft_id"] not in skipped
@@ -312,15 +276,25 @@ class EntryStep(AddStep):
         if receipt.get("outcome") == "skipped" and receipt.get("rejected_decisions"):
             # Mirror the discarded drafts in the queue's completion event.
             job.drafts = []
+        data = organize_result(job)
+        changes = result.data["changeset"]
+        plan = receipt.get("remaining_plan") or data.get("topic_plan") or {}
         failures = receipt.get("entries_failed") or []
+        if not changes.get("conflict_accounted"):
+            result.data["conflict_events"] = observe(
+                plan, changes, failures, self.ctx.clock().timestamp()
+            )
+        failures = retryable(plan, failures)
         pending = receipt.get("pending_overviews", [])
         if not failures and not pending:
-            if organize_result(job).get("entries_failed") is not None:
+            result.error = conflict_error(job, plan)
+            if data.get("entries_failed") is not None and not result.error:
                 cur.execute(sql.CLEAR_ENTRY_FAILURES, (job.episode_id,))
             return
-        data = organize_result(job)
         retry = data.get("retry") or {}
-        attempts = counts(retry, failures, pending, getattr(job, "attempt", 0))
+        # Historical round counters remain diagnostic only. Rolled-back claims
+        # and queue deferrals are not attempted writes.
+        attempts = counts(retry, failures, pending, 0)
         round_ = max(attempts.values(), default=1)
         drafts = _failed_drafts(result.data["changeset"], failures)
         failed = {eid for failure in failures for eid in failure.get("entry_ids", ())}
@@ -333,49 +307,37 @@ class EntryStep(AddStep):
             f.get("reason") == "model_call_failed" for f in failures
         ):
             reason = "MODEL_CALL_FAILED"
-        elif all(f.get("reason") in {"version_conflict", "entry_not_in_topic"} for f in failures):
+        elif pending:
+            reason = "SNAPSHOT_CHANGED"
+        elif all(f.get("deferred") for f in failures):
+            reason = "HOT_QUEUE_WAIT"
+        elif all(f.get("deferred") or f.get("reason") == "version_conflict" for f in failures):
             reason = "VERSION_CONFLICT"
         else:
             reason = "PREPARE_FAILED"
         if invalid:
             result.error = stage_error(job, reason, "项目记忆整理失败")
             return
-        previous = retry.get("draft_counts", {})
-        deferred = {
-            did
-            for f in failures
-            if f.get("deferred")
-            for did, item in written.items()
-            if set(item["entries"]).intersection(f["entry_ids"])
-            and did in f.get("deferred_drafts", written)
-        }
-        draft_counts = {
-            d["draft_id"]: previous.get(d["draft_id"], 0)
-            + (0 if d["draft_id"] in deferred else getattr(job, "attempt", 0) + 1)
-            for d in drafts
-        }
-        # Older jobs carry only a common round. Once upgraded, count each draft
-        # independently even when other operations in the same job are deferred.
-        used = min(draft_counts.values(), default=0)
-        if "draft_counts" not in retry and retry.get("round"):
-            used = round_
-        if used > MAX_ENTRY_RETRIES or (pending and round_ > MAX_ENTRY_RETRIES):
-            result.error = exhausted(job, reason, max(used, round_) - 1)
-            return
-        plan = receipt.get("remaining_plan") or _mark_committed(
-            data.get("topic_plan") or {},
+        other = retry.get("other_attempts", {})
+        if reason not in {"VERSION_CONFLICT", "HOT_QUEUE_WAIT"}:
+            other[reason] = other.get(reason, 0) + 1
+            if other[reason] > s4_settings().prepare_retries:
+                result.error = exhausted(job, reason, other[reason] - 1)
+                return
+        plan = _mark_committed(
+            plan,
             {d["draft_id"] for d in drafts},
             written,
             failed,
             {k for f in failures for k in f.get("required", [])},
+            failures=failures,
         )
         target = AddStage.ORGANIZE_ENTRIES
         result.data["retry_reason"] = reason
         retry = {
             "reason": reason,
             "counts": attempts,
-            "draft_counts": draft_counts,
-            "entries": {did: written[did]["entries"] for did in draft_counts},
+            "other_attempts": other,
             "round": round_,
             "drafts": drafts,
             "at": self.ctx.clock().isoformat(),

@@ -12,7 +12,6 @@ from memos.project_dbs.item import AddStage, JsonPart
 from memos.project_memory.add_queue.steps import entries as entries_module
 from memos.project_memory.add_queue.steps.common import AddResult, StepContext
 from memos.project_memory.add_queue.steps.entries import (
-    MAX_ENTRY_RETRIES,
     EntryStep,
     _failed_drafts,
     _mark_committed,
@@ -192,7 +191,7 @@ def test_entry_write_keeps_the_job_in_s4_with_the_failed_drafts(monkeypatch, rea
     ]
 
 
-def test_entry_write_fails_explicitly_after_the_last_round(monkeypatch):
+def test_old_mixed_round_is_not_proof_of_a_version_timeout(monkeypatch):
     changeset = {"draft_entries": {"d1": {"kind": "decision", "entries": ["decision_a"]}}}
     monkeypatch.setattr(
         entries_module,
@@ -204,7 +203,7 @@ def test_entry_write_fails_explicitly_after_the_last_round(monkeypatch):
     )
     job = _job(
         organize_result=JsonPart.model_validate(
-            {"retry": {"round": MAX_ENTRY_RETRIES, "drafts": []}, "warnings": []}
+            {"retry": {"round": 100, "drafts": []}, "warnings": []}
         )
     )
     result = AddResult(target=AddStage.DONE, data={"changeset": changeset})
@@ -212,10 +211,9 @@ def test_entry_write_fails_explicitly_after_the_last_round(monkeypatch):
 
     _step(EntryStep).write(cur, None, job, result)
 
-    assert result.error["reason"] == "VERSION_CONFLICT_RETRY_EXHAUSTED"
-    assert result.error["code"] is None and result.error["retry_exhausted"]
-    assert result.error["attempt"] == MAX_ENTRY_RETRIES + 1
-    assert "ENTRY_DROPPED" not in str(cur.execute.call_args)
+    assert not result.error
+    data = cur.execute.call_args.args[1][1].adapted
+    assert data["topic_plan"]["s4_conflicts"]["d1"]["ops"]["decision_a"]["retries"] == 0
 
 
 def test_repair_mapping_keeps_decision_targets():
@@ -435,11 +433,7 @@ def test_repair_missing_source_is_not_silently_completed():
     assert result.error["reason"] == "PREPARE_FAILED"
 
 
-def test_exhausted_draft_cannot_consume_another_drafts_guarantee(monkeypatch):
-    from memos.project_memory.config import S4Settings
-    from memos.project_memory.entry_quota import RetryQuota
-
-    monkeypatch.setattr(entries_module, "quota", RetryQuota(S4Settings(retry_ratio=0)))
+def test_legacy_draft_counts_cannot_block_either_draft(monkeypatch):
     drafts = [{"draft_id": k, "kind": "experience"} for k in ("old", "fresh")]
     prior = {
         "topic_plan": {"staging_episode": {"drafts": drafts}},
@@ -458,14 +452,11 @@ def test_exhausted_draft_cannot_consume_another_drafts_guarantee(monkeypatch):
     step.store.load_episode.return_value = prior
 
     def prepare(ctx, plan, finish, job):
-        assert [d["draft_id"] for d in drafts if not d.get("committed")] == ["fresh"]
+        assert [d["draft_id"] for d in drafts if not d.get("committed")] == ["old", "fresh"]
         return {"draft_entries": {"fresh": {"kind": "experience", "entries": ["fresh"]}}}
 
     monkeypatch.setattr(entries_module, "prepare_entries", prepare)
     result = step.work(job)
     assert not result.error
     changes = result.data["changeset"]
-    assert changes["deferred_failures"] == [
-        dict(prior["entries_failed"][0], deferred=True, deferred_drafts=["old"])
-    ]
-    assert changes["draft_entries"]["old"]["entries"] == ["old"]
+    assert not changes.get("deferred_failures")

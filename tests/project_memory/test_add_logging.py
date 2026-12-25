@@ -392,13 +392,13 @@ def test_deferred_work_has_no_exception_or_failure_event(worker, job, caplog):
     worker.step.save.assert_not_called()
 
 
-def test_terminal_s4_conflict_only_names_the_prd_reason(worker, job, events):
+def test_s4_rollback_does_not_report_a_modify_conflict(worker, job, events):
     from memos.project_memory.add_merge import StaleSnapshot
     from memos.project_memory.config import s4_settings
 
     job.stage = AddStage.ORGANIZE_ENTRIES
     job.attempt = s4_settings().max_retries
     worker._retry(job, timedelta(seconds=1), True, StaleSnapshot("moved"))
-    assert worker.db.retry_job.call_args.args[2]["reason"] == "VERSION_CONFLICT_RETRY_EXHAUSTED"
+    assert worker.db.retry_job.call_args.args[2]["reason"] == "SNAPSHOT_CHANGED"
     assert "StaleSnapshot" not in str(events)
-    assert events[-1]["reason"] == "VERSION_CONFLICT_RETRY_EXHAUSTED"
+    assert events[-1]["reason"] == "SNAPSHOT_CHANGED"
