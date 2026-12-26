@@ -72,9 +72,26 @@ def _drain(runtime):
     return drain(runtime.db, runtime.steps)
 
 
+def _confirmed(topic_id):
+    return {
+        "attachments": [
+            {
+                "topic_id": topic_id,
+                "relationship": "same_work",
+                "same_deliverable": True,
+                "positive_basis": "same_goal",
+                "independently_deliverable": False,
+                "affects_existing_decisions": True,
+            }
+        ]
+    }
+
+
 def _staging_hub(*, cluster=True, formation_error=False):
     """A hub that stages every Episode and clusters all of them when asked."""
     hub = model_hub()
+
+    pending = []
 
     def write(scope, _prompt, inputs):
         if scope == "episode.summary" or scope.startswith("episode.extract."):
@@ -94,6 +111,9 @@ def _staging_hub(*, cluster=True, formation_error=False):
                 },
             )
         if scope == "episode.assign":
+            if inputs["episode_summary"] in pending:
+                pending.remove(inputs["episode_summary"])
+                return _confirmed(inputs["candidates"][0]["id"])
             return {"attachments": []}
         if scope == "episode.formation":
             if formation_error:
@@ -106,15 +126,13 @@ def _staging_hub(*, cluster=True, formation_error=False):
                     ],
                 }
             ids = [ep["id"] for ep in inputs["episodes"]]
-            if inputs["phase"] == "match":
+            if inputs["existing_topics"]:
+                pending.extend(ep["summary"] for ep in inputs["episodes"])
                 return {
-                    "clusters": [
-                        {
-                            "episode_ids": ids,
-                            "topic_id": inputs["existing_topics"][0]["id"],
-                            "same_deliverable": True,
-                        }
-                    ]
+                    "clusters": [],
+                    "remain_staged": [
+                        {"episode_id": eid, "reason": "existing_work"} for eid in ids
+                    ],
                 }
             return {
                 "clusters": [
@@ -364,7 +382,7 @@ def test_flush_visits_each_ready_episode_once_across_pages(store, project_db, ke
                         {"episode_id": eid, "reason": "ambiguous"} for eid in batches[0]
                     ],
                 }
-            response = write(scope, prompt, inputs)
+            response = write(scope, prompt, {**inputs, "existing_topics": []})
             response["clusters"][0]["name"] = f"Pool settings {len(batches)}"
             return response
         return write(scope, prompt, inputs)
@@ -503,6 +521,11 @@ def test_formation_uses_new_staged_arrivals_across_workers(store, project_db):
     assert runtime.form_space("test")["reason"] == "NOT_DUE"
     stage(12, 17)
     assert _runtime(store, project_db, hub).form_space("test")["ran"]
+    # Six new records and six retries fit on the page. Only these lose their
+    # awaiting flag. The rest still count towards the next trigger.
+    assert store.read_space("test")["staged_since_last_formation"] == 4
+    runtime.now = lambda: store.read_space("test")["last_formation_at"] + timedelta(hours=1)
+    assert runtime.form_space("test")["ran"]
     assert store.read_space("test")["staged_since_last_formation"] == 0
 
 
@@ -800,6 +823,8 @@ def test_formation_reuses_topic_and_preserves_conflicting_decision(store, projec
     conflict = "I confirm the connection pool size should be 16."
     hub = model_hub()
 
+    pending = []
+
     def write(scope, _prompt, inputs):
         if scope == "episode.summary" or scope.startswith("episode.extract."):
             (message,) = inputs["episode"]
@@ -812,16 +837,28 @@ def test_formation_reuses_topic_and_preserves_conflicting_decision(store, projec
                 },
             )  # fmt: skip
         if scope == "episode.assign":
-            return {"attachments": []}
+            return _confirmed(pending.pop()) if pending else {"attachments": []}
         if scope == "episode.formation":
             target = next(iter(inputs["existing_topics"]), None)
             pool = [ep["id"] for ep in inputs["episodes"] if "pool" in ep["summary"]]
-            assignment = (
-                {"topic_id": target["id"], "same_deliverable": True}
-                if target
-                else {"name": "Connection pool", "independently_deliverable": True,
-                      "affects_existing_decisions": False}
-            )  # fmt: skip
+            if target:
+                pending.extend([target["id"]] * len(pool))
+                return {
+                    "clusters": [],
+                    "remain_staged": [
+                        {
+                            "episode_id": ep["id"],
+                            "reason": "existing_work" if ep["id"] in pool else "ambiguous",
+                        }
+                        for ep in inputs["episodes"]
+                    ],
+                }
+            assignment = {
+                "name": "Connection pool",
+                "deliverable": "Connection pool sizing",
+                "independently_deliverable": True,
+                "affects_existing_decisions": False,
+            }
             return {
                 "clusters": [{"episode_ids": [eid], **assignment} for eid in pool],
                 "remain_staged": [
