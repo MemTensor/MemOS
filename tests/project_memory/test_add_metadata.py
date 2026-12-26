@@ -637,7 +637,6 @@ def test_soft_retry_keeps_the_shorter_valid_answer_without_forcing_truncation():
     initial = {"summary": "改进导出", "description": _status("甲" * 850)}
     for answer, expected in [
         (ModelError("offline"), initial),
-        (dict(initial, description=_status("阈值 99")), initial),
         (dict(initial, description=_status("乙" * 900)), initial),
         (
             dict(initial, description=_status("乙" * 820)),
@@ -723,13 +722,13 @@ def test_hard_limit_keeps_current_progress_and_discards_plans():
     assert count_units(status) <= 35 and warning == "METADATA_TRUNCATED:topic-1"
 
 
-def test_compression_cannot_remove_a_required_section_from_a_valid_first_answer():
+def test_invalid_compression_publishes_the_latest_nonempty_prose():
     status = _status("甲" * 820)
     initial = {"summary": "改进导出", "description": status}
     writer = Writer(initial, dict(initial, description="灰度已完成。"))
     out, warning = _meta(writer, limits=LengthSettings())
     assert len(writer.inputs) == 2
-    assert out["topic_description"] == status and warning is None
+    assert out["topic_description"] == "灰度已完成。" and warning == "METADATA_UNVALIDATED:topic-1"
 
 
 def test_briefing_reminder_follows_long_inputs_with_or_without_route_scoring():
@@ -1045,4 +1044,14 @@ def test_raw_output_is_local_to_requested_field_and_survives_a_provider_outage()
         ModelHub(llm, jev={}), _topic(), _episodes(), field="topic_summary"
     )
     assert out == {"topic_summary": "Plain overview"}
+    assert warning == "METADATA_UNVALIDATED:topic-1"
+
+
+def test_invalid_compression_keeps_last_text_even_with_unsupported_numbers():
+    initial = {"summary": "改进导出", "description": _status("甲" * 850)}
+    text = _status("阈值 99")
+    result, warning = _meta(
+        Writer(initial, dict(initial, description=text)), limits=LengthSettings()
+    )
+    assert result["topic_description"] == text
     assert warning == "METADATA_UNVALIDATED:topic-1"

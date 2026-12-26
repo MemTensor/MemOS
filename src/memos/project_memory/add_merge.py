@@ -1075,24 +1075,23 @@ def topic_metadata(
             if field and isinstance(exc, OverviewTextError):
                 # A plain response is unambiguous only for single-field S4 requests.
                 latest[requested] = exc.text
+                usable = None
             if isinstance(exc, ModelRequestError):
                 request_failures += 1
                 # Keep the provider retry window only if neither request reached the model.
                 if request_failures == 2:
                     raise
             continue
-        if (
-            "description" in room
-            and isinstance(metadata, dict)
-            and isinstance(metadata.get("description"), str)
-        ):
-            metadata = {**metadata, "description": _without_plan(metadata["description"])}
         if isinstance(metadata, dict):
             for key in room:
                 value = metadata.get(key)
                 if isinstance(value, str) and value.strip():
                     latest[key] = value.strip()
+            if "description" in room and isinstance(metadata.get("description"), str):
+                metadata = {**metadata, "description": _without_plan(metadata["description"])}
         if error := _metadata_error(metadata, material, room):
+            # A failed compression can still supply a newer answer.
+            usable = None
             log_model_issue("episode.metadata", "validation", action=action, attempt=attempt)
             raw = metadata.get("description") if isinstance(metadata, dict) else None
             parts = (
@@ -1124,6 +1123,7 @@ def topic_metadata(
             if "summary" in room and count_units(usable["summary"]) <= room["summary"]:
                 candidate["summary"] = usable["summary"]
             if _metadata_error(candidate, material, room):
+                usable = None
                 continue
         usable = candidate
         parts = _description_parts(usable["description"]) if "description" in room else None
