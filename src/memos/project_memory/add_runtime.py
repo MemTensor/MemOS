@@ -439,7 +439,12 @@ class EpisodeAddRuntime:
                     return _formation_result(results)
                 resumed.update(u["episode_id"] for u in plan["staged_updates"])
             # Never plan a new batch over the pending assignments.
-            if waiting or (not force and any(r["ran"] for r in results)):
+            if waiting:
+                return _formation_result(results)
+            if not force and any(r["ran"] for r in results):
+                # Recovery used this pass. A new S4 wakeup may have been
+                # the reason we resumed the older plan in the first place.
+                self._notify_formation(space_id)
                 return _formation_result(results)
 
             space = self.store.read_space(space_id)

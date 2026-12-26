@@ -133,3 +133,23 @@ def test_frequent_fast_attempts_do_not_starve_earlier_retries(store, project_db)
     runtime.now = lambda: last + timedelta(minutes=30)
     assert runtime.form_space("test")["ran"]
     assert store.load_episode(first)["staged_attempts"] == 2
+
+
+def test_resuming_an_interrupted_plan_rechecks_waiting_cold_arrivals(
+    store, project_db, monkeypatch
+):
+    from memos.project_memory import entry_publish
+
+    runtime = queue._settled_runtime(store, project_db, queue._staging_hub())
+    with monkeypatch.context() as patch:
+        patch.setattr(entry_publish, "_finish", Mock(side_effect=ConnectionError))
+        assert runtime.flush("test")["formation"]["reason"] == "STORE_UNAVAILABLE"
+
+    queue._add(runtime, "starter", "Keep a ten second pool timeout.", run=False)
+    (fresh,) = runtime.acceptance.close_open("test")
+    queue._drain(runtime)
+    monkeypatch.setattr(runtime, "_notify_formation", Mock())
+    assert runtime.form_space("test")["ran"]
+    assert store.load_episode(fresh)["awaiting_formation"]
+    runtime._notify_formation.assert_called_once_with("test")
+    assert fresh in runtime.form_space("test")["moved"]
