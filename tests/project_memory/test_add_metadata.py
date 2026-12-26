@@ -1,3 +1,5 @@
+import pytest
+
 from memos.project_memory.add_limits import LengthSettings, count_units
 from memos.project_memory.add_merge import attach_metadata, topic_metadata
 from memos.project_memory.judge import ModelError
@@ -97,11 +99,11 @@ def test_a_still_overlong_answer_is_cut_at_a_sentence_with_a_warning():
     assert warning == "METADATA_TRUNCATED:topic-1"
 
 
-def test_nothing_usable_falls_back_to_the_name_with_a_warning():
+def test_failed_validation_preserves_last_nonempty_fields_with_a_warning():
     invented = {"summary": "导出重试", "description": _status("重试 99 次")}
     metadata, warning = _meta(Writer(invented, invented))
-    assert "99" not in metadata["topic_description"] and metadata["topic_summary"]
-    assert warning == "METADATA_FALLBACK:topic-1"
+    assert metadata == {"topic_summary": "导出重试", "topic_description": invented["description"]}
+    assert warning == "METADATA_UNVALIDATED:topic-1"
 
 
 def test_strip_explicit_plans_without_retrying_or_counting_them_against_storage():
@@ -194,7 +196,7 @@ def test_attach_metadata_writes_into_the_plan_and_collects_warnings():
     assert fallback["warnings"] == ["METADATA_FALLBACK:topic-1"]
     assert fallback["assignments"][0]["metadata"] == {
         "topic_summary": "导出重试",
-        "topic_description": "",
+        "topic_description": "导出重试",
     }
 
 
@@ -303,16 +305,87 @@ def test_tiny_budget_prioritizes_latest_episode_over_details():
     assert "simultaneous or undated" in writer.inputs[0]["briefing"]
 
 
-def test_failed_refresh_keeps_old_overview_without_appending_facts():
+def test_failed_refresh_uses_latest_text_when_retry_returns_nothing():
     old = {"topic_summary": "优化导出，减少中断", "topic_description": "等待联调。"}
     broken = {"summary": "已完成联调", "description": _status("1. 增加重试\n2. 上线")}
     out, warning = _meta(Writer(broken, ModelError("offline")), dict(_topic(), **old))
-    assert warning == "METADATA_FALLBACK:topic-1" and out == old
+    assert warning == "METADATA_UNVALIDATED:topic-1"
+    assert out == {"topic_summary": broken["summary"], "topic_description": broken["description"]}
+
+
+def test_publish_last_nonempty_field_within_budget_after_failed_correction():
+    from memos.project_memory.judge import ModelRequestError
+
+    plan = {"assignments": [{"topic": _topic(), "episodes": _episodes()}]}
+    for key, limit in [("summary", 10), ("description", 35)]:
+        field = f"topic_{key}"
+        first = {"summary": "导出已上线", "description": "暂无标签"}
+        for retry, prefix in [
+            ({key: "终稿。未校验。" * 50}, "终稿"),
+            ({key: " "}, first[key]),
+            (ModelRequestError("offline"), first[key]),
+        ]:
+            out = attach_metadata(Writer(first, retry), plan, LIMITS, field=field)
+            (assignment,) = out["assignments"]
+            text = assignment["metadata"][field]
+            assert text.startswith(prefix) and count_units(text) <= limit
+            assert not assignment.get("metadata_failed")
+            assert out["warnings"] == ["METADATA_UNVALIDATED:topic-1"]
+
+
+def test_description_can_be_cut_even_when_the_budget_cannot_fit_section_headers():
+    limits = LengthSettings(description_base=3, description_cap=3)
+    raw = {"description": _status("灰度已通过。")}
+    out, warning = topic_metadata(
+        Writer(raw, raw), _topic(), _episodes(), limits, field="topic_description"
+    )
+    assert 0 < count_units(out["topic_description"]) <= 3
+    assert warning == "METADATA_TRUNCATED:topic-1"
+
+
+def test_joint_refresh_tracks_each_last_nonempty_field_independently():
+    writer = Writer({"summary": "已发布"}, {"description": "未分段"})
+    out, warning = _meta(writer)
+    assert out == {"topic_summary": "已发布", "topic_description": "未分段"}
+    assert warning == "METADATA_UNVALIDATED:topic-1"
+
+
+def test_empty_replies_publish_fallback_unless_both_requests_failed():
+    from memos.project_memory.judge import ModelOutputError, ModelRequestError
+
+    plan = {
+        "assignments": [{"topic": _topic(), "episodes": _episodes(), "metadata_failed": True}],
+        "warnings": [],
+    }
+    for answers in [
+        ({}, {}),
+        ({"summary": " "}, ModelOutputError("empty")),
+        (ModelRequestError("offline"), {}),
+        ({}, ModelRequestError("offline")),
+    ]:
+        out = attach_metadata(Writer(*answers), plan, field="topic_summary")
+        (assignment,) = out["assignments"]
+        assert not assignment.get("metadata_failed")
+        assert assignment["metadata"] == {"topic_summary": "导出重试"}
+    with pytest.raises(ModelRequestError):
+        attach_metadata(
+            Writer(ModelRequestError("offline"), ModelRequestError("offline")),
+            plan,
+            field="topic_summary",
+        )
+
+
+def test_partial_empty_joint_reply_preserves_both_new_and_existing_text():
+    out, warning = _meta(
+        Writer({"summary": "新目标"}, {}), dict(_topic(), topic_description="旧正文。")
+    )
+    assert out == {"topic_summary": "新目标", "topic_description": "旧正文。"}
+    assert warning == "METADATA_FALLBACK:topic-1"
 
 
 def test_new_topic_fallback_never_promotes_a_draft():
     out, _ = _meta(Writer({}, {}), dict(_topic(), deliverable="导出容错"))
-    assert out == {"topic_summary": "导出容错", "topic_description": ""}
+    assert out == {"topic_summary": "导出容错", "topic_description": "导出容错"}
 
 
 def test_corrects_status_in_summary_and_list_in_description():
@@ -564,7 +637,6 @@ def test_soft_retry_keeps_the_shorter_valid_answer_without_forcing_truncation():
     initial = {"summary": "改进导出", "description": _status("甲" * 850)}
     for answer, expected in [
         (ModelError("offline"), initial),
-        (dict(initial, description=_status("阈值 99")), initial),
         (dict(initial, description=_status("乙" * 900)), initial),
         (
             dict(initial, description=_status("乙" * 820)),
@@ -650,13 +722,13 @@ def test_hard_limit_keeps_current_progress_and_discards_plans():
     assert count_units(status) <= 35 and warning == "METADATA_TRUNCATED:topic-1"
 
 
-def test_compression_cannot_remove_a_required_section_from_a_valid_first_answer():
+def test_invalid_compression_publishes_the_latest_nonempty_prose():
     status = _status("甲" * 820)
     initial = {"summary": "改进导出", "description": status}
     writer = Writer(initial, dict(initial, description="灰度已完成。"))
     out, warning = _meta(writer, limits=LengthSettings())
     assert len(writer.inputs) == 2
-    assert out["topic_description"] == status and warning is None
+    assert out["topic_description"] == "灰度已完成。" and warning == "METADATA_UNVALIDATED:topic-1"
 
 
 def test_briefing_reminder_follows_long_inputs_with_or_without_route_scoring():
@@ -925,3 +997,61 @@ def test_legacy_headings_are_read_but_new_sections_use_english_labels():
         assert parts == ["按批导出。", "导出验证通过。"]
         assert _render_description(parts) == _status("导出验证通过。", "按批导出。")
         assert _description_parts(_render_description(parts)) == parts
+
+
+@pytest.mark.parametrize("key", ["summary", "description"])
+def test_invalid_json_overview_keeps_last_plain_text_without_logging_or_routing_it(caplog, key):
+    from unittest.mock import Mock
+
+    from memos.project_memory.entry_budget import guarded
+    from memos.project_memory.judge import ModelHub
+
+    retry = "private-overview " * 50
+    field = "topic_" + key
+    llm = Mock()
+    llm.generate.side_effect = ["first answer", retry]
+    scores = {}
+    pending = [{"kind": "timeline", "draft_id": "d", "content": "灰度完成。"}]
+    with caplog.at_level("INFO"):
+        out, warning = guarded(
+            lambda: topic_metadata(
+                ModelHub(llm, jev={}),
+                _topic(),
+                _episodes(),
+                LIMITS,
+                field=field,
+                scores=scores,
+                pending=pending,
+            ),
+            lambda: None,
+            5,
+        )
+    assert llm.generate.call_count == 2
+    assert out[field].startswith("private-overview") and not scores
+    assert count_units(out[field]) <= (10 if key == "summary" else 35)
+    assert warning == "METADATA_UNVALIDATED:topic-1"
+    assert "private-overview" not in caplog.text
+
+
+def test_raw_output_is_local_to_requested_field_and_survives_a_provider_outage():
+    from unittest.mock import Mock
+
+    from memos.project_memory.judge import ModelHub
+
+    llm = Mock()
+    llm.generate.side_effect = ["Plain overview", TimeoutError(), TimeoutError()]
+    out, warning = topic_metadata(
+        ModelHub(llm, jev={}), _topic(), _episodes(), field="topic_summary"
+    )
+    assert out == {"topic_summary": "Plain overview"}
+    assert warning == "METADATA_UNVALIDATED:topic-1"
+
+
+def test_invalid_compression_keeps_last_text_even_with_unsupported_numbers():
+    initial = {"summary": "改进导出", "description": _status("甲" * 850)}
+    text = _status("阈值 99")
+    result, warning = _meta(
+        Writer(initial, dict(initial, description=text)), limits=LengthSettings()
+    )
+    assert result["topic_description"] == text
+    assert warning == "METADATA_UNVALIDATED:topic-1"

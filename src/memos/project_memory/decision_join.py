@@ -238,8 +238,7 @@ def apply_existing_joins(
     cur: Any, space: str, batch: dict, ids: dict, scoped: dict
 ) -> tuple[dict, set]:
     """Independent confirmations never join the dependency graph of a queued edit."""
-    from .decision_actions import discard
-    from .decision_status import _read, _snapshot, apply_status
+    from .decision_status import _read, _snapshot, apply_status, standalone_draft
     from .decision_targets import follow_target, lineage
 
     existing = {k: t for k, t in batch.get("joins", {}).items() if t in batch["snapshot"]}
@@ -255,33 +254,34 @@ def apply_existing_joins(
             source if operation.get("target_mode") == "fixed" else follow_target(chain, source, row)
         )
         resolved[key] = target
-    prior = _read(cur, space, sorted(set(resolved.values())), lock=True, selected=[])
+    candidates = set(resolved.values()) | set(existing.values())
+    prior = _read(cur, space, sorted(candidates), lock=True, selected=[])
     current = {r["id"]: r for r in prior}
     receipts = batch.setdefault("join_results", {})
-    joins = {}
+    joins, updates = {}, {}
     for key, target in resolved.items():
         row = batch["rows"][key]
         operation = batch.get("confirmations", {}).get(key, {})
         witness = operation.get("confirmed_content") or batch["basis"][existing[key]]["content"]
-        if (
-            target not in current
-            or current[target]["status"] not in (0, 1)
-            or not confirmed(current[target]["content"], witness)
-        ):
-            discard(key, join=True)
-            receipts[row["draft_id"]] = []
-            continue
-        row["extra"]["confirmed_content"] = witness
-        joins[key] = target
-        receipts[row["draft_id"]] = [target]
-    if joins:
-        part = {
-            "rows": {k: batch["rows"][k] for k in joins},
-            "snapshot": _snapshot(prior),
-            "joins": joins,
-            "updates": {},
-        }
-        affected.update(apply_status(cur, space, part, ids, scoped, validated=prior))
+        # A concurrent edit can invalidate the confirmation on the new head.
+        # Preserve it on the revision actually seen, never on changed terms.
+        for candidate in (target, existing[key]):
+            old = current.get(candidate)
+            if old and old["status"] in (0, 1) and confirmed(old["content"], witness):
+                row["extra"]["confirmed_content"] = witness
+                joins[key] = candidate
+                receipts[row["draft_id"]] = [candidate]
+                break
+        else:
+            updates[key] = standalone_draft()
+            receipts[row["draft_id"]] = [key]
+    part = {
+        "rows": {k: batch["rows"][k] for k in existing},
+        "snapshot": _snapshot(prior),
+        "joins": joins,
+        "updates": updates,
+    }
+    affected.update(apply_status(cur, space, part, ids, scoped, validated=prior))
     return {
         **batch,
         "rows": {k: r for k, r in batch["rows"].items() if k not in existing},

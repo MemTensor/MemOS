@@ -11,7 +11,7 @@ from memos.project_memory.add_attachment import pending_formation_plans
 from memos.project_memory.store import RetrievalStore, Scope
 from tests.project_memory import test_add_entries as entries
 from tests.project_memory.helpers import drain
-from tests.project_memory.test_add_runtime import _runtime
+from tests.project_memory.test_add_runtime import _fail_overview_projection, _runtime
 from tests.project_memory.test_add_topics import _add
 
 
@@ -69,18 +69,12 @@ def test_slow_then_invalid_overview_hides_persisted_entries(add_store, project_d
             assert topic["id"] not in {hit.data["id"] for hit in hits}
         finally:
             release.set()
-        assert future.result(timeout=10)["reason"] == "MODEL_CALL_FAILED"
-    assert not reader.get(scope, topic["id"])
-    assert not _ids(runtime)
-    runtime.hub.write.side_effect = write
-    assert runtime.form_space(space, force=True)["ran"]
+        assert future.result(timeout=10)["ran"]
+    assert reader.get(scope, topic["id"])
     assert _ids(runtime) == [topic["id"]]
     assert add_store.load_episode(eid)["outcome"] == "committed"
     (published,) = add_store.read_topics(space)
-    assert (
-        published["topic_description"]
-        == "**Current approach**\nUse a shared pool.\n\n**Latest progress**\n- Connection pool sizing"
-    )
+    assert published["topic_summary"] and published["topic_description"]
     assert [d["id"] for d in published["decisions"]] == [topic["decisions"][0]["id"]]
 
 
@@ -192,21 +186,38 @@ def test_rewrite_publishes_only_labeled_status_and_excludes_plans(
     assert _ids(runtime) == [topic["id"]]
 
 
+def test_invalid_nonempty_overviews_publish_on_the_first_formation(add_store, project_db, space):
+    from collections import Counter
+
+    runtime, eid = _staged(add_store, project_db)
+    write = runtime.hub.write.side_effect
+    attempts = Counter()
+
+    def invalid(scope, prompt, inputs):
+        if scope != "episode.metadata":
+            return write(scope, prompt, inputs)
+        field = inputs["field"]
+        attempts[field] += 1
+        key = field.removeprefix("topic_")
+        return {key: f"Pool settings.\nPass {attempts[field]}."}
+
+    runtime.hub.write.side_effect = invalid
+    assert runtime.form_space(space)["ran"]
+    (topic,) = add_store.read_topics(space)
+    assert attempts == {"topic_summary": 2, "topic_description": 2}
+    assert topic["committed_at"]
+    assert topic["topic_summary"] == topic["topic_description"] == "Pool settings.\nPass 2."
+    assert _ids(runtime) == [topic["id"]]
+    assert add_store.load_episode(eid)["outcome"] == "committed"
+    assert not pending_formation_plans(add_store, space)
+
+
 def test_original_task_tracks_published_topic_through_overview_exhaustion(
-    add_store, project_db, space
+    add_store, project_db, space, monkeypatch
 ):
     from tests.project_memory.helpers import task_status
 
     runtime, eid = _staged(add_store, project_db)
-    write = runtime.hub.write.side_effect
-
-    def invalid(scope, prompt, inputs):
-        if scope == "episode.metadata":
-            return {
-                "summary": "Pool sizing",
-                "description": "**Current approach**\nUse 999 connections.\n\n**Latest progress**\n- Ready.",
-            }
-        return write(scope, prompt, inputs)
 
     def check(state, ids):
         for result in (runtime.status("t1", "member"), task_status(add_store, project_db, "t1")):
@@ -220,7 +231,7 @@ def test_original_task_tracks_published_topic_through_overview_exhaustion(
                 assert not project.get("error")
 
     check("running", [])
-    runtime.hub.write.side_effect = invalid
+    restore = _fail_overview_projection(monkeypatch)
     assert runtime.form_space(space)["reason"] == "MODEL_CALL_FAILED"
     (topic,) = add_store.read_topics(space)
     tid = topic["id"]
@@ -242,7 +253,7 @@ def test_original_task_tracks_published_topic_through_overview_exhaustion(
         assert partial["receipt_topic_ids"] == [tid]
         assert "formation_entry_receipt" not in partial["organize_result"]
     assert add_store.load_episode(eid)["stage"] == 5
-    runtime.hub.write.side_effect = write
+    restore()
     assert runtime.form_space(space, force=True)["ran"]
     check("completed", [tid])
     assert add_store.load_episode(eid)["receipt_topic_ids"] == [tid]

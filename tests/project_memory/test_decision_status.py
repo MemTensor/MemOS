@@ -255,17 +255,17 @@ def test_other_space_and_replay_are_excluded(setup):
     assert replay["decision_batch"]["updates"] == {}
 
 
-def test_invalid_judgment_cannot_publish_default_active(setup):
+def test_invalid_judgment_keeps_incoming_decision(setup):
     store, _, _, _, space, _ = setup
     hub = Mock()
     hub.write.return_value = {"actions": []}
     changes = prepare_merge(hub, stage(store, space, "bad", 2, "pool"), store=store)
     assert hub.write.call_count == 2
-    assert changes["draft_entries"]["bad"]["entries"] == []
+    assert changes["draft_entries"]["bad"]["entries"]
     commit(store, changes)
     with store.transaction(readonly=True) as cur:
         cur.execute("SELECT count(*) AS n FROM project_entries")
-        assert cur.fetchone()["n"] == 0
+        assert cur.fetchone()["n"] == 1
 
 
 def test_attached_and_staged_workers_preserve_ids(setup):

@@ -70,13 +70,10 @@ def test_model_failure_keeps_unrelated_timeline_and_only_retries_decision(monkey
         "staging_episode": episode,
     }
 
-    def append(topic, ep, draft, touched, **kwargs):
-        touched.add("event")
-
-    monkeypatch.setattr(add_merge, "prepare_timeline", append)
     with checkpoints({}, Mock()):
         changes = add_merge.prepare_merge(Mock(), plan)
-    assert changes["draft_entries"]["progress"]["entries"] == ["event"]
+    (event,) = changes["draft_entries"]["progress"]["entries"]
+    assert event.startswith("timeline_")
     advance_plan(plan, changes, changes["model_failures"])
     assert timeline["committed"] and not decision["committed"]
     assert "retry_entry_ids" not in decision

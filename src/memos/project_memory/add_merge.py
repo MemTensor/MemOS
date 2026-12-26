@@ -30,7 +30,14 @@ from .entry_routing import (
     entry_text,
     routed_assignments,
 )
-from .judge import ModelError, ModelRequestError, fill, log_model_issue, model_failure_category
+from .judge import (
+    ModelError,
+    ModelRequestError,
+    OverviewTextError,
+    fill,
+    log_model_issue,
+    model_failure_category,
+)
 from .merge_common import _extend, _identity
 from .merge_experience import prepare_experiences
 from .merge_timeline import prepare_timeline
@@ -221,7 +228,7 @@ _KEY = re.compile(
 def _apply_timeline(
     topic: dict, episodes: list[dict], enabled: frozenset[str]
 ) -> tuple[list[dict], dict[str, dict]]:
-    """Apply Timeline drafts in order, keeping all Decisions as context."""
+    """Append Timeline drafts by stable ID, independent of Decision processing."""
     ordered = sorted(
         (
             (ep, draft)
@@ -232,24 +239,20 @@ def _apply_timeline(
         ),
         key=lambda pair: (timeline_order(pair[1]), pair[0]["id"], pair[1]["draft_id"]),
     )
-    # Use all the input decisions, including later statements, already committed drafts
-    # and the decisions handled by plan_status.
-    decisions = [
-        *topic.get("decisions", []),
-        *(draft for ep in episodes for draft in ep["drafts"] if draft["kind"] == "decision"),
-    ]
+    events = []
     written: dict[str, dict] = {}
     for episode, draft in ordered:
         if draft["kind"] != "timeline":
             continue
-        touched: set[str] = set()
-        prepare_timeline(topic, episode, draft, touched, decisions=decisions)
+        event = prepare_timeline(topic["id"], episode, draft)
+        events.append(event)
         written[draft["draft_id"]] = {
             "kind": draft["kind"],
             "episode_id": episode["id"],
-            "entries": sorted(touched),
+            "entries": [event["id"]],
         }
-    if topic.get("timeline"):
+    if events:
+        topic["timeline"] = _extend(topic.get("timeline") or [], events, "timeline")
         topic["timeline"].sort(key=timeline_order)
     return [draft for _, draft in ordered], written
 
@@ -800,7 +803,7 @@ def _fit_description(value: str, limit: int) -> str:
         return cut_at_sentence(value, limit)[0]
     remaining = limit - count_units(_render_description([""] * len(parts)))
     if remaining < len(parts):
-        return ""
+        return cut_at_sentence(value, limit)[0]
     # Fit short sections first so a long approach cannot crowd out progress.
     for offset, index in enumerate(sorted(range(len(parts)), key=lambda i: count_units(parts[i]))):
         allowance = remaining // (len(parts) - offset)
@@ -872,13 +875,8 @@ def _metadata_error(out: Any, inputs: dict, room: dict[str, int]) -> str | None:
 def _fallback(topic: dict) -> dict[str, str]:
     summary = (topic.get("topic_summary") or "").strip()
     description = _without_plan(topic.get("topic_description"))
-    if not summary or _field_error(summary, summary=True):
-        summary = (topic.get("deliverable") or "").strip() or topic["topic_name"]
-    parts = _description_parts(description)
-    prose = "\n".join(parts) if parts else description
-    if _field_error(prose, summary=False) or description == summary:
-        description = ""
-    return {"summary": summary, "description": description}
+    identity = (topic.get("deliverable") or "").strip() or topic["topic_name"]
+    return {"summary": summary or identity, "description": description or identity}
 
 
 _ROUTING_RULES = """## Assess each draft separately
@@ -1032,7 +1030,8 @@ def topic_metadata(
     scoring travels with the summary and never waits for a description.
 
     A valid answer over a section target or storage limit gets one compression attempt. Invalid output
-    gets corrective feedback. Never use the entry list as a fallback overview.
+    gets corrective feedback. If neither answer validates, publish the last nonempty
+    text per field within budget. Never use the entry list as a fallback overview.
     For multi-Topic Episodes, collect scores from the first usable reply. Missing scores
     never trigger a retry and the compression pass cannot change a scored assignment.
     """
@@ -1058,6 +1057,8 @@ def topic_metadata(
         room = {requested: room[requested]}
     prompt = _metadata_prompt(material, room)
     usable, warning = None, None
+    latest: dict[str, str] = {}
+    request_failures = 0
     inputs = dict(material)
     for attempt in (1, 2):
         action = "retry" if attempt == 1 else "fallback"
@@ -1071,18 +1072,26 @@ def topic_metadata(
                 attempt=attempt,
                 error=exc,
             )
-            if field and attempt == 2 and usable is None and isinstance(exc, ModelRequestError):
-                # The S4 provider window survives a new worker. An unreachable
-                # service supplied neither an invalid field nor routing scores.
-                raise
+            if field and isinstance(exc, OverviewTextError):
+                # A plain response is unambiguous only for single-field S4 requests.
+                latest[requested] = exc.text
+                usable = None
+            if isinstance(exc, ModelRequestError):
+                request_failures += 1
+                # Keep the provider retry window only if neither request reached the model.
+                if request_failures == 2:
+                    raise
             continue
-        if (
-            "description" in room
-            and isinstance(metadata, dict)
-            and isinstance(metadata.get("description"), str)
-        ):
-            metadata = {**metadata, "description": _without_plan(metadata["description"])}
+        if isinstance(metadata, dict):
+            for key in room:
+                value = metadata.get(key)
+                if isinstance(value, str) and value.strip():
+                    latest[key] = value.strip()
+            if "description" in room and isinstance(metadata.get("description"), str):
+                metadata = {**metadata, "description": _without_plan(metadata["description"])}
         if error := _metadata_error(metadata, material, room):
+            # A failed compression can still supply a newer answer.
+            usable = None
             log_model_issue("episode.metadata", "validation", action=action, attempt=attempt)
             raw = metadata.get("description") if isinstance(metadata, dict) else None
             parts = (
@@ -1114,6 +1123,7 @@ def topic_metadata(
             if "summary" in room and count_units(usable["summary"]) <= room["summary"]:
                 candidate["summary"] = usable["summary"]
             if _metadata_error(candidate, material, room):
+                usable = None
                 continue
         usable = candidate
         parts = _description_parts(usable["description"]) if "description" in room else None
@@ -1122,16 +1132,24 @@ def topic_metadata(
             break
     else:
         if usable is None:
-            usable = _fallback(topic)
-            warning = f"METADATA_FALLBACK:{topic.get('id')}"
-        elif any(count_units(usable[key]) > room[key] for key in room):
+            # Preserve prose only. An invalid overview cannot supply routing decisions.
+            warning = (
+                "METADATA_UNVALIDATED" if latest.keys() == room.keys() else "METADATA_FALLBACK"
+            )
+            values = {**_fallback(topic), **latest}
+            return (
+                {
+                    f"topic_{key}": cut_at_sentence(values[key], limit)[0]
+                    for key, limit in room.items()
+                },
+                f"{warning}:{topic.get('id')}",
+            )
+        if any(count_units(usable[key]) > room[key] for key in room):
             warning = f"METADATA_TRUNCATED:{topic.get('id')}"
         if "summary" in room:
             usable["summary"] = cut_at_sentence(usable["summary"], room["summary"])[0]
         if "description" in room:
             usable["description"] = _fit_description(usable["description"], room["description"])
-            if not usable["description"]:
-                warning = f"METADATA_FALLBACK:{topic.get('id')}"
     return {f"topic_{key}": usable[key] for key in room}, warning
 
 
@@ -1199,10 +1217,7 @@ def attach_metadata(
             scores=scores[topic["id"]],
             field=field,
         )
-        if warning and warning.startswith("METADATA_FALLBACK:"):
-            assignment["metadata_failed"] = True
-        else:
-            assignment.pop("metadata_failed", None)
+        assignment.pop("metadata_failed", None)
         if "topic_updates" in out:
             out["topic_updates"][topic["id"]] = assignment["metadata"].copy()
         if warning and warning not in warnings:

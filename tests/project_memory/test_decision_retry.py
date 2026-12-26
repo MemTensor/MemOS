@@ -150,7 +150,7 @@ def test_malformed_field_cannot_poison_checkpoint():
 
 
 @pytest.mark.parametrize("recover", [False, True])
-def test_invalid_action_repaired_or_dropped_in_one_claim(setup, monkeypatch, recover, caplog):
+def test_invalid_action_repaired_or_inserted_in_one_claim(setup, monkeypatch, recover, caplog):
     monkeypatch.setenv("PROJECT_MEMORY_DECISION_STATUS_TOP_K", "16")
     monkeypatch.setenv("PROJECT_MEMORY_DECISION_SELECT", "true")
     monkeypatch.setenv("PROJECT_MEMORY_DECISION_PARTIAL", "true")
@@ -194,10 +194,8 @@ def test_invalid_action_repaired_or_dropped_in_one_claim(setup, monkeypatch, rec
     assert ("s4_invalid_action" in caplog.text) == (not recover)
     receipt = episode["result"]
     assert not receipt.get("rejected_decisions")
-    assert receipt.get("failed_decisions", {}) == (
-        {} if recover else {"batch": "DECISION_VALIDATION_FAILED"}
-    )
-    assert ("DECISION_VALIDATION_FAILED" in receipt["warnings"]) == (not recover)
+    assert not receipt.get("failed_decisions")
+    assert "DECISION_VALIDATION_FAILED" not in receipt["warnings"]
     with store.transaction() as cur:
         cur.execute("SELECT count(*) AS n FROM project_entries")
-        assert cur.fetchone()["n"] == 1 + int(recover)
+        assert cur.fetchone()["n"] == 2

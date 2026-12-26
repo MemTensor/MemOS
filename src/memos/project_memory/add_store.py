@@ -253,7 +253,7 @@ def record_event(
 
 def read_space(cursor: Any, space_id: str, *, lock: bool = False) -> dict[str, Any] | None:
     """A Space row with Add's Formation state under its historical names, and the database
-    clock. `staged_since_last_formation` counts the Episodes staged after the last Formation
+    clock. Unlocked reads also count Episodes staged after the last Formation
     (Formation stamps its own changes and spaces.last_formation_time with one clock)."""
     cursor.execute(sql.read_space(lock), (space_id,))
     return cursor.fetchone()
@@ -497,14 +497,21 @@ class PostgresAddStore:
         return staged
 
 
+def load_episode_header(
+    cursor: Any, episode_id: str, *, lock: bool = False
+) -> dict[str, Any] | None:
+    """Read the Episode and its job without fetching or reconstructing source messages."""
+    cursor.execute(sql.load_episode(lock), (episode_id,))
+    row = cursor.fetchone()
+    return episode_view(row) if row is not None else None
+
+
 def load_episode(cursor: Any, episode_id: str, *, lock: bool = False) -> dict[str, Any] | None:
     """One Episode view with its messages (annotated, message_seq order, each with its
     `attachments` and their parse state) and Turns; `lock` takes the add_jobs row FOR UPDATE."""
-    cursor.execute(sql.load_episode(lock), (episode_id,))
-    row = cursor.fetchone()
-    if row is None:
+    episode = load_episode_header(cursor, episode_id, lock=lock)
+    if episode is None:
         return None
-    episode = episode_view(row)
     cursor.execute(
         sql.EPISODE_MESSAGES,
         (

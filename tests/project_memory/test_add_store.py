@@ -221,3 +221,23 @@ def test_an_installed_zh_configuration_is_used_without_zhparser():
         with store.transaction() as cursor:
             cursor.execute(f'DROP SCHEMA "{schema}" CASCADE')
         store.pool.closeall()
+
+
+def test_space_write_fence_locks_only_space_and_skips_formation_count(add_store):
+    from psycopg2.errors import LockNotAvailable
+
+    from memos.project_memory.add_store import read_space
+
+    with add_store.transaction() as cur:
+        cur.execute("INSERT INTO spaces(id, project_id, space_name) VALUES ('s', 'project', 'S')")
+    with add_store.transaction() as cur:
+        row = read_space(cur, "s", lock=True)
+        assert row["commit_clock"] and row["clear_time"] is None
+        with pytest.raises(LockNotAvailable), add_store.transaction() as other:
+            other.execute("SELECT id FROM spaces WHERE id='s' FOR UPDATE NOWAIT")
+        # Even a read of an empty add_jobs takes ACCESS SHARE until transaction end.
+        cur.execute(
+            "SELECT 1 FROM pg_locks WHERE pid=pg_backend_pid() AND relation='add_jobs'::regclass"
+        )
+        assert not cur.fetchone()
+    assert add_store.read_space("s")["staged_since_last_formation"] == 0

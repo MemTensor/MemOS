@@ -39,9 +39,9 @@ def test_join_validates_only_exact_content_before_appending(setup, monkeypatch, 
     assert not db.commit(store, later).get("entries_failed")
     rows = fetch(store)
     assert ("bob" in rows[text]["user_ids"]) == (not changed)
-    assert "bob" not in rows[RULE]["user_ids"]
+    assert ("bob" in rows[RULE]["user_ids"]) == changed
     assert rows[text]["extra"]["item_version"] == (2 if kind == "modify" else 1)
-    assert later["draft_entries"]["bob"]["entries"] == ([] if changed else [root_of(race)])
+    assert later["draft_entries"]["bob"]["entries"] == [root_of(seed) if changed else root_of(race)]
     if not changed:
         extra = rows[text]["extra"]
         assert extra["sources"][-1]["confirmed_content"] == "validity: 1 day"
@@ -126,3 +126,20 @@ def test_legacy_revision_requires_a_single_verified_replacement_edge(setup):
     assert "bob" in rows[RULE]["user_ids"]
     assert "bob" not in rows["No access"]["user_ids"]
     assert "bob" not in rows["Settled dispute"]["user_ids"]
+
+
+def test_join_without_a_surviving_target_preserves_the_incoming_draft(setup):
+    store, _, _, _, space, _ = setup
+    seed = prepare(store, member(store, space, "seed", 1, RULE))
+    db.commit(store, seed)
+    content = "I confirm validity: 1 day"
+    later = prepare(
+        store, member(store, space, "bob", 5, content), lambda old, key: [join(key, old[0]["id"])]
+    )
+    with store.transaction() as cur:
+        cur.execute("DELETE FROM project_entries WHERE id=%s", (root_of(seed),))
+    assert not db.commit(store, later).get("entries_failed")
+    rows = fetch(store)
+    assert list(rows) == [content]
+    assert rows[content]["embedding"] is not None
+    assert later["draft_entries"]["bob"]["entries"] == [rows[content]["id"]]

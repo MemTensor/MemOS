@@ -353,9 +353,7 @@ def test_invalid_confirmation_cannot_authorize_an_unsupported_create():
         {"answers": {"x": "matched", "x:d4": "partial:d4.c1"}, "extra": True},
     ],
 )
-def test_recovery_cannot_upgrade_partial_or_negative_choices_to_whole_replacements(
-    selection, write
-):
+def test_only_resolved_candidates_can_receive_a_full_overwrite(selection, write):
     hub = Mock()
     old = [dict(event("d4", 1), content="Pool is 8. Timeout is 10 seconds."), event("d3", 1)]
     incoming = [dict(event("x", 2), content="Pool is 4."), event("y", 3)]
@@ -376,6 +374,14 @@ def test_recovery_cannot_upgrade_partial_or_negative_choices_to_whole_replacemen
         isolate_actions=True,
         retained={},
     )
+    if selection.get("x") == "matched" and selection.get("x:d4") in (
+        "partial:d4.c1",
+        {"choice": "partial:d4.c1"},
+    ):
+        assert updates["d4"]["target_id"] == "x" and updates["x"]["write_type"] == "overwrite"
+        assert updates["y"]["write_type"] == "create"
+        hub.write.assert_called_once()
+        return
     assert "d4" not in updates and "reject" in updates["x"]
     assert updates["y"]["write_type"] == "create"
     assert hub.write.call_count == 2

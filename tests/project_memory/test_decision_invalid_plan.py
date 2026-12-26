@@ -52,7 +52,7 @@ def test_multiple_retirements_validate_target_type_before_hashing():
         [],
     ],
 )
-def test_invalid_successor_drops_its_entire_component_but_keeps_a_valid_overwrite(invalid):
+def test_invalid_successor_isolated_from_valid_overwrite(invalid):
     hub = Mock()
     hub.write.return_value = {
         "actions": [
@@ -71,11 +71,16 @@ def test_invalid_successor_drops_its_entire_component_but_keeps_a_valid_overwrit
         for call in hub.write.call_args_list[1:]
         for r in call.args[2]["new_decisions"]
     )
-    assert "a" not in changes and "reject" in changes["x"] and "reject" in changes["y"]
+    if "a" in changes:
+        assert changes["a"]["target_id"] == "x" and changes["x"]["write_type"] == "overwrite"
+        assert "updated_content" not in changes["x"]
+    else:
+        assert "reject" in changes["x"]
+    assert "reject" in changes["y"]
     assert changes["b"]["target_id"] == "z" and changes["z"]["write_type"] == "overwrite"
 
 
-def test_unverified_split_keeps_old_rule_and_independent_create():
+def test_failed_split_uses_new_draft_and_preserves_independent_create():
     from tests.project_memory import test_decision_retained as partial
 
     old, new, updates, split = partial._case()
@@ -86,7 +91,8 @@ def test_unverified_split_keeps_old_rule_and_independent_create():
         "retained_verified": {"D1": False},
     }
     changes = judge_batch(hub, [old], [new, event("x", 3)], retained=parts, isolate_actions=True)
-    assert not parts and "D1" not in changes and "reject" in changes["D2"]
+    assert not parts and changes["D1"]["target_id"] == "D2"
+    assert changes["D2"]["write_type"] == "overwrite"
     assert changes["x"]["status"] == 0
 
 
@@ -228,7 +234,7 @@ def test_guarded_json_repair_shares_action_budget_and_keeps_valid_siblings(
 
 
 @pytest.mark.parametrize("bad", ["old_quote", "inherit_from"])
-def test_full_rewrite_retry_keeps_pinned_modify_and_valid_sibling(bad):
+def test_full_rewrite_retry_keeps_pinned_target_and_valid_sibling(bad):
     from tests.project_memory import test_decision_retained as partial
 
     old, new, updates, split = partial._case()
@@ -267,12 +273,13 @@ def test_full_rewrite_retry_keeps_pinned_modify_and_valid_sibling(bad):
     )
     assert hub.write.call_count == 2
     _, prompt, data = hub.write.call_args.args
+    assert "[user]\n{inputs}" in prompt
     assert data["full_rewrites"] == {"D2": "D1"} and "full_rewrites" in prompt
     assert data["existing_decisions"] == [old] and data["new_decisions"] == [new]
     assert result["x"]["write_type"] == "create" and not retained
     assert result["D1"]["target_id"] == "D2"
-    assert result["D2"]["updated_content"] == full and result["D2"]["inherit_from"] == [("D1", 0)]
-    assert result["D2"]["write_type"] == "modify" and result["D2"]["target_mode"] == "fixed"
+    assert result["D2"]["updated_content"] == full and result["D2"]["inherit_from"] == []
+    assert result["D2"]["write_type"] == "overwrite" and result["D2"]["target_mode"] == "fixed"
 
 
 @pytest.mark.parametrize("parent,text", [("b", "wrong"), ("a", " "), ("a", "bad\x00")])
@@ -298,7 +305,8 @@ def test_full_rewrite_cannot_switch_parent_or_store_unusable_text(parent, text):
         },
     ]
     result = judge_batch(hub, [event("a", 1), event("b", 1)], [event("x", 2)], isolate_actions=True)
-    assert set(result) == {"x"} and "reject" in result["x"]
+    assert set(result) == {"a", "x"} and result["a"]["target_id"] == "x"
+    assert result["x"]["write_type"] == "overwrite" and "updated_content" not in result["x"]
 
 
 def test_invalid_parent_on_hot_retry_uses_server_pinned_original():
@@ -320,7 +328,7 @@ def test_invalid_parent_on_hot_retry_uses_server_pinned_original():
     ]
     result = judge_batch(hub, [event("a", 1)], [new], isolate_actions=True)
     assert hub.write.call_args.args[2]["full_rewrites"] == {"x": "a"}
-    assert result["x"]["write_type"] == "modify"
+    assert result["x"]["write_type"] == "overwrite"
 
 
 @pytest.mark.parametrize("kind", ["overwrite", "modify"])
@@ -356,28 +364,26 @@ def test_replace_with_bad_clause_rewrites_only_the_authorized_pair(kind):
     assert hub.write.call_args.args[2]["full_rewrites"] == {"b": "a"}
     assert dependencies == {"b": ["a"]}
     assert result["b"]["updated_content"] == "Pool now open Fridays."
-    assert result["b"]["write_type"] == "modify"
+    assert result["b"]["write_type"] == "overwrite"
 
 
 @pytest.mark.parametrize("partial", [False, True])
-@pytest.mark.parametrize("repair", ["overwrite", "modify"])
-def test_overwrite_retry_names_all_conflicts_and_accepts_either_valid_repair(partial, repair):
+def test_overwrite_ignores_stale_modify_fields_without_retry(partial):
     hub = Mock()
-    edge = change("d0", "archived", "d1")
-    action = dict(change("d1", "active"), write_type="overwrite")
-    fields = {
-        "updated_content": "pool",
-        "inherit_from": ["d0"],
-        "scope_from": "d0",
-        "scope_quote": "pool",
+    hub.write.return_value = {
+        "actions": [
+            change("d0", "archived", "d1"),
+            dict(
+                change("d1", "active"),
+                write_type="overwrite",
+                updated_content="obsolete",
+                inherit_from=["d0.s99"],
+                scope_quote="obsolete",
+                scope_from="d0",
+            ),
+        ],
+        "partial_replacements": [],
     }
-    corrected = action
-    if repair == "modify":
-        corrected = dict(action, write_type=repair, updated_content="pool", inherit_from=["d0"])
-    hub.write.side_effect = [
-        {"actions": [edge, {**action, **fields}], "partial_replacements": []},
-        {"actions": [edge, corrected], "partial_replacements": []},
-    ]
     result = judge_batch(
         hub,
         [event("d0", 1)],
@@ -385,29 +391,14 @@ def test_overwrite_retry_names_all_conflicts_and_accepts_either_valid_repair(par
         retained={} if partial else None,
         isolate_actions=True,
     )
-    _, prompt, data = hub.write.call_args.args
-    error = data["validation_error"]
-    assert all(word in error for word in (*fields, "d1", "overwrite", "remove", "modify"))
-    assert "full_rewrites" not in data
-    assert "A value change for the whole" not in prompt
-    assert result["d1"]["write_type"] == repair
-    assert result["d1"].get("inherit_from") == ([("d0", 0)] if repair == "modify" else None)
+    hub.write.assert_called_once()
+    assert result["d0"]["target_id"] == "d1" and result["d1"]["write_type"] == "overwrite"
+    assert not {"updated_content", "inherit_from", "scope_quote", "scope_from"}.intersection(
+        result["d1"]
+    )
 
 
-def test_overwrite_never_accepts_rewritten_text_even_on_retry():
-    hub = Mock()
-    hub.write.return_value = {
-        "actions": [
-            change("d0", "archived", "d1"),
-            dict(change("d1", "active"), write_type="overwrite", updated_content="pool"),
-        ]
-    }
-    result = judge_batch(hub, [event("d0", 1)], [event("d1", 2)], isolate_actions=True)
-    assert "d0" not in result and "reject" in result["d1"]
-    assert "remove updated_content" in hub.write.call_args.args[2]["validation_error"]
-
-
-def test_one_correction_identifies_each_malformed_overwrite_in_the_batch():
+def test_batch_overwrites_do_not_repeat_successful_operations():
     first = dict(change("d2", "active"), write_type="overwrite")
     second = dict(change("d3", "active"), write_type="overwrite")
     edges = [change("d0", "archived", "d2"), change("d1", "archived", "d3")]
@@ -429,9 +420,117 @@ def test_one_correction_identifies_each_malformed_overwrite_in_the_batch():
         [event("d2", 2), event("d3", 2), event("d4", 2)],
         isolate_actions=True,
     )
-    feedback = hub.write.call_args.args[2]
-    assert [r["id"] for r in feedback["new_decisions"]] == ["d2", "d3"]
-    assert "d2: remove updated_content" in feedback["validation_error"]
-    assert "d3: remove inherit_from" in feedback["validation_error"]
+    hub.write.assert_called_once()
+    assert "updated_content" not in result["d2"] and "inherit_from" not in result["d3"]
     assert result["d4"]["write_type"] == "create"
     assert all(result[k]["write_type"] == "overwrite" for k in ("d2", "d3"))
+
+
+@pytest.mark.parametrize("target", ["a", "latest"])
+def test_failed_modify_rewrites_whole_body_without_revalidating_inheritance(target):
+    hub = Mock()
+    first = dict(
+        change("b", "active"), write_type="modify", updated_content="old", inherit_from=["a.s99"]
+    )
+    hub.write.side_effect = [
+        {"actions": [change("a", "archived", "b"), first]},
+        {
+            "actions": [
+                {
+                    "id": "b",
+                    "target_id": target,
+                    "updated_content": "Use pool_v62 for exports.",
+                    "inherit_from": ["a.s99"],
+                }
+            ]
+        },
+    ]
+    result = judge_batch(
+        hub,
+        [event("a", 1)],
+        [event("b", 2)],
+        retained={},
+        isolate_actions=True,
+        history_matches={"b": [{"id": "a", "pending": True}]},
+    )
+    assert hub.write.call_count == 2
+    assert result["a"]["target_id"] == "b"
+    assert result["b"]["write_type"] == "overwrite"
+    assert result["b"]["updated_content"] == "Use pool_v62 for exports."
+    assert result["b"]["inherit_from"] == []
+
+
+def test_legacy_retry_with_repeated_bad_reference_publishes_replacement():
+    hub = Mock()
+    hub.write.return_value = {
+        "actions": [
+            change("a", "archived", "b"),
+            dict(
+                change("b", "active"),
+                write_type="modify",
+                updated_content="Export 50 photos",
+                inherit_from=["a.s99"],
+            ),
+        ]
+    }
+    result = judge_batch(hub, [event("a", 1)], [event("b", 2)], isolate_actions=True)
+    assert result["b"]["write_type"] == "overwrite"
+    assert result["b"]["updated_content"] == "Export 50 photos"
+    assert result["b"]["inherit_from"] == []
+
+
+@pytest.mark.parametrize("style", ["missing", "explicit", "latest", "direct"])
+def test_consecutive_overwrites_keep_intermediate_drafts_and_one_head(style):
+    hub = Mock()
+    ids = ["a", "b", "c", "d"]
+    new = [dict(event(key, i), subject="Export limit") for i, key in enumerate(ids, 2)]
+    actions = [] if style == "direct" else [change("old", "archived", "a")]
+    for i, key in enumerate(ids):
+        parent = {
+            "explicit": ids[i - 1],
+            "latest": "latest",
+            "missing": None,
+            "direct": ids[i - 1] if i else "old",
+        }[style]
+        actions.append(
+            dict(
+                change(key, "active", parent if i or style == "direct" else None),
+                write_type="overwrite",
+            )
+        )
+    hub.write.return_value = {"actions": actions}
+    result = judge_batch(hub, [event("old", 1)], new, isolate_actions=True)
+    assert {k for k, v in result.items() if v.get("status") == 0} == {"d"}
+    for k in ["old", "a", "b", "c"]:
+        assert result[k]["status"] == 1 and result[k]["target_id"] == "d"
+    hub.write.assert_called_once()
+
+
+def test_missing_predecessor_cannot_change_another_subject():
+    hub = Mock()
+    hub.write.return_value = {
+        "actions": [
+            change("old", "archived", "a"),
+            dict(change("a", "active"), write_type="overwrite"),
+            dict(change("b", "active"), write_type="overwrite"),
+        ]
+    }
+    new = [dict(event("a", 2), subject="Exports"), dict(event("b", 3), subject="Imports")]
+    result = judge_batch(hub, [event("old", 1)], new, isolate_actions=True)
+    assert result["old"]["target_id"] == "a" and result["a"]["status"] == 0
+
+
+def test_redundant_content_cannot_invalidate_a_batch_overwrite():
+    hub = Mock()
+    hub.write.return_value = {
+        "actions": [
+            *(change(k, "archived", "d4") for k in ("d0", "d1", "d2", "d3")),
+            dict(change("d4", "active"), write_type="overwrite", content="ignored copy"),
+        ]
+    }
+    changes = judge_batch(
+        hub, [event("d0", 1)], [event(f"d{i}", i + 1) for i in range(1, 5)], isolate_actions=True
+    )
+    assert changes["d4"]["status"] == 0
+    assert all(changes[k]["target_id"] == "d4" for k in ("d0", "d1", "d2", "d3"))
+    hub.write.assert_called_once()

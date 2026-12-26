@@ -43,6 +43,16 @@ def _failure(did: str, edit: dict, tid: str, version: int) -> dict:
     return failure
 
 
+def _preserve_draft(did: str, edit: dict, tid: str, version: int) -> dict:
+    """Retry from S2 once. This stale operation cannot attest to the new content."""
+    retry = _failure(did, edit, tid, version)
+    # Equal item versions can still have different revision histories. No lock wait
+    # can restore the old target, so mark this operation for an independent insert.
+    retry.pop("deferred", None)
+    retry["experience_actions"][edit["target_id"]]["preserve_draft"] = True
+    return retry
+
+
 def _apply(current: ExperienceCard, target: ExperienceCard, edit: dict) -> dict:
     data = edit["input"]
     source = data["evidence"]
@@ -99,7 +109,13 @@ def _rebase(
     for did, edit in actions:
         current = _card_from(latest, {"space_id": now.space_id}, tid)
         target = experience_history.select(current, edit.get("target_revision_id"))
-        if target is None:
+        # Pruning history may reuse an old ordinal for a different live version.
+        if target is None or (
+            edit.get("target_revision_id")
+            and target is current
+            and target.version != edit["expected_version"]
+        ):
+            failures.append(_preserve_draft(did, edit, tid, stored_version))
             continue
         if edit["action"] in MODIFICATIONS:
             # Siblings were prepared successively on a private snapshot. A
@@ -120,12 +136,11 @@ def _rebase(
                 current, source, edit.get("target_revision_id")
             )
             if target is None:
+                failures.append(_preserve_draft(did, edit, tid, stored_version))
                 continue
             edit = {**edit, "target_revision_id": revision}
         if edit["action"] not in MODIFICATIONS and not still_applies(edit, target):
-            logger.info(
-                "Invalid experience confirmation skipped draft=%s target=%s", did, target.id
-            )
+            failures.append(_preserve_draft(did, edit, tid, stored_version))
             continue
         latest.update(_apply(current, target, edit))
         applied = True

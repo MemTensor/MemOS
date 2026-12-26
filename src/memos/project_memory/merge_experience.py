@@ -24,7 +24,7 @@ from .entry_checkpoint import memo
 from .entry_recall import DEFAULT_LIMIT
 from .experience_action import MODIFICATIONS, operation, reuse
 from .experience_scope import prepare_splits, resolve_retries, select_scope
-from .judge import ModelError, log_model_issue, model_failure_category, noul
+from .judge import ModelError, ModelOutputError, log_model_issue, model_failure_category, noul
 from .merge_common import _submitters, citation_keys, cited_anchors, rejected_keys
 from .topic_context import _number, invalid_action_retries, topic_cards
 from .types import (
@@ -213,68 +213,76 @@ _BATCH_SIZE = 10
 _MAX_WORKERS = 4
 
 
-def _validate_batch(replies: object, ids: set[str]) -> list[dict]:
-    """Reject a partial/invalid batch before any of its actions reach the evidence guard."""
-    if not isinstance(replies, list) or not replies:
-        raise ModelError("exp.merge returned no actions")
-    seen = set()
-    for reply in replies:
-        if not isinstance(reply, dict) or set(reply) - {
-            "confirmed_fields",
-            "target_revision_id",
-            "topic_ids",
-        } != {
-            "action",
-            "target_id",
-            "card",
-            "reason",
-        }:
-            raise ModelError("exp.merge returned an incomplete action")
-        action, target, merged = reply["action"], reply["target_id"], reply["card"]
+def _validate_action(reply: dict) -> None:
+    """Check the full action contract on the first response for a target."""
+    if set(reply) - {
+        "confirmed_fields",
+        "target_revision_id",
+        "topic_ids",
+    } != {
+        "action",
+        "target_id",
+        "card",
+        "reason",
+    }:
+        raise ModelError("exp.merge returned an incomplete action")
+    action, merged = reply["action"], reply["card"]
+    if (
+        not isinstance(action, str)
+        or action not in EXP_ACTIONS
+        or not isinstance(reply["reason"], str)
+        or not reply["reason"].strip()
+    ):
+        raise ModelError("exp.merge returned an invalid action or reason")
+    if "confirmed_fields" in reply:
+        fields = reply["confirmed_fields"]
         if (
-            not isinstance(action, str)
-            or action not in EXP_ACTIONS
-            or not isinstance(reply["reason"], str)
-            or not reply["reason"].strip()
+            action != EXP_CONFIRM
+            or not isinstance(fields, list)
+            or not fields
+            or any(not isinstance(f, str) or f not in MERGE_CARD_FIELDS for f in fields)
         ):
-            raise ModelError("exp.merge returned an invalid action or reason")
-        if action == EXP_ADD and target is None:
-            if len(replies) != 1:
-                raise ModelError("ordinary add cannot accompany a match")
-        elif not isinstance(target, str) or not target or target in seen:
-            raise ModelError("exp.merge returned a duplicate or invalid target")
-        elif target not in ids:
-            raise ModelError("exp.merge returned an out-of-batch target")
-        seen.add(target)
-        if "confirmed_fields" in reply:
-            fields = reply["confirmed_fields"]
-            if (
-                action != EXP_CONFIRM
-                or not isinstance(fields, list)
-                or not fields
-                or any(not isinstance(f, str) or f not in MERGE_CARD_FIELDS for f in fields)
-            ):
-                raise ModelError("exp.merge returned invalid confirmed_fields")
-        if action in (EXP_CONFIRM, EXP_ADD):
-            if merged is not None:
-                raise ModelError("add/confirm require a null card")
-            continue
-        if not isinstance(merged, dict) or set(merged) != set(MERGE_CARD_FIELDS):
-            raise ModelError("exp.merge returned an incomplete card")
-        if any(
-            not isinstance(merged[k], str) or not merged[k].strip()
-            for k in ("task", "problem", "apply_steps")
-        ):
-            raise ModelError("exp.merge omitted a required card field")
-        if any(
-            merged[k] is not None and not isinstance(merged[k], str)
-            for k in ("apply_conditions", "failed_attempt", "why", "validation")
-        ):
-            raise ModelError("exp.merge returned invalid card text")
-    return replies
+            raise ModelError("exp.merge returned invalid confirmed_fields")
+    if action in (EXP_CONFIRM, EXP_ADD):
+        if merged is not None:
+            raise ModelError("add/confirm require a null card")
+        return
+    if not isinstance(merged, dict) or set(merged) != set(MERGE_CARD_FIELDS):
+        raise ModelError("exp.merge returned an incomplete card")
+    if any(
+        not isinstance(merged[k], str) or not merged[k].strip()
+        for k in ("task", "problem", "apply_steps")
+    ):
+        raise ModelError("exp.merge omitted a required card field")
+    if any(
+        merged[k] is not None and not isinstance(merged[k], str)
+        for k in ("apply_conditions", "failed_attempt", "why", "validation")
+    ):
+        raise ModelError("exp.merge returned invalid card text")
 
 
-_DROPPED = "dropped"
+def _rewrite(reply: dict, previous: dict) -> dict:
+    """The first attempt selected the operation. Accept just the card text on retry."""
+    card = reply.get("card")
+    if not isinstance(card, dict):
+        raise ModelError("exp.merge rewrite requires a card")
+    text = {
+        field: value
+        for field in MERGE_CARD_FIELDS
+        if isinstance(value := card.get(field), str) and value.strip()
+    }
+    if not text:
+        raise ModelError("exp.merge rewrite requires card text")
+    topic_ids = reply.get("topic_ids")
+    reason = reply.get("reason") or previous.get("reason")
+    return {
+        "target_id": reply["target_id"],
+        "target_revision_id": reply.get("target_revision_id"),
+        "action": previous["action"],
+        "topic_ids": previous.get("topic_ids") if topic_ids is None else topic_ids,
+        "card": text,
+        "reason": reason if isinstance(reason, str) and reason.strip() else previous["action"],
+    }
 
 
 def _repair_actions(
@@ -288,13 +296,13 @@ def _repair_actions(
 ) -> list[dict]:
     """Keep valid siblings and repair only the outstanding candidate(s).
 
-    A malformed confirmation is terminal. A failed action must not turn into the
-    default add merely because no match survived validation.
+    A malformed confirmation supplies no evidence. If no operation survives across all
+    batches, the caller stores one independent card from the extracted draft.
     """
     accepted = {}
+    rewrites = {}
     pending = batch
     feedback = None
-    dropped = False
     attempts = 1 + invalid_action_retries()
 
     def report(action: str, error: ModelError) -> None:
@@ -316,25 +324,37 @@ def _repair_actions(
                 pending,
                 quote=quote,
                 validation_error=feedback,
+                full_rewrites={k: v["action"] for k, v in rewrites.items()},
                 context=context,
             )
+        except ModelOutputError as exc:
+            report("fallback", exc)
+            break
         except ModelError as exc:
             report("propagate", exc)
             raise
-        available = {c.id for c in pending}
+        available = {c.id: c for c in pending}
+        previous = rewrites.copy()
         invalid = set()
         unaddressed = False
         failure = None
         for reply in replies if isinstance(replies, list) and replies else [None]:
             try:
-                if isinstance(reply, dict):
-                    kind = reply.get("action")
-                    if kind is None or (isinstance(kind, str) and not kind.strip()):
-                        reply = {**reply, "action": EXP_UPDATE}
-                _validate_batch([reply], available)
-                target = reply["target_id"]
-                if target is None and len(replies) > 1:
-                    raise ModelError("ordinary add cannot accompany a match")
+                if not isinstance(reply, dict):
+                    raise ModelError("exp.merge returned an incomplete action")
+                target = reply.get("target_id")
+                kind = reply.get("action")
+                if kind == EXP_ADD and target is None:
+                    if len(replies) > 1 or previous:
+                        raise ModelError("ordinary add cannot accompany a match")
+                elif not isinstance(target, str) or target not in available:
+                    raise ModelError("exp.merge returned an out-of-batch target")
+                rewrite = previous.get(target)
+                if kind is None or (isinstance(kind, str) and not kind.strip()):
+                    kind = rewrite["action"] if rewrite else EXP_UPDATE
+                    reply = {**reply, "action": kind}
+                if rewrite and kind != rewrite["action"]:
+                    raise ModelError("exp.merge rewrite must keep the selected operation")
                 if target in accepted:
                     raise ModelError("only one action per target is allowed")
                 revision = reply.get("target_revision_id")
@@ -350,24 +370,32 @@ def _repair_actions(
                 elif revision is not None:
                     # Echoing a displayed ID does not turn a latest edit into a pinned one.
                     reply = {**reply, "target_revision_id": None}
-                if reply.get("confirmed_fields"):
-                    candidate = next(c for c in pending if c.id == target)
-                    if any(not getattr(candidate, f) for f in reply["confirmed_fields"]):
-                        raise ModelError("exp.merge cannot confirm absent content")
-                if reply["action"] in MODIFICATIONS:
-                    candidate = next(c for c in pending if c.id == target)
+                if rewrite:
+                    reply = _rewrite(reply, rewrite)
+                if isinstance(kind, str) and kind in MODIFICATIONS:
                     assigned = [t["id"] for t in (context or {}).get(card.id, {}).get("topics", ())]
-                    reply = {
-                        **reply,
-                        "split_topics": select_scope(reply, candidate.topic_ids, assigned),
-                    }
+                    split = select_scope(reply, available[target].topic_ids, assigned)
+                    if rewrite:
+                        if split != rewrite["split_topics"]:
+                            raise ModelError("exp.merge rewrite must keep the selected topics")
+                    else:
+                        # Bind only edits with a valid target, revision and membership.
+                        rewrites[target] = {**reply, "split_topics": split}
+                        _validate_action(reply)
+                    reply = {**reply, "split_topics": split}
+                else:
+                    _validate_action(reply)
+                    if reply.get("confirmed_fields") and any(
+                        not getattr(available[target], f) for f in reply["confirmed_fields"]
+                    ):
+                        raise ModelError("exp.merge cannot confirm absent content")
                 accepted[target] = reply
+                rewrites.pop(target, None)
             except ModelError as exc:
                 item = reply if isinstance(reply, dict) else {}
                 target = item.get("target_id")
                 if item.get("action") == EXP_CONFIRM:
-                    dropped = True
-                    report("skip", exc)
+                    report("fallback", exc)
                     continue
                 failure = exc
                 if isinstance(target, str) and target in available:
@@ -380,10 +408,9 @@ def _repair_actions(
             c for c in pending if c.id not in accepted and (unaddressed or c.id in invalid)
         ]
         if not remaining or attempt == attempts:
-            report("skip", failure)
-            dropped = True
+            report("fallback", failure)
             logger.warning(
-                "Invalid experience action dropped index=%d count=%d attempt=%d",
+                "Invalid experience action fallback index=%d count=%d attempt=%d",
                 index,
                 len(pending),
                 attempt,
@@ -392,7 +419,18 @@ def _repair_actions(
         report("retry", failure)
         feedback = str(failure)
         pending = remaining
-    return [*accepted.values(), *([{"action": _DROPPED}] if dropped else [])]
+    # Only the initial, scoped operation can authorize an edit. Never take a
+    # destination or text from a failed rewrite, even when it returns a valid ID.
+    for target, edit in rewrites.items():
+        accepted[target] = {
+            "target_id": target,
+            "action": edit["action"],
+            "target_revision_id": edit.get("target_revision_id"),
+            "split_topics": edit["split_topics"],
+            "card": {k: getattr(card, k) for k in MERGE_CARD_FIELDS if getattr(card, k)},
+            "reason": edit["action"],
+        }
+    return list(accepted.values())
 
 
 def _merge_batch(
@@ -558,11 +596,14 @@ def _prepare_experience(
     unavailable = set()
     for candidate in candidates:
         edit = (draft.get("experience_actions") or {}).get(candidate.id)
+        if edit and edit.get("preserve_draft"):
+            # The original target still exists but changed before commit. Omit
+            # this action so the shared draft is inserted once if no sibling wrote it.
+            continue
         view, pinned = experience_history.addressed(
             candidate, redacted, (edit or {}).get("target_revision_id")
         )
         if view is None:
-            replies.append({"action": _DROPPED})
             logger.info(
                 "Unresolved experience revision skipped draft=%s target=%s",
                 draft["draft_id"],
@@ -572,11 +613,9 @@ def _prepare_experience(
         if view is candidate:
             view, pinned = experience_history.as_of(candidate, message, pinned)
             if view is None:
-                # An independent add is still legal. A late match with no
-                # predecessor cannot be turned into a second active card.
+                # An earlier draft without a predecessor must not overwrite a newer card.
                 unavailable.add(candidate.id)
                 if edit:
-                    replies.append({"action": _DROPPED})
                     continue
                 view = candidate
         if pinned:
@@ -617,11 +656,9 @@ def _prepare_experience(
     # card even if another batch matched. Keep all opposed targets for their sources.
     separate = False
     blocked = ""
-    dropped = False
     for reply in replies:
         action = reply["action"]
-        if action == _DROPPED:
-            dropped = True
+        if action == "dropped":  # Checkpoints written before draft fallback.
             continue
         if reply.get("target_id") in unavailable and action != EXP_ADD:
             logger.info(
@@ -630,7 +667,6 @@ def _prepare_experience(
                 reply["target_id"],
                 action,
             )
-            dropped = True
             continue
         target = by_id.get(reply.get("target_id"))
         if target is not None:
@@ -656,7 +692,7 @@ def _prepare_experience(
                 edit["split_topics"] = scope
         operations.append((action, target, merged, reply["reason"] or guard_reason))
     # A prior successful match still suppresses ordinary adds on a partial retry.
-    missed = not dropped and not operations and not draft.get("committed_entry_ids")
+    missed = not operations and not draft.get("committed_entry_ids")
     if missed or (separate and not any(op[0] == "add_opposed" for op in operations)):
         operations.append((EXP_ADD, None, None, blocked))
     author = draft["authors"][0]
