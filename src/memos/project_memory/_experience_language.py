@@ -46,13 +46,16 @@ def _prose(text: str | None) -> str:
     return "\n".join(lines)
 
 
-def episode_language(rows: list[dict]) -> str:
-    from memos.mem_reader.read_multi_modal import detect_lang
+def user_sample(rows: list[dict]) -> str:
+    """Give the writer a bounded user excerpt, never an inferred language label."""
+    from .extract.timeline_checks import latest_user_sample
 
-    def prose_for(roles: set[str]) -> str:
-        return "\n".join(_prose(row["content"]) for row in rows if row["role"] in roles).strip()
-
-    return detect_lang(prose_for({"user", "member"}) or prose_for({"assistant", "agent"}))
+    for row in reversed(rows):
+        if row["role"] in ("user", "member"):
+            prose = _prose(row.get("content"))
+            if sample := latest_user_sample([{"role": row["role"], "content": prose}]):
+                return sample
+    return ""
 
 
 def card_language(card: ExperienceCard) -> str:
