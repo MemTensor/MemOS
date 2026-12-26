@@ -1209,7 +1209,7 @@ def plan_status(
     for retry in pinned:
         target = retry["required_target"]
         if not target:
-            changes[retry["id"]] = discard(retry["id"])
+            changes[retry["id"]] = discard(retry["id"], code="DECISION_TARGET_MISSING")
             continue
         selected = [r for r in old if r["id"] == target or r["parent_decision_id"] == target]
         with entry_checkpoint.decision_versions(labels, snapshot):
@@ -1228,6 +1228,7 @@ def plan_status(
                 "kind": "decision",
                 "entries": [],
                 "rejection_reason": change["reject"],
+                **({"failure_code": change["failure_code"]} if "failure_code" in change else {}),
             }
             del changes[label]
     joins = {by_label[k]: by_label[c["join"]] for k, c in changes.items() if "join" in c}

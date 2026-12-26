@@ -47,10 +47,16 @@ def normalize_writes(result: dict, pending: set) -> dict:
     return plan
 
 
-def discard(key: str, *, join: bool = False) -> dict:
+def discard(key: str, *, join: bool = False, code: str = "DECISION_VALIDATION_FAILED") -> dict:
+    """An invalid operation is terminal for this draft, independent of semantic rejection."""
     kind = "join" if join else "write"
-    logger.warning("s4_invalid_action entry_type=decision id=%s action=%s dropped=true", key, kind)
-    return {"reject": f"Invalid Decision {kind}"}
+    logger.warning(
+        "s4_invalid_action entry_type=decision id=%s action=%s reason=%s dropped=true",
+        key,
+        kind,
+        code,
+    )
+    return {"reject": f"Invalid Decision {kind}", "failure_code": code}
 
 
 def independent_actions(

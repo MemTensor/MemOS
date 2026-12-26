@@ -81,6 +81,14 @@ def _mark_committed(
             if draft.get("committed") and topic and topic not in item.get("owners", {}):
                 continue
             draft["committed"] = did not in failed_ids
+            if (
+                "rejection_reason" in item
+                and plan.get("attachment")
+                and plan.get("episode_id") == item["episode_id"]
+            ):
+                # A sibling can retry after this lane is durably complete. Its next
+                # preparation skips committed drafts, so keep the receipt data too.
+                plan.setdefault("decision_skips", {})[did] = item
             owned = failed_entries or set()
             if failures is not None and not draft["committed"]:
                 affected = [
