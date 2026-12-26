@@ -107,3 +107,28 @@ def test_lost_lock_rolls_back_early_s4_publication(store, project_db, monkeypatc
     assert not pending["assignments"][0].get("overview_fields")
     assert not pending.get("s4_committed")
     assert project_db.list_topics("test", published_only=True).total == 0
+
+
+@pytest.mark.parametrize("phase", ["claim", "attach", "defer", "commit"])
+def test_lost_session_prevents_planning_writes(store, project_db, monkeypatch, phase):
+    hub = queue._staging_hub(cluster=phase != "commit", formation_error=phase == "defer")
+    runtime = queue._settled_runtime(store, project_db, hub)
+    staged = store.read_staged("test")
+    target = add_runtime if phase == "commit" else formation_run.FormationPlanning
+    method = "commit_formation" if phase == "commit" else phase
+    original = getattr(target, method)
+
+    def disconnected(*args, **kwargs):
+        _lock_connection().close()
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(target, method, disconnected)
+    assert runtime.form_space("test")["reason"] == "FORMATION_CONFLICT"
+    assert store.read_topics("test") == []
+    assert store.read_space("test")["last_formation_at"] is None
+    assert all(ep["staged_attempts"] == 0 for ep in store.read_staged("test"))
+    assert all(
+        not store.load_episode(ep["id"])["organize_result"].get("formation_plan") for ep in staged
+    )
+    if phase == "claim":
+        assert not any(call.args[0] == "episode.formation" for call in hub.write.call_args_list)

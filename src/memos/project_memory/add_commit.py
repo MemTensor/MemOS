@@ -1061,6 +1061,8 @@ def _partial(cursor, plan, changes, failures, owner, field, now):
 
 def commit_formation(store: PostgresAddStore, changeset: dict) -> dict:
     """Write a Space-level Formation that no new Episode carries, under the Space gate."""
+    from .formation_run import check_formation_session
+
     space = changeset["space_id"]
     formation = changeset.get("formation")
     if changeset.get("episode_id") is not None or not formation:
@@ -1098,6 +1100,7 @@ def commit_formation(store: PostgresAddStore, changeset: dict) -> dict:
                 )
                 if not cursor.fetchone():
                     raise StaleSnapshot("Formation planning lost ownership")
+        check_formation_session(space, cur=cursor)
         now = scope["commit_clock"]
         for row in scoped.values():
             _fence(scope, row["accept_time"])

@@ -183,6 +183,7 @@ class FormationRun:
     def claim(self, force: bool) -> tuple[dict | None, str | None]:
         with self.store.transaction() as cur:
             scope = lock_space(cur, self.space, self.owner, "formation_claim")
+            check_formation_session(self.space, cur=cur)
             owner = load_episode(cur, self.owner, lock=True)
             if not scope or not owner or owner["space_id"] != self.space:
                 return None, "FORMATION_REJECTED"
@@ -299,6 +300,7 @@ class FormationPlanning:
     def claim(self) -> str | None:
         with self.store.transaction() as cur:
             scope = read_space(cur, self.space, lock=True)
+            check_formation_session(self.space, cur=cur)
             row = load_episode(cur, self.owner, lock=True)
             if not scope or not row or row["outcome"] != "staged":
                 return "FORMATION_CONFLICT"
@@ -332,11 +334,11 @@ class FormationPlanning:
     def attach(self, plan: dict) -> dict:
         """Fence the planning owner, which can differ from the first assigned Episode."""
         from .add_attachment import attach_plan
-        from .add_merge import StaleSnapshot
 
         with self.store.transaction() as cur:
             read_space(cur, self.space, lock=True)
             cur.execute(sql.lock_add_job(), (self.owner,))
+            check_formation_session(self.space, cur=cur)
             cur.execute(sql.PLANNING_HELD, (self.owner, self.space, self.token))
             if not cur.fetchone():
                 raise StaleSnapshot("Formation planning lost ownership")
@@ -345,7 +347,6 @@ class FormationPlanning:
     def defer(self, staged: list[dict], reason: str) -> None:
         """Rotate the entire batch once, preserving the drafts even after repeated outages."""
         from .add_commit import _advance_formation, _fence, _staged_episodes, _write_staged_updates
-        from .add_merge import StaleSnapshot
 
         changes = {
             "space_id": self.space,
@@ -364,6 +365,7 @@ class FormationPlanning:
         with self.store.transaction() as cur:
             scope = lock_space(cur, self.space, self.owner, "formation_defer")
             scoped = _staged_episodes(cur, changes)
+            check_formation_session(self.space, cur=cur)
             cur.execute(sql.PLANNING_HELD, (self.owner, self.space, self.token))
             if not scope or not cur.fetchone():
                 raise StaleSnapshot("Formation planning lost ownership")
