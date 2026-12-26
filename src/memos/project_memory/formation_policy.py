@@ -42,3 +42,12 @@ def maturity(count: int | None) -> float:
     if count is None or count >= MATURE_TOPICS:
         return 1.0
     return max(0, count - COLD_TOPICS) / (MATURE_TOPICS - COLD_TOPICS)
+
+
+def episode_threshold(count: int | None, target: int) -> int:
+    """Start at one, then grow from two to the Space's current volume target."""
+    if count is None or target <= 1:
+        return target
+    if count < COLD_TOPICS:
+        return 1
+    return 2 + int((target - 2) * maturity(count))

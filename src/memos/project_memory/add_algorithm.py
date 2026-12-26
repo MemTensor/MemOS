@@ -16,7 +16,7 @@ from .add_extraction import jsonable
 from .add_limits import LIMITS, count_units, cut_at_sentence
 from .config import enabled_entry_types
 from .formation_judge import creation_choices
-from .formation_policy import participant_topic_counts
+from .formation_policy import episode_threshold, participant_topic_counts
 from .index import reciprocal_rank
 from .judge import TOPIC_JEV_CONFIDENCE, ModelError, log_model_issue, model_failure_category
 from .prompts import TOPIC_LANGUAGE
@@ -1301,9 +1301,30 @@ def formation_due(
     formation_interval: int,
     recent_episodes: int | None = None,
 ) -> bool:
-    """Use Space-wide volume to size the batch and fresh staged work to fill it."""
+    return bool(
+        due_formation_batch(
+            space,
+            staged,
+            now,
+            formation_count=formation_count,
+            formation_interval=formation_interval,
+            recent_episodes=recent_episodes,
+        )
+    )
+
+
+def due_formation_batch(
+    space: dict,
+    staged: list[dict],
+    now: datetime,
+    *,
+    formation_count: int,
+    formation_interval: int,
+    recent_episodes: int | None = None,
+) -> list[dict]:
+    """Keep regular Space batches intact. Only accelerate eligible first attempts."""
     if not staged:
-        return False
+        return []
 
     new = int(space.get("staged_since_last_formation") or 0)
     recent = formation_count if recent_episodes is None else recent_episodes
@@ -1313,10 +1334,23 @@ def formation_due(
         or space.get("first_staged_at")
         or min((ep["staged_at"] for ep in staged if ep.get("staged_at")), key=time_key, default=now)
     )
+    # A fast batch advances the Space clock. Do not restart the waiting
+    # period of Episodes left behind by that batch.
+    fresh = [ep for ep in staged if ep.get("awaiting_formation")]
+    new = max(new, len(fresh))  # S4 may have committed since the Space read.
+    start = min([start, *(ep["staged_at"] for ep in fresh if ep.get("staged_at"))], key=time_key)
     elapsed = max(0, int(now.timestamp() - time_key(start)))
-    reason = (
-        "interval" if elapsed >= formation_interval else "count" if new >= threshold else "wait"
-    )
+    if elapsed >= formation_interval or new >= threshold:
+        batch = staged
+        reason = "interval" if elapsed >= formation_interval else "count"
+    else:
+        # A new speaker must not use up retries for unrelated staged work.
+        batch = [
+            ep
+            for ep in fresh
+            if new >= episode_threshold(ep.get("participant_topic_count"), threshold)
+        ]
+        reason = "participation" if batch else "wait"
     log = logger.debug if reason == "wait" else logger.info
     log(
         "Formation scan space_id=%s new=%d recent=%d base=%d threshold=%d elapsed_s=%d reason=%s",
@@ -1328,7 +1362,7 @@ def formation_due(
         elapsed,
         reason,
     )
-    return reason != "wait"
+    return batch
 
 
 def organize_staged(

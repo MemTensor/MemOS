@@ -31,7 +31,7 @@ from memos.project_dbs.pool import is_pool_busy, wait_for_capacity
 from .add_acceptance import AddAcceptance
 from .add_algorithm import (
     FORMATION_BATCH_SIZE,
-    formation_due,
+    due_formation_batch,
     organize_staged,
 )
 from .add_attachment import pending_formation_plans, pending_formation_spaces
@@ -432,15 +432,17 @@ class EpisodeAddRuntime:
         space_id = space["id"]
         outcome = {"space_id": space_id, "ran": False}
         now = self.now()
-        if not force and not formation_due(
-            space,
-            staged,
-            now,
-            recent_episodes=self.store.recent_episode_count(space_id, now),
-            formation_count=self.settings.formation_count,
-            formation_interval=self.settings.formation_interval,
-        ):
-            return {**outcome, "reason": "NOT_DUE"}
+        if not force:
+            staged = due_formation_batch(
+                space,
+                staged,
+                now,
+                recent_episodes=self.store.recent_episode_count(space_id, now),
+                formation_count=self.settings.formation_count,
+                formation_interval=self.settings.formation_interval,
+            )
+            if not staged:
+                return {**outcome, "reason": "NOT_DUE"}
 
         def prepare():
             candidates, titles, counts = recall_topic_snapshot(self.context, staged)
