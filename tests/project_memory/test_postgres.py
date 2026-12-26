@@ -932,38 +932,52 @@ def test_lifespan_reuses_the_shared_database(service):
         assert app.state.project_retrieval.store.db is service.store.db
 
 
-def test_parallel_episode_reads_share_a_snapshot(service, monkeypatch):
+def test_serial_episode_reads_share_a_snapshot(service, monkeypatch):
     """A commit between text and vector SQL must not change the second read's view."""
-    from threading import Barrier, Event
-
     monkeypatch.setenv("MEMOS_PROJECT_RETRIEVAL_TIME_SCALE", "20")
     store = service.store
     text = store.db.search_episodes_by_fulltext
     vector = store.db.search_episodes_by_embedding
-    started = Barrier(2, timeout=2)
-    committed = Event()
-    backends = set()
+    backends = []
 
     def lexical(cur, *args, **kwargs):
-        backends.add(cur.connection.get_backend_pid())
-        started.wait()
+        backends.append(("text", cur.connection.get_backend_pid()))
         hits = text(cur, *args, **kwargs)
         with sql(store) as writer:
             writer.execute("UPDATE episodes SET episode_summary='changed' WHERE id='ep'")
-        committed.set()
         return hits
 
     def semantic(cur, *args, **kwargs):
-        backends.add(cur.connection.get_backend_pid())
-        started.wait()
-        assert committed.wait(2)
+        backends.append(("vector", cur.connection.get_backend_pid()))
         return vector(cur, *args, **kwargs)
 
     monkeypatch.setattr(store.db, "search_episodes_by_fulltext", lexical)
     monkeypatch.setattr(store.db, "search_episodes_by_embedding", semantic)
     (hit,) = store.search_episodes(Scope("tenant", ("A",)), "release", VECTOR, 5, 0)
-    assert len(backends) == 2
+    assert [name for name, _ in backends] == ["text", "vector"]
+    assert backends[0][1] == backends[1][1]
     assert hit["relativity"] == 1.0
+    assert hit["content"] == "release summary"
+
+
+def test_statement_timeout_preserves_other_reads_on_the_same_connection(service, monkeypatch):
+    monkeypatch.setenv("MEMOS_PROJECT_RETRIEVAL_TIME_SCALE", "1")
+    store = service.store
+    vector = store.db.search_episodes_by_embedding
+    connections = []
+
+    def stalled(cur, *args, **kwargs):
+        connections.append(cur.connection)
+        cur.execute("SELECT pg_sleep(1)")
+
+    def semantic(cur, *args, **kwargs):
+        connections.append(cur.connection)
+        return vector(cur, *args, **kwargs)
+
+    monkeypatch.setattr(store.db, "search_episodes_by_fulltext", stalled)
+    monkeypatch.setattr(store.db, "search_episodes_by_embedding", semantic)
+    (hit,) = store.search_episodes(Scope("tenant", ("A",)), "release", VECTOR, 5, 0)
+    assert len(connections) == 2 and connections[0] is connections[1]
     assert hit["content"] == "release summary"
 
 

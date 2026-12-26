@@ -4,9 +4,7 @@ import re
 
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator
-from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager, nullcontext
-from contextvars import copy_context
 from dataclasses import dataclass
 from time import monotonic
 from types import SimpleNamespace
@@ -63,16 +61,16 @@ class RetrievalUnavailableError(MemOSError):
 
 
 @dataclass
-class PendingEmbedding:
-    """Per-channel read status with a shared query embedding and deadline."""
+class ChannelRead:
+    """Inputs and completion status for one channel. The embedding is already resolved."""
 
     read_deadline: float
-    future: Future[Vector | None]
-    vector_deadline: float
+    vector: Vector | None = None
     partial: bool = False
+    fallback: Callable[[], list[dict]] | None = None
 
 
-_QueryVector = Vector | PendingEmbedding | None
+_QueryVector = Vector | ChannelRead | None
 
 
 @dataclass(frozen=True)
@@ -166,122 +164,46 @@ def _semantic_rows(db, cur, kind, params):
     return [r for r in rows if 1 - r["measure"] >= _MIN_ENTRY_SIMILARITY]
 
 
-class _ParallelReads:
-    """Run one text read on the caller's transaction and siblings on independent cursors."""
+class _SerialReads:
+    """One repeatable-read transaction per channel, one savepoint per search."""
 
-    def __init__(self, db: BaseProjectDB, cur, workers: ThreadPoolExecutor, vector: _QueryVector):
+    def __init__(self, db: BaseProjectDB, cur, vector: _QueryVector):
         self.db = db
         self.cur = cur
-        self.workers = workers
-        self.vector = vector
-        self.deadline = (
-            vector.read_deadline
-            if isinstance(vector, PendingEmbedding)
-            else monotonic() + budget(0.30)
+        self.state = (
+            vector
+            if isinstance(vector, ChannelRead)
+            else ChannelRead(monotonic() + budget(0.30), vector)
         )
-        self.deferred: set[Future] = set()
-        self.snapshot = None
-        if isinstance(db, PostgresProjectDB):
-            # Importing transactions must start before the exporting transaction ends.
-            cur.execute(sql.EXPORT_SNAPSHOT)
-            self.snapshot = cur.fetchone()[0]
 
-    def fulltext(self, read: Callable, timeout_ms: int) -> list | None:
-        # Preserve the snapshot for sibling reads and fusion if this statement fails.
-        try:
-            with db_deadline(self.deadline), self.db.savepoint(self.cur, budget(timeout_ms)):
-                return read(self.cur)
-        except (QueryAbortedError, TimeoutError):
-            return None
-
-    def submit(self, read: Callable, timeout_ms: int, *, semantic: bool = False) -> Future:
-        def run():
-            try:
-                args = ()
-                if semantic:
-                    vector = self.vector
-                    if isinstance(vector, PendingEmbedding):
-                        vector = vector.future.result()  # dispatched only after completion
-                    if vector is None:
-                        return None
-                    args = (vector.values,)
-                if monotonic() >= self.deadline:
-                    return None
-                cutoff = min(self.deadline, monotonic() + budget(timeout_ms / 1000))
-                with db_deadline(cutoff), self.db.transaction(budget(timeout_ms)) as cur:
-                    if monotonic() >= cutoff:
-                        return None
-                    if self.snapshot is not None:
-                        cur.execute(sql.IMPORT_SNAPSHOT, (self.snapshot,))
-                    return read(cur, *args)
-            except Exception as exc:
-                # A timeout or a rejected vector rolls back only this transaction.
-                logger.warning("Project search read unavailable (%s)", type(exc).__name__)
+    def read(
+        self, call: Callable, timeout_ms: int, *, semantic: bool = False
+    ) -> list | tuple | None:
+        vector = self.state.vector
+        args = ()
+        if semantic:
+            if vector is None:
                 return None
-
-        context = copy_context()
-        if not semantic or not isinstance(self.vector, PendingEmbedding):
-            return self.workers.submit(context.run, run)
-
-        # Do not occupy a read worker while waiting for the provider. Register from
-        # the original context so each sibling keeps the request deadline and trace.
-        result = Future()
-        self.deferred.add(result)
-
-        def execute() -> None:
-            if result.set_running_or_notify_cancel():
-                result.set_result(run())
-
-        def dispatch(ready: Future) -> None:
-            if result.cancelled():
-                return
-            if not ready.cancelled() and ready.result() is not None and monotonic() < self.deadline:
-                try:
-                    self.workers.submit(context.run, execute)
-                    return
-                except RuntimeError:  # shutdown while a provider was still running
-                    pass
-            if result.set_running_or_notify_cancel():
-                result.set_result(None)
-
-        self.vector.future.add_done_callback(dispatch)
-        return result
-
-    def collect(self, *reads: Future | None) -> list:
-        # A slow sibling must not hold the exporting transaction open indefinitely.
-        active = [task for task in reads if task is not None]
-        if self.deferred and isinstance(self.vector, PendingEmbedding):
-            # The event loop can be late. The channel independently releases its
-            # transaction at the vector cutoff, even if no callback has run yet.
-            ready, _ = wait(
-                [self.vector.future], timeout=max(0, self.vector.vector_deadline - monotonic())
-            )
-            if not ready:
-                for task in self.deferred:
-                    task.cancel()
-                active = [task for task in active if task not in self.deferred]
-        done, pending = wait(active, timeout=max(0, self.deadline - monotonic()))
-        for future in pending:
-            future.cancel()
-        return [
-            task.result() if task is not None and task in done and not task.cancelled() else None
-            for task in reads
-        ]
+            args = (vector.values,)
+        now = monotonic()
+        if now >= self.state.read_deadline:
+            return None
+        cutoff = min(self.state.read_deadline, now + budget(timeout_ms / 1000))
+        try:
+            with db_deadline(cutoff), self.db.savepoint(self.cur, budget(timeout_ms)):
+                return call(self.cur, *args)
+        except (QueryAbortedError, TimeoutError, ValueError) as exc:
+            # A statement timeout or invalid row must not discard other matches.
+            logger.warning("Project search read unavailable (%s)", type(exc).__name__)
+            return None
 
     def check_results(self, text: tuple, vectors: tuple) -> bool:
         """An empty list is a successful read. None means a read was unavailable."""
-        vector = self.vector
-        if isinstance(vector, PendingEmbedding):
-            # A failed embedding is reported once by the caller, not as a failure
-            # of every channel that successfully fell back to full text.
-            vector = vector.future.result() if vector.future.done() else None
-        results = text + vectors if vector is not None else text
+        results = text + vectors if self.state.vector is not None else text
         if all(result is None for result in results):
             raise RetrievalUnavailableError("All channel reads failed")
-        partial = any(result is None for result in results)
-        if isinstance(self.vector, PendingEmbedding):
-            self.vector.partial = partial
-        return partial
+        self.state.partial = any(result is None for result in results)
+        return self.state.partial
 
 
 def _match_score(row, semantic):
@@ -752,13 +674,40 @@ def _episode_view(episode: Episode) -> dict:
     }
 
 
+def _rank_episodes(lexical, semantic, limit, threshold):
+    ranked = {hit.episode.id: (hit.score / (hit.score + 0.1), hit.episode) for hit in lexical or ()}
+    for hit in semantic or ():
+        if hit.score > ranked.get(hit.episode.id, (0, None))[0]:
+            ranked[hit.episode.id] = (hit.score, hit.episode)
+    ordered = sorted(ranked.values(), key=lambda item: (-item[0], item[1].id))
+    return [
+        {**_episode_view(episode), "relativity": min(1.0, score)}
+        for score, episode in ordered[:limit]
+        if score >= threshold
+    ]
+
+
+def _rank_messages(lexical, semantic, limit, threshold, query):
+    ranked = {}
+    for hits, is_lexical in ((lexical, True), (semantic, False)):
+        for hit in hits:
+            score = hit.score / (hit.score + 0.1) if is_lexical else hit.score
+            current = ranked.get(hit.row.id)
+            if current is None or score > current[0]:
+                ranked[hit.row.id] = (score, hit)
+    hits = sorted(
+        (item for item in ranked.values() if item[0] >= threshold),
+        key=lambda item: -item[0],
+    )
+    return _row_messages(hits, limit, query)
+
+
 class RetrievalStore:
     def __init__(self, db: BaseProjectDB):
         self.db = db
-        self._workers = ThreadPoolExecutor(max_workers=32, thread_name_prefix="memos-project-read")
 
     def close(self) -> None:
-        self._workers.shutdown(wait=False, cancel_futures=True)
+        """The caller owns the database. The store holds no background workers."""
 
     @contextmanager
     def _evidence_cursor(self, existing=None) -> Iterator:
@@ -859,19 +808,16 @@ class RetrievalStore:
             "entry_types": sorted(ENTRY_FIELDS),
         }
         with self.db.transaction(budget(240)) as cur:
-            reads = _ParallelReads(self.db, cur, self._workers, vector)
-            entries = reads.submit(lambda c: _entry_candidates(self.db, c, params), 240)
-            topic_vectors = reads.submit(
+            reads = _SerialReads(self.db, cur, vector)
+            topics = reads.read(lambda c: _ranked(self.db, c, "topic", params), 240)
+            lexical = reads.read(lambda c: _entry_candidates(self.db, c, params), 240)
+            semantic_topics = reads.read(
                 lambda c, v: _semantic_rows(self.db, c, "topic", {**params, "vector": v}),
                 75,
                 semantic=True,
             )
-            entry_vectors = reads.submit(
+            semantic = reads.read(
                 lambda c, v: _entry_candidates(self.db, c, params, v), 75, semantic=True
-            )
-            topics = reads.fulltext(lambda c: _ranked(self.db, c, "topic", params), 240)
-            lexical, semantic_topics, semantic = reads.collect(
-                entries, topic_vectors, entry_vectors
             )
             partial = reads.check_results((topics, lexical), (semantic_topics, semantic))
             text, text_partial = lexical or ([], False)
@@ -1031,34 +977,24 @@ class RetrievalStore:
     ) -> list[dict]:
         spaces = list(scope.spaces or ())
         with self.db.transaction(budget(100)) as cur:
-            reads = _ParallelReads(self.db, cur, self._workers, vector)
-            vectors = reads.submit(
+            reads = _SerialReads(self.db, cur, vector)
+            lexical = reads.read(
+                lambda c: self.db.search_episodes_by_fulltext(
+                    c, spaces, query, limit, filters=filters
+                ),
+                100,
+            )
+            if lexical is not None:
+                reads.state.fallback = lambda: _rank_episodes(lexical, [], limit, threshold)
+            semantic = reads.read(
                 lambda c, v: self.db.search_episodes_by_embedding(
                     c, spaces, v, limit, filters=filters
                 ),
                 45,
                 semantic=True,
             )
-            lexical = reads.fulltext(
-                lambda c: self.db.search_episodes_by_fulltext(
-                    c, spaces, query, limit, filters=filters
-                ),
-                100,
-            )
-            (semantic,) = reads.collect(vectors)
             reads.check_results((lexical,), (semantic,))
-        ranked = {
-            hit.episode.id: (hit.score / (hit.score + 0.1), hit.episode) for hit in lexical or ()
-        }
-        for hit in semantic or ():
-            if hit.score > ranked.get(hit.episode.id, (0, None))[0]:
-                ranked[hit.episode.id] = (hit.score, hit.episode)
-        ordered = sorted(ranked.values(), key=lambda item: (-item[0], item[1].id))
-        return [
-            {**_episode_view(episode), "relativity": min(1.0, score)}
-            for score, episode in ordered[:limit]
-            if score >= threshold
-        ]
+        return _rank_episodes(lexical, semantic, limit, threshold)
 
     def search_messages(
         self,
@@ -1072,53 +1008,42 @@ class RetrievalStore:
         spaces = list(scope.spaces or ())
         top_k = max(20, limit * 3)
         with self.db.transaction(budget(240)) as cur:
-            reads = _ParallelReads(self.db, cur, self._workers, vector)
-            focused = None
-            if focus := _policy_focus(query):
-                focused = reads.submit(
+            reads = _SerialReads(self.db, cur, vector)
+
+            def fulltext(text: str, timeout_ms: int) -> list | None:
+                return reads.read(
                     lambda c: self.db.search_message_rows_by_fulltext(
-                        c, spaces, focus, top_k=top_k, filters=filters
+                        c, spaces, text, top_k=top_k, filters=filters
                     ),
-                    45,
+                    timeout_ms,
                 )
-            messages = reads.submit(
+
+            text = [fulltext(query, 240)]
+            if focus := _policy_focus(query):
+                text.append(fulltext(focus, 45))
+            lexical = [hit for result in text if result is not None for hit in result]
+            if any(result is not None for result in text):
+                reads.state.fallback = lambda: _rank_messages(lexical, [], limit, threshold, query)
+            rows = reads.read(
                 lambda c, v: self.db.search_message_rows_by_embedding(
                     c, spaces, v, top_k=top_k, filters=filters
                 ),
                 75,
                 semantic=True,
             )
-            turns = reads.submit(
+            if rows is not None:
+                reads.state.fallback = lambda: _rank_messages(
+                    lexical, rows, limit, threshold, query
+                )
+            turn_rows = reads.read(
                 lambda c, v: self.db.search_turns_by_embedding(
                     c, spaces, v, top_k=limit, filters=filters
                 ),
                 45,
                 semantic=True,
             )
-            lexical = reads.fulltext(
-                lambda c: self.db.search_message_rows_by_fulltext(
-                    c, spaces, query, top_k=top_k, filters=filters
-                ),
-                240,
-            )
-            extra, rows, turn_rows = reads.collect(focused, messages, turns)
-            text = (lexical, extra) if focused is not None else (lexical,)
-            reads.check_results(text, (rows, turn_rows))
-            lexical = (lexical or []) + (extra or [])
-            semantic = (rows or []) + (turn_rows or [])
-            ranked = {}
-            for hits, is_lexical in ((lexical, True), (semantic, False)):
-                for hit in hits:
-                    score = hit.score / (hit.score + 0.1) if is_lexical else hit.score
-                    current = ranked.get(hit.row.id)
-                    if current is None or score > current[0]:
-                        ranked[hit.row.id] = (score, hit)
-            hits = sorted(
-                (item for item in ranked.values() if item[0] >= threshold),
-                key=lambda item: -item[0],
-            )
-            evidence = _row_messages(hits, limit, query)
-        return evidence
+            reads.check_results(tuple(text), (rows, turn_rows))
+        return _rank_messages(lexical, (rows or []) + (turn_rows or []), limit, threshold, query)
 
     def read_message(
         self,
