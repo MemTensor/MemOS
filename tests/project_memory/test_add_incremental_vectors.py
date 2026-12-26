@@ -215,6 +215,108 @@ def _attached(store, basis):
     return prepare_merge(None, refresh_topic_plan(store, attached))
 
 
+def _legacy_experience(store):
+    from tests.project_memory.test_add_layout import TOPIC
+
+    change = _proposal(store, "first", _seed(store))
+    change["topics"][0]["topic"]["experiences"] = deepcopy(TOPIC["experiences"])
+    db.commit(store, "first", index_changeset(change, _backend(), 3, model_id="model"))
+    # Older writers stored and embedded only the summary, even with conditions on the card.
+    with store.transaction() as cur:
+        cur.execute("""UPDATE project_entries
+                       SET extra=jsonb_set(extra, '{card,apply_conditions}', '"CSV only"')
+                       WHERE entry_type='experience'
+                       RETURNING content, version, update_time, extra""")
+        return cur.fetchone()
+
+
+def test_attached_append_upgrades_legacy_experience_projection_once(store):
+    before = _legacy_experience(store)
+    text = before["content"] + "\nCSV only"
+    embed = _backend((0, 1, 0))
+    change = index_changeset(
+        _attached(store, store.read_topics("space")[0]), embed, 3, model_id="model"
+    )
+    assert text in embed.call_args.args[0]
+    db.commit(store, "attached", change)
+    with store.transaction(readonly=True) as cur:
+        cur.execute("""SELECT content, version, update_time, extra FROM project_entries
+                       WHERE entry_type='experience'""")
+        after = cur.fetchone()
+    assert after["content"] == text
+    assert after["extra"].pop("_projection_key") == add_index.projection_key(text, "model", 3)
+    before["extra"].pop("_projection_key")
+    assert after["extra"] == before["extra"]
+    assert (after["version"], after["update_time"]) == (before["version"], before["update_time"])
+    rows = _rows(store)
+    assert rows[text]["vector"] == rows["池大小设为 16"]["vector"]
+    embed.reset_mock()
+    index_changeset(
+        _proposal(store, "again", store.read_topics("space")[0]), embed, 3, model_id="model"
+    )
+    embed.assert_called_once_with(["progress again"])
+
+
+def test_repair_checks_original_content_even_if_concurrent_text_matches_target(store):
+    before = _legacy_experience(store)
+    change = index_changeset(
+        _attached(store, store.read_topics("space")[0]), _backend((0, 1, 0)), 3, model_id="model"
+    )
+    # Another writer publishes the new text without changing the business version.
+    text = before["content"] + "\nCSV only"
+    with store.transaction() as cur:
+        cur.execute("UPDATE project_entries SET content=%s WHERE entry_type='experience'", (text,))
+    concurrent = _rows(store)
+    with pytest.raises(StaleSnapshot, match="Entry changed before vector repair"):
+        db.commit(store, "attached", change)
+    assert _rows(store) == concurrent
+
+
+def test_shared_legacy_experience_is_repaired_once_per_commit(store):
+    before = _legacy_experience(store)
+    with store.transaction() as cur:
+        cur.execute("""INSERT INTO topics(id,space_id,topic_name,topic_summary,topic_description,
+                       first_chat_time,last_chat_time)
+                       VALUES ('other','space','other','','',now(),now())""")
+        cur.execute("""UPDATE project_entries SET topic_ids=array_append(topic_ids,'other')
+                       WHERE entry_type='experience'""")
+    topics = {topic["id"]: topic for topic in store.read_topics("space")}
+    other = topics.pop("other")
+    change = _proposal(store, "shared", next(iter(topics.values())))
+    change["topics"].append(
+        {
+            "topic": deepcopy(other),
+            "basis": other,
+            "episode_ids": ["shared"],
+            "expected_version": other["version"],
+        }
+    )
+    db.commit(store, "shared", index_changeset(change, _backend(), 3, model_id="model"))
+    assert _rows(store)[before["content"] + "\nCSV only"]["version"] == before["version"]
+
+
+def test_repair_preserves_explicit_manual_experience_text(store):
+    _legacy_experience(store)
+    with store.transaction() as cur:
+        cur.execute("""UPDATE project_entries SET content='Edited summary',
+                       extra=extra || '{"manual_content":"Edited summary"}'
+                       WHERE entry_type='experience'""")
+    embed = _backend()
+    change = index_changeset(
+        _attached(store, store.read_topics("space")[0]), embed, 3, model_id="model"
+    )
+    assert "Edited summary" in embed.call_args.args[0]
+    db.commit(store, "attached", change)
+    repaired = _rows(store)["Edited summary"]
+    # A later evidence-only update must reuse the same text and vector as the repair.
+    embed.reset_mock()
+    change = _proposal(store, "more", store.read_topics("space")[0])
+    change["topics"][0]["topic"]["experiences"][0]["user_ids"].append("bob")
+    db.commit(store, "more", index_changeset(change, embed, 3, model_id="model"))
+    embed.assert_called_once_with(["progress more"])
+    assert _rows(store)["Edited summary"]["vector"] == repaired["vector"]
+
+
 @pytest.mark.parametrize("race", [False, True])
 def test_attached_append_rechecks_reused_model_at_commit(store, race):
     basis = _seed(store, 3)
@@ -234,3 +336,23 @@ def test_attached_append_rechecks_reused_model_at_commit(store, race):
     else:
         db.commit(store, "attached", edit)
         assert _rows(store)["池大小设为 16"]["vector"] == "[1,0,0]"
+
+
+@pytest.mark.parametrize("repair", [False, True])
+def test_unrelated_projection_changes_do_not_rollback_an_attached_append(store, repair):
+    basis = _seed(store, 2)
+    if repair:
+        with store.transaction() as cur:
+            cur.execute("""UPDATE project_entries SET embedding=NULL,extra=extra-'_projection_key'
+                           WHERE content='history 0'""")
+        basis = store.read_topics("space")[0]
+    edit = index_changeset(_attached(store, basis), _backend(), 3, model_id="model")
+    with store.transaction() as cur:
+        cur.execute("""UPDATE project_entries SET version=version+1, content='concurrent',
+                       embedding='[0,1,0]',extra=extra||'{"_projection_key":"new"}'
+                       WHERE content='history 0'""")
+    db.commit(store, "attached", edit)
+    rows = _rows(store)
+    assert rows["concurrent"]["vector"] == "[0,1,0]"
+    assert rows["池大小设为 16"]["vector"] == "[1,0,0]"
+    assert "history 0" not in rows

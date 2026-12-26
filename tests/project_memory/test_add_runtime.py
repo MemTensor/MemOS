@@ -948,7 +948,7 @@ def test_stage3_only_assigns_and_stage4_updates_the_overview(store, project_db):
     ]  # fmt: skip
     (assignment,) = carriers[0]["topic_plan"]["assignments"]
     assert "metadata" not in assignment
-    assert sum(c.args[0] == "episode.metadata" for c in hub.write.call_args_list) == 1
+    assert sum(c.args[0] == "episode.metadata" for c in hub.write.call_args_list) == 2
     assert runtime.status(task, "alice")["status"] == "running"
     drain(project_db, [s4])
     assert runtime.status(task, "alice")["status"] == "completed"
@@ -1710,6 +1710,9 @@ def test_partial_topic_ids_do_not_skip_isolated_overview_retries(store, project_
     assert runtime.form_space("test")["reason"] == "MODEL_CALL_FAILED"
     (topic,) = store.read_topics("test")
     with store.transaction() as cur:
+        # Force the two isolated jobs into the opposite order from their UUIDs.
+        cur.execute("""UPDATE add_jobs SET accept_time=accept_time-interval '1 minute'
+                       WHERE episode_id=(SELECT max(episode_id) FROM add_jobs)""")
         cur.execute("UPDATE topics SET extra=extra || jsonb_build_object('committed_at',now())")
     for state in ("running", "failed"):
         assert runtime.form_space("test")["reason"] == "MODEL_CALL_FAILED"

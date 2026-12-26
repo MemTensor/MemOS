@@ -24,11 +24,12 @@ def cards(add_store, space):
                 first_chat_time,last_chat_time) VALUES (%s,%s,'dev','','',now(),now())""",
                 (key, space),
             )
+        # Both January staging jobs and November Experience drafts amend these cards.
         for key in "XY":
             cur.execute(
                 """INSERT INTO project_entries
                 (id, topic_ids, space_id, entry_type, content, chat_time, extra)
-                VALUES (%s,%s,%s,'experience','pool',now(),%s::jsonb)""",
+                VALUES (%s,%s,%s,'experience','pool','2025-12-31 00:00:00+00',%s::jsonb)""",
                 (
                     key,
                     ["A"],
@@ -47,7 +48,9 @@ def cards(add_store, space):
     return add_store
 
 
-def prepare(store, space, did, *replies, topics="A", sibling=None):
+def prepare(
+    store, space, did, *replies, topics="A", sibling=None, conversation_id=None, draft=None
+):
     plan = plan_with()
     plan.update(space_id=space, attachment={"created_topic_ids": []})
     plan["assignments"] = plan["assignments"][: len(topics)]
@@ -56,8 +59,8 @@ def prepare(store, space, did, *replies, topics="A", sibling=None):
     for assign, tid in zip(plan["assignments"], topics, strict=True):
         assign["topic"] = snapshots[tid]
         ep = assign["episodes"][0]
-        ep.update(space_id=space, conversation_id=did)
-        ep["drafts"][0]["draft_id"] = did
+        ep.update(space_id=space, conversation_id=conversation_id or did)
+        ep["drafts"][0].update(draft_id=did, **(draft or {}))
         if revision := replies[0].get("target_revision_id"):
             ep["drafts"][0]["quote"] = f"仅处理指定经验版本 {revision}"
         if sibling:

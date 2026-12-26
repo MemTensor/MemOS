@@ -230,3 +230,24 @@ def test_formation_isolation_only_carries_each_members_successes(store, pending)
         assert part["s4_committed"] == {
             f"saved-{member}": {"episode_id": member, "entries": [f"item-{member}"]}
         }
+
+
+@pytest.mark.parametrize("expired", [False, True])
+def test_formation_snapshot_rollbacks_have_a_separate_budget(store, pending, monkeypatch, expired):
+    from memos.project_memory.add_merge import StaleSnapshot
+
+    runtime, plan = pending
+    owner = plan["attachment"]["owner"]
+    if expired:
+        plan["s4_started_at"] -= 7201
+        with store.transaction() as cur:
+            cur.execute(sql.MERGE_ORGANIZE_RESULT, (json_value({"formation_plan": plan}), owner))
+    monkeypatch.setattr(add_runtime, "prepare_entries", Mock(side_effect=StaleSnapshot("moved")))
+    for n in range(4):
+        result = runtime._complete_formation(plan)
+        assert result["reason"] == "SNAPSHOT_CHANGED"
+        last = expired and n == 3
+        assert result["exhausted"] == last
+        state = store.load_episode(owner)["organize_result"]["formation_run"]
+        assert state["failures"] == (3 if last else 0)
+        assert state["snapshot_attempts"] == n + 1

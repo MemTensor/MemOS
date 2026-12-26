@@ -93,7 +93,13 @@ class _ExperienceSnapshot:
         self.cards[card.id] = card
         self.modified.add(card.id)
         if card.sources:
-            card.sources[-1].update({key: value for key, value in self.evidence.items() if value})
+            card.sources[-1].update(
+                {
+                    key: value
+                    for key, value in self.evidence.items()
+                    if value or key == "message_seq"
+                }
+            )
 
     def apply(
         self,
@@ -105,13 +111,23 @@ class _ExperienceSnapshot:
         reason: str,
         revision: str | None,
     ) -> None:
+        snapshot = self
         if target is not None and revision and self.cards[target.id] is not target:
-            branch = _ExperienceSnapshot([target], self.evidence)
-            experience.apply(branch, episode, incoming, action, target, merged, reason)
+            snapshot = _ExperienceSnapshot([target], self.evidence)
+        experience.apply(
+            snapshot,
+            episode,
+            incoming,
+            action,
+            target,
+            merged,
+            reason,
+            message_seq=self.evidence.get("message_seq"),
+        )
+        if snapshot is not self:
+            assert target is not None and revision
             experience_history.append(self.cards[target.id], revision, target)
             self.modified.add(target.id)
-        else:
-            experience.apply(self, episode, incoming, action, target, merged, reason)
 
     def export(self, card: ExperienceCard) -> dict:
         history = []
@@ -443,6 +459,31 @@ def _merge_replies(
         return [reply for future in futures for reply in future.result()]
 
 
+def _message_seq(draft: dict) -> int | None:
+    seq = draft.get("message_seq")
+    if seq is None:
+        seq = draft["source_refs"][0].get("message_seq")
+    return seq if type(seq) is int else None
+
+
+def _ordered_drafts(work: dict) -> list[tuple[dict, dict]]:
+    """Keep other conversations in place. Only a shared sequence can break a time tie."""
+    ordered = sorted(work.values(), key=lambda pair: time_key(pair[1].get("chat_time")))
+    ties = {}
+    for index, (episode, draft) in enumerate(ordered):
+        seq = _message_seq(draft)
+        if seq is not None and (conversation := episode.get("conversation_id")):
+            key = time_key(draft.get("chat_time")), conversation
+            ties.setdefault(key, []).append((seq, index))
+    for positions in ties.values():
+        if len(positions) < 2:
+            continue
+        items = [ordered[index] for _, index in sorted(positions)]
+        for (_, index), item in zip(positions, items, strict=True):
+            ordered[index] = item
+    return ordered
+
+
 def _prepare_experience(
     hub: ModelHub,
     episode: dict,
@@ -509,18 +550,17 @@ def _prepare_experience(
         and reference.get("end") == start + len(source_quote)
     ):
         quote = redacted
+    message = {
+        "chat_time": draft["chat_time"],
+        "conversation_id": episode.get("conversation_id") or "",
+    }
+    if (seq := _message_seq(draft)) is not None:
+        message["message_seq"] = seq
     replies = []
     pending = []
+    unavailable = set()
     for candidate in candidates:
         edit = (draft.get("experience_actions") or {}).get(candidate.id)
-        if edit and (reply := reuse(edit, card, candidate, quote)):
-            logger.info(
-                "s4_modify_reuse entry_type=experience draft_id=%s target=%s",
-                draft["draft_id"],
-                candidate.id,
-            )
-            replies.append(reply)
-            continue
         view, pinned = experience_history.addressed(
             candidate, redacted, (edit or {}).get("target_revision_id")
         )
@@ -531,6 +571,33 @@ def _prepare_experience(
                 draft["draft_id"],
                 candidate.id,
             )
+            continue
+        if view is candidate:
+            view, pinned = experience_history.as_of(candidate, message, pinned)
+            if view is None:
+                # An independent add is still legal. A late match with no
+                # predecessor cannot be turned into a second active card.
+                unavailable.add(candidate.id)
+                if edit:
+                    replies.append({"action": _DROPPED})
+                    continue
+                view = candidate
+        if pinned:
+            logger.info(
+                "s4_experience_revision draft_id=%s target=%s revision=%s",
+                draft["draft_id"],
+                candidate.id,
+                pinned,
+            )
+        if edit and (
+            reply := reuse({**edit, "target_revision_id": pinned}, card, candidate, quote)
+        ):
+            logger.info(
+                "s4_modify_reuse entry_type=experience draft_id=%s target=%s",
+                draft["draft_id"],
+                candidate.id,
+            )
+            replies.append(reply)
             continue
         context[candidate.id] = {
             "topics": topic_cards(topics, candidate.topic_ids),
@@ -554,6 +621,15 @@ def _prepare_experience(
     for reply in replies:
         action = reply["action"]
         if action == _DROPPED:
+            dropped = True
+            continue
+        if reply.get("target_id") in unavailable and action != EXP_ADD:
+            logger.info(
+                "Older experience action skipped draft=%s target=%s action=%s",
+                draft["draft_id"],
+                reply["target_id"],
+                action,
+            )
             dropped = True
             continue
         target = by_id.get(reply.get("target_id"))
@@ -585,8 +661,8 @@ def _prepare_experience(
         operations.append((EXP_ADD, None, None, blocked))
     author = draft["authors"][0]
     evidence = {
+        **message,
         "message_id": reference["message_id"],
-        "chat_time": draft["chat_time"],
         "content": redacted,
         "user_ids": _submitters(draft, reference["message_id"]),
         "role": "assistant" if draft.get("origin") == "delegated" else "user",
@@ -651,7 +727,7 @@ def _prepare_experience(
         prior = rows.get(key, {})
         result = scratch.export(updated)
         result["topic_ids"] = list(prior.get("topic_ids", topic_ids))
-        for field in ("row_version", "split_from"):
+        for field in ("row_version", "split_from", "manual_content"):
             if field in prior:
                 result[field] = prior[field]
         cited = (
@@ -740,10 +816,7 @@ def prepare_experiences(
                 members.append(tid)
     changed = {}
     new_ids = []
-    for ep, draft in sorted(
-        work.values(),
-        key=lambda pair: (time_key(pair[1].get("chat_time")), pair[0]["id"], pair[1]["draft_id"]),
-    ):
+    for ep, draft in _ordered_drafts(work):
         did = draft["draft_id"]
         scope = scopes[did]
         # A retry must not replay an already committed action or lose an old target

@@ -153,7 +153,7 @@ def test_concurrent_s4_transactions_leave_room_for_a_reader(add_store, space):
 
 
 @pytest.mark.parametrize("missing_labels", [True, False])
-def test_rewrite_publishes_only_labeled_status_and_plan(
+def test_rewrite_publishes_only_labeled_status_and_excludes_plans(
     add_store, project_db, space, missing_labels
 ):
     runtime, _ = _staged(add_store, project_db)
@@ -168,6 +168,8 @@ def test_rewrite_publishes_only_labeled_status_and_plan(
     def metadata(scope, prompt, inputs):
         if scope != "episode.metadata":
             return write(scope, prompt, inputs)
+        if inputs.get("field") == "topic_summary":
+            return {"summary": "Connection pool"}
         calls.append(inputs)
         return {"summary": "Connection pool", "description": first if len(calls) == 1 else final}
 
@@ -177,9 +179,12 @@ def test_rewrite_publishes_only_labeled_status_and_plan(
     if missing_labels:
         assert "approach_prefix" in calls[1]["validation_error"]
     else:
-        assert calls[1]["previous_output"]["description"] == first.strip()
+        assert calls[1]["previous_output"]["description"] == first.split("**后续计划**")[0].rstrip()
     (topic,) = add_store.read_topics(space)
-    assert topic["committed_at"] and topic["topic_description"] == final
+    assert (
+        topic["committed_at"]
+        and topic["topic_description"] == final.split("**后续计划**")[0].rstrip()
+    )
     assert len(topic["decisions"]) == 1
     assert _ids(runtime) == [topic["id"]]
 
@@ -240,3 +245,236 @@ def test_original_task_tracks_published_topic_through_overview_exhaustion(
     assert add_store.load_episode(eid)["receipt_topic_ids"] == [tid]
     (recovered,) = add_store.read_topics(space)
     assert [d["id"] for d in recovered["decisions"]] == [d["id"] for d in topic["decisions"]]
+
+
+@pytest.mark.parametrize("slow", ["topic_summary", "topic_description"])
+@pytest.mark.parametrize("pause", ["model", "write"])
+def test_same_topic_waits_through_field_write_but_other_field_and_entries_run(
+    add_store, project_db, space, monkeypatch, pause, slow
+):
+    from datetime import timedelta
+
+    from memos.project_memory import entry_publish
+    from memos.project_memory.add_queue import Worker
+    from tests.project_memory.test_s4_claim import _take
+
+    hub = entries._lane_hub()
+    ctx, ids, before = entries._two_attached(
+        add_store, project_db, hub, "Raised the pool after timeouts.", "Lowered the idle timeout."
+    )
+    write = hub.write.side_effect
+    publish = entry_publish._publish
+    started, release = Event(), Event()
+    values = {
+        "topic_summary": ["Larger connection pool", "Shorter idle timeout"],
+        "topic_description": [
+            "**当前做法**\nUse a shared pool.\n\n**最新进展**\n- Raised the pool after timeouts.",
+            "**当前做法**\nUse a shared pool.\n\n**最新进展**\n- Lowered the idle timeout.",
+        ],
+    }
+    seen = {key: [] for key in values}
+    fast = next(k for k in values if k != slow)
+
+    def pause_head():
+        started.set()
+        assert release.wait(20)
+
+    def observe(scope, prompt, inputs, *_):
+        if scope != "episode.metadata":
+            return write(scope, prompt, inputs)
+        field = inputs.get("field", "topic_summary")
+        key = field.removeprefix("topic_")
+        seen[field].append(inputs["previous_" + key])
+        if field == slow and len(seen[field]) == 1 and pause == "model":
+            pause_head()
+        return {key: values[field][len(seen[field]) - 1]}
+
+    def publish_late(context, changes, job, run):
+        if pause == "write" and changes.get("overview_field") == slow and job.episode_id == ids[0]:
+            pause_head()
+        return publish(context, changes, job, run)
+
+    def run(job):
+        worker = Worker(project_db, entries.EntryStep(project_db, ctx), 1, timedelta(seconds=90))
+        worker.run_job(job)
+
+    monkeypatch.setattr(entry_publish, "_publish", publish_late)
+    hub.write.side_effect = observe
+    with ThreadPoolExecutor(1) as pool:
+        first = _take(project_db)
+        assert first.episode_id == ids[0]
+        future = pool.submit(run, first)
+        try:
+            assert started.wait(5)
+            _wait_for_topic(add_store, lambda t: t[fast] == values[fast][0])
+            second = _take(project_db)
+            assert second.episode_id == ids[1]
+            run(second)
+            assert seen[slow] == [before[slow]]
+            assert seen[fast] == [before[fast], values[fast][0]]
+            waiting = add_store.load_episode(ids[1])
+            assert waiting["stage"] == 4 and not waiting["attempt"]
+            retry = waiting["organize_result"]["retry"]
+            assert retry["reason"] == "OVERVIEW_QUEUE_WAIT" and not retry["other_attempts"]
+            assert not retry["counts"]
+            assignment = waiting["topic_plan"]["assignments"][0]
+            assert assignment["overview_fields"] == [fast]
+            assert all(d["committed"] for ep in assignment["episodes"] for d in ep["drafts"])
+            assert all(_take(project_db) is None for _ in range(5))
+        finally:
+            release.set()
+        future.result(timeout=10)
+    run(_take(project_db))
+    assert [add_store.load_episode(eid)["stage"] for eid in ids] == [5, 5]
+    (topic,) = add_store.read_topics(space)
+    for field in values:
+        assert seen[field] == [before[field], values[field][0]]
+        assert topic[field] == values[field][1]
+    assert len(topic["timeline"]) == len(topic["experiences"]) == 2
+
+
+@pytest.mark.parametrize("expired", [False, True])
+def test_four_stale_headers_recover_unless_s4_is_already_two_hours_old(
+    add_store, project_db, space, monkeypatch, expired
+):
+    from datetime import timedelta
+
+    from memos.project_memory import entry_publish
+    from memos.project_memory.add_queue import Worker
+    from tests.project_memory.test_s4_claim import _take
+
+    hub = entries._lane_hub()
+    ctx, ids, topic = entries._two_attached(
+        add_store, project_db, hub, "Lowered the idle timeout.", "Raised the pool."
+    )
+    with add_store.transaction() as cur:
+        cur.execute(
+            "UPDATE add_jobs SET next_retry_time=now()+interval '1 hour' WHERE episode_id=%s",
+            (ids[1],),
+        )
+        if expired:
+            cur.execute(
+                """UPDATE add_jobs SET organize_result=jsonb_set(organize_result,
+                '{topic_plan,s4_started_at}',to_jsonb(extract(epoch from now())-7201))
+                WHERE episode_id=%s""",
+                (ids[0],),
+            )
+    publish = entry_publish._publish
+    attempts = []
+
+    def race(context, changes, job, run):
+        if (
+            changes.get("overview_only")
+            and changes.get("overview_field", "topic_summary") == "topic_summary"
+            and len(attempts) < 4
+        ):
+            attempts.append(job.episode_id)
+            with add_store.transaction() as cur:
+                cur.execute(
+                    "UPDATE topics SET topic_summary=%s WHERE id=%s",
+                    (f"External edit {len(attempts)}", topic["id"]),
+                )
+        return publish(context, changes, job, run)
+
+    monkeypatch.setattr(entry_publish, "_publish", race)
+    for i in range(4 if expired else 5):
+        with add_store.transaction() as cur:
+            cur.execute("UPDATE add_jobs SET next_retry_time=NULL WHERE episode_id=%s", (ids[0],))
+        job = _take(project_db)
+        assert job.episode_id == ids[0]
+        Worker(project_db, entries.EntryStep(project_db, ctx), 1, timedelta(seconds=90)).run_job(
+            job
+        )
+        ep = add_store.load_episode(ids[0])
+        if i < 3 or (not expired and i == 3):
+            assert ep["stage"] == 4
+            assert ep["organize_result"]["retry"]["reason"] == "SNAPSHOT_CHANGED"
+            assert "SNAPSHOT_CHANGED" not in ep["organize_result"]["retry"]["other_attempts"]
+    assert attempts == [ids[0]] * 4
+    if expired:
+        assert ep["stage"] == 6 and ep["error"]["attempt"] == 4
+        assert ep["error"]["reason"] == "SNAPSHOT_CHANGED"
+        assert ep["error"]["partial_result"]["commit_state"] == "partial"
+    else:
+        assert ep["stage"] == 5
+    (current,) = add_store.read_topics(space)
+    assert len(current["timeline"]) == len(current["experiences"]) == 1
+
+
+def test_concurrent_fields_reproject_combined_text_without_repeating_llm(
+    add_store, project_db, space, monkeypatch
+):
+    from threading import Barrier
+
+    from memos.project_memory import entry_publish
+    from memos.project_memory.add_index import projection_key
+
+    runtime, _ = _staged(add_store, project_db)
+    publish = entry_publish._publish
+    both = Barrier(2)
+    submitted = set()
+    texts = []
+
+    def race(context, changes, job, run):
+        field = changes.get("overview_field")
+        if field and field not in submitted:
+            submitted.add(field)
+            both.wait(timeout=8)
+        return publish(context, changes, job, run)
+
+    def embed(batch):
+        texts.extend(batch)
+        return [
+            [0, 1, 0] if "\nConnection pool\n**当前做法**" in text else [1, 0, 0] for text in batch
+        ]
+
+    runtime.embedder = embed
+    runtime.embedding_model_id = "test"
+    monkeypatch.setattr(entry_publish, "_publish", race)
+    assert runtime.form_space(space)["ran"]
+    assert submitted == {"topic_summary", "topic_description"}
+    assert sorted(
+        c.args[2]["field"]
+        for c in runtime.hub.write.call_args_list
+        if c.args[0] == "episode.metadata"
+    ) == sorted(submitted)
+    (topic,) = add_store.read_topics(space)
+    header = "\n".join(topic[k] for k in ("topic_name", "topic_summary", "topic_description"))
+    assert texts.count(header) == 1
+    assert topic["embedding"] == "[0,1,0]"
+    assert topic["extra"]["topic_projection_key"] == projection_key(header, "test", 3)
+
+
+@pytest.mark.parametrize("failed", ["topic_description", "topic_summary"])
+def test_one_field_outage_does_not_spend_validation_retries_or_replay_its_sibling(
+    add_store, project_db, space, failed
+):
+    from collections import Counter
+
+    from memos.project_memory.judge import ModelRequestError
+
+    runtime, eid = _staged(add_store, project_db)
+    base = runtime.hub.write.side_effect
+    attempts = Counter()
+    other = "topic_summary" if failed == "topic_description" else "topic_description"
+
+    def offline(scope, prompt, inputs):
+        if scope == "episode.metadata":
+            field = inputs["field"]
+            attempts[field] += 1
+            if failed == field and attempts[field] <= 8:
+                raise ModelRequestError("unavailable")
+        return base(scope, prompt, inputs)
+
+    runtime.hub.write.side_effect = offline
+    for _ in range(4):
+        result = runtime.form_space(space, force=True)
+        assert result["reason"] == "MODEL_CALL_FAILED" and not result["exhausted"]
+        data = add_store.load_episode(eid)["organize_result"]
+        assert data["formation_run"]["failures"] == 0
+        assert data["formation_run"]["provider_deadline"]
+        assert data["formation_plan"]["assignments"][0]["overview_fields"] == [other]
+        assert not _ids(runtime)
+    assert runtime.form_space(space, force=True)["ran"]
+    assert attempts == {failed: 9, other: 1}
+    assert _ids(runtime)

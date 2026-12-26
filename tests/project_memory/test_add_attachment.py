@@ -146,6 +146,9 @@ def test_stale_overview_reloads_before_commit_and_replays_once(store, standalone
             "description": "**当前做法**\n按模块开发。\n\n**最新进展**\n- 已经通过联调。",
         },
     )
+    if standalone:
+        # Detached S4 asks for each field independently after the legacy joint proposal.
+        writer.answers.append(writer.answers[-1].copy())
     plan = attach_metadata(writer, plan)
     attached = attach_formation(store, plan) if standalone else attach(store, plan, "one")
     assert attached["assignments"][0]["metadata"] == plan["assignments"][0]["metadata"]
@@ -191,8 +194,10 @@ def test_stale_overview_reloads_before_commit_and_replays_once(store, standalone
         job = SimpleNamespace(episode_id="one")
         edit = EntryStep(None, runtime.context).work(job).data["changeset"]
         receipt = finish()
-    assert len(writer.inputs) == 2
-    assert writer.inputs[-1]["previous_description"] == "联调通过。"
+    assert len(writer.inputs) == (3 if standalone else 2)
+    if standalone:
+        assert {i["field"] for i in writer.inputs[1:]} == {"topic_summary", "topic_description"}
+    assert all(i["previous_description"] == "联调通过。" for i in writer.inputs[1:])
     assert finish() == receipt
     assert receipt["created_topic_ids"] == [old["id"]]
     (topic,) = store.read_topics("space")

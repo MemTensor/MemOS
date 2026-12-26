@@ -47,7 +47,7 @@ from .add_vectors import SourceVectors
 from .config import s4_settings
 from .entry_budget import guarded
 from .entry_checkpoint import checkpoints
-from .entry_conflicts import emit, retry_reason, wait_events
+from .entry_conflicts import conflict_expired, emit, retry_reason, wait_events
 from .entry_groups import refresh_candidates
 from .entry_hot import acquire, carry_deferred, queues
 from .entry_publish import prepare_entries
@@ -375,7 +375,7 @@ class EpisodeAddRuntime:
                 results.append(result)
                 # Discovery order need not match edit FIFO. A later plan may
                 # be the very owner needed to unblock the current one.
-                if result.get("reason") in {"HOT_QUEUE_WAIT", "POOL_BUSY"}:
+                if result.get("reason") in {"HOT_QUEUE_WAIT", "OVERVIEW_QUEUE_WAIT", "POOL_BUSY"}:
                     waiting = True
                     continue
                 if not result["ran"] and not result.get("exhausted"):
@@ -616,11 +616,27 @@ class EpisodeAddRuntime:
                 if committed.get("remaining_plan"):
                     reason = retry_reason(committed, committed["entries_failed"])
                     outage = request_outage(committed["entries_failed"])
-                    deferred_only = reason in {"HOT_QUEUE_WAIT", "VERSION_CONFLICT"}
+                    deferred_only = reason in {
+                        "HOT_QUEUE_WAIT",
+                        "OVERVIEW_QUEUE_WAIT",
+                        "VERSION_CONFLICT",
+                    }
+                    if reason == "SNAPSHOT_CHANGED":
+                        terminal = (
+                            committed["snapshot_exhausted"] and not committed["entries_failed"]
+                        )
+                        deferred_only = not terminal
             except LeaseLostError:
                 return {**outcome, "reason": "FORMATION_CONFLICT"}
             except StaleSnapshot:
                 reason = "SNAPSHOT_CHANGED"
+                started = run.state.setdefault(
+                    "s4_started_at", plan.get("s4_started_at", run.claimed_at)
+                )
+                retries = run.state.get("snapshot_attempts", 0)
+                run.state["snapshot_attempts"] = retries + 1
+                terminal = conflict_expired(started, run.claimed_at, retries, s4_settings())
+                deferred_only = not terminal
             except (EpisodeFenceError, DraftWitnessError):
                 reason = "FORMATION_REJECTED"
                 terminal = True

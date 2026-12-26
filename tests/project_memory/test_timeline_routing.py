@@ -146,8 +146,9 @@ def test_duplicated_local_index_cannot_authorize_a_second_topic():
 
 
 @pytest.mark.parametrize("joint", [False, True])
+@pytest.mark.parametrize("queued", [False, True, "invalid_summary"])
 def test_postgres_replays_only_the_planned_timeline_destinations(
-    add_store, project_db, space, joint
+    add_store, project_db, space, joint, queued
 ):
     from memos.project_memory.add_acceptance import AddAcceptance
     from tests.project_memory.helpers import drain
@@ -176,6 +177,12 @@ def test_postgres_replays_only_the_planned_timeline_destinations(
             item = base(scope, prompt, inputs)["attachments"][0]
             return {"attachments": [dict(item, topic_id=t["id"]) for t in inputs["candidates"]]}
         if scope == "episode.metadata":
+            if (
+                queued == "invalid_summary"
+                and inputs["field"] == "topic_summary"
+                and inputs["name"] == "export"
+            ):
+                return {}
             reply = _reply(
                 {
                     "n": 1,
@@ -205,8 +212,57 @@ def test_postgres_replays_only_the_planned_timeline_destinations(
     assert "episode.metadata" not in calls
     (did,) = (d["draft_id"] for d in stored["drafts"] if d["kind"] == "timeline")
     targets = {"search", "export"} if joint else {"export"}
+    invalid = queued == "invalid_summary"
+    if invalid:
+        from datetime import timedelta
+
+        from memos.project_memory.add_queue import Worker
+        from tests.project_memory.test_s4_claim import _take
+
+        Worker(project_db, steps[-1], 1, timedelta(seconds=90)).run_job(_take(project_db))
+        partial = add_store.load_episode(eid)
+        assert partial["organize_result"]["retry"]["reason"] == "MODEL_CALL_FAILED"
+        assert set(partial["topic_plan"]["route_scores"]) == {"search"}
+        assert did in partial["topic_plan"]["pending_routes"]
+        assert not partial["topic_plan"].get("timeline_routes")
+        with add_store.transaction() as cur:
+            cur.execute("UPDATE add_jobs SET next_retry_time=NULL WHERE episode_id=%s", (eid,))
+        queued = False
+    if queued:
+        from tests.project_memory.test_decision_status import stage
+        from tests.project_memory.test_s4_ready import _release, _save
+
+        stage(add_store, space, "previous", 1, "earlier")
+        _save(
+            add_store,
+            "previous",
+            {},
+            {
+                "attachment": {"owner": "previous"},
+                "s4_started_at": 1,
+                "assignments": [{"topic": {"id": "export"}, "episodes": []}],
+            },
+        )
+        with add_store.transaction() as cur:
+            cur.execute("""UPDATE add_jobs SET lease_token='active',lease_until=now()+interval '5 minutes'
+                           WHERE episode_id='previous'""")
+        assert drain(project_db, steps[3:]) == 1
+        partial = add_store.load_episode(eid)
+        assert partial["stage"] == 4 and calls.count("episode.metadata") == 2
+        assert partial["organize_result"]["retry"]["reason"] == "OVERVIEW_QUEUE_WAIT"
+        assert set(partial["topic_plan"]["route_scores"]) == {"search"}
+        assert did in partial["topic_plan"]["pending_routes"]
+        assert not any(
+            d.get("committed")
+            for a in partial["topic_plan"]["assignments"]
+            for ep in a["episodes"]
+            for d in ep["drafts"]
+        )
+        _release(add_store, "previous")
     plan = _restart_after_publications(add_store, project_db, hub)["topic_plan"]
-    assert calls.count("episode.assign") == 1 and calls.count("episode.metadata") == 2
+    assert calls.count("episode.assign") == 1 and calls.count("episode.metadata") == (
+        6 if invalid else 4
+    )
     status = acceptance.status("t1", "member")
     assert status["status"] == "completed"
     assert set(status["memory_views"]["project"]["memory_ids"]) == {"search", "export"}

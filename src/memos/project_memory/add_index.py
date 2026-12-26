@@ -107,10 +107,10 @@ def summary_vector(embedder: Callable | None, summary: str | None, dimension: in
 
 
 def topic_item_content(kind: str, item: dict) -> str:
-    """Derive the stored content used by the vector repair write guard."""
+    """Build the current retrieval text independently of the stored projection."""
     if kind != "experience":
         return item.get("content") or ""
-    return experience_content(experience_card(item))
+    return experience_content(experience_card(item), manual_content=item.get("manual_content"))
 
 
 def embedding_text(kind: str, item: dict) -> str:

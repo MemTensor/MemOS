@@ -56,11 +56,18 @@ def test_staged_modify_receipts_survive_worker_restarts_and_only_count_conflict_
         )
 
     monkeypatch.setattr(add_commit, "_write_topics", conflict)
+    with store.transaction() as cur:
+        cur.execute("SELECT organize_result, stage_events FROM add_jobs")
+        row = cur.fetchone()
+        started = row["organize_result"]["topic_plan"]["s4_started_at"]
+        transition = row["stage_events"][-1]
+        assert transition["detail"]["next_stage"] == "organize_entries"
+        assert abs(started - datetime.fromisoformat(transition["at"]).timestamp()) < 5
     for i, elapsed in enumerate([0, 1, 10, 20, 30, 7199, 7200]):
         runtime = queue._runtime(store, project_db, hub)
         step = next(step for step in runtime.steps if step.stage == AddStage.ORGANIZE_ENTRIES)
         step.ctx = replace(
-            step.ctx, clock=lambda s=elapsed: datetime.fromtimestamp(10000 + s, timezone.utc)
+            step.ctx, clock=lambda s=elapsed: datetime.fromtimestamp(started + s, timezone.utc)
         )
         job = project_db.claim_job(step.stage, lease)
         assert job and not job.attempt
@@ -70,7 +77,7 @@ def test_staged_modify_receipts_survive_worker_restarts_and_only_count_conflict_
             assert ep["stage"] == 4 and not ep.get("error")
             ledger = ep["topic_plan"]["s4_conflicts"]
             (draft,) = ledger.values()
-            assert draft["ops"]["edit"]["first_conflict_at"] == 10000
+            assert draft["ops"]["edit"]["first_conflict_at"] == started
             assert draft["ops"]["edit"]["retries"] == max(0, i - 1)
             assert ep["organize_result"]["retry"]["reason"] == (
                 "HOT_QUEUE_WAIT" if i == 1 else "VERSION_CONFLICT"

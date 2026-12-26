@@ -92,6 +92,7 @@ class FormationRun:
         if len(members) < 2:
             return []
         parts = []
+        accepted = {}
         for eid in sorted(members):
             row = load_episode(cur, eid, lock=True)
             if not row or row["space_id"] != self.space:
@@ -124,6 +125,7 @@ class FormationRun:
                 },
             }
             _plan_view(part)
+            accepted[eid] = row["accept_time"]
             parts.append(part)
         if not parts:
             return []
@@ -135,7 +137,11 @@ class FormationRun:
                 sql.MERGE_ORGANIZE_RESULT,
                 (json_value({"formation_plan": part, "formation_run": state}), attachment["owner"]),
             )
-        return parts
+        # Split plans share one S4 handoff. Match the durable queue tie-break
+        # so a follower cannot miss its one isolated attempt before its head runs.
+        return sorted(
+            parts, key=lambda p: (accepted[p["attachment"]["owner"]], p["attachment"]["owner"])
+        )
 
     def claim(self, force: bool) -> tuple[dict | None, str | None]:
         with self.store.transaction() as cur:
@@ -193,10 +199,13 @@ class FormationRun:
                     return None, state["reason"]
                 state.update(failures=2)
                 state.pop("provider_deadline", None)
-            if self.hot:
-                cur.execute(sql.FORMATION_EDIT_READY, (self.space, self.owner, self.owner))
+            if self.hot or any(not a.get("overview_done") for a in plan.get("assignments", [])):
+                cur.execute(
+                    sql.FORMATION_EDIT_READY,
+                    (self.space, self.owner, self.owner),
+                )
                 if not cur.fetchone():
-                    return None, "HOT_QUEUE_WAIT"
+                    return None, "HOT_QUEUE_WAIT" if self.hot else "OVERVIEW_QUEUE_WAIT"
             state.pop("expired", None)
             state.update(token=self.token, until=now + MAX_SECONDS + 15)
             self._write(cur)

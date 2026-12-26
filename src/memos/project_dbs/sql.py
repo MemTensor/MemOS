@@ -972,13 +972,15 @@ DETACH_SHARED_ENTRIES = """WITH detached AS (
 SELECT id FROM detached"""
 
 
-# Repair projections omitted by the business diff. Never rewrite content, ownership,
-# timestamps or business versions, and never publish an old projection over a newer row.
+# Experience retrieval text can change with the projection rules. Publish it with its
+# vector and key only if the original content and business version still match.
 SET_ENTRY_VECTORS = """UPDATE project_entries AS e
-SET embedding = v.vector::vector, extra = e.extra || jsonb_build_object('_projection_key', v.key)
-FROM jsonb_to_recordset(%s::jsonb) AS v(id text, version bigint, content text, key text, vector text)
+SET content = COALESCE(v.new_content, e.content), embedding = v.vector::vector,
+    extra = e.extra || jsonb_build_object('_projection_key', v.key)
+FROM jsonb_to_recordset(%s::jsonb) AS v(id text, version bigint, expected_content text,
+                                       new_content text, key text, vector text)
 WHERE e.space_id=%s AND %s = ANY(e.topic_ids) AND e.id=v.id AND e.parent_decision_id IS NULL
-  AND e.status=0 AND e.version=v.version AND e.content=v.content"""
+  AND e.status=0 AND e.version=v.version AND e.content=v.expected_content"""
 
 
 SET_VECTOR_MODEL = """UPDATE topics SET extra = extra || jsonb_build_object('topic_embedding_model_id', %s::text)
@@ -1050,7 +1052,7 @@ AND organize_result->'formation_run'->>'token'=%s
 AND (organize_result->'formation_run'->>'until')::float8 > extract(epoch from clock_timestamp())
 FOR UPDATE"""
 
-FORMATION_RECEIPT = """UPDATE add_jobs SET organize_result = (organize_result - 'formation_plan' - 'formation_run' - 's4_hot')
+FORMATION_RECEIPT = """UPDATE add_jobs SET organize_result = (organize_result - 'formation_plan' - 'formation_run' - 's4_hot' - 's4_overview_holder')
        || %s::jsonb WHERE episode_id = %s"""
 
 
@@ -2475,6 +2477,55 @@ def _predecessor_release(stage: AddStage) -> str:
         WHERE {passed} ORDER BY n DESC LIMIT 1)"""
 
 
+def _overview_queues(schema: str, *, scoped: bool = False) -> str:
+    """One durable ticket per assigned Topic and field, shared with Formation.
+
+    A live holder keeps priority even if an older failed job is manually replayed.
+    Publishing overview_done removes only this Topic, in the header transaction.
+    """
+    prefix = f"{schema}." if schema else ""
+    return f"""active_jobs AS (
+        SELECT episode_id,space_id,accept_time,organize_result->'s4_hot' AS hot,
+            CASE WHEN stage=4 THEN previous_episode_id END AS prior,
+            CASE WHEN stage=4 THEN organize_result->'topic_plan'
+                 ELSE organize_result->'formation_plan' END AS plan,
+            organize_result->'s4_overview_holder' AS holder,
+            CASE WHEN stage=4 AND lease_until>now() THEN lease_token
+                 WHEN stage=5 AND (organize_result#>>'{{formation_run,until}}')::float8
+                    > extract(epoch from now()) THEN organize_result#>>'{{formation_run,token}}'
+            END AS token
+        FROM {prefix}add_jobs
+        WHERE {"space_id=%s AND" if scoped else ""}
+          (stage=4 OR (stage=5 AND organize_result ? 'formation_plan'
+            AND (coalesce((organize_result#>>'{{formation_run,failures}}')::int,0)<3
+                 {"OR episode_id=%s" if scoped else ""})))
+    ), overview_order(episode_id,entered,depth) AS (
+        -- A restored or reattached predecessor may now have a later timestamp
+        -- than its successor. Never let that successor block its own S4 gate.
+        SELECT j.episode_id,(j.plan->>'s4_started_at')::float8,0
+        FROM active_jobs j
+        WHERE NOT EXISTS (SELECT FROM active_jobs p WHERE p.episode_id=j.prior)
+        UNION ALL
+        SELECT j.episode_id,greatest(p.entered,(j.plan->>'s4_started_at')::float8),p.depth+1
+        FROM active_jobs j JOIN overview_order p ON p.episode_id=j.prior
+    ), overview_positions AS MATERIALIZED (
+        SELECT episode_id,a#>>'{{topic,id}}' AS tid,field,
+            row_number() OVER (PARTITION BY space_id,a#>>'{{topic,id}}',field ORDER BY
+                (holder->>'token'=token AND holder->'fields'->(a#>>'{{topic,id}}') ? field) IS TRUE DESC,
+                entered NULLS FIRST,depth,accept_time,episode_id) AS pos
+        FROM active_jobs JOIN overview_order USING (episode_id)
+        CROSS JOIN LATERAL jsonb_array_elements(plan->'assignments') a
+        CROSS JOIN (VALUES ('topic_summary'),('topic_description')) f(field)
+        WHERE nullif(plan->'attachment','null'::jsonb)<>'{{}}'::jsonb
+          AND a->>'overview_done' IS DISTINCT FROM 'true' AND a#>>'{{topic,id}}' IS NOT NULL
+          AND NOT coalesce(a->'overview_fields' ? field,false)
+    )"""
+
+
+OVERVIEW_HEADS = f"""WITH RECURSIVE {_overview_queues("", scoped=True)}
+SELECT tid,field FROM overview_positions WHERE episode_id=%s AND pos=1"""
+
+
 def _independent_work() -> str:
     # Mirror mute_deferred on the persisted plan. A partial publication can leave
     # queue_only=false even when a worker has already finished every free edit.
@@ -2483,7 +2534,9 @@ def _independent_work() -> str:
                 AND NOT EXISTS (SELECT FROM blocked b WHERE b.op=d.op))
         WHEN nullif(plan->'attachment','null'::jsonb)<>'{}'::jsonb AND EXISTS (
             SELECT FROM jsonb_array_elements(plan->'assignments') a
-            WHERE a->>'overview_done' IS DISTINCT FROM 'true') THEN true
+            WHERE a->>'overview_done' IS DISTINCT FROM 'true' AND (a#>>'{topic,id}' IS NULL OR EXISTS (
+                SELECT FROM overview_positions p WHERE p.episode_id=j.episode_id
+                AND p.tid=a#>>'{topic,id}' AND p.pos=1))) THEN true
         ELSE EXISTS (
             WITH waiting AS (
                 SELECT d.key, jsonb_agg(e.id) AS entries FROM blocked b
@@ -2500,7 +2553,8 @@ def _independent_work() -> str:
                 WHERE nullif(plan->'staging_episode','null'::jsonb) IS NULL
             )
             SELECT FROM drafts LEFT JOIN waiting w ON w.key=draft->>'draft_id'
-            WHERE draft->>'committed' IS DISTINCT FROM 'true' AND
+            WHERE draft->>'committed' IS DISTINCT FROM 'true'
+                AND NOT coalesce((plan->'pending_routes') ? (draft->>'draft_id'),false) AND
                 (w.key IS NULL OR EXISTS (
                     SELECT FROM jsonb_array_elements_text(draft->'retry_entry_ids') k(id)
                     WHERE NOT w.entries ? k.id))
@@ -2511,20 +2565,12 @@ def _edit_queues(schema: str, *, scoped: bool = False) -> str:
     # Compute queue positions once per poll, including heads that are still backing off.
     # Normal S4 and detached Formation share both the FIFO and the lease fence.
     prefix = f"{schema}." if schema else ""
-    return f"""RECURSIVE waiters AS MATERIALIZED (
-        SELECT episode_id,space_id,organize_result->'s4_hot' AS hot,
+    return f"""RECURSIVE {_overview_queues(schema, scoped=scoped)}, waiters AS MATERIALIZED (
+        SELECT episode_id,space_id,hot,
             row_number() OVER (PARTITION BY space_id ORDER BY
-                coalesce((organize_result#>>'{{s4_hot,entered}}')::float8,0),accept_time,episode_id) AS pos,
-            CASE WHEN stage=4 THEN lease_until>now()
-                AND lease_token=organize_result#>>'{{s4_hot,holder}}'
-            ELSE (organize_result#>>'{{formation_run,until}}')::float8>extract(epoch from now())
-                AND organize_result#>>'{{formation_run,token}}'=organize_result#>>'{{s4_hot,holder}}'
-            END AS holding
-        FROM {prefix}add_jobs WHERE organize_result ? 's4_hot'
-          {"AND space_id=%s" if scoped else ""}
-          AND (stage=4 OR (stage=5 AND organize_result ? 'formation_plan'
-            AND (coalesce((organize_result#>>'{{formation_run,failures}}')::int,0)<3
-                {"OR episode_id=%s" if scoped else ""})))
+                coalesce((hot->>'entered')::float8,0),accept_time,episode_id) AS pos,
+            token=hot->>'holder' AS holding
+        FROM active_jobs WHERE hot IS NOT NULL
     ), operations AS (
         SELECT w.space_id,w.episode_id,w.pos,w.holding,w.hot,g.pos AS op,
             g.item->'failure' AS f
@@ -2614,7 +2660,9 @@ def _edit_queues(schema: str, *, scoped: bool = False) -> str:
 def _ready_edit() -> str:
     # If a multi-root edit is blocked, only independent work in the saved
     # plan may proceed. acquire() rechecks this snapshot under the Space lock.
-    return f"""AND (coalesce(jsonb_array_length(j.organize_result#>'{{s4_hot,keys}}'),0)=0
+    return f"""AND ((
+            NOT EXISTS (SELECT FROM overview_positions p WHERE p.episode_id=j.episode_id AND p.pos>1)
+            AND NOT EXISTS (SELECT FROM waiting_ops WHERE episode_id=j.episode_id))
         OR EXISTS (
             WITH blocked AS MATERIALIZED (
                 SELECT DISTINCT op FROM waiting_ops WHERE episode_id=j.episode_id
@@ -2622,9 +2670,8 @@ def _ready_edit() -> str:
                 SELECT CASE WHEN j.stage=4 THEN j.organize_result->'topic_plan'
                     ELSE j.organize_result->'formation_plan' END AS plan
             )
-            SELECT 1 FROM work WHERE NOT EXISTS (SELECT FROM blocked)
-                OR (NOT EXISTS (SELECT FROM blocked WHERE op=0)
-                    AND {_independent_work()})))"""
+            SELECT 1 FROM work WHERE NOT EXISTS (SELECT FROM blocked WHERE op=0)
+                AND {_independent_work()}))"""
 
 
 # A forced manual retry includes its own previously exhausted owner, but
