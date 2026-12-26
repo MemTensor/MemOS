@@ -33,7 +33,6 @@ from .add_algorithm import (
     FORMATION_BATCH_SIZE,
     formation_due,
     organize_staged,
-    recall_formation_candidates,
 )
 from .add_attachment import pending_formation_plans, pending_formation_spaces, refresh_topic_plan
 from .add_attachments import AttachmentParser
@@ -43,6 +42,7 @@ from .add_merge import StaleSnapshot, attach_metadata, prepare_merge
 from .add_queue import AddQueue, QueueSettings
 from .add_queue.recovery import AddRecovery
 from .add_queue.steps import EntryStep, ExtractStep, SegmentStep, StepContext, TopicStep
+from .add_queue.steps.topics import recall_topic_snapshot
 from .add_vectors import SourceVectors
 from .config import s4_settings
 from .entry_budget import guarded
@@ -439,9 +439,7 @@ class EpisodeAddRuntime:
             return {**outcome, "reason": "NOT_DUE"}
 
         def prepare():
-            candidates, titles = self.store.read_candidate_snapshot(
-                staged, recall_formation_candidates
-            )
+            candidates, titles = recall_topic_snapshot(self.context, staged)
             return organize_staged(
                 self.hub,
                 staged,

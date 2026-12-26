@@ -374,29 +374,17 @@ def test_s3_commits_once_across_concurrent_formation(
 
     def interleave(scope, prompt, inputs):
         if scope == "episode.assign":
+            if "12." in inputs["episode_summary"]:
+                return hub_for(assign=target["id"]).write.side_effect(scope, prompt, inputs)
             calls.append(inputs)
             if len(calls) == 1:
                 completed.append(runtime.form_space(space, force=True))
         if scope == "episode.formation":
-            if result == "unassigned":
+            if result != "create":
+                reason = "existing_work" if result == "match" else "ambiguous"
                 return {
                     "clusters": [],
-                    "remain_staged": [{"episode_id": staged, "reason": "ambiguous"}],
-                }
-            if result == "match":
-                return {
-                    "clusters": [
-                        {
-                            "episode_ids": [staged],
-                            "topic_id": target["id"],
-                            "same_deliverable": True,
-                        }
-                    ]
-                }
-            if inputs["phase"] == "match":
-                return {
-                    "clusters": [],
-                    "remain_staged": [{"episode_id": staged, "reason": "no_match"}],
+                    "remain_staged": [{"episode_id": staged, "reason": reason}],
                 }
             return {
                 "clusters": [
