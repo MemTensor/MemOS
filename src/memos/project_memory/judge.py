@@ -1,7 +1,7 @@
 """生成与判定入口。
 
 write 用业务提示词生成结果。judge 仅接受已登记的 Jev 判断，分组缺失或失败时，
-预筛返回不确定，Topic 归属和历史筛选由调用方并入业务生成请求。
+预筛返回不确定，Topic 创建、归属和历史筛选由调用方并入业务生成请求。
 """
 
 from __future__ import annotations
@@ -43,9 +43,14 @@ SCOPE_GROUP: dict[str, str] = {
     "episode.boundary": "segment",
     "episode.chatter": "chatter",
     "episode.assign": "topic",
+    "episode.formation.create": "topic",
     "dec.select": "merge.decision",
     "exp.relevant": "merge.experience",
 }
+TOPIC_JEV_CONFIDENCE = 0.6
+_TOPIC_CHOICE_SCOPES = {"episode.assign", "episode.formation.create"}
+_STRICT_CHOICE_SCOPES = _TOPIC_CHOICE_SCOPES | {"dec.select"}
+
 # A group whose only purpose is saving calls must not spend one when Jev cannot answer.
 PREFILTERS = {
     "episode.switch",
@@ -428,7 +433,7 @@ class JevBackend:
             )
             response.raise_for_status()
             parsing = True
-            if scope in {"dec.select", "episode.assign"}:
+            if scope in _STRICT_CHOICE_SCOPES:
                 payload = response.json(
                     object_pairs_hook=_unique_fields, parse_constant=_invalid_number
                 )
@@ -440,7 +445,7 @@ class JevBackend:
             raise _backend_error(scope, exc, parsing=parsing) from None
         if not isinstance(payload, dict):
             raise ModelError(f"Jev 判定失败（{scope}）：响应不是对象")
-        if scope in {"dec.select", "episode.assign"}:
+        if scope in _STRICT_CHOICE_SCOPES:
             answers = payload.get("answers", payload)
             if not isinstance(answers, dict):
                 raise ModelError(f"{scope} expects an answer map")
@@ -452,12 +457,12 @@ class JevBackend:
                 if choice is not None and not isinstance(choice, str):
                     raise ModelError(f"{scope} expects a string choice")
                 if (
-                    scope == "episode.assign"
+                    scope in _TOPIC_CHOICE_SCOPES
                     and isinstance(answer, dict)
                     and "confidence" in answer
                     and _confidence(answer["confidence"]) is None
                 ):
-                    raise ModelError("episode.assign invalid confidence")
+                    raise ModelError(f"{scope} invalid confidence")
         return to_answers(payload, questions)
 
     def generate(self, scope, prompt, inputs, placeholders=None):
@@ -635,6 +640,13 @@ class ModelHub:
                 or answers.keys() != asked.keys()
                 or any(
                     not isinstance(a, Answer)
+                    or (
+                        scope in _TOPIC_CHOICE_SCOPES
+                        and (
+                            a.question != k
+                            or (a.confidence is not None and _confidence(a.confidence) is None)
+                        )
+                    )
                     or not isinstance(a.value, str)
                     or a.value
                     not in ((YES, NO, UNSURE) if scope in PREFILTERS else asked[k]["criteria"])

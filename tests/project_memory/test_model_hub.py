@@ -354,6 +354,7 @@ def test_only_optional_jev_scopes_remain():
         "episode.boundary",
         "episode.chatter",
         "episode.assign",
+        "episode.formation.create",
         "dec.select",
         "exp.relevant",
     }
