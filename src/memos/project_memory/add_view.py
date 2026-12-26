@@ -82,7 +82,7 @@ class RelationalProjectView:
             schema = self.store.schema_name
             cursor.execute(sql.lock_space(schema, exclusive=True), (space_id,))
             if cursor.fetchone() is None:
-                raise LookupError("Space 不存在")
+                raise LookupError("Space not found")
             # Match clear_space's lock order. A timestamp in the SELECT ... FOR UPDATE
             # list can be evaluated before the wait, missing failures during it.
             cursor.execute(sql.lock_space_jobs(schema), (space_id,))

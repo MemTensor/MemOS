@@ -16,7 +16,9 @@ from .types import EvalTaskStatus
 
 
 class CreateSpaceRequest(BaseModel):
-    project_id: str = Field(..., description="所属项目；云端由网关鉴权后填入")
+    project_id: str = Field(
+        ..., description="Owning project. In the cloud, the gateway sets this after authentication."
+    )
     space_name: str
     instructions: str = ""
 
@@ -33,12 +35,15 @@ class SpaceIdRequest(BaseModel):
 
 class EpisodeFlushRequest(BaseModel):
     space_id: str
-    conversation_id: str | None = Field(None, description="只关这个会话的段；不传关整个 Space 的")
+    conversation_id: str | None = Field(
+        None,
+        description="Close Episodes only for this conversation. Omit to close them across the Space.",
+    )
     wait_seconds: float = Field(
         0.0,
         ge=0,
         le=300,
-        description="暂无可整理内容时，等待首批 Episode 就绪的最长秒数。其余在途段完成后可再次调用。",
+        description="Maximum seconds to wait for the first batch of Episodes if none are ready. Call again when the remaining Episodes finish.",
     )
 
 

@@ -27,7 +27,7 @@ from .service import ProjectMemoryService
 
 logger = get_logger(__name__)
 
-PROJECT_RESULT_KIND = "project_mem"  # 项目记忆在核心检索结果里的类别名
+PROJECT_RESULT_KIND = "project_mem"  # Project memory category in core retrieval results
 
 
 class CommunityProjectMemoryPlugin(MemOSPlugin):
@@ -59,7 +59,7 @@ class CommunityProjectMemoryPlugin(MemOSPlugin):
         logger.info("[ProjectMemory] plugin loaded")
 
     def init_components(self, context: dict) -> None:
-        # 保留同一个 dict 引用：调度器的 submit 句柄在核心启动后期才写进来（Dream 同样做法）
+        # Keep the dict by reference. Core startup installs the scheduler submit handle later.
         self.context = context
         shared = context["shared"]
         shared["project_embedder"] = (
@@ -80,7 +80,7 @@ class CommunityProjectMemoryPlugin(MemOSPlugin):
                 body["reason"] = exc.reason
             return JSONResponse(status_code=exc.status_code, content=body)
 
-        # 只接管项目记忆自己的报错类，核心的异常处理不动
+        # Only handle plugin exceptions. Leave the core exception handlers intact.
         self._app.add_exception_handler(ProjectHTTPError, _project_error)
         self.register_router(create_router(self))
         _ = self.service
@@ -227,8 +227,7 @@ class CommunityProjectMemoryPlugin(MemOSPlugin):
 
 
 def _tagged(fn):
-    """单实现钩子的回调：服务层的 LookupError / ValueError 带上 reason 再抛，核心的
-    project_view 转成 HTTP 报错时一并带出（报错体的 `reason` 字段）。"""
+    """Attach a reason to service errors so project_view can include it in HTTP responses."""
 
     def wrapper(*args, **kwargs):
         try:
@@ -241,10 +240,9 @@ def _tagged(fn):
 
 
 def _require_scope(request: Any) -> None:
-    """带 project 的写入：user_id、space_ids 必填，space_ids 最多 20 个（PRD 规则）。
-    检索的同样校验在检索服务里。
+    """Project writes require a user and one to twenty Spaces. Retrieval checks its own scope.
 
-    在插件里校验而不是放进共享的请求模型：企业版的请求模型自己有一套校验，两边叠加会互相干扰。
+    Keep validation in the plugin to avoid duplicating Enterprise request model checks.
     """
 
     from memos.api.project_fields import PROJECT_MAX_SPACES, normalize_str_list
