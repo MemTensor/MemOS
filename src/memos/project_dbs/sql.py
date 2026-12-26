@@ -593,6 +593,9 @@ WHERE id = %(id)s AND attachment->>'status' = 'pending'
        OR (attachment->>'update_time')::timestamptz <= %(stale)s)"""
 
 
+ATTACHMENT_CONVERSATION = "SELECT conversation_key FROM messages WHERE id = %s"
+
+
 FINISH_ATTACHMENT = f"""UPDATE messages SET attachment = attachment || %(values)s::jsonb
    WHERE id = %(id)s AND attachment->>'status' = 'pending'
      AND (attachment->>'attempt')::int = %(attempt)s
