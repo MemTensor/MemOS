@@ -401,3 +401,26 @@ def test_open_turn_does_not_starve_other_backfill_work(store, project_db):
     assert runtime.vectors.backlog()["waiting"] == 0
     hits = project_db.search_turns_by_embedding(None, ["test"], [1, 1, 1])
     assert [hit.row.conversation_key for hit in hits] == ["other"]
+
+
+def test_new_turn_does_not_reload_completed_history(store, project_db, monkeypatch):
+    from memos.project_memory import add_vectors
+
+    runtime = _runtime(store, project_db, Embedder())
+    runtime.accept(_request(*TURN))
+    spy = Mock(wraps=add_vectors._versions)
+    monkeypatch.setattr(add_vectors, "_versions", spy)
+    runtime.accept(_request(TURN[0]))
+    assert not any(call.args[0] for call in spy.call_args_list)
+
+
+def test_backfill_bounds_row_claims_even_within_one_turn(store, project_db, monkeypatch):
+    from memos.project_memory import add_vectors
+
+    backend = Embedder()
+    runtime = _runtime(store, project_db, backend)
+    runtime.acceptance.accept(_request(*TURN))
+    monkeypatch.setattr(add_vectors, "ROW_BATCH_SIZE", 2, raising=False)
+    assert runtime.vectors.backfill() == 4
+    assert [len(batch) for batch in backend.calls] == [2, 1, 1]
+    assert all(r["turn_embedded"] for r in _rows(store))

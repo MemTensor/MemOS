@@ -281,3 +281,27 @@ def test_shared_turn_is_ready_when_it_can_no_longer_continue(add_store, project_
     assert project_db.list_pending_turns() == [("p", "chat", 1)]
     vectors.backfill()
     assert test_add_segment._turns(add_store)[0]["embedded"]
+
+
+def test_continuation_changes_one_version_and_clears_legacy_vectors(add_store, project_db, space):
+    accept = AddAcceptance(add_store, db=project_db)
+    vectors = SourceVectors(add_store, project_db, test_add_segment._embedder)
+
+    def versions():
+        with add_store.transaction(readonly=True) as cur:
+            cur.execute("SELECT id, xmin::text AS version FROM messages")
+            return {r["id"]: r["version"] for r in cur.fetchall()}
+
+    vectors.write(_add(accept, "ask", ASK, CALL).rows)
+    before = versions()
+    vectors.write(_add(accept, "result", RESULT).rows)
+    after = versions()
+    assert len(before) > 1
+    assert sum(after[key] != version for key, version in before.items()) == 1
+    # An older worker may already have projected a partial Turn.
+    project_db.set_turn_vectors(None, {("p", "chat", 1): [1, 2, 3]})
+    _add(accept, "more", CALL)
+    with add_store.transaction(readonly=True) as cur:
+        cur.execute("""SELECT count(*) AS stale FROM messages WHERE turn_embedding IS NOT NULL
+                       OR turn_embed_attempt <> 0 OR turn_embed_status <> 'pending'""")
+        assert cur.fetchone()["stale"] == 0

@@ -477,16 +477,17 @@ WHERE j.space_id = ANY(%s::text[]) AND j.conversation_key = %s
   AND j.stage = {int(AddStage.EPISODE_OPEN)} ORDER BY j.space_id FOR UPDATE OF j"""
 
 
-# Match the vector writer's lock order. A worker that read the old Turn before this
-# append must see a new row version even if the previous vector was still pending.
+# Match the vector writer's lock order. One changed xmin invalidates a concurrent
+# projection of the entire Turn. Only legacy partial vectors need a wider reset.
 INVALIDATE_TURN_VECTOR = """WITH prior AS (
-    SELECT id FROM messages
+    SELECT id, turn_embed_status FROM messages
     WHERE project_id = %s AND conversation_key = %s AND turn_seq = %s
     ORDER BY message_seq, chunk_seq FOR UPDATE
 )
 UPDATE messages m SET turn_embedding = NULL, turn_embed_status = 'pending',
        turn_embed_attempt = 0, update_time = clock_timestamp()
-FROM prior WHERE m.id = prior.id"""
+FROM prior WHERE m.id = prior.id
+  AND (prior.turn_embed_status <> 'pending' OR m.id = (SELECT id FROM prior LIMIT 1))"""
 
 
 TURN_TOOL_CALLS = """SELECT DISTINCT ON (tool_call_id) tool_call_id, tool_name, content
@@ -2402,6 +2403,12 @@ _VECTOR_ORDER = (
 )
 READ_VECTOR_ROWS = f"""WITH ready AS MATERIALIZED (
     SELECT k.* FROM {_VECTOR_KEYS} WHERE {_sealed_turn()}
+      AND EXISTS (
+          SELECT 1 FROM messages r
+          WHERE r.project_id = k.project_id AND r.conversation_key = k.conversation_key
+            AND r.turn_seq = k.turn_seq AND r.turn_embed_status IN ('pending','failed')
+            AND r.turn_embed_attempt < %s
+      )
 )
 SELECT {MESSAGE_COLS}, m.xmin::text AS version FROM messages m JOIN ready
     USING (project_id, conversation_key, turn_seq) {_VECTOR_ORDER}"""

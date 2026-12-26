@@ -31,6 +31,8 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 MAX_ATTEMPTS = 3
+# Each row holds one transaction-scoped advisory lock, even in a very long Turn.
+ROW_BATCH_SIZE = 256
 TurnKey = tuple[str, str, int]
 _TURN_SUMMARY_PROMPT = (
     """[system]
@@ -117,7 +119,9 @@ class SourceVectors:
             done = 0
             try:
                 # Commit searchable rows before any Turn summary or embedding.
-                done = self._fill_rows(row_ids, foreground=foreground)
+                for start in range(0, len(row_ids), ROW_BATCH_SIZE):
+                    batch = row_ids[start : start + ROW_BATCH_SIZE]
+                    done += self._fill_rows(batch, foreground=foreground)
                 done += self._fill_turns(keys, foreground=foreground)
             except Exception as exc:
                 logger.warning("Project vectors stay pending (%s)", type(exc).__name__)
@@ -137,8 +141,6 @@ class SourceVectors:
             return 0
 
     def _fill_rows(self, row_ids: list[str], *, foreground: bool) -> int:
-        if not row_ids:
-            return 0
         with self.store.transaction() as cur:
             cur.execute(sql.VECTOR_TIMEOUTS)
             cur.execute(sql.CLAIM_VECTOR_ROWS, (row_ids,))
@@ -169,8 +171,7 @@ class SourceVectors:
             claimed = [_key(row) for row in cur.fetchall()]
             if not claimed:
                 return 0
-            params = _columns(claimed)
-            cur.execute(sql.READ_VECTOR_ROWS, params)
+            cur.execute(sql.READ_VECTOR_ROWS, (*_columns(claimed), MAX_ATTEMPTS))
             rows = cur.fetchall()
             versions = _versions(rows)
             groups: dict[TurnKey, list[dict]] = {}
@@ -179,11 +180,7 @@ class SourceVectors:
             turns = [
                 key
                 for key, group in groups.items()
-                if any(
-                    r["turn_embed_status"] != "done" and r["turn_embed_attempt"] < MAX_ATTEMPTS
-                    for r in group
-                )
-                and not any(r["embed_status"] == "pending" for r in group)
+                if not any(r["embed_status"] == "pending" for r in group)
             ]
             if not turns:
                 return 0
