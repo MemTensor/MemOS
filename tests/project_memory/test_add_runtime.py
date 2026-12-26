@@ -1334,7 +1334,9 @@ def test_failed_batch_survives_restarts_and_is_retried_next_interval(store, proj
         assert [ep["staged_attempts"] for ep in store.read_staged("test")] == [i + 1] * 2
         runtime = _runtime(store, project_db, hub, formation_count=2)
         assert runtime.form_space("test")["reason"] == "NOT_DUE"
-        runtime.now = lambda: store.read_space("test")["last_formation_at"] + timedelta(hours=1)
+        # S4 consults this clock while holding a write transaction. Avoid a nested checkout.
+        retry_at = store.read_space("test")["last_formation_at"] + timedelta(hours=1)
+        runtime.now = lambda at=retry_at: at
     batches = [
         c.args[2]["episodes"] for c in hub.write.call_args_list if c.args[0] == "episode.formation"
     ]
