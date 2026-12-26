@@ -126,3 +126,32 @@ def test_malformed_rewrite_uses_the_draft_on_the_original_target(setup):
     rows = fetch(store)
     assert rows["Export 62 photos"]["status"] == 0
     assert rows["Export 44 photos"]["status"] == 1
+
+
+def test_full_rewrite_can_arrive_after_a_newer_revision(setup):
+    from tests.project_memory.test_decision_overwrite import overwrite
+
+    store, _, _, _, space, _ = setup
+    db.commit(store, prepare(store, db.stage(store, space, "seed", 1, "Limit 44")))
+    hub = Mock()
+    hub.write.side_effect = [
+        {
+            "actions": [
+                db.change("d0", "archived", "d1"),
+                dict(
+                    db.change("d1", "active"),
+                    write_type="modify",
+                    updated_content="Limit 62",
+                    inherit_from=["d0.s99"],
+                ),
+            ]
+        },
+        {"actions": [{"id": "d1", "target_id": "d0", "updated_content": "Limit 62"}]},
+    ]
+    older = prepare_merge(hub, db.stage(store, space, "earlier", 2, "Set 62"), store=store)
+    db.commit(store, prepare(store, db.stage(store, space, "latest", 3, "Limit 72"), overwrite))
+    assert not db.commit(store, older).get("entries_failed")
+    rows = fetch(store)
+    assert rows["Limit 62"]["status"] == 1
+    assert rows["Limit 62"]["parent_decision_id"] == rows["Limit 72"]["id"]
+    assert rows["Limit 72"]["status"] == 0

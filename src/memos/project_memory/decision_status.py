@@ -1409,13 +1409,21 @@ def apply_status(
             quote is not None
             or key not in incoming_ids
             or "draft_content" not in r["extra"]
-            or change.get("status") != ACTIVE
             or change.get("updated_content") != r["content"]
-            or not any(
-                (source in witnesses or source in incoming_ids)
-                and changes.get(source, {}).get("target_id") == key
-                and changes[source]["status"] == ARCHIVED
-                for source in r["extra"].get("supersedes", [])
+            # A full rewrite inherits no quotes. Under the lock a later
+            # revision may already have moved this draft into history.
+            or (change.get("write_type") == "overwrite" and bool(change.get("inherit_from")))
+            or (
+                change.get("write_type") != "overwrite"
+                and (
+                    change.get("status") != ACTIVE
+                    or not any(
+                        (source in witnesses or source in incoming_ids)
+                        and changes.get(source, {}).get("target_id") == key
+                        and changes[source]["status"] == ARCHIVED
+                        for source in r["extra"].get("supersedes", [])
+                    )
+                )
             )
         ):
             raise StaleSnapshot("dec.status replacement lost its witness")
