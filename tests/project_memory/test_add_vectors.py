@@ -263,16 +263,21 @@ def test_backfill_does_not_split_service_errors(store, project_db, failure):
     assert runtime.vectors.backfill() == 4
 
 
-def test_failed_owner_releases_the_turn_and_rebuilds_long_tools(store, project_db, monkeypatch):
+def test_failed_turn_write_preserves_row_vectors_and_rebuilds_long_tools(
+    store, project_db, monkeypatch
+):
     backend = Embedder()
     runtime = _runtime(store, project_db, backend)
     tool = dict(TURN[1], content="start" + "an output line\n" * 2400 + "end")
     with monkeypatch.context() as patch:
         patch.setattr(project_db, "set_turn_vectors", Mock(side_effect=ConnectionError()))
         runtime.accept(_request(TURN[0], tool, TURN[2]))
-    assert not any(r["embedded"] for r in _rows(store))
-    assert runtime.vectors.backfill() > 1
-    assert backend.calls[:2] == backend.calls[2:]
+    rows = _rows(store)
+    assert all(r["embedded"] for r in rows if r["embed_status"] != "skipped")
+    assert not any(r["turn_embedded"] for r in rows)
+    assert runtime.vectors.backfill() == 1
+    assert len(backend.calls) == 3
+    assert backend.calls[1] == backend.calls[2]
     key = project_db.list_pending_turns()
     assert not key
     with store.transaction(readonly=True) as cur:
@@ -280,3 +285,55 @@ def test_failed_owner_releases_the_turn_and_rebuilds_long_tools(store, project_d
         turn = cur.fetchone()
     original = project_db.list_turn_messages(**turn)
     assert backend.calls[1] == [runtime.vectors._turn_text([m.model_dump() for m in original])]
+
+
+def test_slow_turn_vector_does_not_delay_row_search(store, project_db):
+    started, release = Event(), Event()
+    backend = Embedder()
+
+    def embed(texts):
+        if texts[0].startswith("Member:"):
+            started.set()
+            release.wait(5)
+        return backend(texts)
+
+    runtime = _runtime(store, project_db, embed)
+    try:
+        assert runtime.accept(_request(*TURN))["success"]
+        assert started.wait(2)
+        hits = project_db.search_message_rows_by_embedding(None, ["test"], [1, 1, 1])
+        assert {hit.row.message_id for hit in hits} == {"q", "t", "a"}
+        assert not project_db.search_turns_by_embedding(None, ["test"], [1, 1, 1])
+    finally:
+        release.set()
+    for _ in range(100):
+        if all(row["turn_embedded"] for row in _rows(store)):
+            break
+        time.sleep(0.01)
+    assert all(row["turn_embedded"] for row in _rows(store))
+
+
+def test_slow_first_fragment_does_not_block_or_lose_later_row_vectors(store, project_db):
+    started, release = Event(), Event()
+    backend = Embedder()
+
+    def embed(texts):
+        if not started.is_set():
+            started.set()
+            release.wait(5)
+        return backend(texts)
+
+    runtime = _runtime(store, project_db, embed)
+    try:
+        assert runtime.accept(_request(TURN[0]))["success"]
+        assert started.wait(2)
+        runtime.accept(_request(TURN[1]))
+        hits = project_db.search_message_rows_by_embedding(None, ["test"], [1, 1, 1])
+        assert [hit.row.content for hit in hits] == ["FAILED test_pool"]
+    finally:
+        release.set()
+    for _ in range(100):
+        if _rows(store)[0]["embedded"]:
+            break
+        time.sleep(0.01)
+    assert [row["embed_attempt"] for row in _rows(store)] == [1, 1, 0]

@@ -2352,6 +2352,20 @@ def update_episode(schema: str) -> str:
     WHERE id = %s"""
 
 
+# Claim row embeddings independently. A later fragment of the same Turn may be
+# accepted before an earlier embedding call returns.
+CLAIM_VECTOR_ROWS = """SELECT id FROM unnest(%s::text[]) AS r(id)
+    WHERE pg_try_advisory_xact_lock(hashtextextended(
+        jsonb_build_array('source-row', current_schema(), r.id)::text, 0))"""
+READ_PENDING_ROWS = f"""SELECT {MESSAGE_COLS} FROM messages m
+    WHERE m.id = ANY(%s::text[]) AND m.embed_status IN ('pending', 'failed')
+      AND m.embed_attempt < %s
+    ORDER BY m.project_id, m.conversation_key, m.turn_seq, m.message_seq, m.chunk_seq"""
+LOCK_ROW_INPUTS = """SELECT id, prefix, content FROM messages
+    WHERE id = ANY(%s::text[])
+    ORDER BY project_id, conversation_key, turn_seq, message_seq, chunk_seq FOR UPDATE"""
+
+
 # One nonblocking transaction lock per turn for both acceptance and the timer. Read
 # pending state in a *new* statement after acquiring it (READ COMMITTED).
 _VECTOR_KEYS = """unnest(%s::text[], %s::text[], %s::bigint[])
@@ -2371,7 +2385,10 @@ VECTOR_TIMEOUTS = """SET LOCAL idle_in_transaction_session_timeout = '30s';
 _VECTOR_PENDING = """FROM messages WHERE
     (embed_status IN ('pending','failed') AND embed_attempt < %(max)s)
     OR (turn_embed_status IN ('pending','failed') AND turn_embed_attempt < %(max)s)"""
-PENDING_VECTOR_KEYS = f"""SELECT project_id, conversation_key, turn_seq {_VECTOR_PENDING}
+PENDING_VECTOR_KEYS = f"""SELECT project_id, conversation_key, turn_seq,
+    array_agg(id) FILTER (WHERE embed_status IN ('pending','failed')
+        AND embed_attempt < %(max)s) AS row_ids
+    {_VECTOR_PENDING}
     GROUP BY project_id, conversation_key, turn_seq
     ORDER BY min(update_time), project_id, conversation_key, turn_seq LIMIT %(limit)s"""
 VECTOR_BACKLOG = f"""SELECT count(*) FILTER (WHERE embed_status IN ('pending','failed')
