@@ -3,10 +3,9 @@
 Acceptance is synchronous and model-free. It writes the request's messages as `messages` rows:
 every message takes the conversation's next `message_seq` in chat_time order (UTC, stable
 ties). Partially timed batches keep turns together. Every row-producing message takes a
-`turn_seq` (a user message opens one, the first row-producing message of the request always
-does, assistant and tool messages continue it), and each field of a message is cut into rows by
-the rules of `add_rows`. A re-delivered message is stored again with new seqs: replay is the
-caller's concern, not ours.
+`turn_seq`. Each user starts a Turn. Assistant and tool messages can continue the last
+unfinished Turn across requests until the final answer or one minute of inactivity.
+Each field is cut into rows by `add_rows`. A re-delivery is stored again.
 
 In each Space the request's turns join the conversation's open Episode, a contiguous
 message_seq range (`episodes`) with its `add_jobs` row at stage 0 (EPISODE_OPEN); the Task that
@@ -25,6 +24,7 @@ from __future__ import annotations
 import json
 
 from dataclasses import dataclass
+from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
@@ -38,6 +38,7 @@ from .add_boundary import CloseRules
 from .add_chunks import ChunkSettings
 from .add_ingestion import AddRequestError as AddRequestError
 from .add_ingestion import normalize_turns, turn_source
+from .add_layout import aware_time
 from .add_metrics import task_metrics
 from .add_rows import message_rows, produces_rows
 from .add_status import task_result
@@ -55,6 +56,7 @@ if TYPE_CHECKING:
 
 OPEN = int(AddStage.EPISODE_OPEN)
 SEGMENT = int(AddStage.SEGMENT)
+TURN_IDLE = timedelta(minutes=1)
 
 
 @dataclass(frozen=True)
@@ -77,12 +79,26 @@ class _Request:
     conversation_id: str | None
     conversation_key: str
     now: datetime
+    space_ids: list[str]
 
 
 @dataclass
 class _Turn:
     turn_seq: int
     messages: list[dict[str, Any]]
+    continued: bool = False
+
+    @property
+    def awaiting_reply(self) -> bool:
+        """Only a user-led Turn can accept more fragments across requests."""
+        if not self.continued and self.source["role"] != "user":
+            return False
+        last = self.messages[-1]
+        return (
+            last["role"] != "assistant"
+            or bool(last.get("tool_calls"))
+            or (last.get("content") or "").startswith("[输出]")
+        )
 
     @property
     def source(self) -> dict[str, Any]:
@@ -188,6 +204,11 @@ class AddAcceptance:
             lock_add_key(cursor, self.store.schema_name, "conversation", conversation_key)
             scopes = self._scopes(cursor, spaces)
             project_id = self._project(scopes, requested_project)
+            # Timer and flush lock jobs, not the conversation. Hold these locks from
+            # the continuation decision through the final range and deadline updates.
+            space_ids = [scope["id"] for scope in scopes]
+            cursor.execute(sql.LOCK_OPEN_EPISODES, (space_ids, conversation_key))
+            episodes = {row["space_id"]: row for row in cursor.fetchall()}
             now = self._now(cursor)
             ctx = _Request(
                 project_id,
@@ -197,6 +218,7 @@ class AddAcceptance:
                 conversation_id,
                 conversation_key,
                 now,
+                space_ids,
             )
 
             def prior_tools(ids: list[str]) -> dict[str, str]:
@@ -208,10 +230,14 @@ class AddAcceptance:
             messages = normalize_turns(
                 request.messages, task_id, now, prior_tools=prior_tools if conversation_id else None
             )[0]
-            turns, rows, batch_start = self._store_messages(cursor, ctx, messages)
+            turns, rows, batch_start = self._store_messages(cursor, ctx, messages, episodes)
             closed = []
             for space in scopes:
-                closed.extend(self._append_space(cursor, ctx, space, turns, batch_start))
+                closed.extend(
+                    self._append_space(
+                        cursor, ctx, space, turns, batch_start, episodes.get(space["id"])
+                    )
+                )
             return AcceptedAdd(task_id, closed, project_id, conversation_key, tuple(rows))
 
     def _now(self, cursor: Any) -> datetime:
@@ -237,35 +263,69 @@ class AddAcceptance:
             raise AddRequestError("SPACE_NOT_FOUND", "Project memory Space was not found", 404)
         return projects.pop()
 
+    @staticmethod
+    def _can_continue(
+        ctx: _Request, episodes: dict[str, dict], last_seq: int, last_turn: int
+    ) -> bool:
+        # All Spaces share the same message rows and Turn vector. A different audience,
+        # a closed range or intervening messages must never inherit that vector.
+        if not ctx.conversation_id or len(episodes) != len(ctx.space_ids):
+            return False
+        for episode in episodes.values():
+            pending = episode["pending_turn"] or {}
+            until = aware_time(pending.get("until"))
+            if (
+                not until
+                or ctx.now >= until
+                or episode["message_seq_end"] != last_seq
+                or pending.get("turn_seq") != last_turn
+                or pending.get("user_id") != ctx.user_id
+                or pending.get("agent_id") != ctx.agent_id
+                or pending.get("space_ids") != ctx.space_ids
+                or (episode["close_due_time"] and episode["close_due_time"] <= ctx.now)
+            ):
+                return False
+        return True
+
+    @staticmethod
+    def _resume_turn(
+        cursor: Any, ctx: _Request, turn_seq: int, messages: list[dict]
+    ) -> dict[str, dict]:
+        """Invalidate the old skeleton and resolve tools only in the resumed Turn."""
+        key = (ctx.project_id, ctx.conversation_key, turn_seq)
+        cursor.execute(sql.INVALIDATE_TURN_VECTOR, key)
+        ids = [m["tool_call_id"] for m in messages if m["role"] == "tool"]
+        if not ids:
+            return {}
+        cursor.execute(sql.TURN_TOOL_CALLS, (*key, ids))
+        return {
+            row["tool_call_id"]: {
+                "function": {"name": row["tool_name"], "arguments": row["content"]}
+            }
+            for row in cursor.fetchall()
+        }
+
     def _store_messages(
         self,
         cursor: Any,
         ctx: _Request,
         messages: list[dict[str, Any]],
-    ) -> tuple[list[_Turn], list[Message], int | None]:
-        """Number the batch, group it into turns and insert the rows of every message.
-
-        A message takes the conversation's next message_seq even when it produces no row (a
-        system message, or nothing left once injected blocks were removed), so seqs can have
-        holes. The turn of a row-producing message is a new one when it is a user message or
-        the request's first row-producing message; assistant and tool messages continue it.
-        Returns the batch's first message_seq as well: it, not the first row, is what tells
-        whether the batch continues the open Episode.
+        episodes: dict[str, dict],
+    ) -> tuple[list[_Turn], list[Message], int]:
+        """Number the batch, retaining sequence holes for system and filtered messages.
+        Only the first writable fragment can continue a Turn from a previous Add.
         """
         cursor.execute(sql.CONVERSATION_SEQUENCES, (ctx.project_id, ctx.conversation_key))
         found = cursor.fetchone()
         seq, turn_seq = found["last_seq"], found["last_turn"]
+        batch_start = seq + 1
         settings = ChunkSettings.from_limits()
         calls: dict[str, Any] = {}
         turns: list[_Turn] = []
         rows: list[Message] = []
         current: _Turn | None = None
-        first = True
-        batch_start: int | None = None
         for message in messages:
             seq += 1
-            if batch_start is None:
-                batch_start = seq
             message["project_id"] = ctx.project_id
             message["conversation_key"] = ctx.conversation_key
             message["message_seq"] = seq
@@ -274,13 +334,19 @@ class AddAcceptance:
             message["task_id"] = ctx.task_id
             if not produces_rows(message):
                 continue
-            if message["role"] == "user" or first:
-                turn_seq += 1
-                current = _Turn(turn_seq, [])
+            if current is None or message["role"] == "user":
+                continued = message["role"] != "user" and self._can_continue(
+                    ctx, episodes, batch_start - 1, turn_seq
+                )
+                if continued:
+                    calls = self._resume_turn(cursor, ctx, turn_seq, messages)
+                else:
+                    turn_seq += 1
+                    calls = {}
+                current = _Turn(turn_seq, [], continued)
                 turns.append(current)
-            first = False
             message["turn_seq"] = turn_seq
-            current.messages.append(message)  # type: ignore[union-attr]
+            current.messages.append(message)
             written = message_rows(message, calls=calls, settings=settings)
             rows.extend(written)
             calls.update(
@@ -299,46 +365,58 @@ class AddAcceptance:
         ctx: _Request,
         space: dict[str, Any],
         turns: list[_Turn],
-        batch_start: int | None,
+        batch_start: int,
+        episode: dict[str, Any] | None,
     ) -> list[str]:
-        """Append this request's turns to the Space's open Episode, closing it at every reason
-        M02 gives here (`CloseRules`): idle, a batch that does not continue the range, turn
-        count and volume. A request without a conversation id closes after its last Turn."""
-        cursor.execute(sql.LOCK_OPEN_EPISODE, (space["id"], ctx.conversation_key))
-        episode = cursor.fetchone()
+        """Charge fragments to their original Turn and close only at Turn boundaries."""
         closed = []
-        if episode:
-            reason = self._due_reason(episode, ctx.now)
-            if reason:
-                closed.append(self._close(cursor, episode["id"], reason, ctx.now))
-                episode = None
-        if episode and turns:
-            # The batch must continue the open Episode: no other Space's messages in between.
-            # The batch's first message counts even when it stores no row (a system message),
-            # so a rowless head does not look like another Space's interleaving.
-            reason = self.settings.before_turn(
-                contiguous=batch_start is not None and batch_start == episode["message_seq_end"] + 1
+        if episode and not turns[0].continued:
+            pending = episode["pending_turn"] or {}
+            reason = (
+                pending.get("close_reason")
+                or self._due_reason(episode, ctx.now)
+                or self.settings.before_turn(
+                    contiguous=batch_start == episode["message_seq_end"] + 1
+                )
             )
             if reason:
                 closed.append(self._close(cursor, episode["id"], reason, ctx.now))
                 episode = None
         count, size = self._current_volume(cursor, ctx, episode) if episode else (0, 0)
         for turn in turns:
-            if episode is None:
-                episode = self._open(cursor, ctx, space, turn)
-                count, size = 0, 0
-            else:
-                self._extend(cursor, ctx, episode, turn)
-            count += 1
+            if not turn.continued:
+                count += 1
             size += turn.chars
-            self._turn_event(cursor, ctx, episode["id"], turn)
             reason = self.settings.after_turn(turns=count, characters=size)
+            started = episode["accept_time"] if episode else ctx.now
+            due = self.settings.close_due(started, ctx.now)
+            reason = reason or self.settings.due_reason(started, due, ctx.now)
+            tail = {}
+            if ctx.conversation_id and turn is turns[-1] and turn.awaiting_reply:
+                # The deadline seals just this Turn. Only a deferred Episode limit
+                # needs to wake the timer early. A new user seals it immediately.
+                until = ctx.now + TURN_IDLE
+                tail["pending_turn"] = {
+                    "turn_seq": turn.turn_seq,
+                    "until": until.isoformat(),
+                    "episode_due": due.isoformat(),
+                    "user_id": ctx.user_id,
+                    "agent_id": ctx.agent_id,
+                    "space_ids": ctx.space_ids,
+                    "close_reason": reason,
+                }
+                due = until if reason else max(due, until)
+                reason = None
+            if episode is None:
+                episode = self._open(cursor, ctx, space, turn, due, tail)
+            else:
+                self._extend(cursor, ctx, episode, turn, due, tail)
+            self._turn_event(cursor, ctx, episode["id"], turn)
             if reason:
                 closed.append(self._close(cursor, episode["id"], reason, ctx.now))
                 episode = None
-        if episode is not None and turns and not ctx.conversation_id:
-            # A request without a conversation id is one independent conversation: it closes
-            # after the request's last message, not after every Turn.
+                count, size = 0, 0
+        if episode is not None and not ctx.conversation_id:
             closed.append(self._close(cursor, episode["id"], "no_conversation", ctx.now))
         return closed
 
@@ -357,12 +435,14 @@ class AddAcceptance:
         row = cursor.fetchone()
         return max(1, row["turns"]), int(row["size"])
 
-    def _close_due(self, ctx: _Request, accept_time: datetime) -> datetime:
-        """M02 owns the idle and maximum-wait windows."""
-        return self.settings.close_due(accept_time, ctx.now)
-
     def _open(
-        self, cursor: Any, ctx: _Request, space: dict[str, Any], turn: _Turn
+        self,
+        cursor: Any,
+        ctx: _Request,
+        space: dict[str, Any],
+        turn: _Turn,
+        close_due: datetime,
+        tail: dict,
     ) -> dict[str, Any]:
         episode_id = str(uuid4())
         times = [message["chat_time"] for message in turn.messages]
@@ -387,12 +467,12 @@ class AddAcceptance:
         )
         previous_episode_id = cursor.fetchone()["previous_episode_id"]
         organize = {
+            **tail,
             "task_ranges": {ctx.task_id: [turn.start, turn.end]},
             "task_owners": {
                 ctx.task_id: {"user_id": ctx.user_id, "accepted_at": ctx.now.isoformat()}
             },
         }
-        close_due = self._close_due(ctx, ctx.now)
         cursor.execute(
             sql.OPEN_JOB,
             (
@@ -417,11 +497,17 @@ class AddAcceptance:
             "message_seq_end": turn.end,
         }
 
-    def _extend(self, cursor: Any, ctx: _Request, episode: dict[str, Any], turn: _Turn) -> None:
+    def _extend(
+        self,
+        cursor: Any,
+        ctx: _Request,
+        episode: dict[str, Any],
+        turn: _Turn,
+        close_due: datetime,
+        tail: dict,
+    ) -> None:
         times = [message["chat_time"] for message in turn.messages]
         cursor.execute(sql.EXTEND_EPISODE, (turn.end, max(times), min(times), episode["id"]))
-        episode["message_seq_end"] = turn.end
-        episode["close_due_time"] = self._close_due(ctx, episode["accept_time"])
         owner = {"user_id": ctx.user_id, "accepted_at": ctx.now.isoformat()}
         cursor.execute(
             sql.EXTEND_JOB,
@@ -430,7 +516,8 @@ class AddAcceptance:
                 "start": turn.start,
                 "end": turn.end,
                 "owner": json.dumps(owner),
-                "due": episode["close_due_time"],
+                "due": close_due,
+                "tail": json.dumps(tail),
                 "now": ctx.now,
                 "id": episode["id"],
             },
@@ -455,8 +542,10 @@ class AddAcceptance:
         )
 
     def _due_reason(self, episode: dict[str, Any], now: datetime) -> str | None:
-        """M02 owns the idle and maximum-wait windows."""
-        return self.settings.due_reason(episode["accept_time"], episode["close_due_time"], now)
+        """A new Turn must respect the Episode's original deadline, even during a grace period."""
+        pending = episode["pending_turn"] or {}
+        due = aware_time(pending.get("episode_due"), episode["close_due_time"])
+        return self.settings.due_reason(episode["accept_time"], due, now)
 
     @staticmethod
     def _close(cursor: Any, episode_id: str, reason: str, now: datetime) -> str:

@@ -239,7 +239,7 @@ def normalize_turns(
     *,
     prior_tools: Callable[[list[str]], dict[str, str]] | None = None,
 ) -> list[list[dict[str, Any]]]:
-    """Normalize one request into one Turn while retaining the original message boundaries.
+    """Normalize a batch for acceptance, which assigns Turns across request boundaries.
 
     Sort fully timed requests by chat_time with input order as the tie-breaker.
     Preserve whole turns when only some messages have timestamps. Tool calls stay

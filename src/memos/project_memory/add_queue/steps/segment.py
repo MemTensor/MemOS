@@ -1,8 +1,8 @@
 """S1 segment: build the Episode's Turns and split it where the member switched work.
 
-One Add request is one Turn: the Episode's non-system messages grouped by `messages.task_id`
-(the request that first accepted them), in message_seq order. For each Turn the rule skeleton
-(`add_turns.turn_skeleton`) and, best effort, its vector are written to `turns`.
+Group messages in message_seq order by the turn_seq assigned at acceptance. A Turn can
+span several Add requests, and one request can contain several Turns. S1 writes the
+skeletons to episodes.content and keeps each message's Task attribution across splits.
 
 One Jev batch checks work switches and continuation. If unavailable, keep the rule
 boundaries and the previous Episode as a candidate.

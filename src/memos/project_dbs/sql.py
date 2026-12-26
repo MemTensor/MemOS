@@ -468,11 +468,31 @@ WHERE project_id = %s AND conversation_key = %s AND agent_id IS NOT DISTINCT FRO
 ORDER BY tool_call_id, message_seq DESC, chunk_seq DESC"""
 
 
-LOCK_OPEN_EPISODE = f"""SELECT j.episode_id AS id, j.accept_time, j.close_due_time,
-       e.message_seq_start, e.message_seq_end
+LOCK_OPEN_EPISODES = f"""SELECT j.episode_id AS id, j.space_id, j.accept_time, j.close_due_time,
+       e.message_seq_start, e.message_seq_end, j.organize_result->'pending_turn' AS pending_turn
 FROM add_jobs j JOIN episodes e ON e.id = j.episode_id
-WHERE j.space_id = %s AND j.conversation_key = %s
-  AND j.stage = {int(AddStage.EPISODE_OPEN)} FOR UPDATE OF j"""
+WHERE j.space_id = ANY(%s::text[]) AND j.conversation_key = %s
+  AND j.stage = {int(AddStage.EPISODE_OPEN)} ORDER BY j.space_id FOR UPDATE OF j"""
+
+
+# Match the vector writer's lock order. A worker that read the old Turn before this
+# append must see a new row version even if the previous vector was still pending.
+INVALIDATE_TURN_VECTOR = """WITH prior AS (
+    SELECT id FROM messages
+    WHERE project_id = %s AND conversation_key = %s AND turn_seq = %s
+    ORDER BY message_seq, chunk_seq FOR UPDATE
+)
+UPDATE messages m SET turn_embedding = NULL, turn_embed_status = 'pending',
+       turn_embed_attempt = 0, update_time = clock_timestamp()
+FROM prior WHERE m.id = prior.id"""
+
+
+TURN_TOOL_CALLS = """SELECT DISTINCT ON (tool_call_id) tool_call_id, tool_name, content
+FROM messages
+WHERE project_id = %s AND conversation_key = %s AND turn_seq = %s
+  AND role = 'assistant' AND tool_call_id = ANY(%s::text[])
+  AND source_path LIKE '/tool_calls/%%/function/arguments'
+ORDER BY tool_call_id, message_seq DESC, chunk_seq DESC"""
 
 
 EPISODE_VOLUME = """SELECT COUNT(DISTINCT field.turn_seq) AS turns,
@@ -515,7 +535,7 @@ EXTEND_JOB = """UPDATE add_jobs SET
    task_ids = CASE WHEN task_ids @> ARRAY[%(task)s]::text[] THEN task_ids
                    ELSE task_ids || ARRAY[%(task)s]::text[] END,
    organize_result = jsonb_set(jsonb_set(
-       organize_result, ARRAY['task_ranges', %(task)s],
+       (organize_result - 'pending_turn') || %(tail)s::jsonb, ARRAY['task_ranges', %(task)s],
        jsonb_build_array(COALESCE(
            (organize_result->'task_ranges'->%(task)s->>0)::bigint, %(start)s),
            %(end)s::bigint)),
@@ -526,7 +546,7 @@ WHERE episode_id = %(id)s"""
 
 
 CLOSE_JOB = f"""UPDATE add_jobs SET stage = {int(AddStage.SEGMENT)}, close_due_time = NULL,
-       organize_result = COALESCE(organize_result, '{{}}'::jsonb)
+       organize_result = (COALESCE(organize_result, '{{}}'::jsonb) - 'pending_turn')
            || jsonb_build_object('close',
                   jsonb_build_object('reason', %s::text, 'at', %s::text)),
        update_time = %s
@@ -534,8 +554,8 @@ WHERE episode_id = %s AND stage = {int(AddStage.EPISODE_OPEN)}"""
 
 
 RECORD_CLOSURE = """UPDATE add_jobs SET organize_result =
-    COALESCE(organize_result, '{}'::jsonb) || jsonb_build_object('close',
-        jsonb_build_object('reason', COALESCE(%s::text,
+    (COALESCE(organize_result, '{}'::jsonb) - 'pending_turn') || jsonb_build_object('close',
+        jsonb_build_object('reason', COALESCE(%s::text, organize_result#>>'{pending_turn,close_reason}',
             CASE WHEN accept_time + %s * interval '1 second' <= %s
                  THEN 'max_wait' ELSE 'idle' END),
             'at', %s::text))

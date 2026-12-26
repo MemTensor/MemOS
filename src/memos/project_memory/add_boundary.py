@@ -6,7 +6,7 @@ Two decisions live here:
   closes comes from M02: idle or maximum wait, Turn count, input volume and a Turn that does not
   continue the range.
 - **A work switch** (`judge_segment`). S1 (segment) asks one yes/no question per Turn of a closed
-  Episode (one Add request is one Turn), comparing it with the Turn before it. A switch splits
+  Episode, comparing it with the Turn before it. A switch splits
   the Episode before that Turn, so an Episode never holds two pieces of work.
 
 S1 asks one further question, `continues`: does the Episode's first Turn continue the previous
@@ -119,7 +119,7 @@ class Boundary:
 
 @dataclass(frozen=True)
 class Switch:
-    """New Turns of one Add that start another piece of work (indexes into the request)."""
+    """Indexes of Turns that start another piece of work in the judged sequence."""
 
     starts: tuple[int, ...] = ()
     judged: bool = False

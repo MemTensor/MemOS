@@ -147,7 +147,10 @@ def test_merged_episode_bills_each_add_by_its_turns(store, project_db, monkeypat
                 user_id="member",
                 session_id="conversation",
                 space_ids=["test"],
-                messages=[{"message_id": f"{task_id}:user", "role": "user", "content": text}],
+                messages=[
+                    {"message_id": f"{task_id}:user", "role": "user", "content": text},
+                    {"role": "assistant", "content": "OK"},
+                ],
             )
         )
 
@@ -155,12 +158,12 @@ def test_merged_episode_bills_each_add_by_its_turns(store, project_db, monkeypat
         with store.transaction(readonly=True) as cursor:
             return task_metrics(cursor, "project", task_id, "member")
 
-    add("task-a", "a" * 300)
+    add("task-a", "a" * 298)  # 300 characters including the reply.
     open_metrics = metrics("task-a")
     assert open_metrics["completed_at"] is None and open_metrics["closed_at"] is None
     assert open_metrics["episodes"][0]["state"] == "open"
 
-    add("task-b", "b" * 100)  # The second Turn closes the Episode.
+    add("task-b", "b" * 98)  # The second Turn closes the Episode.
     # S1, then S2 fails once and its retry ends the Episode skipped. Extraction asks one call
     # per entry type plus the summary, and retries only the failed Timeline call.
     assert drain(project_db, runtime.steps) == 3

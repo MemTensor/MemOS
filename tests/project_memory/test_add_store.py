@@ -99,7 +99,10 @@ def test_formation_recalls_immediate_predecessor_and_the_receipt_follows_its_top
                 user_id="member",
                 space_ids=["space-a"],
                 session_id="session",
-                messages=[{"message_id": task_id, "role": "user", "content": "Check the result."}],
+                messages=[
+                    {"message_id": task_id, "role": "user", "content": "Check the result."},
+                    {"role": "assistant", "content": "Checked."},
+                ],
             )
         ).closed_episode_ids
         return eid
