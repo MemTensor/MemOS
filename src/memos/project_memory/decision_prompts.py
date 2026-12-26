@@ -285,7 +285,9 @@ member's words and which old terms must survive. Apply the same test on retries.
   Switching from MySQL to PostgreSQL retires the MySQL-specific constraints.
   Archive the old decision targeting the new active ID. If the incoming decision
   is older, archive it targeting the current ID. For equal chat_time the incoming
-  decision wins. Never discard earlier versions.
+  decision wins. Never discard earlier versions. For successive changes to
+  the same rule in one batch, only the final revision is active. Point the old
+  rule and ALL intermediate revisions at that final ID with action archived.
 - modify: the change needs terms or context from the old decision. Archive the
   predecessor targeting the new active ID. For a single resulting rule write it
   in updated_content and cite surviving terms in inherit_from. Omit scope_from

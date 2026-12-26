@@ -7,8 +7,10 @@ from typing import TYPE_CHECKING
 
 from memos.log import get_logger
 
+from .decision_evidence import decision_subject
 from .decision_plan import bind_references, independent_plans
 from .judge import ModelError
+from .types import time_key
 
 
 if TYPE_CHECKING:
@@ -16,6 +18,75 @@ if TYPE_CHECKING:
 
 
 logger = get_logger(__name__)
+
+
+def _bind_parent(actions: list, key: str, parent: str, siblings: set | None = None) -> bool:
+    """Direct IDs and legacy archive edges must name the same predecessor."""
+    edges = [
+        a.get("id")
+        for a in actions
+        if isinstance(a, dict)
+        and a.get("action") == "archived"
+        and a.get("target_id") == key
+        and (not siblings or not isinstance(a.get("id"), str) or a["id"] not in siblings)
+    ]
+    if edges:
+        return edges == [parent]
+    actions.append(
+        {
+            "id": parent,
+            "action": "archived",
+            "target_id": key,
+            "reason": "Replaced by a new decision.",
+        }
+    )
+    return True
+
+
+def _chain_overwrites(actions: list, drafts: list[dict]) -> None:
+    """Flatten successive edits in one batch before isolating valid operations."""
+    rows = [a for a in actions if isinstance(a, dict) and isinstance(a.get("id"), str)]
+    counts = Counter(a["id"] for a in rows)
+    by_id = {a["id"]: a for a in rows if counts[a["id"]] == 1}
+    heads = {}
+    earlier = set()
+    for draft in sorted(drafts, key=lambda r: time_key(r.get("chat_time"))):
+        key = draft["id"]
+        row = by_id.get(key, {})
+        if row.get("write_type") == "create":
+            earlier.add(key)
+        if row.get("write_type") != "overwrite" or row.get("action") not in (None, "active"):
+            continue
+        subject = decision_subject(draft)
+        scope = (subject, frozenset(t["id"] for t in draft.get("topics", ())))
+        target = row.get("target_id")
+        # Some responses name only the first predecessor and mark every
+        # subsequent revision active. Never infer a link across distinct scopes.
+        if target in (None, "latest") and subject:
+            target = heads.get(scope)
+        parent = by_id.get(target) if isinstance(target, str) else None
+        if (
+            parent
+            and target in earlier
+            and parent.get("action") in (None, "active")
+            and parent.get("write_type") in ("create", "overwrite")
+            and not any(a.get("action") == "archived" and a.get("target_id") == key for a in rows)
+            and parent.get("target_topic_ids") == row.get("target_topic_ids")
+        ):
+            for edge in rows:
+                if edge.get("action") == "archived" and edge.get("target_id") == target:
+                    edge["target_id"] = key
+            row.update(action="active", target_id=parent.get("target_id"))
+            parent.clear()
+            parent.update(
+                id=target,
+                action="archived",
+                target_id=key,
+                write_type="overwrite",
+                reason="Replaced later in the same batch.",
+            )
+        earlier.add(key)
+        heads[scope] = key
 
 
 def normalize_writes(result: dict, pending: set, inputs: dict) -> dict:
@@ -43,6 +114,8 @@ def normalize_writes(result: dict, pending: set, inputs: dict) -> dict:
             if action.get("action") in ("active", "archived"):
                 action["write_type"] = "modify"
         actions.append(action)
+    if len(pending) > 1:
+        _chain_overwrites(actions, inputs["new_decisions"])
     # A direct overwrite needs only its predecessor. Resolve "latest" inside
     # this draft's eligible set, never by the global order of the Space.
     for row in list(actions):
@@ -73,26 +146,10 @@ def normalize_writes(result: dict, pending: set, inputs: dict) -> dict:
             parent = roots[0]
             row["target_mode"] = "latest"
         if isinstance(parent, str) and parent != key and parent not in pending:
-            edges = [
-                a
-                for a in actions
-                if isinstance(a, dict)
-                and a.get("action") == "archived"
-                and a.get("target_id") == key
-            ]
-            if edges and [a.get("id") for a in edges] != [parent]:
+            if not _bind_parent(actions, key, parent, pending):
                 continue
-            if not edges:
-                actions.append(
-                    {
-                        "id": parent,
-                        "action": "archived",
-                        "target_id": key,
-                        "reason": "Replaced by a new decision.",
-                    }
-                )
             row.update(action="active", target_id=None)
-            plan.setdefault("partial_replacements", [])
+        plan.setdefault("partial_replacements", [])
         row.setdefault("reason", "Replaced the previous decision.")
     plan["actions"] = actions
     return plan
@@ -215,22 +272,8 @@ def bind_rewrites(plan: dict, feedback: dict) -> dict:
             continue
         # Older models sometimes repeat the archived edge and stale source labels.
         # The bound target supplies the edge. No inherited quote is needed for a new body.
-        edges = [
-            r
-            for r in actions
-            if isinstance(r, dict) and r.get("action") == "archived" and r.get("target_id") == key
-        ]
-        if edges and [r.get("id") for r in edges] != [parent]:
+        if not _bind_parent(actions, key, parent):
             continue
-        if not edges:
-            actions.append(
-                {
-                    "id": parent,
-                    "action": "archived",
-                    "target_id": key,
-                    "reason": "Replaced by a complete revision.",
-                }
-            )
         original = {**previous.get(key, {}), **row}
         action = {
             k: original[k]

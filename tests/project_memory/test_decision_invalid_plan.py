@@ -477,3 +477,44 @@ def test_legacy_retry_with_repeated_bad_reference_publishes_replacement():
     assert result["b"]["write_type"] == "overwrite"
     assert result["b"]["updated_content"] == "Export 50 photos"
     assert result["b"]["inherit_from"] == []
+
+
+@pytest.mark.parametrize("style", ["missing", "explicit", "latest", "direct"])
+def test_consecutive_overwrites_keep_intermediate_drafts_and_one_head(style):
+    hub = Mock()
+    ids = ["a", "b", "c", "d"]
+    new = [dict(event(key, i), subject="Export limit") for i, key in enumerate(ids, 2)]
+    actions = [] if style == "direct" else [change("old", "archived", "a")]
+    for i, key in enumerate(ids):
+        parent = {
+            "explicit": ids[i - 1],
+            "latest": "latest",
+            "missing": None,
+            "direct": ids[i - 1] if i else "old",
+        }[style]
+        actions.append(
+            dict(
+                change(key, "active", parent if i or style == "direct" else None),
+                write_type="overwrite",
+            )
+        )
+    hub.write.return_value = {"actions": actions}
+    result = judge_batch(hub, [event("old", 1)], new, isolate_actions=True)
+    assert {k for k, v in result.items() if v.get("status") == 0} == {"d"}
+    for k in ["old", "a", "b", "c"]:
+        assert result[k]["status"] == 1 and result[k]["target_id"] == "d"
+    hub.write.assert_called_once()
+
+
+def test_missing_predecessor_cannot_change_another_subject():
+    hub = Mock()
+    hub.write.return_value = {
+        "actions": [
+            change("old", "archived", "a"),
+            dict(change("a", "active"), write_type="overwrite"),
+            dict(change("b", "active"), write_type="overwrite"),
+        ]
+    }
+    new = [dict(event("a", 2), subject="Exports"), dict(event("b", 3), subject="Imports")]
+    result = judge_batch(hub, [event("old", 1)], new, isolate_actions=True)
+    assert result["old"]["target_id"] == "a" and result["a"]["status"] == 0
