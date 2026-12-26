@@ -16,7 +16,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import TYPE_CHECKING, Any
 
 from memos.log import get_logger
-from memos.project_memory._experience_language import episode_language
+from memos.project_memory._experience_language import user_sample
 from memos.project_memory.add_evidence import (
     anchor_keys,
     collect_anchors,
@@ -178,7 +178,6 @@ def _kind(
     kind: str,
     model_inputs: dict[str, Any],
     verify: dict[str, Any],
-    experience_lang: str,
 ) -> tuple[list[dict], list[dict], int]:
     """One entry type of one window, retried on its own while everything was dropped."""
     spec = KINDS[kind]
@@ -187,11 +186,7 @@ def _kind(
         for row in [*model_inputs.get("prior", []), *model_inputs["episode"]]
         if row["role"] in _READING_ROLES
     }
-    prompt = (
-        experience.prompt(_LIMITS, experience_lang)
-        if kind == experience.KIND
-        else spec.prompt(_LIMITS)
-    )
+    prompt = spec.prompt(_LIMITS)
     if kind == timeline.KIND:
         languages = timeline_checks.language_samples(verify["messages"])
         samples = {
@@ -281,12 +276,9 @@ def _kind_task(
     kind: str,
     model_inputs: dict[str, Any],
     verify: dict[str, Any],
-    experience_lang: str,
 ) -> tuple[list[dict], list[dict], int]:
     """Read only member and Agent statements for Decision and Timeline."""
-    drafts, notes, dropped = _kind(
-        hub, kind, _for_kind(model_inputs, kind), verify, experience_lang
-    )
+    drafts, notes, dropped = _kind(hub, kind, _for_kind(model_inputs, kind), verify)
     return drafts, notes, dropped
 
 
@@ -459,7 +451,11 @@ def extract_episode(
         previous = {}
 
     prior = _input_rows(previous_messages, [])
-    experience_lang = episode_language(current) if experience.KIND in enabled else "en"
+    # S2 can run before its predecessor finishes. Prefer actual user words when available,
+    # then the persisted sample for a run of Episodes containing only Agent or tool turns.
+    sample = ""
+    if experience.KIND in enabled:
+        sample = user_sample(prior) or (previous.get("user_language_sample") or "")[:120]
     windows = _windows(current, messages, input_budget)
     choices, aliases = (
         _anchor_choices(anchors) if enabled & {"decision", "experience"} else ([], {})
@@ -515,7 +511,7 @@ def extract_episode(
                 kinds,
                 LIMITS,
                 extraction_prompt(kinds),
-                experience_review.prompt(experience_lang) if experience.KIND in enabled else None,
+                (experience_review.prompt(), sample) if experience.KIND in enabled else None,
                 models,
                 [[row["id"] for row in window] for window in windows],
                 [
@@ -610,6 +606,10 @@ def extract_episode(
     workers = min(len(kinds) + 1, _MAX_WORKERS)
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="pm-extract") as pool:
         for index, window in enumerate(windows, start=1):
+            # Recompute even on checkpoint resume, before clipping, and never borrow from
+            # a later window when earlier work was requested in a different language.
+            if experience.KIND in enabled:
+                sample = user_sample(window) or sample
             # An interrupted run resumes at the window after the last completed one; the window
             # it was in keeps the kinds and the summary it already finished.
             if index <= done:
@@ -684,7 +684,11 @@ def extract_episode(
                         window, originals, experience_extra_budget
                     )
                     experience_cuts.update(cuts)
-                    inputs = {**inputs, "episode": experience_window}
+                    inputs = {
+                        **inputs,
+                        "episode": experience_window,
+                        "user_language_sample": sample,
+                    }
                     evidence = {**evidence, "experience_window": experience_window}
                 futures[
                     pool.submit(
@@ -694,7 +698,6 @@ def extract_episode(
                         kind,
                         inputs,
                         evidence,
-                        experience_lang,
                     )
                 ] = key
             # An empty summary is valid until another task supplies drafts. Preserve
@@ -822,7 +825,6 @@ def extract_episode(
             _input_rows(messages, anchors, agent_notes),
             notes,
             input_budget,
-            experience_lang,
         )
     dropped += len(drafts) - len(distinct)
     drafts = distinct
@@ -837,6 +839,8 @@ def extract_episode(
         windows_done=len(windows),
         carry=carry,
     )
+    if experience.KIND in enabled:
+        result["user_language_sample"] = sample
     if drafts:
         result["extract_status"] = "drafted"
     return index_map.restore(result)

@@ -6,6 +6,7 @@ import pytest
 
 from memos.project_memory import config
 from memos.project_memory.add_extraction import extract_episode, extraction_prompt
+from memos.project_memory.add_limits import LIMITS
 from tests.project_memory.helpers import review_reply
 
 
@@ -48,7 +49,7 @@ def test_entry_types_are_read_once_and_overridable(monkeypatch):
 # ---------- extraction ----------
 _DECISION_RULE = "Extract lasting project decisions"
 _TIMELINE_RULE = "Record only significant state changes"
-_EXPERIENCE_RULE = "从本窗口的 episode 中抽取值得长期保留的 experience 草稿"
+_EXPERIENCE_RULE = "Extract experience drafts worth retaining long term"
 _RULES = {"decision": _DECISION_RULE, "timeline": _TIMELINE_RULE, "experience": _EXPERIENCE_RULE}
 
 
@@ -69,7 +70,7 @@ def test_the_prompt_only_asks_for_enabled_types(disabled):
         any(line.startswith((f"kind 是 {kind}", f"kind is {kind}")) for line in kinds)
         for kind in shared
     )
-    assert ("content 最多" in prompt) == ("experience" in enabled)
+    assert (f"Limit content to {LIMITS.experience} units" in prompt) == ("experience" in enabled)
     assert all(disabled not in line for line in limits + kinds)
 
 
@@ -77,7 +78,7 @@ def test_the_prompt_for_one_type_names_only_that_type():
     prompt = extraction_prompt({"timeline"})
     assert _TIMELINE_RULE in prompt
     assert _DECISION_RULE not in prompt and _EXPERIENCE_RULE not in prompt
-    assert "card（" not in prompt  # experience card fields are not asked for
+    assert "### Experience card fields" not in prompt  # experience card fields are not asked for
 
 
 class Writer:

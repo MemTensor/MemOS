@@ -147,8 +147,12 @@ class ExtractStep(AddStep):
             if result["windows_done"]
             else None
         )
-        # Staged Episodes have no messages when they later reach Formation.
-        if result["drafts"] and (sample := latest_user_sample(episode["messages"])):
+        # Staged Episodes reach Formation without messages. Even a window with no drafts
+        # can supply the user's language to a later Agent-only Episode.
+        sample = result.get("user_language_sample")
+        if sample is None:
+            sample = latest_user_sample(episode["messages"])
+        if data["extract"] and sample:
             data["extract"]["user_language_sample"] = sample
         data["warnings"] = [*warnings, *(f"DRAFT_{note['reason'].upper()}" for note in notes)]
         set_organize_result(job, jsonable(data))

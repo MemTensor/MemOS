@@ -9,9 +9,8 @@ import re
 
 from typing import TYPE_CHECKING, Any, Protocol
 
-from ._experience_language import card_language
 from .decision_targets import at_or_after
-from .prompts import EXP_MERGE, EXP_MERGE_EN
+from .prompts import EXP_MERGE
 from .types import (
     EXP_ADD,
     EXP_CANDIDATE,
@@ -97,7 +96,6 @@ def merge(
     card: ExperienceCard,
     cands: list[ExperienceCard],
     *,
-    lang: str | None = None,
     context: dict | None = None,
     validation_error: str | None = None,
     quote: str | None = None,
@@ -109,7 +107,7 @@ def merge(
         new["validation_error"] = validation_error
     return hub.write(
         "exp.merge",
-        EXP_MERGE_EN if (lang or card_language(card)) == "en" else EXP_MERGE,
+        EXP_MERGE,
         None,
         {
             "{{new_card}}": json.dumps(new, ensure_ascii=False, indent=1),
