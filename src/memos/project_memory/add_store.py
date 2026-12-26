@@ -253,7 +253,7 @@ def record_event(
 
 def read_space(cursor: Any, space_id: str, *, lock: bool = False) -> dict[str, Any] | None:
     """A Space row with Add's Formation state under its historical names, and the database
-    clock. `staged_since_last_formation` counts the Episodes staged after the last Formation
+    clock. Unlocked reads also count Episodes staged after the last Formation
     (Formation stamps its own changes and spaces.last_formation_time with one clock)."""
     cursor.execute(sql.read_space(lock), (space_id,))
     return cursor.fetchone()
