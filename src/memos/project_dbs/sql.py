@@ -12,6 +12,8 @@ import re
 from pathlib import Path
 from typing import Any
 
+from pydantic import FiniteFloat, TypeAdapter
+
 from memos.project_dbs.exceptions import ProjectDBError
 from memos.project_dbs.item import AddJob, AddStage, EntryStatus, Message, TopicFilter
 from memos.project_dbs.message_rows import ROW_COLUMNS
@@ -792,8 +794,6 @@ def _add_visibility(selected: str, *, whole_space: bool = False) -> str:
                                  WHERE cardinality(topic_ids)>1 AND entry_type='timeline')
           AND id NOT IN (SELECT id FROM selected)"""
     )
-    # Preserve the original (chat_time, id) tie-break and JSONB source identity.
-    # dense_rank also tolerates a repeated membership in a legacy topic_ids array.
     return f"""WITH selected AS MATERIALIZED ({selected}), peers AS (
         SELECT id, space_id, topic_ids, entry_type, content, chat_time, extra
         FROM selected WHERE entry_type IN ('timeline','decision'){peers}
@@ -801,12 +801,21 @@ def _add_visibility(selected: str, *, whole_space: bool = False) -> str:
         SELECT id, space_id, unnest(topic_ids) AS member, entry_type, chat_time,
             {_progress_statement("p")} AS statement, extra->>'episode_id' AS episode,
             extra->'source_refs' AS refs FROM peers p
-    ), ranked AS (
+    ), {_rank_progress()}"""
+
+
+def _rank_progress(*, include_unfiled: bool = False) -> str:
+    # Preserve the original (chat_time, id) tie-break and JSONB source identity.
+    # dense_rank also tolerates a repeated membership in a legacy topic_ids array.
+    group = "space_id, member, statement"
+    if include_unfiled:
+        group += ", unfiled_episode"
+    return f"""ranked AS (
         SELECT id, entry_type, episode,
             bool_or(entry_type='decision') OVER (
-                PARTITION BY space_id, member, statement) AS mirror,
+                PARTITION BY {group}) AS mirror,
             dense_rank() OVER (
-                PARTITION BY space_id, member, statement, episode, refs
+                PARTITION BY {group}, episode, refs
                 ORDER BY chat_time, id) AS occurrence
         FROM progress
     ), hidden AS (
@@ -1758,15 +1767,18 @@ def topic_entries(schema: str) -> str:
     ORDER BY {CHRONOLOGICAL_ORDER}"""
 
 
-def _entry_visible(schema: str, alias: str) -> str:
+def _entry_in_scope(schema: str, alias: str) -> str:
     # Earlier Space clears could leave rows with no Topic. Check storage time,
     # since a later Add may legitimately replay a message from before the clear.
-    return f"""{_visible_progress(schema, alias)}
-        AND (cardinality({alias}.topic_ids)=0 OR cardinality({_public_ids(schema, alias)})>0
+    return f"""(cardinality({alias}.topic_ids)=0 OR cardinality({_public_ids(schema, alias)})>0
              OR {alias}.extra->>'staged_before_binding'='true')
         AND (cardinality({alias}.topic_ids) > 0 OR NOT EXISTS (
         SELECT 1 FROM {schema}.spaces s WHERE s.id = {alias}.space_id
           AND s.clear_time >= {alias}.create_time))"""
+
+
+def _entry_visible(schema: str, alias: str) -> str:
+    return f"{_visible_progress(schema, alias)} AND {_entry_in_scope(schema, alias)}"
 
 
 def _decision_root(schema: str, alias: str, *, detail: bool = False) -> str:
@@ -1891,6 +1903,36 @@ def search_topics(
     return statement, [*params, top_k]
 
 
+def _search_visible_progress(schema: str, *, fulltext: bool) -> str:
+    # Restrict text searches to memberships of matching reports. Include ALL
+    # their memberships and peers, even when a peer doesn't match the query.
+    filed = "m.member IS NOT NULL"
+    if fulltext:
+        filed = """m.member IN (SELECT unnest(t.topic_ids) FROM peers t
+                    WHERE t.entry_type = 'timeline' AND t.search_tsv @@ q.value)"""
+    # Unfiled rows only share a group when their Episode IDs compare equal.
+    # A missing ID never matches, even against another missing ID.
+    return f"""(x.entry_type <> 'timeline' OR (
+        NULLIF(x.extra->>'derived_from', '') IS NULL AND x.id NOT IN (
+            WITH peers AS NOT MATERIALIZED (
+                SELECT * FROM {schema}.project_entries
+                WHERE space_id = ANY(%s) AND status = {int(EntryStatus.ACTIVE)}
+                  AND (entry_type = 'decision' OR (entry_type = 'timeline'
+                       AND NULLIF(extra->>'derived_from', '') IS NULL))
+            ), progress AS (
+                SELECT p.id, p.space_id, m.member, p.entry_type, p.chat_time,
+                    {_progress_statement("p")} AS statement, p.extra->>'episode_id' AS episode,
+                    p.extra->'source_refs' AS refs,
+                    CASE WHEN m.member IS NULL THEN p.extra->>'episode_id' END AS unfiled_episode
+                FROM peers p
+                LEFT JOIN LATERAL unnest(p.topic_ids) AS m(member) ON true
+                WHERE {filed} OR
+                      (cardinality(p.topic_ids) = 0 AND p.extra->>'episode_id' IS NOT NULL)
+            ), {_rank_progress(include_unfiled=True)}
+            SELECT id FROM hidden
+        )))"""
+
+
 def search_entries(
     schema: str,
     space_ids: list[str],
@@ -1906,7 +1948,10 @@ def search_entries(
     params = _search_params(schema, query)
     params.append(list(space_ids))
     joins, where = "", "x.space_id = ANY(%s)"
-    where += " AND " + _entry_visible(schema, "x")
+    where += " AND " + _entry_in_scope(schema, "x")
+    if entry_types is None or "timeline" in entry_types:
+        where += " AND " + _search_visible_progress(schema, fulltext=isinstance(query, str))
+        params.append(list(space_ids))
     if filters:
         # A history or conflict hit is filtered on its parent decision.
         joins = f" JOIN {schema}.project_entries e ON e.id = {_decision_root(schema, 'x')}"
@@ -1990,6 +2035,11 @@ def search_episodes(
 
 
 # ---------- Message and Turn search, visible through Episode ranges ----------
+
+
+# Reuse the compiled numeric serializer on both vector reads. Validate first
+# so nonfinite values cannot silently become JSON nulls.
+_MESSAGE_VECTOR = TypeAdapter(list[FiniteFloat])
 
 
 # A message or Turn is read through the first Episode visible in the given spaces, ordered
@@ -2093,6 +2143,71 @@ def find_episode(schema: str, visible: str) -> str:
     WHERE e.id = %s AND e.episode_summary <> '' AND {visible}"""
 
 
+def _vector_group(column: str) -> str:
+    # A bytewise sort is enough for grouping IDs within one project. Across
+    # projects, equal scores can also tie on conversation and sequence. Keep
+    # the original input order for those ties, including at the top-k cutoff.
+    return f"""project_id, CASE WHEN EXISTS (SELECT DISTINCT project_id FROM visible OFFSET 1)
+                        THEN {column} END, {column} COLLATE "C" """
+
+
+def _vector_candidates(messages: str, time_clause: str, *, turns: bool, single_space: bool) -> str:
+    # With one range per conversation PostgreSQL can hash-join a broad scope.
+    # For split conversations that would compare every message with every
+    # range. Use parameterized range index probes instead. The scalar guard
+    # runs once and only one branch of the UNION ALL executes.
+    column = "turn_embedding" if turns else "embedding"
+    bounds = """m.project_id = e.project_id AND m.conversation_key = e.conversation_key
+                  AND m.message_seq BETWEEN e.message_seq_start AND e.message_seq_end"""
+    covered = f"""split AS (
+        SELECT EXISTS (SELECT 1 FROM visible
+                       GROUP BY project_id, conversation_key HAVING count(*) > 1) AS needed
+    ), vectors AS NOT MATERIALIZED (
+        SELECT m.id AS row_id, m.project_id, m.conversation_key, m.message_seq,
+               m.chunk_seq, m.turn_seq, m.{column} AS vec
+        FROM {messages} m WHERE m.{column} IS NOT NULL{time_clause}
+    ), covered AS (
+        SELECT m.*, e.id AS episode_id, e.space_id, e.topic_ids
+        FROM visible e JOIN vectors m ON {bounds}
+        WHERE NOT (SELECT needed FROM split)
+        UNION ALL
+        SELECT m.*, e.id AS episode_id, e.space_id, e.topic_ids
+        FROM visible e CROSS JOIN LATERAL (
+            SELECT * FROM vectors m WHERE {bounds} OFFSET 0
+        ) m WHERE (SELECT needed FROM split)
+    )"""
+    # One Space has disjoint Episode ranges. Across Spaces choose the first
+    # covering Episode before calculating the distance, once per physical row.
+    source = "covered"
+    if not single_space:
+        source = "eligible"
+        # row_id is the primary key. Turns get their own grouping order below.
+        key = 'row_id COLLATE "C"' if turns else _vector_group("row_id")
+        covered += f""", eligible AS (
+        SELECT DISTINCT ON ({key}) * FROM covered
+        ORDER BY {key}, space_id, episode_id
+    )"""
+
+    best = turn_order = ""
+    if turns:
+        # A single Space has one project. Only equality matters for grouping
+        # conversation IDs here. Global ranking still uses the original collation.
+        conv = 'conversation_key COLLATE "C"' if single_space else _vector_group("conversation_key")
+        group = f"{conv}, turn_seq"
+        best = f"DISTINCT ON ({group})"
+        # Keep the best visible row even on partially backfilled or inconsistent Turns.
+        turn_order = f"ORDER BY {group}, rank_value, message_seq, chunk_seq"
+
+    # Keep the exact distance calculation below the global ORDER BY / LIMIT so
+    # an approximate vector index cannot truncate the visible candidate set.
+    return f"""{covered},
+    candidates AS (
+        SELECT {best} row_id, project_id, conversation_key, chunk_seq, turn_seq,
+               episode_id, space_id, topic_ids, vec <=> %s::vector AS rank_value
+        FROM {source}
+        {turn_order} OFFSET 0)"""
+
+
 def message_hits(
     schema: str,
     space_ids: list[str] | None,
@@ -2106,6 +2221,8 @@ def message_hits(
     visible, params = visible_episodes(space_ids)
     messages = f"{schema}.messages"
     episodes = f"{schema}.episodes"
+    single_space = space_ids is not None and len(space_ids) == 1
+    load = f"JOIN {messages} m ON m.project_id = hit.project_id AND m.id = hit.row_id"
     if isinstance(query, str):
         query_cte = f", q AS (SELECT {_ANY_TERMS} AS value)"
         params.extend([f"{schema}.zh", query])
@@ -2115,35 +2232,16 @@ def message_hits(
                         THEN ts_rank_cd(m.search_tsv, (SELECT value FROM q)) END"""
         direction = "DESC"
         measure = "hit.rank_value"
-    else:
-        query_cte = ""
-        column = "m.turn_embedding" if turns else "m.embedding"
-        params.append(vector_text(query))
-        score = f"{column} <=> %s::vector"
-        direction = "ASC"
-        measure = "1 - hit.rank_value"
-    time_clause = filters_sql(filters, params, MESSAGE_TIME_COLUMNS)
-    sequence = "turn_seq" if turns else "chunk_seq"
-
-    # Within one space Episode ranges cannot overlap. Across spaces keep the same
-    # first covering Episode as covering_episode(), before applying the global limit.
-    distinct = tie_break = ""
-    if turns:
-        distinct = "DISTINCT ON (r.project_id, r.conversation_key, r.turn_seq)"
-        tie_break = """ORDER BY r.project_id, r.conversation_key, r.turn_seq,
+        time_clause = filters_sql(filters, params, MESSAGE_TIME_COLUMNS)
+        distinct = tie_break = ""
+        if turns:
+            distinct = "DISTINCT ON (r.project_id, r.conversation_key, r.turn_seq)"
+            tie_break = """ORDER BY r.project_id, r.conversation_key, r.turn_seq,
                           r.rank_value, r.message_seq, r.chunk_seq, e.space_id, e.id"""
-    elif space_ids is None or len(space_ids) > 1:
-        distinct = "DISTINCT ON (r.project_id, r.row_id)"
-        tie_break = "ORDER BY r.project_id, r.row_id, e.space_id, e.id"
-
-    # OFFSET 0 keeps PostgreSQL from flattening the range lookup into a scan of
-    # the entire messages table. Use (project_id, conversation_key, message_seq).
-    statement = f"""WITH visible AS (
-        SELECT s.project_id, e.conversation_key, e.message_seq_start, e.message_seq_end,
-               e.id, e.space_id, e.topic_ids
-        FROM {episodes} e JOIN {schema}.spaces s ON s.id = e.space_id
-        WHERE {visible}){query_cte},
-    candidates AS (
+        elif not single_space:
+            distinct = "DISTINCT ON (r.project_id, r.row_id)"
+            tie_break = "ORDER BY r.project_id, r.row_id, e.space_id, e.id"
+        candidates = f"""candidates AS (
         SELECT {distinct} r.*, e.id AS episode_id, e.space_id, e.topic_ids
         FROM visible e JOIN LATERAL (
             SELECT m.id AS row_id, m.project_id, m.conversation_key, m.message_seq,
@@ -2154,12 +2252,35 @@ def message_hits(
               AND m.message_seq BETWEEN e.message_seq_start AND e.message_seq_end{time_clause}
             OFFSET 0
         ) r ON r.rank_value IS NOT NULL
-        {tie_break}),
+        {tie_break})"""
+    else:
+        query_cte = ""
+        time_clause = filters_sql(filters, params, MESSAGE_TIME_COLUMNS)
+        candidates = _vector_candidates(
+            messages, time_clause, turns=turns, single_space=single_space
+        )
+        params.append(_MESSAGE_VECTOR.dump_json(_MESSAGE_VECTOR.validate_python(query)).decode())
+        direction = "ASC"
+        measure = "1 - hit.rank_value"
+        # Fetch only the winners by primary key. A hash join can reorder tied
+        # hits with identical conversation and sequence across projects.
+        load = f"""CROSS JOIN LATERAL (
+        SELECT {MESSAGE_COLS} FROM {messages} m
+        WHERE m.project_id = hit.project_id AND m.id = hit.row_id OFFSET 0
+    ) m"""
+    sequence = "turn_seq" if turns else "chunk_seq"
+
+    statement = f"""WITH visible AS (
+        SELECT s.project_id, e.conversation_key, e.message_seq_start, e.message_seq_end,
+               e.id, e.space_id, e.topic_ids
+        FROM {episodes} e JOIN {schema}.spaces s ON s.id = e.space_id
+        WHERE {visible}){query_cte},
+    {candidates},
     hit AS (
         SELECT * FROM candidates ORDER BY rank_value {direction}, conversation_key, {sequence}
         LIMIT %s)
     SELECT {MESSAGE_COLS}, hit.episode_id, hit.space_id, hit.topic_ids, {measure} AS measure
-    FROM hit JOIN {messages} m ON m.project_id = hit.project_id AND m.id = hit.row_id
+    FROM hit {load}
     ORDER BY hit.rank_value {direction}, hit.conversation_key, hit.{sequence}"""
     return statement, [*params, top_k]
 
