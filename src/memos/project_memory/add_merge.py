@@ -517,7 +517,7 @@ def prepare_merge(
                 **({"overview_done": True} if assignment.get("overview_done") else {}),
             }
         )
-        if modifies_entries or basis.get("version") is None or out["formation"]:
+        if modifies_entries or basis.get("version") is None:
             out["kind"] = "modify"
         elif out["kind"] == "stage":
             out["kind"] = "append"
@@ -544,8 +544,6 @@ def prepare_merge(
         out["recalled_topic_ids"].append(tid)
         if modifies_entries:
             out["kind"] = "modify"
-    if out["formation"]:
-        out["kind"] = "modify"
     return out
 
 

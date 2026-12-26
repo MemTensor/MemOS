@@ -23,7 +23,7 @@ CREATE TABLE IF NOT EXISTS project_memory.spaces (
     -- Add 内部列，由 Add 插件的存储读写
     resource_bindings   JSONB NOT NULL DEFAULT '[]'::JSONB, -- 登记的代码仓库、文档来源
     last_formation_time TIMESTAMPTZ,                        -- 最近一次 Formation 的时间
-    formation_version   BIGINT NOT NULL DEFAULT 0           -- Formation 的并发版本号，每做一次加 1
+    formation_version   BIGINT NOT NULL DEFAULT 0           -- 兼容旧数据，仅清空空间时递增
 );
 -- 按项目列出空间
 CREATE INDEX IF NOT EXISTS idx_spaces_project ON project_memory.spaces (project_id);

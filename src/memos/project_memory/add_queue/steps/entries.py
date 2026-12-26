@@ -24,12 +24,9 @@ from memos.log import get_logger
 from memos.project_dbs import sql
 from memos.project_dbs.exceptions import LeaseLostError
 from memos.project_dbs.item import AddJob, AddStage, JsonPart
-from memos.project_memory.add_attachment import refresh_topic_plan
 from memos.project_memory.add_commit import EpisodeFenceError, commit_changeset
 from memos.project_memory.add_extraction import jsonable
 from memos.project_memory.add_identity import MessageIndex
-from memos.project_memory.add_index import index_changeset
-from memos.project_memory.add_merge import attach_metadata, prepare_merge
 from memos.project_memory.add_store import json_value
 from memos.project_memory.config import s4_settings
 from memos.project_memory.entry_checkpoint import online
@@ -42,7 +39,6 @@ from memos.project_memory.entry_conflicts import (
 )
 from memos.project_memory.entry_hot import (
     acquire,
-    carry_deferred,
     counts,
     mute_deferred,
     queues,
@@ -152,12 +148,11 @@ class EntryStep(AddStep):
                 f["overwrite"] for f in data.get("entries_failed", []) if f.get("overwrite")
             ]
         with online(self.store, job, plan):
-            changeset = prepare_entries(self.ctx, plan, self._prepare, job=job, deferred=deferred)
+            changeset = prepare_entries(self.ctx, plan, job=job, deferred=deferred)
             if hot.get("keys"):
                 # advance_job consumes the lease before the unfiled commit. Its
                 # transaction still owns the Space gate, so carry the acquired roots.
                 changeset["held_entries"] = queues.held(job.space_id, job.lease_token)
-            carry_deferred(changeset, deferred)
             return AddResult(target=AddStage.DONE, data={"changeset": changeset})
 
     def _repair(
@@ -263,22 +258,6 @@ class EntryStep(AddStep):
         }
         set_organize_result(job, jsonable(data))
         return AddResult(target=target)
-
-    def _prepare(self, plan: dict) -> dict:
-        plan = refresh_topic_plan(self.store, plan, embedder=self.ctx.embedder)
-        if plan["assignments"]:
-            plan = attach_metadata(self.ctx.hub, plan)
-        changeset = index_changeset(
-            prepare_merge(self.ctx.hub, plan, store=self.store, embedder=self.ctx.embedder),
-            self.ctx.embedder,
-            self.ctx.dim,
-            model_id=self.ctx.embedding_model_id,
-            cache=self.ctx.projection_cache,
-        )
-        from memos.project_memory.entry_groups import refresh_candidates
-
-        refresh_candidates(self.store, changeset)
-        return changeset
 
     def write(self, cur: Any, tx: Any, job: AddJob, result: AddResult) -> None:
         if result.data.get("reattach"):

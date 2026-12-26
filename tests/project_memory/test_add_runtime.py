@@ -17,6 +17,7 @@ import pytest
 
 from dotenv import dotenv_values
 
+from memos.project_memory import entry_publish
 from memos.project_memory.add_queue import QueueSettings
 from memos.project_memory.add_runtime import EpisodeAddRuntime, RuntimeSettings
 from memos.project_memory.judge import Answer, ModelError
@@ -441,7 +442,7 @@ def test_flush_resumes_unreceipted_plan_then_forms_new_backlog(store, project_db
     runtime = _settled_runtime(store, project_db, hub)
     ready = {ep["id"] for ep in store.read_staged("test")}
     with monkeypatch.context() as patch:
-        patch.setattr(add_runtime, "prepare_merge", Mock(side_effect=ConnectionError))
+        patch.setattr(entry_publish, "_finish", Mock(side_effect=ConnectionError))
         assert runtime.flush("test")["formation"]["reason"] == "STORE_UNAVAILABLE"
     assert project_db.list_topics("test").total == 1
     (published,) = project_db.list_topics("test", published_only=True).items
@@ -714,12 +715,12 @@ def test_quiet_scan_resumes_attached_formation_without_regrouping(store, project
     hub = _staging_hub()
     runtime = _settled_runtime(store, project_db, hub)
 
-    def interrupt(_hub, _plan, *, store, embedder):
-        assert embedder is runtime.embedder
+    def interrupt(ctx, _plan):
+        assert ctx.embedder is runtime.embedder
         raise ConnectionError("worker stopped after durable Topic assignment")
 
     with monkeypatch.context() as patch:
-        patch.setattr(add_runtime, "prepare_merge", interrupt)
+        patch.setattr(entry_publish, "_finish", interrupt)
         assert runtime.flush("test")["formation"]["reason"] == "STORE_UNAVAILABLE"
     # The moved Episodes stay staged: their receipt is written by the carrier's S4, which the
     # interruption skipped.
@@ -1247,10 +1248,10 @@ def test_formation_isolates_poison_episode_and_continues_in_same_scan(
     first, bad = [e["id"] for e in store.read_staged("test", background=True)]
     if failure == "prepare":
         first, bad = bad, first
-    merge = add_runtime.prepare_merge
+    merge = entry_publish._finish
     seen = []
 
-    def prepare(hub, plan, **kwargs):
+    def prepare(ctx, plan):
         if plan.get("formation"):
             ids = [ep["id"] for a in plan["assignments"] for ep in a["episodes"]]
             seen.append(ids)
@@ -1258,9 +1259,9 @@ def test_formation_isolates_poison_episode_and_continues_in_same_scan(
                 if failure == "prepare":
                     raise ValueError("invalid draft")
                 raise ModelError("cannot process this input")
-        return merge(hub, plan, **kwargs)
+        return merge(ctx, plan)
 
-    monkeypatch.setattr(add_runtime, "prepare_merge", prepare)
+    monkeypatch.setattr(entry_publish, "_finish", prepare)
     for _ in range(2):
         assert not _runtime(store, project_db, hub, formation_count=1).form_space("test")["ran"]
     result = _runtime(store, project_db, hub, formation_count=1).form_space("test")
@@ -1293,7 +1294,7 @@ def test_formation_budget_survives_restarts_and_force_can_resume(store, project_
         raise ModelError("provider payload")
 
     with monkeypatch.context() as patch:
-        patch.setattr(add_runtime, "prepare_merge", bad)
+        patch.setattr(entry_publish, "_finish", bad)
         for i in range(5):
             result = _runtime(store, project_db, hub).form_space("test", force=i == 0)
             assert not result["ran"] and result["reason"] == "MODEL_CALL_FAILED"
@@ -1492,7 +1493,7 @@ def test_formation_expired_planner_cannot_publish_after_takeover(store, project_
     assert store.staged_count("test") == 2
     current = store.load_episode(other.owner)["organize_result"]
     assert current["formation_planning"]["token"] == other.token
-    other.finish(False)
+    other.finish()
     hub.write.side_effect = write
     assert runtime.flush("test")["formation"]["ran"]
 
@@ -1662,7 +1663,7 @@ def test_expired_final_planning_attempt_does_not_block_next_episode(store, proje
     claim = FormationPlanning(store, "test", [bad])
     for _ in range(3):
         assert claim.claim() is None
-        claim.finish(False)
+        claim.finish("FORMATION_MODEL_UNAVAILABLE")
     assert claim.claim() is None
     with store.transaction() as cur:
         cur.execute(
@@ -1759,8 +1760,6 @@ def test_partial_topic_ids_do_not_skip_isolated_overview_retries(store, project_
 
 
 def test_formation_cannot_release_a_retry_after_its_lease_expires(store, project_db, monkeypatch):
-    from memos.project_memory import add_runtime
-
     runtime = _settled_runtime(store, project_db, _staging_hub())
 
     def interrupt(*args, **kwargs):
@@ -1772,7 +1771,7 @@ def test_formation_cannot_release_a_retry_after_its_lease_expires(store, project
         raise ModelError("provider timed out")
 
     with monkeypatch.context() as patch:
-        patch.setattr(add_runtime, "prepare_merge", interrupt)
+        patch.setattr(entry_publish, "_finish", interrupt)
         result = runtime.form_space("test")
         assert not result["ran"] and result["reason"] == "FORMATION_CONFLICT"
     assert runtime.form_space("test")["ran"]
@@ -1892,3 +1891,28 @@ def test_formation_retry_success_does_not_charge_internal_failures(store, projec
     assert runtime.form_space("test")["ran"]
     assert calls == [calls[0]] * 4
     assert [e["staged_attempts"] for e in store.read_staged("test")] == [1, 1]
+
+
+def test_flush_rotates_exhausted_page_before_next_flush(store, project_db, monkeypatch):
+    from memos.project_memory import add_runtime
+
+    monkeypatch.setattr(add_runtime, "FORMATION_BATCH_SIZE", 2)
+    hub = _staging_hub(formation_error=True)
+    runtime = _settled_runtime(store, project_db, hub)
+    for i in range(2):
+        _add(runtime, f"other-{i}", f"Worker pool size {i}.", run=False)
+    runtime.acceptance.close_open("test")
+    _drain(runtime)
+    original = store.staged_episode_ids("test")
+    first = set(original[:2])
+    assert runtime.flush("test")["formation"]["deferred"]
+    queue = store.staged_episode_ids("test")
+    assert set(queue[-2:]) == first
+    runtime.hub = _staging_hub()
+    assert runtime.flush("test")["staged_remaining"] == 0
+    batches = [
+        {e["id"] for e in call.args[2]["episodes"]}
+        for call in runtime.hub.write.call_args_list
+        if call.args[0] == "episode.formation"
+    ]
+    assert batches == [set(original[2:]), first]

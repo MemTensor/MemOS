@@ -977,10 +977,6 @@ def _has_evidence(episodes: list[dict], entry_types: Iterable[str] | None = None
     return useful and (decision or max(turn_count, len(turn_ids)) >= 2 or len(results) >= 2)
 
 
-def recall_formation_candidates(episode: dict, index: RecallIndex) -> list[dict]:
-    return recall_candidates(episode, index)
-
-
 def _formation_candidates(scoped: dict[str, list[dict]]) -> list[dict]:
     recalled_by: dict[str, list[str]] = {}
     for eid, candidates in scoped.items():
@@ -1011,6 +1007,10 @@ def _formation_clusters(output: dict, episode_ids: set[str]) -> tuple[list[dict]
     for cluster in clusters:
         if not isinstance(cluster, dict) or not isinstance(cluster.get("episode_ids"), list):
             raise ModelError("Invalid Formation cluster")
+        if not isinstance(cluster.get("independently_deliverable"), bool) or not isinstance(
+            cluster.get("affects_existing_decisions"), bool
+        ):
+            raise ModelError("Formation requires explicit work relationship judgments")
         ids = cluster["episode_ids"]
         if not ids or any(not isinstance(eid, str) or eid not in episode_ids for eid in ids):
             raise ModelError("Formation references an Episode outside the scoped staging batch")
@@ -1350,7 +1350,7 @@ def organize_staged(
         if candidates is None:
             index = RecallIndex(space["id"], topics or [])
             existing_titles = {t["topic_name"] for t in index.by_id.values()}
-            candidates = {ep["id"]: recall_formation_candidates(ep, index) for ep in staged}
+            candidates = {ep["id"]: recall_candidates(ep, index) for ep in staged}
         _form(
             hub,
             plan,

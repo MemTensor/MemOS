@@ -296,10 +296,16 @@ WHERE space_id = %s AND stage BETWEEN {int(AddStage.SEGMENT)}
 ORDER BY episode_id"""
 
 
+_QUEUED_AT = """COALESCE((j.organize_result->'staged'->>'last_attempt_at')::timestamptz,
+                         (j.organize_result->'staged'->>'at')::timestamptz, j.accept_time)"""
+_DEFERRED_ORDER = f"""CASE WHEN bool_or(j.organize_result->'staged'->>'deferred' = 'true') OVER ()
+                           THEN {_QUEUED_AT} END"""
+
+
 STAGED_EPISODE_IDS = f"""SELECT e.id
 FROM episodes e JOIN add_jobs j ON j.episode_id = e.id
 WHERE j.space_id = %s AND {staged_jobs("j")}
-ORDER BY e.last_chat_time DESC, e.id"""
+ORDER BY {_DEFERRED_ORDER}, e.last_chat_time DESC, e.id"""
 
 
 _STAGED_ROWS = f"""SELECT {EPISODE_COLUMNS},
@@ -331,14 +337,11 @@ READ_STAGED = _STAGED_ROWS + "ORDER BY e.last_chat_time DESC, e.id LIMIT %s"
 # Normally interleave first attempts and retries. While a failed batch is
 # queued, use FIFO so it goes behind every waiting row but ahead of later arrivals.
 _RETRY = "COALESCE((j.organize_result->'staged'->>'attempts')::int, 0) > 0"
-_QUEUED_AT = """COALESCE((j.organize_result->'staged'->>'last_attempt_at')::timestamptz,
-                         (j.organize_result->'staged'->>'at')::timestamptz, j.accept_time)"""
 READ_FORMATION_BATCH = (
     _STAGED_ROWS
     + f"""
 AND {_AUTO_FORMATION}
-ORDER BY CASE WHEN bool_or(j.organize_result->'staged'->>'deferred' = 'true') OVER ()
-              THEN {_QUEUED_AT} END,
+ORDER BY {_DEFERRED_ORDER},
     row_number() OVER (PARTITION BY {_RETRY} ORDER BY {_QUEUED_AT}, e.id),
     ({_RETRY}) LIMIT %s"""
 )
@@ -2811,6 +2814,12 @@ HOT_HOLD = """UPDATE add_jobs SET organize_result=organize_result || %s::jsonb
 WHERE episode_id=%s AND ((stage=4 AND lease_token=%s AND lease_until>clock_timestamp())
  OR (stage=5 AND organize_result->'formation_run'->>'token'=%s AND
  (organize_result->'formation_run'->>'until')::float8 > extract(epoch from clock_timestamp())))"""
+
+KEEP_FORMATION_SESSION = "SET idle_session_timeout = 0"
+TRY_FORMATION_SESSION = "SELECT pg_backend_pid(), pg_try_advisory_lock(%s)"
+FORMATION_SESSION_HELD = """SELECT 1 FROM pg_catalog.pg_locks WHERE locktype='advisory' AND granted
+    AND mode='ExclusiveLock' AND pid=%s AND classid=%s AND objid=%s AND objsubid=1"""
+
 
 PLANNING_HELD = """SELECT 1 FROM add_jobs WHERE episode_id=%s AND space_id=%s
 AND organize_result->'formation_planning'->>'token'=%s
