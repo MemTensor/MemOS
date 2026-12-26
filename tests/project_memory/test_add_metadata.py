@@ -54,7 +54,7 @@ LIMITS = LengthSettings(
 
 
 def _status(progress, approach="退避重试。"):
-    return f"**当前做法**\n{approach}\n\n**最新进展**\n- {progress}"
+    return f"**Current approach**\n{approach}\n\n**Latest progress**\n- {progress}"
 
 
 def _meta(writer, topic=None, episodes=None, limits=LIMITS):
@@ -645,8 +645,8 @@ def test_hard_limit_keeps_current_progress_and_discards_plans():
     }
     out, warning = _meta(Writer(initial, ModelError("offline")))
     status = out["topic_description"]
-    assert status.startswith("**当前做法**")
-    assert status.endswith("\n\n**最新进展**\n- 发布受阻。")
+    assert status.startswith("**Current approach**")
+    assert status.endswith("\n\n**Latest progress**\n- 发布受阻。")
     assert count_units(status) <= 35 and warning == "METADATA_TRUNCATED:topic-1"
 
 
@@ -785,7 +785,7 @@ def test_markers_render_a_readme_without_leaking_into_the_saved_description():
     result, warning = _meta(writer, limits=LengthSettings())
     assert warning is None
     assert result["topic_description"] == (
-        "**当前做法**\n按游标读取。\n\n**最新进展**\n- 已支持续传。\n- 等待授权。"
+        "**Current approach**\n按游标读取。\n\n**Latest progress**\n- 已支持续传。\n- 等待授权。"
     )
 
 
@@ -914,3 +914,14 @@ def test_description_example_puts_both_sections_in_one_json_string():
     assert "\n\n<progress_prefix>\n- " in content
     assert "<plan_prefix>" not in content
     assert "JSON object" in writer.inputs[0]["briefing"]
+
+
+def test_legacy_headings_are_read_but_new_sections_use_english_labels():
+    from memos.project_memory.add_merge import _description_parts, _render_description
+
+    for progress in ("当前进展", "最新进展"):
+        legacy = f"**当前做法**\n按批导出。\n\n**{progress}**\n- 导出验证通过。"
+        parts = _description_parts(legacy)
+        assert parts == ["按批导出。", "导出验证通过。"]
+        assert _render_description(parts) == _status("导出验证通过。", "按批导出。")
+        assert _description_parts(_render_description(parts)) == parts

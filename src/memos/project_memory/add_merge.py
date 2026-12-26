@@ -53,7 +53,7 @@ _TOPIC_LISTS = ("decisions", "experiences", "timeline", "sources", "anchors")
 # A staged Episode's entries are written before Formation files the Episode into a Topic.
 # Their snapshot is only a container for the merge (ids, lists and times); the commit writes
 # the entries with an empty `topic_ids` and does not create a Topic row.
-UNFILED_TOPIC_NAME = "未归入主题"
+UNFILED_TOPIC_NAME = "Unfiled"
 
 
 def unfiled_topic_id(space_id: str) -> str:
@@ -80,8 +80,8 @@ def unfiled_topic_snapshot(space_id: str) -> dict:
 
 _SECTION_TARGET = 200  # Characters of prose, separate from the storage budget in units.
 _DESCRIPTION_PREFIXES = {
-    "approach_prefix": "**当前做法**",
-    "progress_prefix": "**最新进展**",
+    "approach_prefix": "**Current approach**",
+    "progress_prefix": "**Latest progress**",
 }
 
 _METADATA = (
@@ -745,7 +745,17 @@ _PROGRESS = re.compile(
 )
 _DETAIL = re.compile(r"(?:错误码|每批|重试上限|阈值)\s*[:：为]?\s*\d|(?:^|\s)/[\w.-]+/")
 # Accept earlier inline labels too when a model reuses the previous overview.
-_SECTION_MARKER = re.compile(r"(?:\*\*)?(当前做法|当前进展|最新进展)(?:\*\*|\s*[:：])")
+_LEGACY_LABELS = {
+    "当前做法": "Current approach",
+    "当前进展": "Latest progress",
+    "最新进展": "Latest progress",
+}
+_SECTION_LABELS = [prefix.strip("*") for prefix in _DESCRIPTION_PREFIXES.values()]
+_SECTION_MARKER = re.compile(
+    r"(?:\*\*)?("
+    + "|".join(map(re.escape, [*_SECTION_LABELS, *_LEGACY_LABELS]))
+    + r")(?:\*\*|\s*[:：])"
+)
 
 
 _PLAN_SECTION = re.compile(
@@ -764,9 +774,8 @@ def _description_parts(value: str) -> list[str] | None:
     for key, prefix in _DESCRIPTION_PREFIXES.items():
         value = value.replace(f"<{key}>", prefix)
     lead, *parts = _SECTION_MARKER.split(value.strip())
-    labels = [label.replace("当前进展", "最新进展") for label in parts[::2]]
-    expected = [prefix.strip("*") for prefix in _DESCRIPTION_PREFIXES.values()]
-    if lead or labels != expected:
+    labels = [_LEGACY_LABELS.get(label, label) for label in parts[::2]]
+    if lead or labels != _SECTION_LABELS:
         return None
     bodies = []
     for index, body in enumerate(parts[1::2]):

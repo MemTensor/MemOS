@@ -180,7 +180,7 @@ class SourceVectors:
                 result = self.hub.write(
                     "turn.summary",
                     _TURN_SUMMARY_PROMPT,
-                    placeholders={"{turn}": turn_skeleton(messages, for_prompt=True)},
+                    placeholders={"{turn}": turn_skeleton(messages)},
                 )
                 text = str(result.get("turn_summary") or result.get("summary") or "").strip()
                 if text:
