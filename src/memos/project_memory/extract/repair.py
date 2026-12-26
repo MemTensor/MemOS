@@ -15,8 +15,6 @@ from memos.project_memory.decision_prompts import REPAIR
 from memos.project_memory.prompts import DRAFT_REPAIR
 from memos.project_memory.types import EXTRACT_CARD_FIELDS
 
-from . import timeline, timeline_checks, timeline_values
-
 
 if TYPE_CHECKING:
     from memos.project_memory.judge import ModelHub
@@ -39,19 +37,13 @@ def repair_draft(
     hub: ModelHub | None, draft: dict, reason: str, *, user_language_sample: str = ""
 ) -> dict:
     """One draft with the problem behind `reason` fixed; the draft itself when it cannot be."""
-    if hub is None:
+    # Timeline retries replay the original insert, including on older checkpoints.
+    if hub is None or draft.get("kind") == "timeline":
         return draft
     prompt = REPAIR if draft.get("kind") == "decision" else DRAFT_REPAIR
     inputs = {"draft": draft, "reason": reason}
     if prompt == DRAFT_REPAIR and user_language_sample:
         inputs["user_language_sample"] = user_language_sample
-    if draft.get("kind") == timeline.KIND:
-        prompt = prompt.replace(
-            "## Rules",
-            "## Rules\n"
-            + timeline.CONTENT_RULE
-            + "\nKeep the original quote. For changed content set draft.verified_change to true only if the quote establishes the actual change, scope and milestone and the prose matches the user language sample or original language. Otherwise return the original.",
-        )
     reply = hub.write("draft.repair", prompt, inputs)
     fixed = reply.get("draft") if isinstance(reply, dict) else None
     if not isinstance(fixed, dict):
@@ -75,13 +67,4 @@ def repair_draft(
         return draft
     if not isinstance(quote, str) or not quote.strip():
         return draft
-    if draft.get("kind") == timeline.KIND:
-        original = draft["content"]
-        if quote != draft["quote"] or timeline_checks.invalid_content(repaired):
-            return draft
-        if content != original and (
-            fixed.get("verified_change") is not True
-            or not timeline_values.supported_repair(content, quote, original)
-        ):
-            return draft
     return repaired

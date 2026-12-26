@@ -27,7 +27,6 @@ from memos.project_dbs.exceptions import LeaseLostError
 from memos.project_dbs.item import AddJob, AddStage, JsonPart
 from memos.project_memory.add_commit import EpisodeFenceError, commit_changeset
 from memos.project_memory.add_extraction import jsonable
-from memos.project_memory.add_identity import MessageIndex
 from memos.project_memory.add_store import json_value
 from memos.project_memory.config import s4_settings
 from memos.project_memory.entry_checkpoint import online
@@ -51,7 +50,6 @@ from memos.project_memory.entry_publish import prepare_entries
 from memos.project_memory.entry_quota import conflict_error, exhausted, snapshot_error
 from memos.project_memory.entry_retry import provider_deadline, request_outage, retry_delay
 from memos.project_memory.extract.repair import repair_draft
-from memos.project_memory.extract.timeline_checks import language_samples
 
 from .common import (
     AddResult,
@@ -173,7 +171,6 @@ class EntryStep(AddStep):
         plan = data.get("topic_plan") or {}
         repaired: dict[str, dict] = {}
         for episode in plan_episodes(plan):
-            samples = None
             for draft in episode.get("drafts") or []:
                 draft_id = draft.get("draft_id")
                 if draft_id in reasons and draft_id not in repaired:
@@ -184,22 +181,6 @@ class EntryStep(AddStep):
                     sample = (
                         draft.get("user_language_sample", episode.get("user_language_sample")) or ""
                     )
-                    if draft.get("kind") == "timeline" and draft.get("source_refs"):
-                        # An earlier Turn may have a different request from the last one.
-                        if samples is None:
-                            source = self.store.load_episode(episode["id"])
-                            index = MessageIndex(source["messages"] if source else [])
-                            by_alias = language_samples(index.current)
-                            samples = {}
-                            for mid, rows in index.by_id.items():
-                                for row in rows:
-                                    sample_text = by_alias.get(row["message_id"], "")
-                                    samples[mid, row.get("message_seq")] = sample_text
-                                    if len(rows) == 1:
-                                        samples[mid, None] = sample_text
-                        ref = draft["source_refs"][0]
-                        seq = ref.get("message_seq", draft.get("message_seq"))
-                        sample = samples.get((ref["message_id"], seq), "")
                     repaired[draft_id] = repair_draft(
                         self.ctx.hub, draft, reason, user_language_sample=sample
                     )

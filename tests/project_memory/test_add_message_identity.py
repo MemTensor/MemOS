@@ -176,7 +176,7 @@ def test_window_resume_preserves_occurrences_and_avoids_alias_collision(store, a
     assert [d["source_refs"][0]["message_id"] for d in full["drafts"]] == ["same", "m1", "same"]
 
 
-def test_identical_replays_keep_the_first_witness_and_reject_ambiguous_legacy_refs(
+def test_identical_reports_keep_distinct_witnesses_and_reject_ambiguous_legacy_refs(
     store, acceptance
 ):
     text = "Released CSV."
@@ -187,11 +187,12 @@ def test_identical_replays_keep_the_first_witness_and_reject_ambiguous_legacy_re
     result = extract_episode(
         SimpleNamespace(write=_writer), ep, ep["messages"], entry_types=["timeline"]
     )
-    # The existing consecutive-statement rule still suppresses the second report.
-    (draft,) = result["drafts"]
-    assert draft["origin_task_id"] == "task-1"
-    assert draft["source_refs"][0]["message_seq"] == 1
-    _assert_witnesses(None, {**ep, "drafts": [draft]})
+    draft, other = result["drafts"]
+    assert draft["draft_id"] != other["draft_id"]
+    assert [
+        (d["origin_task_id"], d["source_refs"][0]["message_seq"]) for d in result["drafts"]
+    ] == [("task-1", 1), ("task-2", 2)]
+    _assert_witnesses(None, {**ep, "drafts": result["drafts"]})
     forged = deepcopy(draft)
     forged["source_refs"][0]["message_seq"] = 2
     forged["origin_task_id"] = "task-2"

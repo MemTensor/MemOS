@@ -23,7 +23,6 @@ from memos.project_memory.add_evidence import (
     anchor_keys,
     collect_anchors,
     message_witnesses,
-    statement_key,
     timeline_order,
     unwitnessed_tokens,
 )
@@ -31,7 +30,7 @@ from memos.project_memory.add_identity import MessageIndex
 from memos.project_memory.add_limits import LIMITS, cut_at_sentence
 from memos.project_memory.config import enabled_entry_types
 from memos.project_memory.entry_checkpoint import digest
-from memos.project_memory.judge import ModelError, ModelHub, log_model_issue
+from memos.project_memory.judge import ModelError, ModelHub, ModelOutputError, log_model_issue
 from memos.project_memory.types import time_key
 
 from . import (
@@ -182,13 +181,8 @@ def _kind(
     model_inputs: dict[str, Any],
     verify: dict[str, Any],
 ) -> tuple[list[dict], list[dict], int]:
-    """One entry type of one window, retried on its own while everything was dropped."""
+    """Process one window, with feedback only for Decision and Experience."""
     spec = KINDS[kind]
-    visible_text = {
-        row["id"]: row.get("content") or ""
-        for row in [*model_inputs.get("prior", []), *model_inputs["episode"]]
-        if row["role"] in _READING_ROLES
-    }
     prompt = spec.prompt(_LIMITS)
     if kind == timeline.KIND:
         languages = timeline_checks.language_samples(verify["messages"])
@@ -197,7 +191,34 @@ def _kind(
             for row in model_inputs["episode"]
             if languages.get(row["id"])
         }
-        model_inputs = {**model_inputs, "language_samples": samples}
+        # Timeline is a single pass. Preserve attribution and source spans, leaving
+        # content selection to the prompt and duplicate suppression to retrieval.
+        try:
+            output = hub.write(spec.SCOPE, prompt, {**model_inputs, "language_samples": samples})
+        except ModelOutputError as exc:
+            log_model_issue(spec.SCOPE, "parse", action="skip", error=exc)
+            return [], [{"kind": kind, "reason": "drafts_invalid_schema"}], 0
+        raw = output.get("drafts") if isinstance(output, dict) else None
+        if not isinstance(raw, list):
+            log_model_issue(spec.SCOPE, "validation", action="skip", field="drafts")
+            return [], [{"kind": kind, "reason": "drafts_invalid_schema"}], 0
+        drafts, notes = _verify_drafts(
+            raw,
+            kinds=frozenset({kind}),
+            timeline_window={r["id"]: r for r in model_inputs["episode"]},
+            **verify,
+        )
+        notes = [note for note in notes if note["reason"] != "kind_mismatch"]
+        if notes:
+            log_model_issue(
+                spec.SCOPE, "validation", action="skip", field="drafts", count=len(notes)
+            )
+        return drafts, notes, len(notes)
+    visible_text = {
+        row["id"]: row.get("content") or ""
+        for row in [*model_inputs.get("prior", []), *model_inputs["episode"]]
+        if row["role"] in _READING_ROLES
+    }
     drafts: list[dict] = []
     notes: list[dict] = []
     dropped = 0
@@ -237,8 +258,6 @@ def _kind(
         drafts, notes = _verify_drafts(
             raw, kinds=frozenset({kind}), visible_text=visible_text, **verify
         )
-        if kind == timeline.KIND:
-            drafts = _validate_timelines(drafts, notes)
         # Another type's draft is not this call's to repair: it neither counts as a drop here
         # nor is it fed back.
         foreign = sum(
@@ -308,57 +327,16 @@ def _for_kind(model_inputs: dict[str, Any], kind: str) -> dict[str, Any]:
 def _ordered(drafts: list[dict], positions: dict[tuple[str, str], int]) -> list[dict]:
     """Concurrent tasks can share a kind. Restore window order, keeping ties stable."""
 
-    def order(draft: dict) -> tuple[int, int]:
+    def order(draft: dict) -> tuple:
         kind = draft["kind"]
-        return _KIND_POSITION[kind], positions.get((kind, draft["source_refs"][0]["message_id"]), 0)
+        position = positions.get((kind, draft["source_refs"][0]["message_id"]), 0)
+        return (
+            _KIND_POSITION[kind],
+            position,
+            timeline_order(draft) if kind == timeline.KIND else (),
+        )
 
     return sorted(drafts, key=order)
-
-
-def _distinct_progress(drafts: list[dict], notes: list[dict]) -> list[dict]:
-    """De-duplicate the complete Episode before repeated reports can qualify a new Topic."""
-    decisions = {statement_key(d) for d in drafts if d["kind"] == "decision"}
-    # Model output and concurrent window completion need not follow the sources.
-    progress = iter(sorted((d for d in drafts if d["kind"] == "timeline"), key=timeline_order))
-    previous = None
-    kept = []
-    for draft in drafts:
-        if draft["kind"] == "timeline":
-            draft = next(progress)
-            key = statement_key(draft)
-            if key in decisions or key == previous:
-                notes.append(
-                    {
-                        "kind": "timeline",
-                        "reason": "duplicate_statement",
-                        "message_id": draft["source_refs"][0]["message_id"],
-                        "content": draft["content"],
-                    }
-                )
-                continue
-            previous = key
-        kept.append(draft)
-    return kept
-
-
-def _validate_timelines(drafts: list[dict], notes: list[dict]) -> list[dict]:
-    """Check objective evidence inside the existing extraction retry loop."""
-    kept = []
-    for draft in drafts:
-        reason = timeline_checks.invalid_content(draft)
-        if reason:
-            notes.append(
-                {
-                    "kind": draft["kind"],
-                    "reason": reason,
-                    "message_id": draft["source_refs"][0]["message_id"],
-                    "quote": draft.get("quote"),
-                    "content": draft.get("content"),
-                }
-            )
-        else:
-            kept.append(draft)
-    return kept
 
 
 _CONFIRMATION = re.compile(INPUT_PATTERNS["confirmation"], re.I)
@@ -828,11 +806,11 @@ def extract_episode(
             dropped + len(drafts),
         )
     _witness_validations(drafts, messages, truncated=experience_cuts)
-    distinct = _distinct_progress(drafts, notes)
-    if any(d["kind"] == experience.KIND for d in distinct):
-        distinct = experience_review.review_drafts(
+    if any(d["kind"] == experience.KIND for d in drafts):
+        before_review = len(drafts)
+        drafts = experience_review.review_drafts(
             hub,
-            distinct,
+            drafts,
             _input_rows(messages, anchors, agent_notes),
             notes,
             input_budget,
@@ -840,14 +818,13 @@ def extract_episode(
         # S4 sees drafts without the conversation. Only store an override when
         # the source Turn used a different request from the Episode's last one.
         witnesses = message_witnesses(messages)
-        for draft in distinct:
+        dropped += before_review - len(drafts)
+        for draft in drafts:
             if draft["kind"] == experience.KIND:
                 member = witnesses[draft["source_refs"][0]["message_id"]]
                 request = member_samples.get(str(member["message_id"]), "")
                 if request != sample:
                     draft["user_language_sample"] = request
-    dropped += len(drafts) - len(distinct)
-    drafts = distinct
     result.update(
         episode_summary=summary_text if drafts else "",
         drafts=drafts,

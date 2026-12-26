@@ -46,8 +46,6 @@ _APPROVER = re.compile(INPUT_PATTERNS["approver"], re.I)
 _LOOKUP = re.compile(INPUT_PATTERNS["lookup"], re.I)
 # A period inside a decimal or filename is part of the value being looked up.
 _SENTENCE_END = r"[。!！?？;；\n]|\.(?=\s|$)"
-_EXECUTION = re.compile(INPUT_PATTERNS["execution"], re.I)
-_ATTRIBUTION = re.compile(INPUT_PATTERNS["attribution"], re.I)
 
 
 def approver_lookup(text: str) -> bool:
@@ -65,36 +63,6 @@ def approver_lookup(text: str) -> bool:
     parts = [c.strip() for c in clauses if c.strip()]
     return any(_APPROVER.search(c) for c in parts) and all(
         _APPROVER.search(c) or _LOOKUP.search(c) for c in parts
-    )
-
-
-def repeats_approval(text: str, start: int, end: int) -> bool:
-    """Check the quoted answer, including attribution just after a clipped value."""
-    quote = text[start:end]
-    # An execution result can itself mention the person who confirmed it.
-    # Only the quoted span can supply that result, never a neighboring clause.
-    if _EXECUTION.search(quote):
-        return False
-    # A multi-clause quote can combine the answer with a separate change.
-    # Do not veto that change just because another clause names the approver.
-    if any(
-        re.search(INPUT_PATTERNS["reported_change"], part, re.I) and not _ATTRIBUTION.search(part)
-        for part in re.split(_SENTENCE_END + r"|[,，]", quote)
-    ):
-        return False
-    boundary = _SENTENCE_END + r"|[,，]"
-    before = re.split(boundary, text[max(0, start - 80) : start])[-1]
-    tail = re.split(boundary, text[end : end + 80], maxsplit=2)
-    clause = before + quote + tail[0]
-    if _ATTRIBUTION.search(clause):
-        return True
-    # Only a restated setting can borrow attribution from a following clause.
-    # An adjacent report of a pause, recovery or delivery stands on its own.
-    return bool(
-        len(tail) > 1
-        and text[end + len(tail[0]) :].startswith(("，", ","))
-        and re.search(INPUT_PATTERNS["current_value"], clause, re.I)
-        and _ATTRIBUTION.search(tail[1])
     )
 
 
