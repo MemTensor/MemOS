@@ -1,6 +1,11 @@
 """PostgreSQL-only: transaction(), savepoint() and the cur parameter of the search methods."""
 
+import json
 import uuid
+
+from contextlib import nullcontext
+from time import monotonic
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -79,3 +84,47 @@ def test_savepoint_turns_rejected_input_into_query_aborted(pg_db, space):
 def test_a_write_transaction_reads_committed(pg_db):
     with pg_db.transaction(snapshot=False) as tx:
         assert _show(tx, "transaction_isolation") == "read committed"
+
+
+def test_search_savepoint_uses_two_control_round_trips_and_restores_nested_timeout(pg_db):
+    from memos.project_dbs import postgres
+
+    with pg_db.transaction(900) as cur:
+        counted = Mock(wraps=cur)
+        with patch.object(postgres, "tuple_cursor", return_value=nullcontext(counted)):
+            with pg_db.savepoint(counted, 400):
+                with pg_db.savepoint(counted, 200):
+                    assert _show(cur, "statement_timeout") == "200ms"
+                assert _show(cur, "statement_timeout") == "400ms"
+            assert _show(cur, "statement_timeout") == "900ms"
+        assert counted.execute.call_count == 4
+
+
+def test_search_sql_error_includes_stage_budget_and_sqlstate_without_query_data(pg_db, space):
+    from memos.project_dbs import pool
+    from memos.project_dbs.pool import db_context, db_deadline
+
+    with (
+        patch.object(pool.timed_stage, "emit_now") as emit,
+        db_context("search_project"),
+        db_deadline(monotonic() + 2),
+        pg_db.transaction(900) as cur,
+    ):
+        pg_db.search_topics_by_fulltext(cur, [space], "sensitive_term")
+        with pytest.raises(QueryAbortedError), pg_db.savepoint(cur, 300):
+            pg_db.search_topics_by_fulltext(cur, [space], "secret", top_k=2**70)
+        with pytest.raises(QueryAbortedError), pg_db.savepoint(cur, 30):
+            pool.execute_search(cur, "slow_read", "SELECT pg_sleep(1)")
+        assert _show(cur, "statement_timeout") == "900ms"
+    records = [c.kwargs for c in emit.call_args_list if c.args[1] == "search_sql"]
+    assert len(records) == 1
+    assert records[0]["scene"] == "search_project"
+    events = json.loads(records[0]["statements"])
+    events = [e for e in events if e["operation"] in ("topic_fulltext", "slow_read")]
+    assert [e["result"] for e in events] == ["success", "error", "error"]
+    assert [e["sqlstate"] for e in events[1:]] == ["22003", "57014"]
+    for event in events:
+        assert event["elapsed_ms"] >= 0
+        assert 0 <= event["remaining_ms"] <= 2000
+    assert "sensitive_term" not in str(emit.call_args_list)
+    assert "secret" not in str(emit.call_args_list)

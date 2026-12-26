@@ -7,7 +7,7 @@ from time import monotonic
 from typing import Any
 
 from memos.project_dbs import sql
-from memos.project_dbs.pool import db_deadline, remaining_seconds, statement_ms
+from memos.project_dbs.pool import db_deadline, execute_search, remaining_seconds, statement_ms
 
 
 class LookupTiming:
@@ -53,7 +53,7 @@ def lookup_stage(name: str) -> None:
         timing.starts[name] = monotonic()
 
 
-def execute_lookup(cur: Any, query: str, params: Sequence[Any]) -> None:
+def execute_lookup(cur: Any, query: str, params: Sequence[Any], operation: str = "lookup") -> None:
     """Recompute the remaining budget before each read, including child and evidence rows."""
     if _lookup.get() is not None:
         # SET LOCAL is transaction-scoped. Keep it with the query in one psycopg2 round trip.
@@ -61,4 +61,4 @@ def execute_lookup(cur: Any, query: str, params: Sequence[Any]) -> None:
         cur.execute(f"{sql.SET_TIMEOUT}; {query}", (f"{timeout}ms", *params))
     else:
         # These queries are also used by Search and Add under their own timeouts.
-        cur.execute(query, params)
+        execute_search(cur, operation, query, params)

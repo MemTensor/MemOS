@@ -321,3 +321,61 @@ def test_connect_timeout_is_not_extended_when_no_slot_is_borrowed(monkeypatch):
     finally:
         release.set()
         pool.closeall()
+
+
+def test_optional_reads_leave_capacity_for_primary_channels(monkeypatch):
+    from memos.project_dbs.pool import ProjectConnectionPool
+
+    driver = pytest.importorskip("psycopg2")
+
+    def connect(**kwargs):
+        conn = Mock(closed=False)
+        conn.info.transaction_status = 0
+        return conn
+
+    monkeypatch.setattr(driver, "connect", connect)
+    pool = ProjectConnectionPool(minconn=8, maxconn=8)
+    try:
+        checked_out = [pool.getconn() for _ in range(5)]
+        assert pool.has_spare_capacity()
+        checked_out.append(pool.getconn())
+        assert not pool.has_spare_capacity()
+        for conn in checked_out:
+            pool.putconn(conn)
+    finally:
+        pool.closeall()
+
+
+def test_search_reuses_burst_connections_then_shrinks_to_minimum(monkeypatch):
+    from memos.project_dbs.pool import ProjectConnectionPool, db_context
+
+    driver = pytest.importorskip("psycopg2")
+    shrunk = Event()
+
+    def connect():
+        conn = Mock(closed=False)
+        conn.info.transaction_status = 0
+        conn.close.side_effect = shrunk.set
+        return conn
+
+    monkeypatch.setattr(driver, "connect", Mock(side_effect=connect))
+    pool = ProjectConnectionPool(1, 2)
+    pool._burst_idle_seconds = 0.10
+    try:
+        with db_context("search_project"):
+            a, b = pool.getconn(), pool.getconn()
+            pool.putconn(a)
+            pool.putconn(b)
+            assert not shrunk.is_set()
+            borrowed = pool.getconn()
+            assert {borrowed, pool.getconn()} == {a, b}
+            assert driver.connect.call_count == 2
+            pool.putconn(a)
+            pool.putconn(b)
+            assert shrunk.wait(2)
+            assert len(pool._connections) == 1
+            assert a.close.call_count + b.close.call_count == 1
+    finally:
+        pool.closeall()
+    a.close.assert_called_once()
+    b.close.assert_called_once()

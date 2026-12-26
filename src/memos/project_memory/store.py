@@ -4,8 +4,12 @@ import re
 
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeoutError
 from contextlib import contextmanager, nullcontext
+from contextvars import copy_context
 from dataclasses import dataclass
+from threading import BoundedSemaphore
 from time import monotonic
 from types import SimpleNamespace
 
@@ -13,7 +17,7 @@ from memos.exceptions import MemOSError
 from memos.log import get_logger
 from memos.project_dbs import sql
 from memos.project_dbs.base import BaseProjectDB
-from memos.project_dbs.exceptions import QueryAbortedError, SpaceNotFoundError
+from memos.project_dbs.exceptions import ProjectDBError, QueryAbortedError, SpaceNotFoundError
 from memos.project_dbs.item import (
     AnyEntry,
     Decision,
@@ -26,7 +30,7 @@ from memos.project_dbs.item import (
     TopicFilter,
 )
 from memos.project_dbs.lookup import execute_lookup, lookup_stage
-from memos.project_dbs.pool import db_context, db_deadline
+from memos.project_dbs.pool import db_context, db_deadline, execute_search, wait_for_capacity
 from memos.project_dbs.postgres import PostgresProjectDB
 from memos.project_memory import evidence_reads
 from memos.project_memory.add_layout import entry_item
@@ -149,11 +153,15 @@ def _ranked(db: BaseProjectDB, cur, kind, params, *, semantic=False):
         return [_topic_row(hit, semantic) for hit in hits]
     if kind == "entry":
         search = db.search_entries_by_embedding if semantic else db.search_entries_by_fulltext
+        # Avoid fetching full cards and histories that _semantic_rows would discard.
+        options = {}
+        if semantic and isinstance(db, PostgresProjectDB):
+            options["min_score"] = _MIN_ENTRY_SIMILARITY
         hits = search(
             cur, spaces, query, top_k=params["entry_candidates"],
             per_topic=params.get("per_topic", _ENTRY_TOPIC_LIMIT),
             entry_types=params["entry_types"], conversation_id=session, filters=params["filters"],
-            topic_ids=params.get("topic_ids"),
+            topic_ids=params.get("topic_ids"), **options,
         )  # fmt: skip
         return [_entry_row(hit, semantic) for hit in hits]
     raise ValueError(f"Unknown recall lane {kind}")
@@ -165,7 +173,7 @@ def _semantic_rows(db, cur, kind, params):
 
 
 class _SerialReads:
-    """One repeatable-read transaction per channel, one savepoint per search."""
+    """One repeatable-read transaction per group, one savepoint per search."""
 
     def __init__(self, db: BaseProjectDB, cur, vector: _QueryVector):
         self.db = db
@@ -705,9 +713,71 @@ def _rank_messages(lexical, semantic, limit, threshold, query):
 class RetrievalStore:
     def __init__(self, db: BaseProjectDB):
         self.db = db
+        # Never enqueue work behind the parent readers that must join it.
+        size = db.pool.maxconn if isinstance(db, PostgresProjectDB) else 20
+        workers = min(8, max(1, size // 4))
+        self._vectors = ThreadPoolExecutor(workers, thread_name_prefix="project-vector-read")
+        self._vector_slots = BoundedSemaphore(workers)
 
     def close(self) -> None:
-        """The caller owns the database. The store holds no background workers."""
+        """The caller owns the database."""
+        self._vectors.shutdown(wait=False, cancel_futures=True)
+
+    @staticmethod
+    def _vector_group(reads: _SerialReads, params: dict) -> tuple:
+        db = reads.db
+        topics = reads.read(
+            lambda c, v: _semantic_rows(db, c, "topic", {**params, "vector": v}),
+            75,
+            semantic=True,
+        )
+        entries = reads.read(lambda c, v: _entry_candidates(db, c, params, v), 75, semantic=True)
+        return topics, entries
+
+    def _start_vectors(self, reads: _SerialReads, params: dict) -> Future | None:
+        """Try one sibling transaction. No spare capacity means serial reads on the parent."""
+        state = reads.state
+        if state.vector is None or monotonic() >= state.read_deadline:
+            return None
+        postgres = isinstance(self.db, PostgresProjectDB)
+        if postgres and not self.db.pool.has_spare_capacity():
+            return None
+        if not self._vector_slots.acquire(blocking=False):
+            return None
+
+        def run():
+            reading = False
+            try:
+                with (
+                    db_context("search_project"),
+                    db_deadline(state.read_deadline),
+                    wait_for_capacity(0),
+                    self.db.transaction(budget(240)) as cur,
+                ):
+                    if snapshot is not None:
+                        execute_search(cur, "import_snapshot", sql.IMPORT_SNAPSHOT, (snapshot,))
+                    reading = True
+                    return self._vector_group(_SerialReads(self.db, cur, state), params)
+            except Exception as exc:
+                # Only retry setup failures on the original snapshot. Never
+                # replay a vector query that has already started.
+                if reading:
+                    raise
+                if not isinstance(exc, ProjectDBError):
+                    logger.warning("Project parallel reader setup failed (%s)", type(exc).__name__)
+                return None
+
+        try:
+            snapshot = None
+            if postgres:
+                execute_search(reads.cur, "export_snapshot", sql.EXPORT_SNAPSHOT)
+                snapshot = reads.cur.fetchone()[0]
+            future = self._vectors.submit(copy_context().run, run)
+        except BaseException:
+            self._vector_slots.release()
+            raise
+        future.add_done_callback(lambda _: self._vector_slots.release())
+        return future
 
     @contextmanager
     def _evidence_cursor(self, existing=None) -> Iterator:
@@ -753,6 +823,7 @@ class RetrievalStore:
                     [s.conversation_id for _, s in missing],
                     [s.message_id for _, s in missing],
                 ),
+                "submitters",
             )
             for row in cur:
                 task = task_at(row["ranges"] or {}, row["message_seq"]) or row["task_id"]
@@ -809,16 +880,22 @@ class RetrievalStore:
         }
         with self.db.transaction(budget(240)) as cur:
             reads = _SerialReads(self.db, cur, vector)
-            topics = reads.read(lambda c: _ranked(self.db, c, "topic", params), 240)
-            lexical = reads.read(lambda c: _entry_candidates(self.db, c, params), 240)
-            semantic_topics = reads.read(
-                lambda c, v: _semantic_rows(self.db, c, "topic", {**params, "vector": v}),
-                75,
-                semantic=True,
-            )
-            semantic = reads.read(
-                lambda c, v: _entry_candidates(self.db, c, params, v), 75, semantic=True
-            )
+            sibling = self._start_vectors(reads, params)
+            try:
+                topics = reads.read(lambda c: _ranked(self.db, c, "topic", params), 240)
+                lexical = reads.read(lambda c: _entry_candidates(self.db, c, params), 240)
+                vectors = None
+                if sibling is not None:
+                    try:
+                        vectors = sibling.result(
+                            timeout=max(0, reads.state.read_deadline - monotonic())
+                        )
+                    except (FutureTimeoutError, TimeoutError):
+                        vectors = (None, None)
+                semantic_topics, semantic = vectors or self._vector_group(reads, params)
+            finally:
+                if sibling is not None:
+                    sibling.cancel()
             partial = reads.check_results((topics, lexical), (semantic_topics, semantic))
             text, text_partial = lexical or ([], False)
             vec, vec_partial = semantic or ([], False)
@@ -835,7 +912,9 @@ class RetrievalStore:
             return
         try:
             with self.db.savepoint(cur, budget(25)), self._evidence_cursor(cur) as evidence:
-                evidence.execute(
+                execute_search(
+                    evidence,
+                    "entry_similarities",
                     sql.ENTRY_PAIR_SIMILARITIES,
                     (spaces, ids),
                 )

@@ -190,9 +190,6 @@ REPEATABLE_READ = "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"
 SET_TIMEOUT = "SET LOCAL statement_timeout = %s"
 
 
-READ_TIMEOUT = "SELECT current_setting('statement_timeout')"
-
-
 DB_SAVEPOINT = "project_db_savepoint"
 
 
@@ -206,6 +203,14 @@ def rollback_to(savepoint: str) -> str:
 
 def release(savepoint: str) -> str:
     return f"RELEASE SAVEPOINT {savepoint}"
+
+
+# Materialize the old setting before set_config changes it, even for nested savepoints.
+BEGIN_READ = f"""{savepoint(DB_SAVEPOINT)};
+    WITH previous AS MATERIALIZED (SELECT current_setting('statement_timeout') AS value)
+    SELECT value, set_config('statement_timeout', %s, true) FROM previous"""
+END_READ = f"{release(DB_SAVEPOINT)}; {SET_TIMEOUT}"
+ABORT_READ = f"{rollback_to(DB_SAVEPOINT)}; {release(DB_SAVEPOINT)}"
 
 
 INSTALLED_EXTENSIONS = "SELECT extname FROM pg_extension WHERE extname = ANY(%s)"
@@ -1769,10 +1774,11 @@ def topic_entries(schema: str) -> str:
     ORDER BY {CHRONOLOGICAL_ORDER}"""
 
 
-def _entry_in_scope(schema: str, alias: str) -> str:
+def _entry_in_scope(schema: str, alias: str, *, has_public: str | None = None) -> str:
     # Earlier Space clears could leave rows with no Topic. Check storage time,
     # since a later Add may legitimately replay a message from before the clear.
-    return f"""(cardinality({alias}.topic_ids)=0 OR cardinality({_public_ids(schema, alias)})>0
+    has_public = has_public or f"cardinality({_public_ids(schema, alias)})>0"
+    return f"""(cardinality({alias}.topic_ids)=0 OR {has_public}
              OR {alias}.extra->>'staged_before_binding'='true')
         AND (cardinality({alias}.topic_ids) > 0 OR NOT EXISTS (
         SELECT 1 FROM {schema}.spaces s WHERE s.id = {alias}.space_id
@@ -1877,11 +1883,19 @@ def _ranking(alias: str, query: str | list[float]) -> tuple[str, str, str, str]:
     return f"{alias}.embedding <=> %s::vector", "", f"{alias}.embedding IS NOT NULL", "ASC"
 
 
+_QUERY_VECTOR = TypeAdapter(list[FiniteFloat])
+
+
+def _query_vector(query: list[float]) -> str:
+    # Validate first so nonfinite values cannot turn into JSON nulls.
+    return _QUERY_VECTOR.dump_json(_QUERY_VECTOR.validate_python(query)).decode()
+
+
 def _search_params(schema: str, query: str | list[float], *projection: Any) -> list[Any]:
     # The vector is bound in SELECT, text in the JOIN after any other projected values.
     if isinstance(query, str):
         return [*projection, f"{schema}.zh", query]
-    return [vector_text(query), *projection]
+    return [_query_vector(query), *projection]
 
 
 def search_topics(
@@ -1896,12 +1910,17 @@ def search_topics(
     params = _search_params(schema, query, conversation_id)
     params.append(list(space_ids))
     where = "t.space_id = ANY(%s)" + filters_sql(filters, params, TOPIC_TIME_COLUMNS)
-    statement = f"""SELECT {_TOPIC_COLS}, {measure} AS measure,
-           %s = ANY(t.conversation_ids) AS in_conversation
-    FROM {schema}.topics t{terms}
-    WHERE {where} AND {match} AND NOT {_PENDING}
-    ORDER BY measure {order}, in_conversation DESC NULLS LAST, t.id, t.space_id
-    LIMIT %s"""
+    # Keep descriptions, source lists and other wide columns out of the top-k sort.
+    ranking = f"ORDER BY measure {order}, in_conversation DESC NULLS LAST, t.id, t.space_id"
+    statement = f"""WITH winners AS (
+        SELECT t.id, {measure} AS measure, %s = ANY(t.conversation_ids) AS in_conversation
+        FROM {schema}.topics t{terms}
+        WHERE {where} AND {match} AND NOT {_PENDING}
+        {ranking} LIMIT %s
+    )
+    SELECT {_TOPIC_COLS}, w.measure, w.in_conversation
+    FROM winners w JOIN {schema}.topics t ON t.id = w.id
+    {ranking}"""
     return statement, [*params, top_k]
 
 
@@ -1950,7 +1969,9 @@ def search_entries(
     params = _search_params(schema, query)
     params.append(list(space_ids))
     joins, where = "", "x.space_id = ANY(%s)"
-    where += " AND " + _entry_in_scope(schema, "x")
+    # The lateral join already computed public memberships. A null ordinal is
+    # the synthetic LEFT JOIN row, not a real (possibly legacy NULL) member.
+    where += " AND " + _entry_in_scope(schema, "x", has_public="owned.ord IS NOT NULL")
     if entry_types is None or "timeline" in entry_types:
         where += " AND " + _search_visible_progress(schema, fulltext=isinstance(query, str))
         params.append(list(space_ids))
@@ -1974,24 +1995,25 @@ def search_entries(
             {_timeline_position("x")} AS source_position,
             {measure} AS measure
         FROM {schema}.project_entries x
-        LEFT JOIN LATERAL unnest({_public_ids(schema, "x")}) AS owned(topic_id) ON true{joins}{terms}
+        LEFT JOIN LATERAL unnest({_public_ids(schema, "x")})
+            WITH ORDINALITY AS owned(topic_id, ord) ON true{joins}{terms}
         WHERE (x.status = {int(EntryStatus.ACTIVE)} OR x.parent_decision_id IS NOT NULL)
           AND {where} AND {condition}"""
     best = f"""SELECT DISTINCT ON (topic_id, id) * FROM ({matches}) matches
         ORDER BY topic_id, id, measure {order}"""
     # Same tie-break as the topic stage, also without a conversation: NULL = ANY(ids) is
     # FALSE for a topic without conversations and NULL otherwise, so those topics come first.
-    current = f""" (SELECT %s = ANY(t.conversation_ids) FROM {schema}.topics t
-        WHERE t.id = ranked.topic_id) DESC NULLS LAST,"""
+    current = "(%s = ANY(t.conversation_ids)) DESC NULLS LAST"
     # Preserve relevance. At the per-topic cutoff, prefer recent progress among
     # equal scores, and use source position when a report contains multiple changes.
-    ties = "report_time DESC NULLS LAST, source_position NULLS FIRST, id"
-    statement = f"""SELECT topic_id, id, measure FROM (
+    ties = "report_time DESC NULLS LAST, source_position NULLS FIRST"
+    statement = f"""SELECT ranked.topic_id, ranked.id, ranked.measure FROM (
             SELECT scored.*, row_number() OVER (
-                PARTITION BY topic_id ORDER BY measure {order}, {ties}) AS position
+                PARTITION BY topic_id ORDER BY measure {order}, {ties}, id) AS position
             FROM ({best}) scored) ranked
+        LEFT JOIN {schema}.topics t ON t.id = ranked.topic_id
         WHERE position <= %s
-        ORDER BY measure {order},{current} {ties}, space_id LIMIT %s"""
+        ORDER BY measure {order}, {current}, {ties}, ranked.id, ranked.space_id LIMIT %s"""
     return statement, [*params, per_topic, conversation_id, top_k]
 
 
@@ -2037,11 +2059,6 @@ def search_episodes(
 
 
 # ---------- Message and Turn search, visible through Episode ranges ----------
-
-
-# Reuse the compiled numeric serializer on both vector reads. Validate first
-# so nonfinite values cannot silently become JSON nulls.
-_MESSAGE_VECTOR = TypeAdapter(list[FiniteFloat])
 
 
 # A message or Turn is read through the first Episode visible in the given spaces, ordered
@@ -2154,16 +2171,17 @@ def _vector_group(column: str) -> str:
 
 
 def _vector_candidates(messages: str, time_clause: str, *, turns: bool, single_space: bool) -> str:
-    # With one range per conversation PostgreSQL can hash-join a broad scope.
-    # For split conversations that would compare every message with every
-    # range. Use parameterized range index probes instead. The scalar guard
-    # runs once and only one branch of the UNION ALL executes.
+    # A hash join can help across many conversations with one range each.
+    # For a single visible range it can scan the entire message table, and
+    # for split conversations it compares every message with every range.
+    # Use parameterized range probes in both cases. Only one branch runs.
     column = "turn_embedding" if turns else "embedding"
     bounds = """m.project_id = e.project_id AND m.conversation_key = e.conversation_key
                   AND m.message_seq BETWEEN e.message_seq_start AND e.message_seq_end"""
     covered = f"""split AS (
-        SELECT EXISTS (SELECT 1 FROM visible
-                       GROUP BY project_id, conversation_key HAVING count(*) > 1) AS needed
+        SELECT NOT EXISTS (SELECT 1 FROM visible OFFSET 1)
+            OR EXISTS (SELECT 1 FROM visible GROUP BY project_id, conversation_key
+                       HAVING count(*) > 1) AS needed
     ), vectors AS NOT MATERIALIZED (
         SELECT m.id AS row_id, m.project_id, m.conversation_key, m.message_seq,
                m.chunk_seq, m.turn_seq, m.{column} AS vec
@@ -2261,7 +2279,7 @@ def message_hits(
         candidates = _vector_candidates(
             messages, time_clause, turns=turns, single_space=single_space
         )
-        params.append(_MESSAGE_VECTOR.dump_json(_MESSAGE_VECTOR.validate_python(query)).decode())
+        params.append(_query_vector(query))
         direction = "ASC"
         measure = "1 - hit.rank_value"
         # Fetch only the winners by primary key. A hash join can reorder tied

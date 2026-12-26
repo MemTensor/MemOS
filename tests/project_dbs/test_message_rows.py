@@ -160,7 +160,8 @@ def test_search_sees_rows_inside_an_episode_of_the_space(pg_db, world):
     assert pg_db.search_message_rows_by_fulltext(None, [world["a"]], "  ") == []
 
 
-def test_evidence_reads_only_scan_visible_ranges(pg_db, world) -> None:
+@pytest.mark.parametrize("prefer_hash", [False, True])
+def test_evidence_reads_only_scan_visible_ranges(pg_db, world, prefer_hash) -> None:
     """A small space must not pay for the rest of a long conversation on any read."""
     from memos.project_dbs import sql
 
@@ -203,6 +204,11 @@ def test_evidence_reads_only_scan_visible_ranges(pg_db, world) -> None:
             ("message", vec(1.0), {"a": 3, "b": 2}),
             ("turn", vec(1.0), {"a": 2, "b": 1}),
         ):
+            # A hash join can win with different table statistics. Exercise
+            # that planner preference for both vector searches.
+            if prefer_hash and name == "message":
+                cur.execute("SET LOCAL enable_nestloop = off")
+                cur.execute("SET LOCAL jit = off")
             for space, rows in expected.items():
                 statement, params = sql.message_hits(
                     pg_db.schema, [world[space]], query, 10, None, turns=name == "turn"

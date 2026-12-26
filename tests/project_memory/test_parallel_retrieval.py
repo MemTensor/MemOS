@@ -12,7 +12,7 @@ import pytest
 
 from memos.api.product_models import ProjectExperienceHit
 from memos.project_dbs.base import BaseProjectDB
-from memos.project_dbs.exceptions import QueryAbortedError
+from memos.project_dbs.exceptions import PoolCapacityError, QueryAbortedError
 from memos.project_dbs.item import EntryHit, Experience, Topic
 from memos.project_dbs.postgres_writer import _entry_values
 from memos.project_memory.add_index import index_changeset, topic_item_content
@@ -223,14 +223,16 @@ def test_partial_reads_are_reported_even_when_no_rows_match(db):
     assert set(data["degraded"]) == {"project", "episodes"}
 
 
-def test_three_parallel_channels_each_use_one_serial_transaction(db, monkeypatch):
+def test_project_splits_text_and_vector_but_evidence_and_episodes_stay_serial(db, monkeypatch):
     monkeypatch.setenv("MEMOS_PROJECT_RETRIEVAL_TIME_SCALE", "20")
-    first_reads = Barrier(3, timeout=2)
+    first_reads = Barrier(4, timeout=2)
     filters = [object()]
     channels = [
         (
             "topics_by_fulltext",
             "entries_by_fulltext",
+        ),
+        (
             "topics_by_embedding",
             "entries_by_embedding",
         ),
@@ -257,7 +259,7 @@ def test_three_parallel_channels_each_use_one_serial_transaction(db, monkeypatch
     assert "degraded" not in data
     provider.assert_called_once_with("sample")
     assert not first_reads.broken
-    assert db.transaction.call_count == 3
+    assert db.transaction.call_count == 4
     assert {tuple(names) for names in order.values()} == set(channels)
     for channel in channels:
         for name in channel:
@@ -267,6 +269,26 @@ def test_three_parallel_channels_each_use_one_serial_transaction(db, monkeypatch
             assert spaces == ["s"]
             assert value == ("sample" if name.endswith("fulltext") else VECTOR.values)
             assert method.call_args.kwargs["filters"] == filters
+
+
+def test_no_vector_uses_only_three_transactions(db):
+    data = search_data(db, None)
+    assert "degraded" not in data
+    assert db.transaction.call_count == 3
+    db.search_entries_by_embedding.assert_not_called()
+
+
+def test_project_no_spare_connection_runs_both_groups_on_main_cursor(db):
+    db.transaction.side_effect = [nullcontext("main"), PoolCapacityError("busy")]
+    with closing(RetrievalStore(db)) as store:
+        hits, partial = store.recall(SCOPE, "sample", VECTOR, None, 3)
+    assert (hits, partial) == ([], False)
+    assert db.transaction.call_count == 2
+    for kind in ("topics", "entries"):
+        for lane in ("fulltext", "embedding"):
+            method = getattr(db, f"search_{kind}_by_{lane}")
+            method.assert_called_once()
+            assert method.call_args.args[0] == "main"
 
 
 def test_waiting_for_embedding_does_not_borrow_connections(db, monkeypatch):
@@ -296,7 +318,7 @@ def test_waiting_for_embedding_does_not_borrow_connections(db, monkeypatch):
                 release.set()
                 result = await task
             assert "degraded" not in result
-            assert db.transaction.call_count == 3
+            assert db.transaction.call_count == 4
 
     asyncio.run(run())
 
@@ -484,3 +506,36 @@ def test_text_channels_can_finish_while_event_loop_is_blocked(db, monkeypatch):
                 release.set()
 
     asyncio.run(run())
+
+
+def test_parallel_worker_setup_failure_falls_back_to_primary(db):
+    from memos.project_dbs.exceptions import ProjectDBError
+
+    db.transaction.side_effect = [nullcontext("main"), ProjectDBError("cannot connect")]
+    with closing(RetrievalStore(db)) as store:
+        assert store.recall(SCOPE, "sample", VECTOR, None, 3) == ([], False)
+    db.search_topics_by_embedding.assert_called_once()
+    db.search_entries_by_embedding.assert_called_once()
+
+
+def test_project_wait_for_vector_group_is_bounded(db):
+    from time import monotonic
+
+    from memos.project_memory.store import ChannelRead
+
+    finished = Event()
+
+    def stalled(*args, **kwargs):
+        finished.wait(3)
+        return []
+
+    db.search_topics_by_embedding.side_effect = stalled
+    start = monotonic()
+    try:
+        with closing(RetrievalStore(db)) as store:
+            state = ChannelRead(start + 0.15, VECTOR)
+            assert store.recall(SCOPE, "sample", state, None, 3) == ([], True)
+            assert monotonic() - start < 1
+            db.search_entries_by_embedding.assert_not_called()
+    finally:
+        finished.set()

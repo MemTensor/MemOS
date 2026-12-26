@@ -395,3 +395,38 @@ def test_options_are_keyword_only(pg_db, world):
     instead of being taken for the domains."""
     with pytest.raises(TypeError):
         pg_db.search_entries_by_fulltext(None, [world["space"].id], "rollback", [world["a"]])
+
+
+def test_entry_session_tie_break_avoids_a_topic_subquery_per_hit(pg_db, world):
+    with pg_db._tx() as cur:
+        cur.execute(
+            """INSERT INTO project_memory.project_entries
+            (id, space_id, topic_ids, entry_type, content, chat_time, embedding)
+            SELECT 'rank-'||n, %s, ARRAY[%s::text], 'experience', 'step', now(), %s::vector
+            FROM generate_series(1, 300) n""",
+            (world["space"].id, world["a"], str(Q)),
+        )
+        stmt, args = sql.search_entries(
+            pg_db.schema, [world["space"].id], Q, None, 200, 200, None, ["experience"], "s"
+        )
+        cur.execute("EXPLAIN (ANALYZE, FORMAT JSON, TIMING OFF) " + stmt, args)
+        stack = [cur.fetchone()[0][0]["Plan"]]
+        while stack:
+            node = stack.pop()
+            if node.get("Relation Name") == "topics" and "Subplan Name" in node:
+                assert node["Actual Loops"] < 200
+            stack.extend(node.get("Plans", []))
+
+
+def test_embedding_score_floor_filters_only_after_ranking_before_detail_reads(pg_db, world):
+    from unittest.mock import patch
+
+    from memos.project_dbs import postgres
+
+    args = (None, [world["space"].id], Q)
+    hits = pg_db.search_entries_by_embedding(*args, top_k=20)
+    expected = [hit for hit in hits if hit.score >= 0.9]
+    assert 0 < len(expected) < len(hits)
+    with patch.object(postgres, "load_entries_by_id", wraps=postgres.load_entries_by_id) as load:
+        assert pg_db.search_entries_by_embedding(*args, top_k=20, min_score=0.9) == expected
+        assert load.call_args.args[1] == [hit.entry.id for hit in expected]
