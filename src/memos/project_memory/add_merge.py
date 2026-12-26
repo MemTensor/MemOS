@@ -875,13 +875,8 @@ def _metadata_error(out: Any, inputs: dict, room: dict[str, int]) -> str | None:
 def _fallback(topic: dict) -> dict[str, str]:
     summary = (topic.get("topic_summary") or "").strip()
     description = _without_plan(topic.get("topic_description"))
-    if not summary or _field_error(summary, summary=True):
-        summary = (topic.get("deliverable") or "").strip() or topic["topic_name"]
-    parts = _description_parts(description)
-    prose = "\n".join(parts) if parts else description
-    if _field_error(prose, summary=False) or description == summary:
-        description = ""
-    return {"summary": summary, "description": description}
+    identity = (topic.get("deliverable") or "").strip() or topic["topic_name"]
+    return {"summary": summary or identity, "description": description or identity}
 
 
 _ROUTING_RULES = """## Assess each draft separately
@@ -1063,6 +1058,7 @@ def topic_metadata(
     prompt = _metadata_prompt(material, room)
     usable, warning = None, None
     latest: dict[str, str] = {}
+    request_failures = 0
     inputs = dict(material)
     for attempt in (1, 2):
         action = "retry" if attempt == 1 else "fallback"
@@ -1079,10 +1075,11 @@ def topic_metadata(
             if field and isinstance(exc, OverviewTextError):
                 # A plain response is unambiguous only for single-field S4 requests.
                 latest[requested] = exc.text
-            if field and attempt == 2 and not latest and isinstance(exc, ModelRequestError):
-                # The S4 provider window survives a new worker. An unreachable
-                # service supplied neither an invalid field nor routing scores.
-                raise
+            if isinstance(exc, ModelRequestError):
+                request_failures += 1
+                # Keep the provider retry window only if neither request reached the model.
+                if request_failures == 2:
+                    raise
             continue
         if (
             "description" in room
@@ -1135,18 +1132,19 @@ def topic_metadata(
             break
     else:
         if usable is None:
-            if latest.keys() == room.keys():
-                # Preserve prose only. An invalid overview cannot supply routing decisions.
-                return (
-                    {
-                        f"topic_{key}": cut_at_sentence(latest[key], limit)[0]
-                        for key, limit in room.items()
-                    },
-                    f"METADATA_UNVALIDATED:{topic.get('id')}",
-                )
-            usable = _fallback(topic)
-            warning = f"METADATA_FALLBACK:{topic.get('id')}"
-        elif any(count_units(usable[key]) > room[key] for key in room):
+            # Preserve prose only. An invalid overview cannot supply routing decisions.
+            warning = (
+                "METADATA_UNVALIDATED" if latest.keys() == room.keys() else "METADATA_FALLBACK"
+            )
+            values = {**_fallback(topic), **latest}
+            return (
+                {
+                    f"topic_{key}": cut_at_sentence(values[key], limit)[0]
+                    for key, limit in room.items()
+                },
+                f"{warning}:{topic.get('id')}",
+            )
+        if any(count_units(usable[key]) > room[key] for key in room):
             warning = f"METADATA_TRUNCATED:{topic.get('id')}"
         if "summary" in room:
             usable["summary"] = cut_at_sentence(usable["summary"], room["summary"])[0]
@@ -1219,10 +1217,7 @@ def attach_metadata(
             scores=scores[topic["id"]],
             field=field,
         )
-        if warning and warning.startswith("METADATA_FALLBACK:"):
-            assignment["metadata_failed"] = True
-        else:
-            assignment.pop("metadata_failed", None)
+        assignment.pop("metadata_failed", None)
         if "topic_updates" in out:
             out["topic_updates"][topic["id"]] = assignment["metadata"].copy()
         if warning and warning not in warnings:

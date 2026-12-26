@@ -146,7 +146,7 @@ def test_duplicated_local_index_cannot_authorize_a_second_topic():
 
 
 @pytest.mark.parametrize("joint", [False, True])
-@pytest.mark.parametrize("queued", [False, True, "invalid_summary"])
+@pytest.mark.parametrize("queued", [False, True, "invalid_summary", "summary_outage"])
 def test_postgres_replays_only_the_planned_timeline_destinations(
     add_store, project_db, space, joint, queued
 ):
@@ -170,6 +170,7 @@ def test_postgres_replays_only_the_planned_timeline_destinations(
     hub = _lane_hub()
     base = hub.write.side_effect
     calls = []
+    offline = queued == "summary_outage"
 
     def write(scope, prompt, inputs):
         calls.append(scope)
@@ -177,12 +178,13 @@ def test_postgres_replays_only_the_planned_timeline_destinations(
             item = base(scope, prompt, inputs)["attachments"][0]
             return {"attachments": [dict(item, topic_id=t["id"]) for t in inputs["candidates"]]}
         if scope == "episode.metadata":
-            if (
-                queued == "invalid_summary"
-                and inputs["field"] == "topic_summary"
-                and inputs["name"] == "export"
-            ):
-                return {}
+            if inputs["field"] == "topic_summary":
+                if offline and inputs["name"] == "export":
+                    from memos.project_memory.judge import ModelRequestError
+
+                    raise ModelRequestError("offline")
+                if queued == "invalid_summary" and inputs["name"] == "search":
+                    return {}
             reply = _reply(
                 {
                     "n": 1,
@@ -211,9 +213,9 @@ def test_postgres_replays_only_the_planned_timeline_destinations(
     assert set(stored["topic_ids"]) == {"search", "export"}
     assert "episode.metadata" not in calls
     (did,) = (d["draft_id"] for d in stored["drafts"] if d["kind"] == "timeline")
-    targets = {"search", "export"} if joint else {"export"}
-    invalid = queued == "invalid_summary"
-    if invalid:
+    # No valid search score permits a second copy, even for joint evidence.
+    targets = {"search", "export"} if joint and queued != "invalid_summary" else {"export"}
+    if offline:
         from datetime import timedelta
 
         from memos.project_memory.add_queue import Worker
@@ -221,14 +223,14 @@ def test_postgres_replays_only_the_planned_timeline_destinations(
 
         Worker(project_db, steps[-1], 1, timedelta(seconds=90)).run_job(_take(project_db))
         partial = add_store.load_episode(eid)
-        assert partial["organize_result"]["retry"]["reason"] == "MODEL_CALL_FAILED"
+        assert partial["stage"] == 4 and not partial["receipt_topic_ids"]
         assert set(partial["topic_plan"]["route_scores"]) == {"search"}
         assert did in partial["topic_plan"]["pending_routes"]
         assert not partial["topic_plan"].get("timeline_routes")
         with add_store.transaction() as cur:
             cur.execute("UPDATE add_jobs SET next_retry_time=NULL WHERE episode_id=%s", (eid,))
-        queued = False
-    if queued:
+        offline = False
+    if queued is True:
         from tests.project_memory.test_decision_status import stage
         from tests.project_memory.test_s4_ready import _release, _save
 
@@ -261,7 +263,7 @@ def test_postgres_replays_only_the_planned_timeline_destinations(
         _release(add_store, "previous")
     plan = _restart_after_publications(add_store, project_db, hub)["topic_plan"]
     assert calls.count("episode.assign") == 1 and calls.count("episode.metadata") == (
-        6 if invalid else 4
+        6 if queued == "summary_outage" else 5 if queued == "invalid_summary" else 4
     )
     status = acceptance.status("t1", "member")
     assert status["status"] == "completed"
