@@ -261,15 +261,9 @@ WHERE j.episode_id = %s AND (%s::text IS NULL OR EXISTS (
     SELECT 1 FROM spaces s WHERE s.id = j.space_id AND s.project_id = %s))"""
 
 
-# Detached work is resumed from its durable plan. Exhausted singletons stay
-# available for operator flush, but cannot occupy a slot in another automatic batch.
+# Detached work is resumed from its durable plan. Planning errors remain eligible.
 _AUTO_FORMATION = """NOT (COALESCE(j.organize_result, '{}'::jsonb) ? 'formation_plan')
-    AND j.organize_result->'staged'->>'status' IS DISTINCT FROM 'moved'
-    AND COALESCE((j.organize_result->'formation_planning'->>'failures')::int, 0)
-        + CASE WHEN j.organize_result->'formation_planning'->>'token' IS NOT NULL
-               AND (j.organize_result->'formation_planning'->>'until')::float8
-                   <= extract(epoch FROM statement_timestamp())
-               THEN 1 ELSE 0 END < 3"""
+    AND j.organize_result->'staged'->>'status' IS DISTINCT FROM 'moved'"""
 
 
 def read_space(lock: bool) -> str:
@@ -334,16 +328,18 @@ WHERE j.space_id = %s AND {staged_jobs("j")}
 """
 READ_STAGED = _STAGED_ROWS + "ORDER BY e.last_chat_time DESC, e.id LIMIT %s"
 
-# Interleave first attempts and retries, borrowing unused slots from either queue.
-# A flush is not an attempt and must not reset the wait of an older retry.
+# Normally interleave first attempts and retries. While a failed batch is
+# queued, use FIFO so it goes behind every waiting row but ahead of later arrivals.
 _RETRY = "COALESCE((j.organize_result->'staged'->>'attempts')::int, 0) > 0"
+_QUEUED_AT = """COALESCE((j.organize_result->'staged'->>'last_attempt_at')::timestamptz,
+                         (j.organize_result->'staged'->>'at')::timestamptz, j.accept_time)"""
 READ_FORMATION_BATCH = (
     _STAGED_ROWS
     + f"""
 AND {_AUTO_FORMATION}
-ORDER BY row_number() OVER (PARTITION BY {_RETRY}
-    ORDER BY COALESCE((j.organize_result->'staged'->>'last_attempt_at')::timestamptz,
-                      (j.organize_result->'staged'->>'at')::timestamptz, j.accept_time), e.id),
+ORDER BY CASE WHEN bool_or(j.organize_result->'staged'->>'deferred' = 'true') OVER ()
+              THEN {_QUEUED_AT} END,
+    row_number() OVER (PARTITION BY {_RETRY} ORDER BY {_QUEUED_AT}, e.id),
     ({_RETRY}) LIMIT %s"""
 )
 

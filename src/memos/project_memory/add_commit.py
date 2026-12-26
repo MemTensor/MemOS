@@ -825,6 +825,8 @@ def _write_staged_updates(
             "attempts": update["attempts"],
             "moved_to": target,
         }
+        if update.get("deferred"):
+            staged["deferred"] = True
         # Detached plans and their retry budget live on just one batch member.
         # Let the others find it by primary key while their receipts are pending.
         attachment = changes.get("attachment")

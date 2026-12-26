@@ -67,6 +67,7 @@ if TYPE_CHECKING:
     from .judge import ModelHub
 
 logger = get_logger(__name__)
+_PLANNING_RETRIES = 3
 
 
 def _formation_result(results: list[dict], *, isolated: bool = False) -> dict[str, Any]:
@@ -345,8 +346,8 @@ class EpisodeAddRuntime:
         """Resume pending work or organize staged Episodes. A flush covers all ready batches.
 
         A nonblocking session lock covers recovery and every page while Episode commits keep going;
-        the commit locks the Space row and rechecks every version it relies on. A forced run
-        (flush) ignores back-off and the interval, and does not age staged Episodes.
+        the commit rechecks the staged rows and lease. A forced run ignores back-off and
+        the interval. Only an exhausted batch consumes an attempt during a flush.
         """
         outcome: dict[str, Any] = {"space_id": space_id, "ran": False}
         if not force and self._backing_off(space_id):
@@ -420,51 +421,23 @@ class EpisodeAddRuntime:
         for start in range(0, len(ids), FORMATION_BATCH_SIZE):
             page = ids[start : start + FORMATION_BATCH_SIZE]
             staged = self.store.read_staged(space_id, limit=len(page), episode_ids=page)
-            # A manual retry is allowed, but never mix an exhausted input
-            # back into an otherwise healthy page.
-            held = [
-                ep
-                for ep in staged
-                if ep["organize_result"].get("formation_planning", {}).get("failures", 0) >= 3
-            ]
-            if ready := [ep for ep in staged if ep not in held]:
-                yield ready
-            for ep in held:
-                yield [ep]
+            if staged:
+                yield staged
 
-    def _form_batch(
-        self, space: dict, staged: list[dict], *, force: bool, isolated: bool = False
-    ) -> dict[str, Any]:
+    def _form_batch(self, space: dict, staged: list[dict], *, force: bool) -> dict[str, Any]:
         space_id = space["id"]
         outcome = {"space_id": space_id, "ran": False}
         now = self.now()
-        if (
-            not force
-            and not isolated
-            and not formation_due(
-                space,
-                staged,
-                now,
-                recent_episodes=self.store.recent_episode_count(space_id, now),
-                formation_count=self.settings.formation_count,
-                formation_interval=self.settings.formation_interval,
-            )
+        if not force and not formation_due(
+            space,
+            staged,
+            now,
+            recent_episodes=self.store.recent_episode_count(space_id, now),
+            formation_count=self.settings.formation_count,
+            formation_interval=self.settings.formation_interval,
         ):
             return {**outcome, "reason": "NOT_DUE"}
-        intake = FormationPlanning(self.store, space_id, staged)
-        if reason := intake.claim(force, prior=2 if isolated else 0):
-            return {**outcome, "reason": reason}
-        if intake.failures >= 2 and len(staged) > 1:
-            intake.finish(True)
-            results = []
-            for episode in staged:
-                result = self._form_batch(space, [episode], force=force, isolated=True)
-                results.append(result)
-                if not result["ran"] and not result.get("exhausted"):
-                    break
-            return _formation_result(results, isolated=True)
 
-        @model_log_context(episode_id=intake.owner, attempt=str(intake.failures))
         def prepare():
             candidates, titles = self.store.read_candidate_snapshot(
                 staged, recall_formation_candidates
@@ -479,39 +452,47 @@ class EpisodeAddRuntime:
                 count_attempt=not force,
             )
 
-        success = busy = False
-        try:
-            plan = guarded(prepare, lambda: None, 120)
-            if plan["formation"] is None:
-                raise ModelError("Formation unavailable")
-            if not plan["assignments"]:
-                # This batch has no detached owner. Hold the planning lease
-                # until the unassigned staging updates are committed.
-                result = self._complete_formation(plan, force=force, planning=intake)
-                success = result["ran"]
-                busy = result.get("reason") == "POOL_BUSY"
-                return result
-            plan = intake.attach(plan)
-            success = True
-        except DraftWitnessError:
-            # A missing source belongs to this input. Do not interrupt the
-            # remaining isolated attempts or the next page at the retry limit.
-            if intake.failures < 2:
-                raise
-            return {**outcome, "reason": "FORMATION_REJECTED", "exhausted": True}
-        except Exception as exc:
-            if is_pool_busy(exc):
-                busy = True
-                return {**outcome, "reason": "POOL_BUSY", "exhausted": False}
-            if not isinstance(exc, ModelError | TimeoutError):
-                raise
-            exhausted = intake.failures + 1 >= 3
-            if not exhausted:
-                self._back_off(space_id)
-            logger.warning("Formation planning failed attempt=%d", intake.failures + 1)
-            return {**outcome, "reason": "FORMATION_MODEL_UNAVAILABLE", "exhausted": exhausted}
-        finally:
-            intake.finish(success, pool_busy=busy)
+        # Retry the same page under the Space lock. Each call gets a fresh
+        # deadline and lease. Only the final outcome touches the staged queue.
+        for attempt in range(_PLANNING_RETRIES + 1):
+            intake = FormationPlanning(self.store, space_id, staged)
+            if reason := intake.claim():
+                return {**outcome, "reason": reason}
+            success = busy = False
+            try:
+                if intake.failures > _PLANNING_RETRIES:
+                    raise ModelError("Formation planning budget exhausted")
+                with model_log_context(episode_id=intake.owner, attempt=str(intake.failures)):
+                    plan = guarded(prepare, lambda: None, 120)
+                if plan["formation"] is None:
+                    raise ModelError("Formation unavailable")
+                if not plan["assignments"]:
+                    result = self._complete_formation(plan, force=force, planning=intake)
+                    success = result["ran"]
+                    busy = result.get("reason") == "POOL_BUSY"
+                    return result
+                plan = intake.attach(plan)
+                success = True
+                break
+            except Exception as exc:
+                if is_pool_busy(exc):
+                    busy = True
+                    return {**outcome, "reason": "POOL_BUSY", "exhausted": False}
+                if isinstance(exc, DraftWitnessError):
+                    reason = "FORMATION_REJECTED"
+                elif isinstance(exc, ModelError | TimeoutError):
+                    reason = "FORMATION_MODEL_UNAVAILABLE"
+                else:
+                    raise
+                logger.warning(
+                    "Formation planning failed attempt=%d reason=%s", attempt + 1, reason
+                )
+                if max(attempt, intake.failures) >= _PLANNING_RETRIES:
+                    intake.defer(staged, reason)
+                    success = True
+                    return {**outcome, "reason": reason, "deferred": True}
+            finally:
+                intake.finish(success, pool_busy=busy)
         return self._complete_formation(plan, force=force)
 
     def _prepare_formation(self, plan: dict) -> dict:
