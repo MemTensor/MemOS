@@ -118,7 +118,7 @@ def test_quiet_formation_attachment_survives_worker_loss(store):
     # The Episode keeps its Drafts, and stays in the staged list, until the Formation's own
     # S4 writes its entries and its receipt.
     assert [row["id"] for row in store.read_staged("space")] == ["staged"]
-    assert store.read_space("space")["formation_version"] == 1
+    assert store.read_space("space")["formation_version"] == 0
     assert store.load_episode("staged")["topic_ids"] == [
         attached["attachment"]["created_topic_ids"][0]
     ]

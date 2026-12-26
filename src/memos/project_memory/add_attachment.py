@@ -27,6 +27,7 @@ from .add_layout import current_schema, load_space_topics, mark_topics, topic_cr
 from .add_merge import StaleSnapshot
 from .add_store import PostgresAddStore, json_value, load_episode, read_space
 from .config import enabled_entry_types, experience_topic_mode
+from .entry_checkpoint import digest
 from .entry_recall import recall_entries
 from .entry_routing import entry_candidates, routed_assignments
 from .experience_scope import retry_candidates
@@ -368,19 +369,12 @@ def attach_plan(cur: Any, plan: dict, *, carrier_id: str | None = None) -> dict:
             return existing
         key = f"episode:{owner}"
     else:
-        key = f"formation:{space}:{formation['version']}"
+        # Identify the exact staged work for idempotent retries. Each row includes
+        # its expected timestamp, so a later attempt has a distinct receipt.
+        key = f"formation:{space}:{digest(plan['staged_updates'])}"
         existing = current["organize_result"].get("formation_plan")
         if existing and existing["attachment"]["key"] == key:
             return existing
-    if formation and scope["formation_version"] != formation["version"]:
-        raise StaleSnapshot("Default Topic Formation changed before assignment")
-    snapshot = out.get("snapshot") or {}
-    if (
-        snapshot.get("formation_version") is not None
-        and scope["formation_version"] != snapshot["formation_version"]
-    ):
-        # Formation moved the Space on while S3 read and classified the Episode.
-        raise StaleSnapshot("A Formation changed after this plan read the Space")
     # Sample after acquiring the Space gate. The locking SELECT may have
     # evaluated its timestamp before it started waiting for a competing S3.
     cur.execute(sql.CURRENT_TIME)

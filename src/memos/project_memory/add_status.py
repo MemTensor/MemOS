@@ -89,10 +89,7 @@ def task_result(cursor: Any, jobs: list[AddJob]) -> tuple[str, list[str], dict |
             pending[job.space_id][job.episode_id] = data
         elif staged.get("status") == "active" and job.drafts:
             planning = data.get("formation_planning") or {}
-            if planning.get("failures", 0) >= 3:
-                states.add("failed")
-                error = error or {"reason": planning.get("reason") or "FORMATION_FAILED"}
-            elif planning or staged.get("awaiting_formation"):
+            if planning or staged.get("deferred") or staged.get("awaiting_formation"):
                 states.add("running")
 
     for space, members in pending.items():

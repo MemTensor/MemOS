@@ -219,7 +219,7 @@ def test_formation_checks_evidence_and_transfers_prior_episodes():
     assert assignment["topic"]["version"] is None
     by_id = {update["episode_id"]: update for update in plan["staged_updates"]}
     assert by_id["old"]["status"] == "moved"
-    assert plan["formation"] == {"version": 4, "consumed": 3}
+    assert plan["formation"] == {"consumed": 3}
 
 
 def test_formation_clusters_every_staged_episode_with_its_own_candidates():
@@ -246,7 +246,7 @@ def test_formation_clusters_every_staged_episode_with_its_own_candidates():
         *[f"old-{i}" for i in range(10)],
         "no-match",
     ]
-    assert plan["formation"]["version"] == 2 and plan["formation"]["consumed"] == 11
+    assert plan["formation"]["consumed"] == 11
     by_id = {row["episode_id"]: row for row in plan["staged_updates"]}
     assert by_id["old-0"]["status"] == "long_unassigned"
     assert by_id["old-1"]["status"] == "archived"
@@ -504,8 +504,8 @@ def test_formation_prompt_separates_deliverables_in_one_module():
     "version,recent,expected",
     [
         (0, 20, 1),
-        (1, 5, 3),
-        (2, 5, 4),
+        (1, 5, 5),
+        (2, 5, 5),
         (3, 5, 5),
         (20, 0, 3),
         (20, 1, 3),
@@ -581,7 +581,7 @@ def test_organize_staged_forms_topics_without_a_carrier_episode():
     assert {row["id"] for row in assignment["episodes"]} == {"first", "second"}
     updates = {u["episode_id"]: (u["status"], u["attempts"]) for u in plan["staged_updates"]}
     assert updates == {"first": ("moved", 2), "second": ("moved", 1), "lone": ("active", 1)}
-    assert plan["formation"]["version"] == 3 and plan["formation"]["consumed"] == 3
+    assert plan["formation"]["consumed"] == 3
 
 
 def test_organize_staged_keeps_the_plan_when_formation_is_unavailable():

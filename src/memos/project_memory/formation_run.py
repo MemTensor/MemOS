@@ -249,38 +249,30 @@ class FormationRun:
 class FormationPlanning:
     """Coordinate the model call before a persisted assignment has an owner."""
 
-    def __init__(self, store: Any, space: str, staged: list[dict], version: int):
+    def __init__(self, store: Any, space: str, staged: list[dict]):
         from .entry_checkpoint import digest
 
         self.store = store
         self.space = space
-        self.version = version
         self.owner = staged[0]["id"]
-        self.key = digest([version, sorted(ep["id"] for ep in staged)])
+        self.key = digest(sorted(ep["id"] for ep in staged))
         self.token = str(uuid4())
 
-    def claim(self, force: bool, *, prior: int = 0) -> str | None:
+    def claim(self) -> str | None:
         with self.store.transaction() as cur:
             scope = read_space(cur, self.space, lock=True)
             row = load_episode(cur, self.owner, lock=True)
-            if (
-                not scope
-                or not row
-                or scope["formation_version"] != self.version
-                or row["outcome"] != "staged"
-            ):
+            if not scope or not row or row["outcome"] != "staged":
                 return "FORMATION_CONFLICT"
             progress = row["organize_result"].get("formation_planning") or {}
             now = scope["commit_clock"].timestamp()
             if progress.get("token") and progress["until"] > now:
                 return "FORMATION_RUNNING"
-            # A changed batch must not reset this owner's exhausted budget.
-            self.failures = progress.get("failures", 0) + int(bool(progress.get("token")))
-            self.failures = max(prior, self.failures)
-            if self.failures >= 3:
-                if not force:
-                    return "FORMATION_MODEL_UNAVAILABLE"
-                self.failures = 2
+            # Count abandoned calls only for this exact batch. Old singletons
+            # and a new selection must not share their retry budget.
+            self.failures = 0
+            if progress.get("key") == self.key:
+                self.failures = progress.get("failures", 0) + int(bool(progress.get("token")))
             cur.execute(
                 sql.MERGE_ORGANIZE_RESULT,
                 (
@@ -311,6 +303,37 @@ class FormationPlanning:
             if not cur.fetchone():
                 raise StaleSnapshot("Formation planning lost ownership")
             return attach_plan(cur, plan)
+
+    def defer(self, staged: list[dict], reason: str) -> None:
+        """Rotate the entire batch once, preserving the drafts even after repeated outages."""
+        from .add_commit import _advance_formation, _fence, _staged_episodes, _write_staged_updates
+        from .add_merge import StaleSnapshot
+
+        changes = {
+            "space_id": self.space,
+            "staged_updates": [
+                {
+                    "episode_id": ep["id"],
+                    "expected_updated_at": ep["updated_at"],
+                    "status": "active",
+                    "attempts": ep["staged_attempts"] + 1,
+                    "reason": reason,
+                    "deferred": True,
+                }
+                for ep in staged
+            ],
+        }
+        with self.store.transaction() as cur:
+            scope = lock_space(cur, self.space, self.owner, "formation_defer")
+            scoped = _staged_episodes(cur, changes)
+            cur.execute(sql.PLANNING_HELD, (self.owner, self.space, self.token))
+            if not scope or not cur.fetchone():
+                raise StaleSnapshot("Formation planning lost ownership")
+            for row in scoped.values():
+                _fence(scope, row["accept_time"])
+            now = scope["commit_clock"]
+            _write_staged_updates(cur, changes, scoped, {}, now)
+            _advance_formation(cur, self.space, now)
 
     def finish(self, success: bool, *, pool_busy: bool = False) -> None:
         state = (

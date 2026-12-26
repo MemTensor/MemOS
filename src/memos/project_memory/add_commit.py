@@ -827,6 +827,8 @@ def _write_staged_updates(
             "attempts": update["attempts"],
             "moved_to": target,
         }
+        if update.get("deferred"):
+            staged["deferred"] = True
         # Detached plans and their retry budget live on just one batch member.
         # Let the others find it by primary key while their receipts are pending.
         attachment = changes.get("attachment")
@@ -941,7 +943,7 @@ def _receipt_moved(
 
 
 def _advance_formation(cursor: Any, space: str, now: Any) -> None:
-    """Advance the Formation version and the interval clock for this Space."""
+    """Record the last Formation time for this Space."""
     cursor.execute(sql.ADVANCE_FORMATION, (now, space))
 
 
@@ -993,9 +995,6 @@ def commit_changeset(cursor: Any, episode_id: str, changeset: dict, *, key: str)
     _fence(scope, current["accept_time"])
     formation = changeset["formation"]
     attached = bool(changeset.get("attachment"))
-    if formation and not attached and scope["formation_version"] != formation["version"]:
-        raise StaleSnapshot("Default Topic Formation changed during preparation")
-
     if attached:
         scoped = _bound_episodes(cursor, changeset, current["topic_plan"])
         scoped.setdefault(current["id"], current)
@@ -1095,8 +1094,6 @@ def commit_formation(store: PostgresAddStore, changeset: dict) -> dict:
                     raise StaleSnapshot("Formation lost ownership")
             scoped = _bound_episodes(cursor, changeset, data.get("formation_plan"))
         else:
-            if scope["formation_version"] != formation["version"]:
-                raise StaleSnapshot("Default Topic Formation changed during preparation")
             scoped = _staged_episodes(cursor, changeset)
             if planning_owner := changeset.get("planning_owner"):
                 # Waiting for a staged row may have outlived the planning lease.
@@ -1109,11 +1106,14 @@ def commit_formation(store: PostgresAddStore, changeset: dict) -> dict:
         for row in scoped.values():
             _fence(scope, row["accept_time"])
             _assert_witnesses(cursor, row)
-        key = f"formation:{space}:{formation['version']}"
         ids, created, failures = {}, [], []
         if changeset["topics"]:
             accepted = min((row["accept_time"] for row in scoped.values()), key=time_key)
-            ids, created, failures = _write_topics(cursor, changeset, scoped, accepted, key)
+            if not attachment:
+                raise EpisodeFenceError("Formation must attach its Topics before publication")
+            ids, created, failures = _write_topics(
+                cursor, changeset, scoped, accepted, attachment["key"]
+            )
         if attachment:
             # Record only the affected member. A sibling can have its own
             # successful Topic even while this batch still has pending writes.
@@ -1166,7 +1166,6 @@ def commit_formation(store: PostgresAddStore, changeset: dict) -> dict:
             _write_staged_updates(cursor, changeset, scoped, ids, now)
             _advance_formation(cursor, space, now)
         result = {
-            "formation_version": formation["version"] + 1,
             "topic_ids": sorted(set(ids.values())),
             "created_topic_ids": sorted(created),
             "moved": {
