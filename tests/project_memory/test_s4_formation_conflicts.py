@@ -5,6 +5,7 @@ from unittest.mock import Mock
 import pytest
 
 from memos.project_dbs import sql
+from memos.project_dbs.postgres_writer import stable_entry_id
 from memos.project_memory import add_runtime
 from memos.project_memory.add_store import json_value
 from memos.project_memory.formation_run import FormationRun
@@ -253,7 +254,7 @@ def test_formation_snapshot_rollbacks_have_a_separate_budget(store, pending, mon
         assert state["snapshot_attempts"] == n + 1
 
 
-def test_invalid_decision_marks_only_its_formation_member(store, pending):
+def test_formation_keeps_unpublished_draft_on_invalid_decision_plan(store, pending):
     runtime, plan = pending
     owner = plan["attachment"]["owner"]
     members = {ep["id"]: ep for a in plan["assignments"] for ep in a["episodes"]}
@@ -262,6 +263,11 @@ def test_invalid_decision_marks_only_its_formation_member(store, pending):
     draft = members[other]["drafts"][0]
     draft.update(draft_id="unpublished", committed=False)
     with store.transaction() as cur:
+        # A real staged draft must also be present in the durable Episode.
+        cur.execute(
+            "UPDATE add_jobs SET drafts=jsonb_set(drafts,'{0,draft_id}',to_jsonb('unpublished'::text)) WHERE episode_id=%s",
+            (other,),
+        )
         cur.execute(sql.MERGE_ORGANIZE_RESULT, (json_value({"formation_plan": plan}), owner))
     original = runtime.context.hub.write.side_effect
 
@@ -278,7 +284,11 @@ def test_invalid_decision_marks_only_its_formation_member(store, pending):
         ep = store.load_episode(eid)
         assert ep["topic_ids"] == result["topic_ids"]
         assert not ep["organize_result"].get("formation_error")
-        assert ep["result"].get("failed_decisions", {}) == (
-            {} if eid == owner else {"unpublished": "DECISION_VALIDATION_FAILED"}
+        assert not ep["result"].get("failed_decisions")
+        assert "DECISION_VALIDATION_FAILED" not in ep["result"]["warnings"]
+    with store.transaction(readonly=True) as cur:
+        cur.execute(
+            "SELECT count(*) AS n FROM project_entries WHERE entry_type='decision' AND id=%s",
+            (stable_entry_id("decision", f"status:test:{other}:unpublished"),),
         )
-        assert ("DECISION_VALIDATION_FAILED" in ep["result"]["warnings"]) == (eid == other)
+        assert cur.fetchone()["n"] == 1

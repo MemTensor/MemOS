@@ -224,7 +224,7 @@ def test_reject_on_attached_topic_preserves_active_decision(add_store, project_d
 
 
 @pytest.mark.parametrize("attached", [False, True])
-def test_exhausted_decision_is_flagged_separately_from_questions(
+def test_exhausted_decision_is_persisted_separately_from_questions(
     add_store, project_db, space, attached, caplog, monkeypatch
 ):
     from memos.project_memory import add_merge
@@ -275,9 +275,14 @@ def test_exhausted_decision_is_flagged_separately_from_questions(
     assert episode["stage"] == 5 and not episode.get("error")
     assert [c.args[0] for c in hub.write.call_args_list].count("dec.status") == 2
     assert len(receipt["rejected_decisions"]) == 2
-    assert list(receipt["failed_decisions"].values()) == ["DECISION_VALIDATION_FAILED"]
-    assert not receipt["failed_decisions"].keys() & receipt["rejected_decisions"].keys()
-    assert "DECISION_VALIDATION_FAILED" in receipt["warnings"]
+    assert not receipt.get("failed_decisions")
+    assert "DECISION_VALIDATION_FAILED" not in receipt["warnings"]
+    with add_store.transaction(readonly=True) as cur:
+        cur.execute(
+            "SELECT count(*) AS n FROM project_entries WHERE entry_type='decision' AND content=%s",
+            (RULE,),
+        )
+        assert cur.fetchone()["n"] == 1
     assert "DECISION_VALIDATION_FAILED" in caplog.text
     assert not receipt.get("entries_failed")
     if attached:
@@ -287,5 +292,5 @@ def test_exhausted_decision_is_flagged_separately_from_questions(
         assert [e["content"] for e in topic["timeline"]] == [PROGRESS]
         assert len(topic["experiences"]) == 1
     else:
-        assert episode["outcome"] == "skipped" and not episode["drafts"]
-        assert add_store.staged_count(space) == 0
+        assert episode["outcome"] == "staged" and episode["drafts"]
+        assert add_store.staged_count(space) == 1

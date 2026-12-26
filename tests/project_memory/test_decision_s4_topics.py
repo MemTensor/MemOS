@@ -86,7 +86,7 @@ def test_rejects_topic_outside_candidate_scope(setup):
     hub.write.return_value = {"actions": [retirement, decision], "partial_replacements": []}
     changes = prepare_merge(hub, plan, store=store)
     assert hub.write.call_count == 2
-    assert changes["draft_entries"]["new"]["entries"] == []
+    assert changes["draft_entries"]["new"]["entries"]
     db.commit(store, changes)
     with store.transaction() as cur:
         cur.execute("SELECT status,topic_ids FROM project_entries WHERE id=%s", (seed,))

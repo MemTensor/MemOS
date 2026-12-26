@@ -91,7 +91,7 @@ def test_two_spaces_isolate_bad_actions_and_recover_from_outages(
                 assert "event=s4_service_retry" in caplog.text
         assert "previous_actions" not in calls[0]
         (topic,) = store.read_topics(space)
-        expected = reports[:1] if space == "test" and not outages else reports[:2]
+        expected = reports[:2]
         assert sorted(d["content"] for d in topic["decisions"]) == sorted(expected)
         with store.transaction(readonly=True) as cur:
             cur.execute(

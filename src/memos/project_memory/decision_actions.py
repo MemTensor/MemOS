@@ -18,7 +18,7 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 
-def normalize_writes(result: dict, pending: set) -> dict:
+def normalize_writes(result: dict, pending: set, inputs: dict) -> dict:
     """A missing type never silently authorizes insertion or unconditional replacement."""
     if not isinstance(result, dict) or not isinstance(result.get("actions"), list):
         return result
@@ -43,15 +43,66 @@ def normalize_writes(result: dict, pending: set) -> dict:
             if action.get("action") in ("active", "archived"):
                 action["write_type"] = "modify"
         actions.append(action)
+    # A direct overwrite needs only its predecessor. Resolve "latest" inside
+    # this draft's eligible set, never by the global order of the Space.
+    for row in list(actions):
+        if (
+            not isinstance(row, dict)
+            or row.get("write_type") != "overwrite"
+            or row.get("action") not in (None, "active")
+        ):
+            continue
+        key = row.get("id")
+        if not isinstance(key, str) or key not in pending:
+            continue
+        parent = row.get("target_id")
+        if parent == "latest":
+            roots = inputs.get("history_candidates", {}).get(key)
+            if roots is None:
+                roots = (
+                    [m["id"] for m in inputs.get("history_matches", {}).get(key, [])]
+                    if "history_matches" in inputs
+                    else [
+                        item["id"]
+                        for item in inputs["existing_decisions"]
+                        if item.get("status") == 0
+                    ]
+                )
+            if len(roots) != 1:
+                continue
+            parent = roots[0]
+            row["target_mode"] = "latest"
+        if isinstance(parent, str) and parent != key and parent not in pending:
+            edges = [
+                a
+                for a in actions
+                if isinstance(a, dict)
+                and a.get("action") == "archived"
+                and a.get("target_id") == key
+            ]
+            if edges and [a.get("id") for a in edges] != [parent]:
+                continue
+            if not edges:
+                actions.append(
+                    {
+                        "id": parent,
+                        "action": "archived",
+                        "target_id": key,
+                        "reason": "Replaced by a new decision.",
+                    }
+                )
+            row.update(action="active", target_id=None)
+            plan.setdefault("partial_replacements", [])
+        row.setdefault("reason", "Replaced the previous decision.")
     plan["actions"] = actions
     return plan
 
 
 def discard(key: str, *, join: bool = False, code: str = "DECISION_VALIDATION_FAILED") -> dict:
-    """An invalid operation is terminal for this draft, independent of semantic rejection."""
+    """Reject only the invalid action. The planner can still insert the draft."""
     kind = "join" if join else "write"
     logger.warning(
-        "s4_invalid_action entry_type=decision id=%s action=%s reason=%s dropped=true",
+        "s4_invalid_action entry_type=decision id=%s action=%s reason=%s invalid_operation=true",
         key,
         kind,
         code,
@@ -105,11 +156,6 @@ def independent_actions(
     return accepted, retained
 
 
-def overwrite_conflicts(action: dict) -> list[str]:
-    """Fields that would change the incoming text or import earlier terms."""
-    return sorted(action.keys() & {"scope_from", "scope_quote", "updated_content", "inherit_from"})
-
-
 def rewrite_targets(plan: dict, remaining: set[str], known: dict) -> dict[str, str]:
     """Bind a correction to an unambiguous existing predecessor of a failed edit."""
     actions = plan.get("actions") if isinstance(plan, dict) else None
@@ -132,10 +178,6 @@ def rewrite_targets(plan: dict, remaining: set[str], known: dict) -> dict[str, s
         pinned = known[key].get("required_target")
         if pinned and pinned in known and pinned not in remaining:
             targets[key] = pinned
-            continue
-        # A field conflict can be repaired by simply removing the extra fields.
-        # Forcing a rewrite here would prevent a genuine standalone replacement.
-        if row.get("write_type") == "overwrite" and overwrite_conflicts(row):
             continue
         parents = [
             r["id"] for r in rows if r.get("action") == "archived" and r.get("target_id") == key
