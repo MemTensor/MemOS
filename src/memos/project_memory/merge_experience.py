@@ -727,7 +727,7 @@ def _prepare_experience(
         prior = rows.get(key, {})
         result = scratch.export(updated)
         result["topic_ids"] = list(prior.get("topic_ids", topic_ids))
-        for field in ("row_version", "split_from"):
+        for field in ("row_version", "split_from", "manual_content"):
             if field in prior:
                 result[field] = prior[field]
         cited = (

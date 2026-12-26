@@ -180,8 +180,10 @@ def merge_anchors(
     return list(merged.values())
 
 
-def experience_content(card: ExperienceCard) -> str:
+def experience_content(card: ExperienceCard, *, manual_content: str | None = None) -> str:
     """Text for both search_tsv and the entry embedding. Keep evidence quotes out."""
+    if isinstance(manual_content, str) and manual_content.strip():
+        return manual_content
     parts = (card.summary(), card.apply_conditions, card.failed_attempt, card.why, *card.anchors)
     text = "\n".join(value.strip() for value in parts if value and value.strip())
     return cut_at_sentence(text, LIMITS.experience)[0]
@@ -205,14 +207,20 @@ def _overwritable(entry: AnyEntry) -> list[int]:
     return [int(EntryStatus.ACTIVE)]
 
 
+def entry_content(entry: AnyEntry) -> str:
+    """Use the same indexed text for storage, vector reuse and projection keys."""
+    if entry.entry_type == "experience":
+        return experience_content(
+            entry.extra.card, manual_content=getattr(entry.extra, "manual_content", None)
+        )
+    return entry.content
+
+
 def _entry_values(entry: AnyEntry) -> tuple:
     """(entry_type, content, chat_time, user_ids, extra, embedding) of an ACTIVE row."""
-    content = entry.content
-    if entry.entry_type == "experience":
-        content = experience_content(entry.extra.card)
     return (
         entry.entry_type,
-        content,
+        entry_content(entry),
         entry.chat_time,
         list(entry.user_ids),
         json.dumps(entry.extra.model_dump(mode="json")),

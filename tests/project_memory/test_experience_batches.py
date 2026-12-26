@@ -223,6 +223,15 @@ def test_duplicate_confirmation_is_applied_once():
     assert len(result["topics"][0]["topic"]["experiences"][0]["sources"]) == 1
 
 
+def test_confirmation_keeps_manual_experience_text():
+    plan = plan_with("X")
+    for assignment in plan["assignments"]:
+        assignment["topic"]["experiences"][0]["manual_content"] = "Edited summary"
+    result = prepare_merge(Hub(lambda _: [action("X")]), plan)
+    saved = result["topics"][0]["topic"]["experiences"][0]
+    assert saved["sources"] and saved["manual_content"] == "Edited summary"
+
+
 def test_multiple_oppositions_keep_both_records_and_only_one_new_card():
     plan = plan_with("X", "Y")
     for assignment in plan["assignments"]:
