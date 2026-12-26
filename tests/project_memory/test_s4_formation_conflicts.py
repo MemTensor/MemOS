@@ -251,3 +251,34 @@ def test_formation_snapshot_rollbacks_have_a_separate_budget(store, pending, mon
         state = store.load_episode(owner)["organize_result"]["formation_run"]
         assert state["failures"] == (3 if last else 0)
         assert state["snapshot_attempts"] == n + 1
+
+
+def test_invalid_decision_marks_only_its_formation_member(store, pending):
+    runtime, plan = pending
+    owner = plan["attachment"]["owner"]
+    members = {ep["id"]: ep for a in plan["assignments"] for ep in a["episodes"]}
+    other = next(eid for eid in members if eid != owner)
+    # Simulate an older staged draft that has no corresponding stored Decision.
+    draft = members[other]["drafts"][0]
+    draft.update(draft_id="unpublished", committed=False)
+    with store.transaction() as cur:
+        cur.execute(sql.MERGE_ORGANIZE_RESULT, (json_value({"formation_plan": plan}), owner))
+    original = runtime.context.hub.write.side_effect
+
+    def invalid(scope, prompt, inputs):
+        if scope == "dec.status":
+            return {"actions": []}
+        return original(scope, prompt, inputs)
+
+    runtime.context.hub.write.side_effect = invalid
+    result = runtime._complete_formation(plan)
+    assert result["ran"] and result["topic_ids"]
+    assert not add_runtime.pending_formation_plans(store, "test")
+    for eid in members:
+        ep = store.load_episode(eid)
+        assert ep["topic_ids"] == result["topic_ids"]
+        assert not ep["organize_result"].get("formation_error")
+        assert ep["result"].get("failed_decisions", {}) == (
+            {} if eid == owner else {"unpublished": "DECISION_VALIDATION_FAILED"}
+        )
+        assert ("DECISION_VALIDATION_FAILED" in ep["result"]["warnings"]) == (eid == other)

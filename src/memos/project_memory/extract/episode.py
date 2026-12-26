@@ -1,10 +1,11 @@
-"""抽取的编排：Decision、Timeline 独立分窗，Experience 与摘要共用完整窗口。
+"""Coordinate extraction across windows and entry types.
 
-三类条目各有自己的提示词、输出字段与补写轮次（`_EXTRACTION_ATTEMPTS`）：某一类被退回时只重问这一类，
-另外两类已经通过的草稿不受影响。窗口的进度按「窗口 + 类型」记进 checkpoint，中断后不用重问。
+Decision and Timeline use independent windows. Experience shares full windows with
+the summary. Each extractor has its own prompt, output fields and retry budget.
+Checkpoint progress by window and type to avoid repeating successful calls.
 
-一个窗口的摘要与每一类并发发出，各自独立重试；只有跨窗口的 `carry` / `running_summary` 让窗口之间
-保持先后。某一路失败时，另外几路已完成的草稿先落 checkpoint，再抛给调度层重试。
+Run each window's calls concurrently. Only carry and running_summary require windows
+to run in order. Save successful drafts before handing failures back to the scheduler.
 """
 
 from __future__ import annotations
@@ -16,10 +17,12 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import TYPE_CHECKING, Any
 
 from memos.log import get_logger
-from memos.project_memory._experience_language import episode_language
+from memos.project_memory._experience_language import user_sample
+from memos.project_memory._input_language import INPUT_PATTERNS
 from memos.project_memory.add_evidence import (
     anchor_keys,
     collect_anchors,
+    message_witnesses,
     statement_key,
     timeline_order,
     unwitnessed_tokens,
@@ -178,7 +181,6 @@ def _kind(
     kind: str,
     model_inputs: dict[str, Any],
     verify: dict[str, Any],
-    experience_lang: str,
 ) -> tuple[list[dict], list[dict], int]:
     """One entry type of one window, retried on its own while everything was dropped."""
     spec = KINDS[kind]
@@ -187,11 +189,7 @@ def _kind(
         for row in [*model_inputs.get("prior", []), *model_inputs["episode"]]
         if row["role"] in _READING_ROLES
     }
-    prompt = (
-        experience.prompt(_LIMITS, experience_lang)
-        if kind == experience.KIND
-        else spec.prompt(_LIMITS)
-    )
+    prompt = spec.prompt(_LIMITS)
     if kind == timeline.KIND:
         languages = timeline_checks.language_samples(verify["messages"])
         samples = {
@@ -281,12 +279,9 @@ def _kind_task(
     kind: str,
     model_inputs: dict[str, Any],
     verify: dict[str, Any],
-    experience_lang: str,
 ) -> tuple[list[dict], list[dict], int]:
     """Read only member and Agent statements for Decision and Timeline."""
-    drafts, notes, dropped = _kind(
-        hub, kind, _for_kind(model_inputs, kind), verify, experience_lang
-    )
+    drafts, notes, dropped = _kind(hub, kind, _for_kind(model_inputs, kind), verify)
     return drafts, notes, dropped
 
 
@@ -366,10 +361,7 @@ def _validate_timelines(drafts: list[dict], notes: list[dict]) -> list[dict]:
     return kept
 
 
-_CONFIRMATION = re.compile(
-    r"(?:同意|收到|可以|确认|好[的]?|按这个[办做]?|就这样|yes|ok(?:ay)?|agreed|approved|go ahead)[!！。.?？\s]*",
-    re.I,
-)
+_CONFIRMATION = re.compile(INPUT_PATTERNS["confirmation"], re.I)
 
 
 def _has_extra_evidence(rows: list[dict], *, has_context: bool = False) -> bool:
@@ -459,7 +451,19 @@ def extract_episode(
         previous = {}
 
     prior = _input_rows(previous_messages, [])
-    experience_lang = episode_language(current) if experience.KIND in enabled else "en"
+    # S2 can run before its predecessor finishes. Prefer actual user words when available,
+    # then the persisted sample for a run of Episodes containing only Agent or tool turns.
+    sample = ""
+    member_samples = {}
+    if experience.KIND in enabled:
+        eligible = [
+            row
+            for row in previous_messages
+            if latest == float("-inf") or time_key(row.get("chat_time")) <= latest
+        ]
+        sample = user_sample(eligible)
+        if not sample and len(eligible) == len(previous_messages):
+            sample = (previous.get("user_language_sample") or "")[:120]
     windows = _windows(current, messages, input_budget)
     choices, aliases = (
         _anchor_choices(anchors) if enabled & {"decision", "experience"} else ([], {})
@@ -515,7 +519,7 @@ def extract_episode(
                 kinds,
                 LIMITS,
                 extraction_prompt(kinds),
-                experience_review.prompt(experience_lang) if experience.KIND in enabled else None,
+                (experience_review.prompt(), sample) if experience.KIND in enabled else None,
                 models,
                 [[row["id"] for row in window] for window in windows],
                 [
@@ -610,6 +614,13 @@ def extract_episode(
     workers = min(len(kinds) + 1, _MAX_WORKERS)
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="pm-extract") as pool:
         for index, window in enumerate(windows, start=1):
+            # Recompute even on checkpoint resume, before clipping, and never borrow from
+            # a later window when earlier work was requested in a different language.
+            if experience.KIND in enabled:
+                for row in window:
+                    if row["role"] in ("user", "member"):
+                        sample = user_sample([row]) or sample
+                        member_samples[row["id"]] = sample
             # An interrupted run resumes at the window after the last completed one; the window
             # it was in keeps the kinds and the summary it already finished.
             if index <= done:
@@ -684,7 +695,11 @@ def extract_episode(
                         window, originals, experience_extra_budget
                     )
                     experience_cuts.update(cuts)
-                    inputs = {**inputs, "episode": experience_window}
+                    inputs = {
+                        **inputs,
+                        "episode": experience_window,
+                        "user_language_sample": sample,
+                    }
                     evidence = {**evidence, "experience_window": experience_window}
                 futures[
                     pool.submit(
@@ -694,7 +709,6 @@ def extract_episode(
                         kind,
                         inputs,
                         evidence,
-                        experience_lang,
                     )
                 ] = key
             # An empty summary is valid until another task supplies drafts. Preserve
@@ -822,8 +836,16 @@ def extract_episode(
             _input_rows(messages, anchors, agent_notes),
             notes,
             input_budget,
-            experience_lang,
         )
+        # S4 sees drafts without the conversation. Only store an override when
+        # the source Turn used a different request from the Episode's last one.
+        witnesses = message_witnesses(messages)
+        for draft in distinct:
+            if draft["kind"] == experience.KIND:
+                member = witnesses[draft["source_refs"][0]["message_id"]]
+                request = member_samples.get(str(member["message_id"]), "")
+                if request != sample:
+                    draft["user_language_sample"] = request
     dropped += len(drafts) - len(distinct)
     drafts = distinct
     result.update(
@@ -837,6 +859,8 @@ def extract_episode(
         windows_done=len(windows),
         carry=carry,
     )
+    if experience.KIND in enabled:
+        result["user_language_sample"] = sample
     if drafts:
         result["extract_status"] = "drafted"
     return index_map.restore(result)

@@ -33,11 +33,11 @@ class ProjectMemoryService:
         space_name: str,
         instructions: str = "",
     ) -> Space:
-        """建空间，记在请求给的项目下；项目由网关鉴权后传入，建好之后不变。"""
+        """Create a Space permanently bound to the project authenticated by the gateway."""
         if not project_id or not project_id.strip():
-            raise ValueError("project_id 不能为空")
+            raise ValueError("project_id must not be empty")
         if not space_name or not space_name.strip():
-            raise ValueError("space_name 不能为空")
+            raise ValueError("space_name must not be empty")
         row = self.project_db.create_space(
             project_id.strip(), space_name.strip(), instructions or None
         )
@@ -57,7 +57,7 @@ class ProjectMemoryService:
         self.project_db.update_space(space_id, name, instructions)
 
     def delete_space(self, space_id: str) -> None:
-        self.project_db.delete_space(space_id)  # 不存在的 Space 什么也不做
+        self.project_db.delete_space(space_id)  # A missing Space is a no-op.
 
     @staticmethod
     def _space_of(row: SpaceRow) -> Space:
@@ -70,7 +70,7 @@ class ProjectMemoryService:
             update_time=row.update_time.isoformat(),
         )
 
-    # ═════════════════════════════════ 删除 ══════════════════════════════════
+    # ═════════════════════════════════ Deletion ══════════════════════════════════
 
     def delete(self, req: Any) -> dict[str, Any] | None:
         if not getattr(req, "space_id", None):
@@ -81,10 +81,10 @@ class ProjectMemoryService:
         try:
             self.project_db.clear_space(req.space_id)
         except SpaceNotFoundError as e:
-            raise LookupError("Space 不存在") from e
+            raise LookupError("Space not found") from e
         return None
 
-    # ═════════════════════════════════ 任务状态 ════════════════════════════════
+    # ═════════════════════════════════ Task status ════════════════════════════════
 
     def eval_task_status(self, task_id: str) -> EvalTaskStatus:
         """Read all stages in one snapshot without the Add receipt or usage calculations."""
@@ -130,20 +130,20 @@ class ProjectMemoryService:
         return {"task_id": task_id, "status": status, "memory_views": views}
 
 
-# ═════════════════════════════════ 参数整理 ══════════════════════════════════
+# ═════════════════════════════════ Parameter normalization ══════════════════════════════════
 
 
 def _space_missing(space_id: str) -> LookupError:
-    return LookupError(f"Space 不存在：{space_id}")
+    return LookupError(f"Space not found: {space_id}")
 
 
 def _space_name(space_name: str) -> str:
     if not space_name.strip():
-        raise ValueError("space_name 不能为空")
+        raise ValueError("space_name must not be empty")
     return space_name.strip()
 
 
-# ═════════════════════════════════ 任务状态读取 ══════════════════════════════
+# ═════════════════════════════════ Read task status ══════════════════════════════
 
 
 def _task_range(job: Any, task_id: str) -> list[int] | None:

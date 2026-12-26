@@ -18,18 +18,16 @@ from __future__ import annotations
 import random
 
 from datetime import timedelta
+from functools import partial
 from typing import Any
 
 from memos.log import get_logger
 from memos.project_dbs import sql
 from memos.project_dbs.exceptions import LeaseLostError
 from memos.project_dbs.item import AddJob, AddStage, JsonPart
-from memos.project_memory.add_attachment import refresh_topic_plan
 from memos.project_memory.add_commit import EpisodeFenceError, commit_changeset
 from memos.project_memory.add_extraction import jsonable
 from memos.project_memory.add_identity import MessageIndex
-from memos.project_memory.add_index import index_changeset
-from memos.project_memory.add_merge import attach_metadata, prepare_merge
 from memos.project_memory.add_store import json_value
 from memos.project_memory.config import s4_settings
 from memos.project_memory.entry_checkpoint import online
@@ -42,7 +40,6 @@ from memos.project_memory.entry_conflicts import (
 )
 from memos.project_memory.entry_hot import (
     acquire,
-    carry_deferred,
     counts,
     mute_deferred,
     queues,
@@ -152,12 +149,11 @@ class EntryStep(AddStep):
                 f["overwrite"] for f in data.get("entries_failed", []) if f.get("overwrite")
             ]
         with online(self.store, job, plan):
-            changeset = prepare_entries(self.ctx, plan, self._prepare, job=job, deferred=deferred)
+            changeset = prepare_entries(self.ctx, plan, job=job, deferred=deferred)
             if hot.get("keys"):
                 # advance_job consumes the lease before the unfiled commit. Its
                 # transaction still owns the Space gate, so carry the acquired roots.
                 changeset["held_entries"] = queues.held(job.space_id, job.lease_token)
-            carry_deferred(changeset, deferred)
             return AddResult(target=AddStage.DONE, data={"changeset": changeset})
 
     def _repair(
@@ -185,7 +181,9 @@ class EntryStep(AddStep):
                     if reason in SKIP_REPAIR or (skipped and draft_id in skipped):
                         repaired[draft_id] = draft
                         continue
-                    sample = episode.get("user_language_sample") or ""
+                    sample = (
+                        draft.get("user_language_sample", episode.get("user_language_sample")) or ""
+                    )
                     if draft.get("kind") == "timeline" and draft.get("source_refs"):
                         # An earlier Turn may have a different request from the last one.
                         if samples is None:
@@ -208,7 +206,7 @@ class EntryStep(AddStep):
         if not reasons or repaired.keys() != reasons.keys():
             return AddResult(
                 target=AddStage.DONE,
-                error=stage_error(job, "PREPARE_FAILED", "项目记忆整理失败"),
+                error=stage_error(job, "PREPARE_FAILED", "Project memory organization failed"),
                 data={
                     "failure_fields": {"failure_phase": "repair", "error_type": "MissingRetryDraft"}
                 },
@@ -264,22 +262,6 @@ class EntryStep(AddStep):
         set_organize_result(job, jsonable(data))
         return AddResult(target=target)
 
-    def _prepare(self, plan: dict) -> dict:
-        plan = refresh_topic_plan(self.store, plan, embedder=self.ctx.embedder)
-        if plan["assignments"]:
-            plan = attach_metadata(self.ctx.hub, plan)
-        changeset = index_changeset(
-            prepare_merge(self.ctx.hub, plan, store=self.store, embedder=self.ctx.embedder),
-            self.ctx.embedder,
-            self.ctx.dim,
-            model_id=self.ctx.embedding_model_id,
-            cache=self.ctx.projection_cache,
-        )
-        from memos.project_memory.entry_groups import refresh_candidates
-
-        refresh_candidates(self.store, changeset)
-        return changeset
-
     def write(self, cur: Any, tx: Any, job: AddJob, result: AddResult) -> None:
         if result.data.get("reattach"):
             # Only a fully detached carrier needs fresh assignment. Its S2 output survives.
@@ -290,7 +272,9 @@ class EntryStep(AddStep):
             cur, job.episode_id, result.data["changeset"], key=commit_key(job)
         )
         job.topic_ids = list(receipt["topic_ids"])
-        if receipt.get("outcome") == "skipped" and receipt.get("rejected_decisions"):
+        if receipt.get("outcome") == "skipped" and (
+            receipt.get("rejected_decisions") or receipt.get("failed_decisions")
+        ):
             # Mirror the discarded drafts in the queue's completion event.
             job.drafts = []
         data = organize_result(job)
@@ -310,6 +294,12 @@ class EntryStep(AddStep):
         pending = receipt.get("pending_overviews", [])
         if not failures and not pending:
             result.error = conflict_error(job, plan)
+            if (
+                receipt.get("outcome") == "staged"
+                and (changes.get("staging") or {}).get("cold_start") is True
+                and self.ctx.on_cold_staged is not None
+            ):
+                result.after_commit = partial(self.ctx.on_cold_staged, job.space_id)
             if data.get("entries_failed") is not None and not result.error:
                 cur.execute(sql.CLEAR_ENTRY_FAILURES, (job.episode_id,))
             return
@@ -330,7 +320,7 @@ class EntryStep(AddStep):
                 "failure_phase": "commit",
                 "error_type": "UnmappedEntry",
             }
-            result.error = stage_error(job, reason, "项目记忆整理失败")
+            result.error = stage_error(job, reason, "Project memory organization failed")
             return
         delay = None
         other = retry.get("other_attempts", {})
@@ -416,6 +406,7 @@ class EntryStep(AddStep):
                             (data.get("s4_hot") or {}).get(
                                 "until", self.ctx.clock().timestamp() + s4_settings().hot_seconds
                             ),
+                            previous=data.get("s4_hot"),
                         ),
                         "entries_failed": failures,
                         "s4_checkpoint": data.get("s4_checkpoint", {}),

@@ -17,6 +17,8 @@ import re
 
 from typing import Any
 
+from memos.project_memory._input_language import INPUT_TERMS
+
 from .tool_observations import operation_paths, operation_status, paired_results
 from .types import stable_uuid, time_key
 
@@ -225,7 +227,13 @@ def text_at(message: dict[str, Any], pointer: str) -> str | None:
     return field if isinstance(field, str) else None
 
 
-OMISSION = "…[省略]…"
+OMISSION = "…[omitted]…"
+# Previously checkpointed drafts can contain the original marker.
+_OMISSIONS = re.compile("|".join(map(re.escape, (OMISSION, INPUT_TERMS["omission"]))))
+
+
+def has_omission(quote: str) -> bool:
+    return _OMISSIONS.search(quote) is not None
 
 
 def omitted_spans(text: str, quote: str) -> list[tuple[int, int]]:
@@ -234,9 +242,10 @@ def omitted_spans(text: str, quote: str) -> list[tuple[int, int]]:
     Scan the two escaped literals separately to detect overlapping alternatives
     without backtracking over a long tool response. Only the marker spans a gap.
     """
-    if quote.count(OMISSION) != 1:
+    parts = _OMISSIONS.split(quote, maxsplit=2)
+    if len(parts) != 2:
         return []
-    left, right = (piece.strip() for piece in quote.split(OMISSION))
+    left, right = (piece.strip() for piece in parts)
     if not left or not right:
         return []
     prefix, suffix = re.compile(re.escape(left)), re.compile(re.escape(right))
@@ -316,7 +325,7 @@ def _cjk(char: str) -> bool:
 
 
 def _glued(left: str, right: str) -> bool:
-    """Two characters a space may sit between without changing the value: ``500 ms``, 中文."""
+    """Two characters a space may sit between without changing the value: ``500 ms`` or adjacent Chinese characters."""
     if left.isdigit() and right.isalpha():
         return True  # a number and its unit
     return _cjk(left) or _cjk(right)  # Chinese text spaces its terms freely
@@ -368,7 +377,7 @@ def resolve_quote(
     message: dict[str, Any], quote: Any, hint: Any | None = None, *, clipped: bool = False
 ) -> tuple[str, dict] | None:
     """The field a quote really lives in, with its ref, or None when no field contains it."""
-    if clipped and isinstance(quote, str) and OMISSION in quote:
+    if clipped and isinstance(quote, str) and has_omission(quote):
         pointer = hint or "/content"
         text = text_at(message, pointer)
         if text is None:

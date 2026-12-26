@@ -1,6 +1,6 @@
 """Data structures exchanged with the project memory storage layer.
 
-Follows the reviewed table spec (项目记忆算法部分表结构评审). JSONB objects are JsonPart (unknown
+Follows the reviewed table spec (Project Memory Storage Schema Review). JSONB objects are JsonPart (unknown
 keys kept as is); write and filter parameters are StrictModel (unknown keys rejected).
 """
 
@@ -42,7 +42,7 @@ class Space(BaseModel):  # one spaces row
     # Add-only columns, written by the Add pipeline
     resource_bindings: list[JsonPart] = Field(default_factory=list)  # registered repos, docs
     last_formation_time: datetime | None = None  # last Formation run
-    formation_version: int = 0  # Formation concurrency version, +1 per run
+    formation_version: int = 0  # Legacy field, advanced only when clearing a Space
 
 
 # ---------- entries: common ----------
@@ -416,8 +416,7 @@ class Message(BaseModel):  # one messages row: one fragment of one field of a me
     conversation_key: str  # the conversation id, or task:{task_id} without one
     message_id: str  # caller message id, generated on acceptance when missing; same on every row
     message_seq: int  # order of the message within the conversation, from 1, set on acceptance
-    turn_seq: int  # order of its turn within the conversation, from 1: every user message and
-    # the first message of every request opens one
+    turn_seq: int  # conversation-local, from 1. A user opens a Turn that may span Add tasks.
     chunk_seq: int = 0  # order of the row within the conversation, from 1; set on insert
     role: Literal["user", "assistant", "tool"]
     agent_id: str | None = None  # the request's info.related_id

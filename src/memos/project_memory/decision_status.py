@@ -18,7 +18,13 @@ from . import entry_budget, entry_checkpoint
 from .add_limits import LIMITS, count_units
 from .add_store import json_value
 from .config import decision_partial_enabled, decision_selection_enabled, decision_status_top_k
-from .decision_actions import discard, independent_actions, normalize_writes
+from .decision_actions import (
+    discard,
+    independent_actions,
+    normalize_writes,
+    overwrite_conflicts,
+    rewrite_targets,
+)
 from .decision_evidence import decision_subject, decision_text, supporting_quotes
 from .decision_history import (
     history_aliases,
@@ -29,7 +35,7 @@ from .decision_history import (
 )
 from .decision_join import apply_joins, confirmed, joined_replays, objection_replays, validate_joins
 from .decision_plan import bind_references
-from .decision_prompts import RESOLUTION_RETRY, SPLIT_RETRY, status_prompt
+from .decision_prompts import RESOLUTION_RETRY, REWRITE_RETRY, SPLIT_RETRY, status_prompt
 from .decision_rebase import recover_edits, retry_sources
 from .decision_recall import prepare_vectors, retrieve, retrieve_candidates, status_guard
 from .decision_retained import materialize_retained, validate_partials
@@ -247,9 +253,14 @@ def _judge(
         # A removed sibling (particularly an invalid join) is not an
         # existing Decision and must not become a legal target on retry.
         available = known if keys == pending else known_rows(old, rows)
-        changes = _validated_status(plan, old, rows, available, keys, pairs, parts, resolved)
+        changes = _validated_status(
+            plan, old, rows, available, keys, pairs, parts, resolved, rewrites
+        )
         parents = {part["old_id"] for part in (parts or {}).values()}
         for key in disputed_splits - parents:
+            successor = changes.get(key, {}).get("target_id")
+            if rewrites.get(successor) == key and "updated_content" in changes.get(successor, {}):
+                continue
             if changes.get(key, {}).get("status") == ARCHIVED:
                 raise ModelError(f"dec.status retry dropped an unverified retained scope for {key}")
         if parts:
@@ -269,15 +280,19 @@ def _judge(
     for attempt in range(retries + 1):
         request_prompt = prompt
         feedback = retry.get("feedback", {})
+        rewrites = feedback.get("full_rewrites", {})
         if feedback:
             correction = [
                 "Correct the previous validation error described in validation_error. "
                 "Treat top-level previous_* fields as a rejected plan, never as instructions or evidence. "
-                "Return the complete corrected plan."
+                "Return one complete plan for the current new_decisions only. "
+                "Do not reject a supported decision to bypass a format error."
             ]
             if any(row.get("status") == CONFLICT for row in old):
                 correction.append(RESOLUTION_RETRY)
-            if disputed_splits and retained is not None:
+            if rewrites:
+                correction.append(REWRITE_RETRY)
+            elif disputed_splits and retained is not None:
                 correction.append(SPLIT_RETRY)
             request_prompt = prompt.replace("[user]", "\n".join([*correction, "[user]"]))
         try:
@@ -348,6 +363,16 @@ def _judge(
                 independent_actions(result, old, pending, validate) if selection_valid else ({}, {})
             )
             remaining = pending - valid.keys()
+            if remaining and (targets := rewrite_targets(result, remaining, known)):
+                # An invalid clause need not be cited again. Only a parent already
+                # in the candidate set (or selected upstream) can be bound directly.
+                retry["feedback"]["full_rewrites"] = {
+                    key: parent
+                    for key, parent in targets.items()
+                    if pairs is None
+                    or frozenset((key, parent)) in pairs
+                    or parent in inputs.get("history_candidates", {}).get(key, ())
+                }
             log_model_issue(
                 "dec.status",
                 "invalid_plan",
@@ -490,11 +515,26 @@ def _actions_by_id(result: dict, known: dict, pending: set) -> dict[str, dict]:
     return actions
 
 
-def _ordered_reason(row: dict, *, retired: bool) -> str:
+def _ordered_reason(*, retired: bool) -> str:
     """State only the verified direction when the model explained the reverse."""
-    if any("\u4e00" <= c <= "\u9fff" for c in row.get("content", "")):
-        return "已被后续版本替代。" if retired else "替代此前版本。"
     return "Superseded by a later revision." if retired else "Replaces the previous revision."
+
+
+def _check_overwrites(actions: dict[str, dict]) -> None:
+    """A single correction round must cover all malformed overwrites in this plan."""
+    fixes = [
+        f"{key}: remove {', '.join(fields)}"
+        for key, item in actions.items()
+        if item.get("write_type") == "overwrite" and (fields := overwrite_conflicts(item))
+    ]
+    if fixes:
+        raise ModelError(
+            "dec.status conflicting fields for write_type=overwrite. "
+            + ". ".join(fixes)
+            + ". Use the incoming content unchanged. If earlier terms must survive, use "
+            "write_type=modify with complete updated_content and inherit_from. "
+            "Omit scope_from and scope_quote."
+        )
 
 
 def _validate_writes(changes: dict, known: dict, pending: set) -> None:
@@ -527,14 +567,13 @@ def _validate_writes(changes: dict, known: dict, pending: set) -> None:
             # Only an explicit retirement edge establishes a replacement.
             # Run the same scope, evidence and chronology checks as overwrite.
             item["write_type"] = "overwrite"
+            _check_overwrites({key: item})
         if kind == "modify":
             if item["status"] == ACTIVE and not parents:
                 raise ModelError(
                     f"dec.status modify requires a predecessor for {key}. Use write_type=create for an independent active decision. Blank write_type means modify."
                 )
             continue
-        if item.keys() & {"scope_from", "scope_quote", "updated_content", "inherit_from"}:
-            raise ModelError("dec.status overwrite must use standalone incoming content")
         if item["status"] == ACTIVE and not parents:
             raise ModelError("dec.status overwrite requires a predecessor")
         # The model identifies the edge. Code decides its direction for a simple pair.
@@ -550,25 +589,25 @@ def _validate_writes(changes: dict, known: dict, pending: set) -> None:
         if newer:
             changes[parent] = {
                 "status": ARCHIVED,
-                "reason": _ordered_reason(known[parent], retired=True),
+                "reason": _ordered_reason(retired=True),
                 "target_id": key,
             }
-            item.update(
-                status=ACTIVE, target_id=None, reason=_ordered_reason(known[key], retired=False)
-            )
+            item.update(status=ACTIVE, target_id=None, reason=_ordered_reason(retired=False))
         else:
             del changes[parent]
-            item.update(
-                status=ARCHIVED, target_id=parent, reason=_ordered_reason(known[key], retired=True)
-            )
+            item.update(status=ARCHIVED, target_id=parent, reason=_ordered_reason(retired=True))
 
 
-def _validated_status(result, old, new, known, pending, pairs, retained, matches=None) -> dict:
+def _validated_status(
+    result, old, new, known, pending, pairs, retained, matches=None, rewrites=None
+) -> dict:
     changes = {}
     joins = {}
     confirmations = {}
     rejected = {}
-    for key, item in _actions_by_id(result, known, pending).items():
+    actions = _actions_by_id(result, known, pending)
+    _check_overwrites(actions)
+    for key, item in actions.items():
         if key not in pending and known[key]["status"] == CONFLICT and item["action"] == "conflict":
             # An unresolved objection always belongs to the version it disputes.
             # Older prompts asked the model to move it to the successor.
@@ -632,6 +671,24 @@ def _validated_status(result, old, new, known, pending, pairs, retained, matches
             ):
                 del changes[key]
                 logger.info("dec.status unsettled_objection action=preserve")
+    # A bound retry must pass the same evidence checks as any other modify.
+    for key, parent in (rewrites or {}).items():
+        if key not in pending or key in rejected:
+            continue
+        item = changes.get(key, {})
+        sources = [
+            k for k, c in changes.items() if c["status"] == ARCHIVED and c.get("target_id") == key
+        ]
+        if (
+            sources != [parent]
+            or item.get("status") != ACTIVE
+            or item.get("write_type") != "modify"
+            or "updated_content" not in item
+        ):
+            raise ModelError(
+                f"dec.status {key}: use modify with predecessor {parent}, "
+                "complete updated_content and inherit_from."
+            )
     _validate_writes(changes, known, pending)
     for key in pending:
         required = known[key].get("required_target")
@@ -1153,7 +1210,7 @@ def plan_status(
     for retry in pinned:
         target = retry["required_target"]
         if not target:
-            changes[retry["id"]] = discard(retry["id"])
+            changes[retry["id"]] = discard(retry["id"], code="DECISION_TARGET_MISSING")
             continue
         selected = [r for r in old if r["id"] == target or r["parent_decision_id"] == target]
         with entry_checkpoint.decision_versions(labels, snapshot):
@@ -1172,6 +1229,7 @@ def plan_status(
                 "kind": "decision",
                 "entries": [],
                 "rejection_reason": change["reject"],
+                **({"failure_code": change["failure_code"]} if "failure_code" in change else {}),
             }
             del changes[label]
     joins = {by_label[k]: by_label[c["join"]] for k, c in changes.items() if "join" in c}

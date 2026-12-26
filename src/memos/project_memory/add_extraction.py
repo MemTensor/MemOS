@@ -1,11 +1,11 @@
-"""抽取的兼容入口：实现已拆到 `extract/` 包。
+"""Compatibility entry point for the extract package.
 
-摘要、decision、experience、timeline 各有自己的提示词文件，可以分别调优：
+Tune the summary and each entry type independently in the following modules.
 - `extract/summary.py`
 - `extract/decision.py`
 - `extract/experience.py`
 - `extract/timeline.py`
-共享的输入组装、窗口切分与核验在 `extract/common.py`，编排在 `extract/episode.py`。
+common.py handles input assembly, windowing and validation. episode.py orchestrates calls.
 """
 
 from .extract.common import (  # noqa: F401

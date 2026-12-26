@@ -128,6 +128,40 @@ def test_reviewed_out_experience_does_not_survive_the_s2_checkpoint(add_store, p
     assert note["reason"] == "experience_review_has_reuse_value"
 
 
+def test_language_sample_survives_queryless_episodes_without_requiring_drafts(
+    add_store, project_db, space
+):
+    hub = model_hub()
+    hub.write.return_value = {"episode_summary": "", "drafts": []}
+    acceptance = AddAcceptance(add_store, db=project_db)
+    query = "请检查导出。"
+    for i, (role, text) in enumerate(
+        [
+            ("user", query),
+            ("assistant", "Checking the export."),
+            ("assistant", "The export succeeded."),
+        ]
+    ):
+        acceptance.accept(
+            SimpleNamespace(
+                task_id=f"t{i}",
+                user_id="member",
+                space_ids=[space],
+                session_id="same-conversation",
+                messages=[{"role": role, "message_id": f"m{i}", "content": text}],
+            )
+        )
+        (episode_id,) = acceptance.close_open(space)
+        drain(project_db, _steps(project_db, add_store, hub))
+        assert add_store.load_episode(episode_id)["user_language_sample"] == query
+    calls = [
+        call.args[2]
+        for call in hub.write.call_args_list
+        if call.args[0] == "episode.extract.experience"
+    ]
+    assert [item["user_language_sample"] for item in calls] == [query] * 3
+
+
 def test_nothing_drafted_ends_skipped_with_stage_usage(add_store, project_db, space):
     from memos.llms.usage import CHAT, record_usage
 

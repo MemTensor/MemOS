@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 
+from memos.project_memory._input_language import INPUT_PATTERNS
 from memos.project_memory.add_evidence import message_witnesses
 
 
@@ -16,11 +17,7 @@ _CODE = re.compile(
     re.IGNORECASE,
 )
 _NON_PROSE = re.compile(r"```.*?(?:```|$)|~~~.*?(?:~~~|$)|`[^`]*`|https?://\S+", re.S)
-_REJECTED_PROPOSAL = re.compile(
-    r"^[^，,。.!！;；]*(?:(?:方案|提案|提议|建议)(?:已被|被|已)?(?:不予采纳|不采纳|不采用|否决|拒绝)"
-    r"|\b(?:proposal|suggestion) (?:was |is |has been )?(?:rejected|declined|not adopted))$",
-    re.I,
-)
+_REJECTED_PROPOSAL = re.compile(INPUT_PATTERNS["rejected_proposal"], re.I)
 
 
 def _artifact(text: str) -> bool:
@@ -59,14 +56,8 @@ def language_samples(messages: list[dict]) -> dict[str, str]:
 
 
 # A clipped quote can hide both the decision verb and the condition governing the action.
-_CONDITION = re.compile(
-    r"如果|假如|假设|一旦|若(?!干)|只要|除非|(?:失败|超时|异常|不通过|超限)(?:时|则|就)"
-    r"|连续\s*[一二三四五六七八九十两\d]+\s*次[^，,。！？；;\n]{0,12}失败(?=暂停|停止|中止|回滚|切换)"
-    r"|(?<![按照依])(?:决定|约定|规定)(?=[^，,。！？；;\s])|规则[：:]"
-    r"|\b(?:if|unless|whenever|in case of|decided|agreed)\b",
-    re.I,
-)
-_REPORTED = re.compile(r"已|了$|\b(?:was|were|has been|have been)\b", re.I)
+_CONDITION = re.compile(INPUT_PATTERNS["condition"], re.I)
+_REPORTED = re.compile(INPUT_PATTERNS["reported"], re.I)
 _CLAUSE_BREAK = re.compile(r"[，,。！？!?；;\n]")
 
 
@@ -84,12 +75,8 @@ def quote_context(draft: dict) -> tuple[str, str]:
 
 # A confirmed revision can use the same decision verb as a conditional action.
 # Only accept the quoted subject and change, allowing omission of the previous value.
-_CONFIRMED = re.compile(r"(?:已经?|正式)决定[将把]")
-_REVISION = re.compile(
-    r"(?P<subject>[^，,。！？；;]*(?:验收(?:上限|下限|标准|指标|要求|门槛)|交付范围|发布范围))"
-    r"(?:已|被)?(?P<old>[从由][^，,。！？；;]+?)?"
-    r"(?P<change>(?:调整|上调|下调|调|改|缩小|扩大)[至为][^，,。！？；;]+)"
-)
+_CONFIRMED = re.compile(INPUT_PATTERNS["confirmed_decision"])
+_REVISION = re.compile(INPUT_PATTERNS["revision"])
 
 
 def _confirmed_revision(draft: dict, before: str, after: str) -> bool:
@@ -115,14 +102,14 @@ def _conditional_only(draft: dict) -> bool:
         return False
     if _confirmed_revision(draft, before, after):
         return False
-    # A mixed quote can also report a real result. "报表已完成" or "已连续三次失败"
-    # cannot witness "已暂停": look for the claimed action in a separate factual clause.
-    action = re.search(r"已(?:经)?([\u4e00-\u9fff]{2})", draft["content"])
+    # Completing a report or failing three times in a row does not establish a pause.
+    # Look for the claimed action in a separate factual clause.
+    action = re.search(INPUT_PATTERNS["completed_action"], draft["content"])
     clauses = _CLAUSE_BREAK.split(draft["quote"])
     for index, clause in enumerate(clauses):
         if not _REPORTED.search(clause):
             continue
-        # Include a clipped "若" in "若发布已暂停", but never use text outside
+        # Include a clipped "if" in "if the release has paused", but never use text outside
         # the quote to supply the result itself.
         prefix = _CLAUSE_BREAK.split(before)[-1] if index == 0 else ""
         suffix = after if index == len(clauses) - 1 else ""
@@ -142,7 +129,7 @@ def invalid_content(draft: dict) -> str | None:
         return "timeline_not_a_sentence"
     if _REJECTED_PROPOSAL.fullmatch(text.rstrip("。.!！")):
         return "timeline_repeats_decision"
-    if re.search(r"^(?:.{0,15}已)?(?:决定|决议|敲定|确定采用)|^(?:we )?decided to\b", text, re.I):
+    if re.search(INPUT_PATTERNS["decision_statement"], text, re.I):
         return "timeline_repeats_decision"
     if _conditional_only(draft):
         return "timeline_conditional_rule"

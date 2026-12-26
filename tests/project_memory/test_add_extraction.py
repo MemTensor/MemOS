@@ -398,7 +398,10 @@ def test_extraction_prompt_keeps_stated_reasons_and_guides_timeline_and_experien
     prompt = decision_instructions
     assert ("stated rationale in content") in prompt
     assert "withdrawn" in prompt
-    assert "保留可执行的判断、排查顺序、有效做法和有证据的反例" in prompt
+    assert (
+        "Keep actionable decisions, diagnostic sequences, effective methods and supported counterexamples"
+        in prompt
+    )
 
 
 def _restated_decision(context):
@@ -1010,10 +1013,10 @@ def test_the_extraction_prompts_explain_every_card_field_and_render_their_limits
         "signal",
         "status",
     ):
-        assert f"- {name}（" in prompt, name
+        assert f"- {name} (" in prompt, name
     for value in ("test / build / review / user / none", "verified", "failed_attempt", "candidate"):
         assert value in prompt
-    assert f"content 最多 {LIMITS.experience} 字" in prompt
+    assert f"Limit content to {LIMITS.experience} units" in prompt
     assert f"Content limit for timeline is {LIMITS.timeline} units" in prompt
     assert f"Limit content to {LIMITS.decision} words" in prompt
 
@@ -1747,7 +1750,7 @@ def test_experience_budget_protects_only_tool_explanations_and_reuses_retry_inpu
     assert [r["id"] for r in exp["episode"]] == ["u", "a", "b", "c", "d"]
     assert exp["episode"][1]["content"] == "a" * 300
     protected = exp["episode"][2]["content"]
-    assert 511 <= len(protected) <= 512 and protected.count("…[省略]…") == 1
+    assert 511 <= len(protected) <= 512 and protected.count("…[omitted]…") == 1
     assert 0 < len(base["episode"][1]["content"]) < 300
     assert exp["episode"][3:] == base["episode"][3:]
     assert exp["episode"][1] is not base["episode"][1]
@@ -1787,7 +1790,7 @@ def test_experience_budget_counts_escaped_increment_latest_first_per_window():
         )
         assert exp["episode"][-1]["content"] == expected
         assert 76 <= _window_size(exp) - _window_size(base) <= 80
-        assert exp["episode"][-1]["content"].count("…[省略]…") == 1
+        assert exp["episode"][-1]["content"].count("…[omitted]…") == 1
 
 
 def test_experience_budget_preserves_longer_base_and_does_not_restore_removed_rows():

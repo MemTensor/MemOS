@@ -6,6 +6,8 @@ import re
 
 from dataclasses import replace
 
+from memos.project_memory._input_language import INPUT_PATTERNS
+
 from . import experience
 from .add_entry_fields import experience_version
 from .decision_targets import at_or_after
@@ -69,15 +71,15 @@ def _confirmed_head(records: dict[str, dict], key: str) -> str:
 
 
 # Product versions mentioned as background are not references to a saved card.
-_CARD = r"(?=$|[\s。！？；，,.:：‘“「]|的?(?:经验|方法|卡片|记录|步骤|修订|「|“))"
+_CARD = INPUT_PATTERNS["card_reference"]
 _PREVIOUS = re.compile(
-    r"(?:上一版|前一版)"
+    INPUT_PATTERNS["previous_card"]
     + _CARD
     + r"|\bprevious (?:version|revision)\b(?! of (?!the (?:method|card)))",
     re.I,
 )
 _ARCHIVED = re.compile(
-    r"历史版本|旧版本?"
+    INPUT_PATTERNS["archived_card"]
     + _CARD
     + r"|\b(?:old|earlier|historical) (?:version|revision|method)\b(?! of )",
     re.I,

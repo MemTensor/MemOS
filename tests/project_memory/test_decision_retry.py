@@ -192,6 +192,12 @@ def test_invalid_action_repaired_or_dropped_in_one_claim(setup, monkeypatch, rec
     assert calls[1]["previous_actions"] == [dict(change("d11", "active"), write_type="create")]
     assert "d11" in calls[1]["validation_error"]
     assert ("s4_invalid_action" in caplog.text) == (not recover)
+    receipt = episode["result"]
+    assert not receipt.get("rejected_decisions")
+    assert receipt.get("failed_decisions", {}) == (
+        {} if recover else {"batch": "DECISION_VALIDATION_FAILED"}
+    )
+    assert ("DECISION_VALIDATION_FAILED" in receipt["warnings"]) == (not recover)
     with store.transaction() as cur:
         cur.execute("SELECT count(*) AS n FROM project_entries")
         assert cur.fetchone()["n"] == 1 + int(recover)

@@ -1,9 +1,9 @@
-"""定向修复：只修 S4 提交失败的那几条草稿，保留它们的身份与见证字段。
+"""Repair only drafts rejected during S4, retaining identity and evidence references.
 
-S4 按条目提交，失败的那几条带原因回到 S2。这里把原草稿和原因交给大模型，让它只改被
-指出的问题：版本冲突、条目不在主题下这类存储问题说明内容本身没有问题，原样返回即可；
-内容或见证有问题时才改 content / quote / card。身份字段（draft_id、kind、source_refs、
-authors、origin 等）一律以原草稿为准，修复不改变草稿指向的那句话和那位成员。
+S4 commits entries individually and sends failures back to S2 with their reasons.
+Storage failures such as version or Topic membership conflicts leave the draft intact.
+Correct content, quote or card only for reported content or evidence issues. Preserve
+draft_id, kind, source_refs, authors and origin so the source and speaker stay fixed.
 """
 
 from __future__ import annotations

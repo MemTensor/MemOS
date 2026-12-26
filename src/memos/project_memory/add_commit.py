@@ -482,6 +482,18 @@ def _write_topics(
         changeset["published_before_overview"] = [
             tid for tid in pending if committed.get(tid, {}).get("committed_at")
         ]
+    # Formation has no final carrier receipt for the other member Episodes.
+    # Record a skipped draft under its locked owner when publishing its lane.
+    for eid in {
+        item["episode_id"]
+        for item in changeset.get("draft_entries", {}).values()
+        if "rejection_reason" in item and item.get("episode_id") in scoped
+    } - {changeset.get("episode_id")}:
+        episode = scoped[eid]
+        receipt = dict(episode["result"])
+        _decision_skips(receipt, changeset, episode)
+        if receipt != episode["result"]:
+            cursor.execute(sql.MERGE_ORGANIZE_RESULT, (json_value({"receipt": receipt}), eid))
     created = (changeset.get("attachment") or {}).get("created_topic_ids")
     return (
         ids,
@@ -523,7 +535,7 @@ def _repair_vectors(cursor: Any, edit: dict, base: dict, skip: set, *, lanes: bo
                 continue
             if versions is not None and versions.get(eid) != item["row_version"]:
                 continue
-            text = embedding_text(kind, item)
+            text = embedding_text(kind, item, repair=True)
             vector = vectors[eid]
             repairs.append(
                 {
@@ -819,6 +831,8 @@ def _write_staged_updates(
             "attempts": update["attempts"],
             "moved_to": target,
         }
+        if update.get("deferred"):
+            staged["deferred"] = True
         # Detached plans and their retry budget live on just one batch member.
         # Let the others find it by primary key while their receipts are pending.
         attachment = changes.get("attachment")
@@ -833,6 +847,26 @@ def _write_staged_updates(
         # the receipt; only then does its Topic become part of the Episode.
         end = AddOutcome.STAGED if update["status"] in ("active", "moved") else AddOutcome.SKIPPED
         _set_staged(cursor, update["episode_id"], staged, end, None, now)
+
+
+def _decision_skips(receipt: dict, changes: dict, episode: dict) -> set[str]:
+    """Persist terminal decisions by draft, outside the retryable entries_failed list."""
+    prior = episode["result"]
+    rejected = dict(prior.get("rejected_decisions", {}))
+    failed = dict(prior.get("failed_decisions", {}))
+    for did, item in changes.get("draft_entries", {}).items():
+        if item.get("episode_id") != episode["id"] or "rejection_reason" not in item:
+            continue
+        if code := item.get("failure_code"):
+            failed[did] = code
+        else:
+            rejected[did] = item["rejection_reason"]
+    if rejected:
+        receipt["rejected_decisions"] = rejected
+    if failed:
+        receipt["failed_decisions"] = failed
+        receipt["warnings"] = list(dict.fromkeys([*receipt.get("warnings", []), *failed.values()]))
+    return rejected.keys() | failed.keys()
 
 
 def _finalize_episode(
@@ -852,15 +886,7 @@ def _finalize_episode(
         merged.update(changes.get("merged_draft_ids", []))
         if merged:
             receipt["merged_draft_ids"] = sorted(merged)
-    # A sibling entry may need a retry after this draft has already been judged.
-    rejected = dict(episode["result"].get("rejected_decisions", {}))
-    rejected.update(
-        (did, item["rejection_reason"])
-        for did, item in changes.get("draft_entries", {}).items()
-        if item.get("episode_id") == episode["id"] and "rejection_reason" in item
-    )
-    if rejected:
-        receipt["rejected_decisions"] = rejected
+    skipped = _decision_skips(receipt, changes, episode)
     persist: dict[str, Any] = {"receipt": receipt}
     if changes.get("lanes"):
         # Which entry types were committed and which are switched off (PROJECT_MEMORY_ENTRY_TYPES).
@@ -870,8 +896,8 @@ def _finalize_episode(
     if (
         stage
         and not linked
-        and rejected
-        and all(d["draft_id"] in rejected for d in episode["drafts"])
+        and skipped
+        and all(d["draft_id"] in skipped for d in episode["drafts"])
     ):
         receipt["outcome"] = "skipped"
     elif stage and not linked:
@@ -885,6 +911,8 @@ def _finalize_episode(
             "awaiting_formation": not update,
             "moved_to": None,
         }
+        if not update and "participant_topic_count" in stage:
+            persist["staged"]["participant_topic_count"] = stage["participant_topic_count"]
         if persist["staged"]["status"] in ("archived", "long_unassigned"):
             receipt["outcome"] = "skipped"
     # The stage itself is the queue's (advance_job); this is the receipt. The outcome is
@@ -933,7 +961,7 @@ def _receipt_moved(
 
 
 def _advance_formation(cursor: Any, space: str, now: Any) -> None:
-    """Advance the Formation version and the interval clock for this Space."""
+    """Record the last Formation time for this Space."""
     cursor.execute(sql.ADVANCE_FORMATION, (now, space))
 
 
@@ -985,9 +1013,6 @@ def commit_changeset(cursor: Any, episode_id: str, changeset: dict, *, key: str)
     _fence(scope, current["accept_time"])
     formation = changeset["formation"]
     attached = bool(changeset.get("attachment"))
-    if formation and not attached and scope["formation_version"] != formation["version"]:
-        raise StaleSnapshot("Default Topic Formation changed during preparation")
-
     if attached:
         scoped = _bound_episodes(cursor, changeset, current["topic_plan"])
         scoped.setdefault(current["id"], current)
@@ -1028,7 +1053,7 @@ def commit_changeset(cursor: Any, episode_id: str, changeset: dict, *, key: str)
     return receipt
 
 
-def _partial(cursor, plan, changes, failures, owner, field, now):
+def _partial(cursor, plan, changes, failures, owner, field, now, *, previous_hot=None):
     from .entry_hot import registration
     from .entry_progress import advance_plan
 
@@ -1040,6 +1065,8 @@ def _partial(cursor, plan, changes, failures, owner, field, now):
             changes,
             failures,
             changes.get("hot_until") or now.timestamp() + s4_settings().hot_seconds,
+            previous=previous_hot,
+            now=now.timestamp(),
         )
     cursor.execute(sql.MERGE_ORGANIZE_RESULT, (json_value(payload), owner))
     return {
@@ -1056,6 +1083,8 @@ def _partial(cursor, plan, changes, failures, owner, field, now):
 
 def commit_formation(store: PostgresAddStore, changeset: dict) -> dict:
     """Write a Space-level Formation that no new Episode carries, under the Space gate."""
+    from .formation_run import check_formation_session
+
     space = changeset["space_id"]
     formation = changeset.get("formation")
     if changeset.get("episode_id") is not None or not formation:
@@ -1085,8 +1114,6 @@ def commit_formation(store: PostgresAddStore, changeset: dict) -> dict:
                     raise StaleSnapshot("Formation lost ownership")
             scoped = _bound_episodes(cursor, changeset, data.get("formation_plan"))
         else:
-            if scope["formation_version"] != formation["version"]:
-                raise StaleSnapshot("Default Topic Formation changed during preparation")
             scoped = _staged_episodes(cursor, changeset)
             if planning_owner := changeset.get("planning_owner"):
                 # Waiting for a staged row may have outlived the planning lease.
@@ -1095,15 +1122,19 @@ def commit_formation(store: PostgresAddStore, changeset: dict) -> dict:
                 )
                 if not cursor.fetchone():
                     raise StaleSnapshot("Formation planning lost ownership")
+        check_formation_session(space, cur=cursor)
         now = scope["commit_clock"]
         for row in scoped.values():
             _fence(scope, row["accept_time"])
             _assert_witnesses(cursor, row)
-        key = f"formation:{space}:{formation['version']}"
         ids, created, failures = {}, [], []
         if changeset["topics"]:
             accepted = min((row["accept_time"] for row in scoped.values()), key=time_key)
-            ids, created, failures = _write_topics(cursor, changeset, scoped, accepted, key)
+            if not attachment:
+                raise EpisodeFenceError("Formation must attach its Topics before publication")
+            ids, created, failures = _write_topics(
+                cursor, changeset, scoped, accepted, attachment["key"]
+            )
         if attachment:
             # Record only the affected member. A sibling can have its own
             # successful Topic even while this batch still has pending writes.
@@ -1143,6 +1174,7 @@ def commit_formation(store: PostgresAddStore, changeset: dict) -> dict:
                     attachment["owner"],
                     "formation_plan",
                     now,
+                    previous_hot=data.get("s4_hot"),
                 )
             _receipt_moved(cursor, changeset, ids, now, skip=None)
             for eid, row in scoped.items():
@@ -1155,7 +1187,6 @@ def commit_formation(store: PostgresAddStore, changeset: dict) -> dict:
             _write_staged_updates(cursor, changeset, scoped, ids, now)
             _advance_formation(cursor, space, now)
         result = {
-            "formation_version": formation["version"] + 1,
             "topic_ids": sorted(set(ids.values())),
             "created_topic_ids": sorted(created),
             "moved": {

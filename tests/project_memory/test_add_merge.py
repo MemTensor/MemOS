@@ -693,3 +693,12 @@ def test_one_lesson_confirms_every_card_it_supports():
     # Confirming without a verified signal appends the evidence but does not raise confidence.
     assert all(card["sources"] for card in cards.values())
     assert writer.calls.count("exp.merge") == 1
+
+
+def test_formation_timeline_append_uses_the_same_changeset_as_s4():
+    plan = plan_for({"kind": "timeline", "content": "池大小设为 16"})
+    ordinary = prepare_merge(Writer(), plan)
+    detached = prepare_merge(Writer(), {**plan, "episode_id": None, "formation": {"consumed": 1}})
+    assert detached["kind"] == ordinary["kind"] == "append"
+    assert detached["topics"] == ordinary["topics"]
+    assert detached["draft_entries"] == ordinary["draft_entries"]

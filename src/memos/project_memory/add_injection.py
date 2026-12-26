@@ -7,6 +7,8 @@ import re
 
 from typing import Any
 
+from memos.project_memory._input_language import INPUT_PATTERNS, INPUT_TERMS
+
 
 _MEMORY_TOOLS = {
     "memory_search",
@@ -37,10 +39,10 @@ _RESULT_START = re.compile(
     r"(?:\s|\\+[rn])*(?:Decision status guide\b|(?:decisions|experiences|timelines|episodes|messages|topics):\s*[\[{])",
     re.IGNORECASE,
 )
-_BOUNDARY = re.compile(r"(?P<clip>(?:\r?\n)?…（后略 \d+ 字符）)|\r?\n(?:\[退出码\]|\r?\n)")
+_BOUNDARY = re.compile(INPUT_PATTERNS["transcript_boundary"])
 # A grep hit on the opening of a rollout input can consist entirely of metadata
 # and a clipped injected prefix. Do not keep the filename as a new memory.
-_ROLLOUT = re.compile(r"(?:\[输出\]\n)?\S+\.jsonl:\d+:\s*\{[^\n]*?\"text\":\s*\"$")
+_ROLLOUT = re.compile(INPUT_PATTERNS["rollout_output"])
 
 
 def is_memory_tool(name: Any) -> bool:
@@ -142,9 +144,9 @@ def strip_injection(text: str, *, output: bool = False, depth: int = 0) -> str:
         return text
     # A transcript can wrap a complete JSON reply in a terminal header and exit code.
     prefix, payload, suffix = "", text, ""
-    if output and text.startswith("[输出]\n"):
-        prefix = "[输出]\n"
-        payload, footer, rest = text[len(prefix) :].partition("\n[退出码]")
+    if output and text.startswith(INPUT_TERMS["output_marker"] + "\n"):
+        prefix = INPUT_TERMS["output_marker"] + "\n"
+        payload, footer, rest = text[len(prefix) :].partition("\n" + INPUT_TERMS["exit_marker"])
         suffix = footer + rest
     if depth < 4 and payload.lstrip().startswith(("{", "[", '"')):
         try:

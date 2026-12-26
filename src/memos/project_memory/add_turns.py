@@ -1,8 +1,8 @@
 """Turns: the messages rows of one turn and the skeleton its vector is made from.
 
 A turn is every message of one conversation with the same `messages.turn_seq`: a user message
-opens it, the assistant and tool messages after it continue it, and it never crosses an Add
-request. Only rows exist (no turns table): the turn's vector is written to `turn_embedding` on
+opens it and tool exchanges can continue it across Add requests until the final assistant
+answer, a new user message or a minute of inactivity. The vector is written to `turn_embedding` on
 all of its rows, and `episodes.content` keeps the full skeleton per turn for S1's continuation
 judgment.
 
@@ -90,7 +90,10 @@ def _tool_lines(messages: list[dict[str, Any]]) -> list[str]:
 
 
 def turn_skeleton(messages: list[dict[str, Any]], *, for_prompt: bool = False) -> str:
-    """The member's words, the tool calls and the Agent's replies, each section when present."""
+    """Render a Turn with English labels while preserving the source messages.
+
+    Keep for_prompt for existing callers. Storage and prompts now use the same labels.
+    """
     member = "\n".join(
         message["content"].strip()
         for message in messages
@@ -102,17 +105,13 @@ def turn_skeleton(messages: list[dict[str, Any]], *, for_prompt: bool = False) -
         if message["role"] == "assistant" and (message.get("content") or "").strip()
     )
     tools = _tool_lines(messages)
-    # Only localize the generated labels. Keep stored skeletons and source text intact.
-    member_label, tool_label, agent_label = (
-        ("Member: ", "Tools: ", "Agent: ") if for_prompt else ("成员：", "工具：", "Agent：")
-    )
     sections = []
     if member:
-        sections.append(member_label + member)
+        sections.append("Member: " + member)
     if tools:
-        sections.append(tool_label + "\n".join(tools))
+        sections.append("Tools: " + "\n".join(tools))
     if agent:
-        sections.append(agent_label + agent)
+        sections.append("Agent: " + agent)
     return "\n".join(sections)
 
 

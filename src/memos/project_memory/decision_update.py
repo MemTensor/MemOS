@@ -13,7 +13,13 @@ from .judge import ModelError
 from .types import time_key
 
 
-def validate_updates(changes: dict, known: dict, pending: set, splits: dict, matches: dict) -> None:
+def validate_updates(
+    changes: dict,
+    known: dict,
+    pending: set,
+    splits: dict,
+    matches: dict,
+) -> None:
     """Only an active successor can use evidence from its archived predecessors."""
     split_targets = {key for targets in splits.values() for key in targets}
     parents = {}

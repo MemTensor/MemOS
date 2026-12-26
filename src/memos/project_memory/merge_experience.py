@@ -156,19 +156,22 @@ class _ExperienceSnapshot:
         }
 
 
-_SAME_PRACTICE = """`candidates` 里 id 为 `{cid}` 的经验卡，和 `new` 是否存在潜在的经验更新关系？
+_SAME_PRACTICE = """Is `new` a potential update to the card with id `{cid}` in `candidates`?
 
-先结合双方 topics 的标题、摘要、近期 timeline 更新、对话摘要与原文判断对象和业务领域。领域不同（例如合同文书与开发文档）答 no。没有正式 Topic 时根据 episode_summary、source_excerpt 和候选 topics 判断。
-再比较 task 和 problem。问题明确不同答 no。任务相近且问题相同，即使适用条件不同也答 yes。
-其余情况满足以下任一条件答 yes：
-1. 描述相同的做法或解决方案。
-2. 新经验对旧经验的做法进行补充、细化、改进或纠正。
-3. 新经验补充了旧经验的验证结果、适用条件、限制或失败案例。
-4. 新经验提供了可能推翻旧经验的证据。
+Identify the subject and domain from both cards' Topic titles and summaries, recent timeline
+events, conversation summaries and source text. For different domains (e.g. contracts and
+developer documentation), answer no. Without a formal Topic, use episode_summary,
+source_excerpt and candidate topics.
 
-不要仅凭所属 Topic、具体路径或措辞判断。
+Compare task and problem. For clearly different problems, answer no. For similar tasks with
+the same problem, answer yes even if the conditions differ. Otherwise answer yes if any apply:
+1. Both cards describe the same practice or solution.
+2. The new card extends, refines, improves or corrects the existing practice.
+3. It adds validation results, conditions, limitations or failure cases.
+4. It supplies evidence that could refute the existing practice.
 
-本阶段仅负责过滤明确无关的经验，不判断具体更新动作。"""
+Do not rely solely on Topic membership, specific paths or wording. Filter out only clearly
+unrelated experiences. Leave the choice of merge action to the next stage."""
 
 
 def _card_view(card: ExperienceCard) -> dict:
@@ -278,7 +281,6 @@ def _repair_actions(
     hub: ModelHub,
     card: ExperienceCard,
     batch: list[ExperienceCard],
-    lang: str,
     quote: str | None,
     context: dict | None = None,
     *,
@@ -312,7 +314,6 @@ def _repair_actions(
                 hub,
                 card,
                 pending,
-                lang=lang,
                 quote=quote,
                 validation_error=feedback,
                 context=context,
@@ -398,7 +399,6 @@ def _merge_batch(
     hub: ModelHub,
     card: ExperienceCard,
     batch: list[ExperienceCard],
-    lang: str,
     quote: str | None,
     context: dict | None = None,
     retries: dict[str, str] | None = None,
@@ -412,13 +412,12 @@ def _merge_batch(
                     did,
                     candidate.id,
                 )
-        return _repair_actions(hub, card, batch, lang, quote, context, index=index)
+        return _repair_actions(hub, card, batch, quote, context, index=index)
 
     return memo(
         "exp.merge",
         [
             experience.merge_payload(card, batch, quote=quote, context=context),
-            lang,
             [candidate.topic_ids for candidate in batch],
         ],
         invoke,
@@ -436,9 +435,8 @@ def _merge_replies(
 ) -> list[dict]:
     if not candidates:
         return [{"action": EXP_ADD}]
-    lang = experience.card_language(card)
     if len(candidates) <= _BATCH_SIZE:
-        return _merge_batch(hub, card, candidates, lang, quote, context, retries)
+        return _merge_batch(hub, card, candidates, quote, context, retries)
     with ThreadPoolExecutor(max_workers=_MAX_WORKERS) as pool:
         futures = [
             pool.submit(
@@ -447,7 +445,6 @@ def _merge_replies(
                 hub,
                 card,
                 candidates[i : i + _BATCH_SIZE],
-                lang,
                 quote,
                 context,
                 retries,
@@ -608,6 +605,9 @@ def _prepare_experience(
         pending.append(view)
     if experience_prefilter_enabled():
         pending = _relevant_cards(hub, card, pending, context)
+    # Language is only a writing instruction. Keep it out of the relevance judgment.
+    if sample := draft.get("user_language_sample", episode.get("user_language_sample")):
+        context[card.id]["user_language_sample"] = experience.redact(sample)[:120]
     retries = dict.fromkeys(draft.get("experience_actions", {}), draft["draft_id"])
     if pending or not replies:
         replies += _merge_replies(hub, card, pending, quote=quote, context=context, retries=retries)

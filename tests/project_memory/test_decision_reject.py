@@ -145,6 +145,8 @@ def test_unfiled_rejections_never_return_in_formation(
     assert episode["outcome"] == ("staged" if mixed else "skipped")
     assert len(episode["result"]["rejected_decisions"]) == 2
     assert [d["content"] for d in episode["drafts"]] == ([RULE] if mixed else [])
+    assert not episode["result"].get("failed_decisions")
+    assert "DECISION_VALIDATION_FAILED" not in episode["result"]["warnings"]
     assert add_store.staged_count(space) == int(mixed)
     if mixed:
         assert runtime.form_space(space)["ran"]
@@ -219,3 +221,71 @@ def test_reject_on_attached_topic_preserves_active_decision(add_store, project_d
     assert after["decisions"] == topic["decisions"]
     assert [item["content"] for item in after["timeline"]] == ([PROGRESS] if progress else [])
     assert [c.args[0] for c in hub.write.call_args_list].count("dec.status") == 1
+
+
+@pytest.mark.parametrize("attached", [False, True])
+def test_exhausted_decision_is_flagged_separately_from_questions(
+    add_store, project_db, space, attached, caplog, monkeypatch
+):
+    from memos.project_memory import add_merge
+    from tests.project_memory.test_add_entries import _lane_hub
+
+    tid = None
+    if attached:
+        seed = _runtime(add_store, project_db, hub_for(), formation_count=1)
+        _add(seed.acceptance, "seed", "排班表由运营部发布。")
+        drain(project_db, seed.steps)
+        assert seed.form_space(space)["ran"]
+        tid = add_store.read_topics(space)[0]["id"]
+    hub = _question_hub(mixed=True, assign=tid, progress=attached)
+    write = hub.write.side_effect
+    other = _lane_hub().write.side_effect
+    original = add_merge.prepare_experiences
+    attempts = 0
+
+    def retry_once(*args, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise ModelError("unavailable")
+        return original(*args, **kwargs)
+
+    def dispatch(scope, prompt, inputs):
+        if attached and scope in {
+            "episode.extract.experience",
+            "episode.review.experience",
+            "exp.merge",
+        }:
+            return other(scope, prompt, inputs)
+        response = write(scope, prompt, inputs)
+        if scope == "dec.status":
+            for action in response["actions"]:
+                if action["action"] == "active":
+                    action["action"] = "broken"
+        return response
+
+    monkeypatch.setattr(add_merge, "prepare_experiences", retry_once)
+    hub.write.side_effect = dispatch
+    runtime = _runtime(add_store, project_db, hub, formation_count=1)
+    caplog.clear()
+    eid = _add(runtime.acceptance, "bad", RULE + (PROGRESS if attached else "") + QUESTION + "？")
+    drain(project_db, runtime.steps)
+    episode = add_store.load_episode(eid)
+    receipt = episode["result"]
+    assert episode["stage"] == 5 and not episode.get("error")
+    assert [c.args[0] for c in hub.write.call_args_list].count("dec.status") == 2
+    assert len(receipt["rejected_decisions"]) == 2
+    assert list(receipt["failed_decisions"].values()) == ["DECISION_VALIDATION_FAILED"]
+    assert not receipt["failed_decisions"].keys() & receipt["rejected_decisions"].keys()
+    assert "DECISION_VALIDATION_FAILED" in receipt["warnings"]
+    assert "DECISION_VALIDATION_FAILED" in caplog.text
+    assert not receipt.get("entries_failed")
+    if attached:
+        assert attempts == 2
+        assert episode["outcome"] == "committed"
+        (topic,) = add_store.read_topics(space)
+        assert [e["content"] for e in topic["timeline"]] == [PROGRESS]
+        assert len(topic["experiences"]) == 1
+    else:
+        assert episode["outcome"] == "skipped" and not episode["drafts"]
+        assert add_store.staged_count(space) == 0

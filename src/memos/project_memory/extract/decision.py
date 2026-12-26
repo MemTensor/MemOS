@@ -1,22 +1,23 @@
-"""decision 抽取：提示词与输出字段。
+"""Extract Space-level decisions with optional partial replacement.
 
-使用空间级 Decision 提示词，按配置启用局部替代。
-抽取时一并排除个人偏好和提问，生成后由代码核对引文和来源。
+Exclude personal preferences and questions during extraction and verify quotes and
+sources after generation.
 """
 
 from __future__ import annotations
 
+from memos.project_memory._input_language import INPUT_TERMS
 from memos.project_memory.config import decision_partial_enabled
 from memos.project_memory.decision_prompts import EXTRACT, EXTRACT_PARTIAL
 
 
 KIND = "decision"
 SCOPE = "episode.extract.decision"
-LABEL = "decision（成员确定的团队做法）"
+LABEL = "decision (team practice established by a member)"
 LIMIT = "decision"
 
 # Keep the stored category vocabulary compatible with the legacy reader.
-_CATEGORY = {"scope": "范围", "external": "对外约定", "internal": "共同约定"}
+_CATEGORY = INPUT_TERMS["stored_categories"]
 
 
 def expand_rules(groups: list) -> list:

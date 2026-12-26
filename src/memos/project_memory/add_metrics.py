@@ -1,7 +1,7 @@
 """Per-Add timing and model usage derived from the Episode event log.
 
-An Add request (Task) contributes Turns to one Episode per Space, and an Episode may also hold
-Turns of other Tasks. Timing is reported per Episode and for the Task as a whole: the Task is
+An Add request (Task) may contribute part of a Turn or several Turns. Several Tasks may
+contribute to the same Turn. Timing is reported per Episode and for the Task as a whole: the Task is
 complete once every Episode holding its Turns has finished. Model usage is measured per Episode
 stage and its tokens are split among the Tasks of the Episode in proportion to the input characters
 of their Turns, with largest-remainder rounding so the Task shares add up exactly to the Episode's
@@ -206,29 +206,22 @@ def attribute(rows: list[dict[str, Any]], weights: dict[str, int]) -> dict[str, 
     return out
 
 
-def turn_weights(
-    members: list[dict[str, Any]], sizes: dict[tuple[str, str], int]
-) -> tuple[dict[str, dict[str, int]], dict[str, dict[str, int]], dict[str, str]]:
-    """Per Episode, each Task's weight and Turn count, and the attribution method used.
-
-    Weights are the Turns' input characters recorded at acceptance (at least 1 per Turn). An
-    Episode with any Turn accepted before size recording splits equally per Turn instead.
-    """
-    weights: dict[str, dict[str, int]] = defaultdict(dict)
-    turns: dict[str, dict[str, int]] = defaultdict(dict)
-    by_episode: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for row in members:
-        by_episode[row["episode_id"]].append(row)
-    methods = {}
-    for episode_id, rows in by_episode.items():
-        sized = all((episode_id, row["turn_id"]) in sizes for row in rows)
-        methods[episode_id] = ATTRIBUTION if sized else FALLBACK_ATTRIBUTION
-        for row in rows:
-            weight = max(1, sizes.get((episode_id, row["turn_id"]), 0)) if sized else 1
-            task = row["task_id"]
-            weights[episode_id][task] = weights[episode_id].get(task, 0) + weight
-            turns[episode_id][task] = turns[episode_id].get(task, 0) + 1
-    return weights, turns, methods
+def turn_weights(episode: dict[str, Any]) -> tuple[dict[str, int], dict[str, set[str]], str]:
+    """Bill each Task's contribution, counting a shared Turn once per participating Task."""
+    parts = [event["detail"] for event in episode["stage_events"] if event["event"] == "turn"]
+    if not parts:
+        # Jobs from before event recording split equally among their Tasks.
+        parts = [{"task_id": task, "turn_id": f"task:{task}"} for task in episode["task_ids"]]
+    sized = all("chars" in part for part in parts)
+    sizes: dict[tuple[str, str], int] = defaultdict(int)
+    for part in parts:
+        sizes[part.get("task_id"), part.get("turn_id")] += int(part.get("chars") or 0)
+    weights: dict[str, int] = defaultdict(int)
+    turns: dict[str, set[str]] = defaultdict(set)
+    for (task, turn), chars in sizes.items():
+        weights[task] += max(1, chars) if sized else 1
+        turns[task].add(turn)
+    return weights, turns, ATTRIBUTION if sized else FALLBACK_ATTRIBUTION
 
 
 def _usage_summary(rows: list[dict[str, Any]], complete: bool, methods: set[str]) -> dict[str, Any]:
@@ -245,9 +238,9 @@ def task_metrics(
 ) -> dict[str, Any]:
     """Timing and attributed usage of one Add request, read in the caller's transaction.
 
-    The Task's Episodes are the add_jobs rows listing it; each Turn's Task and size come from
-    its `turn` event. Episodes without Turn events split equally among their Tasks. A null
-    project_id or user_id skips that filter (the public status endpoint only knows the Task)."""
+    The Task's Episodes are the add_jobs rows listing it; each `turn` event identifies
+    a Task and the size of its contribution. Episodes without Turn events split equally among
+    their Tasks. A null project_id or user_id skips that filter (public status only knows the Task)."""
     cursor.execute(*sql.task_episodes(project_id, task_id, user_id))
     episodes = cursor.fetchall()
     for episode in episodes:
@@ -265,38 +258,17 @@ def task_metrics(
         )
     # The job and its events must describe the same committed transition. A
     # second SELECT under READ COMMITTED could observe a retry or replay in between.
-    sizes: dict[tuple[str, str], int] = {}
-    members: list[dict[str, Any]] = []
     for episode in episodes:
         events = episode["stage_events"]
         for row in events:
             row["at"] = aware_time(row["at"])
-            if row["event"] == "turn":
-                detail = row["detail"]
-                sizes[(episode["id"], detail.get("turn_id"))] = int(detail.get("chars") or 0)
-                members.append(
-                    {
-                        "episode_id": episode["id"],
-                        "task_id": detail.get("task_id"),
-                        "turn_id": detail.get("turn_id"),
-                    }
-                )
         events.sort(key=lambda event: event["at"])
-    counted = {member["episode_id"] for member in members}
-    for episode in episodes:
-        if episode["id"] not in counted:
-            members.extend(
-                {"episode_id": episode["id"], "task_id": task, "turn_id": f"task:{task}"}
-                for task in episode["task_ids"]
-            )
-    weights, turns, methods = turn_weights(members, sizes)
-    own = episodes
 
     # A job may have no task_owners entry (older rows, or a hand-off that lost it): its
     # accepted_at is NULL and must not decide the Task's start time. When every owner row is
     # missing, the start time is unknown and the timing fields stay null rather than guess.
     accepted = min(
-        (row["accepted_at"] for row in own if row["accepted_at"] is not None), default=None
+        (row["accepted_at"] for row in episodes if row["accepted_at"] is not None), default=None
     )
     timelines = []
     task_spans: list[Span] = []
@@ -304,12 +276,12 @@ def task_metrics(
     complete = True
     for episode in episodes:
         timeline = episode_timeline(episode, episode["stage_events"], task_spans=task_spans)
-        episode_weights = weights[episode["id"]]
+        episode_weights, turns, method = turn_weights(episode)
         share = episode_weights.get(task_id, 0) / max(1, sum(episode_weights.values()))
         timeline.update(
-            attribution=methods.get(episode["id"], ATTRIBUTION),
-            turns=sum(turns[episode["id"]].values()),
-            task_turns=turns[episode["id"]].get(task_id, 0),
+            attribution=method,
+            turns=len(set().union(*turns.values())),
+            task_turns=len(turns.get(task_id, ())),
             tasks=len(episode_weights),
             share=round(share, 6),
         )

@@ -268,6 +268,12 @@ class Worker:
                     **result.log_fields,
                 )
             if result.target == AddStage.DONE and getattr(result, "error", None) is None:
+                if isinstance(result, AddResult) and result.after_commit is not None:
+                    try:
+                        result.after_commit()
+                    except Exception as exc:
+                        # The receipt is durable. The timer can pick it up on its next scan.
+                        logger.warning("Project Add notification failed (%s)", type(exc).__name__)
                 timed_stage.emit_now(
                     "project_add",
                     stage_name(job.stage),
@@ -305,7 +311,7 @@ class Worker:
                     if isinstance(error, StaleSnapshot)
                     else failure_reason(error)
                 )
-                detail = stage_error(job, reason, "项目记忆整理失败")
+                detail = stage_error(job, reason, "Project memory organization failed")
             run = getattr(error, "entry_run", {})
             if isinstance(error, ModelError | TimeoutError):
                 run = {**run, "category": model_failure_category(error)}
