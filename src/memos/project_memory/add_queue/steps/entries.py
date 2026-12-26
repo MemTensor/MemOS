@@ -416,6 +416,7 @@ class EntryStep(AddStep):
                             (data.get("s4_hot") or {}).get(
                                 "until", self.ctx.clock().timestamp() + s4_settings().hot_seconds
                             ),
+                            previous=data.get("s4_hot"),
                         ),
                         "entries_failed": failures,
                         "s4_checkpoint": data.get("s4_checkpoint", {}),

@@ -63,6 +63,7 @@ def test_staged_modify_receipts_survive_worker_restarts_and_only_count_conflict_
         transition = row["stage_events"][-1]
         assert transition["detail"]["next_stage"] == "organize_entries"
         assert abs(started - datetime.fromisoformat(transition["at"]).timestamp()) < 5
+    arrivals = set()
     for i, elapsed in enumerate([0, 1, 10, 20, 30, 7199, 7200]):
         runtime = queue._runtime(store, project_db, hub)
         step = next(step for step in runtime.steps if step.stage == AddStage.ORGANIZE_ENTRIES)
@@ -75,6 +76,9 @@ def test_staged_modify_receipts_survive_worker_restarts_and_only_count_conflict_
         ep = store.load_episode(job.episode_id)
         if i < 6:
             assert ep["stage"] == 4 and not ep.get("error")
+            arrivals.add(ep["organize_result"]["s4_hot"]["entered"])
+            assert len(arrivals) == 1
+            assert ep["organize_result"]["retry"]["delay_ms"] == 0
             ledger = ep["topic_plan"]["s4_conflicts"]
             (draft,) = ledger.values()
             assert draft["ops"]["edit"]["first_conflict_at"] == started

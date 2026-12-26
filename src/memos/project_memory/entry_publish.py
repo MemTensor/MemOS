@@ -153,9 +153,7 @@ def _hot_progress(previous: dict, changes: dict, failures: list[dict], now: floa
     ownership, without extending a held key to an unrelated new target.
     """
     until = previous.get("until", now + s4_settings().hot_seconds)
-    hot = registration(changes, failures, until)
-    for group in hot["groups"]:
-        group["failure"].setdefault("queued_at", now)
+    hot = registration(changes, failures, until, previous=previous, now=now)
     for group in previous.get("groups", ()):
         untouched = {
             did: item

@@ -18,8 +18,7 @@ def _put(store, space, job, ids, entered, other=False):
     failures = [failure(i) for i in ids]
     if other:
         failures.append(failure("c", reason="model_call_failed"))
-    hot = registration(changes(), failures, 0)
-    hot["entered"] = entered
+    hot = registration(changes(), failures, 0, now=entered)
     with store.transaction() as cur:
         cur.execute(
             "UPDATE add_jobs SET organize_result=organize_result||%s WHERE episode_id=%s",
@@ -270,4 +269,26 @@ def test_overwrite_ties_route_before_claim_without_repeated_wakeups(setup):
         )
     assert _take(db).episode_id == "old"
     assert _take(db).episode_id == "same"
+    assert _take(db) is None
+
+
+def test_publishing_another_conflict_keeps_head_ahead_of_new_waiter(setup):
+    from memos.project_memory.entry_publish import _hot_progress
+
+    store, _, _, _, space, db = setup
+    _put(store, space, "first", ["a"], 10)
+    _put(store, space, "follower", ["a"], 20)
+    first = _take(db)
+    assert first.episode_id == "first"
+    previous = store.load_episode("first")["organize_result"]["s4_hot"]
+    progress = _hot_progress(previous, changes(), [failure()], 30)
+    assert progress["entered"] == 10
+    hot = registration(changes(), [failure()], 0, previous=progress, now=31)
+    with store.transaction() as cur:
+        cur.execute(
+            "UPDATE add_jobs SET organize_result=organize_result||%s, lease_token=NULL, "
+            "lease_until=NULL WHERE episode_id=%s",
+            (json_value({"s4_hot": hot}), "first"),
+        )
+    assert _take(db).episode_id == "first"
     assert _take(db) is None

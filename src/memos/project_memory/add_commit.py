@@ -1036,7 +1036,7 @@ def commit_changeset(cursor: Any, episode_id: str, changeset: dict, *, key: str)
     return receipt
 
 
-def _partial(cursor, plan, changes, failures, owner, field, now):
+def _partial(cursor, plan, changes, failures, owner, field, now, *, previous_hot=None):
     from .entry_hot import registration
     from .entry_progress import advance_plan
 
@@ -1048,6 +1048,8 @@ def _partial(cursor, plan, changes, failures, owner, field, now):
             changes,
             failures,
             changes.get("hot_until") or now.timestamp() + s4_settings().hot_seconds,
+            previous=previous_hot,
+            now=now.timestamp(),
         )
     cursor.execute(sql.MERGE_ORGANIZE_RESULT, (json_value(payload), owner))
     return {
@@ -1151,6 +1153,7 @@ def commit_formation(store: PostgresAddStore, changeset: dict) -> dict:
                     attachment["owner"],
                     "formation_plan",
                     now,
+                    previous_hot=data.get("s4_hot"),
                 )
             _receipt_moved(cursor, changeset, ids, now, skip=None)
             for eid, row in scoped.items():
