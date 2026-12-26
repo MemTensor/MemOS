@@ -1,3 +1,5 @@
+import pytest
+
 from memos.project_memory.add_limits import LengthSettings, count_units
 from memos.project_memory.add_merge import attach_metadata, topic_metadata
 from memos.project_memory.judge import ModelError
@@ -963,3 +965,51 @@ def test_legacy_headings_are_read_but_new_sections_use_english_labels():
         assert parts == ["按批导出。", "导出验证通过。"]
         assert _render_description(parts) == _status("导出验证通过。", "按批导出。")
         assert _description_parts(_render_description(parts)) == parts
+
+
+@pytest.mark.parametrize("key", ["summary", "description"])
+def test_invalid_json_overview_keeps_last_plain_text_without_logging_or_routing_it(caplog, key):
+    from unittest.mock import Mock
+
+    from memos.project_memory.entry_budget import guarded
+    from memos.project_memory.judge import ModelHub
+
+    retry = "private-overview " * 50
+    field = "topic_" + key
+    llm = Mock()
+    llm.generate.side_effect = ["first answer", retry]
+    scores = {}
+    pending = [{"kind": "timeline", "draft_id": "d", "content": "灰度完成。"}]
+    with caplog.at_level("INFO"):
+        out, warning = guarded(
+            lambda: topic_metadata(
+                ModelHub(llm, jev={}),
+                _topic(),
+                _episodes(),
+                LIMITS,
+                field=field,
+                scores=scores,
+                pending=pending,
+            ),
+            lambda: None,
+            5,
+        )
+    assert llm.generate.call_count == 2
+    assert out[field].startswith("private-overview") and not scores
+    assert count_units(out[field]) <= (10 if key == "summary" else 35)
+    assert warning == "METADATA_UNVALIDATED:topic-1"
+    assert "private-overview" not in caplog.text
+
+
+def test_raw_output_is_local_to_requested_field_and_survives_a_provider_outage():
+    from unittest.mock import Mock
+
+    from memos.project_memory.judge import ModelHub
+
+    llm = Mock()
+    llm.generate.side_effect = ["Plain overview", TimeoutError(), TimeoutError()]
+    out, warning = topic_metadata(
+        ModelHub(llm, jev={}), _topic(), _episodes(), field="topic_summary"
+    )
+    assert out == {"topic_summary": "Plain overview"}
+    assert warning == "METADATA_UNVALIDATED:topic-1"

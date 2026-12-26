@@ -30,7 +30,14 @@ from .entry_routing import (
     entry_text,
     routed_assignments,
 )
-from .judge import ModelError, ModelRequestError, fill, log_model_issue, model_failure_category
+from .judge import (
+    ModelError,
+    ModelRequestError,
+    OverviewTextError,
+    fill,
+    log_model_issue,
+    model_failure_category,
+)
 from .merge_common import _extend, _identity
 from .merge_experience import prepare_experiences
 from .merge_timeline import prepare_timeline
@@ -1073,6 +1080,9 @@ def topic_metadata(
                 attempt=attempt,
                 error=exc,
             )
+            if field and isinstance(exc, OverviewTextError):
+                # A plain response is unambiguous only for single-field S4 requests.
+                latest[requested] = exc.text
             if field and attempt == 2 and not latest and isinstance(exc, ModelRequestError):
                 # The S4 provider window survives a new worker. An unreachable
                 # service supplied neither an invalid field nor routing scores.
