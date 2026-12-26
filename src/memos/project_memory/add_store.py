@@ -446,7 +446,7 @@ class PostgresAddStore:
             return [row["episode_id"] for row in cursor.fetchall()]
 
     def staged_episode_ids(self, space_id: str) -> list[str]:
-        """Snapshot only IDs in read_staged order, without retaining drafts or raw content."""
+        """Snapshot flush order, respecting any batches moved to the tail."""
         with self.transaction(readonly=True) as cursor:
             cursor.execute(sql.STAGED_EPISODE_IDS, (space_id,))
             return [row["id"] for row in cursor.fetchall()]

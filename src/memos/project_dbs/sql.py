@@ -296,10 +296,16 @@ WHERE space_id = %s AND stage BETWEEN {int(AddStage.SEGMENT)}
 ORDER BY episode_id"""
 
 
+_QUEUED_AT = """COALESCE((j.organize_result->'staged'->>'last_attempt_at')::timestamptz,
+                         (j.organize_result->'staged'->>'at')::timestamptz, j.accept_time)"""
+_DEFERRED_ORDER = f"""CASE WHEN bool_or(j.organize_result->'staged'->>'deferred' = 'true') OVER ()
+                           THEN {_QUEUED_AT} END"""
+
+
 STAGED_EPISODE_IDS = f"""SELECT e.id
 FROM episodes e JOIN add_jobs j ON j.episode_id = e.id
 WHERE j.space_id = %s AND {staged_jobs("j")}
-ORDER BY e.last_chat_time DESC, e.id"""
+ORDER BY {_DEFERRED_ORDER}, e.last_chat_time DESC, e.id"""
 
 
 _STAGED_ROWS = f"""SELECT {EPISODE_COLUMNS},
@@ -331,14 +337,11 @@ READ_STAGED = _STAGED_ROWS + "ORDER BY e.last_chat_time DESC, e.id LIMIT %s"
 # Normally interleave first attempts and retries. While a failed batch is
 # queued, use FIFO so it goes behind every waiting row but ahead of later arrivals.
 _RETRY = "COALESCE((j.organize_result->'staged'->>'attempts')::int, 0) > 0"
-_QUEUED_AT = """COALESCE((j.organize_result->'staged'->>'last_attempt_at')::timestamptz,
-                         (j.organize_result->'staged'->>'at')::timestamptz, j.accept_time)"""
 READ_FORMATION_BATCH = (
     _STAGED_ROWS
     + f"""
 AND {_AUTO_FORMATION}
-ORDER BY CASE WHEN bool_or(j.organize_result->'staged'->>'deferred' = 'true') OVER ()
-              THEN {_QUEUED_AT} END,
+ORDER BY {_DEFERRED_ORDER},
     row_number() OVER (PARTITION BY {_RETRY} ORDER BY {_QUEUED_AT}, e.id),
     ({_RETRY}) LIMIT %s"""
 )

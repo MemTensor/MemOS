@@ -1891,3 +1891,28 @@ def test_formation_retry_success_does_not_charge_internal_failures(store, projec
     assert runtime.form_space("test")["ran"]
     assert calls == [calls[0]] * 4
     assert [e["staged_attempts"] for e in store.read_staged("test")] == [1, 1]
+
+
+def test_flush_rotates_exhausted_page_before_next_flush(store, project_db, monkeypatch):
+    from memos.project_memory import add_runtime
+
+    monkeypatch.setattr(add_runtime, "FORMATION_BATCH_SIZE", 2)
+    hub = _staging_hub(formation_error=True)
+    runtime = _settled_runtime(store, project_db, hub)
+    for i in range(2):
+        _add(runtime, f"other-{i}", f"Worker pool size {i}.", run=False)
+    runtime.acceptance.close_open("test")
+    _drain(runtime)
+    original = store.staged_episode_ids("test")
+    first = set(original[:2])
+    assert runtime.flush("test")["formation"]["deferred"]
+    queue = store.staged_episode_ids("test")
+    assert set(queue[-2:]) == first
+    runtime.hub = _staging_hub()
+    assert runtime.flush("test")["staged_remaining"] == 0
+    batches = [
+        {e["id"] for e in call.args[2]["episodes"]}
+        for call in runtime.hub.write.call_args_list
+        if call.args[0] == "episode.formation"
+    ]
+    assert batches == [set(original[2:]), first]
