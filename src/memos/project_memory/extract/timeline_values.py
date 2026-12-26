@@ -35,21 +35,3 @@ def unsupported_values(content: str, evidence: str) -> list[str]:
     """Check identifiers and paths independently of the reported values."""
     missing = unwitnessed_tokens(content, evidence, check_numbers=False)
     return sorted(missing | (_values(content) - _values(evidence)))
-
-
-def supported_repair(content: str, quote: str, original: str) -> bool:
-    """A repair has no message context. Reuse only the original verified label."""
-    versions = list(VERSION.finditer(content))
-    checked = VERSION.search(original)
-    if (
-        len(versions) == 1
-        and checked
-        and checked.span() == versions[0].span()
-        and original.startswith(content[: checked.end()])
-    ):
-        # Only the version and an optional project code may come from the
-        # unchanged prefix. Never exempt other quantities before the version.
-        prefix = content[: versions[0].end()]
-        if not _values(prefix) - {versions[0][0]}:
-            quote += "\n" + prefix
-    return not unsupported_values(content, quote)

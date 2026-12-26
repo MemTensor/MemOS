@@ -221,7 +221,7 @@ _KEY = re.compile(
 def _apply_timeline(
     topic: dict, episodes: list[dict], enabled: frozenset[str]
 ) -> tuple[list[dict], dict[str, dict]]:
-    """Apply Timeline drafts in order, keeping all Decisions as context."""
+    """Append Timeline drafts by stable ID, independent of Decision processing."""
     ordered = sorted(
         (
             (ep, draft)
@@ -232,24 +232,20 @@ def _apply_timeline(
         ),
         key=lambda pair: (timeline_order(pair[1]), pair[0]["id"], pair[1]["draft_id"]),
     )
-    # Use all the input decisions, including later statements, already committed drafts
-    # and the decisions handled by plan_status.
-    decisions = [
-        *topic.get("decisions", []),
-        *(draft for ep in episodes for draft in ep["drafts"] if draft["kind"] == "decision"),
-    ]
+    events = []
     written: dict[str, dict] = {}
     for episode, draft in ordered:
         if draft["kind"] != "timeline":
             continue
-        touched: set[str] = set()
-        prepare_timeline(topic, episode, draft, touched, decisions=decisions)
+        event = prepare_timeline(topic["id"], episode, draft)
+        events.append(event)
         written[draft["draft_id"]] = {
             "kind": draft["kind"],
             "episode_id": episode["id"],
-            "entries": sorted(touched),
+            "entries": [event["id"]],
         }
-    if topic.get("timeline"):
+    if events:
+        topic["timeline"] = _extend(topic.get("timeline") or [], events, "timeline")
         topic["timeline"].sort(key=timeline_order)
     return [draft for _, draft in ordered], written
 

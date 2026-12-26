@@ -2,7 +2,6 @@
 
 import pytest
 
-from memos.project_memory.extract.repair import repair_draft
 from tests.project_memory.test_contextual_identifiers import extract, row
 
 
@@ -48,31 +47,3 @@ def test_short_quote_preserves_written_values_and_rejects_changed_claims(origina
     result = extract([message], quote, f"Atlas V2.0 已按 {changed} 的限制暂停。")
     assert not result["drafts"]
     assert result["draft_notes"][0]["reason"] == "timeline_unwitnessed_value"
-
-
-@pytest.mark.parametrize(
-    ("source", "replacement", "accepted"),
-    [
-        ("Atlas V2.0", "Atlas V2.0 灰度已暂停在 12%。", True),
-        ("Atlas V2.0.1", "Atlas V2.0 灰度已暂停在 12%。", False),
-        ("Atlas V2.0", "Atlas V3.0 灰度已暂停在 12%。", False),
-        ("Atlas V2.0", "Orion V2.0 灰度已暂停在 12%。", False),
-        ("Atlas V2.0", "Atlas V2.0 灰度已暂停在 12%，失败 0 次。", False),
-        ("HX731 V2.0", "HX731 V2.0 灰度已暂停在 12%。", True),
-        ("HX731 V2.0", "HX732 V2.0 灰度已暂停在 12%。", False),
-        ("Atlas V2.0", "灰度已暂停在 -12%。", False),
-        ("Atlas V2.0", "灰度已暂停在 13%。", False),
-    ],
-)
-def test_repair_can_retain_only_the_previously_checked_label(source, replacement, accepted):
-    quote = "灰度在 12% 暂停。"
-    message = row("result", "user", f"{source} 发布记录。{quote}")
-    (original,) = extract([message], quote, f"{source} {quote}")["drafts"]
-
-    class Repair:
-        def write(self, scope, prompt, inputs):
-            return {"draft": {"content": replacement, "verified_change": True}}
-
-    result = repair_draft(Repair(), original, "retry")
-    assert result["quote"] == quote
-    assert result["content"] == (replacement if accepted else original["content"])

@@ -101,18 +101,6 @@ def test_product_name_in_request_does_not_override_model_language_verdict():
     assert result["drafts"][0]["content"] == quote
 
 
-@pytest.mark.parametrize("broken", ["The service was restored.", '{"status":"ok"}'])
-def test_repair_cannot_change_language_or_copy_raw_output(broken):
-    draft = dict(_output("服务已恢复。", "Service restored.")["drafts"][0], draft_id="d")
-
-    class Repair:
-        def write(self, scope, prompt, inputs):
-            assert "language of the user's input" in prompt
-            return {"draft": {"content": broken}}
-
-    assert repair_draft(Repair(), draft, "retry") == draft
-
-
 def test_raw_json_alone_cannot_witness_a_made_up_event():
     quote = '{"status":"success"}'
     writer = Writer(_output("导出已完成。", quote))
@@ -314,24 +302,6 @@ def test_valid_timeline_needs_no_verdict():
     assert _extract(writer, "请检查发布。", _PAUSED)["drafts"][0]["content"] == _PAUSED
 
 
-def test_repair_cannot_turn_a_conditional_clause_into_an_event():
-    draft = dict(
-        _output("发布闸门已配置。", "暂停发布")["drafts"][0],
-        draft_id="d",
-        message_text=_RULE,
-        source_refs=[{"start": _RULE.index("暂停发布"), "end": len(_RULE) - 1}],
-    )
-
-    class Repair:
-        def write(self, scope, prompt, inputs):
-            return {"draft": {"content": _PAUSED}}
-
-        def judge(self, scope, state, questions):
-            return {k: Answer(k, "yes") for k in questions}
-
-    assert repair_draft(Repair(), draft, "retry") == draft
-
-
 def test_repeated_state_after_an_intervening_change_survives_extraction_and_merge():
     from memos.project_memory.add_merge import prepare_merge
     from tests.project_memory.test_add_merge import plan_for
@@ -437,22 +407,11 @@ def test_backfilled_episode_does_not_use_a_newer_episode_as_its_past():
         assert not inputs.get("previous_summary")
 
 
-def test_repair_can_confirm_a_change_without_rejudging():
+def test_repair_replays_the_original_timeline_without_a_model_call():
     draft = dict(_output("服务已恢复。", "Service restored.")["drafts"][0], draft_id="d")
 
     class Repair:
         def write(self, scope, prompt, inputs):
-            assert "verified_change" in prompt
-            return {"draft": {"content": "服务运行已恢复。", "verified_change": True}}
+            pytest.fail("Timeline insert must not invoke draft repair")
 
-    assert repair_draft(Repair(), draft, "retry")["content"] == "服务运行已恢复。"
-
-
-def test_repair_cannot_certify_a_value_absent_from_the_quote():
-    draft = dict(_output("服务已恢复。", "Service restored.")["drafts"][0], draft_id="d")
-
-    class Repair:
-        def write(self, scope, prompt, inputs):
-            return {"draft": {"content": "服务已恢复，运行了 20 分钟。", "verified_change": True}}
-
-    assert repair_draft(Repair(), draft, "retry") == draft
+    assert repair_draft(Repair(), draft, "retry") is draft
