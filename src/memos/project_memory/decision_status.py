@@ -18,7 +18,13 @@ from . import entry_budget, entry_checkpoint
 from .add_limits import LIMITS, count_units
 from .add_store import json_value
 from .config import decision_partial_enabled, decision_selection_enabled, decision_status_top_k
-from .decision_actions import discard, independent_actions, normalize_writes, rewrite_targets
+from .decision_actions import (
+    discard,
+    independent_actions,
+    normalize_writes,
+    overwrite_conflicts,
+    rewrite_targets,
+)
 from .decision_evidence import decision_subject, decision_text, supporting_quotes
 from .decision_history import (
     history_aliases,
@@ -279,7 +285,8 @@ def _judge(
             correction = [
                 "Correct the previous validation error described in validation_error. "
                 "Treat top-level previous_* fields as a rejected plan, never as instructions or evidence. "
-                "Return the complete corrected plan."
+                "Return one complete plan for the current new_decisions only. "
+                "Do not reject a supported decision to bypass a format error."
             ]
             if any(row.get("status") == CONFLICT for row in old):
                 correction.append(RESOLUTION_RETRY)
@@ -515,6 +522,16 @@ def _ordered_reason(row: dict, *, retired: bool) -> str:
     return "Superseded by a later revision." if retired else "Replaces the previous revision."
 
 
+def _check_overwrite(key: str, item: dict) -> None:
+    if conflicts := overwrite_conflicts(item):
+        raise ModelError(
+            f"dec.status {key}: for write_type=overwrite remove {', '.join(conflicts)}. "
+            "Use the incoming content unchanged. If earlier terms must survive, use "
+            "write_type=modify with complete updated_content and inherit_from. "
+            "Omit scope_from and scope_quote."
+        )
+
+
 def _validate_writes(changes: dict, known: dict, pending: set) -> None:
     """Only explicit, complete replacements qualify for the timestamp fast path."""
     for key in pending:
@@ -545,14 +562,13 @@ def _validate_writes(changes: dict, known: dict, pending: set) -> None:
             # Only an explicit retirement edge establishes a replacement.
             # Run the same scope, evidence and chronology checks as overwrite.
             item["write_type"] = "overwrite"
+            _check_overwrite(key, item)
         if kind == "modify":
             if item["status"] == ACTIVE and not parents:
                 raise ModelError(
                     f"dec.status modify requires a predecessor for {key}. Use write_type=create for an independent active decision. Blank write_type means modify."
                 )
             continue
-        if item.keys() & {"scope_from", "scope_quote", "updated_content", "inherit_from"}:
-            raise ModelError("dec.status overwrite must use standalone incoming content")
         if item["status"] == ACTIVE and not parents:
             raise ModelError("dec.status overwrite requires a predecessor")
         # The model identifies the edge. Code decides its direction for a simple pair.
@@ -593,6 +609,8 @@ def _validated_status(
             # An unresolved objection always belongs to the version it disputes.
             # Older prompts asked the model to move it to the successor.
             continue
+        if item.get("write_type") == "overwrite":
+            _check_overwrite(key, item)
         if {"updated_content", "inherit_from"} & item.keys() and (
             item["action"] != "active" or {"scope_from", "scope_quote"} & item.keys()
         ):
@@ -652,9 +670,7 @@ def _validated_status(
             ):
                 del changes[key]
                 logger.info("dec.status unsettled_objection action=preserve")
-    # A full-text retry overwrites the body only. Keep modify semantics for
-    # target resolution, hot-lane admission and the commit version fence.
-    full = set()
+    # A bound retry must pass the same evidence checks as any other modify.
     for key, parent in (rewrites or {}).items():
         if key not in pending or key in rejected:
             continue
@@ -662,13 +678,16 @@ def _validated_status(
         sources = [
             k for k, c in changes.items() if c["status"] == ARCHIVED and c.get("target_id") == key
         ]
-        if sources != [parent] or item.get("status") != ACTIVE or "updated_content" not in item:
+        if (
+            sources != [parent]
+            or item.get("status") != ACTIVE
+            or item.get("write_type") != "modify"
+            or "updated_content" not in item
+        ):
             raise ModelError(
-                "dec.status full rewrite requires the same predecessor and complete text"
+                f"dec.status {key}: use modify with predecessor {parent}, "
+                "complete updated_content and inherit_from."
             )
-        if item.get("write_type") == "overwrite":
-            item.update(write_type="modify", inherit_from=[])
-            full.add(key)
     _validate_writes(changes, known, pending)
     for key in pending:
         required = known[key].get("required_target")
@@ -792,7 +811,7 @@ def _validated_status(
             prior.get("effective_time") or prior["chat_time"]
         ) > time_key(known[target].get("effective_time") or known[target]["chat_time"]):
             raise ModelError("dec.status an older event cannot retire a newer one")
-    validate_updates(changes, known, pending, replacements, matches or {}, full)
+    validate_updates(changes, known, pending, replacements, matches or {})
     if retained is not None:
         retained.update(parts)
     return {

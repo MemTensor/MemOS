@@ -19,7 +19,6 @@ def validate_updates(
     pending: set,
     splits: dict,
     matches: dict,
-    full: set[str] | None = None,
 ) -> None:
     """Only an active successor can use evidence from its archived predecessors."""
     split_targets = {key for targets in splits.values() for key in targets}
@@ -75,10 +74,6 @@ def validate_updates(
             or count_units(text) > LIMITS.decision
         ):
             raise ModelError("dec.status updated_content requires a complete active replacement")
-        if full and key in full:
-            # The model supplied a whole body. Never attach rejected source spans.
-            item["updated_content"] = text.strip()
-            continue
         refs = item.get("inherit_from")
         if (
             not isinstance(refs, list)

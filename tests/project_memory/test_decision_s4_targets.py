@@ -290,7 +290,9 @@ def test_rewritten_content_waits_for_modify_lane(setup, monkeypatch, busy):
         key = data["new_decisions"][0]["id"]
         actions = modify(old, key)
         if "validation_error" in data:
-            actions[1].update(write_type="overwrite", updated_content=full)
+            actions[1].update(
+                write_type="modify", updated_content=full, inherit_from=[old[0]["id"]]
+            )
         else:
             actions[1].update(updated_content="pool", inherit_from=["missing"])
         return {"actions": actions, "partial_replacements": []}

@@ -306,3 +306,15 @@ def test_group_context_cannot_override_or_spread_to_multiple_rules():
     assert decision.expand_rules([{**group, "rules": [first]}])[0]["context"] == []
     rules = decision.expand_rules([{**group, "rules": [first, {"quote": "second"}]}])
     assert "context" not in rules[1]
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_selection_and_late_instructions_follow_the_shared_write_rules(partial):
+    base = decision_prompts.status_prompt(screened=False, partial=partial)
+    extended = decision_prompts.status_prompt(
+        screened=True, partial=partial, late=True, inline=True
+    )
+    assert split_prompt(extended)[0].startswith(split_prompt(base)[0])
+    assert "scope_quote" in base
+    assert "the usual case" not in base and "modify: rare" not in base
+    assert 'write_type "overwrite", updated_content' not in decision_prompts.REWRITE_RETRY
