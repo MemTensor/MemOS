@@ -49,7 +49,15 @@ def cards(add_store, space):
 
 
 def prepare(
-    store, space, did, *replies, topics="A", sibling=None, conversation_id=None, draft=None
+    store,
+    space,
+    did,
+    *replies,
+    topics="A",
+    sibling=None,
+    conversation_id=None,
+    draft=None,
+    retry=None,
 ):
     plan = plan_with()
     plan.update(space_id=space, attachment={"created_topic_ids": []})
@@ -66,7 +74,7 @@ def prepare(
         if sibling:
             ep["drafts"].append({**ep["drafts"][0], "draft_id": "zzz"})
             plan["entry_routes"]["zzz"] = list(topics)
-    calls = iter([list(replies), [sibling]])
+    calls = iter([list(replies), [retry or sibling]])
     return prepare_merge(Hub(lambda ids: next(calls)), plan, store=store)
 
 
@@ -264,12 +272,15 @@ def test_split_authorizes_new_evidence_without_requiring_historical_episode(
             add_commit._bound_episodes(cur, changes, plan)
 
 
-def test_invalid_branch_scope_does_not_change_or_duplicate_a_card(cards, space):
+def test_invalid_branch_scope_preserves_draft_without_changing_shared_card(cards, space):
     share(cards)
     changes = prepare(cards, space, "local", {**change(why="仅限 A"), "topic_ids": ["C"]})
     assert not write(cards, changes)
-    assert changes["draft_entries"]["local"]["dropped"]
-    assert under(cards, "A")["id"] == under(cards, "B")["id"] == "X"
+    (key,) = changes["draft_entries"]["local"]["entries"]
+    assert key not in ("X", "Y")
+    assert stored(cards, key)["topic_ids"] == ["A"]
+    assert stored(cards, "X")["extra"]["item_version"] == 1
+    assert under(cards, "B")["id"] == "X"
 
 
 def test_two_deferred_edits_do_not_turn_queue_wait_into_a_conflict(cards, space, monkeypatch):
@@ -490,3 +501,24 @@ def test_queued_edit_can_still_create_its_branch_if_no_split_yet(cards, space, m
     assert under(cards, "B")["id"] == "X"
     assert not under(cards, "B")["extra"]["card"]["why"]
     assert under(cards, "A")["extra"]["card"]["why"] == "排队更新"
+
+
+def test_rewrite_preserves_initial_topic_scope_when_model_only_returns_text(cards, space):
+    share(cards)
+    partial = {**action("X", "update"), "topic_ids": ["A"]}
+    retry = {"target_id": "X", "card": {"apply_steps": "只更新 A"}}
+    changes = prepare(cards, space, "local", partial, topics="AB", retry=retry)
+    assert not write(cards, changes)
+    assert under(cards, "A")["extra"]["card"]["apply_steps"] == "只更新 A"
+    assert under(cards, "B")["extra"]["card"]["apply_steps"] == "检查连接池"
+
+
+def test_invalid_rewrite_persists_draft_under_the_original_version_fence(cards, space):
+    first = action("X", "update")
+    fallback = prepare(cards, space, "edit", first, retry=first)
+    assert not write(cards, fallback)
+    row = stored(cards)["extra"]
+    assert row["item_version"] == 2
+    assert row["history"][0]["card"]["apply_steps"] == "检查连接池"
+    assert row["card"]["apply_steps"] == "先查连接池上限"
+    assert row["sources"][-1]["conversation_id"] == "edit"
