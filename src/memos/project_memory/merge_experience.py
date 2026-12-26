@@ -596,6 +596,10 @@ def _prepare_experience(
     unavailable = set()
     for candidate in candidates:
         edit = (draft.get("experience_actions") or {}).get(candidate.id)
+        if edit and edit.get("preserve_draft"):
+            # The original target still exists but changed before commit. Omit
+            # this action so the shared draft is inserted once if no sibling wrote it.
+            continue
         view, pinned = experience_history.addressed(
             candidate, redacted, (edit or {}).get("target_revision_id")
         )
