@@ -458,12 +458,8 @@ def test_only_ambiguous_drafts_wait_for_their_candidate_scores(store):
             sleep(0.02)
         pytest.fail("Unrelated S4 work stalled")
 
-    from memos.project_memory.add_merge import prepare_merge
-
     with ThreadPoolExecutor(1) as pool:
-        future = pool.submit(
-            prepare_entries, StepContext(store, hub), plan, lambda p: prepare_merge(hub, p), run=run
-        )
+        future = pool.submit(prepare_entries, StepContext(store, hub), plan, run=run)
         try:
             topics = wait_for(
                 lambda ts: ts["Connection pool"]["timeline"] and ts["Unrelated"]["timeline"]

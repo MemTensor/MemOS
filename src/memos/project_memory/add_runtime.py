@@ -35,11 +35,10 @@ from .add_algorithm import (
     organize_staged,
     recall_formation_candidates,
 )
-from .add_attachment import pending_formation_plans, pending_formation_spaces, refresh_topic_plan
+from .add_attachment import pending_formation_plans, pending_formation_spaces
 from .add_attachments import AttachmentParser
 from .add_commit import DraftWitnessError, EpisodeFenceError, commit_formation
-from .add_index import index_changeset
-from .add_merge import StaleSnapshot, attach_metadata, prepare_merge
+from .add_merge import StaleSnapshot
 from .add_queue import AddQueue, QueueSettings
 from .add_queue.recovery import AddRecovery
 from .add_queue.steps import EntryStep, ExtractStep, SegmentStep, StepContext, TopicStep
@@ -48,8 +47,7 @@ from .config import s4_settings
 from .entry_budget import guarded
 from .entry_checkpoint import checkpoints
 from .entry_conflicts import conflict_expired, emit, retry_reason, wait_events
-from .entry_groups import refresh_candidates
-from .entry_hot import acquire, carry_deferred, queues
+from .entry_hot import acquire, queues
 from .entry_publish import prepare_entries
 from .entry_retry import failure_reason, request_outage
 from .formation_run import FormationPlanning, FormationRun, formation_session
@@ -519,20 +517,6 @@ class EpisodeAddRuntime:
             intake.finish(success, pool_busy=busy)
         return self._complete_formation(plan, force=force)
 
-    def _prepare_formation(self, plan: dict) -> dict:
-        if plan.get("attachment"):
-            plan = refresh_topic_plan(self.store, plan, embedder=self.embedder)
-            plan = attach_metadata(self.hub, plan)
-        changeset = index_changeset(
-            prepare_merge(self.hub, plan, store=self.store, embedder=self.embedder),
-            self.embedder,
-            self.store.dim,
-            model_id=self.embedding_model_id,
-            cache=self.context.projection_cache,
-        )
-        refresh_candidates(self.store, changeset)
-        return changeset
-
     def _complete_formation(
         self, plan: dict, *, force: bool = False, planning: FormationPlanning | None = None
     ) -> dict[str, Any]:
@@ -555,10 +539,13 @@ class EpisodeAddRuntime:
         self, plan: dict, *, force: bool, planning: FormationPlanning | None = None
     ) -> dict[str, Any]:
         outcome = {"space_id": plan["space_id"], "ran": False}
+        ctx = replace(
+            self.context, embedder=self.embedder, embedding_model_id=self.embedding_model_id
+        )
         if not plan.get("attachment"):
             if planning is None:
                 raise StaleSnapshot("Missing Formation planning claim")
-            changeset = self._prepare_formation(plan)
+            changeset = prepare_entries(ctx, plan)
             changeset["planning_owner"] = planning.owner
             changeset["planning_token"] = planning.token
             committed = commit_formation(self.store, changeset)
@@ -593,23 +580,12 @@ class EpisodeAddRuntime:
                     checkpoints(run.state["records"], run.persist),
                 ):
                     changeset = guarded(
-                        lambda: prepare_entries(
-                            replace(
-                                self.context,
-                                embedder=self.embedder,
-                                embedding_model_id=self.embedding_model_id,
-                            ),
-                            plan,
-                            self._prepare_formation,
-                            run=run,
-                            deferred=deferred,
-                        ),
+                        lambda: prepare_entries(ctx, plan, run=run, deferred=deferred),
                         lambda: None,
                         120,
                     )
                 changeset["formation_token"] = run.token
                 changeset["hot_until"] = run.hot_until
-                carry_deferred(changeset, deferred)
                 phase = "commit"
                 committed = commit_formation(self.store, changeset)
                 emit(wait_events(changeset, changeset.get("deferred_failures", [])))

@@ -17,6 +17,7 @@ import pytest
 
 from dotenv import dotenv_values
 
+from memos.project_memory import entry_publish
 from memos.project_memory.add_queue import QueueSettings
 from memos.project_memory.add_runtime import EpisodeAddRuntime, RuntimeSettings
 from memos.project_memory.judge import Answer, ModelError
@@ -423,7 +424,7 @@ def test_flush_resumes_unreceipted_plan_then_forms_new_backlog(store, project_db
     runtime = _settled_runtime(store, project_db, hub)
     ready = {ep["id"] for ep in store.read_staged("test")}
     with monkeypatch.context() as patch:
-        patch.setattr(add_runtime, "prepare_merge", Mock(side_effect=ConnectionError))
+        patch.setattr(entry_publish, "_finish", Mock(side_effect=ConnectionError))
         assert runtime.flush("test")["formation"]["reason"] == "STORE_UNAVAILABLE"
     assert project_db.list_topics("test").total == 1
     (published,) = project_db.list_topics("test", published_only=True).items
@@ -693,12 +694,12 @@ def test_quiet_scan_resumes_attached_formation_without_regrouping(store, project
     hub = _staging_hub()
     runtime = _settled_runtime(store, project_db, hub)
 
-    def interrupt(_hub, _plan, *, store, embedder):
-        assert embedder is runtime.embedder
+    def interrupt(ctx, _plan):
+        assert ctx.embedder is runtime.embedder
         raise ConnectionError("worker stopped after durable Topic assignment")
 
     with monkeypatch.context() as patch:
-        patch.setattr(add_runtime, "prepare_merge", interrupt)
+        patch.setattr(entry_publish, "_finish", interrupt)
         assert runtime.flush("test")["formation"]["reason"] == "STORE_UNAVAILABLE"
     # The moved Episodes stay staged: their receipt is written by the carrier's S4, which the
     # interruption skipped.
@@ -1213,7 +1214,7 @@ def test_formation_isolates_poison_episode_and_continues_in_same_scan(
     if failure in {"witness", "prepare"}:
         first, bad = bad, first
     write = hub.write.side_effect
-    merge = add_runtime.prepare_merge
+    merge = entry_publish._finish
     seen = []
 
     def fail_if_bad(ids):
@@ -1230,10 +1231,10 @@ def test_formation_isolates_poison_episode_and_continues_in_same_scan(
             fail_if_bad([e["id"] for e in inputs["episodes"]])
         return write(scope, prompt, inputs)
 
-    def prepare(hub, plan, **kwargs):
+    def prepare(ctx, plan):
         if failure in {"merge", "prepare"} and plan.get("formation"):
             fail_if_bad([ep["id"] for a in plan["assignments"] for ep in a["episodes"]])
-        return merge(hub, plan, **kwargs)
+        return merge(ctx, plan)
 
     attach = add_runtime.FormationPlanning.attach
 
@@ -1244,7 +1245,7 @@ def test_formation_isolates_poison_episode_and_continues_in_same_scan(
 
     monkeypatch.setattr(add_runtime.FormationPlanning, "attach", check_witness)
     hub.write.side_effect = plan
-    monkeypatch.setattr(add_runtime, "prepare_merge", prepare)
+    monkeypatch.setattr(entry_publish, "_finish", prepare)
     for _ in range(2):
         assert not _runtime(store, project_db, hub, formation_count=1).form_space("test")["ran"]
     result = _runtime(store, project_db, hub, formation_count=1).form_space("test")
@@ -1277,7 +1278,7 @@ def test_formation_budget_survives_restarts_and_force_can_resume(store, project_
         raise ModelError("provider payload")
 
     with monkeypatch.context() as patch:
-        patch.setattr(add_runtime, "prepare_merge", bad)
+        patch.setattr(entry_publish, "_finish", bad)
         for i in range(5):
             result = _runtime(store, project_db, hub).form_space("test", force=i == 0)
             assert not result["ran"] and result["reason"] == "MODEL_CALL_FAILED"
@@ -1734,8 +1735,6 @@ def test_partial_topic_ids_do_not_skip_isolated_overview_retries(store, project_
 
 
 def test_formation_cannot_release_a_retry_after_its_lease_expires(store, project_db, monkeypatch):
-    from memos.project_memory import add_runtime
-
     runtime = _settled_runtime(store, project_db, _staging_hub())
 
     def interrupt(*args, **kwargs):
@@ -1747,7 +1746,7 @@ def test_formation_cannot_release_a_retry_after_its_lease_expires(store, project
         raise ModelError("provider timed out")
 
     with monkeypatch.context() as patch:
-        patch.setattr(add_runtime, "prepare_merge", interrupt)
+        patch.setattr(entry_publish, "_finish", interrupt)
         result = runtime.form_space("test")
         assert not result["ran"] and result["reason"] == "FORMATION_CONFLICT"
     assert runtime.form_space("test")["ran"]
