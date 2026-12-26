@@ -1279,12 +1279,7 @@ def plan_status(
     # incoming draft independently when there is no usable replacement edge.
     for label, change in list(changes.items()):
         if "reject" in change:
-            changes[label] = {
-                "status": ACTIVE,
-                "write_type": "create",
-                "target_id": None,
-                "reason": "No usable target. Kept the original draft.",
-            }
+            changes[label] = standalone_draft()
     joins = {by_label[k]: by_label[c["join"]] for k, c in changes.items() if "join" in c}
     if joins:
         extra["joins"] = joins
@@ -1339,6 +1334,16 @@ def plan_status(
             snapshot.pop(r["id"], None)
             extra["basis"].pop(r["id"], None)
     return {"grouped": True, "snapshot": snapshot, "rows": rows, "updates": updates, **extra}
+
+
+def standalone_draft() -> dict:
+    """Publish the extracted text without touching an unresolved target."""
+    return {
+        "status": ACTIVE,
+        "write_type": "create",
+        "target_id": None,
+        "reason": "No usable target. Kept the original draft.",
+    }
 
 
 def _metadata(change: dict, split: dict | None) -> dict:
