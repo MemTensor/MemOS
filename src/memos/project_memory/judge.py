@@ -208,14 +208,15 @@ def _invalid_number(value: str) -> None:
     raise ModelOutputError("Non-finite Decision JSON number")
 
 
-def _strict_json_object(text: str) -> dict[str, Any]:
+def _strict_json_object(text: str, scope: str) -> dict[str, Any]:
     """Never rescue a nested answer from a truncated or ambiguous write plan."""
     body = text.strip()
     if fenced := re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", body, re.DOTALL):
         body = fenced.group(1)
     result = json.loads(body, object_pairs_hook=_unique_fields, parse_constant=_invalid_number)
     if not isinstance(result, dict):
-        raise ModelOutputError("Expected one complete JSON object")
+        label = "Formation" if scope == "episode.formation" else "Decision"
+        raise ModelOutputError(f"Expected one complete {label} JSON object")
     return result
 
 
@@ -357,7 +358,7 @@ class LLMBackend:
                     raw = _generate(self.llm, messages, timeout)
                 parsing = True
                 if strict:
-                    return _strict_json_object(raw)
+                    return _strict_json_object(raw, scope)
                 if scope == "exp.merge":
                     result = json.loads(
                         _FENCE.sub("", raw.strip()),
