@@ -17,6 +17,7 @@ import pytest
 
 from dotenv import dotenv_values
 
+from memos.project_memory import entry_publish
 from memos.project_memory.add_queue import QueueSettings
 from memos.project_memory.add_runtime import EpisodeAddRuntime, RuntimeSettings
 from memos.project_memory.judge import Answer, ModelError
@@ -72,9 +73,26 @@ def _drain(runtime):
     return drain(runtime.db, runtime.steps)
 
 
+def _confirmed(topic_id):
+    return {
+        "attachments": [
+            {
+                "topic_id": topic_id,
+                "relationship": "same_work",
+                "same_deliverable": True,
+                "positive_basis": "same_goal",
+                "independently_deliverable": False,
+                "affects_existing_decisions": True,
+            }
+        ]
+    }
+
+
 def _staging_hub(*, cluster=True, formation_error=False):
     """A hub that stages every Episode and clusters all of them when asked."""
     hub = model_hub()
+
+    pending = []
 
     def write(scope, _prompt, inputs):
         if scope == "episode.summary" or scope.startswith("episode.extract."):
@@ -94,6 +112,9 @@ def _staging_hub(*, cluster=True, formation_error=False):
                 },
             )
         if scope == "episode.assign":
+            if inputs["episode_summary"] in pending:
+                pending.remove(inputs["episode_summary"])
+                return _confirmed(inputs["candidates"][0]["id"])
             return {"attachments": []}
         if scope == "episode.formation":
             if formation_error:
@@ -106,15 +127,13 @@ def _staging_hub(*, cluster=True, formation_error=False):
                     ],
                 }
             ids = [ep["id"] for ep in inputs["episodes"]]
-            if inputs["phase"] == "match":
+            if inputs["existing_topics"]:
+                pending.extend(ep["summary"] for ep in inputs["episodes"])
                 return {
-                    "clusters": [
-                        {
-                            "episode_ids": ids,
-                            "topic_id": inputs["existing_topics"][0]["id"],
-                            "same_deliverable": True,
-                        }
-                    ]
+                    "clusters": [],
+                    "remain_staged": [
+                        {"episode_id": eid, "reason": "existing_work"} for eid in ids
+                    ],
                 }
             return {
                 "clusters": [
@@ -225,7 +244,7 @@ def test_flush_closes_open_episodes_and_forms_the_tail_batch(store, project_db):
     second = runtime.flush("test")
     assert second["pending_episode_ids"] == []
     formation = second["formation"]
-    assert formation["ran"] is True and formation["formation_version"] == 1
+    assert formation["ran"] is True and "formation_version" not in formation
     (topic,) = store.read_topics("test")
     assert formation["created_topic_ids"] == [topic["id"]]
     assert sorted(formation["moved"].values()) == [topic["id"], topic["id"]]
@@ -364,7 +383,7 @@ def test_flush_visits_each_ready_episode_once_across_pages(store, project_db, ke
                         {"episode_id": eid, "reason": "ambiguous"} for eid in batches[0]
                     ],
                 }
-            response = write(scope, prompt, inputs)
+            response = write(scope, prompt, {**inputs, "existing_topics": []})
             response["clusters"][0]["name"] = f"Pool settings {len(batches)}"
             return response
         return write(scope, prompt, inputs)
@@ -373,8 +392,8 @@ def test_flush_visits_each_ready_episode_once_across_pages(store, project_db, ke
     result = runtime.flush("test")
     formation = result["formation"]
     assert formation["ran"], result
-    assert list(map(len, batches)) == [50, 2]
-    assert batches[0] | batches[1] == ready
+    assert list(map(len, batches)) == [12, 12, 12, 12, 4]
+    assert set().union(*batches) == ready
     kept = batches[0] if keep_first_page else set()
     assert set(formation["moved"]) == ready - kept
     assert formation["staged"] == len(ready)
@@ -423,7 +442,7 @@ def test_flush_resumes_unreceipted_plan_then_forms_new_backlog(store, project_db
     runtime = _settled_runtime(store, project_db, hub)
     ready = {ep["id"] for ep in store.read_staged("test")}
     with monkeypatch.context() as patch:
-        patch.setattr(add_runtime, "prepare_merge", Mock(side_effect=ConnectionError))
+        patch.setattr(entry_publish, "_finish", Mock(side_effect=ConnectionError))
         assert runtime.flush("test")["formation"]["reason"] == "STORE_UNAVAILABLE"
     assert project_db.list_topics("test").total == 1
     (published,) = project_db.list_topics("test", published_only=True).items
@@ -478,7 +497,20 @@ def test_first_staged_episode_can_publish_on_the_next_scan(store, project_db):
     assert store.staged_count("test") == 0
 
 
+def _seed_participation(store, users, count):
+    with store.transaction() as cur:
+        cur.execute(
+            """INSERT INTO topics (id, space_id, topic_name, topic_summary, topic_description,
+                                   first_chat_time, last_chat_time, sources)
+               SELECT 't' || i, 'test', 'Report ' || i, 'Report', '', now(), now(),
+                      jsonb_build_array(jsonb_build_object('user_ids', %s::text[]))
+               FROM generate_series(1, %s) i""",
+            (users, count),
+        )
+
+
 def test_formation_uses_new_staged_arrivals_across_workers(store, project_db):
+    _seed_participation(store, [f"user-{i}" for i in range(17)], 25)
     hub = _staging_hub(cluster=False)
     runtime = _runtime(store, project_db, hub)
 
@@ -495,16 +527,19 @@ def test_formation_uses_new_staged_arrivals_across_workers(store, project_db):
     assert _runtime(store, project_db, hub).form_space("test")["reason"] == "NOT_DUE"
     stage(2, 3)
     assert runtime.form_space("test")["reason"] == "NOT_DUE"
-    stage(3, 4)
+    stage(3, 7)
     assert runtime.form_space("test")["ran"]
 
-    with store.transaction() as cur:
-        cur.execute("UPDATE spaces SET formation_version=10 WHERE id='test'")
-    stage(4, 9)
+    stage(7, 12)
     assert store.read_space("test")["staged_since_last_formation"] == 5
     assert runtime.form_space("test")["reason"] == "NOT_DUE"
-    stage(9, 14)
+    stage(12, 17)
     assert _runtime(store, project_db, hub).form_space("test")["ran"]
+    # Six new records and six retries fit on the page. Only these lose their
+    # awaiting flag. The rest still count towards the next trigger.
+    assert store.read_space("test")["staged_since_last_formation"] == 4
+    runtime.now = lambda: store.read_space("test")["last_formation_at"] + timedelta(hours=1)
+    assert runtime.form_space("test")["ran"]
     assert store.read_space("test")["staged_since_last_formation"] == 0
 
 
@@ -547,7 +582,6 @@ def test_formation_volume_counts_filed_episodes_once_across_spaces(store, projec
         ):
             triggered.append((minute, len(staged)))
             space["last_formation_at"] = now
-            space["formation_version"] += 1
             staged.clear()
     assert triggered == [(54, 5), (84, 5)]
     assert store.recent_episode_count("test", start + timedelta(minutes=120)) == 0
@@ -613,15 +647,16 @@ def test_forced_flush_does_not_age_unclustered_episodes(store, project_db):
     assert result["staged_remaining"] == 2
 
 
-def test_failed_quiet_formation_backs_off_but_flush_still_runs(store, project_db):
+def test_failed_quiet_formation_waits_for_next_interval_but_flush_still_runs(store, project_db):
     runtime = _settled_runtime(
         store, project_db, _staging_hub(formation_error=True), formation_interval=3600
     )
     later = runtime.now() + timedelta(hours=2)
     runtime.now = lambda: later
     assert runtime.form_due_spaces() == []
-    assert runtime._backing_off("test")
-    assert runtime.form_space("test")["reason"] == "BACKING_OFF"
+    assert not runtime._backing_off("test")
+    runtime.now = lambda: store.read_space("test")["last_formation_at"]
+    assert runtime.form_space("test")["reason"] == "NOT_DUE"
     assert runtime.flush("test")["formation"]["reason"] == "FORMATION_MODEL_UNAVAILABLE"
 
 
@@ -693,12 +728,12 @@ def test_quiet_scan_resumes_attached_formation_without_regrouping(store, project
     hub = _staging_hub()
     runtime = _settled_runtime(store, project_db, hub)
 
-    def interrupt(_hub, _plan, *, store, embedder):
-        assert embedder is runtime.embedder
+    def interrupt(ctx, _plan):
+        assert ctx.embedder is runtime.embedder
         raise ConnectionError("worker stopped after durable Topic assignment")
 
     with monkeypatch.context() as patch:
-        patch.setattr(add_runtime, "prepare_merge", interrupt)
+        patch.setattr(entry_publish, "_finish", interrupt)
         assert runtime.flush("test")["formation"]["reason"] == "STORE_UNAVAILABLE"
     # The moved Episodes stay staged: their receipt is written by the carrier's S4, which the
     # interruption skipped.
@@ -802,6 +837,8 @@ def test_formation_reuses_topic_and_preserves_conflicting_decision(store, projec
     conflict = "I confirm the connection pool size should be 16."
     hub = model_hub()
 
+    pending = []
+
     def write(scope, _prompt, inputs):
         if scope == "episode.summary" or scope.startswith("episode.extract."):
             (message,) = inputs["episode"]
@@ -814,16 +851,28 @@ def test_formation_reuses_topic_and_preserves_conflicting_decision(store, projec
                 },
             )  # fmt: skip
         if scope == "episode.assign":
-            return {"attachments": []}
+            return _confirmed(pending.pop()) if pending else {"attachments": []}
         if scope == "episode.formation":
             target = next(iter(inputs["existing_topics"]), None)
             pool = [ep["id"] for ep in inputs["episodes"] if "pool" in ep["summary"]]
-            assignment = (
-                {"topic_id": target["id"], "same_deliverable": True}
-                if target
-                else {"name": "Connection pool", "independently_deliverable": True,
-                      "affects_existing_decisions": False}
-            )  # fmt: skip
+            if target:
+                pending.extend([target["id"]] * len(pool))
+                return {
+                    "clusters": [],
+                    "remain_staged": [
+                        {
+                            "episode_id": ep["id"],
+                            "reason": "existing_work" if ep["id"] in pool else "ambiguous",
+                        }
+                        for ep in inputs["episodes"]
+                    ],
+                }
+            assignment = {
+                "name": "Connection pool",
+                "deliverable": "Connection pool sizing",
+                "independently_deliverable": True,
+                "affects_existing_decisions": False,
+            }
             return {
                 "clusters": [{"episode_ids": [eid], **assignment} for eid in pool],
                 "remain_staged": [
@@ -1201,7 +1250,7 @@ def test_experience_extra_budget_is_independent(monkeypatch):
     assert runtime.context.experience_extra_budget == 73
 
 
-@pytest.mark.parametrize("failure", ["merge", "planning", "witness", "prepare"])
+@pytest.mark.parametrize("failure", ["merge", "prepare"])
 def test_formation_isolates_poison_episode_and_continues_in_same_scan(
     store, project_db, monkeypatch, failure
 ):
@@ -1210,41 +1259,22 @@ def test_formation_isolates_poison_episode_and_continues_in_same_scan(
     hub = _staging_hub()
     runtime = _settled_runtime(store, project_db, hub, formation_count=1)
     first, bad = [e["id"] for e in store.read_staged("test", background=True)]
-    if failure in {"witness", "prepare"}:
+    if failure == "prepare":
         first, bad = bad, first
-    write = hub.write.side_effect
-    merge = add_runtime.prepare_merge
+    merge = entry_publish._finish
     seen = []
 
-    def fail_if_bad(ids):
-        seen.append(ids)
-        if bad in ids:
-            if failure == "witness":
-                raise add_runtime.DraftWitnessError("missing evidence")
-            if failure == "prepare":
-                raise ValueError("invalid draft")
-            raise ModelError("cannot process this input")
+    def prepare(ctx, plan):
+        if plan.get("formation"):
+            ids = [ep["id"] for a in plan["assignments"] for ep in a["episodes"]]
+            seen.append(ids)
+            if bad in ids:
+                if failure == "prepare":
+                    raise ValueError("invalid draft")
+                raise ModelError("cannot process this input")
+        return merge(ctx, plan)
 
-    def plan(scope, prompt, inputs):
-        if failure == "planning" and scope == "episode.formation":
-            fail_if_bad([e["id"] for e in inputs["episodes"]])
-        return write(scope, prompt, inputs)
-
-    def prepare(hub, plan, **kwargs):
-        if failure in {"merge", "prepare"} and plan.get("formation"):
-            fail_if_bad([ep["id"] for a in plan["assignments"] for ep in a["episodes"]])
-        return merge(hub, plan, **kwargs)
-
-    attach = add_runtime.FormationPlanning.attach
-
-    def check_witness(self, proposal):
-        if failure == "witness":
-            fail_if_bad([ep["id"] for a in proposal["assignments"] for ep in a["episodes"]])
-        return attach(self, proposal)
-
-    monkeypatch.setattr(add_runtime.FormationPlanning, "attach", check_witness)
-    hub.write.side_effect = plan
-    monkeypatch.setattr(add_runtime, "prepare_merge", prepare)
+    monkeypatch.setattr(entry_publish, "_finish", prepare)
     for _ in range(2):
         assert not _runtime(store, project_db, hub, formation_count=1).form_space("test")["ran"]
     result = _runtime(store, project_db, hub, formation_count=1).form_space("test")
@@ -1277,7 +1307,7 @@ def test_formation_budget_survives_restarts_and_force_can_resume(store, project_
         raise ModelError("provider payload")
 
     with monkeypatch.context() as patch:
-        patch.setattr(add_runtime, "prepare_merge", bad)
+        patch.setattr(entry_publish, "_finish", bad)
         for i in range(5):
             result = _runtime(store, project_db, hub).form_space("test", force=i == 0)
             assert not result["ran"] and result["reason"] == "MODEL_CALL_FAILED"
@@ -1294,19 +1324,26 @@ def test_formation_budget_survives_restarts_and_force_can_resume(store, project_
     assert not add_runtime.pending_formation_plans(store, "test")
 
 
-def test_formation_planning_failure_cannot_loop_across_scans(store, project_db):
+def test_failed_batch_survives_restarts_and_is_retried_next_interval(store, project_db):
     hub = _staging_hub(formation_error=True)
     runtime = _settled_runtime(store, project_db, hub, formation_count=2)
-    for i in range(5):
-        runtime = _runtime(store, project_db, hub, formation_count=2)
+    for i in range(4):
         result = runtime.form_space("test")
-        assert result["reason"] == ("FORMATION_MODEL_UNAVAILABLE" if i < 3 else "NO_STAGED")
+        assert result["reason"] == "FORMATION_MODEL_UNAVAILABLE"
+        assert result["deferred"]
+        assert [ep["staged_attempts"] for ep in store.read_staged("test")] == [i + 1] * 2
+        runtime = _runtime(store, project_db, hub, formation_count=2)
+        assert runtime.form_space("test")["reason"] == "NOT_DUE"
+        # S4 consults this clock while holding a write transaction. Avoid a nested checkout.
+        retry_at = store.read_space("test")["last_formation_at"] + timedelta(hours=1)
+        runtime.now = lambda at=retry_at: at
     batches = [
         c.args[2]["episodes"] for c in hub.write.call_args_list if c.args[0] == "episode.formation"
     ]
-    assert [len(batch) for batch in batches] == [2, 2, 1, 1]
-    assert not store.read_staged("test", background=True)
-    assert _runtime(store, project_db, _staging_hub()).flush("test")["formation"]["ran"]
+    assert [len(batch) for batch in batches] == [2] * 16
+    runtime.hub = _staging_hub()
+    assert runtime.form_space("test")["ran"]
+    assert store.staged_count("test") == 0
 
 
 def test_two_spaces_eighty_messages_publish_five_topics(
@@ -1448,19 +1485,19 @@ def test_formation_expired_planner_cannot_publish_after_takeover(store, project_
     hub = _staging_hub()
     runtime = _settled_runtime(store, project_db, hub)
     staged = store.read_staged("test")
-    other = FormationPlanning(store, "test", staged, store.read_space("test")["formation_version"])
+    other = FormationPlanning(store, "test", staged)
     write = hub.write.side_effect
 
     def take_over(scope, prompt, inputs):
         if scope == "episode.formation":
-            assert other.claim(force=True) == "FORMATION_RUNNING"
+            assert other.claim() == "FORMATION_RUNNING"
             with store.transaction() as cur:
                 cur.execute(
                     """UPDATE add_jobs SET organize_result=jsonb_set(organize_result,
                        '{formation_planning,until}', '0') WHERE episode_id=%s""",
                     (other.owner,),
                 )
-            assert other.claim(force=False) is None
+            assert other.claim() is None
             assert other.failures == 1
         return write(scope, prompt, inputs)
 
@@ -1471,7 +1508,7 @@ def test_formation_expired_planner_cannot_publish_after_takeover(store, project_
     assert store.staged_count("test") == 2
     current = store.load_episode(other.owner)["organize_result"]
     assert current["formation_planning"]["token"] == other.token
-    other.finish(False)
+    other.finish()
     hub.write.side_effect = write
     assert runtime.flush("test")["formation"]["ran"]
 
@@ -1638,8 +1675,11 @@ def test_expired_final_planning_attempt_does_not_block_next_episode(store, proje
 
     runtime = _settled_runtime(store, project_db, _staging_hub(), formation_count=1)
     bad, healthy = store.read_staged("test", background=True)
-    claim = FormationPlanning(store, "test", [bad], store.read_space("test")["formation_version"])
-    assert claim.claim(False, prior=2) is None
+    claim = FormationPlanning(store, "test", [bad])
+    for _ in range(3):
+        assert claim.claim() is None
+        claim.finish("FORMATION_MODEL_UNAVAILABLE")
+    assert claim.claim() is None
     with store.transaction() as cur:
         cur.execute(
             """UPDATE add_jobs SET organize_result=jsonb_set(organize_result,
@@ -1647,9 +1687,10 @@ def test_expired_final_planning_attempt_does_not_block_next_episode(store, proje
             (bad["id"],),
         )
     monkeypatch.setattr(add_runtime, "FORMATION_BATCH_SIZE", 1)
+    assert runtime.form_space("test")["deferred"]
     result = runtime.form_space("test")
     assert result["ran"] and set(result["moved"]) == {healthy["id"]}
-    assert not store.read_staged("test", background=True)
+    assert [e["id"] for e in store.read_staged("test", background=True)] == [bad["id"]]
     assert set(runtime.flush("test")["formation"]["moved"]) == {bad["id"]}
 
 
@@ -1734,8 +1775,6 @@ def test_partial_topic_ids_do_not_skip_isolated_overview_retries(store, project_
 
 
 def test_formation_cannot_release_a_retry_after_its_lease_expires(store, project_db, monkeypatch):
-    from memos.project_memory import add_runtime
-
     runtime = _settled_runtime(store, project_db, _staging_hub())
 
     def interrupt(*args, **kwargs):
@@ -1747,7 +1786,7 @@ def test_formation_cannot_release_a_retry_after_its_lease_expires(store, project
         raise ModelError("provider timed out")
 
     with monkeypatch.context() as patch:
-        patch.setattr(add_runtime, "prepare_merge", interrupt)
+        patch.setattr(entry_publish, "_finish", interrupt)
         result = runtime.form_space("test")
         assert not result["ran"] and result["reason"] == "FORMATION_CONFLICT"
     assert runtime.form_space("test")["ran"]
@@ -1796,3 +1835,99 @@ def test_formation_isolation_and_late_page_failure_have_distinct_status(isolated
     outcome = _formation_result([done, failed], isolated=isolated)
     assert outcome["ran"] is isolated and outcome["moved"] == {"e": "a"}
     assert outcome.get("reason") == (None if isolated else "MODEL_CALL_FAILED")
+
+
+@pytest.mark.parametrize("failure", ["model", "witness"])
+def test_formation_retries_one_batch_under_space_lock_then_rotates(
+    store, project_db, monkeypatch, failure
+):
+    from memos.project_memory import add_runtime
+    from tests.project_memory.helpers import task_status
+
+    hub = _staging_hub()
+    runtime = _settled_runtime(store, project_db, hub, formation_count=1)
+    peer = _runtime(store, project_db, _staging_hub(), formation_count=1)
+    monkeypatch.setattr(add_runtime, "FORMATION_BATCH_SIZE", 2)
+    for i in range(3):
+        _add(runtime, f"next-{i}", f"Connection limit {i + 1}.", run=False)
+    runtime.acceptance.close_open("test")
+    _drain(runtime)
+    queue = store.read_staged("test", background=True)
+    ids = [ep["id"] for ep in queue]
+    calls = []
+    write = hub.write.side_effect
+
+    def unavailable(scope, prompt, inputs):
+        if scope == "episode.formation":
+            calls.append([e["id"] for e in inputs["episodes"]])
+            assert peer.flush("test")["formation"]["reason"] == "FORMATION_RUNNING"
+            assert all(e["staged_attempts"] == 0 for e in store.read_staged("test"))
+            if failure == "model":
+                raise ModelError("bad batch")
+        return write(scope, prompt, inputs)
+
+    hub.write.side_effect = unavailable
+    with monkeypatch.context() as patch:
+        if failure == "witness":
+            patch.setattr(
+                add_runtime.FormationPlanning,
+                "attach",
+                Mock(side_effect=add_runtime.DraftWitnessError("missing evidence")),
+            )
+        result = runtime.form_space("test")
+    assert not result["ran"]
+    assert calls == [ids[:2]] * 4
+    assert store.read_topics("test") == []
+    after = store.read_staged("test", background=True)
+    assert [e["id"] for e in after[:3]] == ids[2:]
+    assert {e["id"] for e in after[3:]} == set(ids[:2])
+    assert [e["staged_attempts"] for e in after] == [0, 0, 0, 1, 1]
+    for ep in after[3:]:
+        assert "formation_planning" not in ep["organize_result"]
+        assert ep["drafts"]
+        assert task_status(store, project_db, ep["task_ids"][0])["status"] == "running"
+    assert set(peer.form_space("test")["moved"]) == set(ids[2:4])
+
+
+def test_formation_retry_success_does_not_charge_internal_failures(store, project_db):
+    hub = _staging_hub(cluster=False)
+    runtime = _settled_runtime(store, project_db, hub)
+    write = hub.write.side_effect
+    calls = []
+
+    def temporary(scope, prompt, inputs):
+        if scope == "episode.formation":
+            calls.append([ep["id"] for ep in inputs["episodes"]])
+            if len(calls) <= 3:
+                return {}
+        return write(scope, prompt, inputs)
+
+    hub.write.side_effect = temporary
+    assert runtime.form_space("test")["ran"]
+    assert calls == [calls[0]] * 4
+    assert [e["staged_attempts"] for e in store.read_staged("test")] == [1, 1]
+
+
+def test_flush_rotates_exhausted_page_before_next_flush(store, project_db, monkeypatch):
+    from memos.project_memory import add_runtime
+
+    monkeypatch.setattr(add_runtime, "FORMATION_BATCH_SIZE", 2)
+    hub = _staging_hub(formation_error=True)
+    runtime = _settled_runtime(store, project_db, hub)
+    for i in range(2):
+        _add(runtime, f"other-{i}", f"Worker pool size {i}.", run=False)
+    runtime.acceptance.close_open("test")
+    _drain(runtime)
+    original = store.staged_episode_ids("test")
+    first = set(original[:2])
+    assert runtime.flush("test")["formation"]["deferred"]
+    queue = store.staged_episode_ids("test")
+    assert set(queue[-2:]) == first
+    runtime.hub = _staging_hub()
+    assert runtime.flush("test")["staged_remaining"] == 0
+    batches = [
+        {e["id"] for e in call.args[2]["episodes"]}
+        for call in runtime.hub.write.call_args_list
+        if call.args[0] == "episode.formation"
+    ]
+    assert batches == [set(original[2:]), first]

@@ -1,6 +1,6 @@
 """Data structures exchanged with the project memory storage layer.
 
-Follows the reviewed table spec (项目记忆算法部分表结构评审). JSONB objects are JsonPart (unknown
+Follows the reviewed table spec (Project Memory Storage Schema Review). JSONB objects are JsonPart (unknown
 keys kept as is); write and filter parameters are StrictModel (unknown keys rejected).
 """
 
@@ -42,7 +42,7 @@ class Space(BaseModel):  # one spaces row
     # Add-only columns, written by the Add pipeline
     resource_bindings: list[JsonPart] = Field(default_factory=list)  # registered repos, docs
     last_formation_time: datetime | None = None  # last Formation run
-    formation_version: int = 0  # Formation concurrency version, +1 per run
+    formation_version: int = 0  # Legacy field, advanced only when clearing a Space
 
 
 # ---------- entries: common ----------

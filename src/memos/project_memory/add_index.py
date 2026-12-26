@@ -106,15 +106,21 @@ def summary_vector(embedder: Callable | None, summary: str | None, dimension: in
         raise ModelRequestError("Project evidence embedding unavailable") from None
 
 
-def topic_item_content(kind: str, item: dict) -> str:
-    """Build the current retrieval text independently of the stored projection."""
+def topic_item_content(kind: str, item: dict, *, repair: bool = False) -> str:
+    """Only unchanged rows may supply the previous projection for a vector repair."""
     if kind != "experience":
         return item.get("content") or ""
-    return experience_content(experience_card(item), manual_content=item.get("manual_content"))
+    return experience_content(
+        experience_card(item),
+        manual_content=item.get("manual_content"),
+        stored_content=item.get("content") if repair else None,
+    )
 
 
-def embedding_text(kind: str, item: dict) -> str:
-    return decision_text(item) if kind == "decision" else topic_item_content(kind, item)
+def embedding_text(kind: str, item: dict, *, repair: bool = False) -> str:
+    if kind == "decision":
+        return decision_text(item)
+    return topic_item_content(kind, item, repair=repair)
 
 
 def ranked_topics(
@@ -265,6 +271,7 @@ def index_changeset(
         ):
             basis = {}
         keys = basis.get("projection_keys") or {}
+        originals = {row["id"]: row for row in basis.get("experiences") or []}
         edit.update(embedding_model_id=model_id, item_embeddings={})
         edit.pop("embedding", None)
         if not edit.get("topicless") and not edit.get("overview_done"):
@@ -299,7 +306,8 @@ def index_changeset(
             if kind == "decision" and batch and not refresh:
                 continue
             for item in topic.get(field) or []:
-                text = embedding_text(kind, item)
+                unchanged = kind == "experience" and originals.get(item["id"]) == item
+                text = embedding_text(kind, item, repair=unchanged)
                 retired = item.get("archived") or (
                     kind == "experience" and experience_retired(item)
                 )

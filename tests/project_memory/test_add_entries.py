@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -145,7 +145,7 @@ def _lane_hub():
         if scope == "episode.metadata":
             return {
                 "summary": "Connection pool",
-                "description": "**当前做法**\nUse a shared pool.\n\n**最新进展**\n- Connection pool sizing",
+                "description": "**Current approach**\nUse a shared pool.\n\n**Latest progress**\n- Connection pool sizing",
             }
         raise AssertionError(f"Unexpected model operation {scope}")
 
@@ -227,6 +227,36 @@ def _two_attached(add_store, project_db, hub, first, second):
     assert [add_store.load_episode(eid)["stage"] for eid in ids] == [4, 4]
     (topic,) = add_store.read_topics("s")
     return ctx, ids, topic
+
+
+def test_formation_and_attached_jobs_share_s4_finalization(
+    add_store, project_db, space, monkeypatch
+):
+    from memos.project_memory import entry_publish
+
+    finish = entry_publish._finish
+    finalized = []
+
+    def record(ctx, plan):
+        if plan.get("attachment"):
+            (assignment,) = plan["assignments"]
+            assert assignment["overview_done"]
+            assert all(d["committed"] for ep in assignment["episodes"] for d in ep["drafts"])
+            finalized.append((bool(plan.get("formation")), assignment["topic"]["id"]))
+        return finish(ctx, plan)
+
+    monkeypatch.setattr(entry_publish, "_finish", record)
+    ctx, ids, topic = _two_attached(
+        add_store,
+        project_db,
+        _lane_hub(),
+        "Pool size stays at 8.",
+        "Raised the pool after timeouts.",
+    )
+    drain(project_db, [EntryStep(project_db, ctx)])
+    assert finalized == [(True, topic["id"]), (False, topic["id"]), (False, topic["id"])]
+    for eid in ids:
+        assert add_store.load_episode(eid)["topic_ids"] == [topic["id"]]
 
 
 def _race(monkeypatch, project_db, ctx):
@@ -550,7 +580,7 @@ def test_s4_publishes_ready_entries_before_slow_kind(
             if scope == "episode.metadata":
                 return {
                     "summary": "Updated pool",
-                    "description": "**当前做法**\nUse a shared pool.\n\n**最新进展**\n- Updated pool sizing",
+                    "description": "**Current approach**\nUse a shared pool.\n\n**Latest progress**\n- Updated pool sizing",
                 }
             return write(scope, prompt, inputs)
 
@@ -595,7 +625,7 @@ def test_s4_publishes_ready_entries_before_slow_kind(
             assert topic["topic_summary"] == summary
             assert (
                 topic["topic_description"]
-                == f"**当前做法**\nUse a shared pool.\n\n**最新进展**\n- {summary} sizing"
+                == f"**Current approach**\nUse a shared pool.\n\n**Latest progress**\n- {summary} sizing"
             )
             assert reader.get(scope, topic["id"])
             hits, _ = reader.recall(scope, "pool", None, None, 10, 0)
@@ -691,7 +721,7 @@ def test_s4_model_failure_retries_only_unpublished_kind(add_store, project_db, s
         if scope == "episode.metadata":
             return {
                 "summary": "Updated pool",
-                "description": "**当前做法**\nUse a shared pool.\n\n**最新进展**\n- Updated pool sizing",
+                "description": "**Current approach**\nUse a shared pool.\n\n**Latest progress**\n- Updated pool sizing",
             }
         return write(scope, prompt, inputs)
 
@@ -721,8 +751,10 @@ def _restart_after_publications(add_store, project_db, hub):
 
     job = project_db.claim_job(AddStage.ORGANIZE_ENTRIES, timedelta(minutes=5))
     step = _all_steps(project_db, add_store, hub)[-1]
-    step._prepare = Mock(side_effect=TimeoutError)
-    with pytest.raises(TimeoutError):
+    with (
+        patch("memos.project_memory.entry_publish._finish", side_effect=TimeoutError),
+        pytest.raises(TimeoutError),
+    ):
         step.work(job)
     stored = add_store.load_episode(job.episode_id)
     assert not stored["receipt_topic_ids"]

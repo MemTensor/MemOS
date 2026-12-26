@@ -263,15 +263,9 @@ WHERE j.episode_id = %s AND (%s::text IS NULL OR EXISTS (
     SELECT 1 FROM spaces s WHERE s.id = j.space_id AND s.project_id = %s))"""
 
 
-# Detached work is resumed from its durable plan. Exhausted singletons stay
-# available for operator flush, but cannot occupy a slot in another automatic batch.
+# Detached work is resumed from its durable plan. Planning errors remain eligible.
 _AUTO_FORMATION = """NOT (COALESCE(j.organize_result, '{}'::jsonb) ? 'formation_plan')
-    AND j.organize_result->'staged'->>'status' IS DISTINCT FROM 'moved'
-    AND COALESCE((j.organize_result->'formation_planning'->>'failures')::int, 0)
-        + CASE WHEN j.organize_result->'formation_planning'->>'token' IS NOT NULL
-               AND (j.organize_result->'formation_planning'->>'until')::float8
-                   <= extract(epoch FROM statement_timestamp())
-               THEN 1 ELSE 0 END < 3"""
+    AND j.organize_result->'staged'->>'status' IS DISTINCT FROM 'moved'"""
 
 
 def read_space(lock: bool) -> str:
@@ -304,10 +298,16 @@ WHERE space_id = %s AND stage BETWEEN {int(AddStage.SEGMENT)}
 ORDER BY episode_id"""
 
 
+_QUEUED_AT = """COALESCE((j.organize_result->'staged'->>'last_attempt_at')::timestamptz,
+                         (j.organize_result->'staged'->>'at')::timestamptz, j.accept_time)"""
+_DEFERRED_ORDER = f"""CASE WHEN bool_or(j.organize_result->'staged'->>'deferred' = 'true') OVER ()
+                           THEN {_QUEUED_AT} END"""
+
+
 STAGED_EPISODE_IDS = f"""SELECT e.id
 FROM episodes e JOIN add_jobs j ON j.episode_id = e.id
 WHERE j.space_id = %s AND {staged_jobs("j")}
-ORDER BY e.last_chat_time DESC, e.id"""
+ORDER BY {_DEFERRED_ORDER}, e.last_chat_time DESC, e.id"""
 
 
 _STAGED_ROWS = f"""SELECT {EPISODE_COLUMNS},
@@ -336,18 +336,27 @@ WHERE j.space_id = %s AND {staged_jobs("j")}
 """
 READ_STAGED = _STAGED_ROWS + "ORDER BY e.last_chat_time DESC, e.id LIMIT %s"
 
-# Interleave first attempts and retries, borrowing unused slots from either queue.
-# A flush is not an attempt and must not reset the wait of an older retry.
+# Normally interleave first attempts and retries. While a failed batch is
+# queued, use FIFO so it goes behind every waiting row but ahead of later arrivals.
 _RETRY = "COALESCE((j.organize_result->'staged'->>'attempts')::int, 0) > 0"
-READ_FORMATION_BATCH = (
-    _STAGED_ROWS
-    + f"""
+
+
+def read_formation_batch(prioritize_fresh: bool) -> str:
+    # Below the regular count threshold, a page of deferred work could hide
+    # every eligible newcomer. Only first attempts have a participation hint.
+    priority = (
+        "j.organize_result->'staged'->'participant_topic_count' ASC NULLS LAST,"
+        if prioritize_fresh
+        else ""
+    )
+    return (
+        _STAGED_ROWS
+        + f"""
 AND {_AUTO_FORMATION}
-ORDER BY row_number() OVER (PARTITION BY {_RETRY}
-    ORDER BY COALESCE((j.organize_result->'staged'->>'last_attempt_at')::timestamptz,
-                      (j.organize_result->'staged'->>'at')::timestamptz, j.accept_time), e.id),
+ORDER BY {priority} {_DEFERRED_ORDER},
+    row_number() OVER (PARTITION BY {_RETRY} ORDER BY {_QUEUED_AT}, e.id),
     ({_RETRY}) LIMIT %s"""
-)
+    )
 
 
 def load_episode(lock: bool) -> str:
@@ -972,15 +981,26 @@ DETACH_SHARED_ENTRIES = """WITH detached AS (
 SELECT id FROM detached"""
 
 
-# Experience retrieval text can change with the projection rules. Publish it with its
-# vector and key only if the original content and business version still match.
-SET_ENTRY_VECTORS = """UPDATE project_entries AS e
-SET content = COALESCE(v.new_content, e.content), embedding = v.vector::vector,
-    extra = e.extra || jsonb_build_object('_projection_key', v.key)
-FROM jsonb_to_recordset(%s::jsonb) AS v(id text, version bigint, expected_content text,
-                                       new_content text, key text, vector text)
-WHERE e.space_id=%s AND %s = ANY(e.topic_ids) AND e.id=v.id AND e.parent_decision_id IS NULL
-  AND e.status=0 AND e.version=v.version AND e.content=v.expected_content"""
+# Count a matching projection as complete without writing it a second time.
+# Lock it through commit so the caller's row count still fences the entire batch.
+SET_ENTRY_VECTORS = """WITH checked AS (
+    SELECT v.*, (e.content=COALESCE(v.new_content, v.expected_content)
+                 AND e.extra->>'_projection_key'=v.key AND e.embedding=v.vector) IS TRUE AS ready
+    FROM jsonb_to_recordset(%s::jsonb) AS v(id text, version bigint, expected_content text,
+                                           new_content text, key text, vector vector)
+    JOIN project_entries e ON e.id=v.id
+    WHERE e.space_id=%s AND %s = ANY(e.topic_ids) AND e.parent_decision_id IS NULL
+      AND e.status=0 AND e.version=v.version
+    FOR UPDATE OF e
+), repaired AS (
+    UPDATE project_entries AS e
+    SET content = COALESCE(v.new_content, e.content), embedding = v.vector,
+        extra = e.extra || jsonb_build_object('_projection_key', v.key)
+    FROM checked v
+    WHERE e.id=v.id AND e.content=v.expected_content AND NOT v.ready
+    RETURNING e.id
+)
+SELECT id FROM repaired UNION ALL SELECT id FROM checked WHERE ready"""
 
 
 SET_VECTOR_MODEL = """UPDATE topics SET extra = extra || jsonb_build_object('topic_embedding_model_id', %s::text)
@@ -1042,7 +1062,7 @@ WHERE episode_id = ANY(%s::text[])
   AND stage = {int(AddStage.DONE)}"""
 
 
-ADVANCE_FORMATION = """UPDATE spaces SET formation_version = formation_version + 1, last_formation_time = %s
+ADVANCE_FORMATION = """UPDATE spaces SET last_formation_time = %s
 WHERE id = %s"""
 
 
@@ -2764,7 +2784,11 @@ def job_event(schema: str) -> str:
 def expire_job(schema: str, stage: AddStage) -> str:
     extracting = stage == AddStage.EXTRACT
     reason = "LEASE_EXPIRED" if extracting else "PREPARE_FAILED"
-    message = "项目记忆抽取租约连续过期" if extracting else "项目记忆整理失败"
+    message = (
+        "Project memory extraction lease expired repeatedly"
+        if extracting
+        else "Project memory organization failed"
+    )
     return f"""UPDATE {schema}.add_jobs
         SET stage=6, failed_stage={int(stage)}, lease_token=NULL, lease_until=NULL, next_retry_time=NULL,
             error=jsonb_build_object('code',50001,'reason','{reason}','message','{message}',
@@ -2935,6 +2959,12 @@ HOT_HOLD = """UPDATE add_jobs SET organize_result=organize_result || %s::jsonb
 WHERE episode_id=%s AND ((stage=4 AND lease_token=%s AND lease_until>clock_timestamp())
  OR (stage=5 AND organize_result->'formation_run'->>'token'=%s AND
  (organize_result->'formation_run'->>'until')::float8 > extract(epoch from clock_timestamp())))"""
+
+KEEP_FORMATION_SESSION = "SET idle_session_timeout = 0"
+TRY_FORMATION_SESSION = "SELECT pg_backend_pid(), pg_try_advisory_lock(%s)"
+FORMATION_SESSION_HELD = """SELECT 1 FROM pg_catalog.pg_locks WHERE locktype='advisory' AND granted
+    AND mode='ExclusiveLock' AND pid=%s AND classid=%s AND objid=%s AND objsubid=1"""
+
 
 PLANNING_HELD = """SELECT 1 FROM add_jobs WHERE episode_id=%s AND space_id=%s
 AND organize_result->'formation_planning'->>'token'=%s

@@ -118,7 +118,7 @@ def test_quiet_formation_attachment_survives_worker_loss(store):
     # The Episode keeps its Drafts, and stays in the staged list, until the Formation's own
     # S4 writes its entries and its receipt.
     assert [row["id"] for row in store.read_staged("space")] == ["staged"]
-    assert store.read_space("space")["formation_version"] == 1
+    assert store.read_space("space")["formation_version"] == 0
     assert store.load_episode("staged")["topic_ids"] == [
         attached["attachment"]["created_topic_ids"][0]
     ]
@@ -139,11 +139,11 @@ def test_stale_overview_reloads_before_commit_and_replays_once(store, standalone
     writer = Writer(
         {
             "summary": "优化连接池",
-            "description": "**当前做法**\n按模块开发。\n\n**最新进展**\n- 开发中。",
+            "description": "**Current approach**\n按模块开发。\n\n**Latest progress**\n- 开发中。",
         },
         {
             "summary": "优化连接池",
-            "description": "**当前做法**\n按模块开发。\n\n**最新进展**\n- 已经通过联调。",
+            "description": "**Current approach**\n按模块开发。\n\n**Latest progress**\n- 已经通过联调。",
         },
     )
     if standalone:
@@ -203,7 +203,7 @@ def test_stale_overview_reloads_before_commit_and_replays_once(store, standalone
     (topic,) = store.read_topics("space")
     assert (topic["topic_summary"], topic["topic_description"], topic["embedding"]) == (
         "优化连接池",
-        "**当前做法**\n按模块开发。\n\n**最新进展**\n- 已经通过联调。",
+        "**Current approach**\n按模块开发。\n\n**Latest progress**\n- 已经通过联调。",
         "[0,1,0]",
     )
     assert [row["content"] for row in topic["timeline"]] == ["池大小设为 16"]
@@ -443,7 +443,7 @@ def test_only_ambiguous_drafts_wait_for_their_candidate_scores(store):
             assert unrelated.wait(15)
         return {
             "summary": "Pool sizing",
-            "description": "**当前做法**\nUse a shared pool.\n\n**最新进展**\n- Pool limit confirmed",
+            "description": "**Current approach**\nUse a shared pool.\n\n**Latest progress**\n- Pool limit confirmed",
             "timeline_matches": [match(1, 0.98 if name == "Alternate" else 0.1)],
         }
 
@@ -458,12 +458,8 @@ def test_only_ambiguous_drafts_wait_for_their_candidate_scores(store):
             sleep(0.02)
         pytest.fail("Unrelated S4 work stalled")
 
-    from memos.project_memory.add_merge import prepare_merge
-
     with ThreadPoolExecutor(1) as pool:
-        future = pool.submit(
-            prepare_entries, StepContext(store, hub), plan, lambda p: prepare_merge(hub, p), run=run
-        )
+        future = pool.submit(prepare_entries, StepContext(store, hub), plan, run=run)
         try:
             topics = wait_for(
                 lambda ts: ts["Connection pool"]["timeline"] and ts["Unrelated"]["timeline"]

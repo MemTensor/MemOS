@@ -215,7 +215,29 @@ def _part(item: dict, ids: set[str]) -> dict:
     return part
 
 
-def registration(changes: dict, failures: list[dict], until: float) -> dict:
+def _positions(group: dict):
+    """A retry owns its arrival only while it still needs the same set of locks."""
+    roots = tuple(targets([group["failure"]]))
+    for did, item in group["drafts"].items():
+        for entry in item["entries"]:
+            yield roots, did, item.get("modifications", {}).get(entry, entry)
+
+
+def registration(
+    changes: dict,
+    failures: list[dict],
+    until: float,
+    *,
+    previous: dict | None = None,
+    now: float | None = None,
+) -> dict:
+    previous = previous or {}
+    now = time() if now is None else now
+    arrivals = {
+        position: group["failure"].get("queued_at", previous.get("entered", now))
+        for group in previous.get("groups", ())
+        for position in _positions(group)
+    }
     groups = []
     for failure in failures:
         if not targets([failure]):
@@ -227,12 +249,19 @@ def registration(changes: dict, failures: list[dict], until: float) -> dict:
             if applies_to(failure, did) and (entries := ids.intersection(item["entries"]))
         }
         if drafts:
-            groups.append({"failure": failure, "drafts": drafts})
+            group = {"failure": failure, "drafts": drafts}
+            # Repeated conflicts produce fresh failure objects, unlike deferred
+            # operations which already carry their original arrival.
+            arrival = min(
+                (arrivals[pos] for pos in _positions(group) if pos in arrivals), default=now
+            )
+            failure.setdefault("queued_at", arrival)
+            groups.append(group)
     keys = targets([g["failure"] for g in groups])
     state = {"keys": keys, "groups": groups, "until": until}
     if keys:
         state["routes"] = routes(groups)
-        state["entered"] = min(g["failure"].get("queued_at", time()) for g in groups)
+        state["entered"] = min(g["failure"]["queued_at"] for g in groups)
         state["queue_only"] = len(groups) == len(failures) and not changes.get("pending_overviews")
     return state
 

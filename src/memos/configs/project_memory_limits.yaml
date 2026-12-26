@@ -1,4 +1,4 @@
-# Project memory length limits, in 字: one CJK character or one Latin word counts as one.
+# Project memory length limits, in units: one CJK character or one Latin word counts as one.
 #
 # A Topic is shared by every member of a project, so these sizes are a server decision and
 # never come from a request. Override at deployment, in increasing priority:

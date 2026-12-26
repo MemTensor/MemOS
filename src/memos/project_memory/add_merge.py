@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 from memos.exceptions import MemOSError
 from memos.project_dbs.evidence import source_records
 from memos.project_dbs.postgres_writer import stable_entry_id
+from memos.project_memory._input_language import INPUT_PATTERNS, INPUT_TERMS
 
 from .add_entry_fields import experience_retired
 from .add_evidence import anchor_keys, timeline_order
@@ -53,7 +54,7 @@ _TOPIC_LISTS = ("decisions", "experiences", "timeline", "sources", "anchors")
 # A staged Episode's entries are written before Formation files the Episode into a Topic.
 # Their snapshot is only a container for the merge (ids, lists and times); the commit writes
 # the entries with an empty `topic_ids` and does not create a Topic row.
-UNFILED_TOPIC_NAME = "未归入主题"
+UNFILED_TOPIC_NAME = "Unfiled"
 
 
 def unfiled_topic_id(space_id: str) -> str:
@@ -80,8 +81,8 @@ def unfiled_topic_snapshot(space_id: str) -> dict:
 
 _SECTION_TARGET = 200  # Characters of prose, separate from the storage budget in units.
 _DESCRIPTION_PREFIXES = {
-    "approach_prefix": "**当前做法**",
-    "progress_prefix": "**最新进展**",
+    "approach_prefix": "**Current approach**",
+    "progress_prefix": "**Latest progress**",
 }
 
 _METADATA = (
@@ -517,7 +518,7 @@ def prepare_merge(
                 **({"overview_done": True} if assignment.get("overview_done") else {}),
             }
         )
-        if modifies_entries or basis.get("version") is None or out["formation"]:
+        if modifies_entries or basis.get("version") is None:
             out["kind"] = "modify"
         elif out["kind"] == "stage":
             out["kind"] = "append"
@@ -544,8 +545,6 @@ def prepare_merge(
         out["recalled_topic_ids"].append(tid)
         if modifies_entries:
             out["kind"] = "modify"
-    if out["formation"]:
-        out["kind"] = "modify"
     return out
 
 
@@ -739,21 +738,20 @@ def _active_entries(topic: dict, enabled: frozenset[str]) -> int:
     )
 
 
-_LIST = re.compile(
-    r"(?im)^\s*(?:[-*•]\s+|\d+[.、)]\s*|(?:决策|经验|轨迹|进展|decision|experience|timeline)\s*[:：])"
-)
-_PROGRESS = re.compile(
-    r"已(?:经)?(?:完成|上线|发布|部署|暂停|通过|合并|回滚)|正在(?:开发|联调|排查)|目前处于|下一步"
-)
-_DETAIL = re.compile(r"(?:错误码|每批|重试上限|阈值)\s*[:：为]?\s*\d|(?:^|\s)/[\w.-]+/")
+_LIST = re.compile(INPUT_PATTERNS["overview_list"])
+_PROGRESS = re.compile(INPUT_PATTERNS["overview_progress"])
+_DETAIL = re.compile(INPUT_PATTERNS["overview_detail"])
 # Accept earlier inline labels too when a model reuses the previous overview.
-_SECTION_MARKER = re.compile(r"(?:\*\*)?(当前做法|当前进展|最新进展)(?:\*\*|\s*[:：])")
-
-
-_PLAN_SECTION = re.compile(
-    r"(?im)(?:^[ \t]*(?:[-#]+[ \t]+)?)?(?:<plan_prefix>|(?:\*\*)?"
-    r"(?:后续计划|下一步计划|Next steps|Future plans)(?:\*\*|[ \t]*[:：]))"
+_LEGACY_LABELS = INPUT_TERMS["legacy_headings"]
+_SECTION_LABELS = [prefix.strip("*") for prefix in _DESCRIPTION_PREFIXES.values()]
+_SECTION_MARKER = re.compile(
+    r"(?:\*\*)?("
+    + "|".join(map(re.escape, [*_SECTION_LABELS, *_LEGACY_LABELS]))
+    + r")(?:\*\*|\s*[:：])"
 )
+
+
+_PLAN_SECTION = re.compile(INPUT_PATTERNS["plan_section"])
 
 
 def _without_plan(description: str | None) -> str:
@@ -766,9 +764,8 @@ def _description_parts(value: str) -> list[str] | None:
     for key, prefix in _DESCRIPTION_PREFIXES.items():
         value = value.replace(f"<{key}>", prefix)
     lead, *parts = _SECTION_MARKER.split(value.strip())
-    labels = [label.replace("当前进展", "最新进展") for label in parts[::2]]
-    expected = [prefix.strip("*") for prefix in _DESCRIPTION_PREFIXES.values()]
-    if lead or labels != expected:
+    labels = [_LEGACY_LABELS.get(label, label) for label in parts[::2]]
+    if lead or labels != _SECTION_LABELS:
         return None
     bodies = []
     for index, body in enumerate(parts[1::2]):

@@ -1,6 +1,6 @@
-"""摘要：每个窗口单独一次调用，只写 episode_summary 和 carry。
+"""Generate only episode_summary and carry in one call per window.
 
-这份提示词只描述摘要，不涉及任何条目类型，调优摘要时不用动 decision/experience/timeline。
+The summary prompt can be tuned independently of decision, experience and timeline.
 """
 
 from __future__ import annotations

@@ -151,7 +151,7 @@ def test_each_user_message_opens_a_turn_and_a_switch_splits(add_store, project_d
         ("t2:0", ["t2:0", "t2:0:a"]),
         ("t3:0", ["t3:0", "t3:0:a"]),
     ]
-    assert turns[0]["content"].startswith("成员：Fix the export.")
+    assert turns[0]["content"].startswith("Member: Fix the export.")
     # Turn vectors belong to the fast path after acceptance, not to S1.
     assert not any(t["embedded"] for t in turns)
     ((scope, state),) = calls  # no previous Episode: only the switch question
@@ -245,7 +245,9 @@ def test_continuation_compares_with_the_previous_episode(add_store, project_db, 
     drain(project_db, [step])
     # The previous Episode is not extracted yet: its last Turn stands in for its summary.
     assert [scope for scope, _ in calls] == ["episode.boundary"]
-    assert calls[0][1]["previous"]["summary"] == "成员：Fix the export.\nAgent：ok Fix the export."
+    assert (
+        calls[0][1]["previous"]["summary"] == "Member: Fix the export.\nAgent: ok Fix the export."
+    )
     job = next(row for row in _jobs(add_store) if row["episode_id"] == second)
     assert job["organize_result"]["boundary"] == {
         "starts": [0], "continues_previous": False, "judged": True, "reasons": []

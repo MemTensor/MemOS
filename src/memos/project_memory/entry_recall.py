@@ -1,13 +1,14 @@
-"""S4 条目侧召回：在一个 Space 的所有 Topic 上为每条草稿找回可能相关的条目。
+"""S4 retrieves related entries for each draft across all Topics in a Space.
 
-timeline 不召回（它只有追加）。四路召回用 RRF（k=60）融合：
-1. FTS：草稿的 content 与 quote；
-2. 向量：草稿 content 的向量（S4 有 embedder 时；没有就跳过这一路）；
-3. anchor：条目 `extra.anchor_keys` 与草稿引用的 anchor key 的交集。anchor: 开头的 key 记 3 分，
-   其余 1 分；出现次数超过 max(3, n/3) 的 key 先剔除，它在这批条目里没有区分度；
-4. 同 Topic：条目已经挂在本 Episode 归入的 Topic 下。
+Timeline events are append-only and skip retrieval. Fuse four rankings with RRF (k=60).
+1. Full-text matches for the draft content and quote.
+2. Vector similarity to the draft content when S4 has an embedder.
+3. Shared keys between extra.anchor_keys and draft citations. Keys starting with anchor:
+   score three points and other keys score one. Ignore keys occurring more than
+   max(3, n/3) times because they do not distinguish entries in this batch.
+4. Membership in a Topic assigned to the current Episode.
 
-只召回 ACTIVE 的父行条目；决策的旧结论和冲突项跟着父行（父行在召回里，子行由读取补齐）。
+Retrieve only ACTIVE parents. Load archived decisions and conflicts with their parent.
 """
 
 from __future__ import annotations

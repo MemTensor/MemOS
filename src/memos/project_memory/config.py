@@ -1,36 +1,37 @@
-"""项目记忆自己的配置：模型、向量模型、存储。全部走 MemOS 现成的工厂（LLMFactory / EmbedderFactory）。
+"""Models, embeddings and storage for project memory.
 
-为什么单独配：核心的 `llm` 温度是 `MOS_CHAT_TEMPERATURE`（默认 0.8），项目记忆的提示词要求温度 0。
-没配的项一律退回核心的配置。生成任务共用大模型，Jev 可按组配置。
+Project memory uses LLMFactory and EmbedderFactory with separate settings because its
+prompts require temperature 0 while MOS_CHAT_TEMPERATURE defaults to 0.8. Unset model
+settings inherit core defaults. Generation shares one LLM. Jev can vary by group.
 
-| 环境变量 | 默认 | 说明 |
+| Environment variable | Default | Purpose |
 | --- | --- | --- |
-| PROJECT_MEMORY_LLM_BACKEND | openai | LLMFactory 的 backend：openai / qwen / deepseek / vllm / ollama … |
-| PROJECT_MEMORY_LLM_MODEL | MOS_CHAT_MODEL | 抽取、更新、合并、归主题用的模型 |
+| PROJECT_MEMORY_LLM_BACKEND | openai | LLMFactory backend such as openai, qwen, deepseek, vllm or ollama |
+| PROJECT_MEMORY_LLM_MODEL | MOS_CHAT_MODEL | Extraction, updates, merges and Topic assignment |
 | PROJECT_MEMORY_LLM_API_BASE | OPENAI_API_BASE | |
 | PROJECT_MEMORY_LLM_API_KEY | OPENAI_API_KEY | |
 | PROJECT_MEMORY_LLM_TEMPERATURE | 0 | |
 | PROJECT_MEMORY_LLM_MAX_TOKENS | 4096 | |
-| PROJECT_MEMORY_LLM_THINKING_MODE | 提供方默认 | OpenAI 兼容 Chat Completions 的 thinking.type，可设 enabled 或 disabled |
-| PROJECT_MEMORY_JEV_URL | 无 | 默认 Jev 服务的地址；默认和分组均未设置时走无 Jev 路径 |
-| PROJECT_MEMORY_JEV_API_KEY | 无 | 默认 Jev 的 Bearer token |
-| PROJECT_MEMORY_JEV_MODEL | 无 | 默认 Jev 侧要选的模型名 |
-| PROJECT_MEMORY_GET_TIMEOUT_MS | 1500 | 按 ID 读取项目记忆的总超时（毫秒），含排队和查询，沿用 MEMOS_PROJECT_RETRIEVAL_TIME_SCALE 倍率 |
-| PROJECT_MEMORY_JEV_TIMEOUT | 30 | 默认 Jev 单次请求超时（秒） |
-| PROJECT_MEMORY_JEV_<GROUP>_* | 继承默认组 | 分组 Jev 的 URL / API_KEY / MODEL / TIMEOUT；缺项逐项回退默认组，默认和分组都没有 URL 时该组未启用。`<GROUP>` 取 segment / chatter / topic / merge_decision / merge_experience |
-| PROJECT_MEMORY_EMBEDDER_* | 核心的 embedder（MOS_EMBEDDER_*） | BACKEND / PROVIDER / MODEL / API_BASE / API_KEY / DIMENSION / SEND_DIMENSIONS |
-| PROJECT_DB_HOST / PORT / USER / PASSWORD / NAME / MAX_CONN | 见 memos.api.config | 连接存储层 memos.project_dbs；Add 共用它的连接池 |
-| PROJECT_DB_TEXT_SEARCH_PARSER | zhparser | 共享表的中文全文配置；本地没有 zhparser 时设 simple |
-| PROJECT_MEMORY_LIMITS_FILE | 无 | 长度上限的 YAML/JSON 文件，只写要改的键；默认值见 memos/configs/project_memory_limits.yaml |
-| PROJECT_MEMORY_LIMIT_<KEY> | 见上述 YAML | 单项覆盖，如 PROJECT_MEMORY_LIMIT_TOPIC_SUMMARY=200；按「字」计（一个汉字或一个英文单词），优先级最高 |
-| PROJECT_MEMORY_POSTGRES_SCHEMA | project_memory | 表建在这个 schema 下，与核心的表分开 |
-| PROJECT_MEMORY_DECISION_STATUS_TOP_K | 0 | 正整数启用多路历史召回。0 使用全部有效 Decision 和未决异议 |
-| PROJECT_MEMORY_DECISION_SELECT | false | 启用 dec.select 筛选，每条新 Decision 最多关联 3 条历史主项 |
-| PROJECT_MEMORY_DECISION_PARTIAL | false | 允许 dec.status 生成并校验部分替代后的保留项 |
-| PROJECT_MEMORY_EXPERIENCE_TOPIC_MODE | all | S4 经验所属 Topic 合并后全取（all）或共同召回 Top 12（recall） |
-| PROJECT_MEMORY_EXPERIENCE_PREFILTER | true | S4 经验合并前预筛（true/1 开启，false/0 关闭）。关闭后全部去重候选直接分批，合并后复核仍执行 |
-| PROJECT_MEMORY_ENTRY_TYPES | decision,experience,timeline | 启用的条目类型（逗号分隔，至少一个）；关闭的类型不抽取、不合并、不提交，也不计入 Topic 新建条件和 summary 输入，用于消融实验 |
-| PROJECT_MEMORY_NAIVE_TZ | UTC | Add 的无时区 chat_time 和读取时的无时区日期筛选共用该配置，可用 `Asia/Shanghai` 等时区名或 `+08:00` 等 UTC 偏移 |
+| PROJECT_MEMORY_LLM_THINKING_MODE | Provider default | OpenAI-compatible Chat Completions thinking.type (enabled or disabled) |
+| PROJECT_MEMORY_JEV_URL | Unset | Default Jev endpoint. Groups without an endpoint use the fallback path. |
+| PROJECT_MEMORY_JEV_API_KEY | Unset | Default Jev bearer token |
+| PROJECT_MEMORY_JEV_MODEL | Unset | Default model name for Jev |
+| PROJECT_MEMORY_GET_TIMEOUT_MS | 1500 | Total lookup time by ID in ms, including queue and query time, scaled by MEMOS_PROJECT_RETRIEVAL_TIME_SCALE |
+| PROJECT_MEMORY_JEV_TIMEOUT | 30 | Default Jev request timeout in seconds |
+| PROJECT_MEMORY_JEV_<GROUP>_* | Group defaults | URL, API_KEY, MODEL and TIMEOUT each inherit the default when absent. A group needs a URL. Groups include segment, chatter, topic, merge_decision and merge_experience. |
+| PROJECT_MEMORY_EMBEDDER_* | MOS_EMBEDDER_* | BACKEND / PROVIDER / MODEL / API_BASE / API_KEY / DIMENSION / SEND_DIMENSIONS |
+| PROJECT_DB_HOST / PORT / USER / PASSWORD / NAME / MAX_CONN | See memos.api.config | Add shares the connection pool managed by memos.project_dbs. |
+| PROJECT_DB_TEXT_SEARCH_PARSER | zhparser | Chinese full-text configuration for shared tables. Use simple locally if zhparser is unavailable. |
+| PROJECT_MEMORY_LIMITS_FILE | Unset | YAML or JSON overrides for selected keys in memos/configs/project_memory_limits.yaml |
+| PROJECT_MEMORY_LIMIT_<KEY> | See YAML | Highest priority override, e.g. PROJECT_MEMORY_LIMIT_TOPIC_SUMMARY=200. Count each Chinese character or English word as one unit. |
+| PROJECT_MEMORY_POSTGRES_SCHEMA | project_memory | Separate schema for project memory tables |
+| PROJECT_MEMORY_DECISION_STATUS_TOP_K | 0 | Positive values enable multi-channel recall. Zero uses all active decisions and unresolved objections. |
+| PROJECT_MEMORY_DECISION_SELECT | false | Enable dec.select to link up to three historical parents per new decision. |
+| PROJECT_MEMORY_DECISION_PARTIAL | false | Allow dec.status to generate and validate retained clauses after partial replacement. |
+| PROJECT_MEMORY_EXPERIENCE_TOPIC_MODE | all | Combine S4 experience candidates across Topics and use all or recall the top 12 (recall). |
+| PROJECT_MEMORY_EXPERIENCE_PREFILTER | true | Prefilter S4 experience merges (true/1). When disabled (false/0), batch all distinct candidates and still review the merge. |
+| PROJECT_MEMORY_ENTRY_TYPES | decision,experience,timeline | Comma-separated list with at least one type. For ablations, disabled types skip extraction, merge, commit, Topic creation criteria and summary inputs. |
+| PROJECT_MEMORY_NAIVE_TZ | UTC | Time zone for naive Add chat_time values and read filters. Accepts a name such as Asia/Shanghai or an offset such as +08:00. |
 """
 
 from __future__ import annotations
@@ -104,9 +105,9 @@ def experience_prefilter_enabled() -> bool:
 
 
 def llm_config() -> dict[str, Any] | None:
-    """返回 LLMConfigFactory 的入参；没有任何可用的模型配置时返回 None。
+    """Return LLMConfigFactory arguments or None if no usable model is configured.
 
-    生成任务共用大模型，Jev 不可用时仍由原业务请求处理所需判断。
+    Generation shares one LLM. Without Jev the original requests handle judgments too.
     """
     p = "PROJECT_MEMORY_LLM"
     model = _env(f"{p}_MODEL", "MOS_CHAT_MODEL")
@@ -154,8 +155,10 @@ def _jev_prefix(group: str) -> str:
 
 
 def jev_config(group: str | None = None) -> dict[str, Any] | None:
-    """`JevBackend` 的入参；`group` 给定时按该组的变量逐项解析，缺项回退默认的
-    `PROJECT_MEMORY_JEV_*`。解析不到 URL 时返回 None（该组不启用，按业务走无 Jev 路径）。"""
+    """Resolve JevBackend settings, inheriting PROJECT_MEMORY_JEV_* per missing field.
+
+    Return None to disable Jev for a group without a URL.
+    """
     fields = ("URL", "API_KEY", "MODEL", "TIMEOUT")
     prefix = _jev_prefix(group) if group else "PROJECT_MEMORY_JEV"
     names = {field: f"{prefix}_{field}" for field in fields}
@@ -183,7 +186,7 @@ def jev_configs() -> dict[str, dict[str, Any]]:
             prefix = _jev_prefix(group)
             if any(key.startswith(f"{prefix}_") for key in os.environ):
                 logger.warning(
-                    "[ProjectMemory] %s_* 已配置但没有可用 URL（%s_URL 或 PROJECT_MEMORY_JEV_URL），该组不启用",
+                    "[ProjectMemory] %s_* configured without %s_URL or PROJECT_MEMORY_JEV_URL. Group disabled.",
                     prefix,
                     prefix,
                 )
@@ -212,7 +215,7 @@ def embedder_config() -> dict[str, Any] | None:
     p = "PROJECT_MEMORY_EMBEDDER"
     backend = _env(f"{p}_BACKEND", "MOS_EMBEDDER_BACKEND")
     if backend != "universal_api":
-        return None  # 其余后端（ollama 等）用核心的 embedder
+        return None  # Other backends such as ollama use the core embedder.
     key = _env(f"{p}_API_KEY", "MOS_EMBEDDER_API_KEY")
     if not key:
         return None

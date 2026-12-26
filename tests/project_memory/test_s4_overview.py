@@ -79,7 +79,7 @@ def test_slow_then_invalid_overview_hides_persisted_entries(add_store, project_d
     (published,) = add_store.read_topics(space)
     assert (
         published["topic_description"]
-        == "**当前做法**\nUse a shared pool.\n\n**最新进展**\n- Connection pool sizing"
+        == "**Current approach**\nUse a shared pool.\n\n**Latest progress**\n- Connection pool sizing"
     )
     assert [d["id"] for d in published["decisions"]] == [topic["decisions"][0]["id"]]
 
@@ -105,7 +105,7 @@ def test_single_slow_failing_entry_does_not_delay_or_replay_overview(
             assert topic["topic_summary"] == "Connection pool"
             assert (
                 topic["topic_description"]
-                == "**当前做法**\nUse a shared pool.\n\n**最新进展**\n- Connection pool sizing"
+                == "**Current approach**\nUse a shared pool.\n\n**Latest progress**\n- Connection pool sizing"
             )
             assert reader.list_topics(scope, 1, 10, {})["total"] == 1
             assert reader.get(scope, topic["id"])
@@ -158,11 +158,14 @@ def test_rewrite_publishes_only_labeled_status_and_excludes_plans(
 ):
     runtime, _ = _staged(add_store, project_db)
     write = runtime.hub.write.side_effect
-    first = "**当前做法**\nUse a shared pool.\n\n**最新进展**\n- " + "Connection pooling " * 45
+    first = (
+        "**Current approach**\nUse a shared pool.\n\n**Latest progress**\n- "
+        + "Connection pooling " * 45
+    )
     first = first.strip() + "\n\n**后续计划**\n- Pat will roll out on Monday."
     if missing_labels:
         first = "Use a shared pool. Staging passed."
-    final = "**当前做法**\nUse a shared pool.\n\n**最新进展**\n- Staging passed.\n\n**后续计划**\n- Pat will roll out on Monday."
+    final = "**Current approach**\nUse a shared pool.\n\n**Latest progress**\n- Staging passed.\n\n**后续计划**\n- Pat will roll out on Monday."
     calls = []
 
     def metadata(scope, prompt, inputs):
@@ -201,7 +204,7 @@ def test_original_task_tracks_published_topic_through_overview_exhaustion(
         if scope == "episode.metadata":
             return {
                 "summary": "Pool sizing",
-                "description": "**当前做法**\nUse 999 connections.\n\n**最新进展**\n- Ready.",
+                "description": "**Current approach**\nUse 999 connections.\n\n**Latest progress**\n- Ready.",
             }
         return write(scope, prompt, inputs)
 
@@ -268,8 +271,8 @@ def test_same_topic_waits_through_field_write_but_other_field_and_entries_run(
     values = {
         "topic_summary": ["Larger connection pool", "Shorter idle timeout"],
         "topic_description": [
-            "**当前做法**\nUse a shared pool.\n\n**最新进展**\n- Raised the pool after timeouts.",
-            "**当前做法**\nUse a shared pool.\n\n**最新进展**\n- Lowered the idle timeout.",
+            "**Current approach**\nUse a shared pool.\n\n**Latest progress**\n- Raised the pool after timeouts.",
+            "**Current approach**\nUse a shared pool.\n\n**Latest progress**\n- Lowered the idle timeout.",
         ],
     }
     seen = {key: [] for key in values}
@@ -425,7 +428,8 @@ def test_concurrent_fields_reproject_combined_text_without_repeating_llm(
     def embed(batch):
         texts.extend(batch)
         return [
-            [0, 1, 0] if "\nConnection pool\n**当前做法**" in text else [1, 0, 0] for text in batch
+            [0, 1, 0] if "\nConnection pool\n**Current approach**" in text else [1, 0, 0]
+            for text in batch
         ]
 
     runtime.embedder = embed

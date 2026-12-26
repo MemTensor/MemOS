@@ -154,18 +154,30 @@ def test_formation_recalls_immediate_predecessor_and_the_receipt_follows_its_top
     assert direct["id"] == "prior-topic"
     assert direct["recall"]["previous"]
     writer = Mock()
-    # One Formation round: the staged Episode names the Topic its predecessor was moved to.
+    # The previous Topic is recalled, then must still pass the ordinary S3 gate.
+    next(t for t in topics if t["id"] == "prior-topic")["deliverable"] = "Database caching"
     writer.write.side_effect = [
+        {"clusters": [], "remain_staged": [{"episode_id": staged_id, "reason": "existing_work"}]},
         {
-            "clusters": [
-                {"episode_ids": [staged_id], "topic_id": "prior-topic", "same_deliverable": True}
+            "attachments": [
+                {
+                    "topic_id": "prior-topic",
+                    "same_deliverable": True,
+                    "relationship": "same_work",
+                    "positive_basis": "previous_episode",
+                    "independently_deliverable": False,
+                    "affects_existing_decisions": True,
+                }
             ]
-        }
+        },
     ]
     plan = organize_staged(
         writer, [staged], {"id": "space-a"}, topics, now=datetime.now(timezone.utc)
     )
-    assert [args.args[0] for args in writer.write.call_args_list] == ["episode.formation"]
+    assert [args.args[0] for args in writer.write.call_args_list] == [
+        "episode.formation",
+        "episode.assign",
+    ]
     existing = writer.write.call_args_list[0].args[2]["existing_topics"]
     assert {row["id"]: row["episode_ids"] for row in existing}["prior-topic"] == [staged_id]
     (assignment,) = plan["assignments"]

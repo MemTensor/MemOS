@@ -4,50 +4,27 @@ import re
 
 from decimal import Decimal
 
-from memos.project_memory.add_evidence import OMISSION, omitted_spans, unwitnessed_tokens
+from memos.project_memory._input_language import INPUT_PATTERNS, INPUT_TERMS
+from memos.project_memory.add_evidence import has_omission, omitted_spans, unwitnessed_tokens
 
 
 # Match whole compound literals. Matching fragments independently lets a model
 # recombine unrelated dates, version numbers, or ratios into a new value.
-_LITERAL = re.compile(
-    r"(?<![A-Za-z0-9_])(?:\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?|"
-    r"\d+(?:\.\d+){2,}|\d+[:/]\d+|"
-    r"\d+(?:\.\d+)?(?:[ -]*(?:[kKMGT]i?[bB](?:ps)?|%|milliseconds?|ms|seconds?|minutes?|hours?|s|毫秒|秒|分钟|小时)(?![a-zA-Z]))?)"
-)
-_DURATION = re.compile(
-    r"(\d+(?:\.\d+)?)[ -]*(milliseconds?|ms|seconds?|s|minutes?|hours?|毫秒|秒|分钟|小时)"
-)
+_LITERAL = re.compile(INPUT_PATTERNS["literal"])
+_DURATION = re.compile(INPUT_PATTERNS["duration"])
 # Only a whole, unnamed scalar edit requires a separate source. Named edits
 # and quotes that include the antecedent stay on the ordinary evidence path.
-_REFERENCE_EDIT = re.compile(
-    r"(?:(?:把|将)?(?:那个|这个|该|此|这项|那项)(?:上限|下限|阈值|限制|数值|值|threshold|limit)?"
-    r"(?:改为|改成|调整为|调整到|设为|设成|调到|提高到|降低到)|"
-    r"(?:set|change|raise|lower|increase|reduce|adjust)"
-    r"(?:it|(?:this|that|the)(?:limit|threshold|cap|maximum|minimum))to)",
-    re.I,
-)
-_TIMEOUT_SETTING = re.compile(
-    r"(?:超时(?:时间|时长)?(?:上限|下限)?(?:改为|改成|设为|设置为|定为|调整为|为|[=:：])?|"
-    r"\btime[- ]?out(?:\s+(?:limit|value))?(?:\s+(?:to|is|of))?\s*[=:]?)\s*$",
-    re.I,
-)
-_UNRESOLVED_CONDITION = re.compile(
-    r"(?:前面|之前|此前|先前|上文|上述|刚才)(?:已|所)?(?:约定|商定|讨论|提到|说好|确定|提及)?的?"
-    r"(?:前提条件|条件|前提)(?:满足|成立|达成|时|后|下|才能|方可|[。，]|$)|"
-    r"\b(?:previously|earlier) (?:agreed|discussed|mentioned) (?:prerequisites?|conditions?)\b",
-    re.I,
-)
+_REFERENCE_EDIT = re.compile(INPUT_PATTERNS["reference_edit"], re.I)
+_TIMEOUT_SETTING = re.compile(INPUT_PATTERNS["timeout_setting"], re.I)
+_UNRESOLVED_CONDITION = re.compile(INPUT_PATTERNS["unresolved_condition"], re.I)
 _SCALE = {
     "millisecond": 1,
     "ms": 1,
-    "毫秒": 1,
+    **INPUT_TERMS["duration_ms"],
     "s": 1000,
     "second": 1000,
-    "秒": 1000,
     "minute": 60000,
-    "分钟": 60000,
     "hour": 3600000,
-    "小时": 3600000,
 }
 
 
@@ -57,37 +34,20 @@ def _literal(token: str) -> str:
         scale = _SCALE[unit] if unit in _SCALE else _SCALE[unit.removesuffix("s")]
         milliseconds = Decimal(match[1]) * scale
         return f"{milliseconds.normalize():f}ms"
-    if re.fullmatch(r"\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?", token):
+    if re.fullmatch(INPUT_PATTERNS["full_date"], token):
         return "-".join(str(int(v)) for v in re.findall(r"\d+", token))
     return token.replace(" ", "")
 
 
 # A pure lookup supplies no authority even if the model paraphrases the
 # question as a statement or quotes only the value, omitting punctuation.
-_REQUEST = re.compile(
-    r"^(?:请问|请告诉我|(?:(?:could|can|would) you |please )(?:tell me|confirm|check) )", re.I
-)
-_APPROVER = re.compile(
-    r"谁(?:来|最终|负责)?(?:确认|批准|拍板|决定|定(?=的|$))|谁是(?:确认人|批准人|决策人)"
-    r"|(?:确认人|批准人|决策人)(?:是)?谁"
-    r"|^who\s+(?:confirmed|approved|decided|signed off)\b",
-    re.I,
-)
-_LOOKUP = re.compile(r"多少|几秒|多长|[吗么]\s*$|^(?:what|how|is|was)\b", re.I)
+_REQUEST = re.compile(INPUT_PATTERNS["lookup_request"], re.I)
+_APPROVER = re.compile(INPUT_PATTERNS["approver"], re.I)
+_LOOKUP = re.compile(INPUT_PATTERNS["lookup"], re.I)
 # A period inside a decimal or filename is part of the value being looked up.
 _SENTENCE_END = r"[。!！?？;；\n]|\.(?=\s|$)"
-_EXECUTION = re.compile(
-    r"(?:已|完成)(?:经)?(?:部署|发布|上线|交付|回滚|合并)|(?:部署|发布|上线|交付|回滚|合并)完成"
-    r"|(?:测试|验收|验证|回归)[^，。！？,!?]{0,24}(?:通过|失败|完成)"
-    r"|\b(?:deployed|shipped|released|merged|rolled back|tests? (?:passed|failed))\b"
-    r"|\b(?:deployment|release|rollout|tests?)\b[^,!?]{0,48}\b(?:completed|succeeded|failed)\b",
-    re.I,
-)
-_ATTRIBUTION = re.compile(
-    r"确认的|批准的|拍板的|决定的|(?:由|是)[^，。！？,!?]{1,24}(?:确认|批准|拍板|决定)"
-    r"|\b(?:confirmed|approved|decided|signed off)\b",
-    re.I,
-)
+_EXECUTION = re.compile(INPUT_PATTERNS["execution"], re.I)
+_ATTRIBUTION = re.compile(INPUT_PATTERNS["attribution"], re.I)
 
 
 def approver_lookup(text: str) -> bool:
@@ -96,7 +56,7 @@ def approver_lookup(text: str) -> bool:
     if not text.endswith(("?", "？")) and not _REQUEST.match(text):
         return False
     if re.search(
-        r"(?:我|我们)(?:也|已|正式)?(?:同意|确认|采纳|批准)|\b(?:I|we) (?:agree|approve|adopt)\b",
+        INPUT_PATTERNS["approval"],
         text,
         re.I,
     ):
@@ -118,8 +78,7 @@ def repeats_approval(text: str, start: int, end: int) -> bool:
     # A multi-clause quote can combine the answer with a separate change.
     # Do not veto that change just because another clause names the approver.
     if any(
-        re.search(r"已|完成|恢复|暂停|\b(?:was|were|has|have)\b", part, re.I)
-        and not _ATTRIBUTION.search(part)
+        re.search(INPUT_PATTERNS["reported_change"], part, re.I) and not _ATTRIBUTION.search(part)
         for part in re.split(_SENTENCE_END + r"|[,，]", quote)
     ):
         return False
@@ -134,7 +93,7 @@ def repeats_approval(text: str, start: int, end: int) -> bool:
     return bool(
         len(tail) > 1
         and text[end + len(tail[0]) :].startswith(("，", ","))
-        and re.search(r"(?:是|采用|为|设为)|\b(?:is|was|uses)\b", clause, re.I)
+        and re.search(INPUT_PATTERNS["current_value"], clause, re.I)
         and _ATTRIBUTION.search(tail[1])
     )
 
@@ -194,7 +153,7 @@ def unsupported_values(content: str, evidence: str, *, space_decision: bool) -> 
     if space_decision:
         # Common fractional durations are equivalent to their literal restatement.
         evidence = re.sub(r"(?i)half(?: a| an)?[ -](minute|hour|second)\b", r"0.5 \1", evidence)
-        evidence = re.sub(r"半(分钟|小时|秒)", r"0.5 \1", evidence)
+        evidence = re.sub(INPUT_PATTERNS["half_duration"], r"0.5 \1", evidence)
         supported = {_literal(v) for v in _LITERAL.findall(evidence)}
         missing.update(v for v in _LITERAL.findall(content) if _literal(v) not in supported)
     return sorted(missing)
@@ -215,7 +174,7 @@ def verify_results(
         roles = [
             role for (_, role, _), text in zip(sources, normalized, strict=True) if needle in text
         ]
-        if not roles and OMISSION in quote:
+        if not roles and has_omission(quote):
             roles = [role for role, text in clipped_sources for _ in omitted_spans(text, quote)]
             if len(roles) != 1:
                 roles = []
