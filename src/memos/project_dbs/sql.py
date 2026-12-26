@@ -963,13 +963,15 @@ DETACH_SHARED_ENTRIES = """WITH detached AS (
 SELECT id FROM detached"""
 
 
-# Repair projections omitted by the business diff. Never rewrite content, ownership,
-# timestamps or business versions, and never publish an old projection over a newer row.
+# Experience retrieval text can change with the projection rules. Publish it with its
+# vector and key only if the original content and business version still match.
 SET_ENTRY_VECTORS = """UPDATE project_entries AS e
-SET embedding = v.vector::vector, extra = e.extra || jsonb_build_object('_projection_key', v.key)
-FROM jsonb_to_recordset(%s::jsonb) AS v(id text, version bigint, content text, key text, vector text)
+SET content = COALESCE(v.new_content, e.content), embedding = v.vector::vector,
+    extra = e.extra || jsonb_build_object('_projection_key', v.key)
+FROM jsonb_to_recordset(%s::jsonb) AS v(id text, version bigint, expected_content text,
+                                       new_content text, key text, vector text)
 WHERE e.space_id=%s AND %s = ANY(e.topic_ids) AND e.id=v.id AND e.parent_decision_id IS NULL
-  AND e.status=0 AND e.version=v.version AND e.content=v.content"""
+  AND e.status=0 AND e.version=v.version AND e.content=v.expected_content"""
 
 
 SET_VECTOR_MODEL = """UPDATE topics SET extra = extra || jsonb_build_object('topic_embedding_model_id', %s::text)

@@ -180,6 +180,8 @@ def _experience_item(entry: Experience) -> dict:
     item = {
         **extra,
         "id": entry.id,
+        # Keep the text actually read for S4's compare-and-set, even on older cards.
+        "content": entry.content,
         "time": _iso(entry.chat_time),
         "user_ids": list(entry.user_ids),
         "sources": [_experience_evidence(s) for s in extra.get("sources") or []],
