@@ -36,8 +36,6 @@ from .types import time_key
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-
     from memos.project_dbs.item import AddJob
 
     from .add_queue.steps.common import StepContext
@@ -89,15 +87,18 @@ def _prepare(ctx: StepContext, plan: dict, kind: str, selected: set[str]) -> dic
         a.pop("metadata_failed", None)
         a["overview_done"] = True
     plan = refresh_topic_plan(ctx.store, plan, embedder=ctx.embedder)
-    changes = prepare_merge(
-        ctx.hub, plan, entry_types=[kind], store=ctx.store, embedder=ctx.embedder
-    )
-    changes = index_changeset(
-        changes, ctx.embedder, ctx.dim, model_id=ctx.embedding_model_id, cache=ctx.projection_cache
-    )
-    refresh_candidates(ctx.store, changes)
+    changes = _merge_entries(ctx, plan, kind=kind)
     # An entry alone must never expose a reserved Topic.
     changes["publishing"] = []
+    return changes
+
+
+def _merge_entries(ctx: StepContext, plan: dict, *, kind: str | None = None) -> dict:
+    changes = prepare_merge(
+        ctx.hub, plan, entry_types=[kind] if kind else None, store=ctx.store, embedder=ctx.embedder
+    )
+    changes = _project(ctx, changes)
+    refresh_candidates(ctx.store, changes)
     return changes
 
 
@@ -331,7 +332,6 @@ def _route(ctx, changes, job, run, plan):
 def prepare_entries(
     ctx: StepContext,
     plan: dict,
-    finish: Callable[[dict], dict],
     *,
     job: AddJob | None = None,
     run: FormationRun | None = None,
@@ -342,8 +342,31 @@ def prepare_entries(
     Intermediate transactions persist only their own progress. The final writer
     handles receipts, cleanup and retry accounting, including hot-key deferrals.
     """
-    if not plan.get("attachment") or not (run or getattr(job, "lease_token", None)):
-        return finish(plan)
+    if plan.get("attachment") and (run or getattr(job, "lease_token", None)):
+        result = _publish_entries(ctx, plan, job, run, deferred)
+    else:
+        result = _finish(ctx, plan)
+    if deferred:
+        carry_deferred(result, deferred)
+    return result
+
+
+def _finish(ctx: StepContext, plan: dict) -> dict:
+    """Re-read published entries for the receipt, or prepare an unfiled Episode in one pass."""
+    if plan["assignments"] or plan.get("staging_episode"):
+        plan = refresh_topic_plan(ctx.store, plan, embedder=ctx.embedder)
+    if plan["assignments"]:
+        plan = attach_metadata(ctx.hub, plan)
+    return _merge_entries(ctx, plan)
+
+
+def _publish_entries(
+    ctx: StepContext,
+    plan: dict,
+    job: AddJob | None,
+    run: FormationRun | None,
+    deferred: list | None,
+) -> dict:
     kinds = enabled_entry_types() & {d["kind"] for d in _drafts(plan) if not d.get("committed")}
     requested = [
         (a, field)
@@ -462,7 +485,7 @@ def prepare_entries(
         if draft["kind"] in kinds:
             draft["committed"] = True
     plan["warnings"] = list(dict.fromkeys(plan["warnings"]))
-    result = finish(plan)
+    result = _finish(ctx, plan)
     queued = {tid for tid, _ in waiting}
     result["pending_overviews"] = sorted(pending | queued)
     result["waiting_overviews"] = sorted(queued)
