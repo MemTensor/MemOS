@@ -4,7 +4,8 @@ Acceptance (`add_acceptance`) stores the messages and opens or closes Episodes; 
 Episodes wait in `add_jobs` at stage 1 and the Add queue (`add_queue`, one Worker per stage)
 claims and runs them stage by stage: S1 segment, S2 extract, S3 topics, S4 entries. The timer
 closes due Episodes (`close_due_episodes`) and scans for Spaces whose completed staged
-Episodes reach the count or time threshold. `flush` closes a Space's open Episodes now,
+Episodes reach the count or time threshold. Committing a cold-start staged Episode also
+wakes Formation for its Space between scans. `flush` closes a Space's open Episodes now,
 and forces Formation on ready work without waiting for the entire Space (dev and eval).
 
 The queue and the timer run only in processes with
@@ -18,6 +19,7 @@ import os
 import threading
 import time
 
+from collections import OrderedDict
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
@@ -31,7 +33,8 @@ from memos.project_dbs.pool import is_pool_busy, wait_for_capacity
 from .add_acceptance import AddAcceptance
 from .add_algorithm import (
     FORMATION_BATCH_SIZE,
-    formation_due,
+    due_formation_batch,
+    formation_threshold,
     organize_staged,
 )
 from .add_attachment import pending_formation_plans, pending_formation_spaces
@@ -161,6 +164,7 @@ class EpisodeAddRuntime:
             experience_extra_budget=self.settings.experience_extra_budget,
             clock=lambda: self.now(),
             attachments=self.attachments,
+            on_cold_staged=self._notify_formation,
         )
         self.steps = [
             SegmentStep(db, self.context),
@@ -173,6 +177,8 @@ class EpisodeAddRuntime:
         self._stopped = threading.Event()
         self._thread: threading.Thread | None = None
         self._formation_thread: threading.Thread | None = None
+        self._formation_ready = threading.Condition()
+        self._formation_pending: OrderedDict[str | None, None] = OrderedDict()
         self._formation_locks: dict[str, threading.Lock] = {}
         self._backoff: dict[str, float] = {}  # space -> monotonic time Formation may run again
         self._guard = threading.Lock()
@@ -248,6 +254,10 @@ class EpisodeAddRuntime:
         if self._thread is not None:
             return
         self._stopped.clear()
+        self._formation_thread = threading.Thread(
+            target=self._formation_scan, name="project-add-formation", daemon=True
+        )
+        self._formation_thread.start()
         self.queue.start()
         self._thread = threading.Thread(
             target=self._run_timer, name="project-add-timer", daemon=True
@@ -255,7 +265,10 @@ class EpisodeAddRuntime:
         self._thread.start()
 
     def stop(self) -> None:
-        self._stopped.set()
+        with self._formation_ready:
+            self._stopped.set()
+            self._formation_pending.clear()
+            self._formation_ready.notify_all()
         self.attachments.close()  # pending parses resume at S2
         self.queue.stop()  # waits for the jobs in hand
         if self._thread:
@@ -270,7 +283,7 @@ class EpisodeAddRuntime:
         while not self._stopped.is_set():
             try:
                 self.acceptance.close_due()
-                self._start_formation_scan()
+                self._notify_formation()
                 self.recovery.warn_if_blocked()
             except Exception as exc:
                 logger.warning("Project Add timer will retry (%s)", type(exc).__name__)
@@ -281,25 +294,69 @@ class EpisodeAddRuntime:
                 logger.warning("Project row vectors will retry (%s)", type(exc).__name__)
             self._stopped.wait(self.settings.scan_seconds)
 
-    def _start_formation_scan(self) -> None:
-        """Run quiet-Space Formation beside the timer so closing never waits on it."""
-        if self._formation_thread is not None and self._formation_thread.is_alive():
-            return
-        self._formation_thread = threading.Thread(
-            target=self._formation_scan, name="project-add-formation", daemon=True
-        )
-        self._formation_thread.start()
+    def _notify_formation(self, space_id: str | None = None) -> None:
+        """Queue a Space after S4 or a periodic scan (None), coalescing pending requests."""
+        with self._formation_ready:
+            if self._formation_thread is None or self._stopped.is_set():
+                return
+            self._formation_pending[space_id] = None
+            self._formation_ready.notify()
 
     def _formation_scan(self) -> None:
+        # Process new S4 notifications between Spaces of an ongoing periodic scan.
+        periodic: OrderedDict[str, None] = OrderedDict()
+        # Retry a contended wakeup on this thread, without blocking unrelated
+        # Spaces or consuming a model attempt. Values are (deadline, backoff).
+        busy: dict[str, tuple[float, float]] = {}
+        # A slow scan may outlive stop's join timeout. Only the current thread may dequeue.
+        while self._formation_thread is threading.current_thread():
+            with self._formation_ready:
+                if self._stopped.is_set():
+                    return
+                timeout = None
+                if busy:
+                    first = min(busy, key=lambda key: busy[key][0])
+                    timeout = busy[first][0] - time.monotonic()
+                    if timeout <= 0:
+                        self._formation_pending[first] = None
+                pending = self._formation_pending or periodic
+                if not pending:
+                    self._formation_ready.wait(timeout)
+                    continue
+                # Remove before checking: an S4 arriving during the check queues a new pass.
+                space_id, _ = pending.popitem(last=False)
+                notified = pending is self._formation_pending and space_id is not None
+                if space_id is None and periodic:
+                    # During an ongoing scan a tick advances one Space, even under S4 load.
+                    space_id, _ = periodic.popitem(last=False)
+                    notified = space_id in self._formation_pending
+                    self._formation_pending.pop(space_id, None)
+            if space_id is not None:
+                periodic.pop(space_id, None)
+                _, delay = busy.pop(space_id, (0, 0))
+                result = self._check_formation(space_id)
+                if (notified or delay) and result and result.get("reason") == "FORMATION_RUNNING":
+                    delay = min(2 * delay or 1, self.settings.scan_seconds)
+                    busy[space_id] = (time.monotonic() + delay, delay)
+            else:
+                try:
+                    periodic = self._formation_spaces()
+                except Exception as exc:
+                    logger.warning("Project Add Formation scan will retry (%s)", type(exc).__name__)
+
+    def _check_formation(self, space_id: str) -> dict[str, Any] | None:
         try:
-            self.form_due_spaces()
+            return self.form_space(space_id)
         except Exception as exc:
-            logger.warning("Project Add Formation scan will retry (%s)", type(exc).__name__)
+            # Store trouble is usually transient: retry after a few scans.
+            self._back_off(space_id, self.settings.scan_seconds * 5)
+            logger.warning(
+                "Project Add Formation for a quiet Space backs off (%s)", type(exc).__name__
+            )
+            return None
 
     # ---------- quiet-Space Formation ----------
-    def form_due_spaces(self) -> list[dict[str, Any]]:
-        """Resume interrupted Formation and run batches due by count or elapsed time."""
-        results = []
+    def _formation_spaces(self) -> OrderedDict[str, None]:
         # An interrupted Formation may have attached its last staged Episode already.
         try:
             with wait_for_capacity(s4_settings().pool_wait_seconds):
@@ -307,21 +364,18 @@ class EpisodeAddRuntime:
                 staged_spaces = self.store.staged_space_ids()
         except Exception as exc:
             if is_pool_busy(exc):
-                return results
+                return OrderedDict()
             raise
-        for space_id in dict.fromkeys([*pending_spaces, *staged_spaces]):
+        return OrderedDict.fromkeys([*pending_spaces, *staged_spaces])
+
+    def form_due_spaces(self) -> list[dict[str, Any]]:
+        """Resume interrupted Formation and run batches due by count or elapsed time."""
+        results = []
+        for space_id in self._formation_spaces():
             if self._stopped.is_set():
                 break
-            try:
-                result = self.form_space(space_id)
-            except Exception as exc:
-                # Store trouble is usually transient: retry after a few scans.
-                self._back_off(space_id, self.settings.scan_seconds * 5)
-                logger.warning(
-                    "Project Add Formation for a quiet Space backs off (%s)", type(exc).__name__
-                )
-                continue
-            if result["ran"]:
+            result = self._check_formation(space_id)
+            if result and result["ran"]:
                 results.append(result)
         return results
 
@@ -385,15 +439,33 @@ class EpisodeAddRuntime:
                     return _formation_result(results)
                 resumed.update(u["episode_id"] for u in plan["staged_updates"])
             # Never plan a new batch over the pending assignments.
-            if waiting or (not force and any(r["ran"] for r in results)):
+            if waiting:
+                return _formation_result(results)
+            if not force and any(r["ran"] for r in results):
+                # Recovery used this pass. A new S4 wakeup may have been
+                # the reason we resumed the older plan in the first place.
+                self._notify_formation(space_id)
                 return _formation_result(results)
 
             space = self.store.read_space(space_id)
             if space:
-                for page in self._formation_batches(space_id, resumed, force=force):
+                for page in self._formation_batches(space, resumed, force=force):
+                    if not page:
+                        results.append({**outcome, "reason": "NOT_DUE"})
+                        break
                     check_formation_session(space_id)
                     result = self._form_batch(space, page, force=force)
                     results.append(result)
+                    if (
+                        not force
+                        and (result["ran"] or result.get("deferred"))
+                        and len(page) == FORMATION_BATCH_SIZE
+                        and space["staged_since_last_formation"]
+                        > sum(ep["awaiting_formation"] for ep in page)
+                    ):
+                        # S4 wakeups for this Space coalesce. Yield the lock and
+                        # recheck the next page without waiting for the timer.
+                        self._notify_formation(space_id)
                     if not result["ran"]:
                         if result.get("exhausted"):
                             continue
@@ -411,13 +483,26 @@ class EpisodeAddRuntime:
         return _formation_result(results) if results else {**outcome, "reason": "NO_STAGED"}
 
     def _formation_batches(
-        self, space_id: str, resumed: set[str], *, force: bool
+        self, space: dict, resumed: set[str], *, force: bool
     ) -> Iterator[list[dict]]:
+        """No pages means no staged work. An empty page means the queue is not due."""
+        space_id = space["id"]
         if not force:
+            now = self.now()
+            new = space["staged_since_last_formation"]
+            recent = self.store.recent_episode_count(space_id, now) if new else 0
+            early = 0 < new < formation_threshold(space, self.settings.formation_count, recent)
             if staged := self.store.read_staged(
-                space_id, limit=FORMATION_BATCH_SIZE, background=True
+                space_id, limit=FORMATION_BATCH_SIZE, background=True, prioritize_fresh=early
             ):
-                yield staged
+                yield due_formation_batch(
+                    space,
+                    staged,
+                    now,
+                    recent_episodes=recent,
+                    formation_count=self.settings.formation_count,
+                    formation_interval=self.settings.formation_interval,
+                )
             return
         # Snapshot IDs once. Moving a page changes offsets, and unclustered
         # Episodes stay at the front. Never hold a transaction across model calls.
@@ -432,24 +517,16 @@ class EpisodeAddRuntime:
         space_id = space["id"]
         outcome = {"space_id": space_id, "ran": False}
         now = self.now()
-        if not force and not formation_due(
-            space,
-            staged,
-            now,
-            recent_episodes=self.store.recent_episode_count(space_id, now),
-            formation_count=self.settings.formation_count,
-            formation_interval=self.settings.formation_interval,
-        ):
-            return {**outcome, "reason": "NOT_DUE"}
 
         def prepare():
-            candidates, titles = recall_topic_snapshot(self.context, staged)
+            candidates, titles, counts = recall_topic_snapshot(self.context, staged)
             return organize_staged(
                 self.hub,
                 staged,
                 space,
                 candidates=candidates,
                 existing_titles=titles,
+                topic_counts=counts,
                 now=now,
                 count_attempt=not force,
             )

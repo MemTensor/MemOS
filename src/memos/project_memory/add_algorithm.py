@@ -16,6 +16,7 @@ from .add_extraction import jsonable
 from .add_limits import LIMITS, count_units, cut_at_sentence
 from .config import enabled_entry_types
 from .formation_judge import creation_choices
+from .formation_policy import episode_threshold, participant_topic_counts
 from .index import reciprocal_rank
 from .judge import TOPIC_JEV_CONFIDENCE, ModelError, log_model_issue, model_failure_category
 from .prompts import TOPIC_LANGUAGE
@@ -1042,10 +1043,16 @@ def _formation_clusters(output: dict, episode_ids: set[str]) -> tuple[list[dict]
 
 
 def _formation_decisions(
-    hub: ModelHub, inputs: dict, instructions: str, context: str
+    hub: ModelHub,
+    inputs: dict,
+    instructions: str,
+    context: str,
+    topic_counts: dict[str, int] | None,
 ) -> tuple[list[dict], list[dict]]:
     """Decide creation first. Jev routes the batch, the business model names new work."""
-    routes = creation_choices(hub, inputs, _space_rules(instructions, context))
+    routes = creation_choices(
+        hub, inputs, _space_rules(instructions, context), topic_counts=topic_counts
+    )
     # Without a valid Jev response the same creation prompt also classifies
     # the batch. Neither protocol can assign an existing Topic directly.
     create = {
@@ -1090,6 +1097,7 @@ def _formation_topics(
     warnings: list[str] | None = None,
     *,
     existing_titles: set[str] | None = None,
+    topic_counts: dict[str, int] | None = None,
 ) -> list[tuple[dict, list[dict]]]:
     """Turn Formation clusters into new or existing Topics, recording each rejected cluster."""
     if not episodes:
@@ -1133,7 +1141,7 @@ def _formation_topics(
     known = {_title_key(title) for title in existing_titles or ()}
     known.update(_title_key(t["topic_name"]) for rows in candidates.values() for t in rows)
     instructions = space.get("instructions") or ""
-    clusters, kept = _formation_decisions(hub, inputs, instructions, context)
+    clusters, kept = _formation_decisions(hub, inputs, instructions, context, topic_counts)
     to_assign = set()
     for row in kept:
         if row["reason"] == "existing_work":
@@ -1272,7 +1280,7 @@ def organize_episode(
     return jsonable(plan)
 
 
-def _formation_threshold(space: dict, base: int, recent: int) -> int:
+def formation_threshold(space: dict, base: int, recent: int) -> int:
     """First arrival is special. Later scans use recent intake alone."""
     if not space.get("last_formation_at"):
         return 1
@@ -1293,22 +1301,60 @@ def formation_due(
     formation_interval: int,
     recent_episodes: int | None = None,
 ) -> bool:
-    """Use Space-wide volume to size the batch and fresh staged work to fill it."""
+    return bool(
+        due_formation_batch(
+            space,
+            staged,
+            now,
+            formation_count=formation_count,
+            formation_interval=formation_interval,
+            recent_episodes=recent_episodes,
+        )
+    )
+
+
+def due_formation_batch(
+    space: dict,
+    staged: list[dict],
+    now: datetime,
+    *,
+    formation_count: int,
+    formation_interval: int,
+    recent_episodes: int | None = None,
+) -> list[dict]:
+    """Keep regular Space batches intact. Only accelerate eligible first attempts."""
     if not staged:
-        return False
+        return []
 
     new = int(space.get("staged_since_last_formation") or 0)
     recent = formation_count if recent_episodes is None else recent_episodes
-    threshold = _formation_threshold(space, formation_count, recent)
+    threshold = formation_threshold(space, formation_count, recent)
     start = (
         space.get("last_formation_at")
         or space.get("first_staged_at")
         or min((ep["staged_at"] for ep in staged if ep.get("staged_at")), key=time_key, default=now)
     )
+    # A fast batch advances the Space clock. Do not restart the waiting
+    # period of Episodes left behind by that batch.
+    fresh = [ep for ep in staged if ep.get("awaiting_formation")]
+    new = max(new, len(fresh))  # S4 may have committed since the Space read.
+    queued = [
+        ep.get("staged_at") if ep.get("awaiting_formation") else ep.get("last_attempt_at")
+        for ep in staged
+    ]
+    start = min([start, *filter(None, queued)], key=time_key)
     elapsed = max(0, int(now.timestamp() - time_key(start)))
-    reason = (
-        "interval" if elapsed >= formation_interval else "count" if new >= threshold else "wait"
-    )
+    if elapsed >= formation_interval or new >= threshold:
+        batch = staged
+        reason = "interval" if elapsed >= formation_interval else "count"
+    else:
+        # A new speaker must not use up retries for unrelated staged work.
+        batch = [
+            ep
+            for ep in fresh
+            if new >= episode_threshold(ep.get("participant_topic_count"), threshold)
+        ]
+        reason = "participation" if batch else "wait"
     log = logger.debug if reason == "wait" else logger.info
     log(
         "Formation scan space_id=%s new=%d recent=%d base=%d threshold=%d elapsed_s=%d reason=%s",
@@ -1320,7 +1366,7 @@ def formation_due(
         elapsed,
         reason,
     )
-    return reason != "wait"
+    return batch
 
 
 def organize_staged(
@@ -1331,6 +1377,7 @@ def organize_staged(
     *,
     candidates: dict[str, list[dict]] | None = None,
     existing_titles: set[str] | None = None,
+    topic_counts: dict[str, int] | None = None,
     now: datetime,
     count_attempt: bool = True,
 ) -> dict:
@@ -1350,6 +1397,7 @@ def organize_staged(
         if candidates is None:
             index = RecallIndex(space["id"], topics or [])
             existing_titles = {t["topic_name"] for t in index.by_id.values()}
+            topic_counts = participant_topic_counts(staged, index.by_id.values())
             candidates = {ep["id"]: recall_candidates(ep, index) for ep in staged}
         _form(
             hub,
@@ -1358,6 +1406,7 @@ def organize_staged(
             candidates,
             space,
             existing_titles=existing_titles,
+            topic_counts=topic_counts,
             now=now,
             count=count,
             count_attempt=count_attempt,
@@ -1373,6 +1422,7 @@ def _form(
     space: dict,
     *,
     existing_titles: set[str] | None,
+    topic_counts: dict[str, int] | None,
     now: datetime,
     count: int,
     count_attempt: bool = True,
@@ -1389,6 +1439,7 @@ def _form(
             rejected,
             warnings,
             existing_titles=existing_titles,
+            topic_counts=topic_counts,
         )
     except ModelError as exc:
         log_model_issue("episode.formation", model_failure_category(exc), action="defer", error=exc)

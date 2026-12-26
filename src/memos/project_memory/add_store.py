@@ -27,7 +27,8 @@ transient hand-off of the current stage (e.g. the Formation plan of a quiet Spac
                 is derived from them (item.add_outcome), not stored;
 - lanes         {"decision" | "experience" | "timeline": "committed" | "skipped"}: S4's entry
                 lanes; a type switched off by PROJECT_MEMORY_ENTRY_TYPES is skipped;
-- staged        {"status", "reason", "at", "attempts", "moved_to"}: Default Topic
+- staged        {"status", "reason", "at", "attempts", "moved_to", "participant_topic_count",
+                "awaiting_formation", "last_attempt_at"}: Default Topic
                 state; status active (staged), moved (committed: episodes.topic_ids set and
                 add_jobs.topic_ids once its entries are committed), archived /
                 long_unassigned (skipped: its drafts are dropped);
@@ -164,7 +165,9 @@ def episode_view(row: dict[str, Any]) -> dict[str, Any]:
         "staged_reason": staged.get("reason"),
         "staged_at": _parsed(staged.get("at")),
         "staged_attempts": int(staged.get("attempts") or 0),
+        "last_attempt_at": _parsed(staged.get("last_attempt_at")),
         "awaiting_formation": bool(staged.get("awaiting_formation")),
+        "participant_topic_count": staged.get("participant_topic_count"),
         "moved_to_topic_id": staged.get("moved_to"),
     }
 
@@ -388,16 +391,17 @@ class PostgresAddStore:
 
     def read_candidate_snapshot(
         self, episodes: list[dict], rank: Callable
-    ) -> tuple[dict[str, list[dict]], set[str]]:
-        """Return ranked candidates and all visible titles from the same Space snapshot.
+    ) -> tuple[dict[str, list[dict]], set[str], dict[str, int]]:
+        """Return candidates, visible titles and participation counts from the same Space snapshot.
 
         The ranker is purely local. Both indexed recall and model calls run outside
         this transaction.
         """
         from .add_algorithm import RecallIndex
+        from .formation_policy import participant_topic_counts
 
         if not episodes:
-            return {}, set()
+            return {}, set(), {}
         space = episodes[0]["space_id"]
         if any(ep["space_id"] != space for ep in episodes):
             raise ValueError("A recall batch must belong to one Space")
@@ -410,15 +414,20 @@ class PostgresAddStore:
                 topic["recent_progress"] = list(reversed(topic.pop("latest") or []))
             index = RecallIndex(space, topics)
             titles = {t["topic_name"] for t in index.by_id.values()}
+            counts = participant_topic_counts(episodes, index.by_id.values())
             selected = {ep["id"]: rank(ep, index) for ep in episodes}
             ids = sorted({row["id"] for rows in selected.values() for row in rows})
             if not ids:
-                return selected, titles
+                return selected, titles, counts
             full = {t["id"]: t for t in load_space_topics(cur, space, ids)}
-        return {
-            eid: [{**full[row["id"]], "recall": row["recall"]} for row in rows]
-            for eid, rows in selected.items()
-        }, titles
+        return (
+            {
+                eid: [{**full[row["id"]], "recall": row["recall"]} for row in rows]
+                for eid, rows in selected.items()
+            },
+            titles,
+            counts,
+        )
 
     # ---------- Default Topic ----------
     def staged_space_ids(self) -> list[str]:
@@ -458,11 +467,12 @@ class PostgresAddStore:
         *,
         episode_ids: list[str] | None = None,
         background: bool = False,
+        prioritize_fresh: bool = False,
     ) -> list[dict[str, Any]]:
         """Rotate background work by wait time. Keep flush pages in conversation order."""
         with self.transaction(readonly=True) as cursor:
             cursor.execute(
-                sql.READ_FORMATION_BATCH if background else sql.READ_STAGED,
+                sql.read_formation_batch(prioritize_fresh) if background else sql.READ_STAGED,
                 (space_id, episode_ids, episode_ids, limit),
             )
             rows = cursor.fetchall()

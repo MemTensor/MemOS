@@ -18,6 +18,7 @@ from __future__ import annotations
 import random
 
 from datetime import timedelta
+from functools import partial
 from typing import Any
 
 from memos.log import get_logger
@@ -289,6 +290,12 @@ class EntryStep(AddStep):
         pending = receipt.get("pending_overviews", [])
         if not failures and not pending:
             result.error = conflict_error(job, plan)
+            if (
+                receipt.get("outcome") == "staged"
+                and (changes.get("staging") or {}).get("cold_start") is True
+                and self.ctx.on_cold_staged is not None
+            ):
+                result.after_commit = partial(self.ctx.on_cold_staged, job.space_id)
             if data.get("entries_failed") is not None and not result.error:
                 cur.execute(sql.CLEAR_ENTRY_FAILURES, (job.episode_id,))
             return

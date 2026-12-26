@@ -127,3 +127,26 @@ def test_injected_jev_cannot_approve_a_misidentified_or_invalid_answer(batch, in
         "e3": Answer("e3", "stage"),
     }
     assert creation_choices(ModelHub(jev=backend), batch, "") is None
+
+
+@pytest.mark.parametrize(
+    ("topics", "minimum"),
+    [(0, 0.55), (4, 0.55), (5, 0.55), (10, 0.5625), (15, 0.575), (25, 0.6), (70, 0.6)],
+)
+def test_only_creation_confidence_ramps_per_episode(batch, topics, minimum):
+    from memos.project_memory.formation_judge import creation_choices
+
+    hub = Mock(has_topic_jev=True)
+    hub.judge.return_value = {
+        "e1": Answer("e1", "create", confidence=minimum),
+        "e2": Answer("e2", "create", confidence=minimum - 0.001),
+        "e3": Answer("e3", "assign", confidence=0.59),
+    }
+    assert creation_choices(
+        hub, batch, "", topic_counts=dict.fromkeys(("e1", "e2", "e3"), topics)
+    ) == {
+        "e1": "create",
+        "e2": "stage",
+        "e3": "stage",
+    }
+    assert set(hub.judge.call_args.args[1]) == set(batch) | {"rules"}

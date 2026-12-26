@@ -497,7 +497,20 @@ def test_first_staged_episode_can_publish_on_the_next_scan(store, project_db):
     assert store.staged_count("test") == 0
 
 
+def _seed_participation(store, users, count):
+    with store.transaction() as cur:
+        cur.execute(
+            """INSERT INTO topics (id, space_id, topic_name, topic_summary, topic_description,
+                                   first_chat_time, last_chat_time, sources)
+               SELECT 't' || i, 'test', 'Report ' || i, 'Report', '', now(), now(),
+                      jsonb_build_array(jsonb_build_object('user_ids', %s::text[]))
+               FROM generate_series(1, %s) i""",
+            (users, count),
+        )
+
+
 def test_formation_uses_new_staged_arrivals_across_workers(store, project_db):
+    _seed_participation(store, [f"user-{i}" for i in range(17)], 25)
     hub = _staging_hub(cluster=False)
     runtime = _runtime(store, project_db, hub)
 
