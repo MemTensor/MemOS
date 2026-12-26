@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
+from contextvars import ContextVar
 from hashlib import blake2b
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
@@ -10,6 +11,7 @@ from uuid import uuid4
 from memos.project_dbs import sql
 from memos.project_dbs.exceptions import LeaseLostError
 
+from .add_merge import StaleSnapshot
 from .add_store import json_value, load_episode, read_space
 from .config import s4_settings
 from .entry_budget import MAX_SECONDS
@@ -20,6 +22,37 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
 
     from memos.configs.project_db import PostgresProjectDBConfig
+
+
+_session: ContextVar[tuple[str, Any, int, int] | None] = ContextVar(
+    "formation_session", default=None
+)
+
+
+def check_formation_session(space: str, *, cur: Any | None = None) -> None:
+    """Fence pooled writes to the original backend, even if another worker now owns the key."""
+    active = _session.get()
+    if active is None:
+        # Detached work invoked directly without a scan has only its own durable lease.
+        return
+    expected, conn, pid, key = active
+    if expected != space:
+        raise StaleSnapshot("Formation session belongs to another Space")
+    if cur is None:
+        try:
+            with conn.cursor() as cursor:
+                check_formation_session(space, cur=cursor)
+        except conn.Error as exc:
+            raise StaleSnapshot("Formation session disconnected") from exc
+        return
+    # A single bigint advisory key occupies the high/low OIDs, with objsubid=1.
+    cur.execute(
+        """SELECT 1 FROM pg_catalog.pg_locks WHERE locktype='advisory' AND granted
+           AND mode='ExclusiveLock' AND pid=%s AND classid=%s AND objid=%s AND objsubid=1""",
+        (pid, (key >> 32) & 0xFFFFFFFF, key & 0xFFFFFFFF),
+    )
+    if not cur.fetchone():
+        raise StaleSnapshot("Formation session lost its Space lock")
 
 
 @contextmanager
@@ -51,14 +84,18 @@ def formation_session(config: PostgresProjectDBConfig, space_id: str) -> Iterato
     ) as conn:
         conn.autocommit = True
         with conn.cursor() as cur:
-            cur.callproc("pg_try_advisory_lock", (key,))
-            (acquired,) = cur.fetchone()
+            if conn.server_version >= 140000:
+                cur.execute("SET idle_session_timeout = 0")
+            cur.execute("SELECT pg_backend_pid(), pg_try_advisory_lock(%s)", (key,))
+            pid, acquired = cur.fetchone()
+        token = _session.set((space_id, conn, pid, key))
         try:
             yield acquired
         finally:
+            _session.reset(token)
             if acquired:
-                # Confirm release before the next caller tries the same Space.
-                with conn.cursor() as cur:
+                # A disconnected backend already released the lock. Preserve the original error.
+                with suppress(psycopg2.Error), conn.cursor() as cur:
                     cur.callproc("pg_advisory_unlock", (key,))
 
 
@@ -213,6 +250,7 @@ class FormationRun:
 
     def _check(self, cur: Any) -> None:
         cur.execute(sql.lock_add_job(), (self.owner,))
+        check_formation_session(self.space, cur=cur)
         cur.execute(
             sql.FORMATION_HELD, (self.owner, self.space, self.attachment["key"], self.token)
         )

@@ -50,7 +50,12 @@ from .entry_conflicts import conflict_expired, emit, retry_reason, wait_events
 from .entry_hot import acquire, queues
 from .entry_publish import prepare_entries
 from .entry_retry import failure_reason, request_outage
-from .formation_run import FormationPlanning, FormationRun, formation_session
+from .formation_run import (
+    FormationPlanning,
+    FormationRun,
+    check_formation_session,
+    formation_session,
+)
 from .judge import ModelError, ModelRequestError
 
 
@@ -386,6 +391,7 @@ class EpisodeAddRuntime:
             space = self.store.read_space(space_id)
             if space:
                 for page in self._formation_batches(space_id, resumed, force=force):
+                    check_formation_session(space_id)
                     result = self._form_batch(space, page, force=force)
                     results.append(result)
                     if not result["ran"]:
@@ -520,6 +526,7 @@ class EpisodeAddRuntime:
     def _complete_formation(
         self, plan: dict, *, force: bool = False, planning: FormationPlanning | None = None
     ) -> dict[str, Any]:
+        check_formation_session(plan["space_id"])
         try:
             with wait_for_capacity(s4_settings().pool_wait_seconds):
                 return self._run_formation(plan, force=force, planning=planning)
@@ -548,6 +555,7 @@ class EpisodeAddRuntime:
             changeset = prepare_entries(ctx, plan)
             changeset["planning_owner"] = planning.owner
             changeset["planning_token"] = planning.token
+            check_formation_session(plan["space_id"])
             committed = commit_formation(self.store, changeset)
         else:
             run = FormationRun(self.store, plan)
@@ -587,6 +595,7 @@ class EpisodeAddRuntime:
                 changeset["formation_token"] = run.token
                 changeset["hot_until"] = run.hot_until
                 phase = "commit"
+                check_formation_session(run.space)
                 committed = commit_formation(self.store, changeset)
                 emit(wait_events(changeset, changeset.get("deferred_failures", [])))
                 if committed.get("remaining_plan"):
