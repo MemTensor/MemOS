@@ -225,9 +225,8 @@ def test_attachment_text_becomes_rows_when_parsed(store, project_db):
     assert rows[1]["prefix"].endswith("| user | pool.md | Pool")
     assert rows[2]["content"] == "A chart of pool waits by hour"
     # The text of parsed attachments is eligible immediately, the Turn is still open.
-    assert not any(r["turn_embedded"] for r in rows)
-    runtime.vectors.backfill()
-    assert all(r["embedded"] and not r["turn_embedded"] for r in _rows(store))
+    assert all(r["embedded"] and not r["turn_embedded"] for r in rows)
+    assert runtime.vectors.backfill() == 0
     # Parsed once: another completion of the same message adds nothing.
     runtime.attachments.close(wait=True)
     assert len(_rows(store)) == 3

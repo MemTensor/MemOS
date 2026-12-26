@@ -176,12 +176,14 @@ class AttachmentParser:
         threads: int = 2,
         claim_seconds: int = CLAIM_SECONDS,
         clock: Callable[[], datetime] | None = None,
+        on_parsed: Callable[[Sequence[Message]], None] | None = None,
     ) -> None:
         self.store = store
         self.image = image
         self.file = file
         self.claim_seconds = claim_seconds
         self.clock = clock or (lambda: datetime.now(timezone.utc))
+        self.on_parsed = on_parsed
         self._threads = threads
         self._pool: ContextThreadPoolExecutor | None = None
         self._guard = threading.Lock()
@@ -349,6 +351,7 @@ class AttachmentParser:
         from memos.project_dbs.postgres import insert_message_rows
 
         values = {**fields, "update_time": self.clock().isoformat()}
+        parsed: list[Message] = []
         with self.store.transaction() as cursor:
             if text is not None:
                 # Match acceptance's lock order when it extends the Turn and resets
@@ -368,8 +371,14 @@ class AttachmentParser:
             if row is None:
                 return False
             if text is not None:
-                self._write_text(cursor, row, text, locations, insert_message_rows)
-            return True
+                parsed = self._write_text(cursor, row, text, locations, insert_message_rows)
+        # Release the conversation lock and commit searchable text before embedding.
+        if parsed and self.on_parsed is not None:
+            try:
+                self.on_parsed(parsed)
+            except Exception as exc:
+                logger.warning("Parsed attachment vectors stay pending (%s)", type(exc).__name__)
+        return True
 
     def _write_text(
         self,
@@ -378,7 +387,7 @@ class AttachmentParser:
         text: str,
         locations: Sequence[dict[str, Any]],
         insert: Any,
-    ) -> None:
+    ) -> list[Message]:
         """Replace a placeholder row with the rows of its parsed text, further chunks appended."""
         from .add_chunks import ChunkSettings
 
@@ -387,7 +396,7 @@ class AttachmentParser:
             placeholder, text, locations, settings=ChunkSettings.from_limits()
         )
         if not rows:
-            return
+            return []
         first = rows[0]
         cursor.execute(
             sql.REPLACE_PLACEHOLDER,
@@ -405,10 +414,10 @@ class AttachmentParser:
             ),
         )
         inserted = insert(cursor, rows[1:])
-        if not inserted:
-            return
         # The parse text is not part of the turn vector: copy the turn's existing vector.
-        cursor.execute(sql.COPY_TURN_VECTOR, (first.id, [r.id for r in inserted]))
+        if inserted:
+            cursor.execute(sql.COPY_TURN_VECTOR, (first.id, [r.id for r in inserted]))
+        return [first, *inserted]
 
 
 def ensure_attachments(parser: AttachmentParser | None, episode_id: str) -> int:

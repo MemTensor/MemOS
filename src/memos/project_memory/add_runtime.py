@@ -154,7 +154,9 @@ class EpisodeAddRuntime:
         self.vectors = SourceVectors(store, db, self.embedder, hub=hub)
         # Images and files of accepted messages: parsed in the background after acceptance
         # and, for any still pending, at the start of S2; a parse rewrites its placeholder row.
-        self.attachments = AttachmentParser(store, image=image_parser, file=file_parser)
+        self.attachments = AttachmentParser(
+            store, image=image_parser, file=file_parser, on_parsed=self.vectors.write
+        )
         self.context = StepContext(
             store,
             hub,
