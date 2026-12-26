@@ -1536,3 +1536,58 @@ def test_empty_project_skips_embedding_but_validates_every_space(client, service
           VALUES ('solo','{}','empty','decision','release now',now(),'{}')""")
     assert search(client, space_ids=["empty"]).json()["data"]["project_mem"]["decisions"]
     assert embed.call_count == 2
+
+
+def test_project_groups_overlap_and_use_one_snapshot(service, monkeypatch):
+    from threading import Event
+
+    monkeypatch.setenv("MEMOS_PROJECT_RETRIEVAL_TIME_SCALE", "20")
+    store = service.store
+    text = store.db.search_topics_by_fulltext
+    vector = store.db.search_topics_by_embedding
+    changed, reading = Event(), Event()
+    backends = {}
+
+    def lexical(cur, *args, **kwargs):
+        backends["text"] = cur.connection.get_backend_pid()
+        rows = text(cur, *args, **kwargs)
+        with sql(store) as writer:
+            writer.execute("UPDATE topics SET topic_name='changed' WHERE id='topic_db'")
+        changed.set()
+        assert reading.wait(2)
+        return rows
+
+    def semantic(cur, *args, **kwargs):
+        backends["vector"] = cur.connection.get_backend_pid()
+        assert changed.wait(2)
+        rows = vector(cur, *args, **kwargs)
+        reading.set()
+        assert rows[0].topic.topic_name == "release"
+        return rows
+
+    monkeypatch.setattr(store.db, "search_topics_by_fulltext", lexical)
+    monkeypatch.setattr(store.db, "search_topics_by_embedding", semantic)
+    hits, partial = store.recall(Scope("tenant", ("A",)), "release", VECTOR, None, 5)
+    assert hits and not partial
+    assert backends["text"] != backends["vector"]
+
+
+def test_snapshot_import_failure_uses_original_transaction(service, monkeypatch):
+    from memos.project_memory import store as module
+
+    monkeypatch.setenv("MEMOS_PROJECT_RETRIEVAL_TIME_SCALE", "20")
+    recall = service.store.recall
+    args = (Scope("tenant", ("A",)), "release", VECTOR, None, 5)
+    expected = recall(*args)
+    execute = module.execute_search
+    attempted = []
+
+    def fail_import(cur, operation, statement, params=None):
+        if operation == "import_snapshot":
+            attempted.append(operation)
+            params = ("missing-snapshot",)
+        return execute(cur, operation, statement, params)
+
+    monkeypatch.setattr(module, "execute_search", fail_import)
+    assert recall(*args) == expected
+    assert attempted == ["import_snapshot"]

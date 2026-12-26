@@ -117,3 +117,37 @@ def test_migration_runs_once_in_the_configured_schema(pg_conn, scratch_schema):
         assert migrate_schema(cur, migrations, schema) == []
         cur.execute("SELECT to_regclass(%s) IS NOT NULL", (f"{schema}.test_marker",))
         assert cur.fetchone() == (True,)
+
+
+def test_search_uses_same_validated_vector_encoding_for_all_groups():
+    import json
+
+    import pytest
+
+    from memos.project_dbs import sql
+
+    def bindings(vector):
+        return [
+            sql.search_topics("sandbox", ["s"], vector, None, 5, "session")[1][0],
+            sql.search_entries("sandbox", ["s"], vector, None, 10, 2, None, None, None)[1][0],
+            sql.search_episodes("sandbox", ["s"], vector, 5, None)[1][0],
+            sql.message_hits("sandbox", ["s"], vector, 5, None)[1][-2],
+        ]
+
+    values = [i / 7 for i in range(10)]
+    encoded = bindings(values)
+    assert len(set(encoded)) == 1
+    assert json.loads(encoded[0]) == values
+    with pytest.raises(ValueError):
+        bindings([float("nan")])
+
+
+def test_topic_search_ranks_keys_before_fetching_full_rows():
+    from memos.project_dbs import sql
+
+    for query in ("release", [0.2, 0.4]):
+        statement, _ = sql.search_topics("sandbox", ["space"], query, None, 4, "session")
+        ranking, details = statement.split("LIMIT %s")
+        assert "t.topic_description" not in ranking
+        assert "t.topic_description" in details
+        assert "in_conversation DESC NULLS LAST" in details

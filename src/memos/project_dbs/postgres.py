@@ -53,7 +53,7 @@ from memos.project_dbs.item import (
 )
 from memos.project_dbs.lookup import execute_lookup, lookup_stage
 from memos.project_dbs.message_rows import rebuild_messages
-from memos.project_dbs.pool import ProjectConnectionPool, checkout, statement_ms
+from memos.project_dbs.pool import ProjectConnectionPool, checkout, execute_search, statement_ms
 from memos.project_dbs.postgres_rows import (
     attach_entries,
     entries_from_rows,
@@ -306,10 +306,12 @@ class PostgresProjectDB(BaseProjectDB):
         try:
             with conn, conn.cursor() as cur:
                 lookup_stage("setup")
-                if snapshot:  # one snapshot for every statement of the block
+                timeout = statement_ms(timeout_ms)
+                if timeout is not None:
+                    setup = f"{sql.REPEATABLE_READ}; " if snapshot else ""
+                    execute_search(cur, "setup", setup + sql.SET_TIMEOUT, (f"{timeout}ms",))
+                elif snapshot:
                     cur.execute(sql.REPEATABLE_READ)
-                if (timeout := statement_ms(timeout_ms)) is not None:
-                    cur.execute(sql.SET_TIMEOUT, (f"{timeout}ms",))
                 yield cur
         finally:
             self.pool.putconn(conn)
@@ -319,20 +321,20 @@ class PostgresProjectDB(BaseProjectDB):
         from psycopg2 import DataError, OperationalError
 
         with tuple_cursor(cur) as cur:
-            cur.execute(sql.READ_TIMEOUT)
-            (previous,) = cur.fetchone()
             timeout = statement_ms(timeout_ms)
-            cur.execute(sql.savepoint(sql.DB_SAVEPOINT))
-            cur.execute(sql.SET_TIMEOUT, (f"{timeout}ms",))
+            execute_search(cur, "savepoint", sql.BEGIN_READ, (f"{timeout}ms",))
+            previous, _ = cur.fetchone()
             try:
                 yield
             except (DataError, OperationalError) as e:
-                cur.execute(sql.rollback_to(sql.DB_SAVEPOINT))
+                # ROLLBACK TO restores the previous transaction-local setting as well.
+                execute_search(cur, "rollback", sql.ABORT_READ)
                 raise QueryAbortedError(str(e)) from e
-            finally:
-                # RELEASE keeps a SET LOCAL made inside the savepoint: restore the timeout.
-                cur.execute(sql.release(sql.DB_SAVEPOINT))
-                cur.execute(sql.SET_TIMEOUT, (previous,))
+            except BaseException:
+                execute_search(cur, "rollback", sql.ABORT_READ)
+                raise
+            else:
+                execute_search(cur, "release", sql.END_READ, (previous,))
 
     def _check_extensions(self) -> None:
         required = required_extensions(self.config.text_search_parser)
@@ -402,7 +404,7 @@ class PostgresProjectDB(BaseProjectDB):
     def search_spaces(self, space_ids: list[str]) -> tuple[set[str], bool]:
         """Validate every space and check content in one statement snapshot."""
         with self.transaction(snapshot=False) as cur:
-            cur.execute(sql.search_spaces(self.schema), (space_ids,))
+            execute_search(cur, "validate", sql.search_spaces(self.schema), (space_ids,))
             rows = cur.fetchall()
         if not space_ids or {row[0] for row in rows} != set(space_ids):
             raise SpaceNotFoundError("Space not found")
@@ -482,7 +484,7 @@ class PostgresProjectDB(BaseProjectDB):
         return Page[AnyEntry](items=items, total=total, page=page, size=size)
 
     def _topics_by_id(self, cur: Any, topic_ids: list[str], with_entries: bool) -> dict:
-        execute_lookup(cur, sql.topics_by_id(self.schema), (list(topic_ids),))
+        execute_lookup(cur, sql.topics_by_id(self.schema), (list(topic_ids),), "topic_details")
         topics = {row[0]: topic_from_row(row) for row in cur.fetchall()}
         if topics and with_entries:
             execute_lookup(
@@ -605,7 +607,7 @@ class PostgresProjectDB(BaseProjectDB):
             self.schema, space_ids, query, filters, top_k, conversation_id
         )
         with self._cursor(cur) as cur:
-            cur.execute(statement, params)
+            execute_search(cur, "topic_vector" if semantic else "topic_fulltext", statement, params)
             rows = cur.fetchall()
         return [
             SearchHit(
@@ -654,6 +656,7 @@ class PostgresProjectDB(BaseProjectDB):
         topic_ids: list[str] | None,
         entry_types: list[str] | None,
         conversation_id: str | None,
+        min_score: float | None = None,
     ) -> list[EntryHit]:
         """The entry stage of retrieval: ACTIVE entries and decision child rows in the scope
         (and topic_ids when given), a child folded into its decision, the best measure per
@@ -673,11 +676,12 @@ class PostgresProjectDB(BaseProjectDB):
             conversation_id,
         )
         with self._cursor(cur) as cur:
-            cur.execute(statement, params)
+            execute_search(cur, "entry_vector" if semantic else "entry_fulltext", statement, params)
             rows = cur.fetchall()
-            # TODO(perf): each lane loads its entries (with children) in full; an entry hit by
-            # both lanes loads twice, and vector hits under the caller's threshold are loaded
-            # only to be dropped. The SQL store loaded the final hits once.
+            # Filter after the per-topic and global limits. The winning score may
+            # come from a child, not the Decision whose details we are loading.
+            if semantic and min_score is not None:
+                rows = [row for row in rows if 1 - row[2] >= min_score]
             entries = load_entries_by_id(cur, [row[1] for row in rows], self.schema)
         return [
             EntryHit(
@@ -717,12 +721,13 @@ class PostgresProjectDB(BaseProjectDB):
         topic_ids: list[str] | None = None,
         entry_types: list[str] | None = None,
         conversation_id: str | None = None,
+        min_score: float | None = None,
     ) -> list[EntryHit]:
         if self._no_entries(space_ids, top_k, per_topic, topic_ids, entry_types):
             return []
         return self._search_entries(
             cur, query_vec, space_ids, filters, top_k, per_topic, topic_ids,
-            entry_types, conversation_id,
+            entry_types, conversation_id, min_score,
         )  # fmt: skip
 
     def search_entries_by_fulltext(
@@ -758,7 +763,9 @@ class PostgresProjectDB(BaseProjectDB):
         semantic = not isinstance(query, str)
         statement, params = sql.search_episodes(self.schema, space_ids, query, top_k, filters)
         with self._cursor(cur) as cur:
-            cur.execute(statement, params)
+            execute_search(
+                cur, "episode_vector" if semantic else "episode_fulltext", statement, params
+            )
             rows = cur.fetchall()
         return [
             EpisodeHit(episode=_episode(row[:-1]), score=1 - row[-1] if semantic else row[-1])
@@ -807,7 +814,8 @@ class PostgresProjectDB(BaseProjectDB):
             self.schema, space_ids, query, top_k, filters, turns=turns
         )
         with self._cursor(cur) as cur:
-            cur.execute(statement, params)
+            operation = "message_fulltext" if isinstance(query, str) else "message_vector"
+            execute_search(cur, "turn_vector" if turns else operation, statement, params)
             rows = cur.fetchall()
         return [_hit(row) for row in rows]
 
