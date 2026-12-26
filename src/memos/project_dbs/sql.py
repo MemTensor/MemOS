@@ -337,14 +337,24 @@ READ_STAGED = _STAGED_ROWS + "ORDER BY e.last_chat_time DESC, e.id LIMIT %s"
 # Normally interleave first attempts and retries. While a failed batch is
 # queued, use FIFO so it goes behind every waiting row but ahead of later arrivals.
 _RETRY = "COALESCE((j.organize_result->'staged'->>'attempts')::int, 0) > 0"
-READ_FORMATION_BATCH = (
-    _STAGED_ROWS
-    + f"""
+
+
+def read_formation_batch(prioritize_fresh: bool) -> str:
+    # Below the regular count threshold, a page of deferred work could hide
+    # every eligible newcomer. Only first attempts have a participation hint.
+    priority = (
+        "j.organize_result->'staged'->'participant_topic_count' ASC NULLS LAST,"
+        if prioritize_fresh
+        else ""
+    )
+    return (
+        _STAGED_ROWS
+        + f"""
 AND {_AUTO_FORMATION}
-ORDER BY {_DEFERRED_ORDER},
+ORDER BY {priority} {_DEFERRED_ORDER},
     row_number() OVER (PARTITION BY {_RETRY} ORDER BY {_QUEUED_AT}, e.id),
     ({_RETRY}) LIMIT %s"""
-)
+    )
 
 
 def load_episode(lock: bool) -> str:

@@ -1280,7 +1280,7 @@ def organize_episode(
     return jsonable(plan)
 
 
-def _formation_threshold(space: dict, base: int, recent: int) -> int:
+def formation_threshold(space: dict, base: int, recent: int) -> int:
     """First arrival is special. Later scans use recent intake alone."""
     if not space.get("last_formation_at"):
         return 1
@@ -1328,7 +1328,7 @@ def due_formation_batch(
 
     new = int(space.get("staged_since_last_formation") or 0)
     recent = formation_count if recent_episodes is None else recent_episodes
-    threshold = _formation_threshold(space, formation_count, recent)
+    threshold = formation_threshold(space, formation_count, recent)
     start = (
         space.get("last_formation_at")
         or space.get("first_staged_at")
@@ -1338,7 +1338,11 @@ def due_formation_batch(
     # period of Episodes left behind by that batch.
     fresh = [ep for ep in staged if ep.get("awaiting_formation")]
     new = max(new, len(fresh))  # S4 may have committed since the Space read.
-    start = min([start, *(ep["staged_at"] for ep in fresh if ep.get("staged_at"))], key=time_key)
+    queued = [
+        ep.get("staged_at") if ep.get("awaiting_formation") else ep.get("last_attempt_at")
+        for ep in staged
+    ]
+    start = min([start, *filter(None, queued)], key=time_key)
     elapsed = max(0, int(now.timestamp() - time_key(start)))
     if elapsed >= formation_interval or new >= threshold:
         batch = staged

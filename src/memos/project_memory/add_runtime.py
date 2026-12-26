@@ -34,6 +34,7 @@ from .add_acceptance import AddAcceptance
 from .add_algorithm import (
     FORMATION_BATCH_SIZE,
     due_formation_batch,
+    formation_threshold,
     organize_staged,
 )
 from .add_attachment import pending_formation_plans, pending_formation_spaces
@@ -428,10 +429,23 @@ class EpisodeAddRuntime:
 
             space = self.store.read_space(space_id)
             if space:
-                for page in self._formation_batches(space_id, resumed, force=force):
+                for page in self._formation_batches(space, resumed, force=force):
+                    if not page:
+                        results.append({**outcome, "reason": "NOT_DUE"})
+                        break
                     check_formation_session(space_id)
                     result = self._form_batch(space, page, force=force)
                     results.append(result)
+                    if (
+                        not force
+                        and (result["ran"] or result.get("deferred"))
+                        and len(page) == FORMATION_BATCH_SIZE
+                        and space["staged_since_last_formation"]
+                        > sum(ep["awaiting_formation"] for ep in page)
+                    ):
+                        # S4 wakeups for this Space coalesce. Yield the lock and
+                        # recheck the next page without waiting for the timer.
+                        self._notify_formation(space_id)
                     if not result["ran"]:
                         if result.get("exhausted"):
                             continue
@@ -449,13 +463,26 @@ class EpisodeAddRuntime:
         return _formation_result(results) if results else {**outcome, "reason": "NO_STAGED"}
 
     def _formation_batches(
-        self, space_id: str, resumed: set[str], *, force: bool
+        self, space: dict, resumed: set[str], *, force: bool
     ) -> Iterator[list[dict]]:
+        """No pages means no staged work. An empty page means the queue is not due."""
+        space_id = space["id"]
         if not force:
+            now = self.now()
+            new = space["staged_since_last_formation"]
+            recent = self.store.recent_episode_count(space_id, now) if new else 0
+            early = 0 < new < formation_threshold(space, self.settings.formation_count, recent)
             if staged := self.store.read_staged(
-                space_id, limit=FORMATION_BATCH_SIZE, background=True
+                space_id, limit=FORMATION_BATCH_SIZE, background=True, prioritize_fresh=early
             ):
-                yield staged
+                yield due_formation_batch(
+                    space,
+                    staged,
+                    now,
+                    recent_episodes=recent,
+                    formation_count=self.settings.formation_count,
+                    formation_interval=self.settings.formation_interval,
+                )
             return
         # Snapshot IDs once. Moving a page changes offsets, and unclustered
         # Episodes stay at the front. Never hold a transaction across model calls.
@@ -470,17 +497,6 @@ class EpisodeAddRuntime:
         space_id = space["id"]
         outcome = {"space_id": space_id, "ran": False}
         now = self.now()
-        if not force:
-            staged = due_formation_batch(
-                space,
-                staged,
-                now,
-                recent_episodes=self.store.recent_episode_count(space_id, now),
-                formation_count=self.settings.formation_count,
-                formation_interval=self.settings.formation_interval,
-            )
-            if not staged:
-                return {**outcome, "reason": "NOT_DUE"}
 
         def prepare():
             candidates, titles, counts = recall_topic_snapshot(self.context, staged)

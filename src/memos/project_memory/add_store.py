@@ -27,7 +27,8 @@ transient hand-off of the current stage (e.g. the Formation plan of a quiet Spac
                 is derived from them (item.add_outcome), not stored;
 - lanes         {"decision" | "experience" | "timeline": "committed" | "skipped"}: S4's entry
                 lanes; a type switched off by PROJECT_MEMORY_ENTRY_TYPES is skipped;
-- staged        {"status", "reason", "at", "attempts", "moved_to"}: Default Topic
+- staged        {"status", "reason", "at", "attempts", "moved_to", "participant_topic_count",
+                "awaiting_formation", "last_attempt_at"}: Default Topic
                 state; status active (staged), moved (committed: episodes.topic_ids set and
                 add_jobs.topic_ids once its entries are committed), archived /
                 long_unassigned (skipped: its drafts are dropped);
@@ -164,6 +165,7 @@ def episode_view(row: dict[str, Any]) -> dict[str, Any]:
         "staged_reason": staged.get("reason"),
         "staged_at": _parsed(staged.get("at")),
         "staged_attempts": int(staged.get("attempts") or 0),
+        "last_attempt_at": _parsed(staged.get("last_attempt_at")),
         "awaiting_formation": bool(staged.get("awaiting_formation")),
         "participant_topic_count": staged.get("participant_topic_count"),
         "moved_to_topic_id": staged.get("moved_to"),
@@ -465,11 +467,12 @@ class PostgresAddStore:
         *,
         episode_ids: list[str] | None = None,
         background: bool = False,
+        prioritize_fresh: bool = False,
     ) -> list[dict[str, Any]]:
         """Rotate background work by wait time. Keep flush pages in conversation order."""
         with self.transaction(readonly=True) as cursor:
             cursor.execute(
-                sql.READ_FORMATION_BATCH if background else sql.READ_STAGED,
+                sql.read_formation_batch(prioritize_fresh) if background else sql.READ_STAGED,
                 (space_id, episode_ids, episode_ids, limit),
             )
             rows = cursor.fetchall()
