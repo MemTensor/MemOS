@@ -215,14 +215,21 @@ def _attached(store, basis):
     return prepare_merge(None, refresh_topic_plan(store, attached))
 
 
-def _legacy_experience(store):
+def _legacy_experience(store, *, stored_text=None):
     from tests.project_memory.test_add_layout import TOPIC
 
     change = _proposal(store, "first", _seed(store))
     change["topics"][0]["topic"]["experiences"] = deepcopy(TOPIC["experiences"])
     db.commit(store, "first", index_changeset(change, _backend(), 3, model_id="model"))
-    # Older writers stored and embedded only the summary, even with conditions on the card.
+    # Default to the summary-only format. Other inputs also need a matching projection key.
     with store.transaction() as cur:
+        if stored_text is not None:
+            cur.execute(
+                """UPDATE project_entries SET content=%s,
+                   extra=extra || jsonb_build_object('_projection_key', %s::text)
+                   WHERE entry_type='experience'""",
+                (stored_text, add_index.projection_key(stored_text, "model", 3)),
+            )
         cur.execute("""UPDATE project_entries
                        SET extra=jsonb_set(extra, '{card,apply_conditions}', '"CSV only"')
                        WHERE entry_type='experience'
@@ -230,9 +237,10 @@ def _legacy_experience(store):
         return cur.fetchone()
 
 
-def test_attached_append_upgrades_legacy_experience_projection_once(store):
-    before = _legacy_experience(store)
-    text = before["content"] + "\nCSV only"
+@pytest.mark.parametrize("stored_text", [None, "Debug exports｜Rows lost｜CSV only｜Read"])
+def test_attached_append_upgrades_legacy_experience_projection_once(store, stored_text):
+    before = _legacy_experience(store, stored_text=stored_text)
+    text = "Debug exports｜Rows lost｜Read\nCSV only"
     embed = _backend((0, 1, 0))
     change = index_changeset(
         _attached(store, store.read_topics("space")[0]), embed, 3, model_id="model"
@@ -257,17 +265,19 @@ def test_attached_append_upgrades_legacy_experience_projection_once(store):
     embed.assert_called_once_with(["progress again"])
 
 
-@pytest.mark.parametrize("matching_key", [False, True])
-def test_repair_checks_original_content_even_if_concurrent_text_matches_target(store, matching_key):
+@pytest.mark.parametrize("concurrent_edit", ["different", "target", "target_and_key"])
+def test_repair_checks_original_content_even_if_concurrent_text_matches_target(
+    store, concurrent_edit
+):
     before = _legacy_experience(store)
     change = index_changeset(
         _attached(store, store.read_topics("space")[0]), _backend((0, 1, 0)), 3, model_id="model"
     )
     # Neither the target text alone nor a matching key with a different vector is a replay.
-    text = before["content"] + "\nCSV only"
+    text = "manual rewrite" if concurrent_edit == "different" else before["content"] + "\nCSV only"
     with store.transaction() as cur:
         cur.execute("UPDATE project_entries SET content=%s WHERE entry_type='experience'", (text,))
-        if matching_key:
+        if concurrent_edit == "target_and_key":
             cur.execute(
                 """UPDATE project_entries SET extra=extra || jsonb_build_object(
                        '_projection_key', %s::text) WHERE entry_type='experience'""",
@@ -365,87 +375,30 @@ def test_unrelated_projection_changes_do_not_rollback_an_attached_append(store, 
     assert "history 0" not in rows
 
 
-def _old_experience(store, manual=False):
-    from memos.project_memory.add_layout import experience_card
-    from tests.project_memory.test_add_layout import TOPIC
-
-    change = _proposal(store, "first", _seed(store))
-    item = deepcopy(TOPIC["experiences"][0])
-    item["card"].update(apply_conditions="When paginated", why="Avoid truncation", anchors=["a.py"])
-    change["topics"][0]["topic"]["experiences"] = [item]
-    db.commit(store, "first", index_changeset(change, _backend(), 3, model_id="model"))
-    old = "Manual text" if manual else experience_card(item).summary()
-    target = add_index.topic_item_content("experience", item)
-    assert old != target
-    with store.transaction() as cur:
-        cur.execute(
-            """UPDATE project_entries SET content=%s,
-               extra=extra || jsonb_build_object('_projection_key', %s::text)
-               WHERE entry_type='experience' RETURNING version""",
-            (old, add_index.projection_key(old, "model", 3)),
-        )
-        version = cur.fetchone()["version"]
-    return old, target, version
-
-
-@pytest.mark.parametrize("manual", [False, True])
-def test_repair_legacy_experience_once_preserving_manual_text(store, manual):
-    old, target, version = _old_experience(store, manual)
-    expected = old if manual else target
+@pytest.mark.parametrize("model", ["model", "v2"])
+def test_repair_preserves_unmarked_manual_text_across_models(store, model):
+    old = "Manual text"
+    before = _legacy_experience(store, stored_text=old)
     embed = _backend((0, 1, 0))
     change = index_changeset(
-        _attached(store, store.read_topics("space")[0]), embed, 3, model_id="model"
+        _attached(store, store.read_topics("space")[0]), embed, 3, model_id=model
     )
-    db.commit(store, "attached", change)
-    with store.transaction(readonly=True) as cur:
-        cur.execute("""SELECT content, version, embedding::text AS vector,
-            extra->>'_projection_key' AS key FROM project_entries WHERE entry_type='experience'""")
-        (row,) = cur.fetchall()
-    assert row["version"] == version
-    assert row["content"] == expected
-    assert row["vector"] == ("[1,0,0]" if manual else "[0,1,0]")
-    assert row["key"] == add_index.projection_key(expected, "model", 3)
-    assert (target in embed.call_args.args[0]) is not manual
-    embed.reset_mock()
-    index_changeset(
-        _proposal(store, "again", store.read_topics("space")[0]), embed, 3, model_id="model"
-    )
-    embed.assert_called_once_with(["progress again"])
-
-
-def test_legacy_repair_rechecks_original_body_even_without_version_bump(store):
-    _old_experience(store)
-    change = index_changeset(
-        _attached(store, store.read_topics("space")[0]), _backend(), 3, model_id="model"
-    )
-    with store.transaction() as cur:
-        cur.execute("""UPDATE project_entries SET content='manual rewrite', embedding='[0,0,1]'
-            WHERE entry_type='experience'""")
-    with pytest.raises(StaleSnapshot, match="Entry changed before vector repair"):
-        db.commit(store, "attached", change)
-    assert _rows(store)["manual rewrite"]["vector"] == "[0,0,1]"
-
-
-def test_model_switch_reembeds_unmarked_manual_text_without_replacing_it(store):
-    old, target, version = _old_experience(store, manual=True)
-    embed = _backend((0, 1, 0))
-    change = index_changeset(
-        _attached(store, store.read_topics("space")[0]), embed, 3, model_id="v2"
-    )
-    texts = embed.call_args.args[0]
-    assert old in texts and target not in texts
+    assert (old in embed.call_args.args[0]) == (model == "v2")
     db.commit(store, "attached", change)
     row = _rows(store)[old]
-    assert row["version"] == version and row["vector"] == "[0,1,0]"
+    assert row["version"] == before["version"]
+    assert row["vector"] == ("[0,1,0]" if model == "v2" else "[1,0,0]")
     embed.reset_mock()
     index_changeset(
-        _proposal(store, "again", store.read_topics("space")[0]), embed, 3, model_id="v2"
+        _proposal(store, "again", store.read_topics("space")[0]), embed, 3, model_id=model
     )
     embed.assert_called_once_with(["progress again"])
 
 
 def test_two_legacy_repairs_of_the_same_row_are_idempotent(store):
-    old, target, version = _old_experience(store)
+    before = _legacy_experience(store)
+    old, version = before["content"], before["version"]
+    target = old + "\nCSV only"
     basis = store.read_topics("space")[0]
     changes = [
         index_changeset(_proposal(store, eid, basis), _backend(), 3, model_id="model")

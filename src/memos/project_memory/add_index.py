@@ -106,29 +106,21 @@ def summary_vector(embedder: Callable | None, summary: str | None, dimension: in
         raise ModelRequestError("Project evidence embedding unavailable") from None
 
 
-def topic_item_content(kind: str, item: dict) -> str:
-    """Build the current retrieval text independently of the stored projection."""
+def topic_item_content(kind: str, item: dict, *, repair: bool = False) -> str:
+    """Only unchanged rows may supply the previous projection for a vector repair."""
     if kind != "experience":
         return item.get("content") or ""
-    return experience_content(experience_card(item), manual_content=item.get("manual_content"))
+    return experience_content(
+        experience_card(item),
+        manual_content=item.get("manual_content"),
+        stored_content=item.get("content") if repair else None,
+    )
 
 
 def embedding_text(kind: str, item: dict, *, repair: bool = False) -> str:
     if kind == "decision":
         return decision_text(item)
-    target = topic_item_content(kind, item)
-    if repair and kind == "experience":
-        # Older edits can lack manual_content. Only expand a known legacy summary.
-        stored = item.get("content")
-        manual = item.get("manual_content")
-        if (
-            stored
-            and stored != target
-            and not (isinstance(manual, str) and manual.strip())
-            and stored != experience_card(item).summary()
-        ):
-            return stored
-    return target
+    return topic_item_content(kind, item, repair=repair)
 
 
 def ranked_topics(
