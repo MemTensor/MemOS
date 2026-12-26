@@ -53,7 +53,8 @@ def test_formation_ranks_each_episode_in_a_single_topic_snapshot(store, project_
     embed.reset_mock()
     assert runtime.form_space("test", force=True)["ran"]
     embed.assert_not_called()  # Reuse the summaries already projected in S2/S3.
-    ((candidates, titles),) = snapshots
+    ((candidates, titles, counts),) = snapshots
+    assert counts == {ep["id"]: 0 for ep in staged}
     assert titles == {"Mail", "Files", "Billing"}
     for ep in staged:
         rows = candidates[ep["id"]]

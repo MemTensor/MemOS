@@ -893,6 +893,8 @@ def _finalize_episode(
             "awaiting_formation": not update,
             "moved_to": None,
         }
+        if not update and "participant_topic_count" in stage:
+            persist["staged"]["participant_topic_count"] = stage["participant_topic_count"]
         if persist["staged"]["status"] in ("archived", "long_unassigned"):
             receipt["outcome"] = "skipped"
     # The stage itself is the queue's (advance_job); this is the receipt. The outcome is

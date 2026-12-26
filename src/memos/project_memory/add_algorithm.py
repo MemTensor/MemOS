@@ -16,6 +16,7 @@ from .add_extraction import jsonable
 from .add_limits import LIMITS, count_units, cut_at_sentence
 from .config import enabled_entry_types
 from .formation_judge import creation_choices
+from .formation_policy import participant_topic_counts
 from .index import reciprocal_rank
 from .judge import TOPIC_JEV_CONFIDENCE, ModelError, log_model_issue, model_failure_category
 from .prompts import TOPIC_LANGUAGE
@@ -1042,10 +1043,16 @@ def _formation_clusters(output: dict, episode_ids: set[str]) -> tuple[list[dict]
 
 
 def _formation_decisions(
-    hub: ModelHub, inputs: dict, instructions: str, context: str
+    hub: ModelHub,
+    inputs: dict,
+    instructions: str,
+    context: str,
+    topic_counts: dict[str, int] | None,
 ) -> tuple[list[dict], list[dict]]:
     """Decide creation first. Jev routes the batch, the business model names new work."""
-    routes = creation_choices(hub, inputs, _space_rules(instructions, context))
+    routes = creation_choices(
+        hub, inputs, _space_rules(instructions, context), topic_counts=topic_counts
+    )
     # Without a valid Jev response the same creation prompt also classifies
     # the batch. Neither protocol can assign an existing Topic directly.
     create = {
@@ -1090,6 +1097,7 @@ def _formation_topics(
     warnings: list[str] | None = None,
     *,
     existing_titles: set[str] | None = None,
+    topic_counts: dict[str, int] | None = None,
 ) -> list[tuple[dict, list[dict]]]:
     """Turn Formation clusters into new or existing Topics, recording each rejected cluster."""
     if not episodes:
@@ -1133,7 +1141,7 @@ def _formation_topics(
     known = {_title_key(title) for title in existing_titles or ()}
     known.update(_title_key(t["topic_name"]) for rows in candidates.values() for t in rows)
     instructions = space.get("instructions") or ""
-    clusters, kept = _formation_decisions(hub, inputs, instructions, context)
+    clusters, kept = _formation_decisions(hub, inputs, instructions, context, topic_counts)
     to_assign = set()
     for row in kept:
         if row["reason"] == "existing_work":
@@ -1331,6 +1339,7 @@ def organize_staged(
     *,
     candidates: dict[str, list[dict]] | None = None,
     existing_titles: set[str] | None = None,
+    topic_counts: dict[str, int] | None = None,
     now: datetime,
     count_attempt: bool = True,
 ) -> dict:
@@ -1350,6 +1359,7 @@ def organize_staged(
         if candidates is None:
             index = RecallIndex(space["id"], topics or [])
             existing_titles = {t["topic_name"] for t in index.by_id.values()}
+            topic_counts = participant_topic_counts(staged, index.by_id.values())
             candidates = {ep["id"]: recall_candidates(ep, index) for ep in staged}
         _form(
             hub,
@@ -1358,6 +1368,7 @@ def organize_staged(
             candidates,
             space,
             existing_titles=existing_titles,
+            topic_counts=topic_counts,
             now=now,
             count=count,
             count_attempt=count_attempt,
@@ -1373,6 +1384,7 @@ def _form(
     space: dict,
     *,
     existing_titles: set[str] | None,
+    topic_counts: dict[str, int] | None,
     now: datetime,
     count: int,
     count_attempt: bool = True,
@@ -1389,6 +1401,7 @@ def _form(
             rejected,
             warnings,
             existing_titles=existing_titles,
+            topic_counts=topic_counts,
         )
     except ModelError as exc:
         log_model_issue("episode.formation", model_failure_category(exc), action="defer", error=exc)

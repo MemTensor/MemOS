@@ -443,13 +443,14 @@ class EpisodeAddRuntime:
             return {**outcome, "reason": "NOT_DUE"}
 
         def prepare():
-            candidates, titles = recall_topic_snapshot(self.context, staged)
+            candidates, titles, counts = recall_topic_snapshot(self.context, staged)
             return organize_staged(
                 self.hub,
                 staged,
                 space,
                 candidates=candidates,
                 existing_titles=titles,
+                topic_counts=counts,
                 now=now,
                 count_attempt=not force,
             )

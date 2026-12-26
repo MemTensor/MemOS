@@ -11,6 +11,7 @@ from memos.project_memory.add_attachment import attach_plan
 from memos.project_memory.add_commit import EpisodeFenceError
 from memos.project_memory.add_index import ranked_topics, summary_key
 from memos.project_memory.add_store import json_value
+from memos.project_memory.formation_policy import COLD_TOPICS
 
 from .common import AddResult, AddStep
 
@@ -41,7 +42,7 @@ def recall_topic_snapshot(
     episodes: list[dict],
     *,
     on_computed: Callable[[str], None] | None = None,
-) -> tuple[dict[str, list[dict]], set[str]]:
+) -> tuple[dict[str, list[dict]], set[str], dict[str, int]]:
     """Rank S3 and Formation candidates against one shared Space snapshot."""
     scoped = [_recall_input(ep) for ep in episodes]
     # Index queries and any embedding calls must finish before the snapshot transaction.
@@ -75,13 +76,18 @@ class TopicStep(AddStep):
         if space is None:
             raise EpisodeFenceError("The Space was removed")
         computed: list[str] = []
-        candidates, _ = recall_topic_snapshot(self.ctx, [episode], on_computed=computed.append)
+        candidates, _, counts = recall_topic_snapshot(
+            self.ctx, [episode], on_computed=computed.append
+        )
         plan = organize_episode(
             self.ctx.hub,
             episode,
             candidates[episode["id"]],
             space,
         )
+        if plan["staging"] and episode["id"] in counts:
+            count = counts[episode["id"]]
+            plan["staging"].update(participant_topic_count=count, cold_start=count < COLD_TOPICS)
         current_space = self.store.read_space(job.space_id)
         if current_space is None:
             raise EpisodeFenceError("The Space was removed")

@@ -1,0 +1,44 @@
+"""Per-user Formation policy within a Space's published Topic snapshot."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+from memos.project_dbs.evidence import source_records, source_user_ids
+
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
+
+
+COLD_TOPICS = 5
+MATURE_TOPICS = 25
+
+
+def participant_topic_counts(episodes: list[dict], topics: Iterable[dict]) -> dict[str, int]:
+    """Count distinct visible Topics for the least established speaker of each Episode."""
+    speakers = {
+        ep["id"]: set(ep.get("speaker_ids") or [ep.get("user_id")]) - {None, ""} for ep in episodes
+    }
+    counts = dict.fromkeys((uid for users in speakers.values() for uid in users), 0)
+    if not counts:
+        return {}
+    # Each Topic appears once in RecallIndex. Multiple conversations with the
+    # same user on that Topic still represent a single participation.
+    for topic in topics:
+        members = {
+            uid
+            for source in source_records(topic)
+            for uid in source_user_ids(source)
+            if uid in counts
+        }
+        for uid in members:
+            counts[uid] += 1
+    return {eid: min(counts[uid] for uid in users) for eid, users in speakers.items() if users}
+
+
+def maturity(count: int | None) -> float:
+    """Transition over twenty additional Topics. Unknown owners keep the original policy."""
+    if count is None or count >= MATURE_TOPICS:
+        return 1.0
+    return max(0, count - COLD_TOPICS) / (MATURE_TOPICS - COLD_TOPICS)
