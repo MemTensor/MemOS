@@ -305,24 +305,39 @@ class EpisodeAddRuntime:
     def _formation_scan(self) -> None:
         # Process new S4 notifications between Spaces of an ongoing periodic scan.
         periodic: OrderedDict[str, None] = OrderedDict()
+        # Retry a contended wakeup on this thread, without blocking unrelated
+        # Spaces or consuming a model attempt. Values are (deadline, backoff).
+        busy: dict[str, tuple[float, float]] = {}
         # A slow scan may outlive stop's join timeout. Only the current thread may dequeue.
         while self._formation_thread is threading.current_thread():
             with self._formation_ready:
                 if self._stopped.is_set():
                     return
+                timeout = None
+                if busy:
+                    first = min(busy, key=lambda key: busy[key][0])
+                    timeout = busy[first][0] - time.monotonic()
+                    if timeout <= 0:
+                        self._formation_pending[first] = None
                 pending = self._formation_pending or periodic
                 if not pending:
-                    self._formation_ready.wait()
+                    self._formation_ready.wait(timeout)
                     continue
                 # Remove before checking: an S4 arriving during the check queues a new pass.
                 space_id, _ = pending.popitem(last=False)
+                notified = pending is self._formation_pending and space_id is not None
                 if space_id is None and periodic:
                     # During an ongoing scan a tick advances one Space, even under S4 load.
                     space_id, _ = periodic.popitem(last=False)
+                    notified = space_id in self._formation_pending
                     self._formation_pending.pop(space_id, None)
             if space_id is not None:
                 periodic.pop(space_id, None)
-                self._check_formation(space_id)
+                _, delay = busy.pop(space_id, (0, 0))
+                result = self._check_formation(space_id)
+                if (notified or delay) and result and result.get("reason") == "FORMATION_RUNNING":
+                    delay = min(2 * delay or 1, self.settings.scan_seconds)
+                    busy[space_id] = (time.monotonic() + delay, delay)
             else:
                 try:
                     periodic = self._formation_spaces()

@@ -131,3 +131,36 @@ def test_wakeups_coalesce_and_survive_in_flight_checks(runtime, store, monkeypat
     runtime._notify_formation("last")
     assert finished.wait(3)
     assert calls[len(expected) :] == [("last", False, runtime._formation_thread)]
+
+
+def test_cold_arrival_rechecks_after_another_worker_releases_space(runtime, store, monkeypatch):
+    from memos.project_memory.formation_run import formation_session
+
+    scanned, busy, completed = Event(), Event(), Event()
+    form = runtime.form_space
+
+    def discover():
+        scanned.set()
+        return []
+
+    def check(space_id):
+        result = form(space_id)
+        if result.get("reason") == "FORMATION_RUNNING":
+            busy.set()
+        if result["ran"]:
+            completed.set()
+        return result
+
+    monkeypatch.setattr(store, "staged_space_ids", Mock(side_effect=discover))
+    monkeypatch.setattr(runtime, "form_space", check)
+    runtime.start()
+    assert scanned.wait(3)
+    with formation_session(runtime.db.config, "test") as acquired:
+        assert acquired
+        _stage(runtime, "cold")
+        assert busy.wait(3)
+        (ep,) = store.read_staged("test")
+        assert ep["awaiting_formation"] and ep["staged_attempts"] == 0
+    assert completed.wait(5), "A busy Space dropped the wakeup until the next periodic scan"
+    assert store.staged_count("test") == 0
+    store.staged_space_ids.assert_called_once()
