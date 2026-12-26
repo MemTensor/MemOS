@@ -79,6 +79,7 @@ class StepContext:
     projection_cache: ProjectionCache = field(
         default_factory=ProjectionCache, compare=False, repr=False
     )
+    on_cold_staged: Callable[[str], None] | None = None
 
     @property
     def dim(self) -> int:
@@ -94,6 +95,7 @@ class AddResult(StepResult):
     retry: RetryLater | None = None
     run_ms: int = 0
     usage: list[dict[str, Any]] = field(default_factory=list)
+    after_commit: Callable[[], None] | None = None
 
 
 def organize_result(job: AddJob) -> dict[str, Any]:

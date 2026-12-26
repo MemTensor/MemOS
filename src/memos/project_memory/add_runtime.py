@@ -4,7 +4,8 @@ Acceptance (`add_acceptance`) stores the messages and opens or closes Episodes; 
 Episodes wait in `add_jobs` at stage 1 and the Add queue (`add_queue`, one Worker per stage)
 claims and runs them stage by stage: S1 segment, S2 extract, S3 topics, S4 entries. The timer
 closes due Episodes (`close_due_episodes`) and scans for Spaces whose completed staged
-Episodes reach the count or time threshold. `flush` closes a Space's open Episodes now,
+Episodes reach the count or time threshold. Committing a cold-start staged Episode also
+wakes Formation for its Space between scans. `flush` closes a Space's open Episodes now,
 and forces Formation on ready work without waiting for the entire Space (dev and eval).
 
 The queue and the timer run only in processes with
@@ -18,6 +19,7 @@ import os
 import threading
 import time
 
+from collections import OrderedDict
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
@@ -161,6 +163,7 @@ class EpisodeAddRuntime:
             experience_extra_budget=self.settings.experience_extra_budget,
             clock=lambda: self.now(),
             attachments=self.attachments,
+            on_cold_staged=self._notify_formation,
         )
         self.steps = [
             SegmentStep(db, self.context),
@@ -173,6 +176,8 @@ class EpisodeAddRuntime:
         self._stopped = threading.Event()
         self._thread: threading.Thread | None = None
         self._formation_thread: threading.Thread | None = None
+        self._formation_ready = threading.Condition()
+        self._formation_pending: OrderedDict[str | None, None] = OrderedDict()
         self._formation_locks: dict[str, threading.Lock] = {}
         self._backoff: dict[str, float] = {}  # space -> monotonic time Formation may run again
         self._guard = threading.Lock()
@@ -248,6 +253,10 @@ class EpisodeAddRuntime:
         if self._thread is not None:
             return
         self._stopped.clear()
+        self._formation_thread = threading.Thread(
+            target=self._formation_scan, name="project-add-formation", daemon=True
+        )
+        self._formation_thread.start()
         self.queue.start()
         self._thread = threading.Thread(
             target=self._run_timer, name="project-add-timer", daemon=True
@@ -255,7 +264,10 @@ class EpisodeAddRuntime:
         self._thread.start()
 
     def stop(self) -> None:
-        self._stopped.set()
+        with self._formation_ready:
+            self._stopped.set()
+            self._formation_pending.clear()
+            self._formation_ready.notify_all()
         self.attachments.close()  # pending parses resume at S2
         self.queue.stop()  # waits for the jobs in hand
         if self._thread:
@@ -270,7 +282,7 @@ class EpisodeAddRuntime:
         while not self._stopped.is_set():
             try:
                 self.acceptance.close_due()
-                self._start_formation_scan()
+                self._notify_formation()
                 self.recovery.warn_if_blocked()
             except Exception as exc:
                 logger.warning("Project Add timer will retry (%s)", type(exc).__name__)
@@ -281,25 +293,54 @@ class EpisodeAddRuntime:
                 logger.warning("Project row vectors will retry (%s)", type(exc).__name__)
             self._stopped.wait(self.settings.scan_seconds)
 
-    def _start_formation_scan(self) -> None:
-        """Run quiet-Space Formation beside the timer so closing never waits on it."""
-        if self._formation_thread is not None and self._formation_thread.is_alive():
-            return
-        self._formation_thread = threading.Thread(
-            target=self._formation_scan, name="project-add-formation", daemon=True
-        )
-        self._formation_thread.start()
+    def _notify_formation(self, space_id: str | None = None) -> None:
+        """Queue a Space after S4 or a periodic scan (None), coalescing pending requests."""
+        with self._formation_ready:
+            if self._formation_thread is None or self._stopped.is_set():
+                return
+            self._formation_pending[space_id] = None
+            self._formation_ready.notify()
 
     def _formation_scan(self) -> None:
+        # Process new S4 notifications between Spaces of an ongoing periodic scan.
+        periodic: OrderedDict[str, None] = OrderedDict()
+        # A slow scan may outlive stop's join timeout. Only the current thread may dequeue.
+        while self._formation_thread is threading.current_thread():
+            with self._formation_ready:
+                if self._stopped.is_set():
+                    return
+                pending = self._formation_pending or periodic
+                if not pending:
+                    self._formation_ready.wait()
+                    continue
+                # Remove before checking: an S4 arriving during the check queues a new pass.
+                space_id, _ = pending.popitem(last=False)
+                if space_id is None and periodic:
+                    # During an ongoing scan a tick advances one Space, even under S4 load.
+                    space_id, _ = periodic.popitem(last=False)
+                    self._formation_pending.pop(space_id, None)
+            if space_id is not None:
+                periodic.pop(space_id, None)
+                self._check_formation(space_id)
+            else:
+                try:
+                    periodic = self._formation_spaces()
+                except Exception as exc:
+                    logger.warning("Project Add Formation scan will retry (%s)", type(exc).__name__)
+
+    def _check_formation(self, space_id: str) -> dict[str, Any] | None:
         try:
-            self.form_due_spaces()
+            return self.form_space(space_id)
         except Exception as exc:
-            logger.warning("Project Add Formation scan will retry (%s)", type(exc).__name__)
+            # Store trouble is usually transient: retry after a few scans.
+            self._back_off(space_id, self.settings.scan_seconds * 5)
+            logger.warning(
+                "Project Add Formation for a quiet Space backs off (%s)", type(exc).__name__
+            )
+            return None
 
     # ---------- quiet-Space Formation ----------
-    def form_due_spaces(self) -> list[dict[str, Any]]:
-        """Resume interrupted Formation and run batches due by count or elapsed time."""
-        results = []
+    def _formation_spaces(self) -> OrderedDict[str, None]:
         # An interrupted Formation may have attached its last staged Episode already.
         try:
             with wait_for_capacity(s4_settings().pool_wait_seconds):
@@ -307,21 +348,18 @@ class EpisodeAddRuntime:
                 staged_spaces = self.store.staged_space_ids()
         except Exception as exc:
             if is_pool_busy(exc):
-                return results
+                return OrderedDict()
             raise
-        for space_id in dict.fromkeys([*pending_spaces, *staged_spaces]):
+        return OrderedDict.fromkeys([*pending_spaces, *staged_spaces])
+
+    def form_due_spaces(self) -> list[dict[str, Any]]:
+        """Resume interrupted Formation and run batches due by count or elapsed time."""
+        results = []
+        for space_id in self._formation_spaces():
             if self._stopped.is_set():
                 break
-            try:
-                result = self.form_space(space_id)
-            except Exception as exc:
-                # Store trouble is usually transient: retry after a few scans.
-                self._back_off(space_id, self.settings.scan_seconds * 5)
-                logger.warning(
-                    "Project Add Formation for a quiet Space backs off (%s)", type(exc).__name__
-                )
-                continue
-            if result["ran"]:
+            result = self._check_formation(space_id)
+            if result and result["ran"]:
                 results.append(result)
         return results
 
