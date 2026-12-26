@@ -437,3 +437,93 @@ def test_merged_checkpoint_does_not_depend_on_hidden_history():
             old["card"]["why"] = "历史证据补充"
         prepare_merge(hub, plan)
     assert hub.batches == [["X"]]
+
+
+def test_experience_rewrite_needs_only_target_and_text_after_invalid_card():
+    import json
+
+    class RepairHub(Hub):
+        def write(self, scope, prompt, inputs, placeholders):
+            self.new = json.loads(placeholders["{{new_card}}"])
+            return super().write(scope, prompt, inputs, placeholders)
+
+    first = {**action("X", "update"), "card": {"task": "导出超时"}}
+    rewrite = {
+        "target_id": "X",
+        "card": {
+            "apply_steps": "先查连接池上限，再检查等待时间",
+            "why": "连接池已满",
+            "confidence": 1,
+            "status": "verified",
+            "anchors": ["invented.py"],
+        },
+    }
+    responses = iter([[first, action("Y")], [rewrite]])
+    hub = RepairHub(lambda _: next(responses))
+    result = prepare_merge(hub, matching_plan("X", "Y"))
+    assert result["draft_entries"]["draft"]["entries"] == ["X", "Y"]
+    assert hub.batches == [["X", "Y"], ["X"]]
+    assert hub.new["full_rewrites"] == {"X": "update"}
+    x, y = result["topics"][0]["topic"]["experiences"]
+    assert x["card"]["apply_steps"] == rewrite["card"]["apply_steps"]
+    assert x["card"]["problem"] == "连接超时"
+    assert x["card"]["why"] == "连接池已满"
+    assert x["version"] == 2 and x["history"][0]["card"]["apply_steps"] == "检查连接池"
+    assert x["exp_status"] == "candidate" and x["confidence"] < 1
+    assert not x["card"]["anchors"]
+    assert y["version"] == 1 and len(y["sources"]) == 1
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"target_id": "unknown"},
+        {"target_revision_id": "X@17"},
+        {"topic_ids": ["outside"]},
+        {"card": {"anchors": ["invented"], "confidence": 1}},
+    ],
+)
+def test_experience_rewrite_keeps_address_and_requires_writable_text(bad):
+    replies = iter(
+        [[action("X", "update")], [{"target_id": "X", "card": {"apply_steps": "changed"}, **bad}]]
+    )
+    result = prepare_merge(Hub(lambda _: next(replies)), matching_plan("X"))
+    assert result["draft_entries"]["draft"]["dropped"]
+    assert not any(t["append"]["experiences"] for t in result["topics"])
+
+
+def test_rewrite_cannot_turn_a_selected_update_into_an_add():
+    replies = iter([[action("X", "update")], [action(None, "add")]])
+    result = prepare_merge(Hub(lambda _: next(replies)), matching_plan("X"))
+    assert result["draft_entries"]["draft"]["dropped"]
+    assert not any(t["append"]["experiences"] for t in result["topics"])
+
+
+def test_rewrite_keeps_pinned_action_after_a_second_invalid_response(monkeypatch):
+    monkeypatch.setenv("PROJECT_MEMORY_ADD_S4_INVALID_ACTION_RETRIES", "2")
+    plan = _revision_plan("请修订历史经验 X@1")
+    for assignment in plan["assignments"]:
+        assignment["episodes"][0]["drafts"][0]["card"].update(
+            validation_witnessed=True, status="verified", signal="test", validation="ok"
+        )
+    replies = iter(
+        [
+            [action("X", "refute")],
+            [action("X", "refute")],
+            [{"target_id": "X", "card": {"apply_steps": "历史做法有误"}}],
+        ]
+    )
+    result = prepare_merge(Hub(lambda _: next(replies)), plan)
+    row = result["topics"][0]["topic"]["experiences"][0]
+    assert row["card"]["apply_steps"] == "检查连接池"
+    assert row["history"][-1]["parent_revision_id"] == "X@1"
+    assert row["history"][-1]["source"]["action"] == "refute"
+    assert row["history"][-1]["card"]["apply_steps"] == "历史做法有误"
+
+
+def test_rewrite_can_repeat_the_same_topic_ids_in_a_different_order():
+    first = {**action("X", "update"), "topic_ids": ["B", "A"]}
+    retry = {"target_id": "X", "topic_ids": ["A", "B"], "card": {"apply_steps": "changed"}}
+    replies = iter([[first], [retry]])
+    result = prepare_merge(Hub(lambda _: next(replies)), matching_plan("X"))
+    assert result["draft_entries"]["draft"]["entries"] == ["X"]

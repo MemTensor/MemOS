@@ -213,65 +213,76 @@ _BATCH_SIZE = 10
 _MAX_WORKERS = 4
 
 
-def _validate_batch(replies: object, ids: set[str]) -> list[dict]:
-    """Reject a partial/invalid batch before any of its actions reach the evidence guard."""
-    if not isinstance(replies, list) or not replies:
-        raise ModelError("exp.merge returned no actions")
-    seen = set()
-    for reply in replies:
-        if not isinstance(reply, dict) or set(reply) - {
-            "confirmed_fields",
-            "target_revision_id",
-            "topic_ids",
-        } != {
-            "action",
-            "target_id",
-            "card",
-            "reason",
-        }:
-            raise ModelError("exp.merge returned an incomplete action")
-        action, target, merged = reply["action"], reply["target_id"], reply["card"]
+def _validate_action(reply: dict) -> None:
+    """Check the full action contract on the first response for a target."""
+    if set(reply) - {
+        "confirmed_fields",
+        "target_revision_id",
+        "topic_ids",
+    } != {
+        "action",
+        "target_id",
+        "card",
+        "reason",
+    }:
+        raise ModelError("exp.merge returned an incomplete action")
+    action, merged = reply["action"], reply["card"]
+    if (
+        not isinstance(action, str)
+        or action not in EXP_ACTIONS
+        or not isinstance(reply["reason"], str)
+        or not reply["reason"].strip()
+    ):
+        raise ModelError("exp.merge returned an invalid action or reason")
+    if "confirmed_fields" in reply:
+        fields = reply["confirmed_fields"]
         if (
-            not isinstance(action, str)
-            or action not in EXP_ACTIONS
-            or not isinstance(reply["reason"], str)
-            or not reply["reason"].strip()
+            action != EXP_CONFIRM
+            or not isinstance(fields, list)
+            or not fields
+            or any(not isinstance(f, str) or f not in MERGE_CARD_FIELDS for f in fields)
         ):
-            raise ModelError("exp.merge returned an invalid action or reason")
-        if action == EXP_ADD and target is None:
-            if len(replies) != 1:
-                raise ModelError("ordinary add cannot accompany a match")
-        elif not isinstance(target, str) or not target or target in seen:
-            raise ModelError("exp.merge returned a duplicate or invalid target")
-        elif target not in ids:
-            raise ModelError("exp.merge returned an out-of-batch target")
-        seen.add(target)
-        if "confirmed_fields" in reply:
-            fields = reply["confirmed_fields"]
-            if (
-                action != EXP_CONFIRM
-                or not isinstance(fields, list)
-                or not fields
-                or any(not isinstance(f, str) or f not in MERGE_CARD_FIELDS for f in fields)
-            ):
-                raise ModelError("exp.merge returned invalid confirmed_fields")
-        if action in (EXP_CONFIRM, EXP_ADD):
-            if merged is not None:
-                raise ModelError("add/confirm require a null card")
-            continue
-        if not isinstance(merged, dict) or set(merged) != set(MERGE_CARD_FIELDS):
-            raise ModelError("exp.merge returned an incomplete card")
-        if any(
-            not isinstance(merged[k], str) or not merged[k].strip()
-            for k in ("task", "problem", "apply_steps")
-        ):
-            raise ModelError("exp.merge omitted a required card field")
-        if any(
-            merged[k] is not None and not isinstance(merged[k], str)
-            for k in ("apply_conditions", "failed_attempt", "why", "validation")
-        ):
-            raise ModelError("exp.merge returned invalid card text")
-    return replies
+            raise ModelError("exp.merge returned invalid confirmed_fields")
+    if action in (EXP_CONFIRM, EXP_ADD):
+        if merged is not None:
+            raise ModelError("add/confirm require a null card")
+        return
+    if not isinstance(merged, dict) or set(merged) != set(MERGE_CARD_FIELDS):
+        raise ModelError("exp.merge returned an incomplete card")
+    if any(
+        not isinstance(merged[k], str) or not merged[k].strip()
+        for k in ("task", "problem", "apply_steps")
+    ):
+        raise ModelError("exp.merge omitted a required card field")
+    if any(
+        merged[k] is not None and not isinstance(merged[k], str)
+        for k in ("apply_conditions", "failed_attempt", "why", "validation")
+    ):
+        raise ModelError("exp.merge returned invalid card text")
+
+
+def _rewrite(reply: dict, previous: dict) -> dict:
+    """The first attempt selected the operation. Accept just the card text on retry."""
+    card = reply.get("card")
+    if not isinstance(card, dict):
+        raise ModelError("exp.merge rewrite requires a card")
+    text = {
+        field: value
+        for field in MERGE_CARD_FIELDS
+        if isinstance(value := card.get(field), str) and value.strip()
+    }
+    if not text:
+        raise ModelError("exp.merge rewrite requires card text")
+    topic_ids = reply.get("topic_ids")
+    reason = reply.get("reason") or previous.get("reason")
+    return {
+        "target_id": reply["target_id"],
+        "target_revision_id": reply.get("target_revision_id"),
+        "action": previous["action"],
+        "topic_ids": previous.get("topic_ids") if topic_ids is None else topic_ids,
+        "card": text,
+        "reason": reason if isinstance(reason, str) and reason.strip() else previous["action"],
+    }
 
 
 _DROPPED = "dropped"
@@ -292,6 +303,7 @@ def _repair_actions(
     default add merely because no match survived validation.
     """
     accepted = {}
+    rewrites = {}
     pending = batch
     feedback = None
     dropped = False
@@ -316,25 +328,34 @@ def _repair_actions(
                 pending,
                 quote=quote,
                 validation_error=feedback,
+                full_rewrites={k: v["action"] for k, v in rewrites.items()},
                 context=context,
             )
         except ModelError as exc:
             report("propagate", exc)
             raise
-        available = {c.id for c in pending}
+        available = {c.id: c for c in pending}
+        previous = rewrites.copy()
         invalid = set()
         unaddressed = False
         failure = None
         for reply in replies if isinstance(replies, list) and replies else [None]:
             try:
-                if isinstance(reply, dict):
-                    kind = reply.get("action")
-                    if kind is None or (isinstance(kind, str) and not kind.strip()):
-                        reply = {**reply, "action": EXP_UPDATE}
-                _validate_batch([reply], available)
-                target = reply["target_id"]
-                if target is None and len(replies) > 1:
-                    raise ModelError("ordinary add cannot accompany a match")
+                if not isinstance(reply, dict):
+                    raise ModelError("exp.merge returned an incomplete action")
+                target = reply.get("target_id")
+                kind = reply.get("action")
+                if kind == EXP_ADD and target is None:
+                    if len(replies) > 1 or previous:
+                        raise ModelError("ordinary add cannot accompany a match")
+                elif not isinstance(target, str) or target not in available:
+                    raise ModelError("exp.merge returned an out-of-batch target")
+                rewrite = previous.get(target)
+                if kind is None or (isinstance(kind, str) and not kind.strip()):
+                    kind = rewrite["action"] if rewrite else EXP_UPDATE
+                    reply = {**reply, "action": kind}
+                if rewrite and kind != rewrite["action"]:
+                    raise ModelError("exp.merge rewrite must keep the selected operation")
                 if target in accepted:
                     raise ModelError("only one action per target is allowed")
                 revision = reply.get("target_revision_id")
@@ -350,18 +371,27 @@ def _repair_actions(
                 elif revision is not None:
                     # Echoing a displayed ID does not turn a latest edit into a pinned one.
                     reply = {**reply, "target_revision_id": None}
-                if reply.get("confirmed_fields"):
-                    candidate = next(c for c in pending if c.id == target)
-                    if any(not getattr(candidate, f) for f in reply["confirmed_fields"]):
-                        raise ModelError("exp.merge cannot confirm absent content")
-                if reply["action"] in MODIFICATIONS:
-                    candidate = next(c for c in pending if c.id == target)
+                if rewrite:
+                    reply = _rewrite(reply, rewrite)
+                if isinstance(kind, str) and kind in MODIFICATIONS:
                     assigned = [t["id"] for t in (context or {}).get(card.id, {}).get("topics", ())]
-                    reply = {
-                        **reply,
-                        "split_topics": select_scope(reply, candidate.topic_ids, assigned),
-                    }
+                    split = select_scope(reply, available[target].topic_ids, assigned)
+                    if rewrite:
+                        if split != rewrite["split_topics"]:
+                            raise ModelError("exp.merge rewrite must keep the selected topics")
+                    else:
+                        # Bind only edits with a valid target, revision and membership.
+                        rewrites[target] = {**reply, "split_topics": split}
+                        _validate_action(reply)
+                    reply = {**reply, "split_topics": split}
+                else:
+                    _validate_action(reply)
+                    if reply.get("confirmed_fields") and any(
+                        not getattr(available[target], f) for f in reply["confirmed_fields"]
+                    ):
+                        raise ModelError("exp.merge cannot confirm absent content")
                 accepted[target] = reply
+                rewrites.pop(target, None)
             except ModelError as exc:
                 item = reply if isinstance(reply, dict) else {}
                 target = item.get("target_id")

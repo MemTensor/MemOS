@@ -481,7 +481,7 @@ def test_update_keeps_null_fields_and_archives_previous_why():
 
 @pytest.mark.parametrize("field", ["anchors", "status", "signal", "confidence"])
 def test_s4_rejects_model_written_system_fields(field):
-    from memos.project_memory.merge_experience import _validate_batch
+    from memos.project_memory.merge_experience import _validate_action
 
     proposal = action("X", "update")
     proposal["card"] = {
@@ -493,10 +493,10 @@ def test_s4_rejects_model_written_system_fields(field):
         "why": None,
         "validation": None,
     }
-    assert _validate_batch([proposal], {"X"}) == [proposal]
+    _validate_action(proposal)
     proposal["card"][field] = []
     with pytest.raises(ModelError):
-        _validate_batch([proposal], {"X"})
+        _validate_action(proposal)
 
 
 def test_weak_update_can_add_a_boundary_but_cannot_replace_verified_evidence():

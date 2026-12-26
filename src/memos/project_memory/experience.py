@@ -98,6 +98,7 @@ def merge(
     *,
     context: dict | None = None,
     validation_error: str | None = None,
+    full_rewrites: dict[str, str] | None = None,
     quote: str | None = None,
 ) -> list[dict[str, Any]]:
     import json
@@ -105,6 +106,12 @@ def merge(
     new, olds = merge_payload(card, cands, quote=quote, context=context)
     if validation_error:
         new["validation_error"] = validation_error
+    if full_rewrites:
+        new["full_rewrites"] = full_rewrites
+        new["validation_error"] = (
+            f"{validation_error} For each target_id in full_rewrites, keep its listed action "
+            "and rewrite the complete card. Only target_id and card are required for these edits."
+        )
     return hub.write(
         "exp.merge",
         EXP_MERGE,

@@ -49,7 +49,15 @@ def cards(add_store, space):
 
 
 def prepare(
-    store, space, did, *replies, topics="A", sibling=None, conversation_id=None, draft=None
+    store,
+    space,
+    did,
+    *replies,
+    topics="A",
+    sibling=None,
+    conversation_id=None,
+    draft=None,
+    retry=None,
 ):
     plan = plan_with()
     plan.update(space_id=space, attachment={"created_topic_ids": []})
@@ -66,7 +74,7 @@ def prepare(
         if sibling:
             ep["drafts"].append({**ep["drafts"][0], "draft_id": "zzz"})
             plan["entry_routes"]["zzz"] = list(topics)
-    calls = iter([list(replies), [sibling]])
+    calls = iter([list(replies), [retry or sibling]])
     return prepare_merge(Hub(lambda ids: next(calls)), plan, store=store)
 
 
@@ -490,3 +498,13 @@ def test_queued_edit_can_still_create_its_branch_if_no_split_yet(cards, space, m
     assert under(cards, "B")["id"] == "X"
     assert not under(cards, "B")["extra"]["card"]["why"]
     assert under(cards, "A")["extra"]["card"]["why"] == "排队更新"
+
+
+def test_rewrite_preserves_initial_topic_scope_when_model_only_returns_text(cards, space):
+    share(cards)
+    partial = {**action("X", "update"), "topic_ids": ["A"]}
+    retry = {"target_id": "X", "card": {"apply_steps": "只更新 A"}}
+    changes = prepare(cards, space, "local", partial, topics="AB", retry=retry)
+    assert not write(cards, changes)
+    assert under(cards, "A")["extra"]["card"]["apply_steps"] == "只更新 A"
+    assert under(cards, "B")["extra"]["card"]["apply_steps"] == "检查连接池"
