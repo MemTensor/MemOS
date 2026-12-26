@@ -36,7 +36,7 @@ from memos.project_memory.decision_evidence import (
 )
 from memos.project_memory.types import EXTRACT_CARD_FIELDS, as_list, stable_uuid, time_key
 
-from . import soft, timeline_values
+from . import soft
 from .excerpts import at_boundaries, member_block
 
 
@@ -531,10 +531,9 @@ def _has_context_identifier(
     ref: dict,
     previous: dict[str, dict],
     visible: dict[str, str],
-    pattern: re.Pattern[str] = _CONTEXT_ID,
 ) -> bool:
     """Match an unambiguous project label without expanding the authorizing quote."""
-    matches = list(pattern.finditer(content))
+    matches = list(_CONTEXT_ID.finditer(content))
     if len(matches) != 1 or matches[0][0] != code:
         return False
     # Accept an ID on its own at the start or in a parenthetical label.
@@ -543,7 +542,7 @@ def _has_context_identifier(
     match = matches[0]
     label = content[: match.end()].strip()
     before, after = content[: match.start()], content[match.end() :]
-    if pattern is _CONTEXT_ID and any(
+    if any(
         before.rfind(left) > before.rfind(right) and right in after
         for left, right in (("(", ")"), ("（", "）"))
     ):
@@ -563,11 +562,11 @@ def _has_context_identifier(
             end = len(source.get("content") or "")
         # Check both the model's excerpt and the original field. Clipping must
         # neither invent a token boundary nor reveal a hidden identifier.
-        shown = set(pattern.findall(excerpt))
+        shown = set(_CONTEXT_ID.findall(excerpt))
         if not shown:
             continue
         text = source.get("content") or ""
-        for occurrence in pattern.finditer(text):
+        for occurrence in _CONTEXT_ID.finditer(text):
             if occurrence.end() > end or occurrence[0] not in shown:
                 continue
             if occurrence[0] != code:
@@ -616,22 +615,16 @@ def _draft(
     member_statement = row["role"] in _ROLE_MEMBER and (
         field == "/content" or field.startswith("/attachments/")
     )
-    origin = raw.get("origin")
+    # A Timeline report takes its attribution from the message, never from a decision label.
+    origin = None if kind == "timeline" else raw.get("origin")
     if kind == "decision" and (not member_statement or origin == "delegated"):
         return drop("decision_not_from_member")
     # Use the original slice even when the model normalized its quote.
     text = text_at(row, field) or ""
     source_quote = text[ref["start"] : ref["end"]]
     is_decision = kind == "decision"
-    if (
-        field == "/content"
-        and (is_decision or (kind == "timeline" and row["role"] in _ROLE_AGENT))
-        and soft.approver_lookup(member.get("content") or "")
-    ):
-        if is_decision:
-            return drop("not_a_decision_statement")
-        if soft.repeats_approval(text, ref["start"], ref["end"]):
-            return drop("timeline_repeats_decision")
+    if is_decision and field == "/content" and soft.approver_lookup(member.get("content") or ""):
+        return drop("not_a_decision_statement")
     contexts = _context_refs(raw.get("context"), previous)
     # An earlier Agent proposal explains an explicit adoption only. A direct
     # statement has to stand on the member quotes, regardless of citation format.
@@ -691,18 +684,18 @@ def _draft(
         if origin == "adopted":
             witness.extend(p["quote"] for p in proposals)
             witness.extend(quote for _, quote in agent_citations)
-    else:
+    elif kind == "experience":
         # Later Agent replies of the same Turn support a value the member said in other words
         # (a time zone rewritten as UTC+8, a sample filename). They never authorize a draft.
         supporting = [text_at(later, "/content") or "" for later in (support or {}).values()]
         witness = [raw["quote"], *contextual_text, *supporting]
-    joined = "\n".join(witness)
-    # Full-space extraction reviews values in context. Keep the
-    # independent path and identifier check, including after citation filtering.
-    if kind == "timeline":
-        missing = timeline_values.unsupported_values(content, joined)
     else:
-        missing = soft.unsupported_values(content, joined, space_decision=is_decision)
+        witness = []
+    missing = (
+        soft.unsupported_values(content, "\n".join(witness), space_decision=is_decision)
+        if witness
+        else []
+    )
     if is_decision and len(witness) == 1 and soft.unresolved_condition(source_quote):
         return drop("unresolved_decision_condition")
     if is_decision and (value := soft.incomplete_edit(source_quote)):
@@ -720,18 +713,6 @@ def _draft(
             statement = text.strip()
         if re.search(INPUT_PATTERNS["question_ending"], statement):
             return drop("not_a_decision_statement")
-    # Exempt only a verified version label. Its digits cannot support a quantity.
-    if (
-        missing
-        and kind == "timeline"
-        and visible_text
-        and (version := timeline_values.VERSION.search(content))
-        and version[0] in missing
-        and _has_context_identifier(
-            version[0], content, row, ref, previous, visible_text, timeline_values.VERSION
-        )
-    ):
-        missing.remove(version[0])
     # A summary can name the project behind "this project". Never use the
     # background as evidence for quantities, paths, or a member's approval.
     if (
@@ -742,8 +723,6 @@ def _draft(
     ):
         missing = []
     if missing:
-        if kind == "timeline":
-            return drop("timeline_unwitnessed_value")
         if origin == "adopted":
             # An unsupported proposal cannot be replaced with a bare "I agree".
             return drop("unsupported_adopted_content")
@@ -765,10 +744,13 @@ def _draft(
         "agent_id": member.get("agent_id"),
         "conversation_id": episode.get("conversation_id"),
     }
-    values = [x for x in raw.get("key_values") or [] if isinstance(x, str) and x and x in text]
-    clues = [
-        x for x in raw.get("current_state_clues") or [] if isinstance(x, str) and x and x in text
-    ]
+
+    def present_values(key: str) -> list[str]:
+        items = raw.get(key)
+        if not isinstance(items, list):
+            return []
+        return list(dict.fromkeys(x for x in items if isinstance(x, str) and x and x in text))
+
     content = cut_at_sentence(content, LIMITS.entry(kind))[0]
     content = relative_paths(content)
     evidence = [{"ref": ref, "quote": source_quote}]
@@ -817,9 +799,9 @@ def _draft(
         "chat_time": jsonable(row.get("chat_time")),
         **({"message_seq": row["message_seq"]} if "message_seq" in row else {}),
         "evidence": evidence,
-        "key_values": list(dict.fromkeys(values)),
+        "key_values": present_values("key_values"),
         "anchor_ids": [str(a.get("anchor_id") or a["observation_id"]) for a in anchors],
-        "current_state_clues": list(dict.fromkeys(clues)),
+        "current_state_clues": present_values("current_state_clues"),
         "category": raw.get("category"),
         "card": raw.get("card") if isinstance(raw.get("card"), dict) else {},
     }
@@ -927,6 +909,23 @@ def _unique_experience_quote(quote: Any, window: list[dict], by_id: dict[str, di
     return match
 
 
+def _timeline_span(row: dict, visible: dict, field: str, content: Any) -> dict | None:
+    """Recover an exact span from this message alone, never from a guessed ID or hidden field."""
+    if field == "/content":
+        text = visible.get("content") or ""
+    else:
+        text = next(
+            (a["text"] for a in visible.get("attachments", []) if a["source_path"] == field), ""
+        )
+    if not text.strip():
+        return None
+    if isinstance(content, str) and content in text and (ref := quote_ref(row, content, field)):
+        return ref
+    # Keep a contiguous slice. The ellipsis used by cut_at_sentence is not evidence.
+    excerpt = text.split(_OMITTED, 1)[0].strip()[: LIMITS.quote]
+    return quote_ref(row, excerpt, field)
+
+
 def _verify_drafts(
     raw_drafts: list,
     episode: dict,
@@ -940,6 +939,7 @@ def _verify_drafts(
     window_ids: set[str] | None = None,
     visible_text: dict[str, str] | None = None,
     experience_window: list[dict] | None = None,
+    timeline_window: dict[str, dict] | None = None,
 ) -> tuple[list[dict], list[dict]]:
     # Direct validation of pre-alias drafts must not pick the last occurrence by default.
     legacy = MessageIndex(messages, previous_messages)
@@ -957,7 +957,11 @@ def _verify_drafts(
     valid = {}
     notes: list[dict] = []
     for item in raw_drafts:
-        if not isinstance(item, dict) or not isinstance(item.get("message_id"), str):
+        if (
+            not isinstance(item, dict)
+            or not isinstance(item.get("message_id"), str)
+            or not isinstance(item.get("kind"), str)
+        ):
             _note(notes, item if isinstance(item, dict) else {}, "invalid_draft_structure")
             continue
         if item.get("kind") in _KINDS and item["kind"] not in kinds:
@@ -995,15 +999,26 @@ def _verify_drafts(
         field = item.get("source_path", "/content")
         quote = item.get("quote")
         experience = item.get("kind") == "experience"
+        # Arbitrary JSON pointers are not Timeline evidence. resolve_quote still
+        # searches the body, parsed attachments and submitted tool arguments.
+        hint = field
+        if (
+            item["kind"] == "timeline"
+            and field != "/content"
+            and not any(a["source_path"] == field for a in _attachment_inputs(row))
+        ):
+            hint = None
         found = resolve_quote(
             row,
             quote,
-            field,
+            hint,
             clipped=experience
             and isinstance(field, str)
             and field in (truncations or {}).get(mid, ()),
         )
         ref = found[1] if found else None
+        if ref is None and item["kind"] == "timeline" and timeline_window:
+            ref = _timeline_span(row, timeline_window.get(mid, {}), field, item.get("content"))
         if (
             ref is None
             and experience
@@ -1023,13 +1038,15 @@ def _verify_drafts(
                 row = by_id[mid]
                 item = {**item, "message_id": mid}
         turn = str(member.get("turn_id") or member["message_id"])
-        support = {
-            mid: later
-            for mid, later in by_id.items()
-            if later["role"] in _ROLE_AGENT
-            and str(later.get("turn_id") or "") == turn
-            and mid not in prior_to[str(row["message_id"])]
-        }
+        support = None
+        if item["kind"] != "timeline":
+            support = {
+                mid: later
+                for mid, later in by_id.items()
+                if later["role"] in _ROLE_AGENT
+                and str(later.get("turn_id") or "") == turn
+                and mid not in prior_to[str(row["message_id"])]
+            }
         draft = _draft(
             episode,
             item,

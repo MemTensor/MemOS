@@ -344,7 +344,8 @@ class LLMBackend:
         # dec.select handles its own retry. Topic retries belong to the job or background scan.
         attempts = (
             1
-            if scope in {"dec.select", "episode.assign", "episode.formation"}
+            if scope
+            in {"dec.select", "episode.assign", "episode.formation", "episode.extract.timeline"}
             else self.retries + 1
         )
         bounded = remaining() is not None
