@@ -149,8 +149,8 @@ class EpisodeAddRuntime:
         # Acceptance reads the database clock after locking the Spaces, so its
         # timestamps are ordered with clears even when the worker clock drifts.
         self.acceptance = AddAcceptance(store, db=db)
-        # Row vectors and turn vectors: written right after acceptance; the timer retries
-        # what is still pending.
+        # Project rows immediately. Project a Turn only once it is sealed.
+        # The timer picks up expired Turns as well as retries.
         self.vectors = SourceVectors(store, db, self.embedder, hub=hub)
         # Images and files of accepted messages: parsed in the background after acceptance
         # and, for any still pending, at the start of S2; a parse rewrites its placeholder row.
@@ -226,7 +226,7 @@ class EpisodeAddRuntime:
         returns), then their pending attachments go to the background parser."""
         if accepted.rows:
             try:
-                self.vectors.write(accepted.rows)
+                self.vectors.write(accepted.rows, previous_turn=accepted.previous_turn)
             except Exception as exc:
                 logger.warning("Project row vectors stay pending (%s)", type(exc).__name__)
         pending = sorted(
@@ -719,6 +719,10 @@ class EpisodeAddRuntime:
         workers and can be picked up by a later flush once staged.
         """
         closed = self.acceptance.close_open(space_id, conversation_id)
+        try:
+            self.vectors.flushed(closed)
+        except Exception as exc:
+            logger.warning("Flushed Turn vectors stay pending (%s)", type(exc).__name__)
         deadline = time.monotonic() + wait_seconds
         while True:
             pending = self.store.unfinished_episode_ids(space_id)

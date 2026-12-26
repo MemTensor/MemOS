@@ -68,12 +68,24 @@ class SourceVectors:
         capacity = getattr(store.pool, "maxconn", 8) if embedder else 8
         self._slots = BoundedSemaphore(max(1, min(4, capacity // 2)))
 
-    def write(self, rows: Sequence[Message]) -> None:
+    def write(self, rows: Sequence[Message], *, previous_turn: int | None = None) -> None:
         if self.embedder is None or not rows:
             return
         keys = sorted({(row.project_id, row.conversation_key, row.turn_seq) for row in rows})
+        if previous_turn is not None:
+            keys.insert(0, (rows[0].project_id, rows[0].conversation_key, previous_turn))
         row_ids = [row.id for row in rows if row.embed_status != "skipped"]
         self._submit(keys, row_ids, foreground=True)
+
+    def flushed(self, episode_ids: list[str]) -> None:
+        """A flush can seal a Turn without submitting any new rows."""
+        if not episode_ids or self.embedder is None:
+            return
+        with self.store.transaction(readonly=True) as cur:
+            cur.execute(sql.FLUSHED_TURN_KEYS, (episode_ids,))
+            keys = [_key(row) for row in cur.fetchall()]
+        if keys:
+            self._submit(keys, [], foreground=True)
 
     def backlog(self) -> dict:
         """Count retryable row and turn projections, not copies of a turn vector."""
@@ -180,7 +192,7 @@ class SourceVectors:
 
             # Do not hold row locks over provider calls. Discard a whole turn if any
             # fragment was replaced, removed or appended while the model was running.
-            cur.execute(sql.LOCK_VECTOR_VERSIONS, params)
+            cur.execute(sql.LOCK_VECTOR_VERSIONS, _columns(turns))
             current = _versions(cur.fetchall())
             valid = {key for key in versions if versions[key] == current.get(key)}
             by_turn = {key: v for key, v in zip(turns, turn_vectors, strict=True) if key in valid}

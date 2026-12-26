@@ -143,10 +143,11 @@ def test_incomplete_turn_cannot_cross_visibility_or_caller(add_store, space, cha
     assert _seqs(_add(accept, "reply", ANSWER, **{"spaces": ["s", "b"], **change})) == [2]
 
 
-def test_continuation_replaces_the_partial_vector_on_every_row(add_store, project_db, space):
+def test_continuation_writes_only_the_final_turn_vector_on_every_row(add_store, project_db, space):
     vectors = SourceVectors(add_store, project_db, test_add_segment._embedder)
     accept = AddAcceptance(add_store)
     vectors.write(_add(accept, "ask", ASK).rows)
+    assert not test_add_segment._turns(add_store)[0]["embedded"]
     vectors.write(_add(accept, "answer", ANSWER).rows)
     with add_store.transaction(readonly=True) as cur:
         cur.execute("""SELECT turn_seq, turn_embedding::text AS vec, embed_attempt
@@ -249,3 +250,34 @@ def test_concurrent_tool_results_share_the_same_turn(add_store, project_db, spac
     assert [turn["message_count"] for turn in episode["turns"]] == [5]
     assert [m["message_seq"] for m in episode["messages"]] == [1, 2, 3, 4, 5]
     assert set(episode["task_ids"]) == {"ask", "c", "d", "end"}
+
+
+def test_backfill_embeds_expired_turn_without_closing_its_episode(add_store, project_db, space):
+    now = datetime.now(timezone.utc) - timedelta(seconds=61)
+    accept = AddAcceptance(add_store, clock=lambda: now, db=project_db)
+    vectors = SourceVectors(add_store, project_db, test_add_segment._embedder)
+    _add(accept, "ask", ASK)
+    assert not accept.close_due()
+    assert project_db.list_pending_turns() == [("p", "chat", 1)]
+    assert vectors.backfill() == 2
+    assert test_add_segment._turns(add_store)[0]["embedded"]
+    assert test_add_segment._jobs(add_store)[0]["stage"] == 0
+
+
+@pytest.mark.parametrize("seal", ["partial_flush", "other_space"])
+def test_shared_turn_is_ready_when_it_can_no_longer_continue(add_store, project_db, space, seal):
+    with add_store.transaction() as cur:
+        cur.execute(
+            "INSERT INTO spaces (id, project_id, space_name) VALUES ('b', 'p', 'B'), ('c', 'p', 'C')"
+        )
+    accept = AddAcceptance(add_store, db=project_db)
+    vectors = SourceVectors(add_store, project_db, test_add_segment._embedder)
+    vectors.write(_add(accept, "ask", ASK, spaces=["s", "b"]).rows)
+    assert not project_db.list_pending_turns()
+    if seal == "partial_flush":
+        accept.close_open("s")
+    else:
+        _add(accept, "next", ASK, spaces=["c"])
+    assert project_db.list_pending_turns() == [("p", "chat", 1)]
+    vectors.backfill()
+    assert test_add_segment._turns(add_store)[0]["embedded"]

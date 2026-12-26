@@ -69,6 +69,7 @@ class AcceptedAdd:
     # Every row this request wrote, in write order: the fast path after the commit embeds them
     # and the turns they closed, then their pending attachments go to the background parser.
     rows: tuple[Message, ...] = ()
+    previous_turn: int | None = None
 
 
 @dataclass(frozen=True)
@@ -239,7 +240,10 @@ class AddAcceptance:
                         cursor, ctx, space, turns, batch_start, episodes.get(space["id"])
                     )
                 )
-            return AcceptedAdd(task_id, closed, project_id, conversation_key, tuple(rows))
+            # A new Turn may seal the preceding one without adding a row to it.
+            first = turns[0]
+            previous = first.turn_seq - 1 if first.turn_seq > 1 and not first.continued else None
+            return AcceptedAdd(task_id, closed, project_id, conversation_key, tuple(rows), previous)
 
     def _now(self, cursor: Any) -> datetime:
         if self.clock is not None:
