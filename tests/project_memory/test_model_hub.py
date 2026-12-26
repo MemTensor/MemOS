@@ -359,3 +359,21 @@ def test_only_optional_jev_scopes_remain():
         "exp.relevant",
     }
     assert set(SCOPE_GROUP.values()) == set(JEV_GROUPS) and len(JEV_GROUPS) == 5
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        '{"clusters":[{"episode_ids":["e"]}',
+        '{"clusters":[],"clusters":[]}',
+        '{"clusters":[]} {"clusters":[]}',
+    ],
+)
+def test_formation_requires_one_complete_batch_object(raw):
+    from unittest.mock import Mock
+
+    llm = Mock()
+    llm.generate.return_value = raw
+    with pytest.raises(ModelError):
+        LLMBackend(llm).generate("episode.formation", "[user]\n{inputs}", {})
+    llm.generate.assert_called_once()

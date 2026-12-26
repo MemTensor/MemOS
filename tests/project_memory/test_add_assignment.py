@@ -1301,3 +1301,15 @@ def test_formation_create_then_assign_reuses_full_s3_jev_context():
     assert calls[-1] == calls[-2]
     assert plan["assignments"][1] == direct["assignments"][0]
     assert plan["staged_updates"][-1]["status"] == "active"
+
+
+@pytest.mark.parametrize("field", ["independently_deliverable", "affects_existing_decisions"])
+def test_malformed_creation_does_not_fall_through_to_existing_work(field):
+    proposal = formation_reply(["new"])
+    proposal["clusters"][0].pop(field)
+    writer = Writer([proposal, _one_attachment("t")])
+    plan = _formation_plan(
+        writer, episode("new"), [], [topic("t", "project", deliverable="Cache rollout")]
+    )
+    assert plan["formation"] is None and not plan["assignments"]
+    assert [scope for scope, _ in writer.calls] == ["episode.formation"]
