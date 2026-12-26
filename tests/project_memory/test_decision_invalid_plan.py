@@ -306,3 +306,38 @@ def test_invalid_parent_on_hot_retry_uses_server_pinned_original():
     result = judge_batch(hub, [event("a", 1)], [new], isolate_actions=True)
     assert hub.write.call_args.args[2]["full_rewrites"] == {"x": "a"}
     assert result["x"]["write_type"] == "modify"
+
+
+@pytest.mark.parametrize("kind", ["overwrite", "modify"])
+def test_replace_with_bad_clause_rewrites_only_the_authorized_pair(kind):
+    old, new = event("a", 1), event("b", 2)
+    hub, dependencies = Mock(), {}
+    edge = change("a", "archived", "b")
+    hub.write.side_effect = [
+        {
+            "selection": {"b": "matched", "b:a": "replace:a.c99"},
+            "actions": [edge, dict(change("b", "active"), write_type=kind)],
+        },
+        {
+            "actions": [
+                edge,
+                dict(
+                    change("b", "active"),
+                    write_type="overwrite",
+                    updated_content="Pool now open Fridays.",
+                ),
+            ],
+        },
+    ]
+    result = judge_batch(
+        hub,
+        [old],
+        [new],
+        history_matches={"b": [{"id": "a", "pending": True}]},
+        dependencies=dependencies,
+        isolate_actions=True,
+    )
+    assert hub.write.call_args.args[2]["full_rewrites"] == {"b": "a"}
+    assert dependencies == {"b": ["a"]}
+    assert result["b"]["updated_content"] == "Pool now open Fridays."
+    assert result["b"]["write_type"] == "modify"

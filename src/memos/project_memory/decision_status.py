@@ -357,7 +357,15 @@ def _judge(
             )
             remaining = pending - valid.keys()
             if remaining and (targets := rewrite_targets(result, remaining, known)):
-                retry["feedback"]["full_rewrites"] = targets
+                # An invalid clause need not be cited again. Only a parent already
+                # in the candidate set (or selected upstream) can be bound directly.
+                retry["feedback"]["full_rewrites"] = {
+                    key: parent
+                    for key, parent in targets.items()
+                    if pairs is None
+                    or frozenset((key, parent)) in pairs
+                    or parent in inputs.get("history_candidates", {}).get(key, ())
+                }
             log_model_issue(
                 "dec.status",
                 "invalid_plan",

@@ -113,7 +113,7 @@ def rewrite_targets(plan: dict, remaining: set[str], known: dict) -> dict[str, s
             key not in remaining
             or counts[key] != 1
             or row.get("action") != "active"
-            or row.get("write_type") != "modify"
+            or row.get("write_type") not in ("modify", "overwrite")
         ):
             continue
         # On a queued retry the server already resolved the current revision,

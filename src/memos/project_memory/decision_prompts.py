@@ -386,7 +386,8 @@ the new information. Do not return a patch, just the delta, or a quotation.
 Keep the same original archived with target_id set to the new ID. Return the new
 action as active with write_type "overwrite", updated_content and reason. Omit
 inherit_from, scope_from, scope_quote and any partial_replacements for this pair.
-Keep selection, Topic scope and target mode. Reject if the edit is unsupported.
+For these pairs omit the selection and clause reference. The parent is already
+specified. Keep Topic scope and target mode. Reject if the edit is unsupported.
 """
 
 SPLIT_RETRY = (
