@@ -868,6 +868,59 @@ def _one_attachment(tid):
     }
 
 
+def test_topic_llm_reuses_static_work_rules_before_space_and_episode_text():
+    from os.path import commonprefix
+
+    from memos.project_memory.judge import ModelHub
+    from tests.project_memory.test_model_hub import FakeLLM
+
+    ep = episode("new", episode_summary="private-episode")
+    prior = topic("prior", "project", deliverable="Cache rollout")
+    llm = FakeLLM({"attachments": []})
+    hub = ModelHub(llm, {})
+    organize_episode(hub, ep, [prior], {"instructions": "space-one {inputs}"})
+    organize_episode(hub, ep, [prior], {})
+    llm.payload = _keep_staged([ep])
+    organize_staged(hub, [ep], {"id": "space", "instructions": "space-two"}, [prior], now=NOW)
+
+    (assignment, _), (plain, _), (creation, _) = llm.calls
+    common = commonprefix([assignment["content"], creation["content"]])
+    assert "same specific decision" in common and "user_language_sample" in common
+    assert "Read the quotes before identifying the deliverable" in common
+    assert assignment["content"].startswith(plain["content"])
+    assert "space-one" in assignment["content"] and "space-two" in creation["content"]
+    assert "attachments" in assignment["content"] and "remain_staged" in creation["content"]
+    for system, user in llm.calls:
+        assert "private-episode" not in system["content"]
+        assert "private-episode" in user["content"]
+
+
+def test_topic_jev_and_llm_share_work_and_eligibility_rules_before_dynamic_material():
+    from os.path import commonprefix
+
+    from memos.project_memory.add_algorithm import _FORMATION
+    from memos.project_memory.judge import ModelHub
+    from tests.project_memory.test_model_hub import FakeJev
+
+    jev = FakeJev({"new": "assign", "prior": "same_goal"})
+    organize_staged(
+        ModelHub(jev=jev),
+        [episode("new")],
+        {"id": "space", "instructions": "space-specific"},
+        [topic("prior", "project", deliverable="Cache rollout")],
+        now=NOW,
+    )
+    (_, creation, _), (_, assignment, _) = jev.calls
+    for state in (creation, assignment):
+        assert next(iter(state)) == "rules"
+        assert state["rules"].endswith("</space_instructions>")
+    common = commonprefix([creation["rules"], assignment["rules"]])
+    assert "same specific decision" in common and "space-specific" not in common
+    assert common in _ASSIGN and common in _FORMATION
+    assert "work_evidence_sufficient" in creation["rules"]
+    assert "remain_staged" not in creation["rules"]
+
+
 def test_space_instructions_reach_the_assignment_prompt():
     ep = episode("new")
     candidate = topic("top", "project")
