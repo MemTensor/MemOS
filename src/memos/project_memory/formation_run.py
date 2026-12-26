@@ -48,8 +48,7 @@ def check_formation_session(space: str, *, cur: Any | None = None) -> None:
         return
     # A single bigint advisory key occupies the high/low OIDs, with objsubid=1.
     cur.execute(
-        """SELECT 1 FROM pg_catalog.pg_locks WHERE locktype='advisory' AND granted
-           AND mode='ExclusiveLock' AND pid=%s AND classid=%s AND objid=%s AND objsubid=1""",
+        sql.FORMATION_SESSION_HELD,
         (pid, (key >> 32) & 0xFFFFFFFF, key & 0xFFFFFFFF),
     )
     if not cur.fetchone():
@@ -86,8 +85,8 @@ def formation_session(config: PostgresProjectDBConfig, space_id: str) -> Iterato
         conn.autocommit = True
         with conn.cursor() as cur:
             if conn.server_version >= 140000:
-                cur.execute("SET idle_session_timeout = 0")
-            cur.execute("SELECT pg_backend_pid(), pg_try_advisory_lock(%s)", (key,))
+                cur.execute(sql.KEEP_FORMATION_SESSION)
+            cur.execute(sql.TRY_FORMATION_SESSION, (key,))
             pid, acquired = cur.fetchone()
         token = _session.set((space_id, conn, pid, key))
         try:

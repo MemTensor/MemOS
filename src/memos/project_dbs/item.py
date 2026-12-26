@@ -42,7 +42,7 @@ class Space(BaseModel):  # one spaces row
     # Add-only columns, written by the Add pipeline
     resource_bindings: list[JsonPart] = Field(default_factory=list)  # registered repos, docs
     last_formation_time: datetime | None = None  # last Formation run
-    formation_version: int = 0  # Formation concurrency version, +1 per run
+    formation_version: int = 0  # Legacy field, advanced only when clearing a Space
 
 
 # ---------- entries: common ----------
