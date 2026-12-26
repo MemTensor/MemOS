@@ -1,9 +1,12 @@
 """PostgreSQL-only checks of search_entries_by_embedding / _fulltext."""
 
+import json
+
 from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from memos.project_dbs import sql
 from memos.project_dbs.item import (
     ConflictCard,
     Decision,
@@ -277,6 +280,114 @@ def test_entry_types_narrow_the_search(pg_db, world):
     assert (
         pg_db.search_entries_by_embedding(None, [space_id], Q, entry_types=["experience"]) == []
     )  # the only experience is retired
+
+
+def test_timeline_dedup_uses_all_peers_before_search_filters(pg_db, world):
+    space_id, a, b = world["space"].id, world["a"], world["b"]
+    source = {"episode_id": "first", "source_refs": [{"msg": 1}]}
+    with pg_db._tx() as cur:
+        cur.execute(
+            """SELECT id FROM project_memory.project_entries
+                WHERE space_id = %s AND entry_type = 'timeline'""",
+            (space_id,),
+        )
+        (original,) = cur.fetchone()
+
+        def insert(key, topics, content, extra, kind="timeline", *, searchable=True):
+            cur.execute(
+                """INSERT INTO project_memory.project_entries
+                    (id, space_id, topic_ids, entry_type, content, extra, chat_time, embedding)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s::vector)""",
+                (
+                    key,
+                    space_id,
+                    topics,
+                    kind,
+                    content,
+                    json.dumps(extra),
+                    NOW,
+                    str(Q) if searchable else None,
+                ),
+            )
+
+        # A duplicate in another membership hides the whole row, even when the
+        # peer does not match the text, vector, entry type or requested Topic.
+        insert("mirror", [b], "up date one。", {}, "decision", searchable=False)
+        insert("hidden", [a, b], "update one", source)
+        insert("earlier", [b], "up date two!", source, searchable=False)
+        insert("later", [a, b], "update two", source)
+        insert("other-source", [a, b], "update two", {**source, "source_refs": [{"msg": 2}]})
+        insert("derived", [a], "update two", {"derived_from": "mirror"})
+        insert("first", [a], "update three", source)
+        insert("second", [a], "update three!", source)
+        insert("legacy-a", [a], "update four", {})
+        insert("legacy-b", [a], "update four", {})
+
+        # With no Topic, a Decision only masks reports in its own Episode.
+        insert("unfiled-decision", [], "update five", source, "decision")
+        insert("same-episode", [], "update five", source)
+        insert("new-episode", [], "update five", {"episode_id": "next"})
+        insert("no-episode", [], "update five", {})
+        insert("unfiled-a", [], "update six", source)
+        insert("unfiled-b", [], "update six", source)
+        for query in ("update", Q):
+            for topics in ([a], None):
+                statement, params = sql.search_entries(
+                    pg_db.schema, [space_id], query, None, None, 20, topics, ["timeline"], None
+                )
+                cur.execute(statement, params)
+                expected = {
+                    (a, "other-source"),
+                    (b, "other-source"),
+                    (a, "first"),
+                    (a, "legacy-a"),
+                    (a, "legacy-b"),
+                }
+                if topics is None:
+                    expected.update(
+                        (f"unfiled:{space_id}", key)
+                        for key in ("new-episode", "no-episode", "unfiled-a")
+                    )
+                    if query == Q:
+                        expected.add((b, original))
+                hits = {(topic, key) for topic, key, _ in cur.fetchall()}
+                assert hits == expected
+
+
+def test_timeline_search_avoids_pairwise_comparisons(pg_db, world):
+    def nodes(plan):
+        yield plan
+        for child in plan.get("Plans", []):
+            yield from nodes(child)
+
+    with pg_db._tx() as cur:
+        cur.execute(
+            """INSERT INTO project_memory.project_entries
+                (id, space_id, topic_ids, entry_type, content, chat_time, embedding, extra)
+                SELECT 'progress-' || n, %s, ARRAY[CASE WHEN n=1 THEN %s ELSE %s END],
+                       'timeline', 'step ' || n, now(),
+                       %s::vector, jsonb_build_object('episode_id', 'ep-' || (n / 2))
+                FROM generate_series(1, 1000) n""",
+            (world["space"].id, world["b"], world["a"], str(Q)),
+        )
+        cur.execute("ANALYZE project_memory.project_entries")
+        for query in (Q, "step", "1"):
+            statement, params = sql.search_entries(
+                pg_db.schema, [world["space"].id], query, None, 120, 120, None, None, None
+            )
+            cur.execute("EXPLAIN (ANALYZE, FORMAT JSON, TIMING OFF) " + statement, params)
+            plan = cur.fetchone()[0][0]["Plan"]
+            assert plan["Actual Rows"] == (1 if query == "1" else 120)
+            # Count work instead of timing the host. A per-hit rescan rejects ~1M pairs.
+            pairs = sum(
+                n.get("Rows Removed by Join Filter", 0) * n["Actual Loops"] for n in nodes(plan)
+            )
+            assert pairs < 10_000
+            if query == "1":
+                # The only hit is in B. Avoid ranking the other 999 reports in A.
+                assert all(
+                    n["Actual Rows"] < 10 for n in nodes(plan) if n["Node Type"] == "WindowAgg"
+                )
 
 
 def test_options_are_keyword_only(pg_db, world):
