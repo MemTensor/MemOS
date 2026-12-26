@@ -1750,7 +1750,7 @@ def test_experience_budget_protects_only_tool_explanations_and_reuses_retry_inpu
     assert [r["id"] for r in exp["episode"]] == ["u", "a", "b", "c", "d"]
     assert exp["episode"][1]["content"] == "a" * 300
     protected = exp["episode"][2]["content"]
-    assert 511 <= len(protected) <= 512 and protected.count("…[省略]…") == 1
+    assert 511 <= len(protected) <= 512 and protected.count("…[omitted]…") == 1
     assert 0 < len(base["episode"][1]["content"]) < 300
     assert exp["episode"][3:] == base["episode"][3:]
     assert exp["episode"][1] is not base["episode"][1]
@@ -1790,7 +1790,7 @@ def test_experience_budget_counts_escaped_increment_latest_first_per_window():
         )
         assert exp["episode"][-1]["content"] == expected
         assert 76 <= _window_size(exp) - _window_size(base) <= 80
-        assert exp["episode"][-1]["content"].count("…[省略]…") == 1
+        assert exp["episode"][-1]["content"].count("…[omitted]…") == 1
 
 
 def test_experience_budget_preserves_longer_base_and_does_not_restore_removed_rows():

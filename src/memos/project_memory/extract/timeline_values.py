@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 
+from memos.project_memory._input_language import INPUT_PATTERNS
 from memos.project_memory.add_evidence import unwitnessed_tokens
 
 
@@ -13,21 +14,7 @@ VERSION = re.compile(
 
 # Keep punctuation inside a quantity. In particular, the individual digits of
 # a version, date, range or exponent cannot witness an unrelated count.
-_LITERAL = re.compile(
-    r"(?<![A-Za-z0-9_])(?:"
-    r"(?P<path>[A-Za-z_][\w.-]*/[\w./-]+)|"
-    r"(?P<version>[vV]\d+(?:\.\d+)+)|"
-    r"(?P<words>负?百分之[零一二三四五六七八九十百千万两点\d]+"
-    r"|[零一二三四五六七八九十百千万点]{1,24}パーセント"
-    r"|(?i:(?:minus |negative )?[a-zÀ-ÿ-]+(?: +point +[a-z-]+)? +(?:per ?cent|pour cent|por ciento|prozent)\b))|"
-    r"(?P<number>(?:[+＋−－负%％$€£¥₹-]|(?i:minus |negative ))?"
-    r"(?:\d+(?:[.．,٫٬:/–~至-]\d+|[%％][-–]\d+)*|\.\d+)"
-    r"(?:[eE][+-]?\d+)?)"
-    r"(?:[ \t\u00a0\u202f]*(?P<unit>[%％٪‰‱]|[kKMGT]i?[Bb](?:ps|/s)?|ms|s|"
-    r"(?i:per ?cent|pour cent|por ciento|prozent|seconds?|milliseconds?)|"
-    r"毫秒|秒|分钟|小时|天|日|月|年|万|亿|パーセント|퍼센트|प्रतिशत)(?![A-Za-z]))?"
-    r")"
-)
+_LITERAL = re.compile(INPUT_PATTERNS["timeline_literal"])
 
 
 def _values(text: str) -> set[str]:

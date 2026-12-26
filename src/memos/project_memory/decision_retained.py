@@ -9,6 +9,7 @@ from typing import Any
 
 from memos.project_dbs import sql
 from memos.project_dbs.postgres_writer import stable_entry_id
+from memos.project_memory._input_language import INPUT_PATTERNS, INPUT_TERMS
 
 from .add_evidence import unwitnessed_tokens
 from .add_limits import LIMITS, count_units
@@ -18,18 +19,13 @@ from .types import time_key
 
 
 # Check explicit measurements independently of identifiers in newly excluded scopes.
-_MEASURE = re.compile(
-    r"(?<![\d.])(\d+(?:\.\d+)?)[ -]*(seconds?|minutes?|hours?|times?|ms|s|MB|GB|%|秒|分钟|小时|次)(?![A-Za-z])"
-)
+_MEASURE = re.compile(INPUT_PATTERNS["measurement"])
 _UNITS = {
     "second": "s",
     "seconds": "s",
-    "秒": "s",
+    **INPUT_TERMS["measurement_units"],
     "minutes": "minute",
-    "分钟": "minute",
     "hours": "hour",
-    "小时": "hour",
-    "次": "times",
     "time": "times",
 }
 

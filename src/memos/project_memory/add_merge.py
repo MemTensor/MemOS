@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 from memos.exceptions import MemOSError
 from memos.project_dbs.evidence import source_records
 from memos.project_dbs.postgres_writer import stable_entry_id
+from memos.project_memory._input_language import INPUT_PATTERNS, INPUT_TERMS
 
 from .add_entry_fields import experience_retired
 from .add_evidence import anchor_keys, timeline_order
@@ -737,19 +738,11 @@ def _active_entries(topic: dict, enabled: frozenset[str]) -> int:
     )
 
 
-_LIST = re.compile(
-    r"(?im)^\s*(?:[-*•]\s+|\d+[.、)]\s*|(?:决策|经验|轨迹|进展|decision|experience|timeline)\s*[:：])"
-)
-_PROGRESS = re.compile(
-    r"已(?:经)?(?:完成|上线|发布|部署|暂停|通过|合并|回滚)|正在(?:开发|联调|排查)|目前处于|下一步"
-)
-_DETAIL = re.compile(r"(?:错误码|每批|重试上限|阈值)\s*[:：为]?\s*\d|(?:^|\s)/[\w.-]+/")
+_LIST = re.compile(INPUT_PATTERNS["overview_list"])
+_PROGRESS = re.compile(INPUT_PATTERNS["overview_progress"])
+_DETAIL = re.compile(INPUT_PATTERNS["overview_detail"])
 # Accept earlier inline labels too when a model reuses the previous overview.
-_LEGACY_LABELS = {
-    "当前做法": "Current approach",
-    "当前进展": "Latest progress",
-    "最新进展": "Latest progress",
-}
+_LEGACY_LABELS = INPUT_TERMS["legacy_headings"]
 _SECTION_LABELS = [prefix.strip("*") for prefix in _DESCRIPTION_PREFIXES.values()]
 _SECTION_MARKER = re.compile(
     r"(?:\*\*)?("
@@ -758,10 +751,7 @@ _SECTION_MARKER = re.compile(
 )
 
 
-_PLAN_SECTION = re.compile(
-    r"(?im)(?:^[ \t]*(?:[-#]+[ \t]+)?)?(?:<plan_prefix>|(?:\*\*)?"
-    r"(?:后续计划|下一步计划|Next steps|Future plans)(?:\*\*|[ \t]*[:：]))"
-)
+_PLAN_SECTION = re.compile(INPUT_PATTERNS["plan_section"])
 
 
 def _without_plan(description: str | None) -> str:

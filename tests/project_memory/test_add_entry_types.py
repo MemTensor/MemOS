@@ -60,16 +60,13 @@ def test_the_prompt_only_asks_for_enabled_types(disabled):
     for kind, rule in _RULES.items():
         assert (rule in prompt) == (kind in enabled)
     lines = prompt.splitlines()
-    limits = [line for line in lines if line.startswith(("content 字数上限", "Content limit for"))]
-    kinds = [line for line in lines if line.startswith(("kind 是", "kind is"))]
+    limits = [line for line in lines if line.startswith("Content limit for")]
+    kinds = [line for line in lines if line.startswith("kind is")]
     if "decision" in enabled:
         assert '"kind":"decision"' in prompt and "Limit content to" in prompt
     shared = enabled - {"experience", "decision"}
     assert len(limits) == len(kinds) == len(shared)
-    assert all(
-        any(line.startswith((f"kind 是 {kind}", f"kind is {kind}")) for line in kinds)
-        for kind in shared
-    )
+    assert all(any(line.startswith(f"kind is {kind}") for line in kinds) for kind in shared)
     assert (f"Limit content to {LIMITS.experience} units" in prompt) == ("experience" in enabled)
     assert all(disabled not in line for line in limits + kinds)
 

@@ -119,3 +119,23 @@ def test_assignment_gets_only_bounded_user_prose_as_language_context():
     assert latest_user_sample(messages[1:]) == ""
     inputs = _assignment_input({"user_language_sample": sample}, [])
     assert inputs["user_language_sample"] == sample
+
+
+def test_experience_instructions_and_review_use_english_for_all_output_languages():
+    from memos.project_memory.extract import experience, experience_review
+
+    for template in (
+        experience.prompt({"experience_limit": "100"}),
+        experience_review.prompt(),
+    ):
+        assert not re.search(r"[\u3400-\u9fff]", template)
+        system, user = split_prompt(template)
+        assert system and user == "{inputs}"
+
+
+def test_truncated_quotes_support_old_and_new_markers_without_mixing_them():
+    from memos.project_memory.add_evidence import omitted_spans
+
+    for marker in ("…[omitted]…", "…[省略]…"):
+        assert omitted_spans("left MIDDLE right", f"left {marker} right") == [(0, 17)]
+    assert not omitted_spans("left MIDDLE right", "left …[省略]… M …[omitted]… right")

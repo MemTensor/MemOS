@@ -1,0 +1,82 @@
+# Terms for matching source messages, reading checkpoints and preserving stored categories.
+# Keep literal input tokens in their original language. These are not prompt instructions.
+terms:
+  user_role: 用户
+  system_role: 系统
+  affirmative: 是
+  negative: 否
+  output_marker: '[输出]'
+  exit_marker: '[退出码]'
+  omission: …[省略]…
+  stance_words:
+  - 暂缓
+  - 移植
+  - 采用
+  - 改为
+  - 不再
+  legacy_headings:
+    当前做法: Current approach
+    当前进展: Latest progress
+    最新进展: Latest progress
+  stored_categories:
+    scope: 范围
+    external: 对外约定
+    internal: 共同约定
+  measurement_units:
+    秒: s
+    分钟: minute
+    小时: hour
+    次: times
+  duration_ms:
+    毫秒: 1
+    秒: 1000
+    分钟: 60000
+    小时: 3600000
+
+# Use single quotes so regex backslashes reach the Python regex engine unchanged.
+patterns:
+  date_in_topic_name: '\b20\d{2}(?:[-./]\d{1,2})?|\d+月\d+日'
+  transcript_boundary: '(?P<clip>(?:\r?\n)?…（后略 \d+ 字符）)|\r?\n(?:\[退出码\]|\r?\n)'
+  rollout_output: '(?:\[输出\]\n)?\S+\.jsonl:\d+:\s*\{[^\n]*?\"text\":\s*\"$'
+  overview_list: '(?im)^\s*(?:[-*•]\s+|\d+[.、)]\s*|(?:决策|经验|轨迹|进展|decision|experience|timeline)\s*[:：])'
+  overview_progress: '已(?:经)?(?:完成|上线|发布|部署|暂停|通过|合并|回滚)|正在(?:开发|联调|排查)|目前处于|下一步'
+  overview_detail: '(?:错误码|每批|重试上限|阈值)\s*[:：为]?\s*\d|(?:^|\s)/[\w.-]+/'
+  plan_section: '(?im)(?:^[ \t]*(?:[-#]+[ \t]+)?)?(?:<plan_prefix>|(?:\*\*)?(?:后续计划|下一步计划|Next steps|Future plans)(?:\*\*|[ \t]*[:：]))'
+  historical_decision: '\b(?:old|archived|earlier|previous|historical|prior|superseded)\b|旧版|老版|旧(?:的)?(?:决策|规则|方案|规定)|原先的|历史版本|已归档|上一版|之前的|早先的'
+  rule_after_date: '\s*(?:(?:rule|decision|revision|version|policy)\b|的?\s*(?:决策|规则|那条|版本|方案|规定))'
+  decision_date: '(?<!\d)(?:(\d{4})[-年/]|(?=\d{1,2}月))(\d{1,2})[-月/](\d{1,2})(?!\d)日?'
+  previous_revision: 'previous (?:version|revision)|上一版'
+  measurement: '(?<![\d.])(\d+(?:\.\d+)?)[ -]*(seconds?|minutes?|hours?|times?|ms|s|MB|GB|%|秒|分钟|小时|次)(?![A-Za-z])'
+  card_reference: '(?=$|[\s。！？；，,.:：‘“「]|的?(?:经验|方法|卡片|记录|步骤|修订|「|“))'
+  previous_card: '(?:上一版|前一版)'
+  archived_card: '历史版本|旧版本?'
+  greeting: '^(?:你好|您好|谢谢|多谢|收到|在吗|hello|hi|thanks|thank you)[!！。?？.\s]*$'
+  question_ending: '[?？]\s*$|(?:要怎么|如何|怎么办|怎么处理)(?:做|处理)?[呢吗]?[。！]?\s*$'
+  confirmation: '(?:同意|收到|可以|确认|好[的]?|按这个[办做]?|就这样|yes|ok(?:ay)?|agreed|approved|go ahead)[!！。.?？\s]*'
+  rule: '采用|改为|统一|决定|必须|不得|方案|例外|不变|仅限|撤回|按.{0,16}(来|做|执行)|\b(?:adopt|instead|must|except|option|default|unchanged|agreed)\b'
+  result: '已(?:经|完成|提交|上线|合并|发布|修复|恢复|暂停|撤回|交付|部署|通过)|阻塞|失败|尚未|未通过|\b(?:completed|submitted|merged|deployed|published|failed|blocked|paused|resumed|reverted|fixed)\b'
+  qualifier: '仅在|仅限|尚未|仍用|除外|不变|不包括|未发布|\b(?:only|unless|except|unchanged|not yet)\b'
+  reference: '附件|下面|以下|如下|配置为|\b(?:attached|below|following)\b'
+  literal: '(?<![A-Za-z0-9_])(?:\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?|\d+(?:\.\d+){2,}|\d+[:/]\d+|\d+(?:\.\d+)?(?:[ -]*(?:[kKMGT]i?[bB](?:ps)?|%|milliseconds?|ms|seconds?|minutes?|hours?|s|毫秒|秒|分钟|小时)(?![a-zA-Z]))?)'
+  duration: '(\d+(?:\.\d+)?)[ -]*(milliseconds?|ms|seconds?|s|minutes?|hours?|毫秒|秒|分钟|小时)'
+  reference_edit: '(?:(?:把|将)?(?:那个|这个|该|此|这项|那项)(?:上限|下限|阈值|限制|数值|值|threshold|limit)?(?:改为|改成|调整为|调整到|设为|设成|调到|提高到|降低到)|(?:set|change|raise|lower|increase|reduce|adjust)(?:it|(?:this|that|the)(?:limit|threshold|cap|maximum|minimum))to)'
+  timeout_setting: '(?:超时(?:时间|时长)?(?:上限|下限)?(?:改为|改成|设为|设置为|定为|调整为|为|[=:：])?|\btime[- ]?out(?:\s+(?:limit|value))?(?:\s+(?:to|is|of))?\s*[=:]?)\s*$'
+  unresolved_condition: '(?:前面|之前|此前|先前|上文|上述|刚才)(?:已|所)?(?:约定|商定|讨论|提到|说好|确定|提及)?的?(?:前提条件|条件|前提)(?:满足|成立|达成|时|后|下|才能|方可|[。，]|$)|\b(?:previously|earlier) (?:agreed|discussed|mentioned) (?:prerequisites?|conditions?)\b'
+  full_date: '\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?'
+  lookup_request: '^(?:请问|请告诉我|(?:(?:could|can|would) you |please )(?:tell me|confirm|check) )'
+  approver: '谁(?:来|最终|负责)?(?:确认|批准|拍板|决定|定(?=的|$))|谁是(?:确认人|批准人|决策人)|(?:确认人|批准人|决策人)(?:是)?谁|^who\s+(?:confirmed|approved|decided|signed off)\b'
+  lookup: '多少|几秒|多长|[吗么]\s*$|^(?:what|how|is|was)\b'
+  execution: '(?:已|完成)(?:经)?(?:部署|发布|上线|交付|回滚|合并)|(?:部署|发布|上线|交付|回滚|合并)完成|(?:测试|验收|验证|回归)[^，。！？,!?]{0,24}(?:通过|失败|完成)|\b(?:deployed|shipped|released|merged|rolled back|tests? (?:passed|failed))\b|\b(?:deployment|release|rollout|tests?)\b[^,!?]{0,48}\b(?:completed|succeeded|failed)\b'
+  attribution: '确认的|批准的|拍板的|决定的|(?:由|是)[^，。！？,!?]{1,24}(?:确认|批准|拍板|决定)|\b(?:confirmed|approved|decided|signed off)\b'
+  approval: '(?:我|我们)(?:也|已|正式)?(?:同意|确认|采纳|批准)|\b(?:I|we) (?:agree|approve|adopt)\b'
+  reported_change: '已|完成|恢复|暂停|\b(?:was|were|has|have)\b'
+  current_value: '(?:是|采用|为|设为)|\b(?:is|was|uses)\b'
+  half_duration: '半(分钟|小时|秒)'
+  rejected_proposal: '^[^，,。.!！;；]*(?:(?:方案|提案|提议|建议)(?:已被|被|已)?(?:不予采纳|不采纳|不采用|否决|拒绝)|\b(?:proposal|suggestion) (?:was |is |has been )?(?:rejected|declined|not adopted))$'
+  condition: '如果|假如|假设|一旦|若(?!干)|只要|除非|(?:失败|超时|异常|不通过|超限)(?:时|则|就)|连续\s*[一二三四五六七八九十两\d]+\s*次[^，,。！？；;\n]{0,12}失败(?=暂停|停止|中止|回滚|切换)|(?<![按照依])(?:决定|约定|规定)(?=[^，,。！？；;\s])|规则[：:]|\b(?:if|unless|whenever|in case of|decided|agreed)\b'
+  reported: '已|了$|\b(?:was|were|has been|have been)\b'
+  confirmed_decision: '(?:已经?|正式)决定[将把]'
+  revision: '(?P<subject>[^，,。！？；;]*(?:验收(?:上限|下限|标准|指标|要求|门槛)|交付范围|发布范围))(?:已|被)?(?P<old>[从由][^，,。！？；;]+?)?(?P<change>(?:调整|上调|下调|调|改|缩小|扩大)[至为][^，,。！？；;]+)'
+  completed_action: '已(?:经)?([\u4e00-\u9fff]{2})'
+  decision_statement: '^(?:.{0,15}已)?(?:决定|决议|敲定|确定采用)|^(?:we )?decided to\b'
+  timeline_literal: '(?<![A-Za-z0-9_])(?:(?P<path>[A-Za-z_][\w.-]*/[\w./-]+)|(?P<version>[vV]\d+(?:\.\d+)+)|(?P<words>负?百分之[零一二三四五六七八九十百千万两点\d]+|[零一二三四五六七八九十百千万点]{1,24}パーセント|(?i:(?:minus |negative )?[a-zÀ-ÿ-]+(?: +point +[a-z-]+)? +(?:per ?cent|pour cent|por ciento|prozent)\b))|(?P<number>(?:[+＋−－负%％$€£¥₹-]|(?i:minus |negative ))?(?:\d+(?:[.．,٫٬:/–~至-]\d+|[%％][-–]\d+)*|\.\d+)(?:[eE][+-]?\d+)?)(?:[ \t\u00a0\u202f]*(?P<unit>[%％٪‰‱]|[kKMGT]i?[Bb](?:ps|/s)?|ms|s|(?i:per ?cent|pour cent|por ciento|prozent|seconds?|milliseconds?)|毫秒|秒|分钟|小时|天|日|月|年|万|亿|パーセント|퍼센트|प्रतिशत)(?![A-Za-z]))?)'

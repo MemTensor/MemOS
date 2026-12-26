@@ -77,7 +77,7 @@ def test_extreme_member_is_capped_at_half_and_preserves_other_evidence():
     assert _bounded_input([], current, 12000) == ["C0"]
     assert current[1:] == _input_rows(messages, [])[1:]
     assert current[0]["attachments"][0]["text"] == "丙" * 600
-    assert current[0]["content"].count("…[省略]…") == 1
+    assert current[0]["content"].count("…[omitted]…") == 1
     assert len(current[0]["content"]) == 12000
     assert len(messages[0]["content"]) == 23000
     assert _bounded_input([], current, 12000) == []
@@ -211,7 +211,7 @@ def test_deletion_preserves_member_excerpts_and_speaker_across_episodes():
     assert [(r["id"], r["speaker"]) for r in prior + current] == [("p", "Lin"), ("c", "Dan")]
     for row in prior + current:
         assert len(row["content"]) == LIMITS.topic_summary
-        assert row["content"].count("…[省略]…") == 1
+        assert row["content"].count("…[omitted]…") == 1
 
 
 def test_unmodified_escaped_field_at_raw_floor_is_not_reported_as_clipped():
@@ -300,7 +300,7 @@ def test_trim_inside_fence_before_markdown_and_prose_and_resolve_the_quote(fence
     excerpt = current[0]["content"]
     assert excerpt.startswith(before + "first\n")
     assert excerpt.endswith("last" + after)
-    assert excerpt.count("…[省略]…") == 1
+    assert excerpt.count("…[omitted]…") == 1
     assert _size(excerpt) - 2 <= 800
     _, ref = resolve_quote(message, excerpt, clipped=True)
     assert (ref["start"], ref["end"]) == (0, len(text))
@@ -340,6 +340,6 @@ def test_second_member_cut_still_has_only_one_evidence_gap():
     ]
     _bounded_input([], current, 660)
     assert _size([[], current]) <= 1320
-    assert current[0]["content"].count("…[省略]…") == 1
-    left, right = current[0]["content"].split(" …[省略]… ")
+    assert current[0]["content"].count("…[omitted]…") == 1
+    left, right = current[0]["content"].split(" …[omitted]… ")
     assert text.startswith(left) and text.endswith(right)

@@ -515,10 +515,8 @@ def _actions_by_id(result: dict, known: dict, pending: set) -> dict[str, dict]:
     return actions
 
 
-def _ordered_reason(row: dict, *, retired: bool) -> str:
+def _ordered_reason(*, retired: bool) -> str:
     """State only the verified direction when the model explained the reverse."""
-    if any("\u4e00" <= c <= "\u9fff" for c in row.get("content", "")):
-        return "已被后续版本替代。" if retired else "替代此前版本。"
     return "Superseded by a later revision." if retired else "Replaces the previous revision."
 
 
@@ -591,17 +589,13 @@ def _validate_writes(changes: dict, known: dict, pending: set) -> None:
         if newer:
             changes[parent] = {
                 "status": ARCHIVED,
-                "reason": _ordered_reason(known[parent], retired=True),
+                "reason": _ordered_reason(retired=True),
                 "target_id": key,
             }
-            item.update(
-                status=ACTIVE, target_id=None, reason=_ordered_reason(known[key], retired=False)
-            )
+            item.update(status=ACTIVE, target_id=None, reason=_ordered_reason(retired=False))
         else:
             del changes[parent]
-            item.update(
-                status=ARCHIVED, target_id=parent, reason=_ordered_reason(known[key], retired=True)
-            )
+            item.update(status=ARCHIVED, target_id=parent, reason=_ordered_reason(retired=True))
 
 
 def _validated_status(

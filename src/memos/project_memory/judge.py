@@ -1,7 +1,8 @@
-"""生成与判定入口。
+"""Generate text and evaluate registered Jev questions.
 
-write 用业务提示词生成结果。judge 仅接受已登记的 Jev 判断，分组缺失或失败时，
-预筛返回不确定，Topic 创建、归属和历史筛选由调用方并入业务生成请求。
+write generates content from task prompts. When a Jev group is absent or fails,
+prefilters return unsure and callers fold Topic creation, assignment and history
+selection into generation requests.
 """
 
 from __future__ import annotations
@@ -24,6 +25,7 @@ from memos.context.context import get_model_log_fields, model_log_context
 from memos.llms.usage import CHAT, expect_usage
 from memos.log import get_logger
 from memos.project_dbs.exceptions import LeaseLostError
+from memos.project_memory._input_language import INPUT_TERMS
 from memos.utils import timed_stage
 
 from .config import jev_configs
@@ -66,7 +68,7 @@ JEV_COOLDOWN_SECONDS = 60.0
 @dataclass
 class Answer:
     question: str
-    value: str  # noul: yes|no|unsure；choice: 选项 id
+    value: str  # noul: yes, no or unsure. choice: option ID.
     reason: str = ""
     # A choice backend may report how sure it is; absent means "confident enough to use".
     confidence: float | None = None
@@ -88,7 +90,7 @@ def answered_yes(answers: Mapping[str, Answer], key: str, *, default: bool) -> b
 
 
 class ModelError(RuntimeError):
-    """模型调用失败或输出解析不了。调度层据此把任务记为失败、可重试。"""
+    """The scheduler can retry a failed call or an unparseable response."""
 
 
 class ModelRequestError(ModelError):
@@ -191,7 +193,7 @@ class Backend(Protocol):
     ) -> dict[str, Any] | list[dict[str, Any]]: ...
 
 
-# ── 解析 ───────────────────────────────────────────────────────────────────
+# Response parsing
 
 
 _FENCE = re.compile(r"^```(?:json)?\s*|\s*```$", re.MULTILINE)
@@ -221,9 +223,9 @@ def _strict_json_object(text: str, scope: str) -> dict[str, Any]:
 
 
 def parse_json(text: str) -> dict[str, Any]:
-    """从模型输出里取出第一个 JSON 对象。容忍代码围栏与前后多余文字。"""
+    """Read the first JSON object, allowing fences and surrounding prose."""
     if not text:
-        raise ModelOutputError("模型输出为空")
+        raise ModelOutputError("Empty model output")
     body = _FENCE.sub("", text.strip())
     try:
         out = json.loads(body)
@@ -247,22 +249,25 @@ def parse_json(text: str) -> dict[str, Any]:
                     except json.JSONDecodeError:
                         break
         start = body.find("{", start + 1)
-    raise ModelOutputError("模型输出不是 JSON")
+    raise ModelOutputError("Model output contains no JSON object")
 
 
 def split_prompt(prompt: str) -> tuple[str, str]:
-    """Split [system]/[user] or [系统]/[用户] templates. Unmarked text is a user message."""
+    """Split current or legacy prompt markers. Treat unmarked text as a user message."""
     if prompt.startswith("[system]\n") and "\n[user]\n" in prompt:
         system, user = prompt.removeprefix("[system]\n").split("\n[user]\n", 1)
         return system.strip(), user.strip()
-    if "[用户]" in prompt:
-        sys_part, user_part = prompt.split("[用户]", 1)
-        return sys_part.replace("[系统]", "", 1).strip(), user_part.strip()
+    legacy_user = "[" + INPUT_TERMS["user_role"] + "]"
+    if legacy_user in prompt:
+        sys_part, user_part = prompt.split(legacy_user, 1)
+        return sys_part.replace(
+            "[" + INPUT_TERMS["system_role"] + "]", "", 1
+        ).strip(), user_part.strip()
     return "", prompt.strip()
 
 
 def fill(prompt: str, placeholders: dict[str, str]) -> str:
-    """只做字面替换（提示词里有 JSON 样例，不能用 str.format）。"""
+    """Replace placeholders literally so JSON examples keep their braces."""
     out = prompt
     for k, v in placeholders.items():
         out = out.replace(k, v)
@@ -279,16 +284,16 @@ def normalize_noul(v: Any) -> str:
     if isinstance(v, int | float) and not isinstance(v, bool):
         return (
             YES if v >= 0.7 else NO if v <= 0.3 else UNSURE
-        )  # Jev 类后端给概率时的初值（T1 附录 B.5）
+        )  # Default Jev probability thresholds (T1, appendix B.5)
     s = str(v or "").strip().lower()
-    if s in ("yes", "是", "true"):
+    if s in ("yes", INPUT_TERMS["affirmative"], "true"):
         return YES
-    if s in ("no", "否", "false"):
+    if s in ("no", INPUT_TERMS["negative"], "false"):
         return NO
     return UNSURE
 
 
-# ── 后端 ───────────────────────────────────────────────────────────────────
+# Model backends
 
 
 def _generate(llm: Any, messages: list, seconds: float | None) -> str:
@@ -317,7 +322,7 @@ def _generate(llm: Any, messages: list, seconds: float | None) -> str:
 
 
 class LLMBackend:
-    """用 MemOS 已配置的大模型答判别题、做生成。"""
+    """Use the configured MemOS model for judgments and generation."""
 
     def __init__(self, llm: Any, retries: int = 1):
         self.llm = llm
@@ -398,13 +403,14 @@ class LLMBackend:
 
 
 class JevBackend:
-    """Jev 判定服务：`judge(scope, state, questions)` 的一次 HTTP 往返。
+    """Send a single HTTP request per judge(scope, state, questions) call.
 
-    请求 `POST {url}`：`{"model", "scope", "state", "questions"}`，`questions` 与
-    `ModelHub.judge` 的入参一致。响应 `{"answers": {q: {"noul": 0..1} 或 {"choice": id}}}`，
-    也接受 `{q: 概率}` 的扁平写法。是非题的概率按 `normalize_noul` 换成三档。
+    POST model, scope, state and questions to the configured URL. Questions use the
+    ModelHub.judge format. The answers object maps each question ID to a noul
+    probability or a choice ID. A flat mapping to probabilities also works.
+    normalize_noul converts probabilities to yes, no or unsure.
 
-    Jev 只答判定题；生成固定走大模型，所以 `generate` 一律报错。
+    Jev handles judgments only. Generation always requires the LLM.
     """
 
     def __init__(
@@ -450,7 +456,7 @@ class JevBackend:
         except Exception as exc:  # network, status, non-JSON body
             raise _backend_error(scope, exc, parsing=parsing) from None
         if not isinstance(payload, dict):
-            raise ModelError(f"Jev 判定失败（{scope}）：响应不是对象")
+            raise ModelError(f"Jev judgment failed for {scope}: expected a response object")
         if scope in _STRICT_CHOICE_SCOPES:
             answers = payload.get("answers", payload)
             if not isinstance(answers, dict):
@@ -472,7 +478,7 @@ class JevBackend:
         return to_answers(payload, questions)
 
     def generate(self, scope, prompt, inputs, placeholders=None):
-        raise ModelError("Jev 不做生成；生成固定走大模型")
+        raise ModelError("Generation requires the LLM backend. Jev only answers judgments.")
 
 
 def _confidence(value: Any) -> float | None:
@@ -543,7 +549,7 @@ class _Breakers:
             self._state[group] = [failures, until]
         if until:
             logger.warning(
-                "[ProjectMemory] Jev 分组 %s 连续失败 %d 次，%d 秒内改走降级",
+                "[ProjectMemory] Jev group %s failed %d consecutive times. Using fallback for %d seconds.",
                 group,
                 failures,
                 int(self.cooldown),
@@ -554,18 +560,18 @@ def _warn_legacy(*prefixes: str) -> None:
     for prefix in prefixes:
         if any(key.startswith(prefix) for key in os.environ):
             logger.warning(
-                "[ProjectMemory] %s 已不再使用：判定只走 PROJECT_MEMORY_JEV_*，"
-                "生成使用 PROJECT_MEMORY_LLM_*",
+                "[ProjectMemory] Ignoring obsolete %s. Use PROJECT_MEMORY_JEV_* for judgments "
+                "and PROJECT_MEMORY_LLM_* for generation.",
                 prefix,
             )
 
 
 class ModelHub:
-    """生成走大模型，判定按 scope 选择 Jev 分组。
+    """Generate with the LLM and route judgments to a Jev group by scope.
 
-    - `llm`：大模型（`BaseLLM.generate(messages)`）；
-    - `jev`：一个后端（所有分组共用），或 `{group: backend}`；不传时按 `jev_configs()` 构建，
-      一个分组都没有就只有大模型。
+    llm implements BaseLLM.generate(messages). jev accepts one shared backend or a
+    mapping from groups to backends. By default, use jev_configs(). When no group
+    is configured, the LLM is the only backend.
     """
 
     def __init__(self, llm: Any | None = None, jev: Any | None = None):
@@ -594,7 +600,7 @@ class ModelHub:
         self._breakers = _Breakers()
         if self.jev_backends:
             logger.info(
-                "[ProjectMemory] PROJECT_MEMORY_JEV 分组 = %s",
+                "[ProjectMemory] PROJECT_MEMORY_JEV groups = %s",
                 ", ".join(
                     f"{group}:{getattr(backend, 'model', '') or 'default'}"
                     for group, backend in sorted(self.jev_backends.items())
@@ -604,7 +610,7 @@ class ModelHub:
 
     def _require(self, b: Any) -> Any:
         if b is None:
-            raise ModelError("项目记忆没有可用的大模型：插件上下文里没有 llm")
+            raise ModelError("Project memory requires an LLM in the plugin context")
         return b
 
     def _backend_for(self, group: str | None) -> Any:
@@ -679,7 +685,9 @@ class ModelHub:
             if scope not in PREFILTERS:
                 raise
             logger.warning(
-                "[ProjectMemory] %s 的 Jev 预筛失败，按不确定处理 %s", scope, type(exc).__name__
+                "[ProjectMemory] Jev prefilter failed for %s. Treating as unsure (%s)",
+                scope,
+                type(exc).__name__,
             )
             return self._fallback(scope, asked)
         self._breakers.record(group, True)

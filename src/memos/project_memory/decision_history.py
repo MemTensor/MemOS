@@ -9,23 +9,17 @@ from calendar import month_abbr, month_name
 from typing import Any
 
 from memos.project_dbs import sql
+from memos.project_memory._input_language import INPUT_PATTERNS
 
 
 # The original message is the only source for opening an archived target.
 # A generated summary or a recalled Topic mentioning an old rule cannot do so.
-_PAST = re.compile(
-    r"\b(?:old|archived|earlier|previous|historical|prior|superseded)\b"
-    r"|旧版|老版|旧(?:的)?(?:决策|规则|方案|规定)|原先的|历史版本|已归档|上一版|之前的|早先的",
-    re.IGNORECASE,
-)
+_PAST = re.compile(INPUT_PATTERNS["historical_decision"], re.IGNORECASE)
 _RULE_BEFORE = re.compile(
     r"\b(?:rule|decision|revision|version|policy) (?:of|from|dated)\s*$", re.I
 )
-_RULE_AFTER = re.compile(
-    r"\s*(?:(?:rule|decision|revision|version|policy)\b|的?\s*(?:决策|规则|那条|版本|方案|规定))",
-    re.I,
-)
-_DATE = re.compile(r"(?<!\d)(?:(\d{4})[-年/]|(?=\d{1,2}月))(\d{1,2})[-月/](\d{1,2})(?!\d)日?")
+_RULE_AFTER = re.compile(INPUT_PATTERNS["rule_after_date"], re.I)
+_DATE = re.compile(INPUT_PATTERNS["decision_date"])
 _MONTHS = {names[i].lower(): i for names in (month_name, month_abbr) for i in range(1, 13)}
 _MONTH_DAY = re.compile(r"\b([a-z]+)\.?\s+(\d{1,2})(?:st|nd|rd|th)?\b(?:,?\s+(\d{4})\b)?", re.I)
 
@@ -56,7 +50,7 @@ def _reference(source: str) -> dict | None:
         "ids": ids,
         "days": days,
         "label": label[0].strip() if len(label) > 1 else None,
-        "previous": bool(re.search(r"previous (?:version|revision)|上一版", source, re.IGNORECASE)),
+        "previous": bool(re.search(INPUT_PATTERNS["previous_revision"], source, re.IGNORECASE)),
     }
 
 

@@ -32,7 +32,7 @@ Project memory records facts shared by a team working on a code project. Each Ad
 - decision: a standing project rule or agreement explicitly established or adopted by a member for the team, including its scope, exceptions and subsequent changes, withdrawals or reinstatements.
 - timeline: verifiable project progress explicitly reported by a member or the Agent, describing what actually changed in a task or deliverable and what state it reached.
 - experience: source-backed practices that meet the requirements above and can be reused on similar tasks. These include effective methods and lessons from the Agent’s attempts and failures, and corrections or improvements to execution based on human feedback.
-【Experience extraction boundary】 Identify the memory type before assessing reuse value. Never extract decisions, rules, agreements or changes to them (decision), or task progress or execution results (timeline), as experiences in their own right, even if they are worth keeping long term or have been implemented or verified. If the source only describes what the team requires or how far the task has progressed, extract no experience. If the same passage also provides reusable criteria for making a judgment, methods or lessons from failures, extract only those.
+Experience extraction boundary. Identify the memory type before assessing reuse value. Never extract decisions, rules, agreements or changes to them (decision), or task progress or execution results (timeline), as experiences in their own right, even if they are worth keeping long term or have been implemented or verified. If the source only describes what the team requires or how far the task has progressed, extract no experience. If the same passage also provides reusable criteria for making a judgment, methods or lessons from failures, extract only those.
 An Episode covers a task from the initial request to completion. Long Episodes are split at Turn boundaries into windows, each extracted separately.
 Drafts are checked before storage. The code verifies message_id, quote and values in content. Drafts that fail may be returned for revision or discarded.
 Ground every draft in the input messages. Never add facts, actions, causes or outcomes absent from the source. You may reason from established facts about the value of reusing this experience in the future. Prefer fewer drafts to filling a quota.
@@ -128,7 +128,7 @@ Use only the nine fixed field names below. Omit system-managed fields such as co
   Skip a code location or file content alone. For an actionable judgment or proposal without a qualifying verification signal, use candidate with validation set to null and signal set to none. Never treat reading source code as a passing test or build.
   When failure precedes success on the same problem, put the failure in failed_attempt. Decide whether to mark verified using results for that problem after correction. Both verified and failed_attempt require matching validation and a signal other than none.
   Distinguish the failed_attempt field from the status of the same name. A verified card can retain earlier failures.
-  "…[省略]…" marks truncated input and is not evidence.
+  "…[omitted]…" marks truncated input and is not evidence.
 ### JSON output example
 All optional fields are shown to illustrate nesting and types. In actual drafts include only supported fields whose conditions are met. Never invent details to complete this structure or copy the example's ids and values.
 {"drafts": [{

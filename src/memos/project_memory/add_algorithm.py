@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 from memos.log import get_logger
 from memos.project_dbs.evidence import source_records
+from memos.project_memory._input_language import INPUT_PATTERNS, INPUT_TERMS
 
 from .add_evidence import strong_anchor_keys, unwitnessed_tokens
 from .add_extraction import jsonable
@@ -165,7 +166,7 @@ anchors, evidence or quotes from them. Keep the output format and language rules
 {rules}
 </space_instructions>"""
 
-# The product lets a Space keep up to 10,000 字 of instructions. Sending all of it with every
+# The product lets a Space keep up to 10,000 units of instructions. Sending all of it with every
 # judgement would crowd out candidates and evidence, so above this prompt budget the section
 # keeps the opening background plus the blocks that share terms with the Episode being judged.
 # This is a prompt budget, not a limit on what a member may write.
@@ -269,7 +270,7 @@ def _space_rules(instructions: str, context: str = "") -> str:
     if not text:
         return ""
     # Space text must not introduce message boundaries in either template format.
-    for role in ("user", "system", "用户", "系统"):
+    for role in ("user", "system", INPUT_TERMS["user_role"], INPUT_TERMS["system_role"]):
         text = text.replace(f"[{role}]", f"［{role}］")
     text = text.replace("{inputs}", "｛inputs｝")
     return _SPACE_RULES.format(rules=_fit_instructions(text, context))
@@ -285,9 +286,9 @@ def _with_space_rules(prompt: str, instructions: str, context: str = "") -> str:
 
 
 # A Topic name or deliverable should name the object; these words name a stance on it.
-_STANCE_WORDS = ("暂缓", "移植", "采用", "改为", "不再")
+_STANCE_WORDS = tuple(INPUT_TERMS["stance_words"])
 _WORDS = re.compile(r"[a-z0-9_./-]{2,}|[\u3400-\u9fff]+", re.I)
-_DATE_IN_NAME = re.compile(r"\b20\d{2}(?:[-./]\d{1,2})?|\d+月\d+日")
+_DATE_IN_NAME = re.compile(INPUT_PATTERNS["date_in_topic_name"])
 
 
 def _terms(text: str) -> set[str]:
@@ -1129,7 +1130,7 @@ def _formation_rejection(
 ) -> str | None:
     """Name the first guard a Formation cluster fails, or None when it can be applied.
 
-    A name or deliverable that states a stance (暂缓, 改为, ...) is only warned about: the
+    A name or deliverable that states a stance (defer, switch to, ...) is only warned about: the
     cluster can still be right, but its identity will compare poorly with later work."""
     if not ids:
         return "empty"
@@ -1150,7 +1151,7 @@ def _formation_rejection(
     if (
         not isinstance(name, str)
         or not (0 < count_units(name.strip()) <= LIMITS.topic_name)
-        or len(name.strip()) > 4 * LIMITS.topic_name  # one 字 is at most a long identifier
+        or len(name.strip()) > 4 * LIMITS.topic_name  # one unit is at most a long identifier
         or _DATE_IN_NAME.search(name)
     ):
         return "invalid_name"

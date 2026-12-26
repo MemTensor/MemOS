@@ -109,7 +109,7 @@ def test_experience_template_contract():
     draft = example["drafts"][0]
     assert draft["card"]["validation"] in draft["quote"]
     assert draft["card"]["signal"] == "test" and draft["card"]["status"] == "verified"
-    assert "…[省略]…" in system
+    assert "…[omitted]…" in system
     assert prompts.OUTPUT_LANGUAGE.strip() in system
     assert "user_language_sample" in system and "Never translate quote" in system
     assert "in English" not in system and "用中文" not in system

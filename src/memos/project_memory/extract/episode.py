@@ -1,10 +1,11 @@
-"""抽取的编排：Decision、Timeline 独立分窗，Experience 与摘要共用完整窗口。
+"""Coordinate extraction across windows and entry types.
 
-三类条目各有自己的提示词、输出字段与补写轮次（`_EXTRACTION_ATTEMPTS`）：某一类被退回时只重问这一类，
-另外两类已经通过的草稿不受影响。窗口的进度按「窗口 + 类型」记进 checkpoint，中断后不用重问。
+Decision and Timeline use independent windows. Experience shares full windows with
+the summary. Each extractor has its own prompt, output fields and retry budget.
+Checkpoint progress by window and type to avoid repeating successful calls.
 
-一个窗口的摘要与每一类并发发出，各自独立重试；只有跨窗口的 `carry` / `running_summary` 让窗口之间
-保持先后。某一路失败时，另外几路已完成的草稿先落 checkpoint，再抛给调度层重试。
+Run each window's calls concurrently. Only carry and running_summary require windows
+to run in order. Save successful drafts before handing failures back to the scheduler.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ from typing import TYPE_CHECKING, Any
 
 from memos.log import get_logger
 from memos.project_memory._experience_language import user_sample
+from memos.project_memory._input_language import INPUT_PATTERNS
 from memos.project_memory.add_evidence import (
     anchor_keys,
     collect_anchors,
@@ -359,10 +361,7 @@ def _validate_timelines(drafts: list[dict], notes: list[dict]) -> list[dict]:
     return kept
 
 
-_CONFIRMATION = re.compile(
-    r"(?:同意|收到|可以|确认|好[的]?|按这个[办做]?|就这样|yes|ok(?:ay)?|agreed|approved|go ahead)[!！。.?？\s]*",
-    re.I,
-)
+_CONFIRMATION = re.compile(INPUT_PATTERNS["confirmation"], re.I)
 
 
 def _has_extra_evidence(rows: list[dict], *, has_context: bool = False) -> bool:
