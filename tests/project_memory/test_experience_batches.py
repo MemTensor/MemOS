@@ -11,7 +11,7 @@ import pytest
 from memos.project_dbs.postgres_writer import stable_entry_id
 from memos.project_memory.add_merge import prepare_merge
 from memos.project_memory.extract import experience
-from memos.project_memory.judge import LLMBackend, ModelError, ModelRequestError
+from memos.project_memory.judge import LLMBackend, ModelError, ModelOutputError, ModelRequestError
 from tests.project_memory.test_add_merge import _card_row, _experience_plan
 
 
@@ -181,13 +181,27 @@ def test_bad_batch_only_retries_itself(caplog):
     assert change["draft_entries"]["draft"]["entries"] == ["10"]
 
 
-@pytest.mark.parametrize("bad", [[], {}, [{"action": "update"}], [action("X", "update")]])
-def test_invalid_batch_fails_closed(bad):
+def assert_draft_inserted(result):
+    new_id = stable_entry_id("experience", "draft")
+    assert result["draft_entries"]["draft"]["entries"] == [new_id]
+    (row,) = [r for t in result["topics"] for r in t["append"]["experiences"]]
+    assert row["id"] == new_id and row["card"]["apply_steps"] == "先查连接池上限"
+
+
+@pytest.mark.parametrize("bad", [[], {}, [{"action": "update"}]])
+def test_invalid_batch_preserves_the_unmatched_draft(bad):
     hub = Hub(lambda _: bad)
     result = prepare_merge(hub, plan_with("X"))
     assert hub.batches == [["X"], ["X"]]
-    assert result["draft_entries"]["draft"]["dropped"]
-    assert not any(edit["append"]["experiences"] for edit in result["topics"])
+    assert_draft_inserted(result)
+
+
+def test_unparseable_experience_output_keeps_one_stable_draft_across_batches():
+    def invalid(_):
+        raise ModelOutputError("unparseable")
+
+    result = prepare_merge(Hub(invalid), plan_with(*map(str, range(11))))
+    assert_draft_inserted(result)
 
 
 def test_failed_request_propagates_with_batch_context_only(caplog):
@@ -209,13 +223,13 @@ def test_rejected_actions_report_actual_attempts_without_card_ids(op, attempts, 
     hub = Hub(lambda _: [action("private-wrong", op)])
     with caplog.at_level("INFO"):
         change = prepare_merge(hub, plan_with("private-card"))
-    assert change["draft_entries"]["draft"]["dropped"]
+    assert_draft_inserted(change)
     issues = [r.message for r in caplog.records if "event=model_issue" in r.message]
     assert len(issues) == len(hub.batches) == attempts
-    assert "action=skip" in issues[-1] and f"call_attempt={attempts}" in issues[-1]
+    assert "action=fallback" in issues[-1] and f"call_attempt={attempts}" in issues[-1]
     if attempts == 2:
         assert "action=retry" in issues[0] and "call_attempt=1" in issues[0]
-        assert "Invalid experience action dropped" in caplog.text
+        assert "Invalid experience action fallback" in caplog.text
     assert "private-" not in caplog.text
 
 
@@ -446,12 +460,12 @@ def test_guarded_update_and_match_in_one_batch_still_create_one_pending_card():
     assert new["exp_status"] == "candidate"
 
 
-def test_missing_confirm_target_is_dropped_without_retry_or_add():
+def test_missing_confirm_target_saves_the_draft_without_retry():
     hub = Hub(lambda ids: [action("unknown")])
     changes = prepare_merge(hub, plan_with("X"))
     assert hub.batches == [["X"]]
-    assert changes["draft_entries"]["draft"]["entries"] == []
-    assert changes["draft_entries"]["draft"]["dropped"]
+    assert_draft_inserted(changes)
+    assert not changes["topics"][0]["topic"]["experiences"][0]["sources"]
 
 
 def test_update_keeps_null_fields_and_archives_previous_why():

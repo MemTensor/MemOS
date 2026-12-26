@@ -24,7 +24,7 @@ from .entry_checkpoint import memo
 from .entry_recall import DEFAULT_LIMIT
 from .experience_action import MODIFICATIONS, operation, reuse
 from .experience_scope import prepare_splits, resolve_retries, select_scope
-from .judge import ModelError, log_model_issue, model_failure_category, noul
+from .judge import ModelError, ModelOutputError, log_model_issue, model_failure_category, noul
 from .merge_common import _submitters, citation_keys, cited_anchors, rejected_keys
 from .topic_context import _number, invalid_action_retries, topic_cards
 from .types import (
@@ -285,9 +285,6 @@ def _rewrite(reply: dict, previous: dict) -> dict:
     }
 
 
-_DROPPED = "dropped"
-
-
 def _repair_actions(
     hub: ModelHub,
     card: ExperienceCard,
@@ -299,14 +296,13 @@ def _repair_actions(
 ) -> list[dict]:
     """Keep valid siblings and repair only the outstanding candidate(s).
 
-    A malformed confirmation is terminal. A failed action must not turn into the
-    default add merely because no match survived validation.
+    A malformed confirmation supplies no evidence. If no operation survives across all
+    batches, the caller stores one independent card from the extracted draft.
     """
     accepted = {}
     rewrites = {}
     pending = batch
     feedback = None
-    dropped = False
     attempts = 1 + invalid_action_retries()
 
     def report(action: str, error: ModelError) -> None:
@@ -331,6 +327,9 @@ def _repair_actions(
                 full_rewrites={k: v["action"] for k, v in rewrites.items()},
                 context=context,
             )
+        except ModelOutputError as exc:
+            report("fallback", exc)
+            break
         except ModelError as exc:
             report("propagate", exc)
             raise
@@ -396,8 +395,7 @@ def _repair_actions(
                 item = reply if isinstance(reply, dict) else {}
                 target = item.get("target_id")
                 if item.get("action") == EXP_CONFIRM:
-                    dropped = True
-                    report("skip", exc)
+                    report("fallback", exc)
                     continue
                 failure = exc
                 if isinstance(target, str) and target in available:
@@ -410,10 +408,9 @@ def _repair_actions(
             c for c in pending if c.id not in accepted and (unaddressed or c.id in invalid)
         ]
         if not remaining or attempt == attempts:
-            report("skip", failure)
-            dropped = True
+            report("fallback", failure)
             logger.warning(
-                "Invalid experience action dropped index=%d count=%d attempt=%d",
+                "Invalid experience action fallback index=%d count=%d attempt=%d",
                 index,
                 len(pending),
                 attempt,
@@ -422,7 +419,18 @@ def _repair_actions(
         report("retry", failure)
         feedback = str(failure)
         pending = remaining
-    return [*accepted.values(), *([{"action": _DROPPED}] if dropped else [])]
+    # Only the initial, scoped operation can authorize an edit. Never take a
+    # destination or text from a failed rewrite, even when it returns a valid ID.
+    for target, edit in rewrites.items():
+        accepted[target] = {
+            "target_id": target,
+            "action": edit["action"],
+            "target_revision_id": edit.get("target_revision_id"),
+            "split_topics": edit["split_topics"],
+            "card": {k: getattr(card, k) for k in MERGE_CARD_FIELDS if getattr(card, k)},
+            "reason": edit["action"],
+        }
+    return list(accepted.values())
 
 
 def _merge_batch(
@@ -592,7 +600,6 @@ def _prepare_experience(
             candidate, redacted, (edit or {}).get("target_revision_id")
         )
         if view is None:
-            replies.append({"action": _DROPPED})
             logger.info(
                 "Unresolved experience revision skipped draft=%s target=%s",
                 draft["draft_id"],
@@ -602,11 +609,9 @@ def _prepare_experience(
         if view is candidate:
             view, pinned = experience_history.as_of(candidate, message, pinned)
             if view is None:
-                # An independent add is still legal. A late match with no
-                # predecessor cannot be turned into a second active card.
+                # An earlier draft without a predecessor must not overwrite a newer card.
                 unavailable.add(candidate.id)
                 if edit:
-                    replies.append({"action": _DROPPED})
                     continue
                 view = candidate
         if pinned:
@@ -647,11 +652,9 @@ def _prepare_experience(
     # card even if another batch matched. Keep all opposed targets for their sources.
     separate = False
     blocked = ""
-    dropped = False
     for reply in replies:
         action = reply["action"]
-        if action == _DROPPED:
-            dropped = True
+        if action == "dropped":  # Checkpoints written before draft fallback.
             continue
         if reply.get("target_id") in unavailable and action != EXP_ADD:
             logger.info(
@@ -660,7 +663,6 @@ def _prepare_experience(
                 reply["target_id"],
                 action,
             )
-            dropped = True
             continue
         target = by_id.get(reply.get("target_id"))
         if target is not None:
@@ -686,7 +688,7 @@ def _prepare_experience(
                 edit["split_topics"] = scope
         operations.append((action, target, merged, reply["reason"] or guard_reason))
     # A prior successful match still suppresses ordinary adds on a partial retry.
-    missed = not dropped and not operations and not draft.get("committed_entry_ids")
+    missed = not operations and not draft.get("committed_entry_ids")
     if missed or (separate and not any(op[0] == "add_opposed" for op in operations)):
         operations.append((EXP_ADD, None, None, blocked))
     author = draft["authors"][0]

@@ -62,7 +62,7 @@ def test_older_correction_changes_historical_card_only(cards, space, operation):
     assert past["source"]["conversation_id"] == "E31"
 
 
-def test_no_prior_revision_drops_only_the_older_edit_without_implicit_add(cards, space):
+def test_no_prior_revision_preserves_the_draft_only_if_no_other_match(cards, space):
     with cards.transaction() as cur:
         cur.execute("UPDATE project_entries SET chat_time=%s WHERE id='X'", (NEWER,))
     original = pg.stored(cards)
@@ -70,7 +70,9 @@ def test_no_prior_revision_drops_only_the_older_edit_without_implicit_add(cards,
     assert result["entries"] == ["Y"]
     assert pg.stored(cards) == original
     assert pg.stored(cards, "Y")["extra"]["card"]["why"] == "合法"
-    assert publish(cards, space, "repeat", OLDER, change(why="过期"))["dropped"]
+    (key,) = publish(cards, space, "repeat", OLDER, change(why="过期"))["entries"]
+    assert key not in ("X", "Y")
+    assert pg.stored(cards, key)["extra"]["card"]["apply_steps"] == "先查连接池上限"
     assert pg.stored(cards) == original
 
 
