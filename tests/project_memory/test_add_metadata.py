@@ -97,11 +97,11 @@ def test_a_still_overlong_answer_is_cut_at_a_sentence_with_a_warning():
     assert warning == "METADATA_TRUNCATED:topic-1"
 
 
-def test_nothing_usable_falls_back_to_the_name_with_a_warning():
+def test_failed_validation_preserves_last_nonempty_fields_with_a_warning():
     invented = {"summary": "导出重试", "description": _status("重试 99 次")}
     metadata, warning = _meta(Writer(invented, invented))
-    assert "99" not in metadata["topic_description"] and metadata["topic_summary"]
-    assert warning == "METADATA_FALLBACK:topic-1"
+    assert metadata == {"topic_summary": "导出重试", "topic_description": invented["description"]}
+    assert warning == "METADATA_UNVALIDATED:topic-1"
 
 
 def test_strip_explicit_plans_without_retrying_or_counting_them_against_storage():
@@ -303,11 +303,49 @@ def test_tiny_budget_prioritizes_latest_episode_over_details():
     assert "simultaneous or undated" in writer.inputs[0]["briefing"]
 
 
-def test_failed_refresh_keeps_old_overview_without_appending_facts():
+def test_failed_refresh_uses_latest_text_when_retry_returns_nothing():
     old = {"topic_summary": "优化导出，减少中断", "topic_description": "等待联调。"}
     broken = {"summary": "已完成联调", "description": _status("1. 增加重试\n2. 上线")}
     out, warning = _meta(Writer(broken, ModelError("offline")), dict(_topic(), **old))
-    assert warning == "METADATA_FALLBACK:topic-1" and out == old
+    assert warning == "METADATA_UNVALIDATED:topic-1"
+    assert out == {"topic_summary": broken["summary"], "topic_description": broken["description"]}
+
+
+def test_publish_last_nonempty_field_within_budget_after_failed_correction():
+    from memos.project_memory.judge import ModelRequestError
+
+    plan = {"assignments": [{"topic": _topic(), "episodes": _episodes()}]}
+    for key, limit in [("summary", 10), ("description", 35)]:
+        field = f"topic_{key}"
+        first = {"summary": "导出已上线", "description": "暂无标签"}
+        for retry, prefix in [
+            ({key: "终稿。未校验。" * 50}, "终稿"),
+            ({key: " "}, first[key]),
+            (ModelRequestError("offline"), first[key]),
+        ]:
+            out = attach_metadata(Writer(first, retry), plan, LIMITS, field=field)
+            (assignment,) = out["assignments"]
+            text = assignment["metadata"][field]
+            assert text.startswith(prefix) and count_units(text) <= limit
+            assert not assignment.get("metadata_failed")
+            assert out["warnings"] == ["METADATA_UNVALIDATED:topic-1"]
+
+
+def test_description_can_be_cut_even_when_the_budget_cannot_fit_section_headers():
+    limits = LengthSettings(description_base=3, description_cap=3)
+    raw = {"description": _status("灰度已通过。")}
+    out, warning = topic_metadata(
+        Writer(raw, raw), _topic(), _episodes(), limits, field="topic_description"
+    )
+    assert 0 < count_units(out["topic_description"]) <= 3
+    assert warning == "METADATA_TRUNCATED:topic-1"
+
+
+def test_joint_refresh_tracks_each_last_nonempty_field_independently():
+    writer = Writer({"summary": "已发布"}, {"description": "未分段"})
+    out, warning = _meta(writer)
+    assert out == {"topic_summary": "已发布", "topic_description": "未分段"}
+    assert warning == "METADATA_UNVALIDATED:topic-1"
 
 
 def test_new_topic_fallback_never_promotes_a_draft():

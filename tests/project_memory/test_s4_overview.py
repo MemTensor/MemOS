@@ -192,6 +192,32 @@ def test_rewrite_publishes_only_labeled_status_and_excludes_plans(
     assert _ids(runtime) == [topic["id"]]
 
 
+def test_invalid_nonempty_overviews_publish_on_the_first_formation(add_store, project_db, space):
+    from collections import Counter
+
+    runtime, eid = _staged(add_store, project_db)
+    write = runtime.hub.write.side_effect
+    attempts = Counter()
+
+    def invalid(scope, prompt, inputs):
+        if scope != "episode.metadata":
+            return write(scope, prompt, inputs)
+        field = inputs["field"]
+        attempts[field] += 1
+        key = field.removeprefix("topic_")
+        return {key: f"Pool settings.\nPass {attempts[field]}."}
+
+    runtime.hub.write.side_effect = invalid
+    assert runtime.form_space(space)["ran"]
+    (topic,) = add_store.read_topics(space)
+    assert attempts == {"topic_summary": 2, "topic_description": 2}
+    assert topic["committed_at"]
+    assert topic["topic_summary"] == topic["topic_description"] == "Pool settings.\nPass 2."
+    assert _ids(runtime) == [topic["id"]]
+    assert add_store.load_episode(eid)["outcome"] == "committed"
+    assert not pending_formation_plans(add_store, space)
+
+
 def test_original_task_tracks_published_topic_through_overview_exhaustion(
     add_store, project_db, space
 ):
@@ -202,10 +228,7 @@ def test_original_task_tracks_published_topic_through_overview_exhaustion(
 
     def invalid(scope, prompt, inputs):
         if scope == "episode.metadata":
-            return {
-                "summary": "Pool sizing",
-                "description": "**Current approach**\nUse 999 connections.\n\n**Latest progress**\n- Ready.",
-            }
+            return {}  # No field text is available even after correction.
         return write(scope, prompt, inputs)
 
     def check(state, ids):
