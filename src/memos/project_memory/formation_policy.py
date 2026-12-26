@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from memos.project_dbs.evidence import source_records, source_user_ids
+from memos.project_dbs.evidence import source_records
+
+from .types import as_list
 
 
 if TYPE_CHECKING:
@@ -17,9 +19,13 @@ MATURE_TOPICS = 25
 
 def participant_topic_counts(episodes: list[dict], topics: Iterable[dict]) -> dict[str, int]:
     """Count distinct visible Topics for the least established speaker of each Episode."""
-    speakers = {
-        ep["id"]: set(ep.get("speaker_ids") or [ep.get("user_id")]) - {None, ""} for ep in episodes
-    }
+    speakers = {}
+    for ep in episodes:
+        # S3 derives speakers from user messages. The staged view uses task
+        # owners, including callers whose messages had other roles.
+        users = set(ep.get("speaker_ids") or [])
+        users.update(owner.get("user_id") for owner in (ep.get("task_owners") or {}).values())
+        speakers[ep["id"]] = (users or {ep.get("user_id")}) - {None, ""}
     counts = dict.fromkeys((uid for users in speakers.values() for uid in users), 0)
     if not counts:
         return {}
@@ -29,7 +35,7 @@ def participant_topic_counts(episodes: list[dict], topics: Iterable[dict]) -> di
         members = {
             uid
             for source in source_records(topic)
-            for uid in source_user_ids(source)
+            for uid in as_list(source.get("user_ids", source.get("user_id")))
             if uid in counts
         }
         for uid in members:

@@ -154,3 +154,20 @@ def test_fifth_participation_ends_single_episode_trigger(store, project_db):
     stage(runtime, "member", 2)
     assert runtime.form_space("test")["ran"]
     assert runtime.form_space("test")["reason"] == "NOT_DUE"
+
+
+def test_legacy_sources_and_multiple_task_callers_use_one_consistent_count():
+    from memos.project_memory.formation_policy import participant_topic_counts
+
+    topics = [
+        {"sources": [{"user_id": "owner"}]},
+        {"sources": [{"user_id": ["owner", "guest"]}]},
+        {"sources": [{"user_ids": ["owner", None, "unrelated"]}]},
+    ]
+    callers = {"a": {"user_id": "owner"}, "b": {"user_id": "guest"}}
+    episodes = [
+        {"id": "single", "user_id": "owner"},
+        {"id": "s3", "task_owners": callers, "speaker_ids": ["owner"]},
+        {"id": "formation", "task_owners": callers, "speaker_ids": ["owner", "guest"]},
+    ]
+    assert participant_topic_counts(episodes, topics) == {"single": 3, "s3": 1, "formation": 1}
