@@ -33,7 +33,7 @@ from memos.project_dbs.exceptions import (
 from memos.project_dbs.exceptions import VersionConflictError as StorageVersionConflict
 from memos.project_dbs.item import AddOutcome, TopicChangeSet, TopicUpdate
 from memos.project_dbs.postgres_writer import (
-    experience_content,
+    entry_content,
     refresh_topic_ranks,
     write_change_set,
     write_unfiled_entries,
@@ -41,7 +41,7 @@ from memos.project_dbs.postgres_writer import (
 
 from .add_evidence import message_witnesses, text_at
 from .add_identity import MessageIndex
-from .add_index import projection_key, repair_content
+from .add_index import embedding_text, projection_key
 from .add_layout import (
     ENTRY_FIELDS,
     aware_time,
@@ -375,7 +375,8 @@ def _write_topics(
         failures.extend(fence_lanes(cursor, changeset, updates, change_set.updates, committed))
     for edit, create in zip(creates, change_set.creates, strict=True):
         _stamp_entries(create.entries, edit.get("embedding_model_id"))
-    failed = {eid for failure in failures for eid in failure["entry_ids"]}
+    skip_repairs = {eid for failure in failures for eid in failure["entry_ids"]}
+    skip_repairs.update(e.id for u in change_set.updates for e in u.upsert_entries)
     for edit, update in zip(updates, change_set.updates, strict=True):
         if update.delete_entry_ids:
             # The storage delete removes the whole row. Unlink shared entries only
@@ -390,7 +391,7 @@ def _write_topics(
             ]
         _stamp_entries(update.upsert_entries, edit.get("embedding_model_id"))
         _retain_vectors(cursor, update, edit.get("basis") or committed[update.topic_id])
-        _repair_vectors(cursor, edit, update, committed[update.topic_id], failed, lanes=lanes)
+        _repair_vectors(cursor, edit, committed[update.topic_id], skip_repairs, lanes=lanes)
     try:
         results = write_change_set(
             cursor,
@@ -494,28 +495,23 @@ def _stamp_entries(entries: list, model: str | None) -> None:
     for entry in entries:
         if not entry.embedding or not model:
             continue
-        if entry.entry_type == "experience":
-            text = experience_content(entry.extra.card)
-        elif entry.entry_type == "decision":
+        if entry.entry_type == "decision":
             text = decision_text(
                 {"subject": getattr(entry.extra, "subject", None), "content": entry.content}
             )
         else:
-            text = entry.content
+            text = entry_content(entry)
         key = projection_key(text, model, len(entry.embedding))
         entry.extra = entry.extra.model_copy(update={"_projection_key": key})
 
 
-def _repair_vectors(
-    cursor: Any, edit: dict, update: TopicUpdate, base: dict, failed: set, *, lanes: bool
-) -> None:
-    """Backfill unchanged rows omitted from the writer, fenced by the original version."""
+def _repair_vectors(cursor: Any, edit: dict, base: dict, skip: set, *, lanes: bool) -> None:
+    """Backfill unchanged rows fenced by the version and content read before embedding."""
     vectors = edit.get("item_embeddings")
     model = edit.get("embedding_model_id")
     if not vectors or not model:
         return
     basis = edit.get("basis") or base
-    skip = failed.union(e.id for e in update.upsert_entries)
     # A same-model backfill is optional for rows outside this operation.
     # Drop a superseded repair before SQL, retaining the final row guard.
     versions = _entry_versions(base) if lanes and model == base.get("embedding_model_id") else None
@@ -527,15 +523,14 @@ def _repair_vectors(
                 continue
             if versions is not None and versions.get(eid) != item["row_version"]:
                 continue
-            original, content = repair_content(kind, item, basis)
-            text = decision_text(item) if kind == "decision" else content
+            text = embedding_text(kind, item, repair=True)
             vector = vectors[eid]
             repairs.append(
                 {
                     "id": eid,
                     "version": item["row_version"],
-                    "old_content": original,
-                    "content": content,
+                    "expected_content": item.get("content"),
+                    "new_content": text if kind == "experience" else None,
                     "key": projection_key(text, model, len(vector_values(vector))),
                     "vector": vector,
                 }
@@ -544,6 +539,8 @@ def _repair_vectors(
         cursor.execute(sql.SET_ENTRY_VECTORS, (json_value(repairs), base["space_id"], base["id"]))
         if cursor.rowcount != len(repairs):
             raise StaleSnapshot("Entry changed before vector repair")
+        # Shared entries appear in multiple Topics. Don't compare against our own write.
+        skip.update(row["id"] for row in repairs)
 
 
 def _entry_vector_model(cursor: Any, edit: dict, base: dict) -> str | None:
@@ -565,12 +562,7 @@ def _retain_vectors(cursor: Any, update: TopicUpdate, basis: dict) -> None:
     targets = {}
     for entry in update.upsert_entries:
         if entry.id and entry.embedding is None and entry.status == 0:
-            content = (
-                experience_content(entry.extra.card)
-                if entry.entry_type == "experience"
-                else entry.content
-            )
-            targets[entry.id] = entry, content
+            targets[entry.id] = entry, entry_content(entry)
         if entry.entry_type == "decision":
             targets.update(
                 {c.id: (c, c.content) for c in entry.conflicts if c.id and c.embedding is None}

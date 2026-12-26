@@ -107,25 +107,28 @@ def summary_vector(embedder: Callable | None, summary: str | None, dimension: in
 
 
 def topic_item_content(kind: str, item: dict) -> str:
-    """Derive the stored content used by the vector repair write guard."""
+    """Build the current retrieval text independently of the stored projection."""
     if kind != "experience":
         return item.get("content") or ""
-    return experience_content(experience_card(item))
+    return experience_content(experience_card(item), manual_content=item.get("manual_content"))
 
 
-def embedding_text(kind: str, item: dict) -> str:
-    return decision_text(item) if kind == "decision" else topic_item_content(kind, item)
-
-
-def repair_content(kind: str, item: dict, basis: dict) -> tuple[str, str]:
-    """Only the known legacy summary may be expanded during a vector-only repair."""
+def embedding_text(kind: str, item: dict, *, repair: bool = False) -> str:
+    if kind == "decision":
+        return decision_text(item)
     target = topic_item_content(kind, item)
-    if kind != "experience":
-        return target, target
-    stored = basis.get("stored_experience_text", {}).get(item["id"], target)
-    if stored != target and stored != experience_card(item).summary():
-        return stored, stored
-    return stored, target
+    if repair and kind == "experience":
+        # Older edits can lack manual_content. Only expand a known legacy summary.
+        stored = item.get("content")
+        manual = item.get("manual_content")
+        if (
+            stored
+            and stored != target
+            and not (isinstance(manual, str) and manual.strip())
+            and stored != experience_card(item).summary()
+        ):
+            return stored
+    return target
 
 
 def ranked_topics(
@@ -276,11 +279,7 @@ def index_changeset(
         ):
             basis = {}
         keys = basis.get("projection_keys") or {}
-        originals = {
-            row["id"]: row
-            for row in basis.get("experiences", ())
-            if row["id"] in basis.get("stored_experience_text", {})
-        }
+        originals = {row["id"]: row for row in basis.get("experiences") or []}
         edit.update(embedding_model_id=model_id, item_embeddings={})
         edit.pop("embedding", None)
         if not edit.get("topicless") and not edit.get("overview_done"):
@@ -315,10 +314,8 @@ def index_changeset(
             if kind == "decision" and batch and not refresh:
                 continue
             for item in topic.get(field) or []:
-                if kind == "experience" and originals.get(item["id"]) == item:
-                    _, text = repair_content(kind, item, basis)
-                else:
-                    text = embedding_text(kind, item)
+                unchanged = kind == "experience" and originals.get(item["id"]) == item
+                text = embedding_text(kind, item, repair=unchanged)
                 retired = item.get("archived") or (
                     kind == "experience" and experience_retired(item)
                 )

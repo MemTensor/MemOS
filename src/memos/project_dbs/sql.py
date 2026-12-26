@@ -972,16 +972,18 @@ DETACH_SHARED_ENTRIES = """WITH detached AS (
 SELECT id FROM detached"""
 
 
-# Expand a legacy experience body with its vector under the same read fence.
-# Two Topics can share a row. Accept an identical repair already published by its peer.
+# Fence the original text and version. Another Topic may already have completed
+# the same Experience repair, in which case all three projected values must match.
 SET_ENTRY_VECTORS = """UPDATE project_entries AS e
-SET content = v.content, embedding = v.vector::vector,
+SET content = COALESCE(v.new_content, e.content), embedding = v.vector::vector,
     extra = e.extra || jsonb_build_object('_projection_key', v.key)
-FROM jsonb_to_recordset(%s::jsonb) AS v(
-    id text, version bigint, old_content text, content text, key text, vector text)
+FROM jsonb_to_recordset(%s::jsonb) AS v(id text, version bigint, expected_content text,
+                                       new_content text, key text, vector text)
 WHERE e.space_id=%s AND %s = ANY(e.topic_ids) AND e.id=v.id AND e.parent_decision_id IS NULL
   AND e.status=0 AND e.version=v.version
-  AND (e.content=v.old_content OR (e.content=v.content AND e.extra->>'_projection_key'=v.key))"""
+  AND (e.content=v.expected_content OR
+       (e.content=v.new_content AND e.extra->>'_projection_key'=v.key
+        AND e.embedding=v.vector::vector))"""
 
 
 SET_VECTOR_MODEL = """UPDATE topics SET extra = extra || jsonb_build_object('topic_embedding_model_id', %s::text)

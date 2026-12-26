@@ -215,6 +215,115 @@ def _attached(store, basis):
     return prepare_merge(None, refresh_topic_plan(store, attached))
 
 
+def _legacy_experience(store):
+    from tests.project_memory.test_add_layout import TOPIC
+
+    change = _proposal(store, "first", _seed(store))
+    change["topics"][0]["topic"]["experiences"] = deepcopy(TOPIC["experiences"])
+    db.commit(store, "first", index_changeset(change, _backend(), 3, model_id="model"))
+    # Older writers stored and embedded only the summary, even with conditions on the card.
+    with store.transaction() as cur:
+        cur.execute("""UPDATE project_entries
+                       SET extra=jsonb_set(extra, '{card,apply_conditions}', '"CSV only"')
+                       WHERE entry_type='experience'
+                       RETURNING content, version, update_time, extra""")
+        return cur.fetchone()
+
+
+def test_attached_append_upgrades_legacy_experience_projection_once(store):
+    before = _legacy_experience(store)
+    text = before["content"] + "\nCSV only"
+    embed = _backend((0, 1, 0))
+    change = index_changeset(
+        _attached(store, store.read_topics("space")[0]), embed, 3, model_id="model"
+    )
+    assert text in embed.call_args.args[0]
+    db.commit(store, "attached", change)
+    with store.transaction(readonly=True) as cur:
+        cur.execute("""SELECT content, version, update_time, extra FROM project_entries
+                       WHERE entry_type='experience'""")
+        after = cur.fetchone()
+    assert after["content"] == text
+    assert after["extra"].pop("_projection_key") == add_index.projection_key(text, "model", 3)
+    before["extra"].pop("_projection_key")
+    assert after["extra"] == before["extra"]
+    assert (after["version"], after["update_time"]) == (before["version"], before["update_time"])
+    rows = _rows(store)
+    assert rows[text]["vector"] == rows["池大小设为 16"]["vector"]
+    embed.reset_mock()
+    index_changeset(
+        _proposal(store, "again", store.read_topics("space")[0]), embed, 3, model_id="model"
+    )
+    embed.assert_called_once_with(["progress again"])
+
+
+@pytest.mark.parametrize("matching_key", [False, True])
+def test_repair_checks_original_content_even_if_concurrent_text_matches_target(store, matching_key):
+    before = _legacy_experience(store)
+    change = index_changeset(
+        _attached(store, store.read_topics("space")[0]), _backend((0, 1, 0)), 3, model_id="model"
+    )
+    # Neither the target text alone nor a matching key with a different vector is a replay.
+    text = before["content"] + "\nCSV only"
+    with store.transaction() as cur:
+        cur.execute("UPDATE project_entries SET content=%s WHERE entry_type='experience'", (text,))
+        if matching_key:
+            cur.execute(
+                """UPDATE project_entries SET extra=extra || jsonb_build_object(
+                       '_projection_key', %s::text) WHERE entry_type='experience'""",
+                (add_index.projection_key(text, "model", 3),),
+            )
+    concurrent = _rows(store)
+    with pytest.raises(StaleSnapshot, match="Entry changed before vector repair"):
+        db.commit(store, "attached", change)
+    assert _rows(store) == concurrent
+
+
+def test_shared_legacy_experience_is_repaired_once_per_commit(store):
+    before = _legacy_experience(store)
+    with store.transaction() as cur:
+        cur.execute("""INSERT INTO topics(id,space_id,topic_name,topic_summary,topic_description,
+                       first_chat_time,last_chat_time)
+                       VALUES ('other','space','other','','',now(),now())""")
+        cur.execute("""UPDATE project_entries SET topic_ids=array_append(topic_ids,'other')
+                       WHERE entry_type='experience'""")
+    topics = {topic["id"]: topic for topic in store.read_topics("space")}
+    other = topics.pop("other")
+    change = _proposal(store, "shared", next(iter(topics.values())))
+    change["topics"].append(
+        {
+            "topic": deepcopy(other),
+            "basis": other,
+            "episode_ids": ["shared"],
+            "expected_version": other["version"],
+        }
+    )
+    db.commit(store, "shared", index_changeset(change, _backend(), 3, model_id="model"))
+    assert _rows(store)[before["content"] + "\nCSV only"]["version"] == before["version"]
+
+
+def test_repair_preserves_explicit_manual_experience_text(store):
+    _legacy_experience(store)
+    with store.transaction() as cur:
+        cur.execute("""UPDATE project_entries SET content='Edited summary',
+                       extra=extra || '{"manual_content":"Edited summary"}'
+                       WHERE entry_type='experience'""")
+    embed = _backend()
+    change = index_changeset(
+        _attached(store, store.read_topics("space")[0]), embed, 3, model_id="model"
+    )
+    assert "Edited summary" in embed.call_args.args[0]
+    db.commit(store, "attached", change)
+    repaired = _rows(store)["Edited summary"]
+    # A later evidence-only update must reuse the same text and vector as the repair.
+    embed.reset_mock()
+    change = _proposal(store, "more", store.read_topics("space")[0])
+    change["topics"][0]["topic"]["experiences"][0]["user_ids"].append("bob")
+    db.commit(store, "more", index_changeset(change, embed, 3, model_id="model"))
+    embed.assert_called_once_with(["progress more"])
+    assert _rows(store)["Edited summary"]["vector"] == repaired["vector"]
+
+
 @pytest.mark.parametrize("race", [False, True])
 def test_attached_append_rechecks_reused_model_at_commit(store, race):
     basis = _seed(store, 3)
@@ -317,8 +426,26 @@ def test_legacy_repair_rechecks_original_body_even_without_version_bump(store):
     assert _rows(store)["manual rewrite"]["vector"] == "[0,0,1]"
 
 
+def test_model_switch_reembeds_unmarked_manual_text_without_replacing_it(store):
+    old, target, version = _old_experience(store, manual=True)
+    embed = _backend((0, 1, 0))
+    change = index_changeset(
+        _attached(store, store.read_topics("space")[0]), embed, 3, model_id="v2"
+    )
+    texts = embed.call_args.args[0]
+    assert old in texts and target not in texts
+    db.commit(store, "attached", change)
+    row = _rows(store)[old]
+    assert row["version"] == version and row["vector"] == "[0,1,0]"
+    embed.reset_mock()
+    index_changeset(
+        _proposal(store, "again", store.read_topics("space")[0]), embed, 3, model_id="v2"
+    )
+    embed.assert_called_once_with(["progress again"])
+
+
 def test_two_legacy_repairs_of_the_same_row_are_idempotent(store):
-    _old_experience(store)
+    old, target, version = _old_experience(store)
     basis = store.read_topics("space")[0]
     changes = [
         index_changeset(_proposal(store, eid, basis), _backend(), 3, model_id="model")
@@ -331,4 +458,9 @@ def test_two_legacy_repairs_of_the_same_row_are_idempotent(store):
         with store.transaction() as cur:
             latest = store.read_topics("space")[0]
             update = _update(cur, {latest["id"]: latest}, edit, lanes=True)
-            _repair_vectors(cur, edit, update, latest, set(), lanes=True)
+            skip = {entry.id for entry in update.upsert_entries}
+            _repair_vectors(cur, edit, latest, skip, lanes=True)
+        rows = _rows(store)
+        assert old not in rows
+        assert rows[target]["version"] == version
+        assert rows[target]["vector"] == "[1,0,0]"

@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any
 
 from memos.log import get_logger
 from memos.project_dbs.postgres_rows import load_entries_by_id
-from memos.project_dbs.postgres_writer import experience_content, tuple_cursor
+from memos.project_dbs.postgres_writer import entry_content, tuple_cursor
 
 from . import experience, experience_history
 from .add_layout import current_schema, entry_item, entry_model
@@ -142,7 +142,7 @@ def _rebase(
         return None
     # The storage writer checks its own row version. We already hold that row.
     result = entry_model("experience", latest, now.chat_time)
-    if experience_content(result.extra.card) == experience_content(proposal.extra.card):
+    if entry_content(result) == entry_content(proposal):
         result.embedding = proposal.embedding
     return result
 
