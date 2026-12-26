@@ -225,3 +225,84 @@ def test_guarded_json_repair_shares_action_budget_and_keeps_valid_siblings(
         assert "reject" in changes["y"]
     else:
         assert changes["y"]["write_type"] == "create"
+
+
+@pytest.mark.parametrize("bad", ["old_quote", "inherit_from"])
+def test_full_rewrite_retry_keeps_pinned_modify_and_valid_sibling(bad):
+    from tests.project_memory import test_decision_retained as partial
+
+    old, new, updates, split = partial._case()
+    new.update(required_target="D1", required_mode="fixed")
+    actions = partial._actions(updates)
+    split["retained"][0]["old_quote"] = "missing"
+    if bad == "inherit_from":
+        actions[1].update(updated_content="bad", inherit_from=["D1.s99"])
+    full = "Payment APIs use 60 seconds. All other APIs retain 30 seconds."
+    hub, retained = Mock(), {}
+    hub.write.side_effect = [
+        {
+            "actions": [*actions, dict(change("x", "active"), write_type="create")],
+            "partial_replacements": [split] if bad == "old_quote" else [],
+        },
+        {
+            "actions": [
+                actions[0],
+                dict(change("D2", "active"), write_type="overwrite", updated_content=full),
+            ],
+            "partial_replacements": [],
+        },
+    ]
+    result = judge_batch(
+        hub,
+        [old],
+        [new, event("x", 3)],
+        retained=retained,
+        isolate_actions=True,
+        history_matches={"D2": [{"id": "D1", "relation": "possible_partial_replace"}]},
+    )
+    assert hub.write.call_count == 2
+    _, prompt, data = hub.write.call_args.args
+    assert data["full_rewrites"] == {"D2": "D1"} and "full_rewrites" in prompt
+    assert data["existing_decisions"] == [old] and data["new_decisions"] == [new]
+    assert result["x"]["write_type"] == "create" and not retained
+    assert result["D1"]["target_id"] == "D2"
+    assert result["D2"]["updated_content"] == full and result["D2"]["inherit_from"] == []
+    assert result["D2"]["write_type"] == "modify" and result["D2"]["target_mode"] == "fixed"
+
+
+@pytest.mark.parametrize("parent,text", [("b", "wrong"), ("a", " "), ("a", "bad\x00")])
+def test_full_rewrite_cannot_switch_parent_or_store_unusable_text(parent, text):
+    hub = Mock()
+    hub.write.side_effect = [
+        {
+            "actions": [
+                change("a", "archived", "x"),
+                dict(change("x", "active"), updated_content="draft", inherit_from=["missing"]),
+            ]
+        },
+        {
+            "actions": [
+                change(parent, "archived", "x"),
+                dict(change("x", "active"), write_type="overwrite", updated_content=text),
+            ]
+        },
+    ]
+    result = judge_batch(hub, [event("a", 1), event("b", 1)], [event("x", 2)], isolate_actions=True)
+    assert set(result) == {"x"} and "reject" in result["x"]
+
+
+def test_invalid_parent_on_hot_retry_uses_server_pinned_original():
+    new = dict(event("x", 2), required_target="a", required_mode="latest")
+    hub = Mock()
+    hub.write.side_effect = [
+        {"actions": [change("missing", "archived", "x"), change("x", "active")]},
+        {
+            "actions": [
+                change("a", "archived", "x"),
+                dict(change("x", "active"), write_type="overwrite", updated_content="full"),
+            ]
+        },
+    ]
+    result = judge_batch(hub, [event("a", 1)], [new], isolate_actions=True)
+    assert hub.write.call_args.args[2]["full_rewrites"] == {"x": "a"}
+    assert result["x"]["write_type"] == "modify"

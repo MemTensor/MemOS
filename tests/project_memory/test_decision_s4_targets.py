@@ -272,3 +272,46 @@ def test_rebase_requires_one_complete_unchanged_clause(latest):
     from memos.project_memory.decision_rebase import rebase_content
 
     assert rebase_content("Days: 1; A", "Days: 3; A", latest) is None
+
+
+@pytest.mark.parametrize("busy", [False, True])
+def test_rewritten_content_waits_for_modify_lane(setup, monkeypatch, busy):
+    from unittest.mock import Mock
+
+    store, _, _, _, space, _ = setup
+    first = prepare(store, db.stage(store, space, "seed", 1, "Blue pool, closed Mondays"))
+    db.commit(store, first)
+    plan = db.stage(store, space, "later", 2, "Now closed Fridays")
+    hub = Mock()
+    full = "Blue pool, closed Fridays"
+
+    def reply(scope, prompt, data):
+        old = data["existing_decisions"]
+        key = data["new_decisions"][0]["id"]
+        actions = modify(old, key)
+        if "validation_error" in data:
+            actions[1].update(write_type="overwrite", updated_content=full)
+        else:
+            actions[1].update(updated_content="pool", inherit_from=["missing"])
+        return {"actions": actions, "partial_replacements": []}
+
+    hub.write.side_effect = reply
+    changes = db.prepare_merge(hub, plan, store=store)
+    assert hub.write.call_count == 2
+    refresh_candidates(store, changes)
+    changes = db.index_changeset(changes, lambda texts: [[0.1, 0.2, 0.3] for _ in texts], 3)
+    if busy:
+        monkeypatch.setattr(
+            "memos.project_memory.entry_hot.reserved", lambda *a: {"decision:" + root_of(first)}
+        )
+    receipt = db.commit(store, changes)
+    rows = fetch(store)
+    if busy:
+        (failure,) = receipt["entries_failed"]
+        assert failure["write_type"] == "modify" and failure["deferred"]
+        assert failure["decision_edit"]["after"] == full
+        assert full not in rows and rows["Blue pool, closed Mondays"]["status"] == 0
+    else:
+        assert rows[full]["status"] == 0 and rows[full]["embedding"] is not None
+        assert rows["Blue pool, closed Mondays"]["status"] == 1
+        assert rows[full]["extra"]["draft_content"] == "Now closed Fridays"

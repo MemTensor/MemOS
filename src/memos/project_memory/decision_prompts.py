@@ -377,6 +377,18 @@ RESOLUTION_RETRY = (
     "when the objection proposed the winning value. Omit unresolved historical objections."
 )
 
+REWRITE_RETRY = """
+For each full_rewrites entry (new ID -> original ID), these instructions override
+the normal modify, overwrite and split formats. Read the entire original content
+in existing_decisions and apply the change from new_decisions. Write one complete
+standalone updated_content preserving every unaffected constraint and incorporating
+the new information. Do not return a patch, just the delta, or a quotation.
+Keep the same original archived with target_id set to the new ID. Return the new
+action as active with write_type "overwrite", updated_content and reason. Omit
+inherit_from, scope_from, scope_quote and any partial_replacements for this pair.
+Keep selection, Topic scope and target mode. Reject if the edit is unsupported.
+"""
+
 SPLIT_RETRY = (
     "If retiring the original decision, keep the split. Correct partial_replacements "
     "by copying old_quote and change_quotes verbatim from quote, never content. "

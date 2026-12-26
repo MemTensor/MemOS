@@ -18,7 +18,7 @@ from . import entry_budget, entry_checkpoint
 from .add_limits import LIMITS, count_units
 from .add_store import json_value
 from .config import decision_partial_enabled, decision_selection_enabled, decision_status_top_k
-from .decision_actions import discard, independent_actions, normalize_writes
+from .decision_actions import discard, independent_actions, normalize_writes, rewrite_targets
 from .decision_evidence import decision_subject, decision_text, supporting_quotes
 from .decision_history import (
     history_aliases,
@@ -29,7 +29,7 @@ from .decision_history import (
 )
 from .decision_join import apply_joins, confirmed, joined_replays, objection_replays, validate_joins
 from .decision_plan import bind_references
-from .decision_prompts import RESOLUTION_RETRY, SPLIT_RETRY, status_prompt
+from .decision_prompts import RESOLUTION_RETRY, REWRITE_RETRY, SPLIT_RETRY, status_prompt
 from .decision_rebase import recover_edits, retry_sources
 from .decision_recall import prepare_vectors, retrieve, retrieve_candidates, status_guard
 from .decision_retained import materialize_retained, validate_partials
@@ -247,9 +247,14 @@ def _judge(
         # A removed sibling (particularly an invalid join) is not an
         # existing Decision and must not become a legal target on retry.
         available = known if keys == pending else known_rows(old, rows)
-        changes = _validated_status(plan, old, rows, available, keys, pairs, parts, resolved)
+        changes = _validated_status(
+            plan, old, rows, available, keys, pairs, parts, resolved, rewrites
+        )
         parents = {part["old_id"] for part in (parts or {}).values()}
         for key in disputed_splits - parents:
+            successor = changes.get(key, {}).get("target_id")
+            if rewrites.get(successor) == key and "updated_content" in changes.get(successor, {}):
+                continue
             if changes.get(key, {}).get("status") == ARCHIVED:
                 raise ModelError(f"dec.status retry dropped an unverified retained scope for {key}")
         if parts:
@@ -269,6 +274,7 @@ def _judge(
     for attempt in range(retries + 1):
         request_prompt = prompt
         feedback = retry.get("feedback", {})
+        rewrites = feedback.get("full_rewrites", {})
         if feedback:
             correction = [
                 "Correct the previous validation error described in validation_error. "
@@ -277,7 +283,9 @@ def _judge(
             ]
             if any(row.get("status") == CONFLICT for row in old):
                 correction.append(RESOLUTION_RETRY)
-            if disputed_splits and retained is not None:
+            if rewrites:
+                correction.append(REWRITE_RETRY)
+            elif disputed_splits and retained is not None:
                 correction.append(SPLIT_RETRY)
             request_prompt = prompt.replace("[user]", "\n".join([*correction, "[user]"]))
         try:
@@ -348,6 +356,8 @@ def _judge(
                 independent_actions(result, old, pending, validate) if selection_valid else ({}, {})
             )
             remaining = pending - valid.keys()
+            if remaining and (targets := rewrite_targets(result, remaining, known)):
+                retry["feedback"]["full_rewrites"] = targets
             log_model_issue(
                 "dec.status",
                 "invalid_plan",
@@ -563,7 +573,9 @@ def _validate_writes(changes: dict, known: dict, pending: set) -> None:
             )
 
 
-def _validated_status(result, old, new, known, pending, pairs, retained, matches=None) -> dict:
+def _validated_status(
+    result, old, new, known, pending, pairs, retained, matches=None, rewrites=None
+) -> dict:
     changes = {}
     joins = {}
     confirmations = {}
@@ -632,6 +644,23 @@ def _validated_status(result, old, new, known, pending, pairs, retained, matches
             ):
                 del changes[key]
                 logger.info("dec.status unsettled_objection action=preserve")
+    # A full-text retry overwrites the body only. Keep modify semantics for
+    # target resolution, hot-lane admission and the commit version fence.
+    full = set()
+    for key, parent in (rewrites or {}).items():
+        if key not in pending or key in rejected:
+            continue
+        item = changes.get(key, {})
+        sources = [
+            k for k, c in changes.items() if c["status"] == ARCHIVED and c.get("target_id") == key
+        ]
+        if sources != [parent] or item.get("status") != ACTIVE or "updated_content" not in item:
+            raise ModelError(
+                "dec.status full rewrite requires the same predecessor and complete text"
+            )
+        if item.get("write_type") == "overwrite":
+            item.update(write_type="modify", inherit_from=[])
+            full.add(key)
     _validate_writes(changes, known, pending)
     for key in pending:
         required = known[key].get("required_target")
@@ -755,7 +784,7 @@ def _validated_status(result, old, new, known, pending, pairs, retained, matches
             prior.get("effective_time") or prior["chat_time"]
         ) > time_key(known[target].get("effective_time") or known[target]["chat_time"]):
             raise ModelError("dec.status an older event cannot retire a newer one")
-    validate_updates(changes, known, pending, replacements, matches or {})
+    validate_updates(changes, known, pending, replacements, matches or {}, full)
     if retained is not None:
         retained.update(parts)
     return {

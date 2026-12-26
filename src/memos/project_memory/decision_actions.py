@@ -97,3 +97,41 @@ def independent_actions(
         accepted.update(changes)
         retained.update(parts)
     return accepted, retained
+
+
+def rewrite_targets(plan: dict, remaining: set[str], known: dict) -> dict[str, str]:
+    """Bind a correction to an unambiguous existing predecessor of a failed edit."""
+    actions = plan.get("actions") if isinstance(plan, dict) else None
+    if not isinstance(actions, list):
+        return {}
+    rows = [r for r in actions if isinstance(r, dict) and isinstance(r.get("id"), str)]
+    counts = Counter(r["id"] for r in rows)
+    targets = {}
+    for row in rows:
+        key = row["id"]
+        if (
+            key not in remaining
+            or counts[key] != 1
+            or row.get("action") != "active"
+            or row.get("write_type") != "modify"
+        ):
+            continue
+        # On a queued retry the server already resolved the current revision,
+        # even if the rejected plan quoted an unknown ID.
+        pinned = known[key].get("required_target")
+        if pinned and pinned in known and pinned not in remaining:
+            targets[key] = pinned
+            continue
+        parents = [
+            r["id"] for r in rows if r.get("action") == "archived" and r.get("target_id") == key
+        ]
+        if len(parents) != 1:
+            continue
+        parent = parents[0]
+        if (
+            counts[parent] == 1
+            and parent not in remaining
+            and known.get(parent, {}).get("status") == 0
+        ):
+            targets[key] = parent
+    return targets
