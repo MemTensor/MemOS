@@ -101,6 +101,14 @@ class ModelOutputError(ModelError):
     """A returned model response cannot be decoded safely."""
 
 
+class OverviewTextError(ModelOutputError):
+    """Only the overview writer may recover undecodable text. Keep it out of diagnostics."""
+
+    def __init__(self, text: str):
+        super().__init__("Invalid Topic overview JSON")
+        self.text = text
+
+
 def model_failure_category(error: ModelError | TimeoutError) -> str:
     """Summarize model errors across stages without relying on exception messages."""
     if isinstance(error, TimeoutError):
@@ -378,6 +386,9 @@ class LLMBackend:
             except LeaseLostError:
                 raise
             except Exception as e:
+                if parsing and scope == "episode.metadata" and isinstance(raw, str) and raw.strip():
+                    # Let topic_metadata own the correction and its last nonempty answer.
+                    raise OverviewTextError(raw.strip()) from None
                 last = _backend_error(
                     scope, e, parsing=parsing, attempt=attempt, retry=attempt < attempts
                 )

@@ -30,7 +30,14 @@ from .entry_routing import (
     entry_text,
     routed_assignments,
 )
-from .judge import ModelError, ModelRequestError, fill, log_model_issue, model_failure_category
+from .judge import (
+    ModelError,
+    ModelRequestError,
+    OverviewTextError,
+    fill,
+    log_model_issue,
+    model_failure_category,
+)
 from .merge_common import _extend, _identity
 from .merge_experience import prepare_experiences
 from .merge_timeline import prepare_timeline
@@ -796,7 +803,7 @@ def _fit_description(value: str, limit: int) -> str:
         return cut_at_sentence(value, limit)[0]
     remaining = limit - count_units(_render_description([""] * len(parts)))
     if remaining < len(parts):
-        return ""
+        return cut_at_sentence(value, limit)[0]
     # Fit short sections first so a long approach cannot crowd out progress.
     for offset, index in enumerate(sorted(range(len(parts)), key=lambda i: count_units(parts[i]))):
         allowance = remaining // (len(parts) - offset)
@@ -1028,7 +1035,8 @@ def topic_metadata(
     scoring travels with the summary and never waits for a description.
 
     A valid answer over a section target or storage limit gets one compression attempt. Invalid output
-    gets corrective feedback. Never use the entry list as a fallback overview.
+    gets corrective feedback. If neither answer validates, publish the last nonempty
+    text per field within budget. Never use the entry list as a fallback overview.
     For multi-Topic Episodes, collect scores from the first usable reply. Missing scores
     never trigger a retry and the compression pass cannot change a scored assignment.
     """
@@ -1054,6 +1062,7 @@ def topic_metadata(
         room = {requested: room[requested]}
     prompt = _metadata_prompt(material, room)
     usable, warning = None, None
+    latest: dict[str, str] = {}
     inputs = dict(material)
     for attempt in (1, 2):
         action = "retry" if attempt == 1 else "fallback"
@@ -1067,7 +1076,10 @@ def topic_metadata(
                 attempt=attempt,
                 error=exc,
             )
-            if field and attempt == 2 and usable is None and isinstance(exc, ModelRequestError):
+            if field and isinstance(exc, OverviewTextError):
+                # A plain response is unambiguous only for single-field S4 requests.
+                latest[requested] = exc.text
+            if field and attempt == 2 and not latest and isinstance(exc, ModelRequestError):
                 # The S4 provider window survives a new worker. An unreachable
                 # service supplied neither an invalid field nor routing scores.
                 raise
@@ -1078,6 +1090,11 @@ def topic_metadata(
             and isinstance(metadata.get("description"), str)
         ):
             metadata = {**metadata, "description": _without_plan(metadata["description"])}
+        if isinstance(metadata, dict):
+            for key in room:
+                value = metadata.get(key)
+                if isinstance(value, str) and value.strip():
+                    latest[key] = value.strip()
         if error := _metadata_error(metadata, material, room):
             log_model_issue("episode.metadata", "validation", action=action, attempt=attempt)
             raw = metadata.get("description") if isinstance(metadata, dict) else None
@@ -1118,6 +1135,15 @@ def topic_metadata(
             break
     else:
         if usable is None:
+            if latest.keys() == room.keys():
+                # Preserve prose only. An invalid overview cannot supply routing decisions.
+                return (
+                    {
+                        f"topic_{key}": cut_at_sentence(latest[key], limit)[0]
+                        for key, limit in room.items()
+                    },
+                    f"METADATA_UNVALIDATED:{topic.get('id')}",
+                )
             usable = _fallback(topic)
             warning = f"METADATA_FALLBACK:{topic.get('id')}"
         elif any(count_units(usable[key]) > room[key] for key in room):
@@ -1126,8 +1152,6 @@ def topic_metadata(
             usable["summary"] = cut_at_sentence(usable["summary"], room["summary"])[0]
         if "description" in room:
             usable["description"] = _fit_description(usable["description"], room["description"])
-            if not usable["description"]:
-                warning = f"METADATA_FALLBACK:{topic.get('id')}"
     return {f"topic_{key}": usable[key] for key in room}, warning
 
 

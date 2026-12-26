@@ -58,6 +58,7 @@ from .add_store import (
     PERSISTENT_KEYS,
     json_value,
     load_episode,
+    load_episode_header,
 )
 from .config import s4_settings
 from .decision_evidence import (
@@ -669,7 +670,7 @@ def _update(cursor: Any, committed: dict, edit: dict, *, lanes: bool = False) ->
 
 
 def _bound_episodes(cursor: Any, changes: dict, plan: dict | None) -> dict:
-    """Check that Stage 4 writes exactly the already assigned Episodes and Topics."""
+    """Verify each S4 binding, reusing only rows locked in this publication transaction."""
     if not plan or plan["attachment"] != changes["attachment"]:
         raise StaleSnapshot("Entry work does not own these Stage 3 assignments")
     targets = {
@@ -731,7 +732,8 @@ def _bound_episodes(cursor: Any, changes: dict, plan: dict | None) -> dict:
         if tid not in present:
             raise EpisodeFenceError("An attached Topic no longer exists in this Space")
         for eid in eids:
-            ep = load_episode(cursor, eid, lock=True)
+            # Load witnesses after locking the Topics. Each binding still needs its own check.
+            ep = scoped.get(eid) or load_episode(cursor, eid, lock=True)
             if ep is None or ep["space_id"] != changes["space_id"]:
                 raise EpisodeFenceError("Episode no longer belongs to its assigned Topic")
             # A Formation moved a staged Episode: its Topic is bound here, with its entries
@@ -1000,7 +1002,9 @@ def commit_changeset(cursor: Any, episode_id: str, changeset: dict, *, key: str)
     scope = lock_space(cursor, space, episode_id, "commit")
     if scope is None:
         raise EpisodeFenceError("Space no longer exists")
-    current = load_episode(cursor, episode_id, lock=True)
+    attached = bool(changeset.get("attachment"))
+    load = load_episode_header if attached else load_episode
+    current = load(cursor, episode_id, lock=True)
     if current is None or current["space_id"] != space:
         raise EpisodeFenceError("Episode no longer exists in this Space")
     if current["commit_key"] == key:
@@ -1012,10 +1016,14 @@ def commit_changeset(cursor: Any, episode_id: str, changeset: dict, *, key: str)
         return _finalize_episode(cursor, _settled(changeset), current, key, {}, [], now)
     _fence(scope, current["accept_time"])
     formation = changeset["formation"]
-    attached = bool(changeset.get("attachment"))
     if attached:
         scoped = _bound_episodes(cursor, changeset, current["topic_plan"])
-        scoped.setdefault(current["id"], current)
+        if episode_id not in scoped:
+            # A legacy carrier can own a plan without being assigned to one of its Topics.
+            carrier = load_episode(cursor, episode_id, lock=True)
+            if not carrier or carrier["space_id"] != space:
+                raise EpisodeFenceError("Episode no longer exists in this Space")
+            scoped[episode_id] = carrier
     else:
         scoped = _staged_episodes(cursor, changeset, current)
     # Formation merges several Episodes: the change set is as old as the earliest.
@@ -1097,7 +1105,7 @@ def commit_formation(store: PostgresAddStore, changeset: dict) -> dict:
             raise EpisodeFenceError("Space no longer exists")
         attachment = changeset.get("attachment")
         if attachment:
-            owner = load_episode(cursor, attachment["owner"], lock=True)
+            owner = load_episode_header(cursor, attachment["owner"], lock=True)
             if owner is None or owner["space_id"] != space:
                 raise EpisodeFenceError("Detached Formation owner no longer exists")
             _fence(scope, owner["accept_time"])
