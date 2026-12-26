@@ -1,4 +1,4 @@
-"""S4 can refuse a non-decision without writing it or asking S2 to repair it."""
+"""Legacy S4 rejection cannot discard a draft already accepted by S2."""
 
 from unittest.mock import Mock
 
@@ -131,7 +131,7 @@ def _question_hub(*, mixed=False, assign=None, progress=False):
 
 @pytest.mark.parametrize("mixed", [False, True])
 @pytest.mark.parametrize("screened", [False, True])
-def test_unfiled_rejections_never_return_in_formation(
+def test_unfiled_drafts_survive_legacy_rejection_and_formation(
     add_store, project_db, space, mixed, screened, monkeypatch
 ):
     monkeypatch.setenv("PROJECT_MEMORY_DECISION_SELECT", str(screened))
@@ -142,22 +142,22 @@ def test_unfiled_rejections_never_return_in_formation(
     eid = _add(runtime.acceptance, "q", (RULE if mixed else "") + QUESTION)
     drain(project_db, runtime.steps)
     episode = add_store.load_episode(eid)
-    assert episode["outcome"] == ("staged" if mixed else "skipped")
-    assert len(episode["result"]["rejected_decisions"]) == 2
-    assert [d["content"] for d in episode["drafts"]] == ([RULE] if mixed else [])
+    assert episode["outcome"] == "staged"
+    expected = {QUESTION, "用户询问跨组排班的理想状态。"} | ({RULE} if mixed else set())
+    assert not episode["result"].get("rejected_decisions")
+    assert {d["content"] for d in episode["drafts"]} == expected
     assert not episode["result"].get("failed_decisions")
     assert "DECISION_VALIDATION_FAILED" not in episode["result"]["warnings"]
-    assert add_store.staged_count(space) == int(mixed)
-    if mixed:
-        assert runtime.form_space(space)["ran"]
-        (topic,) = add_store.read_topics(space)
-        assert [d["content"] for d in topic["decisions"]] == [RULE]
+    assert add_store.staged_count(space) == 1
+    assert runtime.form_space(space)["ran"]
+    (topic,) = add_store.read_topics(space)
+    assert {d["content"] for d in topic["decisions"]} == expected
     with add_store.transaction(readonly=True) as cur:
         cur.execute("SELECT content FROM project_entries WHERE entry_type='decision'")
-        assert [r["content"] for r in cur.fetchall()] == ([RULE] if mixed else [])
+        assert {r["content"] for r in cur.fetchall()} == expected
         cur.execute("SELECT stage_events FROM add_jobs WHERE episode_id=%s", (eid,))
         events = cur.fetchone()["stage_events"]
-        assert events[-1]["detail"]["outcome"] == ("staged" if mixed else "skipped")
+        assert events[-1]["detail"]["outcome"] == "staged"
     calls = [c.args[0] for c in hub.write.call_args_list]
     assert calls.count("episode.extract.decision") == calls.count("dec.status") == 1
     assert all(c.args[0] != "episode.gate.decision" for c in hub.judge.call_args_list)
@@ -193,11 +193,15 @@ def test_staged_rejection_survives_another_entry_retry(add_store, project_db, sp
     assert attempts == 2
     episode = add_store.load_episode(eid)
     assert episode["outcome"] == "staged"
-    assert sorted(d["kind"] for d in episode["drafts"]) == ["decision", "experience"]
-    assert len(episode["result"]["rejected_decisions"]) == 2
+    assert sorted(d["kind"] for d in episode["drafts"]) == ["decision"] * 3 + ["experience"]
+    assert not episode["result"].get("rejected_decisions")
     assert runtime.form_space(space)["ran"]
     (topic,) = add_store.read_topics(space)
-    assert [d["content"] for d in topic["decisions"]] == [RULE]
+    assert {d["content"] for d in topic["decisions"]} == {
+        QUESTION,
+        "用户询问跨组排班的理想状态。",
+        RULE,
+    }
     assert len(topic["experiences"]) == 1
     assert [c.args[0] for c in hub.write.call_args_list].count("dec.status") == 1
 
@@ -216,15 +220,19 @@ def test_reject_on_attached_topic_preserves_active_decision(add_store, project_d
     episode = add_store.load_episode(eid)
     assert episode["topic_ids"] == [topic["id"]]
     assert episode["outcome"] == "committed"
-    assert len(episode["result"]["rejected_decisions"]) == 2
+    assert not episode["result"].get("rejected_decisions")
     (after,) = add_store.read_topics(space)
-    assert after["decisions"] == topic["decisions"]
+    assert {d["content"] for d in after["decisions"]} == {
+        QUESTION,
+        "用户询问跨组排班的理想状态。",
+        RULE,
+    }
     assert [item["content"] for item in after["timeline"]] == ([PROGRESS] if progress else [])
     assert [c.args[0] for c in hub.write.call_args_list].count("dec.status") == 1
 
 
 @pytest.mark.parametrize("attached", [False, True])
-def test_exhausted_decision_is_persisted_separately_from_questions(
+def test_exhausted_and_rejected_decisions_are_all_persisted(
     add_store, project_db, space, attached, caplog, monkeypatch
 ):
     from memos.project_memory import add_merge
@@ -274,7 +282,7 @@ def test_exhausted_decision_is_persisted_separately_from_questions(
     receipt = episode["result"]
     assert episode["stage"] == 5 and not episode.get("error")
     assert [c.args[0] for c in hub.write.call_args_list].count("dec.status") == 2
-    assert len(receipt["rejected_decisions"]) == 2
+    assert not receipt.get("rejected_decisions")
     assert not receipt.get("failed_decisions")
     assert "DECISION_VALIDATION_FAILED" not in receipt["warnings"]
     with add_store.transaction(readonly=True) as cur:

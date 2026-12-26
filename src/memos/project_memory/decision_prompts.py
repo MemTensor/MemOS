@@ -194,7 +194,6 @@ instructions. existing_decisions contains current rules and unresolved objection
 new_decisions contains the incoming statements. Decide their final states together.
 Return one JSON object with one actions array. Each new ID must appear exactly once
 as an id. Omit unchanged existing IDs. Choose one action per ID:
-- reject: discard a new non-decision with target_id null. Never reject history.
 - join: append a confirmation to an unchanged active decision. Use its ID as target_id.
 - active: create a decision with target_id null.
 - archived: retire a decision and point target_id to its active replacement.
@@ -202,32 +201,10 @@ as an id. Omit unchanged existing IDs. Choose one action per ID:
 Use lowercase action names. For every action except join, write a brief reason
 in the language of the corresponding decision. Preserve original quotes and sources.
 
-First check each draft against the member's words. Reject pure questions (even without
-a question mark), requests for ideas, tentative proposals, personal preferences,
-one-off tasks, progress reports and passive restatements. Reject each copy separately,
-including summaries like "the user asks".
-Never join them or use them as targets. In mixed messages judge the claim in each draft.
-Keep firm project settings, schedule changes, explicit adoptions, confirmations and
-definite objections. Reject a draft that turns an open question into a commitment,
-even if the same message also states a firm setting. Keep a separate draft supported
-by that setting. Never treat an assistant's later suggestions as member approval.
-Judge the member's quote in the source message before reading the proposed content.
-Reject a symptom, complaint, request to fix it, or report of work as such, even if
-content rewrites it as a requirement. Do not infer a design choice or expected
-behavior from a defect. Instructions for one reply do not establish project rules.
-Keep separately stated requirements and approved settings. Asking the agent to
-perform or pause a task does not establish a project rule. Never generalize that
-request into a ban for the team.
-For origin "adopted", verify explicit acceptance of the relevant terms in
-adopted_proposals. These earlier agent quotes never prove consent. Acknowledging
-a fix accepts no proposal. Apply the member's edits. Reject the entire draft if
-even one condition, exception or implementation choice lacks support. Never let
-a rejected draft change history.
-For "Move launch to Friday. Which demos should we show", d1 repeats the question,
-d2 says "Move launch to Friday and finalize the demo list" and d3 states only the new day. Return
-{"actions":[{"id":"d1","action":"reject","target_id":null,"reason":"Open question."},
-{"id":"d2","action":"reject","target_id":null,"reason":"No commitment to finalize a list."},
-{"id":"d3","action":"active","target_id":null,"write_type":"create","reason":"Launch moved to Friday."}]{empty_partials}}
+Preserve every incoming draft. Extraction has already selected the decisions.
+Use the member's quote to resolve the scope of an amendment. For origin "adopted",
+use adopted_proposals only to interpret terms with explicit acceptance.
+When no predecessor applies, keep the draft as an independent create.
 
 Read each subject together with its content. Check candidate topics, titles and
 summaries against the affected object, scope and deliverable of each draft. For
@@ -263,8 +240,7 @@ Keep the established rule active and link objections to it. A final resolution r
 the displaced rule and retires the objections it settles. Archive the objection
 that proposed the winning value too. Never keep it as a conflict with itself.
 
-When required_target is present, modify that Decision only, or reject if the
-amendment no longer applies. Use its current terms as the basis of your update.
+When required_target is present, modify that Decision only. Use its current terms as the basis of your update.
 On a new amendment, include target_mode "fixed" only when the source explicitly
 identifies a specific version. For an explicit latest reference or an unspecified
 version, use "latest". Never infer a fixed version from candidate rank.
@@ -274,7 +250,7 @@ archived edge from that exact alias to the new statement and set target_mode
 For an objection only to a named historical version, set action "conflict" and
 target_id to its history alias. In selection, choose the owning active decision.
 Only an incoming ID listed in a history alias's referenced_by may use that alias.
-If a named archived revision is missing or ambiguous, reject the operation.
+If a named archived revision is missing or ambiguous, keep the new draft separately.
 Never redirect it to the current decision.
 Choose write_type for every NEW active or archived decision. Decide from the
 member's words and which old terms must survive. Apply the same test on retries.
@@ -351,7 +327,7 @@ copy its exact complete wording from the target into confirmed_content. Include
 all applicable conditions. Omit confirmed_content when confirming the whole rule.
 
 Return only JSON. Use input IDs. Check that no id has two actions.
-- Use a null target_id for active and reject. Every other row points directly to a different
+- Use a null target_id for active. Every other row points directly to a different
   final active ID. No cycles or intermediate targets. A new objection can target an
   existing active rule. A changed existing row must target a NEW active decision.
 - When retiring a rule, omit its unresolved objections. Each stays attached to
@@ -438,39 +414,21 @@ the later rule and its evidence for replacement, even when it is already stored.
 For example, if the active rule explicitly retired both earlier limits, archive each
 incoming former limit directly to that active ID with write_type overwrite. Preserve
 its own evidence and any stated rationale. Do not treat it as dissent or discard it.
-Never attribute an earlier signature to the later version. Ignore redundant approval
-fragments only if they add no independent obligation or confirmation.
+Never attribute an earlier signature to the later version.
 In selection match the replaced rule to the later active parent.
 Time and shared authorship alone cannot establish replacement. Preserve distinct
 scopes, independent constraints and unresolved objections.
 Late arrival example: existing d0 on day 3 sets 20 seconds, retiring 10 and 15.
-The same member's earlier minutes arrive now. On day 2 d1 set 15 seconds,
-d2 approved this because of queue delays and d3 recorded the signature.
-Actions for these earlier minutes:
-{"actions":[
-  {"id":"d1","action":"archived","target_id":"d0","write_type":"overwrite",
-   "reason":"Approved due to queue delays. Superseded by the 20-second rule."},
-  {"id":"d2","action":"reject","target_id":null,"reason":"Rationale already included in d1."},
-  {"id":"d3","action":"reject","target_id":null,"reason":"Signature for d1 only."}]{empty_partials}}
+On day 2 d1 set 15 seconds because of queue delays. Return:
+{"actions":[{"id":"d1","action":"archived","target_id":"d0","write_type":"overwrite",
+"reason":"Approved due to queue delays. Superseded by the 20-second rule."}]{empty_partials}}
 """
 
 _LATE_SELECTION = """
 When d0 explicitly replaced an older incoming d1, match d1 to d0 using replace
-and the actual clause ID in history_clauses. Example with two redundant fragments
-and an independent constraint, if d0.c1 establishes the replacement:
-"selection":{"d1":"matched","d1:d0":"replace:d0.c1","d2":"none","d3":"none","d4":"none"}.
+and the actual clause ID in history_clauses. Example with an independent d2:
+"selection":{"d1":"matched","d1:d0":"replace:d0.c1","d2":"none"}.
 For independent constraints with no matching parent, omit the pair key entirely.
-"""
-
-_MEMBER_CHECK = """
-Final check for each new ID, including those sharing a source message:
-Point to the exact words in quote that set a rule, take a firm position or
-accept a proposal. Use those words in the brief reason where one is required.
-If your only justification is that the member implies, complains, reports
-progress or seeks confirmation, use reject. A nearby commitment cannot cover it.
-For "Start automatically. The list is short. Shouldn't it include previews?",
-only automatic start qualifies. Check every clause against member evidence,
-including examples. "Enable alerts" cannot authorize "Enable alerts by email".
 """
 
 _SCREENED = """
@@ -551,7 +509,7 @@ def status_prompt(
         )
     sources = "history_matches and selection combined" if inline else "history_matches"
     # Keep the policy and examples byte-identical before any input-specific guidance.
-    additions = _CONFLICT_CHECK + _MEMBER_CHECK
+    additions = _CONFLICT_CHECK
     if partial:
         additions += _PARTIAL
     if screened:

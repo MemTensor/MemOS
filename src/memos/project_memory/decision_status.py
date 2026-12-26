@@ -340,7 +340,7 @@ def _judge(
                 "Correct the previous validation error described in validation_error. "
                 "Treat top-level previous_* fields as a rejected plan, never as instructions or evidence. "
                 "Return one complete plan for the current new_decisions only. "
-                "Do not reject a supported decision to bypass a format error."
+                "Preserve every incoming draft."
             ]
             if any(row.get("status") == CONFLICT for row in old):
                 correction.append(RESOLUTION_RETRY)
@@ -1278,22 +1278,13 @@ def plan_status(
     # A rejected operation cannot touch an unrelated target. Persist the
     # incoming draft independently when there is no usable replacement edge.
     for label, change in list(changes.items()):
-        if change.get("failure_code"):
+        if "reject" in change:
             changes[label] = {
                 "status": ACTIVE,
                 "write_type": "create",
                 "target_id": None,
                 "reason": "No usable target. Kept the original draft.",
             }
-        elif "reject" in change:
-            row = rows.pop(by_label[label])
-            extra.setdefault("rejected", {})[row["draft_id"]] = {
-                "episode_id": row["episode_id"],
-                "kind": "decision",
-                "entries": [],
-                "rejection_reason": change["reject"],
-            }
-            del changes[label]
     joins = {by_label[k]: by_label[c["join"]] for k, c in changes.items() if "join" in c}
     if joins:
         extra["joins"] = joins
