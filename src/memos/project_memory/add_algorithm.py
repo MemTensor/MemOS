@@ -30,7 +30,9 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
-FORMATION_BATCH_SIZE = 50
+# Leave room for every Episode to produce its own named cluster and
+# deliverable, including UUIDs, within a 4k output budget.
+FORMATION_BATCH_SIZE = 12
 
 
 # Sibling work in one module shares vocabulary, so recall alone cannot separate it.

@@ -373,8 +373,8 @@ def test_flush_visits_each_ready_episode_once_across_pages(store, project_db, ke
     result = runtime.flush("test")
     formation = result["formation"]
     assert formation["ran"], result
-    assert list(map(len, batches)) == [50, 2]
-    assert batches[0] | batches[1] == ready
+    assert list(map(len, batches)) == [12, 12, 12, 12, 4]
+    assert set().union(*batches) == ready
     kept = batches[0] if keep_first_page else set()
     assert set(formation["moved"]) == ready - kept
     assert formation["staged"] == len(ready)
