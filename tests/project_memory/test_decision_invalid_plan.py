@@ -405,3 +405,33 @@ def test_overwrite_never_accepts_rewritten_text_even_on_retry():
     result = judge_batch(hub, [event("d0", 1)], [event("d1", 2)], isolate_actions=True)
     assert "d0" not in result and "reject" in result["d1"]
     assert "remove updated_content" in hub.write.call_args.args[2]["validation_error"]
+
+
+def test_one_correction_identifies_each_malformed_overwrite_in_the_batch():
+    first = dict(change("d2", "active"), write_type="overwrite")
+    second = dict(change("d3", "active"), write_type="overwrite")
+    edges = [change("d0", "archived", "d2"), change("d1", "archived", "d3")]
+    hub = Mock()
+    hub.write.side_effect = [
+        {
+            "actions": [
+                *edges,
+                dict(first, updated_content="first"),
+                dict(second, inherit_from=["d1"]),
+                dict(change("d4", "active"), write_type="create"),
+            ]
+        },
+        {"actions": [*edges, first, second]},
+    ]
+    result = judge_batch(
+        hub,
+        [event("d0", 1), event("d1", 1)],
+        [event("d2", 2), event("d3", 2), event("d4", 2)],
+        isolate_actions=True,
+    )
+    feedback = hub.write.call_args.args[2]
+    assert [r["id"] for r in feedback["new_decisions"]] == ["d2", "d3"]
+    assert "d2: remove updated_content" in feedback["validation_error"]
+    assert "d3: remove inherit_from" in feedback["validation_error"]
+    assert result["d4"]["write_type"] == "create"
+    assert all(result[k]["write_type"] == "overwrite" for k in ("d2", "d3"))

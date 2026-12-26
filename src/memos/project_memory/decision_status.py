@@ -522,11 +522,18 @@ def _ordered_reason(row: dict, *, retired: bool) -> str:
     return "Superseded by a later revision." if retired else "Replaces the previous revision."
 
 
-def _check_overwrite(key: str, item: dict) -> None:
-    if conflicts := overwrite_conflicts(item):
+def _check_overwrites(actions: dict[str, dict]) -> None:
+    """A single correction round must cover all malformed overwrites in this plan."""
+    fixes = [
+        f"{key}: remove {', '.join(fields)}"
+        for key, item in actions.items()
+        if item.get("write_type") == "overwrite" and (fields := overwrite_conflicts(item))
+    ]
+    if fixes:
         raise ModelError(
-            f"dec.status {key}: for write_type=overwrite remove {', '.join(conflicts)}. "
-            "Use the incoming content unchanged. If earlier terms must survive, use "
+            "dec.status conflicting fields for write_type=overwrite. "
+            + ". ".join(fixes)
+            + ". Use the incoming content unchanged. If earlier terms must survive, use "
             "write_type=modify with complete updated_content and inherit_from. "
             "Omit scope_from and scope_quote."
         )
@@ -562,7 +569,7 @@ def _validate_writes(changes: dict, known: dict, pending: set) -> None:
             # Only an explicit retirement edge establishes a replacement.
             # Run the same scope, evidence and chronology checks as overwrite.
             item["write_type"] = "overwrite"
-            _check_overwrite(key, item)
+            _check_overwrites({key: item})
         if kind == "modify":
             if item["status"] == ACTIVE and not parents:
                 raise ModelError(
@@ -604,13 +611,13 @@ def _validated_status(
     joins = {}
     confirmations = {}
     rejected = {}
-    for key, item in _actions_by_id(result, known, pending).items():
+    actions = _actions_by_id(result, known, pending)
+    _check_overwrites(actions)
+    for key, item in actions.items():
         if key not in pending and known[key]["status"] == CONFLICT and item["action"] == "conflict":
             # An unresolved objection always belongs to the version it disputes.
             # Older prompts asked the model to move it to the successor.
             continue
-        if item.get("write_type") == "overwrite":
-            _check_overwrite(key, item)
         if {"updated_content", "inherit_from"} & item.keys() and (
             item["action"] != "active" or {"scope_from", "scope_quote"} & item.keys()
         ):
