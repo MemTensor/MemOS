@@ -268,15 +268,20 @@ _AUTO_FORMATION = """NOT (COALESCE(j.organize_result, '{}'::jsonb) ? 'formation_
     AND j.organize_result->'staged'->>'status' IS DISTINCT FROM 'moved'"""
 
 
-def read_space(lock: bool) -> str:
-    return f"""SELECT s.*, s.clear_time AS cleared_at, s.last_formation_time AS last_formation_at,
-           (SELECT COUNT(*) FROM add_jobs j
+_FORMATION_COUNT = f"""(SELECT COUNT(*) FROM add_jobs j
              WHERE j.space_id = s.id AND {staged_jobs("j")}
                AND {_AUTO_FORMATION}
                AND (s.last_formation_time IS NULL
                     OR j.update_time > s.last_formation_time
                     OR j.organize_result->'staged'->>'awaiting_formation'='true'))
-           AS staged_since_last_formation,
+           AS staged_since_last_formation,"""
+
+
+def read_space(lock: bool) -> str:
+    # Only the unlocked Formation scan needs the backlog count. Writers take this
+    # lock before every publication, so avoid visiting add_jobs for the Space gate.
+    return f"""SELECT s.*, s.clear_time AS cleared_at, s.last_formation_time AS last_formation_at,
+           {"" if lock else _FORMATION_COUNT}
            clock_timestamp() AS commit_clock
     FROM spaces s WHERE s.id = %s {"FOR UPDATE OF s" if lock else ""}"""
 
