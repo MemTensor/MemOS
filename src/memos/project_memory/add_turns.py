@@ -89,8 +89,11 @@ def _tool_lines(messages: list[dict[str, Any]]) -> list[str]:
     return lines
 
 
-def turn_skeleton(messages: list[dict[str, Any]]) -> str:
-    """The member's words, the tool calls and the Agent's replies, each section when present."""
+def turn_skeleton(messages: list[dict[str, Any]], *, for_prompt: bool = False) -> str:
+    """Render a Turn with English labels while preserving the source messages.
+
+    Keep for_prompt for existing callers. Storage and prompts now use the same labels.
+    """
     member = "\n".join(
         message["content"].strip()
         for message in messages
