@@ -1,8 +1,8 @@
-"""项目记忆（memory view `project`）的数据结构。
+"""Data structures for the project memory view.
 
-Add 流水线与合并规则在内存里用的决策、经验、Episode、消息等；落库在 PostgreSQL 的关系表。
-- 决策的样子照《决策抽取 · 维护 · 冲突处理 模块方案评审》§2.3；
-  经验的样子照《经验抽取 · 验证 · 维护 模块方案评审》§2.3。
+Add and merge operate on decisions, experiences, Episodes and messages in memory.
+PostgreSQL stores them in relational tables. Decision and experience records follow
+section 2.3 of their respective extraction and maintenance design reviews.
 """
 
 from __future__ import annotations
@@ -34,7 +34,7 @@ ROLE_MEMBER = "member"
 ROLE_AGENT = "agent"
 ROLE_TOOL = "tool"
 
-# 经验动作（经验方案 §5.2）
+# Experience actions (section 5.2 of the experience design)
 EXP_ADD = "add"
 EXP_UPDATE = "update"
 EXP_CONFIRM = "confirm"
@@ -51,12 +51,12 @@ def new_uuid() -> str:
 
 
 def stable_uuid(key: str) -> str:
-    """同一个键永远得到同一个 UUID（索引节点、去重用）。"""
+    """Return a stable UUID for a key used in indexing and deduplication."""
     return str(uuid.uuid5(uuid.NAMESPACE_URL, f"memos-project-memory:{key}"))
 
 
 def time_key(t: Any) -> float:
-    """ISO 时间转成可比较的数：带不带时区都行（不带的按 UTC 算），解析不了的排最前。"""
+    """Sort ISO times numerically. Assume UTC for naive values and sort invalid ones first."""
     if not t:
         return float("-inf")
     try:
@@ -69,7 +69,7 @@ def time_key(t: Any) -> float:
 
 
 def later(a: Any, b: Any) -> Any:
-    """两个时间取较晚的（空值让给另一个）。"""
+    """Return the later time, preferring a nonempty value."""
     if not a:
         return b
     if not b:
@@ -78,7 +78,7 @@ def later(a: Any, b: Any) -> Any:
 
 
 def as_list(v: Any) -> list[str]:
-    """字符串或字符串数组统一成数组（成员 ID、Agent ID 用）。"""
+    """Normalize a single member or Agent ID or a list of IDs to a list."""
     if isinstance(v, list | tuple):
         return [str(x) for x in v if x]
     return [str(v)] if v else []
@@ -96,9 +96,9 @@ class Space:
     space_id: str
     space_name: str
     instructions: str = ""
-    # 所属项目：建空间时取自请求，之后不变
+    # The project supplied at Space creation never changes.
     project_id: str = ""
-    # 清空主题时加 1；受理时记下，整理写库前核对，清空前提交的任务不再写回（PRD）
+    # Clearing Topics advances the epoch. Check it before writes to reject older jobs.
     epoch: int = 0
     create_time: str = field(default_factory=now_iso)
     update_time: str = field(default_factory=now_iso)
@@ -136,12 +136,12 @@ class Space:
         }
 
 
-# ── 会话 ───────────────────────────────────────────────────────────────────
+# Conversation
 
 
 @dataclass
 class Msg:
-    """一条会话消息。成员的话、Agent 回复、工具返回分三类（决策只读前两类，经验三类都读）。"""
+    """Decisions use member and Agent messages. Experiences also use tool results."""
 
     id: str
     role: str  # member | agent | tool
@@ -152,7 +152,9 @@ class Msg:
     tool_name: str = ""
     tool_args: str = ""
     tool_call_id: str = ""
-    notes: list[dict[str, Any]] = field(default_factory=list)  # Agent 当场写的经验稿
+    notes: list[dict[str, Any]] = field(
+        default_factory=list
+    )  # Experience notes written by the Agent
     seq: int = 0
     node_id: str = ""
 
@@ -189,30 +191,30 @@ class Source:
 
 @dataclass
 class Episode:
-    """同一会话里连续做一件事的一段。决策与经验共用。"""
+    """A contiguous task in a conversation, shared by decisions and experiences."""
 
     id: str
     space_id: str
     conversation_id: str
     message_ids: list[str] = field(default_factory=list)
-    # open 开着 | closed 已整理 | pending 整理失败待重试 | failed 重试也失败 | deferred 归属不清、
-    # 等同一会话的下一段一起判 | discarded 清空或删除后丢弃
+    # open: accumulating, closed: organized, pending: retry due, failed: retries exhausted.
+    # Defer unclear assignments until the next Episode. Discard after clearing or deletion.
     state: str = "open"
     closed_reason: str = ""
-    topic_ids: list[str] = field(default_factory=list)  # 归属的 Topic，可多个
-    prev_message_ids: list[str] = field(default_factory=list)  # 上一段最后一轮
-    prev_space_id: str = ""  # 上一轮借自别的 Space 时（会话首次写入这个 Space）
-    epoch: int = 0  # 受理时 Space 的 epoch
-    retries: int = 0  # 整理失败的次数
-    deferred: bool = False  # 已经因归属不清暂缓过一次
+    topic_ids: list[str] = field(default_factory=list)  # Assigned Topics
+    prev_message_ids: list[str] = field(default_factory=list)  # Last Turn of the previous Episode
+    prev_space_id: str = ""  # Source Space of a borrowed Turn on first write
+    epoch: int = 0  # Space epoch at acceptance
+    retries: int = 0  # Failed attempts to organize the Episode
+    deferred: bool = False  # Already deferred once for unclear assignment
     task_ids: list[str] = field(default_factory=list)
-    agent_id: Any = ""  # 字符串，或群聊多 Agent 时的数组（PRD：原样记录）
+    agent_id: Any = ""  # Preserve a single ID or a list of Agents in a group chat
     create_time: str = field(default_factory=now_iso)
-    # 运行时填充
+    # Populated at runtime
     messages: list[Msg] = field(default_factory=list)
     prev: list[Msg] = field(default_factory=list)
-    skip_reason: str = ""  # 归主题跳过的原因，如 unclear
-    fence: Any = None  # 写库前调用，返回 False 表示 Space 已删除或已清空、主题已删除
+    skip_reason: str = ""  # Reason for skipping assignment, e.g. unclear
+    fence: Any = None  # Reject writes after Space deletion or clearing, or Topic deletion
 
     @property
     def members(self) -> list[Msg]:
@@ -271,7 +273,7 @@ class Episode:
         )
 
 
-# ── 主题 ───────────────────────────────────────────────────────────────────
+# Topics
 
 
 @dataclass
@@ -326,7 +328,7 @@ class Topic:
         )
 
 
-# ── 决策 ───────────────────────────────────────────────────────────────────
+# Decisions
 
 
 @dataclass
@@ -407,12 +409,12 @@ class HistoryItem:
 
 
 class InvariantError(AssertionError):
-    """三条不变式之一被破坏。写入前自检，不通过就不写。"""
+    """A failed pre-write invariant check prevents the write."""
 
 
 @dataclass
 class Decision:
-    """一条决策 = 一条 Memory 节点。`memory` = 当前结论。"""
+    """A decision occupies one memory node with the current conclusion as its content."""
 
     id: str = field(default_factory=new_uuid)
     space_id: str = ""
@@ -427,10 +429,10 @@ class Decision:
     category: str = ""
     reason: str = ""
     user_labels: dict[str, str] = field(default_factory=dict)
-    rev: int | None = None  # 读出时库里的版本（SQLite 的 rev），写回时做条件更新；不落库
+    rev: int | None = None  # Transient revision at read time for conditional updates
 
     def items(self) -> dict[str, ConflictItem]:
-        """在用的各项 I(D)：current、c1、c2……（给第二次调用、也给代码护栏用）。"""
+        """Return active items I(D) (current, c1, c2, ...) for the second call and checks."""
         out = {
             "current": ConflictItem(0, self.content, self.time, list(self.user_ids), self.sources)
         }
@@ -457,10 +459,14 @@ class Decision:
         for grp in [self.user_ids] + [c.user_ids for c in self.conflicts]:
             for u in grp:
                 if u in seen:
-                    raise InvariantError(f"不变式 1：成员 {u} 同时属于两项结论")
+                    raise InvariantError(
+                        f"Invariant 1 violated: member {u} supports two conclusions"
+                    )
                 seen.add(u)
         if not self.user_ids:
-            raise InvariantError("不变式 3：当前结论至少有一位支持者")
+            raise InvariantError(
+                "Invariant 3 violated: the current conclusion needs at least one supporter"
+            )
 
     def to_project(self) -> dict[str, Any]:
         return {
@@ -501,11 +507,11 @@ class Decision:
 
     @property
     def index_text(self) -> str:
-        """索引文本 = 当前结论 + 各项不一致结论（决策方案 §5.2）。"""
+        """Index the current conclusion and all conflicts (decision design, section 5.2)."""
         return "\n".join([self.content] + [c.content for c in self.conflicts])
 
 
-# ── 经验 ───────────────────────────────────────────────────────────────────
+# Experiences
 
 
 MERGE_CARD_FIELDS = (
@@ -523,7 +529,7 @@ CARD_FIELDS = (*MERGE_CARD_FIELDS, "anchors")
 
 @dataclass
 class ExperienceCard:
-    """经验卡片。一行的样子照经验方案 §2.3：卡片字段在 `info`，检索键在顶层。"""
+    """Experience card with fields in info and top-level retrieval keys (section 2.3)."""
 
     id: str = field(default_factory=new_uuid)
     space_id: str = ""
@@ -551,7 +557,7 @@ class ExperienceCard:
     node_status: str = "activated"  # activated | archived
     sources: list[dict[str, Any]] = field(default_factory=list)
     history: list[dict[str, Any]] = field(default_factory=list)
-    rev: int | None = None  # 同 Decision.rev
+    rev: int | None = None  # Same as Decision.rev
 
     @property
     def memory_text(self) -> str:
@@ -632,7 +638,7 @@ class ExperienceCard:
         )
 
     def has_evidence(self) -> bool:
-        """成功与失败均须有相应的作证来源和验证引文。"""
+        """Both success and failure need a matching evidence source and validation quote."""
         return (
             self.exp_status in (EXP_VERIFIED, EXP_FAILED)
             and self.signal in ("test", "build", "review", "user")
@@ -640,13 +646,13 @@ class ExperienceCard:
         )
 
 
-# ── 任务状态（GET /product/scheduler/status 的项目记忆部分） ─────────────────
+# Project task status returned by GET /product/scheduler/status
 
 
 class ProjectTaskView(BaseModel):
-    """任务在这个项目里留下的记忆视图（memory_views.project）。"""
+    """Project memory left by a task in memory_views.project."""
 
-    memory_ids: list[str] = Field(default_factory=list)  # 提交回执里的主题
+    memory_ids: list[str] = Field(default_factory=list)  # Topics from the commit receipt
     # Messages of this Task still waiting in an open Episode (0 once every Episode closed).
     open_episode_messages: int = 0
     metrics: dict[str, Any] | None = None  # timing and attributed model usage

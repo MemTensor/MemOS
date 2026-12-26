@@ -10,6 +10,10 @@ _ROOT = Path(__file__).resolve().parents[2] / "src" / "memos"
 
 def test_add_storage_sources_are_in_english():
     paths = [
+        _ROOT / "configs/project_memory_limits.yaml",
+        _ROOT / "configs/project_memory_limits.py",
+        _ROOT / "project_memory/config.py",
+        _ROOT / "project_memory/types.py",
         _ROOT / "project_dbs/sql/postgres_init.sql",
         _ROOT / "project_dbs/sql.py",
         _ROOT / "project_dbs/item.py",
