@@ -264,3 +264,59 @@ def test_experience_prompt_distinguishes_team_rules_and_progress():
         "Discard it if it merely restates a team decision (decision) or task progress (timeline)"
         in system[checks:]
     )
+
+
+@pytest.mark.parametrize("budget", [300, 10000])
+def test_experience_merge_keeps_the_source_request_after_a_language_switch(budget):
+    request = "请检查导出。"
+    answer = "先查连接池上限"
+    later = "Now check the build."
+    messages = [
+        row("q", "user", request, turn_id="1"),
+        row("a", "assistant", answer, turn_id="1"),
+        row("b", "user", later, turn_id="2"),
+        row("c", "assistant", "Build report. " * 30, turn_id="2"),
+    ]
+    draft = {
+        "kind": "experience",
+        "message_id": "a",
+        "content": answer,
+        "quote": answer,
+        "card": {"task": "导出超时", "problem": "连接不足", "apply_steps": "1. " + answer},
+    }
+    hub = Writer(
+        {"episode_summary": "导出", "drafts": [draft]}, {"episode_summary": "Build", "drafts": []}
+    )
+    result = extract_episode(
+        hub, {"id": "episode"}, messages, input_budget=budget, entry_types={"experience"}
+    )
+    assert result["user_language_sample"] == later
+    (extracted,) = result["drafts"]
+    plan = _experience_plan()
+    episode = plan["assignments"][0]["episodes"][0]
+    episode.update(drafts=[extracted], user_language_sample=later)
+    seen = []
+
+    class Hub:
+        def write(self, scope, prompt, inputs, placeholders):
+            seen.append(json.loads(placeholders["{{new_card}}"]))
+            return [{"action": "add", "target_id": None, "card": None, "reason": "independent"}]
+
+    prepare_merge(Hub(), plan)
+    assert seen[0]["user_language_sample"] == request
+    assert "user_language_sample" not in extracted["card"]
+
+
+def test_language_fallback_excludes_newer_requests_in_a_backfilled_conversation():
+    earlier = row("q", "user", "请检查导出。", chat_time="2026-11-18")
+    future = row("future", "user", "Switch to the build.", chat_time="2026-11-20")
+    messages = [row("m", "user", "pytest -q", chat_time="2026-11-19")]
+    hub = Writer({"episode_summary": "", "drafts": []})
+    extract_episode(
+        hub,
+        {"previous": {"user_language_sample": future["content"]}},
+        messages,
+        [earlier, future],
+        entry_types={"experience"},
+    )
+    assert hub.inputs(experience.SCOPE)[0]["user_language_sample"] == earlier["content"]

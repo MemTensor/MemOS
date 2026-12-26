@@ -603,7 +603,7 @@ def _prepare_experience(
     if experience_prefilter_enabled():
         pending = _relevant_cards(hub, card, pending, context)
     # Language is only a writing instruction. Keep it out of the relevance judgment.
-    if sample := episode.get("user_language_sample"):
+    if sample := draft.get("user_language_sample", episode.get("user_language_sample")):
         context[card.id]["user_language_sample"] = experience.redact(sample)[:120]
     retries = dict.fromkeys(draft.get("experience_actions", {}), draft["draft_id"])
     if pending or not replies:

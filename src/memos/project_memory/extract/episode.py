@@ -20,6 +20,7 @@ from memos.project_memory._experience_language import user_sample
 from memos.project_memory.add_evidence import (
     anchor_keys,
     collect_anchors,
+    message_witnesses,
     statement_key,
     timeline_order,
     unwitnessed_tokens,
@@ -454,8 +455,16 @@ def extract_episode(
     # S2 can run before its predecessor finishes. Prefer actual user words when available,
     # then the persisted sample for a run of Episodes containing only Agent or tool turns.
     sample = ""
+    member_samples = {}
     if experience.KIND in enabled:
-        sample = user_sample(prior) or (previous.get("user_language_sample") or "")[:120]
+        eligible = [
+            row
+            for row in previous_messages
+            if latest == float("-inf") or time_key(row.get("chat_time")) <= latest
+        ]
+        sample = user_sample(eligible)
+        if not sample and len(eligible) == len(previous_messages):
+            sample = (previous.get("user_language_sample") or "")[:120]
     windows = _windows(current, messages, input_budget)
     choices, aliases = (
         _anchor_choices(anchors) if enabled & {"decision", "experience"} else ([], {})
@@ -609,7 +618,10 @@ def extract_episode(
             # Recompute even on checkpoint resume, before clipping, and never borrow from
             # a later window when earlier work was requested in a different language.
             if experience.KIND in enabled:
-                sample = user_sample(window) or sample
+                for row in window:
+                    if row["role"] in ("user", "member"):
+                        sample = user_sample([row]) or sample
+                        member_samples[row["id"]] = sample
             # An interrupted run resumes at the window after the last completed one; the window
             # it was in keeps the kinds and the summary it already finished.
             if index <= done:
@@ -826,6 +838,15 @@ def extract_episode(
             notes,
             input_budget,
         )
+        # S4 sees drafts without the conversation. Only store an override when
+        # the source Turn used a different request from the Episode's last one.
+        witnesses = message_witnesses(messages)
+        for draft in distinct:
+            if draft["kind"] == experience.KIND:
+                member = witnesses[draft["source_refs"][0]["message_id"]]
+                request = member_samples.get(str(member["message_id"]), "")
+                if request != sample:
+                    draft["user_language_sample"] = request
     dropped += len(drafts) - len(distinct)
     drafts = distinct
     result.update(

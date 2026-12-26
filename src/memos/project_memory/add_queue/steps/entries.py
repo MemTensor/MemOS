@@ -181,7 +181,9 @@ class EntryStep(AddStep):
                     if reason in SKIP_REPAIR or (skipped and draft_id in skipped):
                         repaired[draft_id] = draft
                         continue
-                    sample = episode.get("user_language_sample") or ""
+                    sample = (
+                        draft.get("user_language_sample", episode.get("user_language_sample")) or ""
+                    )
                     if draft.get("kind") == "timeline" and draft.get("source_refs"):
                         # An earlier Turn may have a different request from the last one.
                         if samples is None:

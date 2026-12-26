@@ -466,3 +466,22 @@ def test_legacy_draft_counts_cannot_block_either_draft(monkeypatch):
     assert not result.error
     changes = result.data["changeset"]
     assert not changes.get("deferred_failures")
+
+
+def test_experience_repair_follows_its_source_request_after_a_language_switch():
+    draft = {
+        "kind": "experience",
+        "draft_id": "d",
+        "content": "分批导出",
+        "quote": "分批导出",
+        "user_language_sample": "请检查导出。",
+    }
+    episode = {"id": "episode", "drafts": [draft], "user_language_sample": "Now publish it."}
+    data = {
+        "topic_plan": {"staging_episode": episode},
+        "retry": {"round": 1, "drafts": [{"draft_id": "d", "reason": "unsupported"}]},
+    }
+    hub = RepairHub({"draft": {}})
+    job = _job(organize_result=JsonPart.model_validate(data))
+    _step(EntryStep, hub)._repair(job, job.organize_result.model_dump())
+    assert hub.calls[0][1]["user_language_sample"] == draft["user_language_sample"]
