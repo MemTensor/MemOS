@@ -4,8 +4,9 @@ import asyncio
 
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeoutError
 from contextvars import copy_context
-from threading import BoundedSemaphore
+from threading import BoundedSemaphore, Event
 from time import monotonic
 from typing import TYPE_CHECKING
 
@@ -14,7 +15,7 @@ from memos.log import get_logger
 from memos.project_dbs.item import EntryStatus
 from memos.project_dbs.pool import db_context, db_deadline
 from memos.project_memory.index import Vector, reciprocal_rank, terms
-from memos.project_memory.store import Hit, PendingEmbedding, RetrievalUnavailableError, Scope
+from memos.project_memory.store import ChannelRead, Hit, RetrievalUnavailableError, Scope
 from memos.project_memory.types import time_key
 from memos.project_memory.views import budget
 
@@ -173,15 +174,17 @@ class ProjectRetrieval:
         self.embed = embed
         self.providers = ThreadPoolExecutor(max_workers=8, thread_name_prefix="memos-project")
         self.provider_slots = BoundedSemaphore(8)
+        self.readers = ThreadPoolExecutor(max_workers=32, thread_name_prefix="memos-project-read")
 
     def close(self) -> None:
         self.providers.shutdown(wait=False, cancel_futures=True)
+        self.readers.shutdown(wait=False, cancel_futures=True)
         self.store.close()
 
-    def _submit_provider(self, call: Callable, *args) -> Future:
+    def _submit_provider(self, call: Callable, *args, wait: float = 0) -> Future:
         # A timed-out synchronous provider may keep running. Reserve its slot until
         # it actually finishes; leave the event loop's workers free for SQL reads.
-        if not self.provider_slots.acquire(blocking=False):
+        if not self.provider_slots.acquire(timeout=wait):
             raise TimeoutError("Project recall provider workers are busy")
         try:
             future = self.providers.submit(copy_context().run, call, *args)
@@ -212,6 +215,7 @@ class ProjectRetrieval:
         project_ready = Future()
         accepted_project = None
         project_requested = "project" in views
+        personal_requested = any(v in PERSONAL_GROUPS for v in views)
         search_project = project_requested and not scope.empty
         if project_requested and scope.empty:
             # A successful empty project still participates in a mixed search.
@@ -227,12 +231,13 @@ class ProjectRetrieval:
         embed = self.embed if search_project else None
         queue_ms: dict[str, float] = {}
         vector_error = None
+        finished = Event()
 
         def embedding() -> Vector | None:
             nonlocal vector_error
             queue_ms["vector"] = (monotonic() - fanout) * 1000
             try:
-                if monotonic() >= vector_deadline:
+                if finished.is_set() or monotonic() >= vector_deadline:
                     return None
                 with embedding_deadline(vector_deadline):
                     result = embed(query)
@@ -243,56 +248,99 @@ class ProjectRetrieval:
                 vector_error = type(exc).__name__
             return None
 
-        shared_vector: Future[Vector | None]
+        # Start immediately if possible, ahead of personal recall (which may itself
+        # wait for project results). Never block the event loop on a provider slot.
+        shared_vector = None
         if embed is not None:
             try:
                 shared_vector = self._submit_provider(embedding)
             except TimeoutError:
-                vector_error = "ProviderBusy"
-                shared_vector = Future()
-                shared_vector.set_result(None)
-        else:
-            shared_vector = Future()
-            shared_vector.set_result(None)
-        reads = {
-            name: PendingEmbedding(read_deadline, shared_vector, vector_deadline)
-            for name in ("project", "evidence", "episodes")
-        }
+                if personal_requested:
+                    vector_error = "ProviderBusy"
 
-        async def database_call(name: str, call: Callable, *args):
-            def invoke():
-                queue_ms[name] = (monotonic() - fanout) * 1000
-                if monotonic() >= read_deadline:
-                    raise TimeoutError
-                with db_deadline(deadline):
-                    result = call(*args)
-                if monotonic() > deadline:
-                    raise TimeoutError
-                return result
-
-            # Inspect already completed results before expiring pending work when
-            # the loop wakes late. Only the worker knows when the transaction ended.
-            future = asyncio.get_running_loop().run_in_executor(None, copy_context().run, invoke)
+        def resolve_vector() -> Vector | None:
+            nonlocal vector_error
+            if embed is None or finished.is_set():
+                return None
+            future = shared_vector
+            if future is None:
+                # Mixed recall shares these slots and may already be waiting
+                # on project_ready. Keep its immediate full-text fallback.
+                if personal_requested:
+                    return None
+                # A burst can fill all provider slots. Queue only within the original
+                # embedding budget, without holding any SQL worker or connection.
+                try:
+                    future = self._submit_provider(
+                        embedding, wait=max(0, vector_deadline - monotonic())
+                    )
+                except TimeoutError:
+                    vector_error = "ProviderBusy"
+                    return None
             try:
-                done, _ = await asyncio.wait([future], timeout=max(0, deadline - monotonic()))
-                if not done:
-                    raise TimeoutError
-                return future.result()
-            finally:
+                return future.result(timeout=max(0, vector_deadline - monotonic()))
+            except FutureTimeoutError:
                 future.cancel()
+                return None
+
+        reads = {name: ChannelRead(read_deadline) for name in ("project", "evidence", "episodes")}
+
+        def invoke(name: str, queued: float, call: Callable, *args):
+            queue_ms[name] = (monotonic() - queued) * 1000
+            if finished.is_set() or monotonic() >= read_deadline:
+                raise TimeoutError
+            with db_context(f"search_{name}"), db_deadline(deadline):
+                result = call(scope, query, reads[name], *args, limit, threshold, filters)
+            if monotonic() > deadline:
+                raise TimeoutError
+            return result
+
+        def dispatch() -> dict[str, Future]:
+            # Wait once, before any channel borrows a connection. This deadline also
+            # starts the text-only fallback if the event loop is temporarily blocked.
+            vector = resolve_vector()
+            queued = monotonic()
+            if finished.is_set():
+                return {}
+            if queued >= read_deadline:
+                raise TimeoutError
+            jobs = {}
+            for name, call, args in (
+                ("project", self.store.recall, (session,)),
+                ("evidence", self.store.search_messages, ()),
+                ("episodes", self.store.search_episodes, ()),
+            ):
+                reads[name].vector = vector
+                jobs[name] = self.readers.submit(
+                    copy_context().run, invoke, name, queued, call, *args
+                )
+            return jobs
+
+        async def database_call(name: str):
+            # A delayed loop can still collect work completed before the deadline.
+            done, _ = await asyncio.wait([dispatched], timeout=max(0, deadline - monotonic()))
+            if not done:
+                raise TimeoutError
+            job = dispatched.result()[name]
+            if job.done():
+                return job.result()
+            wrapped = asyncio.wrap_future(job)
+            try:
+                done, _ = await asyncio.wait([wrapped], timeout=max(0, deadline - monotonic()))
+                if done:
+                    return wrapped.result()
+                # SQL timeouts normally roll back to a savepoint. A stalled driver
+                # may outlive the channel, so keep already completed text evidence.
+                fallback = reads[name].fallback
+                if fallback is not None:
+                    reads[name].partial = True
+                    return fallback()
+                raise TimeoutError
+            finally:
+                wrapped.cancel()
 
         async def recall_project() -> None:
-            hits, partial = await database_call(
-                "project",
-                self.store.recall,
-                scope,
-                query,
-                reads["project"],
-                session,
-                limit,
-                threshold,
-                filters,
-            )
+            hits, partial = await database_call("project")
             reads["project"].partial = partial
             lanes["project"] = hits
             project_ready.set_result(hits)
@@ -301,32 +349,10 @@ class ProjectRetrieval:
         episodes = []
 
         async def recall_evidence() -> None:
-            evidence.extend(
-                await database_call(
-                    "evidence",
-                    self.store.search_messages,
-                    scope,
-                    query,
-                    reads["evidence"],
-                    limit,
-                    threshold,
-                    filters,
-                )
-            )
+            evidence.extend(await database_call("evidence"))
 
         async def recall_episodes() -> None:
-            episodes.extend(
-                await database_call(
-                    "episodes",
-                    self.store.search_episodes,
-                    scope,
-                    query,
-                    reads["episodes"],
-                    limit,
-                    threshold,
-                    filters,
-                )
-            )
+            episodes.extend(await database_call("episodes"))
 
         async def recall_personal() -> None:
             if personal is None:
@@ -354,14 +380,15 @@ class ProjectRetrieval:
                     "Project search channel %s unavailable (%s)", channel, type(exc).__name__
                 )
 
+        loop = asyncio.get_running_loop()
         channels = []
         if search_project:
+            dispatched = loop.run_in_executor(None, copy_context().run, dispatch)
             channels.append(run("project", recall_project))
             channels.append(run("evidence", recall_evidence))
             channels.append(run("episodes", recall_episodes))
-        if any(v in PERSONAL_GROUPS for v in views):
+        if personal_requested:
             channels.append(run("personal", recall_personal))
-        loop = asyncio.get_running_loop()
         wake_lag_ms = 0.0
 
         def measure_lag() -> None:
@@ -373,9 +400,10 @@ class ProjectRetrieval:
             await asyncio.gather(*channels)
         finally:
             timer.cancel()
-        if embed is not None and (
-            not shared_vector.done() or shared_vector.cancelled() or shared_vector.result() is None
-        ):
+            finished.set()
+            if search_project:
+                dispatched.cancel()
+        if embed is not None and reads["project"].vector is None:
             degraded.add("vector")
             logger.warning(
                 "Project query embedding unavailable (%s)", vector_error or "TimeoutError"

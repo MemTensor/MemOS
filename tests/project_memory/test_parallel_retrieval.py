@@ -223,42 +223,147 @@ def test_partial_reads_are_reported_even_when_no_rows_match(db):
     assert set(data["degraded"]) == {"project", "episodes"}
 
 
-def test_all_nine_queries_overlap_and_only_vectors_wait_for_one_embedding(db, monkeypatch):
+def test_three_parallel_channels_each_use_one_serial_transaction(db, monkeypatch):
     monkeypatch.setenv("MEMOS_PROJECT_RETRIEVAL_TIME_SCALE", "20")
-    text_started = Barrier(5, timeout=2)
-    all_started = Barrier(9, timeout=2)
+    first_reads = Barrier(3, timeout=2)
     filters = [object()]
+    channels = [
+        (
+            "topics_by_fulltext",
+            "entries_by_fulltext",
+            "topics_by_embedding",
+            "entries_by_embedding",
+        ),
+        ("message_rows_by_fulltext", "message_rows_by_embedding", "turns_by_embedding"),
+        ("episodes_by_fulltext", "episodes_by_embedding"),
+    ]
+    order = {}
+
+    def read(name, first):
+        def query(cur, spaces, value, *args, **kwargs):
+            order.setdefault(cur, []).append(name)
+            if first:
+                first_reads.wait()
+            return []
+
+        return query
+
+    for channel in channels:
+        for name in channel:
+            getattr(db, "search_" + name).side_effect = read(name, name == channel[0])
+
+    provider = Mock(return_value=VECTOR)
+    data = search_data(db, provider, filters)
+    assert "degraded" not in data
+    provider.assert_called_once_with("sample")
+    assert not first_reads.broken
+    assert db.transaction.call_count == 3
+    assert {tuple(names) for names in order.values()} == set(channels)
+    for channel in channels:
+        for name in channel:
+            method = getattr(db, "search_" + name)
+            method.assert_called_once()
+            _, spaces, value = method.call_args.args[:3]
+            assert spaces == ["s"]
+            assert value == ("sample" if name.endswith("fulltext") else VECTOR.values)
+            assert method.call_args.kwargs["filters"] == filters
+
+
+def test_waiting_for_embedding_does_not_borrow_connections(db, monkeypatch):
+    monkeypatch.setenv("MEMOS_PROJECT_RETRIEVAL_TIME_SCALE", "10")
+    started = Event()
+    release = Event()
+    checkout = Event()
+
+    def transaction(*args):
+        checkout.set()
+        return nullcontext(object())
 
     def embed(_):
-        text_started.wait()
+        started.set()
+        release.wait(2)
         return VECTOR
 
-    def query(cur, spaces, value, *args, **kwargs):
-        if isinstance(value, str):
-            text_started.wait()
-        all_started.wait()
-        return []
+    db.transaction.side_effect = transaction
 
-    calls = []
-    for kind in TEXT:
-        calls.append((getattr(db, f"search_{kind}_by_fulltext"), "sample"))
-    for kind in (*TEXT, "turns"):
-        calls.append((getattr(db, f"search_{kind}_by_embedding"), VECTOR.values))
-    for method, _ in calls:
-        method.side_effect = query
+    async def run():
+        with closing(ProjectRetrieval(RetrievalStore(db), embed)) as service:
+            task = asyncio.create_task(service.search(SCOPE, "sample", None, ["project"], 3))
+            try:
+                assert await asyncio.to_thread(started.wait, 1)
+                assert not await asyncio.to_thread(checkout.wait, 0.08)
+            finally:
+                release.set()
+                result = await task
+            assert "degraded" not in result
+            assert db.transaction.call_count == 3
 
-    provider = Mock(side_effect=embed)
-    search(db, provider, filters)
-    provider.assert_called_once_with("sample")
-    assert not text_started.broken and not all_started.broken
-    cursors = set()
-    for method, expected in calls:
-        method.assert_called_once()
-        cur, spaces, value = method.call_args.args[:3]
-        assert spaces == ["s"] and value == expected
-        assert method.call_args.kwargs["filters"] == filters
-        cursors.add(cur)
-    assert len(cursors) == 9
+    asyncio.run(run())
+
+
+def test_busy_provider_can_recover_without_falling_back_to_text(db, monkeypatch):
+    monkeypatch.setenv("MEMOS_PROJECT_RETRIEVAL_TIME_SCALE", "5")
+    provider = Mock(return_value=VECTOR)
+
+    async def run():
+        with closing(ProjectRetrieval(RetrievalStore(db), provider)) as service:
+            # Simulate eight earlier calls still running at the start of this search.
+            for _ in range(8):
+                assert service.provider_slots.acquire(blocking=False)
+            task = asyncio.create_task(service.search(SCOPE, "sample", None, ["project"], 3))
+            try:
+                await asyncio.sleep(0.05)
+                db.transaction.assert_not_called()
+                provider.assert_not_called()
+            finally:
+                for _ in range(8):
+                    service.provider_slots.release()
+                data = await task
+            assert "degraded" not in data
+            provider.assert_called_once_with("sample")
+            db.search_turns_by_embedding.assert_called_once()
+
+    asyncio.run(run())
+
+
+def test_saturated_provider_times_out_to_text_without_calling_embed(db, monkeypatch):
+    monkeypatch.setenv("MEMOS_PROJECT_RETRIEVAL_TIME_SCALE", "1")
+    provider = Mock(return_value=VECTOR)
+    with closing(ProjectRetrieval(RetrievalStore(db), provider)) as service:
+        for _ in range(8):
+            assert service.provider_slots.acquire(blocking=False)
+        result = asyncio.run(service.search(SCOPE, "sample", None, ["project"], 3))
+        assert result["degraded"] == ["vector"]
+        provider.assert_not_called()
+        for kind in TEXT:
+            getattr(db, f"search_{kind}_by_fulltext").assert_called_once()
+
+
+def test_cancel_during_embedding_does_not_start_late_queries(db, monkeypatch):
+    monkeypatch.setenv("MEMOS_PROJECT_RETRIEVAL_TIME_SCALE", "5")
+    started = Event()
+    release = Event()
+
+    def embed(_):
+        started.set()
+        release.wait(2)
+        return VECTOR
+
+    async def run():
+        with closing(ProjectRetrieval(RetrievalStore(db), embed)) as service:
+            task = asyncio.create_task(service.search(SCOPE, "sample", None, ["project"], 3))
+            try:
+                assert await asyncio.to_thread(started.wait, 1)
+                await asyncio.sleep(0.02)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            finally:
+                release.set()
+            await asyncio.sleep(0.05)
+            db.transaction.assert_not_called()
+
+    asyncio.run(run())
 
 
 def test_unavailable_embedding_keeps_all_fulltext_queries(db):
@@ -281,10 +386,11 @@ def episode():
     )
 
 
-def test_failed_vector_queries_keep_text_and_independent_turn_matches(db, episode):
+@pytest.mark.parametrize("failure", [QueryAbortedError, ValueError])
+def test_failed_vector_queries_keep_text_and_independent_turn_matches(db, episode, failure):
     db.search_episodes_by_fulltext.return_value = [SimpleNamespace(episode=episode, score=0.2)]
     db.search_episodes_by_embedding.side_effect = QueryAbortedError("timeout")
-    db.search_message_rows_by_embedding.side_effect = QueryAbortedError("timeout")
+    db.search_message_rows_by_embedding.side_effect = failure("unavailable")
     row = SimpleNamespace(
         id="turn",
         project_id="p",
@@ -341,13 +447,13 @@ def test_no_read_worker_is_reserved_for_an_unavailable_vector(db, monkeypatch):
 
     async def run():
         with closing(ProjectRetrieval(RetrievalStore(db), embed)) as service:
-            service.store._workers.shutdown()
-            service.store._workers = ThreadPoolExecutor(2)
+            service.readers.shutdown()
+            service.readers = ThreadPoolExecutor(2)
             task = asyncio.create_task(service.search(SCOPE, "sample", None, ["project"], 3))
             try:
                 assert await asyncio.to_thread(started.wait, 1)
                 await asyncio.sleep(0.04)
-                assert service.store._workers.submit(lambda: True).result(timeout=0.08)
+                assert service.readers.submit(lambda: True).result(timeout=0.08)
                 assert (await task)["degraded"] == ["vector"]
             finally:
                 release.set()
