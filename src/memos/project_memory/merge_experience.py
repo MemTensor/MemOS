@@ -278,7 +278,6 @@ def _repair_actions(
     hub: ModelHub,
     card: ExperienceCard,
     batch: list[ExperienceCard],
-    lang: str,
     quote: str | None,
     context: dict | None = None,
     *,
@@ -312,7 +311,6 @@ def _repair_actions(
                 hub,
                 card,
                 pending,
-                lang=lang,
                 quote=quote,
                 validation_error=feedback,
                 context=context,
@@ -398,7 +396,6 @@ def _merge_batch(
     hub: ModelHub,
     card: ExperienceCard,
     batch: list[ExperienceCard],
-    lang: str,
     quote: str | None,
     context: dict | None = None,
     retries: dict[str, str] | None = None,
@@ -412,13 +409,12 @@ def _merge_batch(
                     did,
                     candidate.id,
                 )
-        return _repair_actions(hub, card, batch, lang, quote, context, index=index)
+        return _repair_actions(hub, card, batch, quote, context, index=index)
 
     return memo(
         "exp.merge",
         [
             experience.merge_payload(card, batch, quote=quote, context=context),
-            lang,
             [candidate.topic_ids for candidate in batch],
         ],
         invoke,
@@ -436,9 +432,8 @@ def _merge_replies(
 ) -> list[dict]:
     if not candidates:
         return [{"action": EXP_ADD}]
-    lang = experience.card_language(card)
     if len(candidates) <= _BATCH_SIZE:
-        return _merge_batch(hub, card, candidates, lang, quote, context, retries)
+        return _merge_batch(hub, card, candidates, quote, context, retries)
     with ThreadPoolExecutor(max_workers=_MAX_WORKERS) as pool:
         futures = [
             pool.submit(
@@ -447,7 +442,6 @@ def _merge_replies(
                 hub,
                 card,
                 candidates[i : i + _BATCH_SIZE],
-                lang,
                 quote,
                 context,
                 retries,
@@ -608,6 +602,9 @@ def _prepare_experience(
         pending.append(view)
     if experience_prefilter_enabled():
         pending = _relevant_cards(hub, card, pending, context)
+    # Language is only a writing instruction. Keep it out of the relevance judgment.
+    if sample := episode.get("user_language_sample"):
+        context[card.id]["user_language_sample"] = experience.redact(sample)[:120]
     retries = dict.fromkeys(draft.get("experience_actions", {}), draft["draft_id"])
     if pending or not replies:
         replies += _merge_replies(hub, card, pending, quote=quote, context=context, retries=retries)

@@ -1,17 +1,11 @@
-"""Select an experience writer's language without changing its input or evidence."""
+"""Extract a short user language sample while preserving the original evidence."""
 
 from __future__ import annotations
 
 import re
 
-from typing import TYPE_CHECKING
 
-
-if TYPE_CHECKING:
-    from .types import ExperienceCard
-
-
-# Ignore fenced code, common log/stack frames and technical tokens in the detection copy.
+# Ignore fenced code, common log/stack frames and technical tokens in the language sample.
 _FENCE = re.compile(r"^\s*(~{3,}|`{3,})")
 _DIAGNOSTIC = re.compile(
     r'^\s*(?:Traceback \(|File ".+", line \d+|at \S+ .*:\d+|Caused by:|'
@@ -56,17 +50,3 @@ def user_sample(rows: list[dict]) -> str:
             if sample := latest_user_sample([{"role": row["role"], "content": prose}]):
                 return sample
     return ""
-
-
-def card_language(card: ExperienceCard) -> str:
-    from memos.mem_reader.read_multi_modal import detect_lang
-
-    fields = (
-        card.task,
-        card.problem,
-        card.apply_conditions,
-        card.apply_steps,
-        card.why,
-        card.failed_attempt,
-    )
-    return detect_lang("\n".join(filter(None, map(_prose, fields))))

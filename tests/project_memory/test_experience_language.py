@@ -6,16 +6,16 @@ from unittest.mock import patch
 
 import pytest
 
-from memos.mem_reader.read_multi_modal import detect_lang
 from memos.project_memory import prompts
-from memos.project_memory._experience_language import card_language
 from memos.project_memory.add_limits import LIMITS
+from memos.project_memory.add_merge import prepare_merge
 from memos.project_memory.extract import experience, summary
 from memos.project_memory.extract.episode import extract_episode
 from memos.project_memory.judge import split_prompt
 from memos.project_memory.merge_experience import _merge_replies
 from memos.project_memory.types import ExperienceCard
 from tests.project_memory.test_add_extraction import Writer, row
+from tests.project_memory.test_add_merge import _experience_plan
 
 
 def _extraction_prompts(hub):
@@ -116,7 +116,7 @@ def test_experience_template_contract():
 
 
 @pytest.mark.parametrize("lang", ["en", "zh"])
-def test_merge_reuses_new_card_language_for_all_batches_and_retry(lang):
+def test_merge_reuses_one_system_prompt_for_all_languages_batches_and_retry(lang):
     body = "修复导出时内存耗尽" if lang == "zh" else "Fix export memory usage"
     evidence = ("passed the entire export test" if lang == "zh" else "导出测试通过") * 50
     card = ExperienceCard(task=body, validation=evidence)
@@ -132,26 +132,43 @@ def test_merge_reuses_new_card_language_for_all_batches_and_retry(lang):
                 return []
             return [{"action": "add", "target_id": None, "card": None, "reason": "independent"}]
 
-    with patch("memos.mem_reader.read_multi_modal.detect_lang", wraps=detect_lang) as detect:
+    with patch("memos.mem_reader.read_multi_modal.detect_lang") as detect:
         assert _merge_replies(Hub(), card, []) == [{"action": "add"}]
         detect.assert_not_called()
         _merge_replies(Hub(), card, old)
-    detect.assert_called_once()
+    detect.assert_not_called()
     assert len(calls) == 3
-    assert set(calls) == {prompts.EXP_MERGE_EN if lang == "en" else prompts.EXP_MERGE}
-    assert ("each target" if lang == "en" else "逐卡") in calls[0]
+    assert set(calls) == {prompts.EXP_MERGE}
+    system, user = split_prompt(calls[0])
+    assert calls[0].startswith(prompts.EXPERIENCE_LANGUAGE)
+    assert experience.prompt({}).startswith(prompts.EXPERIENCE_LANGUAGE)
+    assert "new_card.user_language_sample" in system
+    assert "each target card" in system and "same Topic" in system
+    assert "in English" not in system and "用中文" not in system
     for key in ("{{new_card}}", "{{candidates}}"):
-        assert calls[0].count(key) == 1
+        assert key not in system and user.count(key) == 1
 
 
-@pytest.mark.parametrize(
-    "field", ["task", "problem", "apply_conditions", "apply_steps", "why", "failed_attempt"]
-)
-def test_each_new_card_field_can_supply_the_language(field):
-    card = ExperienceCard(validation="The check passed", signal="test")
-    assert card_language(card) == "en"
-    setattr(card, field, "检查数据是否越界")
-    assert card_language(card) == "zh"
+@pytest.mark.parametrize("sample", ["Please check the export.", "请检查导出。", ""])
+def test_merge_gets_the_episode_sample_and_existing_topic_context_without_changing_evidence(sample):
+    plan = _experience_plan()
+    assignment = plan["assignments"][0]
+    assignment["episodes"][0]["user_language_sample"] = sample
+    assignment["topic"]["timeline"] = [{"content": "连接池上限调整完成。"}]
+    calls = []
+
+    class Hub:
+        def write(self, scope, prompt, inputs, placeholders):
+            assert scope == "exp.merge"
+            calls.append(json.loads(placeholders["{{new_card}}"]))
+            return [{"action": "add", "target_id": None, "card": None, "reason": "independent"}]
+
+    result = prepare_merge(Hub(), plan)
+    (new,) = calls
+    assert new.get("user_language_sample", "") == sample
+    assert new["topics"][0]["timeline"] == ["连接池上限调整完成。"]
+    assert new["source_excerpt"] == "先查连接池上限"
+    assert "user_language_sample" not in result["topics"][0]["topic"]["experiences"][-1]["card"]
 
 
 def test_no_language_detection_for_other_memory_types():
@@ -166,7 +183,7 @@ def test_no_language_detection_for_other_memory_types():
 def test_project_facts_and_member_corrections_are_experience_only():
     prompt = experience.prompt({"experience_limit": "123"})
     assert "project knowledge" in prompt and "human feedback" in prompt
-    assert "new_card.quote" in prompts.EXP_MERGE_EN and "dependencies" in prompts.EXP_MERGE_EN
+    assert "new_card.quote" in prompts.EXP_MERGE and "dependencies" in prompts.EXP_MERGE
 
 
 @pytest.mark.parametrize("quote", ["检查路由表。", "不存在的方案。"])
@@ -212,8 +229,8 @@ def test_adoption_uses_the_original_proposal_across_windows(quote):
 def test_experience_rules_cover_branch_specific_evidence_and_merges():
     extraction = experience.prompt({"experience_limit": "123"})
     assert "identifying the object" in extraction and "execution plan" in extraction
-    assert "existing acceptance criteria" in prompts.EXP_MERGE_EN
-    assert "fallback procedures" in prompts.EXP_MERGE_EN
+    assert "existing acceptance criteria" in prompts.EXP_MERGE
+    assert "fallback procedures" in prompts.EXP_MERGE
 
 
 def test_experience_requires_a_material_benefit_before_extraction():
