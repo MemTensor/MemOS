@@ -115,8 +115,8 @@ def episode_view(row: dict[str, Any]) -> dict[str, Any]:
     anchors = kept.get("anchors") or []
     receipt = kept.get("receipt") or {}
     staged = kept.get("staged") or {}
-    rejected = receipt.get("rejected_decisions", {})
-    if row["stage"] == AddStage.DONE and (receipt.get("merged_draft_ids") or rejected):
+    skipped = set(receipt.get("rejected_decisions", ())) | set(receipt.get("failed_decisions", ()))
+    if row["stage"] == AddStage.DONE and (receipt.get("merged_draft_ids") or skipped):
         # Formation still sees the evidence, but a cross-Topic update already landed in S4.
         done = set(receipt.get("merged_draft_ids", ()))
         row = {
@@ -124,7 +124,7 @@ def episode_view(row: dict[str, Any]) -> dict[str, Any]:
             "drafts": [
                 {**draft, "committed": True} if draft["draft_id"] in done else draft
                 for draft in row["drafts"]
-                if draft["draft_id"] not in rejected
+                if draft["draft_id"] not in skipped
             ],
         }
     if row["stage"] == AddStage.EPISODE_OPEN:

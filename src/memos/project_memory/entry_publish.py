@@ -395,7 +395,7 @@ def _publish_entries(
             snapshots = _snapshots(cur, plan["space_id"], ids)
         if snapshots.keys() != set(ids):
             raise EpisodeFenceError("Missing assigned Topic")
-    failures, written, model_failures = [], {}, []
+    failures, written, model_failures = [], dict(plan.get("decision_skips", {})), []
     pending, stale = set(), []
     invalid = False
     error = None

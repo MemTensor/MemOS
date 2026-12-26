@@ -276,21 +276,20 @@ target_id to its history alias. In selection, choose the owning active decision.
 Only an incoming ID listed in a history alias's referenced_by may use that alias.
 If a named archived revision is missing or ambiguous, reject the operation.
 Never redirect it to the current decision.
-For each NEW decision that is active or superseded, include write_type.
-An independent new rule MUST use "write_type":"create", even with no prior candidates.
-Omitting write_type means "modify" and requires an existing predecessor.
-- create: independent requirement, including weakly related information. A general
-  daily backup rule is separate from a database choice. Both remain active.
-  Never use create if any old rule is archived in favor of this ID.
-- overwrite: the usual case for an explicit change. A complete replacement such
-  as switching from MySQL to PostgreSQL retires conditions specific to MySQL.
-  Use the incoming text as-is. Omit updated_content, inherit_from and scope_from.
+Choose write_type for every NEW active or archived decision. Decide from the
+member's words and which old terms must survive. Apply the same test on retries.
+- create: an independent new rule, with no predecessor. A daily backup rule can
+  stand on its own after a database switch. Keep both rules active.
+- overwrite: the incoming content alone states the complete replacement. Use it
+  verbatim. Remove updated_content, inherit_from, scope_from and scope_quote entirely.
+  Switching from MySQL to PostgreSQL retires the MySQL-specific constraints.
   Archive the old decision targeting the new active ID. If the incoming decision
   is older, archive it targeting the current ID. For equal chat_time the incoming
   decision wins. Never discard earlier versions.
-- modify: rare. The user explicitly adjusts a constraint or inseparable detail
-  of an existing decision. For example adding a MySQL-specific version limit is
-  a modification. Preserve the other applicable constraints and their evidence.
+- modify: the change needs terms or context from the old decision. Archive the
+  predecessor targeting the new active ID. For a single resulting rule write it
+  in updated_content and cite surviving terms in inherit_from. Omit scope_from
+  and scope_quote. A new MySQL version limit keeps the database choice.
 A member can revise another member's decision. Check the original quote first.
 "Change the retry limit from 3 to 5" replaces the whole limit even if an
 earlier objection proposed 5. A new default for the same scope replaces the old
@@ -305,9 +304,8 @@ Only explicit user change intent permits modify or overwrite. Never infer intent
 from similarity. Keep join and conflict separate and omit write_type on them and
 on existing IDs. A change of implementation does not revoke independent rules.
 
-When a NEW active decision modifies an existing rule (write_type modify), include
-updated_content and inherit_from on that active action, even for a short follow-up.
 An earlier new decision in this batch can be the predecessor.
+For a single resulting rule under modify, put these fields on the new active action:
 - Write a standalone paragraph in the new statement's language. State what changed
   and the complete result. Carry forward unchanged limits, permissions, timing,
   exclusions, reasons and exceptions. Mark superseded values clearly. Never invent
@@ -378,16 +376,12 @@ RESOLUTION_RETRY = (
 )
 
 REWRITE_RETRY = """
-For each full_rewrites entry (new ID -> original ID), these instructions override
-the normal modify, overwrite and split formats. Read the entire original content
-in existing_decisions and apply the change from new_decisions. Write one complete
-standalone updated_content preserving every unaffected constraint and incorporating
-the new information. Do not return a patch, just the delta, or a quotation.
-Keep the same original archived with target_id set to the new ID. Return the new
-action as active with write_type "overwrite", updated_content and reason. Omit
-inherit_from, scope_from, scope_quote and any partial_replacements for this pair.
-For these pairs omit the selection and clause reference. The parent is already
-specified. Keep Topic scope and target mode. Reject if the edit is unsupported.
+Each full_rewrites entry (new ID -> original ID) binds a modify to one predecessor.
+Read the entire original content and preserve every unaffected constraint in one
+complete updated_content. Use write_type "modify" and include inherit_from using
+verified sources as above. Keep the original archived with target_id set to the
+new active ID. Preserve Topic scope and target mode. Omit any partial_replacements,
+selection and clause reference for this pair. Reject only if unsupported by evidence.
 """
 
 SPLIT_RETRY = (
@@ -481,15 +475,18 @@ Compare incoming decisions with each other for revisions, replacements and objec
 For each new ID, the allowed targets in existing_decisions are those from
 {match_sources} and their objections. If neither a target nor its parent is
 listed for this ID, do not affect it. Verify each suggested relation and clause
-against the full evidence. When source_ref is present, read sources[source_ref].
+against the full evidence. A possible_partial_replace preserves earlier terms.
+Use modify for that change. When source_ref is present, read sources[source_ref].
 Use effective_time when present for the most recent scope change. If crucial evidence
 is missing, return only {"needs_evidence":true}.
 """
 
 _PARTIAL = """
-Changing one field for the same scope calls for updated_content and inherit_from
-with partial_replacements=[]. Split only for distinct subsets or separate obligations.
-For a split, omit updated_content and inherit_from on the replacement. Archive
+Always include partial_replacements. Return [] for a whole-scope change. Apply the
+same overwrite or modify test above, even when changing a single value.
+Split only for distinct subsets or separate obligations. In this form of modify,
+the retained items carry the surviving terms separately. Omit updated_content
+and inherit_from on the replacement and use write_type "modify". Archive
 that original and make the replacement active. Preserve the unaffected obligations
 in partial_replacements in this SAME response. Never edit an input statement.
 Compare earlier and later items in new_decisions even without any historical match.
@@ -521,17 +518,15 @@ obligations, without overlap, missing conditions or invented restrictions. Check
 and unit against old_quote. Use change_quotes only for excluded cases. Honor previous exclusions.
 For each split old_id report true in retained_verified only after this check. If uncertain
 return needs_evidence instead. Both decisions above cover Finance. Return the following JSON.
-{"actions":[{"id":"d0","action":"archived","target_id":"d1","reason":"Finance changed."},
+{"actions":[{"id":"d0","action":"archived","target_id":"d1","write_type":"modify","reason":"Finance changed."},
 {"id":"d1","action":"active","target_id":null,"write_type":"modify","reason":"Finance now reports on Friday."}],
 "retained_verified":{"d0":true},"partial_replacements":[{"old_id":"d0","replaced_by":["d1"],"retained":[
 {"ref":"R1","content":"All non-finance reports are due on Monday.",
 "old_quote":"All reports are due on Monday","change_quotes":[
 {"id":"d1","quote":"Finance reports are now due on Friday"}]}]}]}
 For complete replacements, compatible additions, unconfirmed proposals, one-off
-exceptions or unresolved objections do not split the old decision. Return an empty
-partial_replacements array when nothing is split. Always include this array. A value change for the whole
-original scope calls for updated_content. Never retain an unchanged
-copy of the whole old decision. If a split is necessary but its scope or evidence
+exceptions or unresolved objections do not split the old decision. Never retain an
+unchanged copy of the whole old decision. If a split is necessary but its scope or evidence
 is insufficient, return only {"needs_evidence":true}.
 """
 
@@ -551,13 +546,15 @@ def status_prompt(
             "objection only, its applicable retained ref.",
         )
     sources = "history_matches and selection combined" if inline else "history_matches"
-    additions = _SCREENED.replace("{match_sources}", sources) if screened else ""
+    # Keep the policy and examples byte-identical before any input-specific guidance.
+    additions = _CONFLICT_CHECK + _MEMBER_CHECK
     if partial:
         additions += _PARTIAL
-    additions += _CONFLICT_CHECK
+    if screened:
+        additions += _SCREENED.replace("{match_sources}", sources)
     if late:
         additions += _LATE_VERSION
         if inline:
             additions += _LATE_SELECTION
-    prompt = prompt.replace("[user]", additions + _MEMBER_CHECK + "[user]")
+    prompt = prompt.replace("[user]", additions + "[user]")
     return prompt.replace("{empty_partials}", ',"partial_replacements":[]' if partial else "")

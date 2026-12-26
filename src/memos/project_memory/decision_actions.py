@@ -47,10 +47,16 @@ def normalize_writes(result: dict, pending: set) -> dict:
     return plan
 
 
-def discard(key: str, *, join: bool = False) -> dict:
+def discard(key: str, *, join: bool = False, code: str = "DECISION_VALIDATION_FAILED") -> dict:
+    """An invalid operation is terminal for this draft, independent of semantic rejection."""
     kind = "join" if join else "write"
-    logger.warning("s4_invalid_action entry_type=decision id=%s action=%s dropped=true", key, kind)
-    return {"reject": f"Invalid Decision {kind}"}
+    logger.warning(
+        "s4_invalid_action entry_type=decision id=%s action=%s reason=%s dropped=true",
+        key,
+        kind,
+        code,
+    )
+    return {"reject": f"Invalid Decision {kind}", "failure_code": code}
 
 
 def independent_actions(
@@ -99,6 +105,11 @@ def independent_actions(
     return accepted, retained
 
 
+def overwrite_conflicts(action: dict) -> list[str]:
+    """Fields that would change the incoming text or import earlier terms."""
+    return sorted(action.keys() & {"scope_from", "scope_quote", "updated_content", "inherit_from"})
+
+
 def rewrite_targets(plan: dict, remaining: set[str], known: dict) -> dict[str, str]:
     """Bind a correction to an unambiguous existing predecessor of a failed edit."""
     actions = plan.get("actions") if isinstance(plan, dict) else None
@@ -121,6 +132,10 @@ def rewrite_targets(plan: dict, remaining: set[str], known: dict) -> dict[str, s
         pinned = known[key].get("required_target")
         if pinned and pinned in known and pinned not in remaining:
             targets[key] = pinned
+            continue
+        # A field conflict can be repaired by simply removing the extra fields.
+        # Forcing a rewrite here would prevent a genuine standalone replacement.
+        if row.get("write_type") == "overwrite" and overwrite_conflicts(row):
             continue
         parents = [
             r["id"] for r in rows if r.get("action") == "archived" and r.get("target_id") == key

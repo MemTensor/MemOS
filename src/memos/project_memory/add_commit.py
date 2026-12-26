@@ -482,6 +482,18 @@ def _write_topics(
         changeset["published_before_overview"] = [
             tid for tid in pending if committed.get(tid, {}).get("committed_at")
         ]
+    # Formation has no final carrier receipt for the other member Episodes.
+    # Record a skipped draft under its locked owner when publishing its lane.
+    for eid in {
+        item["episode_id"]
+        for item in changeset.get("draft_entries", {}).values()
+        if "rejection_reason" in item and item.get("episode_id") in scoped
+    } - {changeset.get("episode_id")}:
+        episode = scoped[eid]
+        receipt = dict(episode["result"])
+        _decision_skips(receipt, changeset, episode)
+        if receipt != episode["result"]:
+            cursor.execute(sql.MERGE_ORGANIZE_RESULT, (json_value({"receipt": receipt}), eid))
     created = (changeset.get("attachment") or {}).get("created_topic_ids")
     return (
         ids,
@@ -837,6 +849,26 @@ def _write_staged_updates(
         _set_staged(cursor, update["episode_id"], staged, end, None, now)
 
 
+def _decision_skips(receipt: dict, changes: dict, episode: dict) -> set[str]:
+    """Persist terminal decisions by draft, outside the retryable entries_failed list."""
+    prior = episode["result"]
+    rejected = dict(prior.get("rejected_decisions", {}))
+    failed = dict(prior.get("failed_decisions", {}))
+    for did, item in changes.get("draft_entries", {}).items():
+        if item.get("episode_id") != episode["id"] or "rejection_reason" not in item:
+            continue
+        if code := item.get("failure_code"):
+            failed[did] = code
+        else:
+            rejected[did] = item["rejection_reason"]
+    if rejected:
+        receipt["rejected_decisions"] = rejected
+    if failed:
+        receipt["failed_decisions"] = failed
+        receipt["warnings"] = list(dict.fromkeys([*receipt.get("warnings", []), *failed.values()]))
+    return rejected.keys() | failed.keys()
+
+
 def _finalize_episode(
     cursor: Any, changes: dict, episode: dict, key: str, ids: dict[str, str], created: list, now
 ) -> dict:
@@ -854,15 +886,7 @@ def _finalize_episode(
         merged.update(changes.get("merged_draft_ids", []))
         if merged:
             receipt["merged_draft_ids"] = sorted(merged)
-    # A sibling entry may need a retry after this draft has already been judged.
-    rejected = dict(episode["result"].get("rejected_decisions", {}))
-    rejected.update(
-        (did, item["rejection_reason"])
-        for did, item in changes.get("draft_entries", {}).items()
-        if item.get("episode_id") == episode["id"] and "rejection_reason" in item
-    )
-    if rejected:
-        receipt["rejected_decisions"] = rejected
+    skipped = _decision_skips(receipt, changes, episode)
     persist: dict[str, Any] = {"receipt": receipt}
     if changes.get("lanes"):
         # Which entry types were committed and which are switched off (PROJECT_MEMORY_ENTRY_TYPES).
@@ -872,8 +896,8 @@ def _finalize_episode(
     if (
         stage
         and not linked
-        and rejected
-        and all(d["draft_id"] in rejected for d in episode["drafts"])
+        and skipped
+        and all(d["draft_id"] in skipped for d in episode["drafts"])
     ):
         receipt["outcome"] = "skipped"
     elif stage and not linked:

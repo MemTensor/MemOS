@@ -247,7 +247,12 @@ def test_full_rewrite_retry_keeps_pinned_modify_and_valid_sibling(bad):
         {
             "actions": [
                 actions[0],
-                dict(change("D2", "active"), write_type="overwrite", updated_content=full),
+                dict(
+                    change("D2", "active"),
+                    write_type="modify",
+                    updated_content=full,
+                    inherit_from=["D1"],
+                ),
             ],
             "partial_replacements": [],
         },
@@ -266,7 +271,7 @@ def test_full_rewrite_retry_keeps_pinned_modify_and_valid_sibling(bad):
     assert data["existing_decisions"] == [old] and data["new_decisions"] == [new]
     assert result["x"]["write_type"] == "create" and not retained
     assert result["D1"]["target_id"] == "D2"
-    assert result["D2"]["updated_content"] == full and result["D2"]["inherit_from"] == []
+    assert result["D2"]["updated_content"] == full and result["D2"]["inherit_from"] == [("D1", 0)]
     assert result["D2"]["write_type"] == "modify" and result["D2"]["target_mode"] == "fixed"
 
 
@@ -283,7 +288,12 @@ def test_full_rewrite_cannot_switch_parent_or_store_unusable_text(parent, text):
         {
             "actions": [
                 change(parent, "archived", "x"),
-                dict(change("x", "active"), write_type="overwrite", updated_content=text),
+                dict(
+                    change("x", "active"),
+                    write_type="modify",
+                    updated_content=text,
+                    inherit_from=[parent],
+                ),
             ]
         },
     ]
@@ -299,7 +309,12 @@ def test_invalid_parent_on_hot_retry_uses_server_pinned_original():
         {
             "actions": [
                 change("a", "archived", "x"),
-                dict(change("x", "active"), write_type="overwrite", updated_content="full"),
+                dict(
+                    change("x", "active"),
+                    write_type="modify",
+                    updated_content="full",
+                    inherit_from=["a"],
+                ),
             ]
         },
     ]
@@ -323,8 +338,9 @@ def test_replace_with_bad_clause_rewrites_only_the_authorized_pair(kind):
                 edge,
                 dict(
                     change("b", "active"),
-                    write_type="overwrite",
+                    write_type="modify",
                     updated_content="Pool now open Fridays.",
+                    inherit_from=["a"],
                 ),
             ],
         },
@@ -341,3 +357,51 @@ def test_replace_with_bad_clause_rewrites_only_the_authorized_pair(kind):
     assert dependencies == {"b": ["a"]}
     assert result["b"]["updated_content"] == "Pool now open Fridays."
     assert result["b"]["write_type"] == "modify"
+
+
+@pytest.mark.parametrize("partial", [False, True])
+@pytest.mark.parametrize("repair", ["overwrite", "modify"])
+def test_overwrite_retry_names_all_conflicts_and_accepts_either_valid_repair(partial, repair):
+    hub = Mock()
+    edge = change("d0", "archived", "d1")
+    action = dict(change("d1", "active"), write_type="overwrite")
+    fields = {
+        "updated_content": "pool",
+        "inherit_from": ["d0"],
+        "scope_from": "d0",
+        "scope_quote": "pool",
+    }
+    corrected = action
+    if repair == "modify":
+        corrected = dict(action, write_type=repair, updated_content="pool", inherit_from=["d0"])
+    hub.write.side_effect = [
+        {"actions": [edge, {**action, **fields}], "partial_replacements": []},
+        {"actions": [edge, corrected], "partial_replacements": []},
+    ]
+    result = judge_batch(
+        hub,
+        [event("d0", 1)],
+        [event("d1", 2)],
+        retained={} if partial else None,
+        isolate_actions=True,
+    )
+    _, prompt, data = hub.write.call_args.args
+    error = data["validation_error"]
+    assert all(word in error for word in (*fields, "d1", "overwrite", "remove", "modify"))
+    assert "full_rewrites" not in data
+    assert "A value change for the whole" not in prompt
+    assert result["d1"]["write_type"] == repair
+    assert result["d1"].get("inherit_from") == ([("d0", 0)] if repair == "modify" else None)
+
+
+def test_overwrite_never_accepts_rewritten_text_even_on_retry():
+    hub = Mock()
+    hub.write.return_value = {
+        "actions": [
+            change("d0", "archived", "d1"),
+            dict(change("d1", "active"), write_type="overwrite", updated_content="pool"),
+        ]
+    }
+    result = judge_batch(hub, [event("d0", 1)], [event("d1", 2)], isolate_actions=True)
+    assert "d0" not in result and "reject" in result["d1"]
+    assert "remove updated_content" in hub.write.call_args.args[2]["validation_error"]
