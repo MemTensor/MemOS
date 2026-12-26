@@ -518,3 +518,19 @@ def test_missing_predecessor_cannot_change_another_subject():
     new = [dict(event("a", 2), subject="Exports"), dict(event("b", 3), subject="Imports")]
     result = judge_batch(hub, [event("old", 1)], new, isolate_actions=True)
     assert result["old"]["target_id"] == "a" and result["a"]["status"] == 0
+
+
+def test_redundant_content_cannot_invalidate_a_batch_overwrite():
+    hub = Mock()
+    hub.write.return_value = {
+        "actions": [
+            *(change(k, "archived", "d4") for k in ("d0", "d1", "d2", "d3")),
+            dict(change("d4", "active"), write_type="overwrite", content="ignored copy"),
+        ]
+    }
+    changes = judge_batch(
+        hub, [event("d0", 1)], [event(f"d{i}", i + 1) for i in range(1, 5)], isolate_actions=True
+    )
+    assert changes["d4"]["status"] == 0
+    assert all(changes[k]["target_id"] == "d4" for k in ("d0", "d1", "d2", "d3"))
+    hub.write.assert_called_once()

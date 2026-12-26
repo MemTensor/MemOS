@@ -530,6 +530,18 @@ def _actions_by_id(result: dict, known: dict, pending: set) -> dict[str, dict]:
         "inherit_from",
     }
     for index, item in enumerate(result["actions"]):
+        if isinstance(item, dict) and item.get("write_type") == "overwrite":
+            # The model may echo the entire draft. Only the binding and
+            # explicit full-rewrite body participate in an overwrite.
+            item = {k: v for k, v in item.items() if k in fields}
+            reason = item.get("reason")
+            if (
+                not isinstance(reason, str)
+                or not reason.strip()
+                or len(reason) > 500
+                or not _safe_json(reason)
+            ):
+                item["reason"] = "Replaced by a new revision."
         if not isinstance(item, dict) or item.keys() - fields:
             raise ModelError("dec.status invalid action fields")
         key, action = item.get("id"), item.get("action")
