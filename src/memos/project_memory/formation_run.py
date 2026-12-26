@@ -249,26 +249,20 @@ class FormationRun:
 class FormationPlanning:
     """Coordinate the model call before a persisted assignment has an owner."""
 
-    def __init__(self, store: Any, space: str, staged: list[dict], version: int):
+    def __init__(self, store: Any, space: str, staged: list[dict]):
         from .entry_checkpoint import digest
 
         self.store = store
         self.space = space
-        self.version = version
         self.owner = staged[0]["id"]
-        self.key = digest([version, sorted(ep["id"] for ep in staged)])
+        self.key = digest(sorted(ep["id"] for ep in staged))
         self.token = str(uuid4())
 
     def claim(self, force: bool, *, prior: int = 0) -> str | None:
         with self.store.transaction() as cur:
             scope = read_space(cur, self.space, lock=True)
             row = load_episode(cur, self.owner, lock=True)
-            if (
-                not scope
-                or not row
-                or scope["formation_version"] != self.version
-                or row["outcome"] != "staged"
-            ):
+            if not scope or not row or row["outcome"] != "staged":
                 return "FORMATION_CONFLICT"
             progress = row["organize_result"].get("formation_planning") or {}
             now = scope["commit_clock"].timestamp()

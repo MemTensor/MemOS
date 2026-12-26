@@ -213,11 +213,7 @@ def _progress(ctx: StepContext, changes: dict, job: AddJob | None, run: Formatio
             _fence(scope, ep["accept_time"])
             _assert_witnesses(cur, ep)
         accepted = min((ep["accept_time"] for ep in scoped.values()), key=time_key)
-        key = (
-            f"formation:{space}:{changes['formation']['version']}"
-            if run
-            else f"{owner}:{job.lease_token}"
-        )
+        key = run.attachment["key"] if run else f"{owner}:{job.lease_token}"
         changes["write_owner"] = owner
         published = {}
         yield cur, plan, assignment, scoped, accepted, key, published

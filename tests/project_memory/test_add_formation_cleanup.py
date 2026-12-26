@@ -20,7 +20,6 @@ def _batch(store, members):
         plan["staged_updates"][0]["topic_id"] = eid
     first["assignments"] = [p["assignments"][0] for p in plans]
     first["staged_updates"] = [p["staged_updates"][0] for p in plans]
-    first["formation"]["version"] = store.read_space("space")["formation_version"]
     return attach_formation(store, first)
 
 

@@ -167,7 +167,7 @@ def test_s3_does_not_wait_for_prior_entries_or_form_pending_episodes(add_store, 
         second: "Keep the pool at 8 per worker.",
     }
     assert calls["episode.metadata"]["user_language_sample"] == samples[second]
-    assert add_store.read_space(space)["formation_version"] == 1
+    assert add_store.read_space(space)["formation_version"] == 0
     assert all(add_store.load_episode(e)["topic_ids"] == [topic["id"]] for e in (first, second))
 
 
@@ -348,3 +348,78 @@ def test_recover_embedding_after_lexical_only_assignment(add_store, project_db, 
     recovered = add_store.load_episode(eid)
     for field in ("warnings", "stage", "topic_ids", "drafts", "outcome", "commit_key"):
         assert recovered[field] == original[field]
+
+
+@pytest.mark.parametrize("result", ["match", "create", "unassigned"])
+@pytest.mark.parametrize("select_existing", [False, True])
+def test_s3_commits_once_across_concurrent_formation(
+    add_store, project_db, space, result, select_existing
+):
+    """A Space scan must not invalidate another Episode's assignment or staging."""
+    from tests.project_memory.test_add_runtime import _runtime
+
+    hub = hub_for()
+    runtime = _runtime(add_store, project_db, hub)
+    _add(runtime.acceptance, "initial", "Pool size is 8.", "initial")
+    drain(project_db, runtime.steps)
+    runtime.form_space(space, force=True)
+    (target,) = add_store.read_topics(space)
+    staged = _add(runtime.acceptance, "waiting", "Pool size is 12.", "waiting")
+    drain(project_db, runtime.steps)
+    current = _add(runtime.acceptance, "new", "Pool size is 16.", "current")
+    drain(project_db, runtime.steps[:2])
+    answer = hub_for(assign=target["id"] if select_existing else None).write.side_effect
+    calls = []
+    completed = []
+
+    def interleave(scope, prompt, inputs):
+        if scope == "episode.assign":
+            calls.append(inputs)
+            if len(calls) == 1:
+                completed.append(runtime.form_space(space, force=True))
+        if scope == "episode.formation":
+            if result == "unassigned":
+                return {
+                    "clusters": [],
+                    "remain_staged": [{"episode_id": staged, "reason": "ambiguous"}],
+                }
+            if result == "match":
+                return {
+                    "clusters": [
+                        {
+                            "episode_ids": [staged],
+                            "topic_id": target["id"],
+                            "same_deliverable": True,
+                        }
+                    ]
+                }
+            if inputs["phase"] == "match":
+                return {
+                    "clusters": [],
+                    "remain_staged": [{"episode_id": staged, "reason": "no_match"}],
+                }
+            return {
+                "clusters": [
+                    {
+                        "episode_ids": [staged],
+                        "name": "Second pool",
+                        "deliverable": "second pool",
+                        "independently_deliverable": True,
+                        "affects_existing_decisions": False,
+                        "confidence": 0.98,
+                    }
+                ]
+            }
+        return answer(scope, prompt, inputs)
+
+    hub.write.side_effect = interleave
+    drain(project_db, runtime.steps[2:3])
+    assert completed[0]["ran"]
+    assert bool(completed[0]["created_topic_ids"]) == (result == "create")
+    assert bool(completed[0]["moved"]) == (result != "unassigned")
+    assert len(calls) == 1
+    ep = add_store.load_episode(current)
+    assert ep["stage"] == 4
+    assert ep["topic_ids"] == ([target["id"]] if select_existing else [])
+    assert "snapshot" not in ep["topic_plan"]
+    assert add_store.read_space(space)["formation_version"] == 0

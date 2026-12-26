@@ -225,7 +225,7 @@ def test_flush_closes_open_episodes_and_forms_the_tail_batch(store, project_db):
     second = runtime.flush("test")
     assert second["pending_episode_ids"] == []
     formation = second["formation"]
-    assert formation["ran"] is True and formation["formation_version"] == 1
+    assert formation["ran"] is True and "formation_version" not in formation
     (topic,) = store.read_topics("test")
     assert formation["created_topic_ids"] == [topic["id"]]
     assert sorted(formation["moved"].values()) == [topic["id"], topic["id"]]
@@ -495,15 +495,13 @@ def test_formation_uses_new_staged_arrivals_across_workers(store, project_db):
     assert _runtime(store, project_db, hub).form_space("test")["reason"] == "NOT_DUE"
     stage(2, 3)
     assert runtime.form_space("test")["reason"] == "NOT_DUE"
-    stage(3, 4)
+    stage(3, 7)
     assert runtime.form_space("test")["ran"]
 
-    with store.transaction() as cur:
-        cur.execute("UPDATE spaces SET formation_version=10 WHERE id='test'")
-    stage(4, 9)
+    stage(7, 12)
     assert store.read_space("test")["staged_since_last_formation"] == 5
     assert runtime.form_space("test")["reason"] == "NOT_DUE"
-    stage(9, 14)
+    stage(12, 17)
     assert _runtime(store, project_db, hub).form_space("test")["ran"]
     assert store.read_space("test")["staged_since_last_formation"] == 0
 
@@ -547,7 +545,6 @@ def test_formation_volume_counts_filed_episodes_once_across_spaces(store, projec
         ):
             triggered.append((minute, len(staged)))
             space["last_formation_at"] = now
-            space["formation_version"] += 1
             staged.clear()
     assert triggered == [(54, 5), (84, 5)]
     assert store.recent_episode_count("test", start + timedelta(minutes=120)) == 0
@@ -1448,7 +1445,7 @@ def test_formation_expired_planner_cannot_publish_after_takeover(store, project_
     hub = _staging_hub()
     runtime = _settled_runtime(store, project_db, hub)
     staged = store.read_staged("test")
-    other = FormationPlanning(store, "test", staged, store.read_space("test")["formation_version"])
+    other = FormationPlanning(store, "test", staged)
     write = hub.write.side_effect
 
     def take_over(scope, prompt, inputs):
@@ -1638,7 +1635,7 @@ def test_expired_final_planning_attempt_does_not_block_next_episode(store, proje
 
     runtime = _settled_runtime(store, project_db, _staging_hub(), formation_count=1)
     bad, healthy = store.read_staged("test", background=True)
-    claim = FormationPlanning(store, "test", [bad], store.read_space("test")["formation_version"])
+    claim = FormationPlanning(store, "test", [bad])
     assert claim.claim(False, prior=2) is None
     with store.transaction() as cur:
         cur.execute(

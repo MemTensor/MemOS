@@ -1217,9 +1217,7 @@ def _formation_topics(
             rejected.append({"episode_ids": list(ids), "reason": "name_collision"})
             continue
         topic = {
-            "id": stable_uuid(
-                f"formation:{space.get('id')}:{space.get('formation_version')}:{key}:{ids[0]}"
-            ),
+            "id": stable_uuid(f"formation:{space.get('id')}:{key}:{ids[0]}"),
             "space_id": batch[0]["space_id"],
             "topic_name": name,
             "topic_summary": "",
@@ -1314,9 +1312,6 @@ def organize_episode(
         "staging": None,
         "staged_updates": [],
         "formation": None,
-        # The snapshot the plan read; attaching after a Formation moved the Space on
-        # discards it and organizes the Episode again.
-        "snapshot": {"formation_version": int(space.get("formation_version") or 0)},
         "warnings": [],
     }
     if choices := _choose_topics(
@@ -1332,7 +1327,7 @@ def organize_episode(
 
 
 def _formation_threshold(space: dict, base: int, recent: int) -> int:
-    """First arrival is special. Subsequent batches warm up from three to the usage target."""
+    """First arrival is special. Later scans use recent intake alone."""
     if not space.get("last_formation_at"):
         return 1
     if base < 3:  # Explicit small-batch overrides used by deployments and replays.
@@ -1340,8 +1335,7 @@ def _formation_threshold(space: dict, base: int, recent: int) -> int:
     # Keep a one-Episode tolerance around the baseline. Only sustained volume
     # above that band adds one slot for every two additional Episodes.
     target = base - 2 if recent <= base - 2 else base + max(0, recent - base) // 2
-    rounds = int(space.get("formation_version", 10))
-    return max(3, min(10, rounds + 2, target))
+    return max(3, min(10, target))
 
 
 def formation_due(
@@ -1403,7 +1397,6 @@ def organize_staged(
         "staging": None,
         "staged_updates": [],
         "formation": None,
-        "snapshot": {"formation_version": int(space.get("formation_version") or 0)},
         "warnings": [],
     }
     if staged:
@@ -1457,7 +1450,7 @@ def _form(
         return
 
     plan["warnings"].extend(warnings)
-    plan["formation"] = {"version": int(space.get("formation_version") or 0), "consumed": count}
+    plan["formation"] = {"consumed": count}
     if rejected:
         plan["formation"]["rejected"] = rejected
     destinations = {}

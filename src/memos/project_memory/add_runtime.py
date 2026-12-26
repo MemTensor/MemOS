@@ -9,7 +9,7 @@ and forces Formation on ready work without waiting for the entire Space (dev and
 
 The queue and the timer run only in processes with
 PROJECT_MEMORY_ADD_WORKER on (the default). Quiet-Space Formation runs one at a time per Space
-across processes, with formation_version still checked at commit.
+across processes under a session advisory lock.
 """
 
 from __future__ import annotations
@@ -85,7 +85,6 @@ def _formation_result(results: list[dict], *, isolated: bool = False) -> dict[st
     )
     return {
         **last,
-        "formation_version": completed[-1]["formation_version"],
         "staged": sum(r["staged"] for r in completed),
         "topic_ids": sorted({tid for r in completed for tid in r["topic_ids"]}),
         "created_topic_ids": sorted({tid for r in completed for tid in r["created_topic_ids"]}),
@@ -394,8 +393,6 @@ class EpisodeAddRuntime:
                         if result.get("exhausted"):
                             continue
                         break
-                    # Keep the original version fence, advanced by our own commits only.
-                    space = {**space, "formation_version": result["formation_version"]}
         except StaleSnapshot:
             self._back_off(space_id, self.settings.scan_seconds * 5)
             results.append({**outcome, "reason": "FORMATION_CONFLICT"})
@@ -454,7 +451,7 @@ class EpisodeAddRuntime:
             )
         ):
             return {**outcome, "reason": "NOT_DUE"}
-        intake = FormationPlanning(self.store, space_id, staged, space["formation_version"])
+        intake = FormationPlanning(self.store, space_id, staged)
         if reason := intake.claim(force, prior=2 if isolated else 0):
             return {**outcome, "reason": reason}
         if intake.failures >= 2 and len(staged) > 1:
@@ -463,9 +460,7 @@ class EpisodeAddRuntime:
             for episode in staged:
                 result = self._form_batch(space, [episode], force=force, isolated=True)
                 results.append(result)
-                if result["ran"]:
-                    space = {**space, "formation_version": result["formation_version"]}
-                elif not result.get("exhausted"):
+                if not result["ran"] and not result.get("exhausted"):
                     break
             return _formation_result(results, isolated=True)
 

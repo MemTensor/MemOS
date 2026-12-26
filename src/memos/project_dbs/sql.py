@@ -1031,7 +1031,7 @@ WHERE episode_id = ANY(%s::text[])
   AND stage = {int(AddStage.DONE)}"""
 
 
-ADVANCE_FORMATION = """UPDATE spaces SET formation_version = formation_version + 1, last_formation_time = %s
+ADVANCE_FORMATION = """UPDATE spaces SET last_formation_time = %s
 WHERE id = %s"""
 
 
