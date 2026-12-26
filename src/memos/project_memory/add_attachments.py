@@ -350,6 +350,16 @@ class AttachmentParser:
 
         values = {**fields, "update_time": self.clock().isoformat()}
         with self.store.transaction() as cursor:
+            if text is not None:
+                # Match acceptance's lock order when it extends the Turn and resets
+                # its vectors. The conditional UPDATE below still checks the claim.
+                cursor.execute(sql.ATTACHMENT_CONVERSATION, (row_id,))
+                target = cursor.fetchone()
+                if not target:
+                    return False
+                lock_add_key(
+                    cursor, self.store.schema_name, "conversation", target["conversation_key"]
+                )
             cursor.execute(
                 sql.FINISH_ATTACHMENT,
                 {"id": row_id, "values": json_value(values), "attempt": attempt},
@@ -379,8 +389,6 @@ class AttachmentParser:
         if not rows:
             return
         first = rows[0]
-        key = (first.project_id, first.conversation_key)
-        lock_add_key(cursor, self.store.schema_name, "conversation", key[1])
         cursor.execute(
             sql.REPLACE_PLACEHOLDER,
             (

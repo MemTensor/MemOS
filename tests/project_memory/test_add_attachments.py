@@ -346,3 +346,28 @@ def test_file_download_does_not_log_signed_url(monkeypatch, caplog):
         markdown_file_parser()("https://example.org/data?query=private-url", "sample.md")
     assert "private-" not in caplog.text and "ConnectionError" in caplog.text
     assert not get_model_log_fields()
+
+
+def test_attachment_write_takes_conversation_before_row_like_turn_continuation(
+    add_store, monkeypatch
+):
+    from memos.project_memory import add_attachments
+
+    _accept(add_store, IMAGE, session="chat")
+    parser, _ = _parser(add_store)
+    row_id = _placeholder_id(add_store)
+    assert parser.claim(row_id, attempt=0) == 1
+    lock = add_attachments.lock_add_key
+    checked = []
+
+    def before_lock(*args):
+        # A concurrent Add can already hold the conversation lock at this point.
+        # It must still be free to invalidate the old Turn vector on the placeholder.
+        with add_store.transaction() as other:
+            other.execute("SELECT id FROM messages WHERE id=%s FOR UPDATE NOWAIT", (row_id,))
+            checked.append(other.fetchone()["id"])
+        lock(*args)
+
+    monkeypatch.setattr(add_attachments, "lock_add_key", before_lock)
+    assert parser.finish(row_id, attempt=1, fields={"status": "done"}, text="Chart")
+    assert checked == [row_id]

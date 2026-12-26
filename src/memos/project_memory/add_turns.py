@@ -1,8 +1,8 @@
 """Turns: the messages rows of one turn and the skeleton its vector is made from.
 
 A turn is every message of one conversation with the same `messages.turn_seq`: a user message
-opens it, the assistant and tool messages after it continue it, and it never crosses an Add
-request. Only rows exist (no turns table): the turn's vector is written to `turn_embedding` on
+opens it and tool exchanges can continue it across Add requests until the final assistant
+answer, a new user message or a minute of inactivity. The vector is written to `turn_embedding` on
 all of its rows, and `episodes.content` keeps the full skeleton per turn for S1's continuation
 judgment.
 

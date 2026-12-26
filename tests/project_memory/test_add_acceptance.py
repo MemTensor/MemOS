@@ -160,7 +160,9 @@ def test_acceptance_writes_the_queue_layout_without_a_model(add_store, project_d
     assert (job["stage"], job["previous_episode_id"]) == (0, None)
     assert job["job_previous"] is None
     assert job["close_due_time"] is not None
-    (closed,) = accept.accept(_request("t2", "m2", spaces=["bare"])).closed_episode_ids
+    second = _request("t2", "m2", spaces=["bare"])
+    second.messages.append({"role": "assistant", "content": "Done."})
+    (closed,) = accept.accept(second).closed_episode_ids
     (job,) = _jobs(add_store)
     assert (job["episode_id"], job["stage"], job["close_due_time"]) == (closed, 1, None)
     assert add_store.load_episode(closed)["close_reason"] == "turn_count"
@@ -172,9 +174,9 @@ def test_acceptance_writes_the_queue_layout_without_a_model(add_store, project_d
     assert [row["stage"] for row in _jobs(add_store)] == [1, 1]
     with add_store.transaction(readonly=True) as cursor:
         cursor.execute("SELECT COUNT(*) AS count FROM messages")
-        assert cursor.fetchone()["count"] == 3
+        assert cursor.fetchone()["count"] == 4
         cursor.execute("SELECT turn_seq FROM messages ORDER BY message_seq")
-        assert [row["turn_seq"] for row in cursor.fetchall()] == [1, 2, 3]
+        assert [row["turn_seq"] for row in cursor.fetchall()] == [1, 2, 2, 3]
 
 
 def test_a_request_without_a_conversation_id_closes_once_at_its_last_message(add_store, project_db):
@@ -253,19 +255,20 @@ def test_closed_at_turn_count_and_a_mixed_task_redelivery_stores_again(add_store
     accept = AddAcceptance(add_store, CloseRules(max_turns=2))
     first = _request("task-a", "message-a")
     second = _request("task-b", "message-b", text="Agree with that decision")
+    second.messages.append({"role": "assistant", "content": "Done."})
     assert accept.accept(first).closed_episode_ids == []
     closed = accept.accept(second).closed_episode_ids
     episode = add_store.load_episode(closed[0])
     assert episode["close_reason"] == "turn_count"
     assert [turn["task_id"] for turn in episode["turns"]] == ["task-a", "task-b"]
-    assert episode["task_ranges"] == {"task-a": [1, 1], "task-b": [2, 2]}
+    assert episode["task_ranges"] == {"task-a": [1, 1], "task-b": [2, 3]}
     assert episode["task_ids"] == ["task-a", "task-b"]
     replay = _request("task-c", "unused")
     replay.messages = first.messages + second.messages
-    assert accept.accept(replay).task_id == "task-c"  # both messages are stored again
+    assert accept.accept(replay).task_id == "task-c"  # all messages are stored again
     with add_store.transaction(readonly=True) as cursor:
         cursor.execute("SELECT COUNT(*) AS count FROM messages")
-        assert cursor.fetchone()["count"] == 4
+        assert cursor.fetchone()["count"] == 6
 
 
 def test_same_source_text_can_be_a_new_message_and_a_redelivery_stores_again(add_store):
@@ -481,10 +484,11 @@ def test_closes_on_budgets_not_on_phrases_or_domains(add_store):
     assert accept.accept(_request("t2", "m2", text="换个任务，看看发布")).closed_episode_ids == []
     request = _request("t3", "m3")
     request.domains = ["operations"]
+    request.messages.append({"role": "assistant", "message_id": "a3", "content": "Done."})
     (closed,) = accept.accept(request).closed_episode_ids
     episode = add_store.load_episode(closed)
     assert episode["close_reason"] == "turn_count"
-    assert [m["message_id"] for m in episode["messages"]] == ["m1", "m2", "m3"]
+    assert [m["message_id"] for m in episode["messages"]] == ["m1", "m2", "m3", "a3"]
 
 
 def test_a_rowless_message_does_not_split_the_open_episode(add_store):
