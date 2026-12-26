@@ -376,18 +376,15 @@ class FormationPlanning:
             _write_staged_updates(cur, changes, scoped, {}, now)
             _advance_formation(cur, self.space, now)
 
-    def finish(self, success: bool, *, pool_busy: bool = False) -> None:
-        state = (
-            {}
-            if success
-            else {
-                "formation_planning": {
-                    "key": self.key,
-                    "reason": "POOL_BUSY" if pool_busy else "MODEL_CALL_FAILED",
-                    "failures": self.failures + int(not pool_busy),
-                }
+    def finish(self, retry_reason: str | None = None) -> None:
+        """Release our token. Only a retryable planning error consumes the call budget."""
+        state = {}
+        if retry_reason:
+            state["formation_planning"] = {
+                "key": self.key,
+                "reason": retry_reason,
+                "failures": self.failures + int(retry_reason != "POOL_BUSY"),
             }
-        )
         with self.store.transaction() as cur:
             cur.execute(sql.lock_add_job(), (self.owner,))
             cur.execute(sql.FINISH_PLANNING, (json_value(state), self.owner, self.token))

@@ -460,7 +460,7 @@ class EpisodeAddRuntime:
             intake = FormationPlanning(self.store, space_id, staged)
             if reason := intake.claim():
                 return {**outcome, "reason": reason}
-            success = busy = False
+            retry_reason = None
             try:
                 if intake.failures > _PLANNING_RETRIES:
                     raise ModelError("Formation planning budget exhausted")
@@ -470,15 +470,14 @@ class EpisodeAddRuntime:
                     raise ModelError("Formation unavailable")
                 if not plan["assignments"]:
                     result = self._complete_formation(plan, force=force, planning=intake)
-                    success = result["ran"]
-                    busy = result.get("reason") == "POOL_BUSY"
+                    if result.get("reason") == "POOL_BUSY":
+                        retry_reason = "POOL_BUSY"
                     return result
                 plan = intake.attach(plan)
-                success = True
                 break
             except Exception as exc:
                 if is_pool_busy(exc):
-                    busy = True
+                    retry_reason = "POOL_BUSY"
                     return {**outcome, "reason": "POOL_BUSY", "exhausted": False}
                 if isinstance(exc, DraftWitnessError):
                     reason = "FORMATION_REJECTED"
@@ -491,10 +490,10 @@ class EpisodeAddRuntime:
                 )
                 if max(attempt, intake.failures) >= _PLANNING_RETRIES:
                     intake.defer(staged, reason)
-                    success = True
                     return {**outcome, "reason": reason, "deferred": True}
+                retry_reason = reason
             finally:
-                intake.finish(success, pool_busy=busy)
+                intake.finish(retry_reason)
         return self._complete_formation(plan, force=force)
 
     def _complete_formation(

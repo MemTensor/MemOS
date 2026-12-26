@@ -130,5 +130,10 @@ def test_lost_session_prevents_planning_writes(store, project_db, monkeypatch, p
     assert all(
         not store.load_episode(ep["id"])["organize_result"].get("formation_plan") for ep in staged
     )
+    # Losing the Space lock is not a failed model call. A new owner must
+    # get its complete internal retry budget.
+    assert all(
+        "formation_planning" not in store.load_episode(ep["id"])["organize_result"] for ep in staged
+    )
     if phase == "claim":
         assert not any(call.args[0] == "episode.formation" for call in hub.write.call_args_list)

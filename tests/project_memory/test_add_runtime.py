@@ -1493,7 +1493,7 @@ def test_formation_expired_planner_cannot_publish_after_takeover(store, project_
     assert store.staged_count("test") == 2
     current = store.load_episode(other.owner)["organize_result"]
     assert current["formation_planning"]["token"] == other.token
-    other.finish(False)
+    other.finish()
     hub.write.side_effect = write
     assert runtime.flush("test")["formation"]["ran"]
 
@@ -1663,7 +1663,7 @@ def test_expired_final_planning_attempt_does_not_block_next_episode(store, proje
     claim = FormationPlanning(store, "test", [bad])
     for _ in range(3):
         assert claim.claim() is None
-        claim.finish(False)
+        claim.finish("FORMATION_MODEL_UNAVAILABLE")
     assert claim.claim() is None
     with store.transaction() as cur:
         cur.execute(
