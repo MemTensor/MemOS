@@ -117,6 +117,17 @@ def embedding_text(kind: str, item: dict) -> str:
     return decision_text(item) if kind == "decision" else topic_item_content(kind, item)
 
 
+def repair_content(kind: str, item: dict, basis: dict) -> tuple[str, str]:
+    """Only the known legacy summary may be expanded during a vector-only repair."""
+    target = topic_item_content(kind, item)
+    if kind != "experience":
+        return target, target
+    stored = basis.get("stored_experience_text", {}).get(item["id"], target)
+    if stored != target and stored != experience_card(item).summary():
+        return stored, stored
+    return stored, target
+
+
 def ranked_topics(
     store: PostgresAddStore,
     episode: dict,
@@ -265,6 +276,11 @@ def index_changeset(
         ):
             basis = {}
         keys = basis.get("projection_keys") or {}
+        originals = {
+            row["id"]: row
+            for row in basis.get("experiences", ())
+            if row["id"] in basis.get("stored_experience_text", {})
+        }
         edit.update(embedding_model_id=model_id, item_embeddings={})
         edit.pop("embedding", None)
         if not edit.get("topicless") and not edit.get("overview_done"):
@@ -299,7 +315,10 @@ def index_changeset(
             if kind == "decision" and batch and not refresh:
                 continue
             for item in topic.get(field) or []:
-                text = embedding_text(kind, item)
+                if kind == "experience" and originals.get(item["id"]) == item:
+                    _, text = repair_content(kind, item, basis)
+                else:
+                    text = embedding_text(kind, item)
                 retired = item.get("archived") or (
                     kind == "experience" and experience_retired(item)
                 )

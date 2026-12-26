@@ -41,7 +41,7 @@ from memos.project_dbs.postgres_writer import (
 
 from .add_evidence import message_witnesses, text_at
 from .add_identity import MessageIndex
-from .add_index import embedding_text, projection_key, topic_item_content
+from .add_index import projection_key, repair_content
 from .add_layout import (
     ENTRY_FIELDS,
     aware_time,
@@ -527,13 +527,15 @@ def _repair_vectors(
                 continue
             if versions is not None and versions.get(eid) != item["row_version"]:
                 continue
-            text = embedding_text(kind, item)
+            original, content = repair_content(kind, item, basis)
+            text = decision_text(item) if kind == "decision" else content
             vector = vectors[eid]
             repairs.append(
                 {
                     "id": eid,
                     "version": item["row_version"],
-                    "content": topic_item_content(kind, item),
+                    "old_content": original,
+                    "content": content,
                     "key": projection_key(text, model, len(vector_values(vector))),
                     "vector": vector,
                 }
