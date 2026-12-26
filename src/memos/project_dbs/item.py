@@ -1,6 +1,6 @@
 """Data structures exchanged with the project memory storage layer.
 
-Follows the reviewed table spec (项目记忆算法部分表结构评审). JSONB objects are JsonPart (unknown
+Follows the reviewed table spec (Project Memory Storage Schema Review). JSONB objects are JsonPart (unknown
 keys kept as is); write and filter parameters are StrictModel (unknown keys rejected).
 """
 

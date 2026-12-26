@@ -206,7 +206,7 @@ class EntryStep(AddStep):
         if not reasons or repaired.keys() != reasons.keys():
             return AddResult(
                 target=AddStage.DONE,
-                error=stage_error(job, "PREPARE_FAILED", "项目记忆整理失败"),
+                error=stage_error(job, "PREPARE_FAILED", "Project memory organization failed"),
                 data={
                     "failure_fields": {"failure_phase": "repair", "error_type": "MissingRetryDraft"}
                 },
@@ -320,7 +320,7 @@ class EntryStep(AddStep):
                 "failure_phase": "commit",
                 "error_type": "UnmappedEntry",
             }
-            result.error = stage_error(job, reason, "项目记忆整理失败")
+            result.error = stage_error(job, reason, "Project memory organization failed")
             return
         delay = None
         other = retry.get("other_attempts", {})

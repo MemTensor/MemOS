@@ -2663,7 +2663,11 @@ def job_event(schema: str) -> str:
 def expire_job(schema: str, stage: AddStage) -> str:
     extracting = stage == AddStage.EXTRACT
     reason = "LEASE_EXPIRED" if extracting else "PREPARE_FAILED"
-    message = "项目记忆抽取租约连续过期" if extracting else "项目记忆整理失败"
+    message = (
+        "Project memory extraction lease expired repeatedly"
+        if extracting
+        else "Project memory organization failed"
+    )
     return f"""UPDATE {schema}.add_jobs
         SET stage=6, failed_stage={int(stage)}, lease_token=NULL, lease_until=NULL, next_retry_time=NULL,
             error=jsonb_build_object('code',50001,'reason','{reason}','message','{message}',

@@ -73,7 +73,7 @@ def exhausted(job: Any, reason: str, retries: int) -> dict[str, Any]:
     return {
         "code": None,
         "reason": reason,
-        "message": "项目记忆条目写入重试已耗尽",
+        "message": "Project memory entry write retries exhausted",
         "origin": {"module": "EntryStep", "operation": "write", "stage": "organizing"},
         "context": {
             "task_id": next(iter(getattr(job, "task_ids", []) or []), None),

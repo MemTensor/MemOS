@@ -311,7 +311,7 @@ class Worker:
                     if isinstance(error, StaleSnapshot)
                     else failure_reason(error)
                 )
-                detail = stage_error(job, reason, "项目记忆整理失败")
+                detail = stage_error(job, reason, "Project memory organization failed")
             run = getattr(error, "entry_run", {})
             if isinstance(error, ModelError | TimeoutError):
                 run = {**run, "category": model_failure_category(error)}
