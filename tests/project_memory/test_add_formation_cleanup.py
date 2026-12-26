@@ -68,3 +68,43 @@ def test_prune_only_missing_topics_and_commit_the_rest_after_restart(store, dele
     assert not pending_formation_plans(store)
     assert store.load_episode("three")["topic_ids"] == [kept]
     assert store.read_topics("space")[0]["timeline"][0]["content"] == "池大小设为 16"
+
+
+def _multi_topic_plan(store, *, sibling=False):
+    from copy import deepcopy
+
+    plan = make_plan(store, "one", standalone=True)
+    another = deepcopy(plan["assignments"][0])
+    another["topic"].update(id="second", topic_name="Pool timeout")
+    plan["assignments"].append(another)
+    if sibling:
+        extra = make_plan(store, "other", standalone=True)
+        plan["assignments"][0]["episodes"].extend(extra["assignments"][0]["episodes"])
+        plan["staged_updates"].extend(extra["staged_updates"])
+    return attach_formation(store, plan)
+
+
+def test_deleted_primary_leaves_one_publishable_destination(store):
+    attached = _multi_topic_plan(store)
+    assert attached["pending_routes"] == ["one"]
+    first, second = attached["attachment"]["created_topic_ids"]
+    RelationalProjectView(store).delete_topics_by_id([first])
+    (plan,) = pending_formation_plans(store)
+    assert not plan.get("pending_routes")
+    assert plan["staged_updates"][0]["topic_id"] == second
+    receipt = commit_formation(store, prepare_merge(None, plan))
+    assert receipt["moved"] == {"one": second}
+    assert store.load_episode("one")["receipt_topic_ids"] == [second]
+    assert not pending_formation_plans(store)
+
+
+def test_detached_s4_retry_only_waits_for_its_own_unresolved_drafts(store):
+    from memos.project_memory.formation_run import FormationRun
+
+    plan = _multi_topic_plan(store, sibling=True)
+    assert plan["pending_routes"] == ["one"]
+    run = FormationRun(store, plan)
+    with store.transaction() as cur:
+        results = {p["attachment"]["owner"]: p for p in run._isolate(cur, plan)}
+    assert results["one"]["pending_routes"] == ["one"]
+    assert not results["other"].get("pending_routes")

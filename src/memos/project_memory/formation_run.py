@@ -16,6 +16,7 @@ from .add_store import json_value, load_episode, read_space
 from .config import s4_settings
 from .entry_budget import MAX_SECONDS
 from .entry_conflicts import lock_space
+from .entry_routing import retain_pending_routes
 
 
 if TYPE_CHECKING:
@@ -161,6 +162,7 @@ class FormationRun:
                     ],
                 },
             }
+            retain_pending_routes(part)
             _plan_view(part)
             accepted[eid] = row["accept_time"]
             parts.append(part)
