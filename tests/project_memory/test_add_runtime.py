@@ -1734,20 +1734,27 @@ def test_unassigned_formation_completes_without_a_topic(store, project_db):
     assert result["memory_views"]["project"]["memory_ids"] == []
 
 
-def test_partial_topic_ids_do_not_skip_isolated_overview_retries(store, project_db):
+def _fail_overview_projection(monkeypatch):
+    """Keep testing durable S4 retries even when empty model replies can publish."""
+    project = entry_publish._project
+
+    def fail(ctx, changes):
+        projected = project(ctx, changes)
+        if changes.get("overview_only"):
+            projected["warnings"].append("EMBEDDING_UNAVAILABLE")
+        return projected
+
+    monkeypatch.setattr(entry_publish, "_project", fail)
+    return lambda: monkeypatch.setattr(entry_publish, "_project", project)
+
+
+def test_partial_topic_ids_do_not_skip_isolated_overview_retries(store, project_db, monkeypatch):
     from tests.project_memory.helpers import task_status
 
     hub = _staging_hub()
     runtime = _settled_runtime(store, project_db, hub)
     episodes = store.read_staged("test")
-    write = hub.write.side_effect
-
-    def invalid(scope, prompt, inputs):
-        if scope == "episode.metadata":
-            return {}
-        return write(scope, prompt, inputs)
-
-    hub.write.side_effect = invalid
+    restore = _fail_overview_projection(monkeypatch)
     assert runtime.form_space("test")["reason"] == "MODEL_CALL_FAILED"
     (topic,) = store.read_topics("test")
     with store.transaction() as cur:
@@ -1766,7 +1773,7 @@ def test_partial_topic_ids_do_not_skip_isolated_overview_retries(store, project_
     for ep in episodes:
         run = store.load_episode(ep["id"])["organize_result"]["formation_run"]
         assert run["failures"] == 3
-    hub.write.side_effect = write
+    restore()
     assert runtime.form_space("test", force=True)["ran"]
     for ep in episodes:
         assert task_status(store, project_db, ep["task_ids"][0])["status"] == "completed"

@@ -196,7 +196,7 @@ def test_attach_metadata_writes_into_the_plan_and_collects_warnings():
     assert fallback["warnings"] == ["METADATA_FALLBACK:topic-1"]
     assert fallback["assignments"][0]["metadata"] == {
         "topic_summary": "导出重试",
-        "topic_description": "",
+        "topic_description": "导出重试",
     }
 
 
@@ -350,9 +350,42 @@ def test_joint_refresh_tracks_each_last_nonempty_field_independently():
     assert warning == "METADATA_UNVALIDATED:topic-1"
 
 
+def test_empty_replies_publish_fallback_unless_both_requests_failed():
+    from memos.project_memory.judge import ModelOutputError, ModelRequestError
+
+    plan = {
+        "assignments": [{"topic": _topic(), "episodes": _episodes(), "metadata_failed": True}],
+        "warnings": [],
+    }
+    for answers in [
+        ({}, {}),
+        ({"summary": " "}, ModelOutputError("empty")),
+        (ModelRequestError("offline"), {}),
+        ({}, ModelRequestError("offline")),
+    ]:
+        out = attach_metadata(Writer(*answers), plan, field="topic_summary")
+        (assignment,) = out["assignments"]
+        assert not assignment.get("metadata_failed")
+        assert assignment["metadata"] == {"topic_summary": "导出重试"}
+    with pytest.raises(ModelRequestError):
+        attach_metadata(
+            Writer(ModelRequestError("offline"), ModelRequestError("offline")),
+            plan,
+            field="topic_summary",
+        )
+
+
+def test_partial_empty_joint_reply_preserves_both_new_and_existing_text():
+    out, warning = _meta(
+        Writer({"summary": "新目标"}, {}), dict(_topic(), topic_description="旧正文。")
+    )
+    assert out == {"topic_summary": "新目标", "topic_description": "旧正文。"}
+    assert warning == "METADATA_FALLBACK:topic-1"
+
+
 def test_new_topic_fallback_never_promotes_a_draft():
     out, _ = _meta(Writer({}, {}), dict(_topic(), deliverable="导出容错"))
-    assert out == {"topic_summary": "导出容错", "topic_description": ""}
+    assert out == {"topic_summary": "导出容错", "topic_description": "导出容错"}
 
 
 def test_corrects_status_in_summary_and_list_in_description():
