@@ -1,6 +1,6 @@
-"""经验合并的规则（《经验抽取 · 验证 · 维护 模块方案评审》§3.2 ⑨–⑫、§5）：Add 的 merge 阶段调用。
+"""Experience merging in Add (experience design, sections 3.2 and 5).
 
-⑨ 合并判定（exp.merge）→ 证据护栏 guard → ⑪ 可信度维护 → ⑫ 写回（apply）
+Evaluate exp.merge, check evidence with guard, update confidence and write with apply.
 """
 
 from __future__ import annotations
@@ -32,12 +32,12 @@ if TYPE_CHECKING:
 
 
 class ExperienceStore(Protocol):
-    """apply 写回经验卡的地方（Add 的 merge 阶段传入一份内存里的草稿）。"""
+    """Destination for apply. Add supplies an in-memory draft during the merge."""
 
     def put_experience(self, card: ExperienceCard, expected_rev: int | None = None) -> None: ...
 
 
-MAX_STEPS = 8  # 11/17 由 5 放宽到 8：真实模型合并两张卡常给 6–8 步
+MAX_STEPS = 8  # Increased from five because merged cards often contain six to eight steps.
 MAX_ANCHORS = 5
 CONF_NEW, CONF_MAX, CONF_MIN = 0.5, 0.95, 0.1
 
@@ -51,7 +51,7 @@ def redact(s: str | None) -> str | None:
     return _SECRET.sub("[REDACTED:secret]", s) if s else s
 
 
-# ── ⑨ 合并判定 + 证据护栏 ───────────────────────────────────────────────────
+# Merge decisions and evidence checks
 
 
 def merge_payload(
@@ -155,14 +155,14 @@ def guard(
     *,
     quote: str | None = None,
 ) -> tuple[str, str]:
-    """§5.2 的证据护栏，从上到下取第一条。返回（动作，原因）；动作 add_opposed 表示 (add, k)。"""
+    """Return the first matching action and reason. add_opposed represents (add, k)."""
     if action in (EXP_UPDATE, EXP_REFUTE, EXP_CONFIRM) and target is None:
-        return EXP_ADD, "target_id 不在候选里，按新增"
+        return EXP_ADD, "Unknown target_id. Save as a new candidate."
     if action == EXP_ADD and target is not None:
         # Only the model's explicit add + target_id denotes a possible contradiction.
         if target.exp_status != EXP_VERIFIED or card.has_evidence():
-            return EXP_ADD, "不符合相反关系的证据条件，另存候选"
-        return "add_opposed", "没有证据的相反说法：新卡单独存为待验证"
+            return EXP_ADD, "Insufficient evidence for opposition. Save as a separate candidate."
+        return "add_opposed", "Keep the unsupported opposing claim separate pending verification."
     # A quote shared with the batch only supports corrections between two candidates.
     candidate_correction = (
         target is not None
@@ -170,13 +170,16 @@ def guard(
         and bool(quote and quote.strip())
     )
     if action == EXP_REFUTE and not card.has_evidence() and not candidate_correction:
-        return EXP_ADD, "refute 但新卡片没有证据"
+        return EXP_ADD, "The new card lacks evidence for a refutation."
     if action in (EXP_UPDATE, EXP_REFUTE) and merged is not None:
         n = len(steps(merged.get("apply_steps")))
         if n > MAX_STEPS:
-            # T2 §5.2 的合并约束：apply_steps ≤8 步（原为 5）。模型给的合并结果超了就是不合规的输出，
-            # 不写进已有卡片（否则卡片会越并越长，后续每次 update 都像在删步骤）。
-            return EXP_ADD, f"合并结果 {n} 步，超过 {MAX_STEPS} 步的约束：按新增（待验证）"
+            # Enforce the step limit before writing so successive updates cannot grow
+            # a card beyond the budget for later merges (T2, section 5.2).
+            return (
+                EXP_ADD,
+                f"Merged card has {n} steps, exceeding {MAX_STEPS}. Save as a candidate.",
+            )
     if (
         action == EXP_UPDATE
         and target is not None
@@ -193,11 +196,11 @@ def guard(
             if field == "apply_steps":
                 value, prior = steps(value), steps(prior)
             if value != prior:
-                return EXP_ADD, "未验证的新卡试图改写已验证结论，单独存为待验证"
+                return EXP_ADD, "Keep an unverified revision of a verified conclusion separate."
     return action, ""
 
 
-# ── ⑪ 可信度 + ⑫ 写库 ──────────────────────────────────────────────────────
+# Confidence and persistence
 
 
 def _evidence(
@@ -215,7 +218,7 @@ def _evidence(
         "quality_score": card.quality_score,
         "signal": card.signal,
         "action": action,
-        "injected": injected,  # 不知道这段之前有没有被注入过：按注入过算（§5.3）
+        "injected": injected,  # Assume prior injection when unknown (section 5.3).
     }
 
 
@@ -232,7 +235,7 @@ def revision_id(card: ExperienceCard) -> str:
 def _archive_version(
     store: ExperienceStore, k: ExperienceCard, reason: str, replaced_by: str
 ) -> None:
-    """旧版本另存一个 status=archived 的完整节点，history 留一条精简记录指过去（MemOS 现成约定）。"""
+    """Archive the complete previous node and keep a compact reference in history."""
     snap = ExperienceCard.from_node(new_uuid(), {**k.to_props(), "user_name": k.space_id})
     snap.space_id = k.space_id
     snap.node_status = "archived"
@@ -265,7 +268,7 @@ def record_opposition(
     target.sources.append(
         {
             **_evidence(EXP_ADD, card, ep),
-            "note": "有成员提出相反说法（未验证）",
+            "note": "A member proposed an opposing claim pending verification.",
             "opposed_by": card.id,
         }
     )
@@ -364,7 +367,7 @@ def apply(
     if action in (EXP_CONFIRM, EXP_UPDATE, EXP_REFUTE):
         # Snapshot the *previous* witnesses and effective time, before adding the new one.
         _archive_version(store, k, reason, ev["message_id"])
-    # PRD：归入已有经验时 time 取最近一次，user_ids 补充新的成员（证实、更新、反驳都算）
+    # Confirmations, updates and refutations add members and keep the latest time.
     k.time = later(k.time, card.time)
     for a in card.author_ids:
         if a and a not in k.author_ids:

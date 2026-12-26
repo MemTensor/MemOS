@@ -156,19 +156,22 @@ class _ExperienceSnapshot:
         }
 
 
-_SAME_PRACTICE = """`candidates` 里 id 为 `{cid}` 的经验卡，和 `new` 是否存在潜在的经验更新关系？
+_SAME_PRACTICE = """Is `new` a potential update to the card with id `{cid}` in `candidates`?
 
-先结合双方 topics 的标题、摘要、近期 timeline 更新、对话摘要与原文判断对象和业务领域。领域不同（例如合同文书与开发文档）答 no。没有正式 Topic 时根据 episode_summary、source_excerpt 和候选 topics 判断。
-再比较 task 和 problem。问题明确不同答 no。任务相近且问题相同，即使适用条件不同也答 yes。
-其余情况满足以下任一条件答 yes：
-1. 描述相同的做法或解决方案。
-2. 新经验对旧经验的做法进行补充、细化、改进或纠正。
-3. 新经验补充了旧经验的验证结果、适用条件、限制或失败案例。
-4. 新经验提供了可能推翻旧经验的证据。
+Identify the subject and domain from both cards' Topic titles and summaries, recent timeline
+events, conversation summaries and source text. For different domains (e.g. contracts and
+developer documentation), answer no. Without a formal Topic, use episode_summary,
+source_excerpt and candidate topics.
 
-不要仅凭所属 Topic、具体路径或措辞判断。
+Compare task and problem. For clearly different problems, answer no. For similar tasks with
+the same problem, answer yes even if the conditions differ. Otherwise answer yes if any apply:
+1. Both cards describe the same practice or solution.
+2. The new card extends, refines, improves or corrects the existing practice.
+3. It adds validation results, conditions, limitations or failure cases.
+4. It supplies evidence that could refute the existing practice.
 
-本阶段仅负责过滤明确无关的经验，不判断具体更新动作。"""
+Do not rely solely on Topic membership, specific paths or wording. Filter out only clearly
+unrelated experiences. Leave the choice of merge action to the next stage."""
 
 
 def _card_view(card: ExperienceCard) -> dict:

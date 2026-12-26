@@ -123,10 +123,13 @@ def test_prefilter_questions_cover_improvements_and_counterexamples(monkeypatch)
         spec = questions[f"same:{cid}"]
         assert spec["type"] == "noul"
         question = spec["question"]
-        assert f"`{cid}`" in question and "潜在的经验更新关系" in question
-        assert "补充、细化、改进或纠正" in question and "推翻旧经验" in question
-        assert "答 yes" in question and "答 no" in question
-        assert "unsure" not in question and "无法确定" not in question
+        assert f"`{cid}`" in question and "potential update" in question
+        assert (
+            "extends, refines, improves or corrects" in question
+            and "refute the existing practice" in question
+        )
+        assert "answer yes" in question and "answer no" in question
+        assert "unsure" not in question
 
 
 @pytest.mark.parametrize("setting", ["false", "0"])
