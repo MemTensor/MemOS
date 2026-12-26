@@ -1,8 +1,7 @@
 import { isAnswer } from './turn-capture.ts';
 import { encodeTraceRaw, readTrace } from './trace-content.ts';
-import { filterBindRecords, isTraceControl } from '../adapters/_shared/bind-records.ts';
-import { hasTaskContent } from '../adapters/_shared/message-content.ts';
-import { normalizeTaskTrace } from '../adapters/_shared/task-trace.ts';
+import { isTraceControl } from '../adapters/_shared/bind-records.ts';
+import { codexTaskTurns } from '../adapters/codex-cli/task-turns.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { chmodSync } from 'node:fs';
 import { basename, isAbsolute, resolve } from 'node:path';
@@ -172,25 +171,18 @@ AND NOT EXISTS (SELECT 1 FROM codex_rounds r WHERE r.conversationId=batches.conv
                     this.store.db.prepare('DELETE FROM codex_event_sources WHERE sourcePath=?').run(snapshot.sourcePath);
                 }
                 this.store.db.prepare(`INSERT INTO codex_source_meta VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(sourcePath) DO UPDATE SET nativeSessionId=excluded.nativeSessionId,cwd=excluded.cwd,parentNativeSessionId=excluded.parentNativeSessionId,agentPath=excluded.agentPath,sourceKind=excluded.sourceKind,startedAt=excluded.startedAt,gaps=excluded.gaps`).run(snapshot.sourcePath, snapshot.nativeSessionId, snapshot.cwd, snapshot.parentNativeSessionId ?? null, snapshot.agentPath ?? null, snapshot.sourceKind, snapshot.startedAt ?? null, JSON.stringify(snapshot.gaps));
-                if (!['user', 'subagent'].includes(snapshot.sourceKind)) continue;
                 const scopeId = options.liveScopes?.get(snapshot.sourcePath);
-                for (const turn of snapshot.turns) {
-                    if (turn.sourceKind === 'background' || turn.sourceKind === 'unknown') continue;
+                for (const turn of codexTaskTurns(snapshot)) {
                     this.store.db.prepare('INSERT INTO codex_execution_sources VALUES(?,?,?,?,?,?,?,?,?,?)').run(snapshot.sourcePath, snapshot.nativeSessionId, turn.nativeTurnId, turn.rootTurnId, turn.parentTurnId ?? null, turn.startedAt ?? null, turn.completedAt ?? null, turn.status, JSON.stringify(turn.expectedChildren), JSON.stringify(turn.gaps));
-                    for (const record of filterBindRecords(turn.records)) {
+                    for (const record of turn.records) {
                         const sourceId = JSON.stringify([record.originSessionId || snapshot.nativeSessionId, record.sourceId]);
-                        if (!sourceId || !record.message) continue;
-                        const normalized = isTraceControl(record) ? record : normalizeTaskTrace('codex-cli', record);
-                        if (!normalized?.message || !isTraceControl(normalized) && !hasTaskContent(normalized.message)) continue;
-                        if (Array.isArray((record.raw as Record<string, unknown>).bindCallIds)) normalized.raw = { ...(normalized.raw as Record<string, unknown>), bindCallIds: (record.raw as Record<string, unknown>).bindCallIds };
                         let meta = this.store.row('SELECT traceId FROM codex_event_meta WHERE sourceId=source_key(?)', sourceId);
                         if (!meta) {
                             const isLive = scopeId && !options.historical && this.store.memory.accepts(scopeId, record.message.chat_time);
-                            const inserted = this.store.db.prepare('INSERT INTO traces(sessionId,conversationId,sourceId,raw,message,createdAt,isLive) VALUES(NULL,NULL,?,?,?,?,?)').run(this.store.sourceKey(`codex:v2:${sourceId}`), encodeTraceRaw(normalized.raw, normalized.message), JSON.stringify(normalized.message), now(), isLive ? 1 : 0);
+                            const inserted = this.store.db.prepare('INSERT INTO traces(sessionId,conversationId,sourceId,raw,message,createdAt,isLive) VALUES(NULL,NULL,?,?,?,?,?)').run(this.store.sourceKey(`codex:v2:${sourceId}`), encodeTraceRaw(record.raw, record.message), JSON.stringify(record.message), now(), isLive ? 1 : 0);
                             meta = { traceId: Number(inserted.lastInsertRowid) };
-                        } else if ((isTraceControl(record) || hasTaskContent(record.message))
-                            && (!(isTraceControl(record) || Array.isArray((record.raw as Record<string, unknown>).bindCallIds)) || !this.bindingAuditFrozen(Number(meta.traceId)))) {
-                            const raw = encodeTraceRaw(normalized.raw, normalized.message), message = JSON.stringify(normalized.message);
+                        } else if (!(isTraceControl(record) || Array.isArray((record.raw as Record<string, unknown>).bindCallIds)) || !this.bindingAuditFrozen(Number(meta.traceId))) {
+                            const raw = encodeTraceRaw(record.raw, record.message), message = JSON.stringify(record.message);
                             this.store.db.prepare('UPDATE traces SET raw=?,message=? WHERE id=? AND (raw<>? OR message<>?)').run(raw, message, Number(meta.traceId), raw, message);
                         }
                         this.store.db.prepare(`INSERT INTO codex_event_meta(sourceId,traceId,originSessionId,nativeTurnId,rootTurnId,sourceOrdinal,agentPath) VALUES(?,?,?,?,?,?,?) ON CONFLICT(sourceId) DO UPDATE SET originSessionId=excluded.originSessionId,nativeTurnId=excluded.nativeTurnId,rootTurnId=excluded.rootTurnId,sourceOrdinal=excluded.sourceOrdinal,agentPath=excluded.agentPath`).run(this.store.sourceKey(sourceId), Number(meta.traceId), record.originSessionId || snapshot.nativeSessionId, record.nativeTurnId ?? turn.nativeTurnId, turn.rootTurnId, record.sourceOrdinal, record.agentPath ?? snapshot.agentPath ?? null);

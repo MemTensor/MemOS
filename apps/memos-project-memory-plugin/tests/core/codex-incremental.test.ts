@@ -440,6 +440,22 @@ test('Codex checks native session ownership during selection and filters all rec
   assert.ok(await codex.plan(true));
 });
 
+test('a checkpoint that misclassified response accounting is rechecked once, even without an append', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'pm-codex-usage-'));
+  t.after(() => rm(dir, {recursive:true, force:true}));
+  const path = join(dir, 'rollout-usage.jsonl');
+  await writeFile(path, jsonl([meta('session', dir), ...turn('first', 1),
+    row('event_msg', {type:'raw_response_completed', response_id:'usage-only'}, 5)]));
+  const {state} = await readCodexRollout(path);
+  // Simulate the checkpoint saved by a reader that did not know this event.
+  state.parser.snapshot.turns[0]!.gaps = ['unknown_event:event_msg:raw_response_completed:5'];
+  const recovered = await readCodexRollout(path, state);
+  assert.equal(recovered.changed, true);
+  assert.deepEqual(recovered.snapshot.turns[0]!.gaps, []);
+  assert.deepEqual(recovered.snapshot.turns[0]!.records.map(r => r.message.content), ['first','first done']);
+  assert.equal((await readCodexRollout(path, recovered.state)).changed, false);
+});
+
 test('incremental parsing keeps pending input and late turn corrections isolated from earlier checkpoints', async t => {
   const { sources, project } = await fixture(t, ['isolation']);
   const path = join(sources, 'rollout-isolation.jsonl');

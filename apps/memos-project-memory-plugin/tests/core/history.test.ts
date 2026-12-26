@@ -141,6 +141,43 @@ import { captureUploads } from '../helpers/capture-uploads.ts';
       restarted.close();
   });
 
+  test('Codex live and history keep the same task records across background child turns', async t => {
+      const home = await mkdtemp(join(tmpdir(),'pm-history-allowlist-'));
+      const store = new Store(':memory:'), history = new HistoryService(store,{codexRoots:[home]});
+      t.after(async()=>{history.close();store.close();await rm(home,{recursive:true,force:true});});
+      const root='/project', native=codexProject(store,root,['parent'],'P');
+      const {scopeId}=store.bindProject('P',root,'space','http://fixture','codex-cli','',false,native);
+      const stamp=(n:number)=>new Date(Date.UTC(2026,0,1,0,0,n)).toISOString();
+      const row=(type:string,payload:object,n:number)=>JSON.stringify({type,payload,ordinal:n,timestamp:stamp(n)})+'\n';
+      const msg=(role:string,content:string,n:number)=>row('response_item',{type:'message',id:content,role,content},n);
+      const start=(turn_id:string,n:number,extra={})=>row('event_msg',{type:'task_started',turn_id,root_turn_id:'root',...extra},n);
+      const end=(turn_id:string,n:number)=>row('event_msg',{type:'task_complete',turn_id},n);
+      const parent=row('session_meta',{id:'parent',cwd:root,source:'cli'},0)+start('root',1)
+          +msg('user','ask',2)+msg('assistant','answer',8)+end('root',9);
+      const child=row('session_meta',{id:'child',cwd:root,parent_thread_id:'parent',source:{subagent:{thread_spawn:{parent_thread_id:'parent'}}}},0)
+          +start('worker',1)+msg('user','work',3)+msg('assistant','result',4)+end('worker',5)
+          +start('audit',6)+row('turn_context',{turn_id:'audit',model:'codex-auto-review'},7)
+          +msg('user','private-review',8)+msg('assistant','private-result',9)+end('audit',10);
+      const files=[parent,child].map((_,i)=>join(home,'rollout-'+i+'.jsonl'));
+      await Promise.all([parent,child].map((body,i)=>writeFile(files[i]!,body)));
+      const select=()=>history.selectTurns(scopeId,stamp(0),stamp(15),10);
+      const selected=await select();
+      assert.deepEqual(selected.turns.map(t=>t.completedAt),[stamp(9)]);
+      const backfill=await history.materializeSelected(scopeId,selected.turns,stamp(15));
+      assert.equal(backfill.skipped,0);
+      assert.equal(backfill.records.length,4);
+      assert.deepEqual(backfill.records.map(r=>r.nativeSessionId),['parent','child','child','parent']);
+      const live=parseCodexRollout(child+start('hint',11,{purpose:'prompt_suggestion'})
+          +msg('user','hint',12)+row('event_msg',{type:'unknown_payload'},13),files[1]);
+      await writeFile(files[1]!,child+start('hint',11,{purpose:'prompt_suggestion'})
+          +msg('user','hint',12)+row('event_msg',{type:'unknown_payload'},13));
+      assert.deepEqual((await select()).turns.map(t=>t.digest),selected.turns.map(t=>t.digest));
+      store.applyCodexSnapshots([parseCodexRollout(parent,files[0]),live],{prepareUploads:false,requireBinding:true});
+      assert.deepEqual(store.rows("SELECT json_extract(message,'$.content') AS text FROM traces ORDER BY json_extract(message,'$.chat_time')").map(r=>r.text),
+          ['ask','work','result','answer']);
+      assert.equal(store.row('SELECT captureStatus FROM codex_rounds')?.captureStatus,'complete');
+  });
+
   test('Codex subagent messages stay in the selected owner turn and preserve their original sender and time', async t => {
       const home = await mkdtemp(join(tmpdir(),'pm-auto-history-codex-')), root='/project';
       const store = new Store(':memory:'), history = new HistoryService(store,{codexRoots:[home]});

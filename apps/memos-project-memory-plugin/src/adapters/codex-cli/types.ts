@@ -43,6 +43,7 @@ export interface CodexSnapshot {
 }
 export interface CodexParserState {
     snapshot: CodexSnapshot;
+    ignoredMetricEvents?: number;
     activeTurnId?: string;
     pending: { raw: unknown; ordinal: number }[];
     lineNumber: number;
