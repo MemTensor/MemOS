@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from memos.project_memory.add_acceptance import AddAcceptance, CloseRules
+from memos.project_memory.add_acceptance import AddAcceptance
 from memos.project_memory.add_commit import DraftWitnessError, _assert_witnesses
 from memos.project_memory.add_extraction import extract_episode
 from memos.project_memory.extract.common import _verify_drafts
@@ -13,6 +13,14 @@ from tests.project_memory import test_add_commit
 
 
 store = test_add_commit.store
+add_store = test_add_commit.add_store
+
+
+@pytest.fixture
+def acceptance(store, project_db):
+    # These tests intentionally preserve user-only and tool-only source messages.
+    # Flush explicitly when the last message leaves a Turn open.
+    return AddAcceptance(store, db=project_db)
 
 
 def _submit(acceptance, number, text, *, mid="same", role="user"):
@@ -37,12 +45,12 @@ def _writer(scope, prompt, inputs):
     return {"drafts": [_progress(m["id"], m["content"]) for m in inputs["episode"]]}
 
 
-def test_reused_id_preserves_authorship_and_source_refs(store):
+def test_reused_id_preserves_authorship_and_source_refs(store, acceptance):
     # Same ID, same offsets, different authors and different statements.
-    acceptance = AddAcceptance(store, CloseRules(max_turns=2))
     texts = ["CSV export shipped.", "PDF export shipped."]
     _submit(acceptance, 1, texts[0])
-    (eid,) = _submit(acceptance, 2, texts[1]).closed_episode_ids
+    _submit(acceptance, 2, texts[1])
+    (eid,) = acceptance.close_open("space")
     episode = store.load_episode(eid)
     result = extract_episode(
         SimpleNamespace(write=_writer), episode, episode["messages"], entry_types=["timeline"]
@@ -60,10 +68,10 @@ def test_reused_id_preserves_authorship_and_source_refs(store):
     _assert_witnesses(None, {**episode, "drafts": drafts})
 
 
-def test_legacy_quote_must_identify_one_occurrence(store):
-    acceptance = AddAcceptance(store, CloseRules(max_turns=2))
+def test_legacy_quote_must_identify_one_occurrence(store, acceptance):
     _submit(acceptance, 1, "Released CSV.")
-    (eid,) = _submit(acceptance, 2, "Released PDF.").closed_episode_ids
+    _submit(acceptance, 2, "Released PDF.")
+    (eid,) = acceptance.close_open("space")
     ep = store.load_episode(eid)
     drafts, notes = _verify_drafts(
         [_progress("same", text) for text in ("Released CSV.", "Released", "Made up.")],
@@ -85,11 +93,12 @@ def test_legacy_quote_must_identify_one_occurrence(store):
         _assert_witnesses(None, {**ep, "drafts": [forged]})
 
 
-def test_cross_episode_adoption_with_reused_id(store):
-    acceptance = AddAcceptance(store, CloseRules(max_turns=1))
+def test_cross_episode_adoption_with_reused_id(store, acceptance):
     proposal, approval = "Use PostgreSQL.", "Agreed, use PostgreSQL."
     _submit(acceptance, 1, proposal, role="assistant")
-    (eid,) = _submit(acceptance, 2, approval).closed_episode_ids
+    acceptance.close_open("space")
+    _submit(acceptance, 2, approval)
+    (eid,) = acceptance.close_open("space")
     ep = store.load_episode(eid)
 
     def write(scope, prompt, inputs):
@@ -125,12 +134,12 @@ def test_cross_episode_adoption_with_reused_id(store):
         _assert_witnesses(cur, {**ep, "drafts": [draft]})
 
 
-def test_window_resume_preserves_occurrences_and_avoids_alias_collision(store):
-    acceptance = AddAcceptance(store, CloseRules(max_turns=3))
+def test_window_resume_preserves_occurrences_and_avoids_alias_collision(store, acceptance):
     texts = ["Released " + c * 180 + "." for c in "ABC"]
     _submit(acceptance, 1, texts[0])
     _submit(acceptance, 2, texts[1], mid="m1")
-    (eid,) = _submit(acceptance, 3, texts[2]).closed_episode_ids
+    _submit(acceptance, 3, texts[2])
+    (eid,) = acceptance.close_open("space")
     ep = store.load_episode(eid)
     seen = []
 
@@ -167,11 +176,13 @@ def test_window_resume_preserves_occurrences_and_avoids_alias_collision(store):
     assert [d["source_refs"][0]["message_id"] for d in full["drafts"]] == ["same", "m1", "same"]
 
 
-def test_identical_replays_keep_the_first_witness_and_reject_ambiguous_legacy_refs(store):
-    acceptance = AddAcceptance(store, CloseRules(max_turns=2))
+def test_identical_replays_keep_the_first_witness_and_reject_ambiguous_legacy_refs(
+    store, acceptance
+):
     text = "Released CSV."
     _submit(acceptance, 1, text)
-    (eid,) = _submit(acceptance, 2, text).closed_episode_ids
+    _submit(acceptance, 2, text)
+    (eid,) = acceptance.close_open("space")
     ep = store.load_episode(eid)
     result = extract_episode(
         SimpleNamespace(write=_writer), ep, ep["messages"], entry_types=["timeline"]
@@ -193,15 +204,14 @@ def test_identical_replays_keep_the_first_witness_and_reject_ambiguous_legacy_re
         _assert_witnesses(None, {**ep, "drafts": [draft]})
 
 
-def test_tool_id_reuse_is_local_to_each_conversation_and_space(store):
+def test_tool_id_reuse_is_local_to_each_conversation_and_space(store, acceptance):
     with store.transaction() as cur:
         cur.execute(
             "INSERT INTO spaces(id, project_id, space_name) VALUES ('other','project','Other')"
         )
-    acceptance = AddAcceptance(store, CloseRules(max_turns=2))
     for session in ("chat", "another"):
         for num in (1, 2):
-            accepted = acceptance.accept(
+            acceptance.accept(
                 SimpleNamespace(
                     task_id=f"{session}-{num}",
                     user_id=f"user-{num}",
@@ -218,8 +228,9 @@ def test_tool_id_reuse_is_local_to_each_conversation_and_space(store):
                     ],
                 )
             )
-        assert len(accepted.closed_episode_ids) == 2
-        for eid in accepted.closed_episode_ids:
+        closed = acceptance.close_open("space", session) + acceptance.close_open("other", session)
+        assert len(closed) == 2
+        for eid in closed:
             ep = store.load_episode(eid)
             drafts, notes = _verify_drafts(
                 [_progress("result", f"Export {num} passed.") for num in (1, 2)],

@@ -470,11 +470,32 @@ WHERE project_id = %s AND conversation_key = %s AND agent_id IS NOT DISTINCT FRO
 ORDER BY tool_call_id, message_seq DESC, chunk_seq DESC"""
 
 
-LOCK_OPEN_EPISODE = f"""SELECT j.episode_id AS id, j.accept_time, j.close_due_time,
-       e.message_seq_start, e.message_seq_end
+LOCK_OPEN_EPISODES = f"""SELECT j.episode_id AS id, j.space_id, j.accept_time, j.close_due_time,
+       e.message_seq_start, e.message_seq_end, j.organize_result->'pending_turn' AS pending_turn
 FROM add_jobs j JOIN episodes e ON e.id = j.episode_id
-WHERE j.space_id = %s AND j.conversation_key = %s
-  AND j.stage = {int(AddStage.EPISODE_OPEN)} FOR UPDATE OF j"""
+WHERE j.space_id = ANY(%s::text[]) AND j.conversation_key = %s
+  AND j.stage = {int(AddStage.EPISODE_OPEN)} ORDER BY j.space_id FOR UPDATE OF j"""
+
+
+# Match the vector writer's lock order. One changed xmin invalidates a concurrent
+# projection of the entire Turn. Only legacy partial vectors need a wider reset.
+INVALIDATE_TURN_VECTOR = """WITH prior AS (
+    SELECT id, turn_embed_status FROM messages
+    WHERE project_id = %s AND conversation_key = %s AND turn_seq = %s
+    ORDER BY message_seq, chunk_seq FOR UPDATE
+)
+UPDATE messages m SET turn_embedding = NULL, turn_embed_status = 'pending',
+       turn_embed_attempt = 0, update_time = clock_timestamp()
+FROM prior WHERE m.id = prior.id
+  AND (prior.turn_embed_status <> 'pending' OR m.id = (SELECT id FROM prior LIMIT 1))"""
+
+
+TURN_TOOL_CALLS = """SELECT DISTINCT ON (tool_call_id) tool_call_id, tool_name, content
+FROM messages
+WHERE project_id = %s AND conversation_key = %s AND turn_seq = %s
+  AND role = 'assistant' AND tool_call_id = ANY(%s::text[])
+  AND source_path LIKE '/tool_calls/%%/function/arguments'
+ORDER BY tool_call_id, message_seq DESC, chunk_seq DESC"""
 
 
 EPISODE_VOLUME = """SELECT COUNT(DISTINCT field.turn_seq) AS turns,
@@ -517,7 +538,7 @@ EXTEND_JOB = """UPDATE add_jobs SET
    task_ids = CASE WHEN task_ids @> ARRAY[%(task)s]::text[] THEN task_ids
                    ELSE task_ids || ARRAY[%(task)s]::text[] END,
    organize_result = jsonb_set(jsonb_set(
-       organize_result, ARRAY['task_ranges', %(task)s],
+       (organize_result - 'pending_turn') || %(tail)s::jsonb, ARRAY['task_ranges', %(task)s],
        jsonb_build_array(COALESCE(
            (organize_result->'task_ranges'->%(task)s->>0)::bigint, %(start)s),
            %(end)s::bigint)),
@@ -528,7 +549,7 @@ WHERE episode_id = %(id)s"""
 
 
 CLOSE_JOB = f"""UPDATE add_jobs SET stage = {int(AddStage.SEGMENT)}, close_due_time = NULL,
-       organize_result = COALESCE(organize_result, '{{}}'::jsonb)
+       organize_result = (COALESCE(organize_result, '{{}}'::jsonb) - 'pending_turn')
            || jsonb_build_object('close',
                   jsonb_build_object('reason', %s::text, 'at', %s::text)),
        update_time = %s
@@ -536,8 +557,8 @@ WHERE episode_id = %s AND stage = {int(AddStage.EPISODE_OPEN)}"""
 
 
 RECORD_CLOSURE = """UPDATE add_jobs SET organize_result =
-    COALESCE(organize_result, '{}'::jsonb) || jsonb_build_object('close',
-        jsonb_build_object('reason', COALESCE(%s::text,
+    (COALESCE(organize_result, '{}'::jsonb) - 'pending_turn') || jsonb_build_object('close',
+        jsonb_build_object('reason', COALESCE(%s::text, organize_result#>>'{pending_turn,close_reason}',
             CASE WHEN accept_time + %s * interval '1 second' <= %s
                  THEN 'max_wait' ELSE 'idle' END),
             'at', %s::text))
@@ -593,6 +614,9 @@ WHERE id = %(id)s AND attachment->>'status' = 'pending'
   AND (attachment->>'error' IS NOT NULL
        OR attachment->>'update_time' IS NULL
        OR (attachment->>'update_time')::timestamptz <= %(stale)s)"""
+
+
+ATTACHMENT_CONVERSATION = "SELECT conversation_key FROM messages WHERE id = %s"
 
 
 FINISH_ATTACHMENT = f"""UPDATE messages SET attachment = attachment || %(values)s::jsonb
@@ -2329,6 +2353,20 @@ def update_episode(schema: str) -> str:
     WHERE id = %s"""
 
 
+# Claim row embeddings independently. A later fragment of the same Turn may be
+# accepted before an earlier embedding call returns.
+CLAIM_VECTOR_ROWS = """SELECT id FROM unnest(%s::text[]) AS r(id)
+    WHERE pg_try_advisory_xact_lock(hashtextextended(
+        jsonb_build_array('source-row', current_schema(), r.id)::text, 0))"""
+READ_PENDING_ROWS = f"""SELECT {MESSAGE_COLS} FROM messages m
+    WHERE m.id = ANY(%s::text[]) AND m.embed_status IN ('pending', 'failed')
+      AND m.embed_attempt < %s
+    ORDER BY m.project_id, m.conversation_key, m.turn_seq, m.message_seq, m.chunk_seq"""
+LOCK_ROW_INPUTS = """SELECT id, prefix, content FROM messages
+    WHERE id = ANY(%s::text[])
+    ORDER BY project_id, conversation_key, turn_seq, message_seq, chunk_seq FOR UPDATE"""
+
+
 # One nonblocking transaction lock per turn for both acceptance and the timer. Read
 # pending state in a *new* statement after acquiring it (READ COMMITTED).
 _VECTOR_KEYS = """unnest(%s::text[], %s::text[], %s::bigint[])
@@ -2337,26 +2375,73 @@ CLAIM_VECTOR_TURNS = f"""SELECT k.* FROM {_VECTOR_KEYS}
     WHERE pg_try_advisory_xact_lock(hashtextextended(
         jsonb_build_array('source-vector', current_schema(), k.project_id,
                           k.conversation_key, k.turn_seq)::text, 0))"""
-_VECTOR_ROWS = f"""FROM messages m JOIN {_VECTOR_KEYS}
-    USING (project_id, conversation_key, turn_seq)
-    ORDER BY m.project_id, m.conversation_key, m.turn_seq, m.message_seq, m.chunk_seq"""
-READ_VECTOR_ROWS = f"SELECT {MESSAGE_COLS}, m.xmin::text AS version {_VECTOR_ROWS}"
+
+
+def _sealed_turn(schema: str = "") -> str:
+    """Only the latest Turn can continue, and only while every original Space
+    still holds the same unexpired tail. An Episode can stay open much longer.
+    The outer query supplies one key k per Turn, not per chunk.
+    """
+    prefix = f"{schema}." if schema else ""
+    return f"""(NOT EXISTS (
+        SELECT 1 FROM {prefix}add_jobs j JOIN {prefix}spaces s ON s.id = j.space_id
+        WHERE s.project_id = k.project_id AND j.conversation_key = k.conversation_key
+          AND j.stage = {int(AddStage.EPISODE_OPEN)}
+          AND (j.organize_result#>>'{{pending_turn,turn_seq}}')::bigint = k.turn_seq
+          AND (j.organize_result#>>'{{pending_turn,until}}')::timestamptz > statement_timestamp()
+        GROUP BY j.organize_result#>'{{pending_turn,space_ids}}'
+        HAVING count(*) = jsonb_array_length(j.organize_result#>'{{pending_turn,space_ids}}')
+    ) OR EXISTS (
+        SELECT 1 FROM {prefix}messages later
+        WHERE later.project_id = k.project_id AND later.conversation_key = k.conversation_key
+          AND later.turn_seq > k.turn_seq
+    ))"""
+
+
+_VECTOR_ORDER = (
+    """ORDER BY m.project_id, m.conversation_key, m.turn_seq, m.message_seq, m.chunk_seq"""
+)
+READ_VECTOR_ROWS = f"""WITH ready AS MATERIALIZED (
+    SELECT k.* FROM {_VECTOR_KEYS} WHERE {_sealed_turn()}
+      AND EXISTS (
+          SELECT 1 FROM messages r
+          WHERE r.project_id = k.project_id AND r.conversation_key = k.conversation_key
+            AND r.turn_seq = k.turn_seq AND r.turn_embed_status IN ('pending','failed')
+            AND r.turn_embed_attempt < %s
+      )
+)
+SELECT {MESSAGE_COLS}, m.xmin::text AS version FROM messages m JOIN ready
+    USING (project_id, conversation_key, turn_seq) {_VECTOR_ORDER}"""
 LOCK_VECTOR_VERSIONS = f"""SELECT m.project_id, m.conversation_key, m.turn_seq, m.id,
-    m.xmin::text AS version {_VECTOR_ROWS} FOR UPDATE OF m"""
+    m.xmin::text AS version FROM messages m JOIN {_VECTOR_KEYS}
+    USING (project_id, conversation_key, turn_seq) {_VECTOR_ORDER} FOR UPDATE OF m"""
 VECTOR_TIMEOUTS = """SET LOCAL idle_in_transaction_session_timeout = '30s';
     SET LOCAL lock_timeout = '1s'"""
-_VECTOR_PENDING = """FROM messages WHERE
-    (embed_status IN ('pending','failed') AND embed_attempt < %(max)s)
-    OR (turn_embed_status IN ('pending','failed') AND turn_embed_attempt < %(max)s)"""
-PENDING_VECTOR_KEYS = f"""SELECT project_id, conversation_key, turn_seq {_VECTOR_PENDING}
-    GROUP BY project_id, conversation_key, turn_seq
-    ORDER BY min(update_time), project_id, conversation_key, turn_seq LIMIT %(limit)s"""
-VECTOR_BACKLOG = f"""SELECT count(*) FILTER (WHERE embed_status IN ('pending','failed')
-        AND embed_attempt < %(max)s)
-    + count(DISTINCT (project_id, conversation_key, turn_seq)) FILTER (
-        WHERE turn_embed_status IN ('pending','failed') AND turn_embed_attempt < %(max)s) AS waiting,
-    COALESCE(EXTRACT(EPOCH FROM now() - min(create_time)), 0)::float AS oldest_seconds
-    {_VECTOR_PENDING}"""
+
+
+FLUSHED_TURN_KEYS = """SELECT DISTINCT m.project_id, m.conversation_key, m.turn_seq
+    FROM episodes e JOIN spaces s ON s.id = e.space_id
+    JOIN messages m ON m.project_id = s.project_id AND m.conversation_key = e.conversation_key
+        AND m.message_seq = e.message_seq_end
+    WHERE e.id = ANY(%s::text[]) AND m.turn_embed_status = 'pending'"""
+
+
+# Exclude tails before applying LIMIT. Their own row vectors remain eligible.
+_ROW_WAITING = "embed_status IN ('pending','failed') AND embed_attempt < %(max)s"
+_TURN_WAITING = "turn_embed_status IN ('pending','failed') AND turn_embed_attempt < %(max)s"
+_VECTOR_WORK = f"""SELECT k.project_id, k.conversation_key, k.turn_seq,
+        min(update_time) AS updated, min(create_time) AS created,
+        array_agg(id) FILTER (WHERE {_ROW_WAITING}) AS row_ids,
+        bool_or({_TURN_WAITING}) AND {_sealed_turn()} AS turn_ready
+    FROM messages k WHERE ({_ROW_WAITING}) OR ({_TURN_WAITING})
+    GROUP BY k.project_id, k.conversation_key, k.turn_seq"""
+PENDING_VECTOR_KEYS = f"""SELECT project_id, conversation_key, turn_seq, row_ids
+    FROM ({_VECTOR_WORK}) work WHERE row_ids IS NOT NULL OR turn_ready
+    ORDER BY updated, project_id, conversation_key, turn_seq LIMIT %(limit)s"""
+VECTOR_BACKLOG = f"""SELECT COALESCE(sum(cardinality(row_ids)), 0)::bigint
+        + count(*) FILTER (WHERE turn_ready) AS waiting,
+        COALESCE(EXTRACT(EPOCH FROM now() - min(created)), 0)::float AS oldest_seconds
+    FROM ({_VECTOR_WORK}) work WHERE row_ids IS NOT NULL OR turn_ready"""
 
 
 def pending_message_vectors(schema: str) -> str:
@@ -2373,12 +2458,13 @@ def set_message_vector(schema: str) -> str:
 
 
 def pending_turns(schema: str) -> str:
-    return f"""SELECT m.project_id, m.conversation_key, m.turn_seq
-    FROM {schema}.messages m
-    WHERE m.turn_embed_status IN ('pending', 'failed')
-      AND m.turn_embed_attempt < %s
-    GROUP BY m.project_id, m.conversation_key, m.turn_seq
-    ORDER BY min(m.update_time), m.project_id, m.conversation_key, m.turn_seq
+    return f"""SELECT k.project_id, k.conversation_key, k.turn_seq
+    FROM {schema}.messages k
+    WHERE k.turn_embed_status IN ('pending', 'failed')
+      AND k.turn_embed_attempt < %s
+    GROUP BY k.project_id, k.conversation_key, k.turn_seq
+    HAVING {_sealed_turn(schema)}
+    ORDER BY min(k.update_time), k.project_id, k.conversation_key, k.turn_seq
     LIMIT %s"""
 
 

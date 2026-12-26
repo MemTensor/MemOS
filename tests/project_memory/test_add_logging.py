@@ -331,10 +331,9 @@ def test_runtime_model_scenes():
 def test_close_on_accept_keeps_closed_episode_ids(events):
     store = Mock(schema_name="test")
     cursor = Mock(rowcount=1)
-    cursor.fetchall.return_value = [{"id": "sp", "project_id": "p"}]
+    cursor.fetchall.side_effect = [[{"id": "sp", "project_id": "p"}], []]
     cursor.fetchone.side_effect = [
         {"last_seq": 0, "last_turn": 0},
-        None,
         {"previous_episode_id": None},
     ]
 
@@ -351,10 +350,9 @@ def test_close_on_accept_keeps_closed_episode_ids(events):
 def test_close_matching_no_open_job_logs_no_closure(events):
     store = Mock(schema_name="test")
     cursor = Mock(rowcount=0)  # another request closed it first: nothing to report here
-    cursor.fetchall.return_value = [{"id": "sp", "project_id": "p"}]
+    cursor.fetchall.side_effect = [[{"id": "sp", "project_id": "p"}], []]
     cursor.fetchone.side_effect = [
         {"last_seq": 0, "last_turn": 0},
-        None,
         {"previous_episode_id": None},
     ]
 

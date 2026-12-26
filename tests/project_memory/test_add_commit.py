@@ -192,7 +192,8 @@ def test_commit_accepts_extracted_quote_with_source_whitespace(store, project_db
         )
     (episode_id,) = acceptance.close_open("space")
     current = store.load_episode(episode_id)
-    assert len(current["turns"]) == (2 if separate_tasks else 1)
+    assert len(current["turns"]) == 1
+    assert current["turns"][0]["message_count"] == 2
     writer = SimpleNamespace(
         write=lambda *_args: {
             "episode_summary": "Connection pool updated",

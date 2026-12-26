@@ -147,7 +147,10 @@ def test_merged_episode_bills_each_add_by_its_turns(store, project_db, monkeypat
                 user_id="member",
                 session_id="conversation",
                 space_ids=["test"],
-                messages=[{"message_id": f"{task_id}:user", "role": "user", "content": text}],
+                messages=[
+                    {"message_id": f"{task_id}:user", "role": "user", "content": text},
+                    {"role": "assistant", "content": "OK"},
+                ],
             )
         )
 
@@ -155,12 +158,12 @@ def test_merged_episode_bills_each_add_by_its_turns(store, project_db, monkeypat
         with store.transaction(readonly=True) as cursor:
             return task_metrics(cursor, "project", task_id, "member")
 
-    add("task-a", "a" * 300)
+    add("task-a", "a" * 298)  # 300 characters including the reply.
     open_metrics = metrics("task-a")
     assert open_metrics["completed_at"] is None and open_metrics["closed_at"] is None
     assert open_metrics["episodes"][0]["state"] == "open"
 
-    add("task-b", "b" * 100)  # The second Turn closes the Episode.
+    add("task-b", "b" * 98)  # The second Turn closes the Episode.
     # S1, then S2 fails once and its retry ends the Episode skipped. Extraction asks one call
     # per entry type plus the summary, and retries only the failed Timeline call.
     assert drain(project_db, runtime.steps) == 3
@@ -356,3 +359,27 @@ def test_replay_reopens_the_failed_timeline_until_the_new_run_finishes():
     assert pending["finished_at"] is None and pending["outcome"] == "pending"
     events.append(_event("finished", 3, outcome="staged"))
     assert episode_timeline({"id": "e", "outcome": "staged"}, events)["outcome"] == "staged"
+
+
+def test_shared_turn_counts_once_and_bills_each_tasks_own_fragments(store):
+    events = [
+        _event("turn", 1, turn_id="turn:1", task_id="ask", chars=2),
+        _event("turn", 2, turn_id="turn:1", task_id="work", chars=3),
+        _event("turn", 3, turn_id="turn:1", task_id="work", chars=5),
+    ]
+    with store.transaction() as cursor:
+        cursor.execute(
+            """INSERT INTO episodes (id, space_id, conversation_key, message_seq_start,
+                                     message_seq_end, first_chat_time, last_chat_time)
+               VALUES ('shared', 'test', 'chat', 1, 3, now(), now())"""
+        )
+        cursor.execute(
+            """INSERT INTO add_jobs (episode_id, space_id, conversation_key, user_id, task_ids,
+                                     stage, accept_time, stage_events)
+               VALUES ('shared', 'test', 'chat', 'member', ARRAY['ask', 'work'], 5, now(), %s)""",
+            (json.dumps(events, default=str),),
+        )
+        for task, share in (("ask", 0.2), ("work", 0.8)):
+            (episode,) = task_metrics(cursor, "project", task, None)["episodes"]
+            assert (episode["turns"], episode["task_turns"], episode["tasks"]) == (1, 1, 2)
+            assert episode["share"] == share

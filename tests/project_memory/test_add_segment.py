@@ -1,4 +1,4 @@
-"""S1 (SegmentStep) on PostgreSQL: one Add request is one Turn; a work switch splits."""
+"""S1 (SegmentStep) on PostgreSQL: work switches split Episodes at Turn boundaries."""
 
 from __future__ import annotations
 
