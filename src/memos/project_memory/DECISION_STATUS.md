@@ -36,7 +36,7 @@ S4 在原有 `dec.status` 请求中读取 `origin`。采纳类新草稿还会附
 
 如果抽取结果误引了确认后的 Agent 回复，先移除这条引用，保留已核实的成员补充消息和先前提案。代码继续核对路径和标识符。普通成员陈述只剩主消息时保留成员原话。直接陈述只有一条成员证据时，如果正文增加了同轮后续回复中的完整分句，且该分句未出现在成员引文中，正文退回成员主引文。采纳场景若缺少先前提案，则拒绝这条草稿，避免将“同意”单独写入。不再另发 `statement` 判题请求。
 
-`dec.status` 首次判定和纠错使用相同的写入规则。独立要求用 `create`。如果新正文可以独立、完整地替代旧决策，用 `overwrite`，直接写入新正文，省略 `updated_content`、`inherit_from`、`scope_from` 和 `scope_quote`。校验错误会指明动作 ID 和需要删除的冲突字段。
+`dec.status` 首次判定根据是否需要继承旧条款选择写入方式。独立要求用 `create`。如果新正文可以独立、完整地替代旧决策，用 `overwrite`，直接写入新正文，省略 `updated_content`、`inherit_from`、`scope_from` 和 `scope_quote`。校验错误会指明动作 ID 和需要删除的冲突字段。
 
 如果需要继承旧条款，用 `modify`。合并为一条时，在新生效动作中返回 `updated_content` 和 `inherit_from`。正文写明变更结果及继续有效的条件。来源只引用仍有用的历史原话。`d0` 表示被替代项的主引文，`d0.s1` 表示它的第一条补充引文。引用补充引文时同时保留它所支持的主消息，避免单独展示变更前的条件。没有继承的条件时返回空数组。独立新增、异议、重复确认和拆分保留的内容走各自的处理流程。
 
@@ -72,7 +72,7 @@ S4 在同一次 `dec.status` 请求中对照成员原话逐条判断。纯提问
 
 ## S4 决策合并的连续纠错
 
-模型输出的动作校验失败时，`PROJECT_MEMORY_ADD_S4_INVALID_ACTION_RETRIES` 控制同一轮的纠错次数，默认 1 次。已通过校验的独立动作继续写入，只把尚未通过的草稿交给模型纠正。请求附带 `validation_error`、`previous_actions` 以及上次回复中存在的筛选和拆分字段。若 `full_rewrites` 指定了可确认的原决策，按 `modify` 返回完整正文，并照常校验继承的引文。输入变化后重新判断。
+模型输出的动作校验失败时，`PROJECT_MEMORY_ADD_S4_INVALID_ACTION_RETRIES` 控制同一轮的纠错次数，默认 1 次。已通过校验的独立动作继续写入，只把尚未通过的草稿交给模型纠正。请求附带 `validation_error`、`previous_actions` 以及上次回复中存在的筛选和拆分字段。若 `full_rewrites` 指定了可确认的原决策，模型只需返回新 ID、原 ID 和完整正文。服务端按 `overwrite` 覆盖该版本，忽略模型重复提交的继承引文，沿用原来的 Topic 范围或修正后的范围。输入变化后重新判断。
 
 纠错耗尽时，S4 记录 `s4_invalid_action` 告警，并在原有 `organize_result.receipt.failed_decisions` 中按草稿 ID 标注 `DECISION_VALIDATION_FAILED`，同时在 `receipt.warnings` 中保留错误码。无效确认动作沿用单独丢弃的处理方式。重试时找不到指定版本的错误码为 `DECISION_TARGET_MISSING`。这些草稿和语义拒收的草稿均跳过后续归题。只有语义拒收的理由进入 `rejected_decisions`。技术拒写不触发其他条目的重试，也不会让整批任务失败。模型服务不可用和并发写入冲突仍走各自的重试机制。
 

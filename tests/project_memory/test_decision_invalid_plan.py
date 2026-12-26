@@ -228,7 +228,7 @@ def test_guarded_json_repair_shares_action_budget_and_keeps_valid_siblings(
 
 
 @pytest.mark.parametrize("bad", ["old_quote", "inherit_from"])
-def test_full_rewrite_retry_keeps_pinned_modify_and_valid_sibling(bad):
+def test_full_rewrite_retry_keeps_pinned_target_and_valid_sibling(bad):
     from tests.project_memory import test_decision_retained as partial
 
     old, new, updates, split = partial._case()
@@ -267,12 +267,13 @@ def test_full_rewrite_retry_keeps_pinned_modify_and_valid_sibling(bad):
     )
     assert hub.write.call_count == 2
     _, prompt, data = hub.write.call_args.args
+    assert "[user]\n{inputs}" in prompt
     assert data["full_rewrites"] == {"D2": "D1"} and "full_rewrites" in prompt
     assert data["existing_decisions"] == [old] and data["new_decisions"] == [new]
     assert result["x"]["write_type"] == "create" and not retained
     assert result["D1"]["target_id"] == "D2"
-    assert result["D2"]["updated_content"] == full and result["D2"]["inherit_from"] == [("D1", 0)]
-    assert result["D2"]["write_type"] == "modify" and result["D2"]["target_mode"] == "fixed"
+    assert result["D2"]["updated_content"] == full and result["D2"]["inherit_from"] == []
+    assert result["D2"]["write_type"] == "overwrite" and result["D2"]["target_mode"] == "fixed"
 
 
 @pytest.mark.parametrize("parent,text", [("b", "wrong"), ("a", " "), ("a", "bad\x00")])
@@ -320,7 +321,7 @@ def test_invalid_parent_on_hot_retry_uses_server_pinned_original():
     ]
     result = judge_batch(hub, [event("a", 1)], [new], isolate_actions=True)
     assert hub.write.call_args.args[2]["full_rewrites"] == {"x": "a"}
-    assert result["x"]["write_type"] == "modify"
+    assert result["x"]["write_type"] == "overwrite"
 
 
 @pytest.mark.parametrize("kind", ["overwrite", "modify"])
@@ -356,7 +357,7 @@ def test_replace_with_bad_clause_rewrites_only_the_authorized_pair(kind):
     assert hub.write.call_args.args[2]["full_rewrites"] == {"b": "a"}
     assert dependencies == {"b": ["a"]}
     assert result["b"]["updated_content"] == "Pool now open Fridays."
-    assert result["b"]["write_type"] == "modify"
+    assert result["b"]["write_type"] == "overwrite"
 
 
 @pytest.mark.parametrize("partial", [False, True])
@@ -435,3 +436,56 @@ def test_one_correction_identifies_each_malformed_overwrite_in_the_batch():
     assert "d3: remove inherit_from" in feedback["validation_error"]
     assert result["d4"]["write_type"] == "create"
     assert all(result[k]["write_type"] == "overwrite" for k in ("d2", "d3"))
+
+
+@pytest.mark.parametrize("target", ["a", "latest"])
+def test_failed_modify_rewrites_whole_body_without_revalidating_inheritance(target):
+    hub = Mock()
+    first = dict(
+        change("b", "active"), write_type="modify", updated_content="old", inherit_from=["a.s99"]
+    )
+    hub.write.side_effect = [
+        {"actions": [change("a", "archived", "b"), first]},
+        {
+            "actions": [
+                {
+                    "id": "b",
+                    "target_id": target,
+                    "updated_content": "Use pool_v62 for exports.",
+                    "inherit_from": ["a.s99"],
+                }
+            ]
+        },
+    ]
+    result = judge_batch(
+        hub,
+        [event("a", 1)],
+        [event("b", 2)],
+        retained={},
+        isolate_actions=True,
+        history_matches={"b": [{"id": "a", "pending": True}]},
+    )
+    assert hub.write.call_count == 2
+    assert result["a"]["target_id"] == "b"
+    assert result["b"]["write_type"] == "overwrite"
+    assert result["b"]["updated_content"] == "Use pool_v62 for exports."
+    assert result["b"]["inherit_from"] == []
+
+
+def test_legacy_retry_with_repeated_bad_reference_publishes_replacement():
+    hub = Mock()
+    hub.write.return_value = {
+        "actions": [
+            change("a", "archived", "b"),
+            dict(
+                change("b", "active"),
+                write_type="modify",
+                updated_content="Export 50 photos",
+                inherit_from=["a.s99"],
+            ),
+        ]
+    }
+    result = judge_batch(hub, [event("a", 1)], [event("b", 2)], isolate_actions=True)
+    assert result["b"]["write_type"] == "overwrite"
+    assert result["b"]["updated_content"] == "Export 50 photos"
+    assert result["b"]["inherit_from"] == []

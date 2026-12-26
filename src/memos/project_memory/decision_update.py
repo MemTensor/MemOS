@@ -36,7 +36,7 @@ def validate_updates(
     for key, item in changes.items():
         prior = parents.get(key, {})
         if item.get("write_type") == "overwrite":
-            if any(
+            if "updated_content" not in item and any(
                 match["id"] in prior and match.get("relation") == "possible_partial_replace"
                 for match in matches.get(key, [])
             ):

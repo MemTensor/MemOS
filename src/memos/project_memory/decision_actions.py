@@ -150,3 +150,63 @@ def rewrite_targets(plan: dict, remaining: set[str], known: dict) -> dict[str, s
         ):
             targets[key] = parent
     return targets
+
+
+def bind_rewrites(plan: dict, feedback: dict) -> dict:
+    """Expand a full-body correction into the same edges used by an ordinary overwrite."""
+    targets = feedback["full_rewrites"]
+    actions = plan.get("actions") if isinstance(plan, dict) else None
+    if not isinstance(actions, list):
+        return plan
+    previous = {
+        row["id"]: row
+        for row in feedback.get("previous_actions", [])
+        if isinstance(row, dict) and isinstance(row.get("id"), str)
+    }
+    actions = list(actions)
+    for key, parent in targets.items():
+        rows = [r for r in actions if isinstance(r, dict) and r.get("id") == key]
+        if len(rows) != 1 or rows[0].get("action") not in (None, "active"):
+            continue
+        row = rows[0]
+        if row.get("target_id") not in (None, parent, "latest"):
+            continue
+        # Older models sometimes repeat the archived edge and stale source labels.
+        # The bound target supplies the edge. No inherited quote is needed for a new body.
+        edges = [
+            r
+            for r in actions
+            if isinstance(r, dict) and r.get("action") == "archived" and r.get("target_id") == key
+        ]
+        if edges and [r.get("id") for r in edges] != [parent]:
+            continue
+        if not edges:
+            actions.append(
+                {
+                    "id": parent,
+                    "action": "archived",
+                    "target_id": key,
+                    "reason": "Replaced by a complete revision.",
+                }
+            )
+        original = {**previous.get(key, {}), **row}
+        action = {
+            k: original[k]
+            for k in ("target_mode", "target_topic_ids", "topic_change_quote")
+            if k in original and original[k] is not None
+        }
+        action.update(
+            id=key,
+            action="active",
+            target_id=None,
+            write_type="overwrite",
+            reason="Full replacement after an invalid edit.",
+            updated_content=row.get("updated_content"),
+            inherit_from=[],
+        )
+        actions[actions.index(row)] = action
+    return {
+        **plan,
+        "actions": actions,
+        "partial_replacements": plan.get("partial_replacements", []),
+    }

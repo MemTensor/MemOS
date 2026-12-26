@@ -19,6 +19,7 @@ from .add_limits import LIMITS, count_units
 from .add_store import json_value
 from .config import decision_partial_enabled, decision_selection_enabled, decision_status_top_k
 from .decision_actions import (
+    bind_rewrites,
     discard,
     independent_actions,
     normalize_writes,
@@ -294,7 +295,14 @@ def _judge(
                 correction.append(REWRITE_RETRY)
             elif disputed_splits and retained is not None:
                 correction.append(SPLIT_RETRY)
-            request_prompt = prompt.replace("[user]", "\n".join([*correction, "[user]"]))
+            if rewrites.keys() == pending:
+                request_prompt = (
+                    "[system]\nReturn a JSON object with one actions array. "
+                    + REWRITE_RETRY
+                    + "[user]\n{inputs}"
+                )
+            else:
+                request_prompt = prompt.replace("[user]", "\n".join([*correction, "[user]"]))
         try:
             output = hub.write("dec.status", request_prompt, {**inputs, **feedback})
         except ModelOutputError as exc:
@@ -318,6 +326,8 @@ def _judge(
                 continue
             return {**accepted, **{key: discard(key) for key in sorted(pending)}}
         result = normalize_writes(output, pending) if isolate_actions else output
+        if rewrites:
+            result = bind_rewrites(result, feedback)
         selection_valid = "history_candidates" not in inputs
         resolved = inputs.get("history_matches")
         matched, invalid = {}, set()
@@ -606,7 +616,7 @@ def _validated_status(
     confirmations = {}
     rejected = {}
     actions = _actions_by_id(result, known, pending)
-    _check_overwrites(actions)
+    _check_overwrites({key: row for key, row in actions.items() if key not in (rewrites or {})})
     for key, item in actions.items():
         if key not in pending and known[key]["status"] == CONFLICT and item["action"] == "conflict":
             # An unresolved objection always belongs to the version it disputes.
@@ -671,29 +681,30 @@ def _validated_status(
             ):
                 del changes[key]
                 logger.info("dec.status unsettled_objection action=preserve")
-    # A bound retry must pass the same evidence checks as any other modify.
     for key, parent in (rewrites or {}).items():
-        if key not in pending or key in rejected:
+        if key not in pending:
             continue
         item = changes.get(key, {})
-        sources = [
-            k for k, c in changes.items() if c["status"] == ARCHIVED and c.get("target_id") == key
-        ]
+        text = item.get("updated_content")
         if (
-            sources != [parent]
-            or item.get("status") != ACTIVE
-            or item.get("write_type") != "modify"
-            or "updated_content" not in item
+            item.get("write_type") != "overwrite"
+            or not isinstance(text, str)
+            or not text.strip()
+            or [
+                k
+                for k, c in changes.items()
+                if c["status"] == ARCHIVED and c.get("target_id") == key
+            ]
+            != [parent]
         ):
-            raise ModelError(
-                f"dec.status {key}: use modify with predecessor {parent}, "
-                "complete updated_content and inherit_from."
-            )
+            raise ModelError("dec.status full rewrite requires its original target and body")
+        item["updated_content"] = text.strip()
     _validate_writes(changes, known, pending)
     for key in pending:
         required = known[key].get("required_target")
         if (
             required
+            and key not in (rewrites or {})
             and key not in rejected
             and (
                 changes.get(key, {}).get("write_type") != "modify"

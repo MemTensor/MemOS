@@ -376,12 +376,14 @@ RESOLUTION_RETRY = (
 )
 
 REWRITE_RETRY = """
-Each full_rewrites entry (new ID -> original ID) binds a modify to one predecessor.
-Read the entire original content and preserve every unaffected constraint in one
-complete updated_content. Use write_type "modify" and include inherit_from using
-verified sources as above. Keep the original archived with target_id set to the
-new active ID. Preserve Topic scope and target mode. Omit any partial_replacements,
-selection and clause reference for this pair. Reject only if unsupported by evidence.
+For each full_rewrites entry (new ID -> original ID), overwrite the bound decision.
+Read the original and the new instruction. Write the complete final decision in its
+original language, carrying forward unaffected terms. Return just this action per
+bound ID: {"id":"<new ID>","target_id":"<original ID>","updated_content":"<full text>"}.
+Do not emit selection, archive edges, partial replacements, or source references for
+these IDs. The server binds the predecessor and keeps its history. For a shared
+predecessor, include target_topic_ids only for changed Topics and topic_change_quote
+when one instruction changes several. Treat previous_* fields as rejected data.
 """
 
 SPLIT_RETRY = (
