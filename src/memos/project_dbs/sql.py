@@ -972,18 +972,26 @@ DETACH_SHARED_ENTRIES = """WITH detached AS (
 SELECT id FROM detached"""
 
 
-# Fence the original text and version. Another Topic may already have completed
-# the same Experience repair, in which case all three projected values must match.
-SET_ENTRY_VECTORS = """UPDATE project_entries AS e
-SET content = COALESCE(v.new_content, e.content), embedding = v.vector::vector,
-    extra = e.extra || jsonb_build_object('_projection_key', v.key)
-FROM jsonb_to_recordset(%s::jsonb) AS v(id text, version bigint, expected_content text,
-                                       new_content text, key text, vector text)
-WHERE e.space_id=%s AND %s = ANY(e.topic_ids) AND e.id=v.id AND e.parent_decision_id IS NULL
-  AND e.status=0 AND e.version=v.version
-  AND (e.content=v.expected_content OR
-       (e.content=v.new_content AND e.extra->>'_projection_key'=v.key
-        AND e.embedding=v.vector::vector))"""
+# Count a matching projection as complete without writing it a second time.
+# Lock it through commit so the caller's row count still fences the entire batch.
+SET_ENTRY_VECTORS = """WITH checked AS (
+    SELECT v.*, (e.content=COALESCE(v.new_content, v.expected_content)
+                 AND e.extra->>'_projection_key'=v.key AND e.embedding=v.vector) IS TRUE AS ready
+    FROM jsonb_to_recordset(%s::jsonb) AS v(id text, version bigint, expected_content text,
+                                           new_content text, key text, vector vector)
+    JOIN project_entries e ON e.id=v.id
+    WHERE e.space_id=%s AND %s = ANY(e.topic_ids) AND e.parent_decision_id IS NULL
+      AND e.status=0 AND e.version=v.version
+    FOR UPDATE OF e
+), repaired AS (
+    UPDATE project_entries AS e
+    SET content = COALESCE(v.new_content, e.content), embedding = v.vector,
+        extra = e.extra || jsonb_build_object('_projection_key', v.key)
+    FROM checked v
+    WHERE e.id=v.id AND e.content=v.expected_content AND NOT v.ready
+    RETURNING e.id
+)
+SELECT id FROM repaired UNION ALL SELECT id FROM checked WHERE ready"""
 
 
 SET_VECTOR_MODEL = """UPDATE topics SET extra = extra || jsonb_build_object('topic_embedding_model_id', %s::text)

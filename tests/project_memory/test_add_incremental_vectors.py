@@ -397,23 +397,15 @@ def test_repair_preserves_unmarked_manual_text_across_models(store, model):
 
 def test_two_legacy_repairs_of_the_same_row_are_idempotent(store):
     before = _legacy_experience(store)
-    old, version = before["content"], before["version"]
-    target = old + "\nCSV only"
-    basis = store.read_topics("space")[0]
-    changes = [
-        index_changeset(_proposal(store, eid, basis), _backend(), 3, model_id="model")
-        for eid in ("a", "b")
-    ]
-    from memos.project_memory.add_commit import _repair_vectors, _update
-
-    for change in changes:
-        edit = change["topics"][0]
-        with store.transaction() as cur:
-            latest = store.read_topics("space")[0]
-            update = _update(cur, {latest["id"]: latest}, edit, lanes=True)
-            skip = {entry.id for entry in update.upsert_entries}
-            _repair_vectors(cur, edit, latest, skip, lanes=True)
-        rows = _rows(store)
-        assert old not in rows
-        assert rows[target]["version"] == version
-        assert rows[target]["vector"] == "[1,0,0]"
+    target = before["content"] + "\nCSV only"
+    pending = index_changeset(
+        _attached(store, store.read_topics("space")[0]), _backend(), 3, model_id="model"
+    )
+    peer = _proposal(store, "peer", store.read_topics("space")[0])
+    db.commit(store, "peer", index_changeset(peer, _backend(), 3, model_id="model"))
+    repaired = _rows(store)[target]
+    assert repaired["version"] == before["version"]
+    db.commit(store, "attached", pending)
+    # xmin changes even if a second UPDATE writes exactly the same values.
+    assert _rows(store)[target] == repaired
+    assert "池大小设为 16" in _rows(store)
