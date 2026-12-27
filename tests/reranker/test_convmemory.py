@@ -99,12 +99,32 @@ def test_candidates_are_scored_in_write_order_and_returned_by_rank(fake):
     assert [item.id for item, _ in ranked] == [items[1].id, items[2].id]
 
 
-def test_retrieval_order_is_kept_when_a_timestamp_is_missing(fake):
+def test_missing_timestamp_keeps_retrieval_order_and_warns_once(fake, monkeypatch):
+    warnings = []
+    monkeypatch.setattr("memos.reranker.convmemory.logger.warning", warnings.append)
     items = [_item(1, "first 1", "2026-03-02T08:00:00"), _item(2, "second 2", None)]
+    reranker = ConvMemoryReranker()
 
-    ConvMemoryReranker().rerank("query", items, top_k=2)
+    reranker.rerank("query", items, top_k=2)
+    reranker.rerank("query", items, top_k=2)
 
-    assert fake.seen_texts == [["first 1", "second 2"]]
+    assert fake.seen_texts == [["first 1", "second 2"]] * 2
+    assert len(warnings) == 1
+
+
+def test_scoring_does_not_block_other_threads(fake, monkeypatch):
+    reranker = ConvMemoryReranker()
+    locked = []
+    score = fake.rerank_embeddings
+
+    def record(**kwargs):
+        locked.append(reranker._lock.locked())
+        return score(**kwargs)
+
+    monkeypatch.setattr(fake, "rerank_embeddings", record)
+    reranker.rerank("query", [_item(1, "a 1", "2026-01-01T00:00:00")], top_k=1)
+
+    assert locked == [False]
 
 
 def test_scores_stay_in_unit_range_and_never_contradict_the_ranking(fake):

@@ -45,22 +45,6 @@ def _written_at(item: Any) -> datetime | None:
     return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
 
 
-def _in_write_order(candidates: list[tuple[Any, str]]) -> list[tuple[Any, str]]:
-    """
-    Sort candidates from oldest to newest.
-
-    ConvMemory scores a memory together with its neighbors in the store, so it reads
-    candidates in the order they were written. If any timestamp is missing, the
-    retrieval order is kept.
-    """
-    times = [_written_at(item) for item, _ in candidates]
-    if any(t is None for t in times):
-        logger.warning("ConvMemoryReranker: created_at missing, keeping retrieval order")
-        return candidates
-    order = sorted(range(len(candidates)), key=times.__getitem__)
-    return [candidates[i] for i in order]
-
-
 def _to_unit_scores(logits: list[float]) -> list[float]:
     """Map logits to (0, 1] without changing the ranking they arrive in."""
     scores = []
@@ -110,9 +94,27 @@ class ConvMemoryReranker(BaseReranker):
         self.model = ConvMemory.from_pretrained(model, device=device)
         self.cache_size = max(int(cache_size), 0)
         self._embeddings: OrderedDict[str, np.ndarray] = OrderedDict()
-        # The searcher reranks several memory types in parallel threads, and fast
-        # tokenizers are not safe to share between them.
+        # The searcher reranks several memory types in parallel threads. The lock covers
+        # the tokenizer and the cache; scoring keeps no state and runs outside it.
         self._lock = threading.Lock()
+        self._warned_missing_time = False
+
+    def _in_write_order(self, candidates: list[tuple[Any, str]]) -> list[tuple[Any, str]]:
+        """
+        Sort candidates from oldest to newest.
+
+        ConvMemory scores a memory together with its neighbors in the store, so it reads
+        candidates in the order they were written. If any timestamp is missing, the
+        retrieval order is kept.
+        """
+        times = [_written_at(item) for item, _ in candidates]
+        if any(t is None for t in times):
+            if not self._warned_missing_time:
+                self._warned_missing_time = True
+                logger.warning("ConvMemoryReranker: created_at missing, keeping retrieval order")
+            return candidates
+        order = sorted(range(len(candidates)), key=times.__getitem__)
+        return [candidates[i] for i in order]
 
     def _embed(self, texts: list[str]) -> np.ndarray:
         found = {text: self._embeddings[text] for text in texts if text in self._embeddings}
@@ -153,18 +155,18 @@ class ConvMemoryReranker(BaseReranker):
         if not candidates or top_k <= 0:
             return []
 
-        candidates = _in_write_order(candidates)
+        candidates = self._in_write_order(candidates)
         texts = [text for _, text in candidates]
         with self._lock:
             vectors = self._embed([query, *texts])
-            ranked = self.model.rerank_embeddings(
-                query_embedding=vectors[0],
-                memory_embeddings=vectors[1:],
-                memory_ids=[str(i) for i in range(len(texts))],
-                memory_texts=texts,
-                query=query,
-                top_k=top_k,
-            )
+        ranked = self.model.rerank_embeddings(
+            query_embedding=vectors[0],
+            memory_embeddings=vectors[1:],
+            memory_ids=[str(i) for i in range(len(texts))],
+            memory_texts=texts,
+            query=query,
+            top_k=top_k,
+        )
 
         scores = _to_unit_scores([result.score for result in ranked])
         return [
