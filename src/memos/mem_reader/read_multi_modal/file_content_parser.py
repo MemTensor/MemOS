@@ -131,7 +131,7 @@ class FileContentParser(BaseMessageParser):
             return "", temp_file.name, False
         except Exception as e:
             logger.error(f"[FileContentParser] URL processing error: {e}")
-            return f"[File URL download failed: {url_str}]", None, False
+            return "", None, False
 
     def _is_oss_md(self, url: str) -> bool:
         """Check if URL is an OSS markdown file based on pattern."""
@@ -703,10 +703,12 @@ class FileContentParser(BaseMessageParser):
                                 if parser:
                                     parsed_text = parser.parse(temp_file_path)
                             except Exception as e:
+                                # The error text is not document content; keeping it
+                                # would store the failure itself as a memory.
                                 logger.error(
                                     f"[FileContentParser] Error parsing downloaded file: {e}"
                                 )
-                                parsed_text = f"[File parsing error: {e!s}]"
+                                parsed_text = ""
 
                     elif os.path.exists(file_data):
                         parsed_text = self._handle_local(file_data)
