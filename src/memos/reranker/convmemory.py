@@ -62,7 +62,7 @@ def _in_write_order(candidates: list[tuple[Any, str]]) -> list[tuple[Any, str]]:
 
 
 def _to_unit_scores(logits: list[float]) -> list[float]:
-    """Map logits to (0, 1) without changing the ranking they arrive in."""
+    """Map logits to (0, 1] without changing the ranking they arrive in."""
     scores = []
     ceiling = math.inf
     for logit in logits:
@@ -118,7 +118,9 @@ class ConvMemoryReranker(BaseReranker):
         found = {text: self._embeddings[text] for text in texts if text in self._embeddings}
         missing = [text for text in dict.fromkeys(texts) if text not in found]
         if missing:
-            found.update(zip(missing, self.model.encode(missing), strict=True))
+            # Copy each row: a view would keep its whole batch in memory after eviction.
+            encoded = self.model.encode(missing)
+            found.update((t, np.array(row)) for t, row in zip(missing, encoded, strict=True))
         for text in texts:
             self._embeddings[text] = found[text]
             self._embeddings.move_to_end(text)
@@ -141,7 +143,7 @@ class ConvMemoryReranker(BaseReranker):
         search_filter: dict | None = None,
         **kwargs,
     ) -> list[tuple[TextualMemoryItem, float]]:
-        """Return top_k (item, score) sorted by score desc, with scores in (0, 1)."""
+        """Return top_k (item, score) sorted by score desc, with scores in (0, 1]."""
         candidates = []
         for item in graph_results or []:
             memory = _get(item, "memory")

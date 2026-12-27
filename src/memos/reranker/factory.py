@@ -57,10 +57,11 @@ class RerankerFactory:
             )
 
         if backend == "convmemory":
+            cache_size = c.get("cache_size")
             return ConvMemoryReranker(
                 model=c.get("model") or CONVMEMORY_DEFAULT_MODEL,
                 device=c.get("device") or "cpu",
-                cache_size=int(c.get("cache_size", 20000)),
+                cache_size=20000 if cache_size is None else int(cache_size),
             )
 
         if backend in {"noop", "none", "disabled"}:

@@ -72,6 +72,13 @@ def test_factory_builds_convmemory_reranker_with_options(fake):
     assert fake.calls == [("local/checkpoint", "cuda")]
 
 
+@pytest.mark.parametrize(("configured", "expected"), [(None, 20000), (0, 0), ("50", 50)])
+def test_factory_reads_cache_size(fake, configured, expected):
+    config = RerankerConfigFactory(backend="convmemory", config={"cache_size": configured})
+
+    assert RerankerFactory.from_config(config).cache_size == expected
+
+
 def test_missing_package_error_names_the_install_command(monkeypatch):
     monkeypatch.setitem(sys.modules, "convmemory", None)
 
@@ -129,6 +136,7 @@ def test_embedding_cache_is_bounded(fake):
     reranker.rerank("query", [_item(i, f"m {i}", "2026-01-01T00:00:00") for i in range(5)], top_k=5)
 
     assert len(reranker._embeddings) == 2
+    assert all(vector.base is None for vector in reranker._embeddings.values())
 
 
 def test_dict_items_and_empty_memories(fake):
