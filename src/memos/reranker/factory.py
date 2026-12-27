@@ -8,6 +8,8 @@ from typing import TYPE_CHECKING, Any
 # Import singleton decorator
 from memos.memos_tools.singleton import singleton_factory
 
+from .convmemory import DEFAULT_MODEL as CONVMEMORY_DEFAULT_MODEL
+from .convmemory import ConvMemoryReranker
 from .cosine_local import CosineLocalReranker
 from .http_bge import HTTPBGEReranker
 from .http_bge_strategy import HTTPBGERerankerStrategy
@@ -52,6 +54,14 @@ class RerankerFactory:
             return CosineLocalReranker(
                 level_weights=c.get("level_weights"),
                 level_field=c.get("level_field", "background"),
+            )
+
+        if backend == "convmemory":
+            cache_size = c.get("cache_size")
+            return ConvMemoryReranker(
+                model=c.get("model") or CONVMEMORY_DEFAULT_MODEL,
+                device=c.get("device") or "cpu",
+                cache_size=20000 if cache_size is None else int(cache_size),
             )
 
         if backend in {"noop", "none", "disabled"}:

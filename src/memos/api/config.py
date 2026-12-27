@@ -595,6 +595,16 @@ class APIConfig:
                     "reranker_strategy": os.getenv("MOS_RERANKER_STRATEGY", "single_turn"),
                 },
             }
+        elif embedder_backend == "convmemory":
+            return {
+                "backend": "convmemory",
+                "config": {
+                    "model": os.getenv(
+                        "MOS_CONVMEMORY_MODEL", "Purdy0228/ConvMemory-LoCoMo-MPNet"
+                    ),
+                    "device": os.getenv("MOS_CONVMEMORY_DEVICE", "cpu"),
+                },
+            }
         else:
             return {
                 "backend": "cosine_local",
