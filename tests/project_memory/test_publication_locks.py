@@ -327,3 +327,49 @@ def test_split_cannot_restore_deleted_membership(store):
     changes = {"space_id": "space", "topics": [], "draft_entries": {"draft": draft}}
     with pytest.raises(StaleSnapshot), store.transaction() as cur:
         lock_publication(cur, changes, set())
+
+
+def test_same_topic_successor_is_locked_without_restarting_the_publication(store, monkeypatch):
+    from unittest.mock import Mock
+
+    from memos.project_dbs import sql
+    from memos.project_memory import publication_locks
+
+    attach(store, make_plan(store, "one"), "one")
+    topic = store.read_topics("space")[0]["id"]
+    changes = {
+        "space_id": "space",
+        "topics": [],
+        "decision_batch": {
+            "rows": {"incoming": {"extra": {}}},
+            "snapshot": {"old": (0, None, 1)},
+            "joins": {"incoming": "old"},
+            "updates": {},
+            "grouped": True,
+        },
+    }
+    with store.transaction() as cur:
+        cur.execute(
+            """INSERT INTO project_entries
+          (id, topic_ids, space_id, entry_type, content, chat_time)
+          VALUES ('old',%s,'space','decision','old',now()),
+                 ('new',%s,'space','decision','new',now())""",
+            ([topic], [topic]),
+        )
+
+    locks = Mock(wraps=publication_locks.lock_targets)
+    monkeypatch.setattr(publication_locks, "lock_targets", locks)
+    with store.transaction() as cur:
+
+        def execute(query, params):
+            if query == sql.BOUND_TOPICS:
+                with store.transaction() as other:
+                    other.execute("""UPDATE project_entries SET status=1,parent_decision_id='new'
+                        WHERE id='old'""")
+            return cur.execute(query, params)
+
+        cursor = Mock(wraps=cur)
+        cursor.execute.side_effect = execute
+        assert publication_locks.lock_publication(cursor, changes, {topic}) == {topic}
+        locks.assert_called_once()
+        assert {"decision:old", "decision:new"} <= set(locks.call_args.args[2])

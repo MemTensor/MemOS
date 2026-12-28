@@ -105,6 +105,16 @@ def lock_publication(cur: Any, changes: dict, assigned: set[str]) -> set[str]:
         cur.execute(sql.BOUND_TOPICS, (space, sorted(topics)))
         present = {row["id"] for row in cur.fetchall()}
 
+    if decisions and present:
+        # An earlier publisher can replace a Decision while we wait for the
+        # same Topic. No Entry keys are held yet, so include those successors
+        # in the ordered pass and let the normal version fence handle them.
+        cur.execute(sql.DECISION_WRITE_SCOPE, scope)
+        for row in cur.fetchall():
+            if not topics.issuperset(row["topic_ids"]):
+                raise ExpandedScopeError("Decision moved outside the locked Topics")
+            decisions.add(row["id"])
+
     experiences = source_ids(changes)
     for draft in changes.get("draft_entries", {}).values():
         if draft.get("kind") == "experience":
