@@ -32,6 +32,7 @@ from .entry_groups import refresh_candidates
 from .entry_hot import carry_deferred, registration, routes, targets
 from .entry_progress import _failed_drafts, _mark_committed
 from .entry_routing import record_scores, routed_assignments
+from .publication_locks import publish_with_fallback
 from .types import time_key
 
 
@@ -198,7 +199,13 @@ def _hot_progress(previous: dict, changes: dict, failures: list[dict], now: floa
 
 
 @contextmanager
-def _progress(ctx: StepContext, changes: dict, job: AddJob | None, run: FormationRun | None):
+def _progress(
+    ctx: StepContext,
+    changes: dict,
+    job: AddJob | None,
+    run: FormationRun | None,
+    exclusive: bool = False,
+):
     """Couple each publication or routing decision to its fenced replay boundary."""
     remaining()
     space = changes["space_id"]
@@ -206,7 +213,7 @@ def _progress(ctx: StepContext, changes: dict, job: AddJob | None, run: Formatio
     field = "formation_plan" if run else "topic_plan"
     with ctx.store.transaction() as cur:
         scope = lock_space(
-            cur, space, owner, "formation_publish" if run else "publish", shared=True
+            cur, space, owner, "formation_publish" if run else "publish", shared=not exclusive
         )
         lock_batch_jobs(cur, space, owner, changes)
         row = load_episode_header(cur, owner, lock=True)
@@ -267,9 +274,15 @@ def _publish(
     job: AddJob | None,
     run: FormationRun | None,
 ) -> list:
+    return publish_with_fallback(
+        changes, lambda exclusive: _publish_once(ctx, changes, job, run, exclusive)
+    )
+
+
+def _publish_once(ctx, changes, job, run, exclusive):
     events = []
     deferred = changes.pop("deferred_groups", None)
-    with _progress(ctx, changes, job, run) as (
+    with _progress(ctx, changes, job, run, exclusive) as (
         cur,
         plan,
         assignment,

@@ -15,14 +15,15 @@ from memos.project_dbs.exceptions import LeaseLostError, ProjectDBError
 from memos.project_dbs.item import AddStage
 from memos.project_dbs.pool import is_pool_busy, wait_for_capacity
 from memos.project_memory.add_commit import StaleSnapshot
-from memos.project_memory.add_store import stage_name
+from memos.project_memory.add_store import add_cursor, stage_name
 from memos.project_memory.config import s4_settings
 from memos.project_memory.entry_budget import guarded
-from memos.project_memory.entry_conflicts import emit, rollback_progress
+from memos.project_memory.entry_conflicts import emit, lock_space, rollback_progress
 from memos.project_memory.entry_hot import queues
 from memos.project_memory.entry_quota import exhausted
 from memos.project_memory.entry_retry import failure_reason, provider_deadline, retry_delay
 from memos.project_memory.judge import ModelError, ModelRequestError, model_failure_category
+from memos.project_memory.publication_locks import publish_with_fallback
 from memos.utils import timed_stage
 
 from .settings import QueueSettings
@@ -206,11 +207,21 @@ class Worker:
                 self._retry(job, result.retry.delay, False, result.retry)
                 return
             phase = "commit"
-            try:
+
+            def save(exclusive: bool) -> None:
                 with self.db.transaction(snapshot=False) as tx:
-                    # Advance first: the lease is checked before any business write.
+                    if exclusive:
+                        # The fallback must start before advance_job locks the owner.
+                        with add_cursor(tx, self.step.store.schema_name) as cur:
+                            lock_space(cur, job.space_id, job.episode_id, "commit_fallback")
                     self.db.advance_job(tx, job, result.target)
                     self.step.save(tx, job, result)
+
+            try:
+                if isinstance(result, AddResult) and "changeset" in result.data:
+                    publish_with_fallback(result.data["changeset"], save)
+                else:
+                    save(False)
             except Exception as exc:
                 # A failed save rolls back its stage_done as well. Keep the work cost.
                 if isinstance(result, AddResult):

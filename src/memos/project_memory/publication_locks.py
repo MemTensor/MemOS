@@ -2,14 +2,66 @@
 
 from __future__ import annotations
 
-from typing import Any
+from copy import deepcopy
+from time import perf_counter
+from typing import TYPE_CHECKING, Any, TypeVar
 
+from memos.log import get_logger
 from memos.project_dbs import sql
 
+from .add_merge import StaleSnapshot
 from .decision_targets import lineage
 from .entry_groups import decision_groups
 from .entry_hot import lock_targets
 from .experience_scope import source_ids
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+
+logger = get_logger(__name__)
+_T = TypeVar("_T")
+
+
+class ExpandedScopeError(StaleSnapshot):
+    """A Decision moved to an additional Topic while the ordered locks were pending."""
+
+
+def publish_with_fallback(changes: dict, write: Callable[[bool], _T]) -> _T:
+    """Retry one rolled-back transaction only. Model work stays outside both attempts.
+
+    Legacy ungrouped judgments can read and modify the entire active Decision set.
+    They require the old exclusion from the outset, before locking even the owner.
+    """
+    batch = changes.get("decision_batch")
+    if batch and not batch.get("grouped"):
+        reason = "legacy_batch"
+    else:
+        # Publication annotates drafts, consumes deferred groups and merges progress
+        # in place. Keep a clean input outside the transaction for a possible retry.
+        before = deepcopy(changes)
+        try:
+            return write(False)
+        except Exception as exc:
+            if isinstance(exc, ExpandedScopeError):
+                reason = "scope_changed"
+            elif getattr(exc, "pgcode", None) == "40P01":
+                reason = "deadlock"
+            else:
+                raise
+        changes.clear()
+        changes.update(before)
+    start = perf_counter()
+    try:
+        return write(True)
+    finally:
+        logger.warning(
+            "s4_space_fallback space_id=%s reason=%s elapsed_ms=%s",
+            changes.get("space_id"),
+            reason,
+            round((perf_counter() - start) * 1000),
+        )
 
 
 def _decision_dependencies(cur: Any, space: str, batch: dict | None) -> set[str]:
@@ -53,6 +105,11 @@ def lock_publication(cur: Any, changes: dict, assigned: set[str]) -> set[str]:
     for draft in changes.get("draft_entries", {}).values():
         if draft.get("kind") == "experience":
             experiences.update(draft.get("entries", ()))
+            experiences.update(
+                target
+                for edit in draft.get("experience_actions", {}).values()
+                if (target := edit.get("destination_id"))
+            )
     if decisions or experiences:
         # Match hot-queue elections even for an as-yet absent destination row.
         lock_targets(
@@ -68,4 +125,7 @@ def lock_publication(cur: Any, changes: dict, assigned: set[str]) -> set[str]:
         entries.update(edit.get("item_embeddings") or ())
     if entries:
         cur.execute(sql.LOCK_PUBLICATION_ENTRIES, (space, sorted(entries)))
+        for row in cur.fetchall():
+            if row["id"] in decisions and not topics.issuperset(row["topic_ids"]):
+                raise ExpandedScopeError("Decision membership changed during publication")
     return present

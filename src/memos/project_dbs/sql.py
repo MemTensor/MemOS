@@ -1048,7 +1048,7 @@ DECISION_WRITE_SCOPE = """SELECT id, topic_ids FROM project_entries
 WHERE space_id=%s AND entry_type='decision'
 AND (id=ANY(%s::text[]) OR parent_decision_id=ANY(%s::text[]))"""
 
-LOCK_PUBLICATION_ENTRIES = """SELECT id FROM project_entries
+LOCK_PUBLICATION_ENTRIES = """SELECT id, topic_ids FROM project_entries
 WHERE space_id=%s AND id=ANY(%s::text[]) ORDER BY id FOR UPDATE"""
 
 

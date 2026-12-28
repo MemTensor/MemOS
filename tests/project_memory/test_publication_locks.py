@@ -162,3 +162,113 @@ def test_publication_locks_shared_decision_rank_topics_before_entries(store):
             other.execute("SELECT id FROM topics WHERE id=%s FOR UPDATE NOWAIT", (unrelated,))
         with pytest.raises(LockNotAvailable), store.transaction() as other:
             other.execute("SELECT id FROM topics WHERE id=%s FOR UPDATE NOWAIT", (b,))
+
+
+@pytest.mark.parametrize("intermediate", [False, True])
+def test_formation_restarts_only_aborted_publication_under_exclusive_guard(
+    store, monkeypatch, intermediate
+):
+    from psycopg2.errors import LockNotAvailable
+
+    from memos.project_memory import add_commit, entry_publish
+    from memos.project_memory.add_attachment import attach_formation
+    from memos.project_memory.add_merge import prepare_merge
+    from memos.project_memory.add_queue.steps import StepContext
+    from memos.project_memory.formation_run import FormationRun
+
+    plan = attach_formation(store, make_plan(store, "one", standalone=True))
+    run = FormationRun(store, plan)
+    assert run.claim(False) == (plan, None)
+    changes = prepare_merge(None, plan)
+    changes["formation_token"] = run.token
+    module = entry_publish if intermediate else add_commit
+    write = module._write_topics
+    attempts = []
+
+    def intercept(cur, candidate, *args):
+        attempts.append(candidate["space_id"])
+        result = write(cur, candidate, *args)
+        if len(attempts) == 1:
+            candidate["topics"].clear()
+            cur.execute("DO $$BEGIN RAISE SQLSTATE '40P01'; END$$")
+        with pytest.raises(LockNotAvailable), store.transaction() as other:
+            other.execute("SELECT id FROM spaces FOR KEY SHARE NOWAIT")
+        return result
+
+    monkeypatch.setattr(module, "_write_topics", intercept)
+    if intermediate:
+        assert entry_publish._publish(StepContext(store, None), changes, None, run) == []
+    else:
+        assert add_commit.commit_formation(store, changes)["moved"]["one"]
+    assert attempts == ["space", "space"]
+    assert len(store.read_topics("space")[0]["timeline"]) == 1
+
+
+def test_final_formation_rechecks_lease_after_topic_wait(store, monkeypatch):
+    from memos.project_memory import add_commit
+    from memos.project_memory.add_attachment import attach_formation
+    from memos.project_memory.add_merge import StaleSnapshot, prepare_merge
+    from memos.project_memory.formation_run import FormationRun
+
+    plan = attach_formation(store, make_plan(store, "one", standalone=True))
+    run = FormationRun(store, plan)
+    assert run.claim(False) == (plan, None)
+    changes = prepare_merge(None, plan)
+    changes["formation_token"] = run.token
+    original = add_commit._bound_episodes
+
+    def expire(cur, *args):
+        scoped = original(cur, *args)
+        cur.execute("""UPDATE add_jobs SET organize_result=jsonb_set(
+          organize_result,'{formation_run,until}','0') WHERE episode_id='one'""")
+        return scoped
+
+    monkeypatch.setattr(add_commit, "_bound_episodes", expire)
+    with pytest.raises(StaleSnapshot, match="ownership"):
+        add_commit.commit_formation(store, changes)
+    assert not store.read_topics("space")[0]["timeline"]
+
+
+def test_split_locks_the_logical_destination_even_before_insert(store):
+    from psycopg2.errors import LockNotAvailable
+
+    from memos.project_memory.entry_hot import lock_targets
+    from memos.project_memory.publication_locks import lock_publication
+
+    draft = {
+        "kind": "experience",
+        "entries": ["source"],
+        "experience_actions": {"source": {"target_id": "source", "destination_id": "split"}},
+    }
+    changes = {"space_id": "space", "topics": [], "draft_entries": {"draft": draft}}
+    with store.transaction() as first:
+        lock_publication(first, changes, set())
+        with pytest.raises(LockNotAvailable), store.transaction() as second:
+            second.execute("SET LOCAL lock_timeout='150ms'")
+            lock_targets(second, "space", ["experience:split"])
+
+
+def test_moved_decision_drops_the_transaction_before_extending_the_topic_set(store, monkeypatch):
+    from memos.project_memory import publication_locks
+    from memos.project_memory.add_merge import StaleSnapshot
+
+    with store.transaction() as cur:
+        cur.execute("""INSERT INTO project_entries
+          (id, topic_ids, space_id, entry_type, content, chat_time)
+          VALUES ('d','{}','space','decision','pool',now())""")
+    batch = {
+        "rows": {"incoming": {"extra": {}}},
+        "snapshot": {"d": (0, None, 1)},
+        "joins": {"incoming": "d"},
+        "updates": {},
+        "grouped": True,
+    }
+    changes = {"space_id": "space", "topics": [], "decision_batch": batch}
+
+    def move(*args):
+        with store.transaction() as other:
+            other.execute("UPDATE project_entries SET topic_ids='{elsewhere}' WHERE id='d'")
+
+    monkeypatch.setattr(publication_locks, "lock_targets", move)
+    with pytest.raises(StaleSnapshot), store.transaction() as cur:
+        publication_locks.lock_publication(cur, changes, set())

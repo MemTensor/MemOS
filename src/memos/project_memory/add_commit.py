@@ -74,7 +74,7 @@ from .entry_conflicts import lock_space, snapshot_progress
 from .entry_groups import fence_lanes
 from .entry_progress import _failed_drafts
 from .entry_quota import formation_errors
-from .publication_locks import lock_publication
+from .publication_locks import lock_publication, publish_with_fallback
 from .types import time_key
 
 
@@ -1093,6 +1093,12 @@ def _partial(cursor, plan, changes, failures, owner, field, now, *, previous_hot
 
 def commit_formation(store: PostgresAddStore, changeset: dict) -> dict:
     """Write a detached Formation and its receipts in one transaction."""
+    return publish_with_fallback(
+        changeset, lambda exclusive: _commit_formation(store, changeset, exclusive)
+    )
+
+
+def _commit_formation(store: PostgresAddStore, changeset: dict, exclusive: bool) -> dict:
     from .formation_run import check_formation_session
 
     space = changeset["space_id"]
@@ -1105,7 +1111,7 @@ def commit_formation(store: PostgresAddStore, changeset: dict) -> dict:
             space,
             (changeset.get("attachment") or {}).get("owner"),
             "formation",
-            shared=True,
+            shared=not exclusive,
         )
         if scope is None:
             raise EpisodeFenceError("Space no longer exists")
@@ -1120,13 +1126,6 @@ def commit_formation(store: PostgresAddStore, changeset: dict) -> dict:
             completed = data.get("formation_entry_receipt") or {}
             if completed.get("key") == attachment["key"]:
                 return completed["result"]
-            if data.get("formation_run"):
-                token = changeset.get("formation_token")
-                cursor.execute(
-                    sql.FORMATION_HELD, (attachment["owner"], space, attachment["key"], token)
-                )
-                if not cursor.fetchone():
-                    raise StaleSnapshot("Formation lost ownership")
             scoped = _bound_episodes(cursor, changeset, data.get("formation_plan"))
         else:
             scoped = _staged_episodes(cursor, changeset)
@@ -1151,6 +1150,15 @@ def commit_formation(store: PostgresAddStore, changeset: dict) -> dict:
                 cursor, changeset, scoped, accepted, attachment["key"]
             )
         if attachment:
+            # Recheck after the Topic and Entry waits, before replacing the
+            # owner's token with a partial or final receipt.
+            if data.get("formation_run"):
+                token = changeset.get("formation_token")
+                cursor.execute(
+                    sql.FORMATION_HELD, (attachment["owner"], space, attachment["key"], token)
+                )
+                if not cursor.fetchone():
+                    raise StaleSnapshot("Formation lost ownership")
             # Record only the affected member. A sibling can have its own
             # successful Topic even while this batch still has pending writes.
             errors = formation_errors(data["formation_plan"])
