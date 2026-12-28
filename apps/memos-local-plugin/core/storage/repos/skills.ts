@@ -3,10 +3,11 @@ import type { SkillListFilter, StorageDb } from "../types.js";
 import { buildInsert, buildUpdate } from "../tx.js";
 import { scanAndTopK, type VectorHit } from "../vector.js";
 import {
-  buildPageClauses,
+  clampLimit,
   fromBlob,
   fromJsonText,
   joinWhere,
+  MAX_PAGE_LIMIT,
   normalizeShareForStorage,
   ownerFieldsFromRaw,
   ownerParamsFromRow,
@@ -169,9 +170,10 @@ export function makeSkillsRepo(db: StorageDb) {
       ownerProfileId: string | undefined,
       name: string,
     ): SkillRow | null {
+      const owner = ownerParamsFromRow({ ownerAgentKind, ownerProfileId });
       const params = {
-        owner_agent_kind: ownerAgentKind ?? "unknown",
-        owner_profile_id: ownerProfileId ?? "default",
+        owner_agent_kind: owner.owner_agent_kind as string,
+        owner_profile_id: owner.owner_profile_id as string,
         name,
       };
       const sql = `
@@ -195,12 +197,80 @@ export function makeSkillsRepo(db: StorageDb) {
                FROM json_each(skills.source_policies_json) j
               WHERE j.value = @policy_id
            )
-         ORDER BY updated_at DESC
+         ORDER BY updated_at DESC, id DESC
          LIMIT 1`;
       const row = db
         .prepare<{ policy_id: string }, RawSkillRow>(sql)
         .get({ policy_id: policyId });
       return row ? mapRow(row) : null;
+    },
+
+    resolveUniqueName(row: SkillRow): string {
+      const owner = ownerParamsFromRow(row);
+      const ownerKind = owner.owner_agent_kind as string;
+      const ownerProfile = owner.owner_profile_id as string;
+      const existing = db
+        .prepare<{ owner_agent_kind: string; owner_profile_id: string; name: string }, { id: string }>(
+          `SELECT id FROM skills WHERE owner_agent_kind = @owner_agent_kind AND owner_profile_id = @owner_profile_id AND name = @name LIMIT 1`,
+        );
+      const isFree = (candidate: string): boolean => {
+        const hit = existing.get({ owner_agent_kind: ownerKind, owner_profile_id: ownerProfile, name: candidate });
+        return !hit || hit.id === row.id;
+      };
+      if (isFree(row.name)) return row.name;
+      for (let suffix = 2; suffix <= 50; suffix++) {
+        const candidate = `${row.name}_${suffix}`;
+        if (isFree(candidate)) return candidate;
+      }
+      return `${row.name}_${row.id.slice(-6)}`;
+    },
+
+    insertIfNoLiveForPolicy(
+      policyId: string,
+      row: SkillRow,
+    ): { inserted: boolean; row: SkillRow } {
+      return db.tx(() => {
+        const liveSql = `
+          SELECT 1
+            FROM skills
+           WHERE status != 'archived'
+             AND EXISTS (
+               SELECT 1
+                 FROM json_each(skills.source_policies_json) j
+                WHERE j.value = @policy_id
+             )
+           LIMIT 1`;
+        if (db.prepare<{ policy_id: string }>(liveSql).get({ policy_id: policyId })) {
+          return { inserted: false, row };
+        }
+        const owner = ownerParamsFromRow(row);
+        const ownerKind = owner.owner_agent_kind as string;
+        const ownerProfile = owner.owner_profile_id as string;
+        const names = new Set(
+          db
+            .prepare<{ owner_agent_kind: string; owner_profile_id: string }, { id: string; name: string }>(
+              `SELECT id, name FROM skills WHERE owner_agent_kind = @owner_agent_kind AND owner_profile_id = @owner_profile_id`,
+            )
+            .all({ owner_agent_kind: ownerKind, owner_profile_id: ownerProfile })
+            .filter((r) => r.id !== row.id)
+            .map((r) => r.name),
+        );
+        let name = row.name;
+        if (names.has(name)) {
+          let chosen: string | null = null;
+          for (let suffix = 2; suffix <= 50; suffix++) {
+            const candidate = `${row.name}_${suffix}`;
+            if (!names.has(candidate)) {
+              chosen = candidate;
+              break;
+            }
+          }
+          name = chosen ?? `${row.name}_${row.id.slice(-6)}`;
+        }
+        const nextRow: SkillRow = name === row.name ? row : { ...row, name };
+        upsert.run(rowToParams(nextRow));
+        return { inserted: true, row: nextRow };
+      });
     },
 
     list(filter: SkillListFilter = {}): SkillRow[] {
@@ -215,7 +285,10 @@ export function makeSkillsRepo(db: StorageDb) {
         params.min_eta = filter.minEta;
       }
       const where = joinWhere(fragments);
-      const page = buildPageClauses(filter, "updated_at");
+      const dir = filter.newestFirst !== false ? "DESC" : "ASC";
+      const limit = clampLimit(filter.limit ?? MAX_PAGE_LIMIT);
+      const offset = Math.max(filter.offset ?? 0, 0);
+      const page = `ORDER BY updated_at ${dir}, id ${dir} LIMIT ${limit} OFFSET ${offset}`;
       const sql = `SELECT ${COLUMNS.join(", ")} FROM skills ${where} ${page}`;
       return db.prepare<typeof params, RawSkillRow>(sql).all(params).map(mapRow);
     },

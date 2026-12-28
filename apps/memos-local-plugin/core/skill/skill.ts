@@ -202,42 +202,38 @@ export async function runSkill(
     );
     // Candidate always — verifier ok is not enough to auto-promote.
     // Lifecycle transitions happen via feedback, never on insert.
-    const row: SkillRow = { ...built.row, status: "candidate" };
+    let row: SkillRow = { ...built.row, status: "candidate" };
 
     // If rebuilding, start from the existing skill's trial counters but
     // reset η toward the recomputed value — existing practitioner skills
     // lose credibility when the underlying policy shifts materially.
     if (decision.action === "rebuild" && decision.existingSkill) {
       row.eta = recomputeEta(decision.existingSkill, decision.policy, config);
+      row.name = repos.skills.resolveUniqueName(row);
+      repos.skills.upsert(row);
+    } else {
+      // Atomic check-then-insert inside a SQLite immediate transaction so a
+      // concurrent process sharing this store cannot slip a duplicate live
+      // skill between the lookup and the write.
+      const saved = repos.skills.insertIfNoLiveForPolicy(decision.policy.id, row);
+      if (!saved.inserted) {
+        superseded += 1;
+        warnings.push({
+          policyId: decision.policy.id,
+          reason: "superseded-by-live-skill",
+        });
+        bus.emit({
+          kind: "skill.failed",
+          at: nowMs(),
+          policyId: decision.policy.id,
+          stage: "persist",
+          reason: "superseded-by-live-skill",
+        });
+        timings.persist += nowMs() - tPersist;
+        continue;
+      }
+      row = saved.row;
     }
-
-    // Re-check after the last await: another process sharing this store may
-    // have crystallized a live skill for the same policy while we ran the LLM.
-    if (
-      decision.action === "crystallize" &&
-      repos.skills.findLiveByPolicyId(decision.policy.id)
-    ) {
-      superseded += 1;
-      warnings.push({
-        policyId: decision.policy.id,
-        reason: "superseded-by-live-skill",
-      });
-      bus.emit({
-        kind: "skill.failed",
-        at: nowMs(),
-        policyId: decision.policy.id,
-        stage: "persist",
-        reason: "superseded-by-live-skill",
-      });
-      timings.persist += nowMs() - tPersist;
-      continue;
-    }
-
-    if (decision.action === "crystallize") {
-      row.name = uniqueSkillName(row, repos);
-    }
-
-    repos.skills.upsert(row);
     if (!row.vec && deps.embedder) {
       repos.embeddingRetryQueue.enqueue({
         id: `er_${ids.span()}`,
@@ -379,27 +375,6 @@ function gatherPolicies(input: RunSkillInput, repos: Repos): PolicyRow[] {
 
 const SKILL_INDEX_PAGE_SIZE = MAX_PAGE_LIMIT;
 const MAX_NAMING_SPACE = 500;
-
-function uniqueSkillName(row: SkillRow, repos: Repos): string {
-  const existing = repos.skills.getByOwnerName(
-    row.ownerAgentKind,
-    row.ownerProfileId,
-    row.name,
-  );
-  if (!existing || existing.id === row.id) return row.name;
-  for (let suffix = 2; ; suffix++) {
-    const candidate = `${row.name}_${suffix}`;
-    if (
-      !repos.skills.getByOwnerName(
-        row.ownerAgentKind,
-        row.ownerProfileId,
-        candidate,
-      )
-    ) {
-      return candidate;
-    }
-  }
-}
 
 function buildSkillIndex(repos: Repos): Map<string, SkillRow> {
   const out = new Map<string, SkillRow>();
