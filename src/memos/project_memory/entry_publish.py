@@ -24,7 +24,7 @@ from .add_commit import (
 )
 from .add_index import index_changeset
 from .add_merge import attach_metadata, prepare_merge
-from .add_store import json_value, load_episode_header
+from .add_store import json_value, load_episode_header, read_space
 from .config import enabled_entry_types, s4_settings
 from .entry_budget import remaining
 from .entry_conflicts import emit, lock_space, observe, retryable, start_s4
@@ -53,11 +53,28 @@ def _claim_overviews(
     space = plan["space_id"]
     owner = run.owner if run else job.episode_id
     token = run.token if run else job.lease_token
+    pending = {
+        a["topic"]["id"]
+        for a in plan["assignments"]
+        if not a.get("overview_done")
+        and any(field not in a.get("overview_fields", ()) for field in OVERVIEW_FIELDS)
+    }
     with ctx.store.transaction() as cur:
-        lock_space(cur, space, owner, "overview_claim")
+        if not read_space(cur, space, lock=True, shared=True):
+            raise LeaseLostError("Missing coordination Space")
+        cur.execute(sql.lock_add_job(), (owner,))
+        if not cur.fetchone():
+            raise LeaseLostError("Lost S4 overview owner")
+        # S3 and Formation register tickets under the same ordered Topic locks.
+        # Elect from a fresh snapshot once any earlier registration has committed.
+        cur.execute(sql.BOUND_TOPICS, (space, sorted(pending)))
+        if {row["id"] for row in cur.fetchall()} != pending:
+            raise EpisodeFenceError("Missing assigned Topic")
         cur.execute(sql.OVERVIEW_HEADS, (space, owner, owner))
         ready = {}
         for row in cur.fetchall():
+            if row["tid"] not in pending:
+                raise EpisodeFenceError("Overview no longer belongs to this assignment")
             ready.setdefault(row["tid"], []).append(row["field"])
         if ready:
             holder = {"s4_overview_holder": {"token": token, "fields": ready}}
