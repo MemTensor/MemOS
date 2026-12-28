@@ -46,6 +46,7 @@ from memos.project_memory.topic_projection import entry_snapshot, topic_snapshot
 from memos.project_memory.types import as_list
 from memos.project_memory.views import (
     ENTRY_FIELDS,
+    SEARCH_WINDOW_SECONDS,
     budget,
     entry_view,
     parse_time_filter,
@@ -56,6 +57,13 @@ from memos.project_memory.views import (
 logger = get_logger(__name__)
 _ENTRY_TOPIC_LIMIT = 6
 _MIN_ENTRY_SIMILARITY = 0.35
+_PROJECT_VECTOR_MS = 140
+_MESSAGE_VECTOR_MS = 150
+_TURN_VECTOR_MS = 140
+_EPISODE_QUERY_MS = 120
+# Reserve up to one short query per remaining read on the same cursor.
+# Split a smaller window evenly across the remaining reads.
+_FOLLOWING_READ_MS = 45
 
 
 class MissingSpaceError(LookupError):
@@ -188,11 +196,11 @@ class _SerialReads:
         self.state = (
             vector
             if isinstance(vector, ChannelRead)
-            else ChannelRead(monotonic() + budget(0.30), vector)
+            else ChannelRead(monotonic() + budget(SEARCH_WINDOW_SECONDS), vector)
         )
 
     def read(
-        self, call: Callable, timeout_ms: int, *, semantic: bool = False
+        self, call: Callable, timeout_ms: int, *, semantic: bool = False, following: int = 0
     ) -> list | tuple | None:
         vector = self.state.vector
         args = ()
@@ -203,9 +211,14 @@ class _SerialReads:
         now = monotonic()
         if now >= self.state.read_deadline:
             return None
-        cutoff = min(self.state.read_deadline, now + budget(timeout_ms / 1000))
+        remaining = self.state.read_deadline - now
+        if following:
+            reserve = min(budget(_FOLLOWING_READ_MS / 1000), remaining / (following + 1))
+            remaining -= following * reserve
+        # Recompute on every read. Unused time stays available to the next SQL.
+        duration = min(remaining, budget(timeout_ms / 1000))
         try:
-            with db_deadline(cutoff), self.db.savepoint(self.cur, budget(timeout_ms)):
+            with db_deadline(now + duration), self.db.savepoint(self.cur, duration * 1000):
                 return call(self.cur, *args)
         except (QueryAbortedError, TimeoutError, ValueError) as exc:
             # A statement timeout or invalid row must not discard other matches.
@@ -812,14 +825,29 @@ class RetrievalStore:
         self._vectors.shutdown(wait=False, cancel_futures=True)
 
     @staticmethod
+    def _serial_vector_count(state: ChannelRead, sibling: Future | None) -> int:
+        """A failed parallel checkout sends both vector reads back to the main cursor."""
+        if state.vector is None:
+            return 0
+        if sibling is None:
+            return 2
+        # Check again before each text read. Never wait for the parallel group here.
+        if sibling.done() and sibling.exception() is None and sibling.result() is None:
+            return 2
+        return 0
+
+    @staticmethod
     def _vector_group(reads: _SerialReads, params: dict) -> tuple:
         db = reads.db
         topics = reads.read(
             lambda c, v: _semantic_rows(db, c, "topic", {**params, "vector": v}),
-            75,
+            _PROJECT_VECTOR_MS,
             semantic=True,
+            following=1,
         )
-        entries = reads.read(lambda c, v: _entry_candidates(db, c, params, v), 75, semantic=True)
+        entries = reads.read(
+            lambda c, v: _entry_candidates(db, c, params, v), _PROJECT_VECTOR_MS, semantic=True
+        )
         return topics, entries
 
     def _start_vectors(self, reads: _SerialReads, params: dict) -> Future | None:
@@ -970,8 +998,16 @@ class RetrievalStore:
             reads = _SerialReads(self.db, cur, vector)
             sibling = self._start_vectors(reads, params)
             try:
-                topics = reads.read(lambda c: _ranked(self.db, c, "topic", params), 240)
-                lexical = reads.read(lambda c: _entry_candidates(self.db, c, params), 240)
+                topics = reads.read(
+                    lambda c: _ranked(self.db, c, "topic", params),
+                    240,
+                    following=1 + self._serial_vector_count(reads.state, sibling),
+                )
+                lexical = reads.read(
+                    lambda c: _entry_candidates(self.db, c, params),
+                    240,
+                    following=self._serial_vector_count(reads.state, sibling),
+                )
                 vectors = None
                 if sibling is not None:
                     try:
@@ -1179,13 +1215,14 @@ class RetrievalStore:
         filters: list[TopicFilter] | None = None,
     ) -> list[dict]:
         spaces = list(scope.spaces or ())
-        with self.db.transaction(budget(100)) as cur:
+        with self.db.transaction(budget(_EPISODE_QUERY_MS)) as cur:
             reads = _SerialReads(self.db, cur, vector)
             lexical = reads.read(
                 lambda c: self.db.search_episodes_by_fulltext(
                     c, spaces, query, limit, filters=filters
                 ),
-                100,
+                _EPISODE_QUERY_MS,
+                following=int(reads.state.vector is not None),
             )
             if lexical is not None:
                 reads.state.fallback = lambda: _rank_episodes(
@@ -1195,7 +1232,7 @@ class RetrievalStore:
                 lambda c, v: self.db.search_episodes_by_embedding(
                     c, spaces, v, limit, filters=filters
                 ),
-                45,
+                _EPISODE_QUERY_MS,
                 semantic=True,
             )
             reads.check_results((lexical,), (semantic,))
@@ -1215,17 +1252,20 @@ class RetrievalStore:
         with self.db.transaction(budget(240)) as cur:
             reads = _SerialReads(self.db, cur, vector)
 
-            def fulltext(text: str, timeout_ms: int) -> list | None:
+            def fulltext(text: str, timeout_ms: int, following: int) -> list | None:
                 return reads.read(
                     lambda c: self.db.search_message_rows_by_fulltext(
                         c, spaces, text, top_k=top_k, filters=filters
                     ),
                     timeout_ms,
+                    following=following,
                 )
 
-            text = [fulltext(query, 240)]
-            if focus := _policy_focus(query):
-                text.append(fulltext(focus, 45))
+            focus = _policy_focus(query)
+            vectors = 2 if reads.state.vector is not None else 0
+            text = [fulltext(query, 240, vectors + bool(focus))]
+            if focus:
+                text.append(fulltext(focus, 45, vectors))
             lexical = [hit for result in text if result is not None for hit in result]
             if any(result is not None for result in text):
                 reads.state.fallback = lambda: _rank_messages(
@@ -1235,8 +1275,9 @@ class RetrievalStore:
                 lambda c, v: self.db.search_message_rows_by_embedding(
                     c, spaces, v, top_k=top_k, filters=filters
                 ),
-                75,
+                _MESSAGE_VECTOR_MS,
                 semantic=True,
+                following=1,
             )
             if rows is not None:
                 reads.state.fallback = lambda: _rank_messages(
@@ -1246,7 +1287,7 @@ class RetrievalStore:
                 lambda c, v: self.db.search_turns_by_embedding(
                     c, spaces, v, top_k=limit, filters=filters
                 ),
-                45,
+                _TURN_VECTOR_MS,
                 semantic=True,
             )
             reads.check_results(tuple(text), (rows, turn_rows))
