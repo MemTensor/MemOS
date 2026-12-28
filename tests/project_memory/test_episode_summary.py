@@ -276,3 +276,55 @@ def test_verified_attachment_excerpt_survives_summary_failure():
 def test_excerpt_does_not_publish_a_local_home_directory():
     result, _ = summarize("", "请改用 /Users/sample/project/config.yaml")
     assert result["episode_summary"] == "请改用 ~/project/config.yaml"
+
+
+@pytest.mark.parametrize(
+    ("old", "source", "candidate"),
+    [
+        ("重试上限为 5 次。", "继续采用原方案", "重试上限为 5 次。"),
+        (
+            "网关在检测到出口连接异常之后，重试间隔统一调整为 1.5 秒。",
+            "改为 15 秒",
+            "网关在检测到出口连接异常之后，重试间隔统一调整为 15 秒。",
+        ),
+    ],
+)
+def test_short_reconfirmation_and_new_decimal_value_are_not_history_copies(old, source, candidate):
+    writer = Writer(
+        {
+            "episode_summary": candidate,
+            "drafts": [
+                {"kind": "timeline", "content": source, "message_id": "one", "quote": source},
+            ],
+        }
+    )
+    result = extract_episode(
+        writer,
+        {"id": "ep", "previous": {"episode_summary": old}},
+        [row("one", "user", source)],
+        [row("p", "assistant", old)],
+        entry_types=["timeline"],
+    )
+    assert len(writer.inputs("episode.summary")) == 1
+    assert result["episode_summary"] == candidate
+
+
+def test_switched_history_cannot_consume_the_summary_window():
+    current = "a" * 1500 + "本段关键更新" + "b" * 1500
+    previous = [row(f"p{i}", "user", "h" * 3000, turn_id=f"t{i}") for i in range(8)]
+    writer = Writer({"episode_summary": "本段关键更新", "drafts": []})
+    extract_episode(
+        writer,
+        {
+            "id": "e",
+            "previous": {"episode_summary": "另一项工作"},
+            "boundary": {"continues_previous": False},
+        },
+        [row("one", "user", current)],
+        previous,
+        entry_types=["experience"],
+    )
+    (inputs,) = writer.inputs("episode.summary")
+    assert inputs["episode"][0]["content"] == current
+    assert "reference_only" not in inputs
+    assert writer.inputs("episode.extract.experience")[0]["prior"]

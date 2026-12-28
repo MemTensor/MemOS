@@ -138,7 +138,13 @@ def test_extract_schedules_independent_windows_only_once_without_new_judges():
     timeline = sorted(hub.inputs("episode.extract.timeline"), key=lambda i: i["window"]["index"])
     full = hub.inputs("episode.summary")
     assert hub.inputs("episode.extract.experience") == [
-        {**window, "user_language_sample": "x" * 120} for window in full
+        {
+            **window,
+            "prior": [],
+            **({"previous_summary": ""} if index == 0 else {}),
+            "user_language_sample": "x" * 120,
+        }
+        for index, window in enumerate(full)
     ]
     assert result["windows_done"] == len(full) == 2
     assert [s for s, _, _ in hub.asked] == [

@@ -161,17 +161,18 @@ def inputs_for_summary(model_inputs: dict, error: dict | None) -> dict:
 
 
 def copied_previous(candidate: str, model_inputs: dict) -> bool:
-    """Detect a whole previous report reused verbatim, allowing punctuation changes."""
+    """Detect a substantial previous report reused verbatim up to its final punctuation."""
     previous = model_inputs.get("previous_summary")
     if not previous:
         return False
 
     def compact(text: str) -> str:
-        return re.sub(r"[\W_]+", "", text)
+        # Keep decimal points, signs and punctuation inside identifiers.
+        return "".join(text.split()).rstrip("。.!！?？,，;；")
 
     old = compact(previous)
     new = compact(candidate)
-    # A short subject can legitimately start the new report.
-    if not old or not (new == old or (len(old) >= 24 and new.startswith(old))):
+    # Short reports can be individual choices explicitly reconfirmed by reference.
+    if len(old) < 24 or not new.startswith(old):
         return False
     return not any(old in compact(row.get("content") or "") for row in model_inputs["episode"])

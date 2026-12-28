@@ -14,6 +14,7 @@ import contextvars
 import re
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from copy import deepcopy
 from typing import TYPE_CHECKING, Any
 
 from memos.log import get_logger
@@ -621,6 +622,12 @@ def extract_episode(
             check_chatter = not held and not _has_extra_evidence(
                 window, has_context=bool(index > 1 or window_prior or previous_summary)
             )
+            # A switched Episode has no summary history. Budget its own input before
+            # the Experience window shares its allowance with the previous messages.
+            summary_window = window
+            if switched and window_prior:
+                summary_window = deepcopy(window)
+                _bounded_input([], summary_window, input_budget)
             originals: dict[str, dict[str, str]] = {}
             removed = _bounded_input(
                 window_prior,
@@ -695,7 +702,12 @@ def extract_episode(
                 ] = key
             summary_inputs = model_inputs
             if switched and index == 1:
-                summary_inputs = {**model_inputs, "prior": [], "previous_summary": ""}
+                summary_inputs = {
+                    **model_inputs,
+                    "episode": summary_window,
+                    "prior": [],
+                    "previous_summary": "",
+                }
             # An empty summary is valid until another task supplies drafts. Preserve
             # the result across retries, and only repair it once the drafts are known.
             summary_error = None
