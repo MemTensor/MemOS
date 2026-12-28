@@ -228,3 +228,51 @@ def test_batch_summary_instructions_follow_data_on_initial_and_repair_calls():
         assert "most important one or two concrete choices" in payload["briefing"]
         assert list(payload).index("briefing") > list(payload).index("episode")
     assert "briefing" not in writer.inputs("episode.extract.decision")[0]
+
+
+@pytest.mark.parametrize("in_attachment", [False, True])
+def test_source_list_numbers_cannot_witness_invented_business_values(in_attachment):
+    source = "1. 棋盘用木质\n2. 会场在礼堂"
+    if in_attachment:
+        from tests.project_memory.test_add_extraction import _with_attachment
+
+        message = _with_attachment(source)
+    else:
+        message = row("ask", "user", source)
+    writer = Writer(
+        {"episode_summary": "1. 棋盘用木质\n2. 单局 2 分钟", "drafts": []},
+        {"episode_summary": "使用木质棋盘。"},
+    )
+    extract_episode(writer, {"id": "episode"}, [message], entry_types=["timeline"])
+    _, repair = writer.inputs("episode.summary")
+    assert repair["validation_errors"]["summary"]["unwitnessed"] == ["2"]
+
+
+def test_verified_attachment_excerpt_survives_summary_failure():
+    from tests.project_memory.test_add_extraction import _with_attachment
+
+    quote = "接口超时统一为 30 秒。"
+    writer = Writer(
+        {
+            "episode_summary": "接口超时统一为 90 秒。",
+            "drafts": [
+                {
+                    "kind": "timeline",
+                    "content": quote,
+                    "message_id": "ask",
+                    "quote": quote,
+                    "source_path": "/attachments/0/text",
+                }
+            ],
+        }
+    )
+    result = extract_episode(
+        writer, {"id": "ep"}, [_with_attachment("# 规范\n" + quote)], entry_types=["timeline"]
+    )
+    assert result["episode_summary"] == quote
+    assert result["draft_notes"][-1]["fallback"] == "quote"
+
+
+def test_excerpt_does_not_publish_a_local_home_directory():
+    result, _ = summarize("", "请改用 /Users/sample/project/config.yaml")
+    assert result["episode_summary"] == "请改用 ~/project/config.yaml"

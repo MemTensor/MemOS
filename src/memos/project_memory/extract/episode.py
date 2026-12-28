@@ -457,8 +457,12 @@ def extract_episode(
     switched = (episode.get("boundary") or {}).get("continues_previous") is False
     evidence = messages if switched else sources
     corpus = "\n".join(
-        [row.get("content") or "" for row in evidence]
-        + [item["text"] for row in evidence for item in _attachment_inputs(row)]
+        [summary.without_ordinals(row.get("content") or "") for row in evidence]
+        + [
+            summary.without_ordinals(item["text"])
+            for row in evidence
+            for item in _attachment_inputs(row)
+        ]
     )
 
     kinds = [kind for kind in _KIND_ORDER if kind in enabled]

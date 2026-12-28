@@ -10,6 +10,8 @@ import re
 from memos.project_memory.add_limits import LIMITS, cut_at_sentence
 from memos.project_memory.prompts import OUTPUT_LANGUAGE
 
+from .common import _attachment_inputs, relative_paths
+
 
 HEAD = (
     """[system]
@@ -93,6 +95,8 @@ _ORDINAL = re.compile(
 
 def without_ordinals(text: str) -> str:
     """Recognize lists starting at one with at least two consecutive item lines."""
+    if "\n" not in text and "\r" not in text:
+        return text
     lines = text.splitlines(keepends=True)
     start = None
     for index, line in enumerate(lines):
@@ -120,17 +124,21 @@ def recover(episode: dict, drafts: list[dict], messages: list[dict]) -> tuple[st
         return cut_at_sentence(stored, LIMITS.episode_summary)[0], "stored"
     # A draft's content can be paraphrased or refer to earlier context. Only use
     # the witnessed quote, never a tool invocation or an entire list of decisions.
-    quotes = {}
+    refs = {}
     for draft in drafts:
         for ref in draft.get("source_refs", []):
-            if ref.get("source_path") == "/content" and (quote := draft.get("quote")):
-                quotes[ref["message_id"]] = quote
+            refs.setdefault(ref["message_id"], []).append(ref)
     for row in reversed(messages):
         if row["role"] not in {"user", "member", "assistant", "agent"}:
             continue
-        quote = quotes.get(str(row["message_id"]))
-        if quote and quote in (row.get("content") or ""):
-            return cut_at_sentence(quote, LIMITS.episode_summary)[0], "quote"
+        if not (spans := refs.get(str(row["message_id"]))):
+            continue
+        fields = {"/content": row.get("content") or ""}
+        fields.update((item["source_path"], item["text"]) for item in _attachment_inputs(row))
+        for span in spans:
+            text = fields.get(span["source_path"], "")
+            if excerpt := text[span["start"] : span["end"]].strip():
+                return cut_at_sentence(relative_paths(excerpt), LIMITS.episode_summary)[0], "quote"
     return "", "missing"
 
 
