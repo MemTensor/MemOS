@@ -272,3 +272,58 @@ def test_moved_decision_drops_the_transaction_before_extending_the_topic_set(sto
     monkeypatch.setattr(publication_locks, "lock_targets", move)
     with pytest.raises(StaleSnapshot), store.transaction() as cur:
         publication_locks.lock_publication(cur, changes, set())
+
+
+def test_decision_replacement_while_waiting_restarts_before_rank_lock(store, monkeypatch):
+    from memos.project_memory import publication_locks
+    from memos.project_memory.add_merge import StaleSnapshot
+
+    changes = {
+        "space_id": "space",
+        "topics": [],
+        "decision_batch": {
+            "rows": {"incoming": {"extra": {}}},
+            "snapshot": {"old": (0, None, 1)},
+            "joins": {"incoming": "old"},
+            "updates": {},
+            "grouped": True,
+        },
+    }
+    with store.transaction() as cur:
+        cur.execute("""INSERT INTO project_entries
+          (id, topic_ids, space_id, entry_type, content, chat_time)
+          VALUES ('old','{}','space','decision','old',now()),
+                 ('new','{}','space','decision','new',now())""")
+
+    def replace(*args):
+        with store.transaction() as other:
+            other.execute("""UPDATE project_entries SET status=1,parent_decision_id='new'
+                WHERE id='old'""")
+
+    monkeypatch.setattr(publication_locks, "lock_targets", replace)
+    with pytest.raises(StaleSnapshot), store.transaction() as cur:
+        publication_locks.lock_publication(cur, changes, set())
+
+
+def test_split_cannot_restore_deleted_membership(store):
+    from memos.project_memory.add_merge import StaleSnapshot
+    from memos.project_memory.publication_locks import lock_publication
+
+    with store.transaction() as cur:
+        cur.execute("""INSERT INTO project_entries
+          (id, topic_ids, space_id, entry_type, content, chat_time)
+          VALUES ('e','{a,c}','space','experience','pool',now())""")
+    draft = {
+        "kind": "experience",
+        "entries": ["e"],
+        "experience_actions": {
+            "e": {
+                "target_id": "e",
+                "destination_id": "split",
+                "split_topics": ["a", "b"],
+            }
+        },
+    }
+    changes = {"space_id": "space", "topics": [], "draft_entries": {"draft": draft}}
+    with pytest.raises(StaleSnapshot), store.transaction() as cur:
+        lock_publication(cur, changes, set())

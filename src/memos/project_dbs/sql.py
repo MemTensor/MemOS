@@ -1044,9 +1044,28 @@ RETAINED_VECTORS = """SELECT id, content, embedding::text AS vector,
 WHERE %s = ANY(topic_ids) AND id = ANY(%s) AND embedding IS NOT NULL"""
 
 
-DECISION_WRITE_SCOPE = """SELECT id, topic_ids FROM project_entries
-WHERE space_id=%s AND entry_type='decision'
-AND (id=ANY(%s::text[]) OR parent_decision_id=ANY(%s::text[]))"""
+# Follow only the affected families. Physical parents include conflicts and
+# flattened history. Logical links also reach split successors and retained rules.
+# UNION over IDs terminates even with reciprocal links.
+DECISION_WRITE_SCOPE = """WITH RECURSIVE family(id) AS (
+    SELECT unnest(%(ids)s::text[])
+    UNION
+    SELECT edge.id FROM family f
+    JOIN project_entries e ON e.id=f.id AND e.space_id=%(space)s AND e.entry_type='decision'
+    CROSS JOIN LATERAL (
+        SELECT e.parent_decision_id::text AS id
+        UNION ALL SELECT e.extra->>'successor_id'
+        UNION ALL SELECT value FROM jsonb_each_text(e.extra->'topic_successors')
+        UNION ALL SELECT jsonb_array_elements_text(
+            e.extra->'partial_replacement'->'retained_ids')
+        UNION ALL SELECT child.id FROM project_entries child
+            WHERE child.space_id=e.space_id AND child.parent_decision_id=e.id
+            AND child.entry_type='decision'
+    ) edge WHERE edge.id IS NOT NULL
+)
+SELECT e.id, e.topic_ids FROM family f JOIN project_entries e ON e.id=f.id
+WHERE e.space_id=%(space)s AND e.entry_type='decision'"""
+
 
 LOCK_PUBLICATION_ENTRIES = """SELECT id, topic_ids FROM project_entries
 WHERE space_id=%s AND id=ANY(%s::text[]) ORDER BY id FOR UPDATE"""
@@ -1408,9 +1427,11 @@ def decision_statements(*, lock: bool) -> str:
            extra->'sources'->0->>'author_name' AS author_name,
            extra->'sources'->0->>'author_role' AS author_role
     FROM project_entries WHERE space_id=%s AND entry_type='decision'
-    AND ((%s AND {_LIVE_DECISION}) OR id=ANY(%s::text[]))
-    ORDER BY chat_time,id"""
-    return statement + (" FOR UPDATE" if lock else "")
+    AND ((%s AND {_LIVE_DECISION}) OR id=ANY(%s::text[]))"""
+    if lock:
+        # Lock in the same order as other Entry writers, then restore business order.
+        statement = f"SELECT * FROM ({statement} ORDER BY id FOR UPDATE) AS held"
+    return statement + " ORDER BY chat_time,id"
 
 
 # Formation replays original drafts only. Follow retained IDs across successive
