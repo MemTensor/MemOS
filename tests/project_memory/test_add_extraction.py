@@ -605,7 +605,7 @@ def test_path_tokens_still_need_their_own_boundaries(claimed, source):
     assert unwitnessed_tokens(claimed, source)
 
 
-def test_summary_stays_empty_when_repairs_exhausted():
+def test_summary_uses_current_quote_when_repairs_exhausted():
     quote = "重试次数改为 10，接口 api/v10，另记 3 次"
     writer = Writer(
         {
@@ -616,7 +616,7 @@ def test_summary_stays_empty_when_repairs_exhausted():
         }
     )
     result = extract_episode(writer, {"id": "episode"}, [row("one", "user", quote)])
-    assert result["episode_summary"] == ""
+    assert result["episode_summary"] == quote
     assert result["extract_status"] == "drafted"
     assert [draft["content"] for draft in result["drafts"]] == ["重试 10 次"]
     assert len(writer.inputs("episode.summary")) == 3
