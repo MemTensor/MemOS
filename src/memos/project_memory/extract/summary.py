@@ -5,6 +5,8 @@ The summary prompt can be tuned independently of decision, experience and timeli
 
 from __future__ import annotations
 
+import re
+
 from memos.project_memory.prompts import OUTPUT_LANGUAGE
 
 
@@ -63,3 +65,34 @@ SCOPE = "episode.summary"
 def prompt(limits: dict[str, str]) -> str:
     """The summary prompt with its word limit filled in (placeholder kept for `fill`)."""
     return HEAD.replace("{summary_limit}", limits.get("summary_limit", ""))
+
+
+# Only remove the marker at its position. Subtracting ordinal values from a set
+# of tokens would also excuse an unsupported quantity in the body of an item.
+_ORDINAL = re.compile(
+    r"^[ \t]*(?:([1-9][0-9]{0,2})([.．、)）])|[(（]([1-9][0-9]{0,2})[)）])"
+    r"(?![0-9])[ \t]*(?=\S)"
+)
+
+
+def without_ordinals(text: str) -> str:
+    """Recognize lists starting at one with at least two consecutive item lines."""
+    lines = text.splitlines(keepends=True)
+    start = None
+    for index, line in enumerate(lines):
+        if not line.strip():
+            continue
+        match = _ORDINAL.match(line)
+        if match:
+            number = int(match[1] or match[3])
+            if number == 1:
+                start, marker, first_end, expected = index, match[2], match.end(), 2
+                continue
+            if start is not None and number == expected and match[2] == marker:
+                if number == 2:
+                    lines[start] = lines[start][first_end:]
+                lines[index] = line[match.end() :]
+                expected += 1
+                continue
+        start = None
+    return "".join(lines)

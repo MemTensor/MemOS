@@ -116,7 +116,7 @@ def _summary_once(
             carry,
             {"reason": "summary_invalid_schema", "expected": "episode_summary string"},
         )
-    candidate = cut_at_sentence(candidate, LIMITS.episode_summary)[0]
+    candidate = cut_at_sentence(summary.without_ordinals(candidate), LIMITS.episode_summary)[0]
     if missing := unwitnessed_tokens(candidate, corpus):
         return (
             "",
