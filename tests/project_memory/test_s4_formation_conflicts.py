@@ -240,7 +240,7 @@ def test_formation_snapshot_rollbacks_have_a_separate_budget(store, pending, mon
     runtime, plan = pending
     owner = plan["attachment"]["owner"]
     if expired:
-        plan["s4_started_at"] -= 7201
+        plan["s4_started_at"] -= 901
         with store.transaction() as cur:
             cur.execute(sql.MERGE_ORGANIZE_RESULT, (json_value({"formation_plan": plan}), owner))
     monkeypatch.setattr(add_runtime, "prepare_entries", Mock(side_effect=StaleSnapshot("moved")))

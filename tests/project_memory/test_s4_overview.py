@@ -348,7 +348,7 @@ def test_same_topic_waits_through_field_write_but_other_field_and_entries_run(
 
 
 @pytest.mark.parametrize("expired", [False, True])
-def test_four_stale_headers_recover_unless_s4_is_already_two_hours_old(
+def test_four_stale_headers_recover_unless_s4_conflict_deadline_has_passed(
     add_store, project_db, space, monkeypatch, expired
 ):
     from datetime import timedelta
@@ -369,7 +369,7 @@ def test_four_stale_headers_recover_unless_s4_is_already_two_hours_old(
         if expired:
             cur.execute(
                 """UPDATE add_jobs SET organize_result=jsonb_set(organize_result,
-                '{topic_plan,s4_started_at}',to_jsonb(extract(epoch from now())-7201))
+                '{topic_plan,s4_started_at}',to_jsonb(extract(epoch from now())-901))
                 WHERE episode_id=%s""",
                 (ids[0],),
             )

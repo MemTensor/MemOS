@@ -393,7 +393,7 @@ def test_deferred_work_has_no_exception_or_failure_event(worker, job, caplog):
 
 
 @pytest.mark.parametrize(
-    ("age", "previous", "terminal"), [(7199, 14, False), (7200, 2, False), (7200, 3, True)]
+    ("age", "previous", "terminal"), [(899, 14, False), (900, 2, False), (900, 3, True)]
 )
 def test_s4_rollback_does_not_report_a_modify_conflict(
     worker, job, events, age, previous, terminal
