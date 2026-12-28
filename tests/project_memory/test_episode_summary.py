@@ -281,6 +281,16 @@ def test_excerpt_does_not_publish_a_local_home_directory():
 @pytest.mark.parametrize(
     ("old", "source", "candidate"),
     [
+        (
+            "项目导出服务正式环境下单次允许下载的文件数量上限为 15。",
+            "改为 150",
+            "项目导出服务正式环境下单次允许下载的文件数量上限为 150。",
+        ),
+        (
+            "项目导出服务正式环境下单文件大小上限（单位为兆）定为 15。",
+            "改为 15.5",
+            "项目导出服务正式环境下单文件大小上限（单位为兆）定为 15.5。",
+        ),
         ("重试上限为 5 次。", "继续采用原方案", "重试上限为 5 次。"),
         (
             "网关在检测到出口连接异常之后，重试间隔统一调整为 1.5 秒。",
@@ -289,7 +299,7 @@ def test_excerpt_does_not_publish_a_local_home_directory():
         ),
     ],
 )
-def test_short_reconfirmation_and_new_decimal_value_are_not_history_copies(old, source, candidate):
+def test_reconfirmation_and_new_numeric_values_are_not_history_copies(old, source, candidate):
     writer = Writer(
         {
             "episode_summary": candidate,

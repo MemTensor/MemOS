@@ -175,4 +175,8 @@ def copied_previous(candidate: str, model_inputs: dict) -> bool:
     # Short reports can be individual choices explicitly reconfirmed by reference.
     if len(old) < 24 or not new.startswith(old):
         return False
+    # A final value can change from 15 to 150 or 15.5. Its prefix alone
+    # is not the prior report. The entire new value still needs a witness.
+    if old[-1].isdigit() and re.match(r"\.?\d", new[len(old) :]):
+        return False
     return not any(old in compact(row.get("content") or "") for row in model_inputs["episode"])
