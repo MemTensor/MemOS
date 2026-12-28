@@ -458,3 +458,73 @@ def test_successor_cannot_deadlock_a_recovered_or_reattached_predecessor(setup, 
         assert _take(db).episode_id == name
         assert _take(db) is None
         _release(store, name)
+
+
+@pytest.mark.parametrize("bridge", [None, "Y", "json_null", "sql_null", "array"])
+def test_overview_order_keeps_predecessors_without_a_ticket_on_this_topic(setup, bridge):
+    from memos.project_dbs import sql
+
+    store, _, _, _, space, _ = setup
+    # C entered before its predecessor was restored. Even with an intervening
+    # staged or different-Topic job, C must inherit A's time and follow A.
+    for eid, prior, start, tid in [
+        ("A", None, 3, "X"),
+        ("B", "A", 1, "Y" if bridge == "Y" else None),
+        ("C", "B", 1, "X"),
+        ("formation", None, 2, "X"),
+    ]:
+        stage(store, space, eid, 1, "edit")
+        plan = {"s4_started_at": start, "assignments": []}
+        if tid:
+            plan.update(attachment={"owner": eid}, assignments=[{"topic": {"id": tid}}])
+        if eid == "formation":
+            plan["assignments"][0]["overview_fields"] = ["topic_summary"]
+        with store.transaction() as cur:
+            key = "formation_plan" if eid == "formation" else "topic_plan"
+            result = json_value({key: plan})
+            if eid == "B" and bridge in ("json_null", "sql_null", "array"):
+                result = {"json_null": "null", "sql_null": None, "array": "[]"}[bridge]
+            cur.execute(
+                """UPDATE add_jobs SET previous_episode_id=%s,stage=%s,organize_result=%s::jsonb
+                   WHERE episode_id=%s""",
+                (prior, 5 if eid == "formation" else 4, result, eid),
+            )
+
+    def heads(owner):
+        with store.transaction(readonly=True) as cur:
+            cur.execute(sql.OVERVIEW_HEADS, (space, owner, owner))
+            return {(row["tid"], row["field"]) for row in cur.fetchall()}
+
+    assert heads("formation") == {("X", "topic_description")}
+    assert heads("A") == {("X", "topic_summary")}
+    assert not heads("C")
+    expected = {("Y", "topic_summary"), ("Y", "topic_description")} if bridge == "Y" else set()
+    assert heads("B") == expected
+
+
+@pytest.mark.parametrize("formation", [False, True])
+def test_overview_queue_rows_do_not_grow_with_assignment_drafts(setup, formation):
+    from memos.project_dbs import sql
+
+    store, _, _, _, space, _ = setup
+    stage(store, space, "owner", 1, "edit")
+    key = "formation_plan" if formation else "topic_plan"
+    assignment = {"topic": {"id": "X"}, "episodes": []}
+    plan = {"assignments": [assignment], "attachment": {"owner": "owner"}}
+
+    def width():
+        with store.transaction() as cur:
+            cur.execute(
+                "UPDATE add_jobs SET stage=%s,organize_result=%s WHERE episode_id='owner'",
+                (5 if formation else 4, json_value({key: plan})),
+            )
+            cur.execute(
+                f"""WITH RECURSIVE {sql._overview_queues("", scoped=True)}
+                SELECT pg_column_size(j) AS bytes FROM active_jobs j""",
+                (space, "owner"),
+            )
+            return cur.fetchone()["bytes"]
+
+    small = width()
+    assignment["episodes"] = [{"drafts": [{"content": "a" * 65536}]}]
+    assert width() == small

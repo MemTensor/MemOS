@@ -2701,17 +2701,37 @@ def _overview_queues(schema: str, *, scoped: bool = False) -> str:
     Publishing overview_done removes only this Topic, in the header transaction.
     """
     prefix = f"{schema}." if schema else ""
+    # Keep one narrow row per job, including predecessors with no pending fields.
+    # Otherwise every recursive join can sort or hash the full drafts and Topic history.
     return f"""active_jobs AS (
-        SELECT episode_id,space_id,accept_time,organize_result->'s4_hot' AS hot,
+        SELECT episode_id,space_id,accept_time,r.s4_hot AS hot,
             CASE WHEN stage=4 THEN previous_episode_id END AS prior,
-            CASE WHEN stage=4 THEN organize_result->'topic_plan'
-                 ELSE organize_result->'formation_plan' END AS plan,
-            organize_result->'s4_overview_holder' AS holder,
+            (plan->>'s4_started_at')::float8 AS started,
+            r.s4_overview_holder AS holder,
             CASE WHEN stage=4 AND lease_until>now() THEN lease_token
-                 WHEN stage=5 AND (organize_result#>>'{{formation_run,until}}')::float8
-                    > extract(epoch from now()) THEN organize_result#>>'{{formation_run,token}}'
-            END AS token
+                 WHEN stage=5 AND (r.formation_run->>'until')::float8
+                    > extract(epoch from now()) THEN r.formation_run->>'token'
+            END AS token,
+            ARRAY(
+                SELECT jsonb_build_object('tid',a#>>'{{topic,id}}','field',field)
+                FROM jsonb_array_elements(plan->'assignments') a
+                CROSS JOIN (VALUES ('topic_summary'),('topic_description')) f(field)
+                WHERE nullif(plan->'attachment','null'::jsonb)<>'{{}}'::jsonb
+                  AND a->>'overview_done' IS DISTINCT FROM 'true'
+                  AND a#>>'{{topic,id}}' IS NOT NULL
+                  AND NOT coalesce(a->'overview_fields' ? field,false)
+            ) AS tickets
         FROM {prefix}add_jobs
+        -- Extract from the large JSON value once. A non-object, like SQL NULL,
+        -- supplies no plan but must not drop the predecessor or fail the poll.
+        CROSS JOIN LATERAL jsonb_to_record(
+            jsonb_path_query_first(organize_result, 'strict $ ? (@.type() == "object")')
+        ) AS r(
+            topic_plan jsonb,formation_plan jsonb,s4_hot jsonb,
+            s4_overview_holder jsonb,formation_run jsonb)
+        CROSS JOIN LATERAL (
+            SELECT CASE WHEN stage=4 THEN r.topic_plan ELSE r.formation_plan END AS plan
+        ) AS selected
         WHERE {"space_id=%s AND" if scoped else ""}
           (stage=4 OR (stage=5 AND organize_result ? 'formation_plan'
             AND (coalesce((organize_result#>>'{{formation_run,failures}}')::int,0)<3
@@ -2719,23 +2739,20 @@ def _overview_queues(schema: str, *, scoped: bool = False) -> str:
     ), overview_order(episode_id,entered,depth) AS (
         -- A restored or reattached predecessor may now have a later timestamp
         -- than its successor. Never let that successor block its own S4 gate.
-        SELECT j.episode_id,(j.plan->>'s4_started_at')::float8,0
+        SELECT j.episode_id,j.started,0
         FROM active_jobs j
         WHERE NOT EXISTS (SELECT FROM active_jobs p WHERE p.episode_id=j.prior)
         UNION ALL
-        SELECT j.episode_id,greatest(p.entered,(j.plan->>'s4_started_at')::float8),p.depth+1
+        SELECT j.episode_id,greatest(p.entered,j.started),p.depth+1
         FROM active_jobs j JOIN overview_order p ON p.episode_id=j.prior
     ), overview_positions AS MATERIALIZED (
-        SELECT episode_id,a#>>'{{topic,id}}' AS tid,field,
-            row_number() OVER (PARTITION BY space_id,a#>>'{{topic,id}}',field ORDER BY
-                (holder->>'token'=token AND holder->'fields'->(a#>>'{{topic,id}}') ? field) IS TRUE DESC,
+        SELECT episode_id,tid,field,
+            row_number() OVER (PARTITION BY space_id,tid,field ORDER BY
+                (holder->>'token'=token AND holder->'fields'->tid ? field) IS TRUE DESC,
                 entered NULLS FIRST,depth,accept_time,episode_id) AS pos
         FROM active_jobs JOIN overview_order USING (episode_id)
-        CROSS JOIN LATERAL jsonb_array_elements(plan->'assignments') a
-        CROSS JOIN (VALUES ('topic_summary'),('topic_description')) f(field)
-        WHERE nullif(plan->'attachment','null'::jsonb)<>'{{}}'::jsonb
-          AND a->>'overview_done' IS DISTINCT FROM 'true' AND a#>>'{{topic,id}}' IS NOT NULL
-          AND NOT coalesce(a->'overview_fields' ? field,false)
+        CROSS JOIN LATERAL unnest(tickets) ticket
+        CROSS JOIN LATERAL (SELECT ticket->>'tid' AS tid,ticket->>'field' AS field) f
     )"""
 
 
