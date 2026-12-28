@@ -135,6 +135,10 @@ def test_decision_clause_filter():
         (cs, [{"message_id": "m"}], [], ["bad_id"]),
         (cs, [rule(99)], [], ["unlinked"]),
         (cs + cs[:1], [good], [], ["duplicate"]),
+        ([*cs, clause(1, "decision", "b")], [good, rule(1, "b")], [good, rule(1, "b")], []),
+        ([*cs, clause(1, "execution", "b")], [good, rule(1, "b")], [good], ["execution"]),
+        (cs + cs[:1], [rule(1, "b")], [], ["other_message"]),
+        (cs + [clause(1, "decision", "b")] * 2, [good, rule(1, "b")], [good], ["duplicate"]),
         ([], [good], [], ["unlinked"]),
         (None, [good], [], ["unlinked"]),
         (cs, [rule(True)], [], ["bad_id"]),
@@ -147,6 +151,45 @@ def test_decision_clause_filter():
         kept, drops = decision.filter_rules(clauses, raw)
         assert kept == valid and [d["reason"] for d in drops] == reasons, (i, kept, drops)
     assert cs == orig
+
+
+def test_decision_hub_reports_clause_rejections_without_retry_or_member_text(caplog):
+    from memos.project_memory.judge import ModelHub
+
+    llm = Mock()
+    hub = ModelHub(llm, jev={})
+    llm.generate.return_value = json.dumps(
+        {
+            "clauses": [
+                {"id": 1, "message_id": "m", "intent": "execution"},
+                {"id": 2, "message_id": "m", "intent": "other"},
+            ],
+            "drafts": [
+                {
+                    "kind": "decision",
+                    "message_id": "m",
+                    "rules": [
+                        {"quote": "private-text"},
+                        {},
+                        {"clause_id": 1},
+                        {"clause_id": 2},
+                        {"clause_id": 3},
+                    ],
+                }
+            ],
+        }
+    )
+    with caplog.at_level("INFO"):
+        assert hub.write(decision.SCOPE, decision.prompt({}), {}) == {"drafts": []}
+    assert llm.generate.call_count == 1
+    assert "private-text" not in caplog.text
+    issues = [r.message for r in caplog.records if "event=model_issue" in r.message]
+    assert len(issues) == 2
+    assert all("field=clauses" in line and "action=filter" in line for line in issues)
+    assert any("category=bad_id" in line and "count=2" in line for line in issues)
+    assert any("category=unlinked" in line and "count=1" in line for line in issues)
+    for reason in ("execution", "other"):
+        assert f"reason={reason} count=1" in caplog.text
 
 
 def test_decision_hub_filters_execution_before_source_validation():
