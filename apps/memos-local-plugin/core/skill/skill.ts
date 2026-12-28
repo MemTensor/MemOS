@@ -24,8 +24,7 @@
 import type { Embedder } from "../embedding/types.js";
 import type { LlmClient } from "../llm/types.js";
 import type { Logger } from "../logger/types.js";
-import type { Repos } from "../storage/repos/index.js";
-import { MAX_PAGE_LIMIT } from "../storage/repos/_helpers.js";
+import { MAX_PAGE_LIMIT, type Repos } from "../storage/repos/index.js";
 import { now as nowMs } from "../time.js";
 import { ids } from "../id.js";
 import type {
@@ -209,12 +208,13 @@ export async function runSkill(
     // lose credibility when the underlying policy shifts materially.
     if (decision.action === "rebuild" && decision.existingSkill) {
       row.eta = recomputeEta(decision.existingSkill, decision.policy, config);
-      row.name = repos.skills.resolveUniqueName(row);
-      repos.skills.upsert(row);
+      row = repos.skills.upsertWithUniqueName(row);
     } else {
-      // Atomic check-then-insert inside a SQLite immediate transaction so a
-      // concurrent process sharing this store cannot slip a duplicate live
-      // skill between the lookup and the write.
+      // Atomic check-then-insert inside a SQLite transaction (`db.tx`, which
+      // opens a deferred transaction via better-sqlite3's `.transaction()`),
+      // so a concurrent writer sharing this store fails on write-upgrade
+      // snapshot conflict instead of slipping a duplicate live skill between
+      // the lookup and the write.
       const saved = repos.skills.insertIfNoLiveForPolicy(decision.policy.id, row);
       if (!saved.inserted) {
         superseded += 1;

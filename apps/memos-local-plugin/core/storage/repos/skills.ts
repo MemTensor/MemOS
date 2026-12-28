@@ -20,6 +20,11 @@ export const IDLE_ARCHIVE_BATCH_LIMIT = 500;
 const IDLE_ARCHIVE_PREDICATE =
   "status = 'active' AND eta < @min_eta AND COALESCE(last_used_at, created_at) <= @cutoff";
 
+const LIVE_FOR_POLICY_WHERE =
+  "status != 'archived' AND EXISTS (SELECT 1 FROM json_each(skills.source_policies_json) j WHERE j.value = @policy_id)";
+
+const MAX_NAME_SUFFIX = 50;
+
 const COLUMNS = [
   "id",
   "owner_agent_kind",
@@ -165,38 +170,11 @@ export function makeSkillsRepo(db: StorageDb) {
       return r ? mapRow(r) : null;
     },
 
-    getByOwnerName(
-      ownerAgentKind: string | undefined,
-      ownerProfileId: string | undefined,
-      name: string,
-    ): SkillRow | null {
-      const owner = ownerParamsFromRow({ ownerAgentKind, ownerProfileId });
-      const params = {
-        owner_agent_kind: owner.owner_agent_kind as string,
-        owner_profile_id: owner.owner_profile_id as string,
-        name,
-      };
-      const sql = `
-        SELECT ${COLUMNS.join(", ")}
-          FROM skills
-         WHERE owner_agent_kind = @owner_agent_kind
-           AND owner_profile_id = @owner_profile_id
-           AND name = @name
-         LIMIT 1`;
-      const row = db.prepare<typeof params, RawSkillRow>(sql).get(params);
-      return row ? mapRow(row) : null;
-    },
-
     findLiveByPolicyId(policyId: string): SkillRow | null {
       const sql = `
         SELECT ${COLUMNS.join(", ")}
           FROM skills
-         WHERE status != 'archived'
-           AND EXISTS (
-             SELECT 1
-               FROM json_each(skills.source_policies_json) j
-              WHERE j.value = @policy_id
-           )
+         WHERE ${LIVE_FOR_POLICY_WHERE}
          ORDER BY updated_at DESC, id DESC
          LIMIT 1`;
       const row = db
@@ -205,24 +183,13 @@ export function makeSkillsRepo(db: StorageDb) {
       return row ? mapRow(row) : null;
     },
 
-    resolveUniqueName(row: SkillRow): string {
-      const owner = ownerParamsFromRow(row);
-      const ownerKind = owner.owner_agent_kind as string;
-      const ownerProfile = owner.owner_profile_id as string;
-      const existing = db
-        .prepare<{ owner_agent_kind: string; owner_profile_id: string; name: string }, { id: string }>(
-          `SELECT id FROM skills WHERE owner_agent_kind = @owner_agent_kind AND owner_profile_id = @owner_profile_id AND name = @name LIMIT 1`,
-        );
-      const isFree = (candidate: string): boolean => {
-        const hit = existing.get({ owner_agent_kind: ownerKind, owner_profile_id: ownerProfile, name: candidate });
-        return !hit || hit.id === row.id;
-      };
-      if (isFree(row.name)) return row.name;
-      for (let suffix = 2; suffix <= 50; suffix++) {
-        const candidate = `${row.name}_${suffix}`;
-        if (isFree(candidate)) return candidate;
-      }
-      return `${row.name}_${row.id.slice(-6)}`;
+    upsertWithUniqueName(row: SkillRow): SkillRow {
+      return db.tx(() => {
+        const name = pickUniqueSkillName(db, row);
+        const nextRow: SkillRow = name === row.name ? row : { ...row, name };
+        upsert.run(rowToParams(nextRow));
+        return nextRow;
+      });
     },
 
     insertIfNoLiveForPolicy(
@@ -233,40 +200,12 @@ export function makeSkillsRepo(db: StorageDb) {
         const liveSql = `
           SELECT 1
             FROM skills
-           WHERE status != 'archived'
-             AND EXISTS (
-               SELECT 1
-                 FROM json_each(skills.source_policies_json) j
-                WHERE j.value = @policy_id
-             )
+           WHERE ${LIVE_FOR_POLICY_WHERE}
            LIMIT 1`;
         if (db.prepare<{ policy_id: string }>(liveSql).get({ policy_id: policyId })) {
           return { inserted: false, row };
         }
-        const owner = ownerParamsFromRow(row);
-        const ownerKind = owner.owner_agent_kind as string;
-        const ownerProfile = owner.owner_profile_id as string;
-        const names = new Set(
-          db
-            .prepare<{ owner_agent_kind: string; owner_profile_id: string }, { id: string; name: string }>(
-              `SELECT id, name FROM skills WHERE owner_agent_kind = @owner_agent_kind AND owner_profile_id = @owner_profile_id`,
-            )
-            .all({ owner_agent_kind: ownerKind, owner_profile_id: ownerProfile })
-            .filter((r) => r.id !== row.id)
-            .map((r) => r.name),
-        );
-        let name = row.name;
-        if (names.has(name)) {
-          let chosen: string | null = null;
-          for (let suffix = 2; suffix <= 50; suffix++) {
-            const candidate = `${row.name}_${suffix}`;
-            if (!names.has(candidate)) {
-              chosen = candidate;
-              break;
-            }
-          }
-          name = chosen ?? `${row.name}_${row.id.slice(-6)}`;
-        }
+        const name = pickUniqueSkillName(db, row);
         const nextRow: SkillRow = name === row.name ? row : { ...row, name };
         upsert.run(rowToParams(nextRow));
         return { inserted: true, row: nextRow };
@@ -515,6 +454,34 @@ export function makeSkillsRepo(db: StorageDb) {
       return res.changes > 0;
     },
   };
+}
+
+function pickUniqueSkillName(db: StorageDb, row: SkillRow): string {
+  const owner = ownerParamsFromRow(row);
+  const ownerKind = owner.owner_agent_kind as string;
+  const ownerProfile = owner.owner_profile_id as string;
+  const names = new Set(
+    db
+      .prepare<
+        { owner_agent_kind: string; owner_profile_id: string },
+        { id: string; name: string }
+      >(
+        `SELECT id, name FROM skills WHERE owner_agent_kind = @owner_agent_kind AND owner_profile_id = @owner_profile_id`,
+      )
+      .all({ owner_agent_kind: ownerKind, owner_profile_id: ownerProfile })
+      .filter((r) => r.id !== row.id)
+      .map((r) => r.name),
+  );
+  if (!names.has(row.name)) return row.name;
+  for (let suffix = 2; suffix <= MAX_NAME_SUFFIX; suffix++) {
+    const candidate = `${row.name}_${suffix}`;
+    if (!names.has(candidate)) return candidate;
+  }
+  const shortFallback = `${row.name}_${row.id.slice(-6)}`;
+  if (!names.has(shortFallback)) return shortFallback;
+  const fullFallback = `${row.name}_${row.id}`;
+  if (!names.has(fullFallback)) return fullFallback;
+  throw new Error(`[skills] could not pick a unique name for skill ${row.id}`);
 }
 
 function trialEtaWithPrior(
