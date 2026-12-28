@@ -148,3 +148,20 @@ def test_qdrant_client_cloud_init():
         VecDBFactory.from_config(config)
 
         mockclient.assert_called_once_with(url="https://cloud.qdrant.example", api_key="secret-key")
+
+
+def test_batch_without_ids_keeps_each_point(config, tmp_path):
+    config.config.path = str(tmp_path / "points")
+    db = VecDBFactory.from_config(config)
+    try:
+        db.add(
+            [
+                {"vector": [1.0, 0.0, 0.0, 0.0], "payload": {"source": "first"}},
+                {"vector": [0.0, 1.0, 0.0, 0.0], "payload": {"source": "second"}},
+            ]
+        )
+        stored = db.get_all()
+        assert {point.payload["source"] for point in stored} == {"first", "second"}
+        assert len({uuid.UUID(point.id) for point in stored}) == 2
+    finally:
+        db.client.close()
