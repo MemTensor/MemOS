@@ -14,7 +14,7 @@ import uuid
 from collections.abc import Generator
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 
 from memos.configs.project_db import PostgresProjectDBConfig
 from memos.dependency import require_python_package
@@ -239,6 +239,56 @@ def json_value(value: Any) -> Any:
     return Json(value)
 
 
+class EntryCandidate(NamedTuple):
+    """A scoped match before fetching the entry and its decision history."""
+
+    topic_id: str | None
+    entry_id: str
+    score: float
+    space_id: str
+    entry_type: str
+
+
+class SearchSavepoints:
+    """Batch consecutive top-level reads on one dedicated transaction cursor.
+
+    A successful read can release its savepoint with the next BEGIN. Commit or
+    rollback closes the last one. Call finish before reusing the cursor elsewhere.
+    """
+
+    def __init__(self, cur: Any) -> None:
+        self.cur = cur
+        self.previous: str | None = None
+
+    def finish(self) -> None:
+        if self.previous is not None:
+            execute_search(self.cur, "release", sql.END_READ, (self.previous,))
+            self.previous = None
+
+    @contextmanager
+    def read(self, timeout_ms: float) -> Generator[None, None, None]:
+        from psycopg2 import DataError, OperationalError
+
+        timeout = f"{statement_ms(timeout_ms)}ms"
+        previous = self.previous
+        if previous is None:
+            execute_search(self.cur, "savepoint", sql.BEGIN_READ, (timeout,))
+            previous, _ = self.cur.fetchone()
+        else:
+            execute_search(self.cur, "savepoint", sql.NEXT_READ, (previous, timeout))
+        self.previous = None
+        try:
+            yield
+        except (DataError, OperationalError) as exc:
+            execute_search(self.cur, "rollback", sql.ABORT_READ)
+            raise QueryAbortedError(str(exc)) from exc
+        except BaseException:
+            execute_search(self.cur, "rollback", sql.ABORT_READ)
+            raise
+        else:
+            self.previous = previous
+
+
 class PostgresProjectDB(BaseProjectDB):
     @require_python_package(
         import_name="psycopg2",
@@ -318,23 +368,11 @@ class PostgresProjectDB(BaseProjectDB):
 
     @contextmanager
     def savepoint(self, cur: Any, timeout_ms: float) -> Generator[None, None, None]:
-        from psycopg2 import DataError, OperationalError
-
         with tuple_cursor(cur) as cur:
-            timeout = statement_ms(timeout_ms)
-            execute_search(cur, "savepoint", sql.BEGIN_READ, (f"{timeout}ms",))
-            previous, _ = cur.fetchone()
-            try:
+            block = SearchSavepoints(cur)
+            with block.read(timeout_ms):
                 yield
-            except (DataError, OperationalError) as e:
-                # ROLLBACK TO restores the previous transaction-local setting as well.
-                execute_search(cur, "rollback", sql.ABORT_READ)
-                raise QueryAbortedError(str(e)) from e
-            except BaseException:
-                execute_search(cur, "rollback", sql.ABORT_READ)
-                raise
-            else:
-                execute_search(cur, "release", sql.END_READ, (previous,))
+            block.finish()
 
     def _check_extensions(self) -> None:
         required = required_extensions(self.config.text_search_parser)
@@ -662,7 +700,8 @@ class PostgresProjectDB(BaseProjectDB):
         entry_types: list[str] | None,
         conversation_id: str | None,
         min_score: float | None = None,
-    ) -> list[EntryHit]:
+        _candidates_only: bool = False,
+    ) -> list[EntryHit] | list[EntryCandidate]:
         """The entry stage of retrieval: ACTIVE entries and decision child rows in the scope
         (and topic_ids when given), a child folded into its decision, the best measure per
         (topic, entry), at most per_topic entries per topic; ties put the topics of
@@ -679,6 +718,7 @@ class PostgresProjectDB(BaseProjectDB):
             topic_ids,
             entry_types,
             conversation_id,
+            candidates_only=_candidates_only,
         )
         with self._cursor(cur) as cur:
             execute_search(cur, "entry_vector" if semantic else "entry_fulltext", statement, params)
@@ -687,6 +727,17 @@ class PostgresProjectDB(BaseProjectDB):
             # come from a child, not the Decision whose details we are loading.
             if semantic and min_score is not None:
                 rows = [row for row in rows if 1 - row[2] >= min_score]
+            if _candidates_only:
+                return [
+                    EntryCandidate(
+                        None if topic_id.startswith("unfiled:") else topic_id,
+                        entry_id,
+                        1 - measure if semantic else measure,
+                        space_id,
+                        entry_type,
+                    )
+                    for topic_id, entry_id, measure, space_id, entry_type in rows
+                ]
             entries = load_entries_by_id(cur, [row[1] for row in rows], self.schema)
         return [
             EntryHit(
@@ -727,12 +778,13 @@ class PostgresProjectDB(BaseProjectDB):
         entry_types: list[str] | None = None,
         conversation_id: str | None = None,
         min_score: float | None = None,
-    ) -> list[EntryHit]:
+        _candidates_only: bool = False,
+    ) -> list[EntryHit] | list[EntryCandidate]:
         if self._no_entries(space_ids, top_k, per_topic, topic_ids, entry_types):
             return []
         return self._search_entries(
             cur, query_vec, space_ids, filters, top_k, per_topic, topic_ids,
-            entry_types, conversation_id, min_score,
+            entry_types, conversation_id, min_score, _candidates_only,
         )  # fmt: skip
 
     def search_entries_by_fulltext(
@@ -747,13 +799,14 @@ class PostgresProjectDB(BaseProjectDB):
         topic_ids: list[str] | None = None,
         entry_types: list[str] | None = None,
         conversation_id: str | None = None,
-    ) -> list[EntryHit]:
+        _candidates_only: bool = False,
+    ) -> list[EntryHit] | list[EntryCandidate]:
         text = query_text.strip()
         if not text or self._no_entries(space_ids, top_k, per_topic, topic_ids, entry_types):
             return []
         return self._search_entries(
             cur, text, space_ids, filters, top_k, per_topic, topic_ids, entry_types,
-            conversation_id,
+            conversation_id, _candidates_only=_candidates_only,
         )  # fmt: skip
 
     # ---------- retrieval reads: Episodes, messages, Turns ----------

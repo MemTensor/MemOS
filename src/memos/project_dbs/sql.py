@@ -210,6 +210,8 @@ BEGIN_READ = f"""{savepoint(DB_SAVEPOINT)};
     WITH previous AS MATERIALIZED (SELECT current_setting('statement_timeout') AS value)
     SELECT value, set_config('statement_timeout', %s, true) FROM previous"""
 END_READ = f"{release(DB_SAVEPOINT)}; {SET_TIMEOUT}"
+# Restore the transaction timeout before the next savepoint so a rollback restores it, too.
+NEXT_READ = f"{END_READ}; {savepoint(DB_SAVEPOINT)}; {SET_TIMEOUT}"
 ABORT_READ = f"{rollback_to(DB_SAVEPOINT)}; {release(DB_SAVEPOINT)}"
 
 
@@ -782,8 +784,13 @@ def add_topics(where: str) -> str:
 CURRENT_SCHEMA = "SELECT current_schema()"
 
 
-def _progress_statement(row: str) -> str:
-    return f"rtrim(regexp_replace({row}.content, '[[:space:]]+', '', 'g'), '。.!！')"
+def _progress_statement(row: str, *, strip_spaces: bool = False) -> str:
+    content = f"{row}.content"
+    if strip_spaces:
+        # Remove ordinary spaces cheaply before the regex handles the other
+        # POSIX whitespace characters, including tabs and newlines.
+        content = f"replace({content}, ' ', '')"
+    return f"rtrim(regexp_replace({content}, '[[:space:]]+', '', 'g'), '。.!！')"
 
 
 def _visible_progress(schema: str, alias: str = "e") -> str:
@@ -1981,13 +1988,27 @@ def delete_topics(schema: str) -> str:
 
 # ---------- Full-text and vector search ----------
 
-ENTRY_PAIR_SIMILARITIES = """WITH candidates AS MATERIALIZED (
-    SELECT id, space_id, embedding FROM project_entries
-    WHERE space_id = ANY(%s) AND id = ANY(%s)
-      AND status = 0 AND embedding IS NOT NULL
-)
-SELECT a.id AS lhs, b.id AS rhs, 1 - (a.embedding <=> b.embedding) AS cosine
-FROM candidates a JOIN candidates b ON a.space_id = b.space_id AND a.id < b.id"""
+
+def entry_similarities(*, grouped: bool = False) -> str:
+    """Compare only candidates competing for the same slots within a Space."""
+    candidates = """WITH candidates AS MATERIALIZED (
+        SELECT id, space_id, embedding FROM project_entries
+        WHERE space_id = ANY(%s) AND id = ANY(%s)
+          AND status = 0 AND embedding IS NOT NULL
+    )"""
+    score = "SELECT a.id AS lhs, b.id AS rhs, 1 - (a.embedding <=> b.embedding) AS cosine"
+    if not grouped:
+        return f"""{candidates}
+        {score} FROM candidates a JOIN candidates b ON a.space_id = b.space_id AND a.id < b.id"""
+    # Form unique pairs before touching vectors. An entry may compete in several Topics.
+    return f"""{candidates}, members AS (
+        SELECT * FROM unnest(%s::int[], %s::text[]) AS m(bucket, id)
+    ), pairs AS (
+        SELECT DISTINCT x.id AS lhs, y.id AS rhs FROM members x
+        JOIN members y ON x.bucket = y.bucket AND x.id < y.id
+    )
+    {score} FROM pairs p JOIN candidates a ON a.id = p.lhs
+    JOIN candidates b ON b.id = p.rhs AND b.space_id = a.space_id"""
 
 
 _EPISODE_FIELDS = ("id", "space_id", "conversation_key", "message_seq_start", "message_seq_end",
@@ -2061,17 +2082,16 @@ def search_topics(
     return statement, [*params, top_k]
 
 
-def _search_visible_progress(schema: str, *, fulltext: bool) -> str:
-    # Restrict text searches to memberships of matching reports. Include ALL
-    # their memberships and peers, even when a peer doesn't match the query.
+def _hidden_progress(schema: str, *, fulltext: bool) -> str:
+    # Only matching reports need a visibility check. Keep ALL their original
+    # memberships and peers, including Decisions that don't match the query.
     filed = "m.member IS NOT NULL"
     if fulltext:
-        filed = """m.member IN (SELECT unnest(t.topic_ids) FROM peers t
-                    WHERE t.entry_type = 'timeline' AND t.search_tsv @@ q.value)"""
+        filed = """m.member IN (SELECT unnest(topic_ids) FROM matched
+                                WHERE report_id IS NOT NULL)"""
+    statement = _progress_statement("p", strip_spaces=fulltext)
     # Unfiled rows only share a group when their Episode IDs compare equal.
-    # A missing ID never matches, even against another missing ID.
-    return f"""(x.entry_type <> 'timeline' OR (
-        NULLIF(x.extra->>'derived_from', '') IS NULL AND x.id NOT IN (
+    return f"""
             WITH peers AS NOT MATERIALIZED (
                 SELECT * FROM {schema}.project_entries
                 WHERE space_id = ANY(%s) AND status = {int(EntryStatus.ACTIVE)}
@@ -2079,7 +2099,7 @@ def _search_visible_progress(schema: str, *, fulltext: bool) -> str:
                        AND NULLIF(extra->>'derived_from', '') IS NULL))
             ), progress AS (
                 SELECT p.id, p.space_id, m.member, p.entry_type, p.chat_time,
-                    {_progress_statement("p")} AS statement, p.extra->>'episode_id' AS episode,
+                    {statement} AS statement, p.extra->>'episode_id' AS episode,
                     p.extra->'source_refs' AS refs,
                     CASE WHEN m.member IS NULL THEN p.extra->>'episode_id' END AS unfiled_episode
                 FROM peers p
@@ -2087,8 +2107,7 @@ def _search_visible_progress(schema: str, *, fulltext: bool) -> str:
                 WHERE {filed} OR
                       (cardinality(p.topic_ids) = 0 AND p.extra->>'episode_id' IS NOT NULL)
             ), {_rank_progress(include_unfiled=True)}
-            SELECT id FROM hidden
-        )))"""
+            SELECT id FROM hidden"""
 
 
 def search_entries(
@@ -2101,6 +2120,8 @@ def search_entries(
     topic_ids: list[str] | None,
     entry_types: list[str] | None,
     conversation_id: str | None,
+    *,
+    candidates_only: bool = False,
 ) -> tuple[str, list[Any]]:
     measure, terms, condition, order = _ranking("x", query)
     params = _search_params(schema, query)
@@ -2109,9 +2130,21 @@ def search_entries(
     # The lateral join already computed public memberships. A null ordinal is
     # the synthetic LEFT JOIN row, not a real (possibly legacy NULL) member.
     where += " AND " + _entry_in_scope(schema, "x", has_public="owned.ord IS NOT NULL")
-    if entry_types is None or "timeline" in entry_types:
-        where += " AND " + _search_visible_progress(schema, fulltext=isinstance(query, str))
-        params.append(list(space_ids))
+    timelines = entry_types is None or "timeline" in entry_types
+    share_matches = timelines and isinstance(query, str)
+    report_fields = ""
+    if timelines:
+        visible = "NULLIF(x.extra->>'derived_from', '') IS NULL"
+        if share_matches:
+            # Carry the original membership array once, even for a report
+            # ranked under several public Topics or a staged row without one.
+            report_fields = """, CASE WHEN owned.ord = 1 OR owned.ord IS NULL
+                                      THEN x.topic_ids END AS topic_ids,
+                CASE WHEN x.entry_type = 'timeline' THEN x.id END AS report_id"""
+        else:
+            visible += f" AND x.id NOT IN ({_hidden_progress(schema, fulltext=False)})"
+            params.append(list(space_ids))
+        where += f" AND (x.entry_type <> 'timeline' OR ({visible}))"
     if filters:
         # A history or conflict hit is filtered on its parent decision.
         joins = f" JOIN {schema}.project_entries e ON e.id = {_decision_root(schema, 'x')}"
@@ -2126,16 +2159,27 @@ def search_entries(
     # One row per (entry, Topic it belongs to), so an entry filed under two Topics is ranked
     # in both and a Topic's per_topic budget counts it as its own. An entry not filed into
     # any Topic yet (a staged Episode's commit) ranks under one synthetic key per Space.
+    kind = ", x.entry_type" if candidates_only else ""
+    metadata = ", ranked.space_id, ranked.entry_type" if candidates_only else ""
     matches = f"""SELECT {_decision_root(schema, "x")} AS id, x.space_id,
             COALESCE(owned.topic_id, 'unfiled:' || x.space_id) AS topic_id,
             CASE WHEN x.entry_type = 'timeline' THEN x.chat_time END AS report_time,
             {_timeline_position("x")} AS source_position,
-            {measure} AS measure
+            {measure} AS measure{kind}{report_fields}
         FROM {schema}.project_entries x
         LEFT JOIN LATERAL unnest({_public_ids(schema, "x")})
             WITH ORDINALITY AS owned(topic_id, ord) ON true{joins}{terms}
         WHERE (x.status = {int(EntryStatus.ACTIVE)} OR x.parent_decision_id IS NOT NULL)
           AND {where} AND {condition}"""
+
+    if share_matches:
+        # Reuse the same @@ results for Timeline visibility. Keep payloads and
+        # search vectors out of the shared rows, and deduplicate before LIMIT.
+        matches = f"""WITH matched AS MATERIALIZED ({matches})
+            SELECT id, space_id, topic_id, report_time, source_position, measure{", entry_type" if candidates_only else ""}
+            FROM matched WHERE report_id IS NULL
+               OR report_id NOT IN ({_hidden_progress(schema, fulltext=True)})"""
+        params.append(list(space_ids))
     best = f"""SELECT DISTINCT ON (topic_id, id) * FROM ({matches}) matches
         ORDER BY topic_id, id, measure {order}"""
     # Same tie-break as the topic stage, also without a conversation: NULL = ANY(ids) is
@@ -2144,7 +2188,7 @@ def search_entries(
     # Preserve relevance. At the per-topic cutoff, prefer recent progress among
     # equal scores, and use source position when a report contains multiple changes.
     ties = "report_time DESC NULLS LAST, source_position NULLS FIRST"
-    statement = f"""SELECT ranked.topic_id, ranked.id, ranked.measure FROM (
+    statement = f"""SELECT ranked.topic_id, ranked.id, ranked.measure{metadata} FROM (
             SELECT scored.*, row_number() OVER (
                 PARTITION BY topic_id ORDER BY measure {order}, {ties}, id) AS position
             FROM ({best}) scored) ranked
@@ -2390,16 +2434,7 @@ def message_hits(
         direction = "DESC"
         measure = "hit.rank_value"
         time_clause = filters_sql(filters, params, MESSAGE_TIME_COLUMNS)
-        distinct = tie_break = ""
-        if turns:
-            distinct = "DISTINCT ON (r.project_id, r.conversation_key, r.turn_seq)"
-            tie_break = """ORDER BY r.project_id, r.conversation_key, r.turn_seq,
-                          r.rank_value, r.message_seq, r.chunk_seq, e.space_id, e.id"""
-        elif not single_space:
-            distinct = "DISTINCT ON (r.project_id, r.row_id)"
-            tie_break = "ORDER BY r.project_id, r.row_id, e.space_id, e.id"
-        candidates = f"""candidates AS (
-        SELECT {distinct} r.*, e.id AS episode_id, e.space_id, e.topic_ids
+        rows = f"""SELECT r.*, e.id AS episode_id, e.space_id, e.topic_ids
         FROM visible e JOIN LATERAL (
             SELECT m.id AS row_id, m.project_id, m.conversation_key, m.message_seq,
                    m.chunk_seq, m.turn_seq, {score} AS rank_value
@@ -2408,8 +2443,27 @@ def message_hits(
               AND m.conversation_key = e.conversation_key
               AND m.message_seq BETWEEN e.message_seq_start AND e.message_seq_end{time_clause}
             OFFSET 0
-        ) r ON r.rank_value IS NOT NULL
-        {tie_break})"""
+        ) r ON r.rank_value IS NOT NULL"""
+        if turns:
+            rows = f"""SELECT DISTINCT ON (project_id, conversation_key, turn_seq) *
+                FROM ({rows}) covered
+                ORDER BY project_id, conversation_key, turn_seq, rank_value,
+                         message_seq, chunk_seq, space_id, episode_id"""
+        elif not single_space:
+            if space_ids:
+                # Episode ranges cannot overlap within a Space. Each sort key
+                # (score, conversation, chunk) has at most one copy per Space.
+                # K * N therefore includes every source of the first K hits.
+                # Across projects these keys can tie for different messages.
+                # Leave the input to the final top-k sort intact in that case.
+                rows += f""" ORDER BY rank_value DESC, conversation_key, chunk_seq
+                    LIMIT CASE WHEN (SELECT count(DISTINCT project_id)
+                                     FROM {schema}.spaces WHERE id = ANY(%s)) = 1
+                               THEN %s END"""
+                params.extend([list(space_ids), top_k * len(space_ids)])
+            rows = f"""SELECT DISTINCT ON (project_id, row_id) * FROM ({rows}) covered
+                ORDER BY project_id, row_id, space_id, episode_id"""
+        candidates = f"candidates AS ({rows})"
     else:
         query_cte = ""
         time_clause = filters_sql(filters, params, MESSAGE_TIME_COLUMNS)

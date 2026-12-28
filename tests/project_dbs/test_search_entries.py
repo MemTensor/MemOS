@@ -383,6 +383,10 @@ def test_timeline_search_avoids_pairwise_comparisons(pg_db, world):
                 n.get("Rows Removed by Join Filter", 0) * n["Actual Loops"] for n in nodes(plan)
             )
             assert pairs < 10_000
+            if query == "step":
+                # The same matched reports feed ranking and peer selection.
+                # Don't run a second full-text search to find their Topics.
+                assert statement.count("search_tsv @@") == 1
             if query == "1":
                 # The only hit is in B. Avoid ranking the other 999 reports in A.
                 assert all(
