@@ -282,13 +282,14 @@ _FORMATION_COUNT = f"""(SELECT COUNT(*) FROM add_jobs j
            AS staged_since_last_formation,"""
 
 
-def read_space(lock: bool) -> str:
+def read_space(lock: bool, *, shared: bool = False) -> str:
     # Only the unlocked Formation scan needs the backlog count. Writers take this
     # lock before every publication, so avoid visiting add_jobs for the Space gate.
+    mode = "FOR KEY SHARE OF s" if shared else "FOR UPDATE OF s"
     return f"""SELECT s.*, s.clear_time AS cleared_at, s.last_formation_time AS last_formation_at,
            {"" if lock else _FORMATION_COUNT}
            clock_timestamp() AS commit_clock
-    FROM spaces s WHERE s.id = %s {"FOR UPDATE OF s" if lock else ""}"""
+    FROM spaces s WHERE s.id = %s {mode if lock else ""}"""
 
 
 STAGED_SPACE_IDS = f"SELECT DISTINCT space_id FROM add_jobs WHERE {staged_jobs()} ORDER BY space_id"
