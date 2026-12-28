@@ -47,7 +47,7 @@ def publication(monkeypatch):
 def test_partial_merge_conflict_clock_is_durable_before_the_final_receipt(publication, formation):
     plan, draft, changes, errors, now, ctx = publication
     for i in range(4):
-        now[0] = 100 if i == 0 else 7300
+        now[0] = 100 if i == 0 else 1000
         unresolved = entry_publish._publish(ctx, changes, None, object() if formation else None)
         if i < 3:
             assert unresolved == errors

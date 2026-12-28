@@ -64,7 +64,7 @@ def test_staged_modify_receipts_survive_worker_restarts_and_only_count_conflict_
         assert transition["detail"]["next_stage"] == "organize_entries"
         assert abs(started - datetime.fromisoformat(transition["at"]).timestamp()) < 5
     arrivals = set()
-    for i, elapsed in enumerate([0, 1, 10, 20, 30, 7199, 7200]):
+    for i, elapsed in enumerate([0, 1, 10, 20, 30, 899, 900]):
         runtime = queue._runtime(store, project_db, hub)
         step = next(step for step in runtime.steps if step.stage == AddStage.ORGANIZE_ENTRIES)
         step.ctx = replace(
