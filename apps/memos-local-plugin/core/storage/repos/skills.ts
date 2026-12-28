@@ -164,6 +164,24 @@ export function makeSkillsRepo(db: StorageDb) {
       return r ? mapRow(r) : null;
     },
 
+    findLiveByPolicyId(policyId: string): SkillRow | null {
+      const sql = `
+        SELECT ${COLUMNS.join(", ")}
+          FROM skills
+         WHERE status != 'archived'
+           AND EXISTS (
+             SELECT 1
+               FROM json_each(skills.source_policies_json) j
+              WHERE j.value = @policy_id
+           )
+         ORDER BY updated_at DESC
+         LIMIT 1`;
+      const row = db
+        .prepare<{ policy_id: string }, RawSkillRow>(sql)
+        .get({ policy_id: policyId });
+      return row ? mapRow(row) : null;
+    },
+
     list(filter: SkillListFilter = {}): SkillRow[] {
       const fragments: string[] = [];
       const params: Record<string, unknown> = {};

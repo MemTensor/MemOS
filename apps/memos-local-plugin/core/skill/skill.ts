@@ -94,6 +94,7 @@ export async function runSkill(
   let crystallized = 0;
   let rebuilt = 0;
   let rejected = 0;
+  let superseded = 0;
 
   for (const decision of eligibility.decisions) {
     if (decision.action === "skip") continue;
@@ -209,6 +210,21 @@ export async function runSkill(
       row.eta = recomputeEta(decision.existingSkill, decision.policy, config);
     }
 
+    // Re-check after the last await: another process sharing this store may
+    // have crystallized a live skill for the same policy while we ran the LLM.
+    if (
+      decision.action === "crystallize" &&
+      repos.skills.findLiveByPolicyId(decision.policy.id)
+    ) {
+      superseded += 1;
+      warnings.push({
+        policyId: decision.policy.id,
+        reason: "superseded-by-live-skill",
+      });
+      timings.persist += nowMs() - tPersist;
+      continue;
+    }
+
     repos.skills.upsert(row);
     if (!row.vec && deps.embedder) {
       repos.embeddingRetryQueue.enqueue({
@@ -260,6 +276,7 @@ export async function runSkill(
     crystallized,
     rebuilt,
     rejected,
+    superseded,
     warnings: warnings.length,
     timings,
   });
@@ -270,6 +287,7 @@ export async function runSkill(
     crystallized,
     rebuilt,
     rejected,
+    superseded,
     startedAt,
     completedAt,
     warnings,
@@ -347,14 +365,20 @@ function gatherPolicies(input: RunSkillInput, repos: Repos): PolicyRow[] {
   return repos.policies.list({ status: "active", limit: 200 });
 }
 
+const SKILL_INDEX_PAGE_SIZE = 500;
+const MAX_NAMING_SPACE = 500;
+
 function buildSkillIndex(repos: Repos): Map<string, SkillRow> {
   const out = new Map<string, SkillRow>();
-  const all = repos.skills.list({ limit: 500 });
-  for (const s of all) {
-    if (s.status === "archived") continue;
-    for (const pid of s.sourcePolicyIds) {
-      if (!out.has(pid)) out.set(pid, s);
+  for (let offset = 0; ; offset += SKILL_INDEX_PAGE_SIZE) {
+    const page = repos.skills.list({ limit: SKILL_INDEX_PAGE_SIZE, offset });
+    for (const s of page) {
+      if (s.status === "archived") continue;
+      for (const pid of s.sourcePolicyIds) {
+        if (!out.has(pid)) out.set(pid, s);
+      }
     }
+    if (page.length < SKILL_INDEX_PAGE_SIZE) break;
   }
   return out;
 }
@@ -368,7 +392,7 @@ async function runCrystallize(
 ): Promise<CrystallizeResult> {
   const namingSpace = Array.from(
     new Set(Array.from(skillsByPolicy.values()).map((s) => s.name)),
-  );
+  ).slice(0, MAX_NAMING_SPACE);
   // The most recent contributing episode is the natural "trigger" the
   // user expects to see on the Logs page (skill events appear right
   // after the episode they were synthesised from). Falls back to the

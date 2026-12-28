@@ -307,6 +307,7 @@ export interface RunSkillResult {
   crystallized: number;
   rebuilt: number;
   rejected: number;
+  superseded?: number;
   startedAt: number;
   completedAt: number;
   warnings: Array<{ policyId?: string; skillId?: SkillId; reason: string }>;
