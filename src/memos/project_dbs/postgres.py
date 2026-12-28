@@ -1153,8 +1153,7 @@ class PostgresProjectDB(BaseProjectDB):
         with self._cursor(cur) as cur:
             if job.stage == AddStage.SEGMENT:
                 self._lock_add_conversation(cur, job.conversation_key)
-            exclusive = job.stage == AddStage.ORGANIZE_ENTRIES
-            self._lock_space(cur, job.space_id, exclusive=exclusive)
+            self._lock_space(cur, job.space_id)
             # Check the lease before any business write and lock the job before its Episode.
             self._update_held_job(
                 cur,

@@ -149,8 +149,8 @@ class EntryStep(AddStep):
         with online(self.store, job, plan):
             changeset = prepare_entries(self.ctx, plan, job=job, deferred=deferred)
             if hot.get("keys"):
-                # advance_job consumes the lease before the unfiled commit. Its
-                # transaction still owns the Space gate, so carry the acquired roots.
+                # advance_job clears the lease before the unfiled commit. Carry
+                # the acquired roots through the owner Job transaction.
                 changeset["held_entries"] = queues.held(job.space_id, job.lease_token)
             return AddResult(target=AddStage.DONE, data={"changeset": changeset})
 
