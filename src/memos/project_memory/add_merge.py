@@ -147,10 +147,13 @@ requirement is confirmed. If two was only suggested, keep four. Never claim the 
 """
 _SUMMARY_RULES = """## summary
 Start with an action and state the goal that holds across versions in one sentence.
-Include its purpose only if stated. Reuse a suitable summary verbatim when scope and goal
-are unchanged. When cleaning up details, preserve the purpose. Omit stages, status, solutions,
-parameters, entry conclusions and troubleshooting. Keep scope qualifiers such as feasibility
-assessment, prototype and pilot. Never turn an assessment into implementation.
+Compare the latest relevant episode_summaries with previous_summary. Rewrite the goal if
+a confirmed change expands, narrows or replaces the deliverable, audience or purpose.
+For example, a decision to build a tool after a feasibility assessment changes the goal
+from assessing to building. Finishing the assessment alone does not. Keep scope qualifiers
+such as pilot and prototype. Reuse a suitable existing goal when only progress or settings changed.
+Do not copy user requests, Agent replies or lists of decisions. Synthesize the shared work
+and its stated purpose. Omit statuses, parameters, solutions and troubleshooting.
 
 """
 _DESCRIPTION_RULES = """## description
@@ -696,7 +699,11 @@ def _summary_briefing(current: list[tuple[float, str]], field: str | None) -> tu
     summaries = [text for _, text in reversed(current)]
     if field == "topic_summary":
         return summaries, (
-            "Write the stable goal of this Topic only, in the language of user_language_sample. "
+            "Check for a changed scope or purpose in current reports. If confirmed, update the "
+            "goal even when the Topic name is unchanged. Keep unrelated work and backfill out. "
+            "If only progress changed, preserve the existing goal and scope verbatim in the same "
+            "language. Otherwise write one action sentence in the language of user_language_sample. "
+            "Name the work itself. Replace lists of choices with their common goal. "
             "Omit implementation details, values, progress and future plans."
         )
     if not current:
@@ -1030,8 +1037,9 @@ def topic_metadata(
     scoring travels with the summary and never waits for a description.
 
     A valid answer over a section target or storage limit gets one compression attempt. Invalid output
-    gets corrective feedback. If neither answer validates, publish the last nonempty
-    text per field within budget. Never use the entry list as a fallback overview.
+    gets corrective feedback. Preserve a stored summary over unvalidated text. For a
+    new Topic or description, fall back to the last nonempty text within budget.
+    Never use the entry list as a fallback overview.
     For multi-Topic Episodes, collect scores from the first usable reply. Missing scores
     never trigger a retry and the compression pass cannot change a scored assignment.
     """
@@ -1058,6 +1066,7 @@ def topic_metadata(
     prompt = _metadata_prompt(material, room)
     usable, warning = None, None
     latest: dict[str, str] = {}
+    protect_summary = "summary" in room and bool((topic.get("topic_summary") or "").strip())
     request_failures = 0
     inputs = dict(material)
     for attempt in (1, 2):
@@ -1074,7 +1083,8 @@ def topic_metadata(
             )
             if field and isinstance(exc, OverviewTextError):
                 # A plain response is unambiguous only for single-field S4 requests.
-                latest[requested] = exc.text
+                if not protect_summary:
+                    latest[requested] = exc.text
                 usable = None
             if isinstance(exc, ModelRequestError):
                 request_failures += 1
@@ -1086,6 +1096,14 @@ def topic_metadata(
             for key in room:
                 value = metadata.get(key)
                 if isinstance(value, str) and value.strip():
+                    # A joint response may still have a valid summary when only
+                    # the description failed. Never replace history with a bad one.
+                    if (
+                        key == "summary"
+                        and protect_summary
+                        and _metadata_error(metadata, material, {"summary": room["summary"]})
+                    ):
+                        continue
                     latest[key] = value.strip()
             if "description" in room and isinstance(metadata.get("description"), str):
                 metadata = {**metadata, "description": _without_plan(metadata["description"])}

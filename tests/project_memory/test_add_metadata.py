@@ -305,12 +305,15 @@ def test_tiny_budget_prioritizes_latest_episode_over_details():
     assert "simultaneous or undated" in writer.inputs[0]["briefing"]
 
 
-def test_failed_refresh_uses_latest_text_when_retry_returns_nothing():
+def test_failed_refresh_keeps_existing_summary_when_retry_returns_nothing():
     old = {"topic_summary": "优化导出，减少中断", "topic_description": "等待联调。"}
     broken = {"summary": "已完成联调", "description": _status("1. 增加重试\n2. 上线")}
     out, warning = _meta(Writer(broken, ModelError("offline")), dict(_topic(), **old))
-    assert warning == "METADATA_UNVALIDATED:topic-1"
-    assert out == {"topic_summary": broken["summary"], "topic_description": broken["description"]}
+    assert warning == "METADATA_FALLBACK:topic-1"
+    assert out == {
+        "topic_summary": old["topic_summary"],
+        "topic_description": broken["description"],
+    }
 
 
 def test_publish_last_nonempty_field_within_budget_after_failed_correction():
@@ -1055,3 +1058,38 @@ def test_invalid_compression_keeps_last_text_even_with_unsupported_numbers():
     )
     assert result["topic_description"] == text
     assert warning == "METADATA_UNVALIDATED:topic-1"
+
+
+def test_invalid_refresh_cannot_overwrite_an_existing_topic_summary():
+    from memos.project_memory.judge import OverviewTextError
+
+    topic = dict(_topic(), topic_summary="改进导出，避免中断。")
+    for bad in [
+        {"summary": "1. 重试\n2. 上线"},
+        {"summary": "导出 9999 份"},
+        {"summary": "已完成开发"},
+        OverviewTextError("invalid raw output"),
+    ]:
+        result, warning = topic_metadata(
+            Writer(bad, bad), topic, _episodes(), field="topic_summary"
+        )
+        assert result == {"topic_summary": topic["topic_summary"]}
+        assert warning == "METADATA_FALLBACK:topic-1"
+
+
+def test_scope_change_is_in_the_single_field_prompt_and_good_retry_replaces_history():
+    old = "评估导出功能可行性。"
+    new = "为财务团队开发批量发票导出功能。"
+    writer = Writer({"summary": "已完成评估"}, {"summary": new})
+    result, warning = topic_metadata(
+        writer,
+        dict(_topic(), topic_summary=old),
+        _episodes("已确认从可行性评估转为开发面向财务的批量发票导出。"),
+        field="topic_summary",
+    )
+    assert result == {"topic_summary": new} and not warning
+    for prompt, inputs in zip(writer.prompts, writer.inputs, strict=True):
+        assert "changed scope" in inputs["briefing"]
+        assert "previous_summary" in prompt and "assessment" in prompt
+        assert "Do not copy" in prompt
+        assert inputs["previous_summary"] == old
