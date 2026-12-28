@@ -128,3 +128,22 @@ def test_search_sql_error_includes_stage_budget_and_sqlstate_without_query_data(
         assert 0 <= event["remaining_ms"] <= 2000
     assert "sensitive_term" not in str(emit.call_args_list)
     assert "secret" not in str(emit.call_args_list)
+
+
+def test_consecutive_reads_restore_timeout_after_error_and_before_reuse(pg_db):
+    from memos.project_dbs.postgres import SearchSavepoints
+
+    with pg_db.transaction(900) as cur:
+        reads = SearchSavepoints(cur)
+        with reads.read(400):
+            assert _show(cur, "statement_timeout") == "400ms"
+        with pytest.raises(QueryAbortedError), reads.read(200):
+            assert _show(cur, "statement_timeout") == "200ms"
+            cur.execute("SELECT 1 / 0")
+        assert _show(cur, "statement_timeout") == "900ms"
+        with reads.read(300):
+            assert _show(cur, "statement_timeout") == "300ms"
+        with reads.read(500):
+            assert _show(cur, "statement_timeout") == "500ms"
+        reads.finish()
+        assert _show(cur, "statement_timeout") == "900ms"

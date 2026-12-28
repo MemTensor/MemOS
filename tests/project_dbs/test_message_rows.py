@@ -281,6 +281,69 @@ def test_message_vector_parameter_keeps_precision_and_rejects_nonfinite_values(t
             sql.message_hits("project_memory", ["space"], vec(invalid), 10, None, turns=turns)
 
 
+def test_common_terms_bound_message_dedup_without_losing_sources(pg_db, world) -> None:
+    from memos.project_dbs import sql
+
+    spaces = [world["b"], world["a"]]
+    with pg_db.transaction() as cur:
+        # The best hit is visible twice. A row matching just the common term
+        # must still fill the next slot, with the original score and Episode.
+        cur.execute(
+            """UPDATE project_memory.messages
+               SET content = CASE WHEN message_seq = 3 THEN 'common rare' ELSE 'common' END
+               WHERE project_id = %s""",
+            (world["p"],),
+        )
+        query = "common rare"
+        search = pg_db.search_message_rows_by_fulltext
+        all_hits = search(cur, spaces, query, top_k=10)
+        assert [h.row.message_seq for h in all_hits] == [3, 1, 2, 4]
+        assert (all_hits[0].space_id, all_hits[0].episode_id) == (world["a"], f"{world['h']}_e2")
+        assert search(cur, spaces, query, top_k=2) == all_hits[:2]
+
+        statement, params = sql.message_hits(pg_db.schema, spaces, query, 2, None)
+        cur.execute("EXPLAIN (ANALYZE, FORMAT JSON, TIMING OFF) " + statement, params)
+        stack = [cur.fetchone()[0][0]["Plan"]]
+        dedup_rows = []
+        while stack:
+            node = stack.pop()
+            if node["Node Type"] == "Unique":
+                dedup_rows.append(node["Plans"][0]["Actual Rows"])
+            stack.extend(node.get("Plans", []))
+        assert dedup_rows == [2 * len(spaces)]
+
+
+def test_fulltext_keeps_cross_project_ties_in_original_order(pg_db, world) -> None:
+    # Different projects can have identical conversation, chunk and rank.
+    # Compare a finite scope with the unrestricted search over the same rows.
+    spaces = [world["a"], world["other"]]
+    with pg_db.transaction() as cur:
+        cur.execute("SAVEPOINT tied_projects")
+        cur.execute(
+            """INSERT INTO project_memory.episodes
+                (id, space_id, conversation_key, message_seq_start, message_seq_end,
+                 first_chat_time, last_chat_time)
+                VALUES (%s, %s, %s, 1, 40, now(), now())""",
+            (world["h"] + "_other", world["other"], world["c"]),
+        )
+        cur.execute(
+            """UPDATE project_memory.episodes SET message_seq_end = 40
+               WHERE space_id = %s AND message_seq_start = 3""",
+            (world["a"],),
+        )
+        cur.execute("DELETE FROM project_memory.messages WHERE project_id = %s", (world["p"],))
+        for project in (world["p"], "other_" + world["h"]):
+            pg_db.insert_messages(
+                cur, [row(project, world["c"], i, "shared") for i in range(1, 41)]
+            )
+        search = pg_db.search_message_rows_by_fulltext
+        for k in (3, 4, 7, 9):
+            expected = search(cur, None, "shared", top_k=k)
+            assert len(expected) == k
+            assert search(cur, spaces, "shared", top_k=k) == expected
+        cur.execute("ROLLBACK TO SAVEPOINT tied_projects")
+
+
 def test_vector_search_scores_each_visible_row_once_across_spaces(pg_db, world) -> None:
     from memos.project_dbs import sql
 

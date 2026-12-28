@@ -9,9 +9,11 @@ from concurrent.futures import TimeoutError as FutureTimeoutError
 from contextlib import contextmanager, nullcontext
 from contextvars import copy_context
 from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from threading import BoundedSemaphore
 from time import monotonic
 from types import SimpleNamespace
+from typing import TypeVar
 
 from memos.exceptions import MemOSError
 from memos.log import get_logger
@@ -31,7 +33,8 @@ from memos.project_dbs.item import (
 )
 from memos.project_dbs.lookup import execute_lookup, lookup_stage
 from memos.project_dbs.pool import db_context, db_deadline, execute_search, wait_for_capacity
-from memos.project_dbs.postgres import PostgresProjectDB
+from memos.project_dbs.postgres import EntryCandidate, PostgresProjectDB, SearchSavepoints
+from memos.project_dbs.postgres_rows import load_entries_by_id
 from memos.project_memory import evidence_reads
 from memos.project_memory.add_layout import entry_item
 from memos.project_memory.add_store import add_cursor, task_at
@@ -90,6 +93,7 @@ class ChannelRead:
 
 
 _QueryVector = Vector | ChannelRead | None
+_ReadResult = TypeVar("_ReadResult")
 
 
 @dataclass(frozen=True)
@@ -122,6 +126,106 @@ class Hit:
         return self.group, scope, self.data["id"]
 
 
+def _topic_priority(roots, entries):
+    def priority(tid):
+        root = roots.get(tid, (0, 0, None))
+        score, rank, _ = max([root, *entries[tid]], key=lambda hit: hit[:2])
+        return -score, -rank, tid
+
+    return priority
+
+
+@dataclass
+class _TopicSelection:
+    """Fully loaded search results. No cursor is needed for public projections."""
+
+    ids: list[str]
+    roots: dict
+    topics: dict
+    entries: dict
+    unfiled: list
+    preferred: str | None
+    parent: str | None
+
+    def render(
+        self, params: dict, threshold: float, trace: list[CandidateTrace] | None
+    ) -> list[Hit]:
+        ids, roots, topics = self.ids, self.roots, self.topics
+        entries, unfiled = self.entries, self.unfiled
+        preferred, parent = self.preferred, self.parent
+        priority = _topic_priority(roots, entries)
+        hits = []
+        for tid in ids:
+            topic = topics[tid]
+            score, rank, _ = priority(tid)
+            related = tuple(
+                Hit(
+                    row["kind"] + "s",
+                    _search_entry(row["entry"], topic, strength),
+                    entry_rank,
+                    decision=row["entry"] if row["kind"] == "decision" else None,
+                )
+                for strength, entry_rank, row in entries[tid][:_ENTRY_TOPIC_LIMIT]
+                if strength >= threshold
+            )
+            if params["filters"] and not any(
+                condition.matches(topic.create_time, topic.update_time)
+                for condition in params["filters"]
+            ):
+                # Keep the matching entries together without exposing the filtered topic.
+                first, *remaining = related
+                hits.append(Hit(first.group, first.data, -rank, entries=tuple(remaining)))
+                continue
+            data = {
+                "id": tid,
+                "space_id": topic.space_id,
+                "topic_name": topic.topic_name,
+                "topic_description": topic.topic_description,
+                "content": topic.topic_summary,
+                "create_time": topic.create_time.isoformat(),
+                "update_time": topic.update_time.isoformat(),
+                "user_ids": sorted({user for source in topic.sources for user in source.user_ids}),
+                "relativity": -score,
+                "sources": [_search_source(source) for source in topic.sources],
+            }
+            current = tid in roots and roots[tid][2]["current"]
+            hits.append(Hit("topics", data, -rank, current, entries=related))
+        # Entries not filed into any Topic yet are returned as themselves, not under a Topic:
+        # they have no topic name or summary to stand for, and hiding them would make a staged
+        # Episode's conclusions unreachable until Formation runs.
+        for strength, entry_rank, row in unfiled[: params["k"]]:
+            if strength < threshold:
+                continue
+            if params["filters"] and not any(
+                condition.matches(row["entry"].create_time, row["entry"].update_time)
+                for condition in params["filters"]
+            ):
+                continue
+            hits.append(
+                Hit(
+                    row["kind"] + "s",
+                    _search_entry(
+                        row["entry"], SimpleNamespace(space_id=row["space_id"]), strength
+                    ),
+                    entry_rank,
+                    decision=row["entry"] if row["kind"] == "decision" else None,
+                )
+            )
+        if preferred and parent is None:
+            for i, hit in enumerate(hits):
+                if hit.group == "decisions" and hit.data["id"] == preferred:
+                    hits.insert(params["limit"] - 1, hits.pop(i))
+                    break
+        if trace is not None:
+            visible = {
+                (hit.group, hit.data["id"]) for root in hits for hit in (root, *root.entries)
+            }
+            for c in trace:
+                if (c.group, c.key) in visible:
+                    c.reason = "root_limit"
+        return hits
+
+
 def _topic_row(hit, semantic):
     """A topic hit as the row the ranking reads: measure is the distance for vectors."""
     return {
@@ -135,6 +239,15 @@ def _topic_row(hit, semantic):
 
 
 def _entry_row(hit, semantic):
+    if isinstance(hit, EntryCandidate):
+        return {
+            "id": hit.entry_id,
+            "space_id": hit.space_id,
+            "group_id": hit.topic_id,
+            "kind": hit.entry_type,
+            "current": False,
+            "measure": 1 - hit.score if semantic else hit.score,
+        }
     entry = hit.entry
     return {
         "id": entry.id,
@@ -170,8 +283,10 @@ def _ranked(db: BaseProjectDB, cur, kind, params, *, semantic=False):
         search = db.search_entries_by_embedding if semantic else db.search_entries_by_fulltext
         # Avoid fetching full cards and histories that _semantic_rows would discard.
         options = {}
-        if semantic and isinstance(db, PostgresProjectDB):
-            options["min_score"] = _MIN_ENTRY_SIMILARITY
+        if isinstance(db, PostgresProjectDB):
+            options["_candidates_only"] = True
+            if semantic:
+                options["min_score"] = _MIN_ENTRY_SIMILARITY
         hits = search(
             cur, spaces, query, top_k=params["entry_candidates"],
             per_topic=params.get("per_topic", _ENTRY_TOPIC_LIMIT),
@@ -187,21 +302,91 @@ def _semantic_rows(db, cur, kind, params):
     return [r for r in rows if 1 - r["measure"] >= _MIN_ENTRY_SIMILARITY]
 
 
+@dataclass
+class _EntryLane:
+    """Keep the original rank order and bucket expansions separate until details arrive."""
+
+    rows: list[dict]
+    unfiled: list[dict] = dataclass_field(default_factory=list)
+    mixed: list[dict] = dataclass_field(default_factory=list)
+    partial: bool = False
+
+    def batches(self) -> tuple[list[dict], ...]:
+        return self.rows, self.unfiled, self.mixed
+
+    def attach(self, entries: dict[str, AnyEntry]) -> None:
+        for batch in self.batches():
+            batch[:] = [row for row in batch if row["id"] in entries]
+            for row in batch:
+                entry = entries[row["id"]]
+                row.update(
+                    entry=entry,
+                    topic_ids=list(entry.topic_ids),
+                    kind=entry.entry_type,
+                    space_id=entry.space_id,
+                )
+
+    def merged(self, params: dict, *, semantic: bool) -> list[dict]:
+        rows = self.rows
+        if not self.unfiled and not self.mixed:
+            return rows
+        expand = params["unfiled_decision_limit"] > _ENTRY_TOPIC_LIMIT
+        buckets = defaultdict(list)
+        for i, row in enumerate(rows):
+            if row["group_id"] is None:
+                buckets[row["space_id"]].append(i)
+        seen = {row["id"] for row in rows}
+        for row in self.unfiled:
+            if row["topic_ids"] or row["id"] in seen:
+                continue
+            score = _match_score(row, semantic)
+            if semantic and score < _MIN_ENTRY_SIMILARITY:
+                continue
+            if expand:
+                rows.append(row)
+            elif score >= params["threshold"] and (indices := buckets.get(row["space_id"])):
+                # Preserve the original per-Space cap and keep all reports if the rule is weak.
+                rows[indices[-1]] = row
+        seen = {r["id"] for r in rows}
+        for row in self.mixed:
+            if row["id"] in seen:
+                continue
+            if semantic and 1 - row["measure"] < _MIN_ENTRY_SIMILARITY:
+                continue
+            seen.add(row["id"])
+            rows.append(row)
+        return rows
+
+
 class _SerialReads:
     """One repeatable-read transaction per group, one savepoint per search."""
 
     def __init__(self, db: BaseProjectDB, cur, vector: _QueryVector):
         self.db = db
         self.cur = cur
+        self.batch = SearchSavepoints(cur) if isinstance(db, PostgresProjectDB) else None
         self.state = (
             vector
             if isinstance(vector, ChannelRead)
             else ChannelRead(monotonic() + budget(SEARCH_WINDOW_SECONDS), vector)
         )
 
+    def available(self, now: float, following: int = 0) -> float:
+        remaining = max(0.0, self.state.read_deadline - now)
+        if following:
+            reserve = min(budget(_FOLLOWING_READ_MS / 1000), remaining / (following + 1))
+            remaining -= following * reserve
+        return remaining
+
     def read(
-        self, call: Callable, timeout_ms: int, *, semantic: bool = False, following: int = 0
-    ) -> list | tuple | None:
+        self,
+        call: Callable[..., _ReadResult],
+        timeout_ms: int,
+        *,
+        semantic: bool = False,
+        following: int = 0,
+        propagate_invalid: bool = False,
+    ) -> _ReadResult | None:
         vector = self.state.vector
         args = ()
         if semantic:
@@ -209,19 +394,24 @@ class _SerialReads:
                 return None
             args = (vector.values,)
         now = monotonic()
-        if now >= self.state.read_deadline:
+        remaining = self.available(now, following)
+        if not remaining:
             return None
-        remaining = self.state.read_deadline - now
-        if following:
-            reserve = min(budget(_FOLLOWING_READ_MS / 1000), remaining / (following + 1))
-            remaining -= following * reserve
         # Recompute on every read. Unused time stays available to the next SQL.
         duration = min(remaining, budget(timeout_ms / 1000))
         try:
-            with db_deadline(now + duration), self.db.savepoint(self.cur, duration * 1000):
-                return call(self.cur, *args)
+            with db_deadline(now + duration):
+                block = (
+                    self.batch.read(duration * 1000)
+                    if self.batch is not None
+                    else self.db.savepoint(self.cur, duration * 1000)
+                )
+                with block:
+                    return call(self.cur, *args)
         except (QueryAbortedError, TimeoutError, ValueError) as exc:
-            # A statement timeout or invalid row must not discard other matches.
+            # A shared batch may need to isolate invalid models by lane.
+            if propagate_invalid and isinstance(exc, ValueError):
+                raise
             logger.warning("Project search read unavailable (%s)", type(exc).__name__)
             return None
 
@@ -239,8 +429,9 @@ def _match_score(row, semantic):
     return 1 - measure if semantic else lexical_score(measure)
 
 
-def _extend_unfiled_decisions(db, cur, params, rows, *, semantic):
+def _extend_unfiled_decisions(db, cur, params, lane, *, semantic):
     """Only a full synthetic per-Space bucket can hide more unfiled Decisions."""
+    rows = lane.rows
     expand = params["unfiled_decision_limit"] > _ENTRY_TOPIC_LIMIT
     buckets = defaultdict(list)
     for i, row in enumerate(rows):
@@ -262,22 +453,12 @@ def _extend_unfiled_decisions(db, cur, params, rows, *, semantic):
     }
     with db.savepoint(cur, budget(75)):
         candidates = _ranked(db, cur, "entry", extra, semantic=semantic)
-    seen = {row["id"] for row in rows}
-    for row in candidates:
-        if row["group_id"] is not None or row["topic_ids"] or row["id"] in seen:
-            continue
-        score = _match_score(row, semantic)
-        if semantic and score < _MIN_ENTRY_SIMILARITY:
-            continue
-        if expand:
-            rows.append(row)
-        elif score >= params["threshold"]:
-            # Preserve the original per-Space cap and keep all reports if the rule is weak.
-            rows[buckets[row["space_id"]][-1]] = row
+    lane.unfiled = [r for r in candidates if r["group_id"] is None]
 
 
-def _extend_mixed_topics(db, cur, params, rows, *, semantic):
+def _extend_mixed_topics(db, cur, params, lane, *, semantic):
     """Only mixed, full Topics can hide Decisions behind other entry types."""
+    rows = lane.rows
     counts = Counter(r["group_id"] for r in rows if r["group_id"])
     topics = {
         r["group_id"]
@@ -291,14 +472,7 @@ def _extend_mixed_topics(db, cur, params, rows, *, semantic):
     extra = {**params, "entry_types": ["decision"], "topic_ids": sorted(topics)}
     with db.savepoint(cur, budget(45)):
         candidates = _ranked(db, cur, "entry", extra, semantic=semantic)
-    seen = {r["id"] for r in rows}
-    for row in candidates:
-        if row["id"] in seen or row["group_id"] not in topics:
-            continue
-        if semantic and 1 - row["measure"] < _MIN_ENTRY_SIMILARITY:
-            continue
-        seen.add(row["id"])
-        rows.append(row)
+    lane.mixed = [r for r in candidates if r["group_id"] in topics]
 
 
 def _entry_candidates(db, cur, params, vector=None):
@@ -309,14 +483,52 @@ def _entry_candidates(db, cur, params, vector=None):
         rows = _semantic_rows(db, cur, "entry", params)
     else:
         rows = _ranked(db, cur, "entry", params)
-    partial = False
+    lane = _EntryLane(rows)
     # A full mixed bucket can hide its only matching rule even for top_k=1.
     for extend in (_extend_unfiled_decisions, _extend_mixed_topics):
         try:
-            extend(db, cur, params, rows, semantic=semantic)
+            extend(db, cur, params, lane, semantic=semantic)
         except QueryAbortedError:
-            partial = True  # Preserve ordinary mixed results on timeout.
-    return rows, partial
+            lane.partial = True  # Preserve ordinary mixed results on timeout.
+    return lane
+
+
+def _load_entry_lanes(
+    reads: _SerialReads, lexical: _EntryLane | None, semantic: _EntryLane | None
+) -> tuple[_EntryLane | None, _EntryLane | None]:
+    """Fetch each authorized root and its history once on the exporting snapshot."""
+    lanes = (lexical, semantic)
+    keys = [
+        dict.fromkeys(row["id"] for batch in lane.batches() for row in batch) if lane else {}
+        for lane in lanes
+    ]
+    ids = list(keys[0] | keys[1])
+    if not ids:
+        return lanes
+
+    def fetch(group, *, shared=False):
+        return reads.read(
+            lambda cur: load_entries_by_id(cur, group, reads.db.schema),
+            240,
+            propagate_invalid=shared,
+        )
+
+    try:
+        entries = fetch(ids, shared=bool(all(keys) and keys[0] != keys[1]))
+        details = (entries, entries)
+    except ValueError:
+        # Only retry strict subsets on invalid data, never on timeout.
+        details = tuple(fetch(list(group)) if len(group) < len(ids) else None for group in keys)
+
+    def attach(lane, group, entries):
+        if not group:
+            return lane
+        if entries is None:
+            return None
+        lane.attach(entries)
+        return lane
+
+    return attach(lexical, keys[0], details[0]), attach(semantic, keys[1], details[1])
 
 
 def _reserve_decision(rows, slots, threshold, preferred=None):
@@ -839,14 +1051,18 @@ class RetrievalStore:
     @staticmethod
     def _vector_group(reads: _SerialReads, params: dict) -> tuple:
         db = reads.db
+        detail_reads = int(reads.batch is not None)
         topics = reads.read(
             lambda c, v: _semantic_rows(db, c, "topic", {**params, "vector": v}),
             _PROJECT_VECTOR_MS,
             semantic=True,
-            following=1,
+            following=1 + detail_reads,
         )
         entries = reads.read(
-            lambda c, v: _entry_candidates(db, c, params, v), _PROJECT_VECTOR_MS, semantic=True
+            lambda c, v: _entry_candidates(db, c, params, v),
+            _PROJECT_VECTOR_MS,
+            semantic=True,
+            following=detail_reads,
         )
         return topics, entries
 
@@ -997,22 +1213,26 @@ class RetrievalStore:
         with self.db.transaction(budget(240)) as cur:
             reads = _SerialReads(self.db, cur, vector)
             sibling = self._start_vectors(reads, params)
+            # The exporting transaction must still fetch details after both sets of keys arrive.
+            detail_reads = int(reads.batch is not None)
             try:
                 topics = reads.read(
                     lambda c: _ranked(self.db, c, "topic", params),
                     240,
-                    following=1 + self._serial_vector_count(reads.state, sibling),
+                    following=1 + detail_reads + self._serial_vector_count(reads.state, sibling),
                 )
                 lexical = reads.read(
                     lambda c: _entry_candidates(self.db, c, params),
                     240,
-                    following=self._serial_vector_count(reads.state, sibling),
+                    following=detail_reads + self._serial_vector_count(reads.state, sibling),
                 )
                 vectors = None
                 if sibling is not None:
                     try:
                         vectors = sibling.result(
-                            timeout=max(0, reads.state.read_deadline - monotonic())
+                            timeout=reads.available(
+                                monotonic(), detail_reads if lexical and lexical.rows else 0
+                            )
                         )
                     except (FutureTimeoutError, TimeoutError):
                         vectors = (None, None)
@@ -1020,10 +1240,14 @@ class RetrievalStore:
             finally:
                 if sibling is not None:
                     sibling.cancel()
+            if reads.batch is not None:
+                lexical, semantic = _load_entry_lanes(reads, lexical, semantic)
+                reads.batch.finish()
             partial = reads.check_results((topics, lexical), (semantic_topics, semantic))
-            text, text_partial = lexical or ([], False)
-            vec, vec_partial = semantic or ([], False)
-            hits = self._topics(
+            text = lexical.merged(params, semantic=False) if lexical else []
+            vec = semantic.merged(params, semantic=True) if semantic else []
+            partial |= any(lane.partial for lane in (lexical, semantic) if lane is not None)
+            selection = self._topics(
                 cur,
                 params,
                 threshold,
@@ -1033,7 +1257,7 @@ class RetrievalStore:
                 vec,
                 reads.state.ranking,
             )
-            return hits, partial or text_partial or vec_partial
+        return selection.render(params, threshold, reads.state.ranking), partial
 
     def _diversify(self, cur, groups, spaces):
         # Bound the pairwise work across the entire request. Only read IDs
@@ -1041,13 +1265,23 @@ class RetrievalStore:
         ids = list(dict.fromkeys(row["id"] for rows, _ in groups for _, _, row in rows))
         if not ids or len(ids) > 64:
             return
+        grouped = len(groups) > 1
+        params = (spaces, ids)
+        if grouped:
+            buckets = []
+            members = []
+            for i, (rows, _) in enumerate(groups):
+                for _, _, row in rows:
+                    buckets.append(i)
+                    members.append(row["id"])
+            params += (buckets, members)
         try:
             with self.db.savepoint(cur, budget(25)), self._evidence_cursor(cur) as evidence:
                 execute_search(
                     evidence,
                     "entry_similarities",
-                    sql.ENTRY_PAIR_SIMILARITIES,
-                    (spaces, ids),
+                    sql.entry_similarities(grouped=grouped),
+                    params,
                 )
                 similarities = {
                     tuple(sorted((pair["lhs"], pair["rhs"]))): pair["cosine"]
@@ -1059,7 +1293,9 @@ class RetrievalStore:
         for rows, limit in groups:
             rows[:] = _diverse_entries(rows, limit, similarities)
 
-    def _topics(self, cur, params, threshold, topics, topic_vectors, text, vec, trace):
+    def _topics(
+        self, cur, params, threshold, topics, topic_vectors, text, vec, trace
+    ) -> _TopicSelection:
         # Topics and their entries compete for the same root slots. Calibrate
         # both against the same pool even if only one has semantic matches.
         project_peak = max(
@@ -1081,11 +1317,7 @@ class RetrievalStore:
             for topic_id in row["topic_ids"]:
                 entries[topic_id].append((score, rank, row))
 
-        def priority(tid):
-            root = roots.get(tid, (0, 0, None))
-            score, rank, _ = max([root, *entries[tid]], key=lambda hit: hit[:2])
-            return -score, -rank, tid
-
+        priority = _topic_priority(roots, entries)
         candidates = set(entries) | roots.keys()
         ids = [tid for tid in sorted(candidates, key=priority) if -priority(tid)[0] >= threshold]
         if trace is not None:
@@ -1134,76 +1366,7 @@ class RetrievalStore:
             ),
             cur,
         )
-        hits = []
-        for tid in ids:
-            topic = topics[tid]
-            score, rank, _ = priority(tid)
-            related = tuple(
-                Hit(
-                    row["kind"] + "s",
-                    _search_entry(row["entry"], topic, strength),
-                    entry_rank,
-                    decision=row["entry"] if row["kind"] == "decision" else None,
-                )
-                for strength, entry_rank, row in entries[tid][:_ENTRY_TOPIC_LIMIT]
-                if strength >= threshold
-            )
-            if params["filters"] and not any(
-                condition.matches(topic.create_time, topic.update_time)
-                for condition in params["filters"]
-            ):
-                # Keep the matching entries together without exposing the filtered topic.
-                first, *remaining = related
-                hits.append(Hit(first.group, first.data, -rank, entries=tuple(remaining)))
-                continue
-            data = {
-                "id": tid,
-                "space_id": topic.space_id,
-                "topic_name": topic.topic_name,
-                "topic_description": topic.topic_description,
-                "content": topic.topic_summary,
-                "create_time": topic.create_time.isoformat(),
-                "update_time": topic.update_time.isoformat(),
-                "user_ids": sorted({user for source in topic.sources for user in source.user_ids}),
-                "relativity": -score,
-                "sources": [_search_source(source) for source in topic.sources],
-            }
-            current = tid in roots and roots[tid][2]["current"]
-            hits.append(Hit("topics", data, -rank, current, entries=related))
-        # Entries not filed into any Topic yet are returned as themselves, not under a Topic:
-        # they have no topic name or summary to stand for, and hiding them would make a staged
-        # Episode's conclusions unreachable until Formation runs.
-        for strength, entry_rank, row in unfiled[: params["k"]]:
-            if strength < threshold:
-                continue
-            if params["filters"] and not any(
-                condition.matches(row["entry"].create_time, row["entry"].update_time)
-                for condition in params["filters"]
-            ):
-                continue
-            hits.append(
-                Hit(
-                    row["kind"] + "s",
-                    _search_entry(
-                        row["entry"], SimpleNamespace(space_id=row["space_id"]), strength
-                    ),
-                    entry_rank,
-                    decision=row["entry"] if row["kind"] == "decision" else None,
-                )
-            )
-        if preferred and parent is None:
-            for i, hit in enumerate(hits):
-                if hit.group == "decisions" and hit.data["id"] == preferred:
-                    hits.insert(params["limit"] - 1, hits.pop(i))
-                    break
-        if trace is not None:
-            visible = {
-                (hit.group, hit.data["id"]) for root in hits for hit in (root, *root.entries)
-            }
-            for c in trace:
-                if (c.group, c.key) in visible:
-                    c.reason = "root_limit"
-        return hits
+        return _TopicSelection(ids, roots, topics, entries, unfiled, preferred, parent)
 
     def search_episodes(
         self,
@@ -1249,6 +1412,7 @@ class RetrievalStore:
     ) -> list[dict]:
         spaces = list(scope.spaces or ())
         top_k = max(20, limit * 3)
+        focus = _policy_focus(query)
         with self.db.transaction(budget(240)) as cur:
             reads = _SerialReads(self.db, cur, vector)
 
@@ -1261,7 +1425,6 @@ class RetrievalStore:
                     following=following,
                 )
 
-            focus = _policy_focus(query)
             vectors = 2 if reads.state.vector is not None else 0
             text = [fulltext(query, 240, vectors + bool(focus))]
             if focus:

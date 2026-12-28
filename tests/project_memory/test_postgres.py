@@ -1643,3 +1643,110 @@ def test_turn_and_episode_vectors_can_use_spare_time_on_the_same_snapshot(servic
     for name in ("search_turns_by_embedding", "search_episodes_by_embedding"):
         monkeypatch.setattr(db, name, slower(getattr(db, name)))
     assert asyncio.run(service.search(scope, "release", None, ["project"], 5)) == expected
+
+
+def test_entry_lanes_share_details_and_decision_children(service, monkeypatch):
+    from memos.project_dbs import postgres_rows
+
+    store = service.store
+    with sql(store) as cur:
+        cur.execute("UPDATE project_entries SET embedding='[1,0,0]'")
+    search = Mock(wraps=postgres_rows.execute_search)
+    lookup = Mock(wraps=postgres_rows.execute_lookup)
+    monkeypatch.setattr(postgres_rows, "execute_search", search)
+    monkeypatch.setattr(postgres_rows, "execute_lookup", lookup)
+    hits, partial = store.recall(Scope("tenant", ("A",)), "release", VECTOR, None, 5, 0)
+    assert not partial
+    entries = {hit.data["id"]: hit for root in hits for hit in root.entries}
+    assert set(entries) == {"decision-1", "exp-1", "event-1"}
+    assert len(entries["decision-1"].decision.history) == 1
+    details = [c.args[3][0] for c in search.call_args_list if c.args[1] == "entry_details"]
+    assert len(details) == 1
+    assert sorted(details[0]) == sorted(entries)
+    for name in ("decision_children", "history_conflicts"):
+        assert sum(c.args[3] == name for c in lookup.call_args_list) == 1
+
+
+def test_build_search_entries_after_returning_connection(service, monkeypatch):
+    from memos.project_memory import store as module
+
+    store = service.store
+    transaction = store.db.transaction
+    active = set()
+    render = module._search_entry
+
+    @contextmanager
+    def track(*args, **kwargs):
+        with transaction(*args, **kwargs) as cur:
+            active.add(cur)
+            yield cur
+        active.remove(cur)
+
+    def checked(*args):
+        assert not active
+        return render(*args)
+
+    monkeypatch.setattr(store.db, "transaction", track)
+    monkeypatch.setattr(module, "_search_entry", checked)
+    hits, partial = store.recall(Scope("tenant", ("A",)), "release", VECTOR, None, 5, 0)
+    assert not partial and hits[0].entries
+
+
+def test_entry_similarity_excludes_noncompeting_pairs(service, monkeypatch):
+    from memos.project_memory import store as module
+
+    store = service.store
+    with sql(store) as cur:
+        cur.execute("UPDATE project_entries SET embedding='[1,0,0]'")
+    a, b, c = "decision-1", "event-1", "exp-1"
+    groups = [([(1.0, 0, {"id": key}) for key in ids], 1) for ids in ((a, b), (b, c), (a, b))]
+    choose = Mock(side_effect=lambda rows, limit, scores: rows)
+    monkeypatch.setattr(module, "_diverse_entries", choose)
+    with store.db.transaction() as cur:
+        store._diversify(cur, groups, ["A"])
+    assert choose.call_count == len(groups)
+    assert set(choose.call_args.args[2]) == {tuple(sorted((a, b))), tuple(sorted((b, c)))}
+
+
+def test_serial_episode_reads_combine_savepoint_commands(service, monkeypatch):
+    from memos.project_dbs import postgres
+
+    execute = Mock(wraps=postgres.execute_search)
+    monkeypatch.setattr(postgres, "execute_search", execute)
+    episodes = service.store.search_episodes(Scope("tenant", ("A",)), "release", VECTOR, 5, 0)
+    assert episodes
+    controls = [c.args[1] for c in execute.call_args_list if c.args[1] in {"savepoint", "release"}]
+    assert controls == ["savepoint", "savepoint"]
+
+
+def test_invalid_vector_only_entry_does_not_drop_fulltext_decisions(service):
+    store = service.store
+    with sql(store) as cur:
+        # An invalid Experience only in the vector branch must not invalidate text matches.
+        cur.execute(
+            "UPDATE project_entries SET embedding='[1,0,0]', extra='{}' WHERE entry_type='experience'"
+        )
+    hits, partial = store.recall(Scope("tenant", ("A",)), "release", VECTOR, None, 5, 0)
+    assert partial
+    assert {hit.data["id"] for root in hits for hit in root.entries} == {"decision-1", "event-1"}
+
+
+def test_stalled_sibling_leaves_time_to_load_completed_text_matches(service, monkeypatch):
+    from concurrent.futures import Future
+
+    from memos.project_memory import store as module
+
+    clock = time.monotonic()
+
+    class Stalled(Future):
+        def result(self, timeout=None):
+            nonlocal clock
+            clock += timeout
+            raise TimeoutError
+
+    store = service.store
+    monkeypatch.setattr(module, "monotonic", lambda: clock)
+    monkeypatch.setattr(store, "_start_vectors", lambda *_: Stalled())
+    hits, partial = store.recall(Scope("tenant", ("A",)), "release", VECTOR, None, 5, 0)
+    assert partial
+    assert {hit.data["id"] for root in hits for hit in root.entries} == {"decision-1", "event-1"}
