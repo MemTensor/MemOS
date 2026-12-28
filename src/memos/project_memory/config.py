@@ -297,7 +297,7 @@ def enabled_entry_types(selected: Iterable[str] | None = None) -> frozenset[str]
 class S4Settings:
     """Environment keys are PROJECT_MEMORY_ADD_S4_<FIELD>."""
 
-    conflict_timeout_seconds: int = 7200
+    conflict_timeout_seconds: int = 900
     min_conflict_retries: int = 3
     warn_retries: int = 10
     warn_retry_ratio: float = 3.0

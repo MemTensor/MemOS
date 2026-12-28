@@ -31,7 +31,7 @@ def conflict(key, **extra):
     return {"entry_ids": [key], "reason": "version_conflict", "roots": [key], **extra}
 
 
-@pytest.mark.parametrize("elapsed", [7199, 7200, 7201])
+@pytest.mark.parametrize("elapsed", [899, 900, 901])
 @pytest.mark.parametrize("retries", [0, 2, 3, 4])
 def test_both_limits_are_required(elapsed, retries):
     plan = {}
@@ -40,15 +40,15 @@ def test_both_limits_are_required(elapsed, retries):
         # Every claim can run on a different Worker.
         plan = json.loads(json.dumps(plan))
         event(plan, 100 + elapsed if n == retries - 1 else 101 + n)
-    assert bool(timed_out(plan)) == (elapsed >= 7200 and retries >= 3)
+    assert bool(timed_out(plan)) == (elapsed >= 900 and retries >= 3)
     assert plan["s4_conflicts"]["a"]["ops"]["A"]["retries"] == retries
 
 
-def test_third_retry_succeeds_after_two_hours():
+def test_third_retry_succeeds_after_conflict_deadline():
     plan = {}
     for t in [0, 1, 2]:
         event(plan, t)
-    event(plan, 8100, failures=[])
+    event(plan, 901, failures=[])
     assert not timed_out(plan)
     assert plan["s4_conflicts"]["a"]["ops"]["A"]["state"] == "committed"
 
@@ -238,19 +238,19 @@ def test_retry_diagnostics_link_task_and_physical_targets_without_text(staging):
     assert success["reason"] == "RETRY_SUCCEEDED" and success["retries"] == 1
 
 
-@pytest.mark.parametrize("last", [7299, 7300])
+@pytest.mark.parametrize("last", [999, 1000])
 def test_s4_time_includes_queue_wait_but_only_attempted_retries_count(last):
     plan = {"s4_started_at": 100}
-    for t in [200, 5000, 7000, 7100]:
+    for t in [200, 500, 700, 800]:
         event(plan, t, failures=[conflict("A", deferred=True)])
-    for t in [7200, 7250, 7270]:
+    for t in [900, 950, 970]:
         event(plan, t)
         assert not timed_out(plan)
     (final,) = event(plan, last)
     assert final["retries"] == 3
-    assert final["first_conflict_at"] == 7200
+    assert final["first_conflict_at"] == 900
     assert final["s4_elapsed_ms"] == (last - 100) * 1000
-    assert bool(timed_out(plan)) == (last >= 7300)
+    assert bool(timed_out(plan)) == (last >= 1000)
 
 
 def test_old_s4_draft_still_gets_three_retries_per_operation():

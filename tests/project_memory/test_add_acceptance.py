@@ -8,6 +8,7 @@ import pytest
 
 from memos.project_dbs.item import AddStage
 from memos.project_memory.add_acceptance import AddAcceptance, AddRequestError, CloseRules
+from memos.project_memory.add_commit import _advance_formation
 from tests.project_memory import test_add_store
 from tests.project_memory.helpers import task_status
 
@@ -44,6 +45,61 @@ def _request(task_id, message_id, *, spaces=None, conversation_id="chat", text="
         session_id=conversation_id,
         messages=[{"role": "user", "message_id": message_id, "content": text}],
     )
+
+
+def test_acceptance_can_commit_during_formation_clock_update(add_store):
+    _spaces(add_store, "space-a")
+    now = datetime.now(timezone.utc)
+    accept = AddAcceptance(add_store)
+    with ThreadPoolExecutor(1) as pool, add_store.transaction() as cur:
+        _advance_formation(cur, "space-a", now)
+        # The new task must be durable before Formation releases its row lock.
+        submitted = pool.submit(accept.accept, _request("task-a", "message-a"))
+        assert submitted.result(timeout=3).task_id == "task-a"
+        cur.execute("SELECT count(*) AS n FROM add_jobs WHERE space_id = 'space-a'")
+        assert cur.fetchone()["n"] == 1
+    assert add_store.read_space("space-a")["last_formation_time"] == now
+
+
+def test_formation_clock_can_advance_during_acceptance(add_store):
+    _spaces(add_store, "space-a")
+    now = datetime.now(timezone.utc)
+
+    def clock():
+        # Add holds its Space lock here. Use another connection to update that Space.
+        with add_store.transaction() as cur:
+            cur.execute("SET LOCAL lock_timeout = '1s'")
+            _advance_formation(cur, "space-a", now)
+        return now
+
+    AddAcceptance(add_store, clock=clock).accept(_request("task-a", "message-a"))
+    assert add_store.read_space("space-a")["last_formation_time"] == now
+
+
+@pytest.mark.parametrize("operation", ["clear_space", "delete_space"])
+def test_space_removal_still_waits_for_acceptance(add_store, project_db, monkeypatch, operation):
+    from psycopg2.errors import LockNotAvailable
+
+    _spaces(add_store, "space-a")
+    remove = getattr(project_db, operation)
+    lock = project_db._lock_space
+
+    def bounded_lock(cur, space_id, *, exclusive):
+        cur.execute("SET LOCAL lock_timeout = '150ms'")
+        return lock(cur, space_id, exclusive=exclusive)
+
+    monkeypatch.setattr(project_db, "_lock_space", bounded_lock)
+
+    def clock():
+        # No Episode has been inserted yet, so only the acceptance lock protects the Space.
+        with pytest.raises(LockNotAvailable):
+            remove("space-a")
+        return datetime.now(timezone.utc)
+
+    AddAcceptance(add_store, clock=clock).accept(_request("task-a", "message-a"))
+    assert len(_jobs(add_store)) == 1
+    remove("space-a")
+    assert not _jobs(add_store)
 
 
 def test_multispace_acceptance_dedup_status_and_reopen(add_store, project_db):

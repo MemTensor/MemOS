@@ -59,6 +59,7 @@ from .add_store import (
     json_value,
     load_episode,
     load_episode_header,
+    lock_batch_jobs,
 )
 from .config import s4_settings
 from .decision_evidence import (
@@ -73,6 +74,7 @@ from .entry_conflicts import lock_space, snapshot_progress
 from .entry_groups import fence_lanes
 from .entry_progress import _failed_drafts
 from .entry_quota import formation_errors
+from .publication_locks import lock_publication, publish_with_fallback
 from .types import time_key
 
 
@@ -647,7 +649,7 @@ def _update(cursor: Any, committed: dict, edit: dict, *, lanes: bool = False) ->
         raise StaleSnapshot("A target Topic changed while preparing this Episode")
     if basis := edit.get("basis"):
         _check_projection_basis(edit, basis, base, lanes=lanes)
-    # Both Add paths hold the Space lock. A changed overview must be regenerated
+    # Both Add paths hold the target Topic. A changed overview must be regenerated
     # outside the transaction; unrelated entry writes do not invalidate this proposal.
     if not lanes and "metadata_basis" in edit and edit["metadata_basis"] != metadata_basis(base):
         raise StaleSnapshot("Topic overview changed before commit")
@@ -720,8 +722,7 @@ def _bound_episodes(cursor: Any, changes: dict, plan: dict | None) -> dict:
         ):
             raise EpisodeFenceError("Entry work touches a Topic it was not assigned")
 
-    cursor.execute(sql.BOUND_TOPICS, (changes["space_id"], list(targets)))
-    present = {row["id"] for row in cursor.fetchall()}
+    present = lock_publication(cursor, changes, set(targets))
     moved = {
         update["episode_id"]
         for update in changes.get("staged_updates") or []
@@ -964,7 +965,7 @@ def _receipt_moved(
 
 def _advance_formation(cursor: Any, space: str, now: Any) -> None:
     """Record the last Formation time for this Space."""
-    cursor.execute(sql.ADVANCE_FORMATION, (now, space))
+    cursor.execute(sql.ADVANCE_FORMATION, (now, space, now))
 
 
 def _settled(changes: dict) -> dict:
@@ -999,7 +1000,7 @@ def commit_changeset(cursor: Any, episode_id: str, changeset: dict, *, key: str)
     if changeset["episode_id"] != episode_id:
         raise EpisodeFenceError("ChangeSet belongs to a different Episode")
     # Lock in the same order as Space clear.
-    scope = lock_space(cursor, space, episode_id, "commit")
+    scope = lock_space(cursor, space, episode_id, "commit", shared=True)
     if scope is None:
         raise EpisodeFenceError("Space no longer exists")
     attached = bool(changeset.get("attachment"))
@@ -1026,6 +1027,7 @@ def commit_changeset(cursor: Any, episode_id: str, changeset: dict, *, key: str)
             scoped[episode_id] = carrier
     else:
         scoped = _staged_episodes(cursor, changeset, current)
+        lock_publication(cursor, changeset, set())
     # Formation merges several Episodes: the change set is as old as the earliest.
     accepted = min((row["accept_time"] for row in scoped.values()), key=time_key)
     if scope["clear_time"] is not None and scope["clear_time"] >= accepted:
@@ -1090,7 +1092,13 @@ def _partial(cursor, plan, changes, failures, owner, field, now, *, previous_hot
 
 
 def commit_formation(store: PostgresAddStore, changeset: dict) -> dict:
-    """Write a Space-level Formation that no new Episode carries, under the Space gate."""
+    """Write a detached Formation and its receipts in one transaction."""
+    return publish_with_fallback(
+        changeset, lambda exclusive: _commit_formation(store, changeset, exclusive)
+    )
+
+
+def _commit_formation(store: PostgresAddStore, changeset: dict, exclusive: bool) -> dict:
     from .formation_run import check_formation_session
 
     space = changeset["space_id"]
@@ -1099,12 +1107,17 @@ def commit_formation(store: PostgresAddStore, changeset: dict) -> dict:
         raise EpisodeFenceError("Space Formation needs a ChangeSet without a carrier Episode")
     with store.transaction() as cursor:
         scope = lock_space(
-            cursor, space, (changeset.get("attachment") or {}).get("owner"), "formation"
+            cursor,
+            space,
+            (changeset.get("attachment") or {}).get("owner"),
+            "formation",
+            shared=not exclusive,
         )
         if scope is None:
             raise EpisodeFenceError("Space no longer exists")
         attachment = changeset.get("attachment")
         if attachment:
+            lock_batch_jobs(cursor, space, attachment["owner"], changeset)
             owner = load_episode_header(cursor, attachment["owner"], lock=True)
             if owner is None or owner["space_id"] != space:
                 raise EpisodeFenceError("Detached Formation owner no longer exists")
@@ -1113,13 +1126,6 @@ def commit_formation(store: PostgresAddStore, changeset: dict) -> dict:
             completed = data.get("formation_entry_receipt") or {}
             if completed.get("key") == attachment["key"]:
                 return completed["result"]
-            if data.get("formation_run"):
-                token = changeset.get("formation_token")
-                cursor.execute(
-                    sql.FORMATION_HELD, (attachment["owner"], space, attachment["key"], token)
-                )
-                if not cursor.fetchone():
-                    raise StaleSnapshot("Formation lost ownership")
             scoped = _bound_episodes(cursor, changeset, data.get("formation_plan"))
         else:
             scoped = _staged_episodes(cursor, changeset)
@@ -1144,6 +1150,15 @@ def commit_formation(store: PostgresAddStore, changeset: dict) -> dict:
                 cursor, changeset, scoped, accepted, attachment["key"]
             )
         if attachment:
+            # Recheck after the Topic and Entry waits, before replacing the
+            # owner's token with a partial or final receipt.
+            if data.get("formation_run"):
+                token = changeset.get("formation_token")
+                cursor.execute(
+                    sql.FORMATION_HELD, (attachment["owner"], space, attachment["key"], token)
+                )
+                if not cursor.fetchone():
+                    raise StaleSnapshot("Formation lost ownership")
             # Record only the affected member. A sibling can have its own
             # successful Topic even while this batch still has pending writes.
             errors = formation_errors(data["formation_plan"])

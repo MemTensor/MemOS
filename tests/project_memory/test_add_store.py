@@ -241,3 +241,20 @@ def test_space_write_fence_locks_only_space_and_skips_formation_count(add_store)
         )
         assert not cur.fetchone()
     assert add_store.read_space("s")["staged_since_last_formation"] == 0
+
+
+def test_shared_space_fence_allows_formation_clock_but_excludes_clear(add_store):
+    from psycopg2.errors import LockNotAvailable
+
+    from memos.project_memory.add_store import read_space
+
+    with add_store.transaction() as cur:
+        cur.execute("INSERT INTO spaces(id, project_id, space_name) VALUES ('s', 'project', 'S')")
+    with add_store.transaction() as cur:
+        row = read_space(cur, "s", lock=True, shared=True)
+        assert row["commit_clock"] and "staged_since_last_formation" not in row
+        with add_store.transaction() as other:
+            other.execute("SET LOCAL lock_timeout='300ms'")
+            other.execute("UPDATE spaces SET last_formation_time=now() WHERE id='s'")
+        with pytest.raises(LockNotAvailable), add_store.transaction() as other:
+            other.execute("SELECT id FROM spaces WHERE id='s' FOR UPDATE NOWAIT")

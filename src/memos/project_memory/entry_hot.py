@@ -148,6 +148,11 @@ def _live_waiters(cur: Any, space: str) -> list[dict]:
     """Resolve each edit separately. Fixed and moving waiters can share a predecessor."""
     cur.execute(sql.HOT_WAITERS, (space,))
     rows = cur.fetchall()
+    _resolve_waiters(cur, space, rows)
+    return rows
+
+
+def _resolve_waiters(cur: Any, space: str, rows: list[dict]) -> None:
     branches = _experience_branches(cur, space, rows)
     roots = {
         root
@@ -189,7 +194,12 @@ def _live_waiters(cur: Any, space: str) -> list[dict]:
         state["keys"] = targets([g["failure"] for g in state["groups"]])
         state["held"] = sorted(resolved)
         state["routes"] = routes(state["groups"])
-    return rows
+
+
+def lock_targets(cur: Any, space: str, keys: list[str]) -> None:
+    """Hold the transaction keys of all contested logical entries in a single pass."""
+    if keys:
+        cur.execute(sql.LOCK_HOT_TARGETS, (space, keys))
 
 
 def reserved(cur: Any, space: str, owner: str | None, acquired: list[str]) -> set[str]:
@@ -355,17 +365,29 @@ def acquire(
     if not keys:
         return True
     with store.transaction() as cur:
-        scope = read_space(cur, space, lock=True)
-        if not scope:
+        if not read_space(cur, space, lock=True, shared=True):
             raise LeaseLostError("Missing coordination Space")
-        now = scope["commit_clock"].timestamp()
-        cur.execute(sql.lock_add_job(), (owner,))
+        cur.execute(sql.HOT_OWNER, (owner, space))
+        candidate = cur.fetchone()
+        if not candidate:
+            raise LeaseLostError("Lost entry ownership")
+        _resolve_waiters(cur, space, [candidate])
+        locked = candidate["hot"]["keys"]
+        lock_targets(cur, space, locked)
+        # A predecessor may have committed a new holder while we waited. Read
+        # the queue in a fresh statement, including the current lease token.
         waiters = _live_waiters(cur, space)
         ours = next((r for r in waiters if r["episode_id"] == owner), None)
         if not ours or ours["token"] != token:
             raise LeaseLostError("Lost entry ownership")
         hot = ours["hot"]
         keys = hot["keys"]
+        if not set(keys).issubset(locked):
+            # A Decision moved or an Experience split. Never extend the lock
+            # set out of order. The next claim resolves the new destinations.
+            return False
+        cur.execute(sql.CURRENT_TIME)
+        now = cur.fetchone()["current_time"].timestamp()
         # A queue deadline expiring is a chance to rebuild from current leases,
         # never a reason to consume a draft retry or evict a live holder.
         if hot.get("until", 0) <= now:

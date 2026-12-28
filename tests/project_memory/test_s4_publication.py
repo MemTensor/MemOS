@@ -47,7 +47,7 @@ def publication(monkeypatch):
 def test_partial_merge_conflict_clock_is_durable_before_the_final_receipt(publication, formation):
     plan, draft, changes, errors, now, ctx = publication
     for i in range(4):
-        now[0] = 100 if i == 0 else 7300
+        now[0] = 100 if i == 0 else 1000
         unresolved = entry_publish._publish(ctx, changes, None, object() if formation else None)
         if i < 3:
             assert unresolved == errors
@@ -118,7 +118,7 @@ def test_measure_write_gate_without_reporting_an_entry_conflict(monkeypatch):
     cur = object()
     monkeypatch.setattr(entry_conflicts, "read_space", read)
     assert entry_conflicts.lock_space(cur, "s", "episode", "publish") == read.return_value
-    read.assert_called_once_with(cur, "s", lock=True)
+    read.assert_called_once_with(cur, "s", lock=True, shared=False)
     assert log.info.call_args.args[1:] == ("s", "episode", "publish", 25)
     log.warning.assert_not_called()
 

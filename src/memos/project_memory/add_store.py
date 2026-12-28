@@ -251,11 +251,15 @@ def record_event(
     )
 
 
-def read_space(cursor: Any, space_id: str, *, lock: bool = False) -> dict[str, Any] | None:
+def read_space(
+    cursor: Any, space_id: str, *, lock: bool = False, shared: bool = False
+) -> dict[str, Any] | None:
     """A Space row with Add's Formation state under its historical names, and the database
     clock. Unlocked reads also count Episodes staged after the last Formation
-    (Formation stamps its own changes and spaces.last_formation_time with one clock)."""
-    cursor.execute(sql.read_space(lock), (space_id,))
+    (Formation stamps its own changes and spaces.last_formation_time with one clock).
+    For locked reads, shared=True fences clear/delete without blocking ordinary writers.
+    """
+    cursor.execute(sql.read_space(lock, shared=shared), (space_id,))
     return cursor.fetchone()
 
 
@@ -495,6 +499,22 @@ class PostgresAddStore:
             )
             staged.append(episode)
         return staged
+
+
+def lock_batch_jobs(cur: Any, space: str, owner: str, batch: dict) -> None:
+    """Prelock a multi-Episode batch in ID order before loading its owner or any Topic.
+
+    The planning owner, the first assignment and the final receipt owner can differ.
+    A single owner already has a locking read (or a guarded stage update).
+    """
+    ids = {owner}
+    ids.update(u["episode_id"] for u in batch.get("staged_updates", ()))
+    ids.update(
+        ep["id"] for a in batch.get("assignments", ()) for ep in a.get("episodes", ()) if "id" in ep
+    )
+    ids.update(eid for edit in batch.get("topics", ()) for eid in edit["episode_ids"])
+    if len(ids) > 1:
+        cur.execute(sql.LOCK_BATCH_JOBS, (space, sorted(ids)))
 
 
 def load_episode_header(

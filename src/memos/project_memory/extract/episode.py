@@ -14,6 +14,7 @@ import contextvars
 import re
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from copy import deepcopy
 from typing import TYPE_CHECKING, Any
 
 from memos.log import get_logger
@@ -30,7 +31,13 @@ from memos.project_memory.add_identity import MessageIndex
 from memos.project_memory.add_limits import LIMITS, cut_at_sentence
 from memos.project_memory.config import enabled_entry_types
 from memos.project_memory.entry_checkpoint import digest
-from memos.project_memory.judge import ModelError, ModelHub, ModelOutputError, log_model_issue
+from memos.project_memory.judge import (
+    ModelError,
+    ModelHub,
+    ModelOutputError,
+    ModelRequestError,
+    log_model_issue,
+)
 from memos.project_memory.types import time_key
 
 from . import (
@@ -105,18 +112,21 @@ def _summary_once(
 ) -> tuple[str, Any, dict | None]:
     """One summary call of a window; a bad summary is reported, not retried here."""
     prompt = summary.prompt(_LIMITS)
-    inputs = {**model_inputs, "validation_errors": {"summary": error}} if error else model_inputs
-    output = hub.write(summary.SCOPE, prompt, inputs)
-    candidate = output.get("episode_summary")
+    inputs = summary.inputs_for_summary(model_inputs, error)
+    try:
+        output = hub.write(summary.SCOPE, prompt, inputs)
+    except ModelOutputError:
+        return "", carry, {"reason": "summary_invalid_json"}
+    candidate = output.get("episode_summary") if isinstance(output, dict) else None
     if not isinstance(candidate, str):
-        # A missing field is repaired with feedback like any other schema error; `_summary`
-        # raises once the attempts are spent.
         return (
             "",
             carry,
             {"reason": "summary_invalid_schema", "expected": "episode_summary string"},
         )
-    candidate = cut_at_sentence(candidate, LIMITS.episode_summary)[0]
+    candidate = cut_at_sentence(summary.without_ordinals(candidate), LIMITS.episode_summary)[0]
+    if summary.copied_previous(candidate, model_inputs):
+        return "", carry, {"reason": "summary_copied_previous"}
     if missing := unwitnessed_tokens(candidate, corpus):
         return (
             "",
@@ -131,48 +141,31 @@ def _summary_once(
     return "", carry, {"reason": "summary_empty"}
 
 
-def _summary(
+def _repair_summary(
     hub: ModelHub,
     model_inputs: dict[str, Any],
     corpus: str,
     carry: Any,
     expect_content: bool,
-    error: dict | None = None,
-) -> tuple[str, Any, dict | None, bool]:
-    """The window's summary and carry, retried while it states something no message states.
-
-    An empty summary is only an error when the window produced drafts: a window of chatter
-    keeps the Episode's summary empty instead of spending repairs on it. `error` is the failure
-    of an attempt already made (the one sent in parallel with the kinds); it leaves that many
-    fewer attempts to this call.
-    """
-    attempts = _EXTRACTION_ATTEMPTS if error is None else _EXTRACTION_ATTEMPTS - 1
-    for attempt in range(_EXTRACTION_ATTEMPTS - attempts, _EXTRACTION_ATTEMPTS):
-        if error:
-            log_model_issue(
-                summary.SCOPE,
-                "validation",
-                action="retry",
-                field="episode_summary",
-                attempt=attempt,
-            )
+    error: dict,
+) -> tuple[str, Any, dict | None]:
+    """Repair only the summary. The parallel first attempt already used one call."""
+    for attempt in range(1, _EXTRACTION_ATTEMPTS):
+        log_model_issue(
+            summary.SCOPE, "validation", action="retry", field="episode_summary", attempt=attempt
+        )
         candidate, new_carry, failure = _summary_once(hub, model_inputs, corpus, carry, error)
-        if failure is None:
-            return candidate, new_carry, None, True
-        if failure["reason"] == "summary_empty" and not expect_content:
-            return "", carry, None, True
+        if failure is None or (failure["reason"] == "summary_empty" and not expect_content):
+            return candidate, new_carry, None
         error = failure
-    invalid = error is not None and error["reason"] == "summary_invalid_schema"
     log_model_issue(
         summary.SCOPE,
         "validation",
-        action="propagate" if invalid else "skip",
+        action="fallback",
         field="episode_summary",
         attempt=_EXTRACTION_ATTEMPTS,
     )
-    if invalid:
-        raise ModelError("Episode summary requires episode_summary")
-    return "", carry, error, True
+    return "", carry, error
 
 
 def _kind(
@@ -369,6 +362,7 @@ def extract_episode(
     entry_types: Iterable[str] | None = None,
     checkpoint: dict[str, Any] | None = None,
     on_window: Callable[[dict[str, Any]], None] | None = None,
+    last_attempt: bool = False,
 ) -> dict:
     """Extract drafts and retry failed evidence checks with model feedback.
 
@@ -459,9 +453,17 @@ def extract_episode(
             for note in agent_notes
         ]
     sources = messages + previous_messages
+    # S1 may split independent work within one conversation. Keep full history for
+    # draft attribution, but exclude it from both summary input and numeric evidence.
+    switched = (episode.get("boundary") or {}).get("continues_previous") is False
+    evidence = messages if switched else sources
     corpus = "\n".join(
-        [row.get("content") or "" for row in sources]
-        + [item["text"] for row in sources for item in _attachment_inputs(row)]
+        [summary.without_ordinals(row.get("content") or "") for row in evidence]
+        + [
+            summary.without_ordinals(item["text"])
+            for row in evidence
+            for item in _attachment_inputs(row)
+        ]
     )
 
     kinds = [kind for kind in _KIND_ORDER if kind in enabled]
@@ -490,6 +492,8 @@ def extract_episode(
                 episode.get("space_id"),
                 sources,
                 previous_summary,
+                episode.get("episode_summary"),
+                switched,
                 anchors,
                 index_map.aliases,
                 input_budget,
@@ -497,6 +501,8 @@ def extract_episode(
                 kinds,
                 LIMITS,
                 extraction_prompt(kinds),
+                summary.BATCH_BRIEFING,
+                summary.WINDOW_BRIEFING,
                 (experience_review.prompt(), sample) if experience.KIND in enabled else None,
                 models,
                 [[row["id"] for row in window] for window in windows],
@@ -617,6 +623,12 @@ def extract_episode(
             check_chatter = not held and not _has_extra_evidence(
                 window, has_context=bool(index > 1 or window_prior or previous_summary)
             )
+            # A switched Episode has no summary history. Budget its own input before
+            # the Experience window shares its allowance with the previous messages.
+            summary_window = window
+            if switched and window_prior:
+                summary_window = deepcopy(window)
+                _bounded_input([], summary_window, input_budget)
             originals: dict[str, dict[str, str]] = {}
             removed = _bounded_input(
                 window_prior,
@@ -689,6 +701,14 @@ def extract_episode(
                         evidence,
                     )
                 ] = key
+            summary_inputs = model_inputs
+            if switched and index == 1:
+                summary_inputs = {
+                    **model_inputs,
+                    "episode": summary_window,
+                    "prior": [],
+                    "previous_summary": "",
+                }
             # An empty summary is valid until another task supplies drafts. Preserve
             # the result across retries, and only repair it once the drafts are known.
             summary_error = None
@@ -700,7 +720,7 @@ def extract_episode(
                         contextvars.copy_context().run,
                         _summary_once,
                         hub,
-                        model_inputs,
+                        summary_inputs,
                         corpus,
                         carry,
                         None,
@@ -713,7 +733,10 @@ def extract_episode(
                 try:
                     outcome = future.result()
                 except Exception as exc:  # a kind that failed is re-asked by the retry
-                    failures.append(exc)
+                    if key == "summary" and last_attempt and isinstance(exc, ModelRequestError):
+                        summary_error = {"reason": "summary_request_failed"}
+                    else:
+                        failures.append(exc)
                     continue
                 if key == "summary":
                     window_summary, window_carry, summary_error = outcome
@@ -751,22 +774,45 @@ def extract_episode(
                 )
                 raise failures[0]
 
-            if summary_error is not None and (
-                summary_error["reason"] != "summary_empty" or window_drafts or window_dropped
+            if (
+                summary_error
+                and summary_error["reason"] == "summary_empty"
+                and not (window_drafts or window_dropped)
             ):
-                # The summary was sent before the drafts were known: an empty one is only a
-                # failure when the window had something to summarise. The first failure is the
-                # feedback of the repair, which uses the remaining attempts.
-                window_summary, window_carry, summary_error, _ = _summary(
-                    hub,
-                    model_inputs,
-                    corpus,
-                    carry,
-                    bool(window_drafts or window_dropped),
-                    error=summary_error,
-                )
+                summary_error = None
+            if summary_error and summary_error["reason"] != "summary_request_failed":
+                try:
+                    window_summary, window_carry, summary_error = _repair_summary(
+                        hub,
+                        summary_inputs,
+                        corpus,
+                        carry,
+                        bool(window_drafts or window_dropped),
+                        summary_error,
+                    )
+                except ModelRequestError:
+                    if not last_attempt:
+                        # As for the initial parallel call, keep the successful kinds.
+                        save_window(
+                            index,
+                            window_drafts,
+                            window_notes,
+                            window_dropped,
+                            "",
+                            carry,
+                            finished,
+                            False,
+                        )
+                        raise
+                    summary_error = {"reason": "summary_request_failed"}
             if summary_error:
-                window_notes.append(summary_error)
+                window_notes.append(
+                    {
+                        **summary_error,
+                        "window": index,
+                        **({"fallback": "running"} if summary_text else {}),
+                    }
+                )
             summary_done = True
             save_window(
                 index,
@@ -825,6 +871,15 @@ def extract_episode(
                 request = member_samples.get(str(member["message_id"]), "")
                 if request != sample:
                     draft["user_language_sample"] = request
+    # Only reviewed drafts can supply an excerpt. A preceding Episode is a different
+    # retrieval record and must never be projected as this Episode's summary.
+    if drafts:
+        source = "later_window"
+        if not summary_text:
+            summary_text, source = summary.recover(episode, drafts, messages)
+        for note in notes:
+            if note["reason"].startswith("summary_"):
+                note.setdefault("fallback", source)
     result.update(
         episode_summary=summary_text if drafts else "",
         drafts=drafts,

@@ -282,13 +282,14 @@ _FORMATION_COUNT = f"""(SELECT COUNT(*) FROM add_jobs j
            AS staged_since_last_formation,"""
 
 
-def read_space(lock: bool) -> str:
+def read_space(lock: bool, *, shared: bool = False) -> str:
     # Only the unlocked Formation scan needs the backlog count. Writers take this
     # lock before every publication, so avoid visiting add_jobs for the Space gate.
+    mode = "FOR KEY SHARE OF s" if shared else "FOR UPDATE OF s"
     return f"""SELECT s.*, s.clear_time AS cleared_at, s.last_formation_time AS last_formation_at,
            {"" if lock else _FORMATION_COUNT}
            clock_timestamp() AS commit_clock
-    FROM spaces s WHERE s.id = %s {"FOR UPDATE OF s" if lock else ""}"""
+    FROM spaces s WHERE s.id = %s {mode if lock else ""}"""
 
 
 STAGED_SPACE_IDS = f"SELECT DISTINCT space_id FROM add_jobs WHERE {staged_jobs()} ORDER BY space_id"
@@ -426,9 +427,6 @@ REMOVE_SPACE_TOPICS = "DELETE FROM topics WHERE space_id = %s RETURNING id"
 LOCK_SPACE_FOR_CLEAR = "SELECT clock_timestamp() AS cleared_at FROM spaces WHERE id = %s FOR UPDATE"
 
 
-REMOVE_TOPICS = "DELETE FROM topics WHERE id = ANY(%s::text[]) RETURNING id, space_id"
-
-
 # ---------- Messages, conversation locks and Add acceptance ----------
 
 
@@ -460,9 +458,11 @@ def insert_message(schema: str) -> str:
 CURRENT_TIME = "SELECT clock_timestamp() AS current_time"
 
 
+# The storage API keeps project_id fixed. Clear and delete take FOR UPDATE,
+# while Formation can advance last_formation_time during Add.
 LOCK_ACCEPTANCE_SPACES = """SELECT s.id, s.project_id, s.resource_bindings
 FROM spaces s WHERE s.id = ANY(%s::text[])
-ORDER BY s.id FOR SHARE OF s"""
+ORDER BY s.id FOR KEY SHARE OF s"""
 
 
 CONVERSATION_SEQUENCES = """SELECT COALESCE(MAX(message_seq), 0) AS last_seq,
@@ -867,9 +867,6 @@ def _rank_progress(*, include_unfiled: bool = False) -> str:
     )"""
 
 
-SELECTED_TOPIC_IDS = f"SELECT t.id FROM topics t WHERE {SELECTED_TOPICS}"
-
-
 COMMIT_TOPIC_HEADERS = f"""SELECT t.id, t.space_id, t.topic_name, t.topic_summary,
     t.topic_description, t.version, t.extra, t.embedding IS NOT NULL AS embedding
     FROM topics t WHERE {SELECTED_TOPICS}"""
@@ -975,6 +972,7 @@ WHERE e.space_id=%s AND e.id=ANY(%s)
 
 FORMATION_PLANS = """SELECT episode_id, organize_result->'formation_plan' AS plan FROM add_jobs
 WHERE space_id=%s AND organize_result ? 'formation_plan'
+AND (%s::text[] IS NULL OR episode_id = ANY(%s::text[]))
 ORDER BY episode_id FOR UPDATE"""
 
 
@@ -989,7 +987,7 @@ WHERE organize_result ? 'formation_plan' ORDER BY space_id"""
 
 HAS_FORMATION_PLAN = """SELECT id FROM spaces WHERE id=%s AND EXISTS(
     SELECT 1 FROM add_jobs WHERE space_id=%s AND organize_result ? 'formation_plan')
-FOR UPDATE"""
+FOR KEY SHARE"""
 
 
 MERGE_ORGANIZE_RESULT = """UPDATE add_jobs SET organize_result = organize_result || %s::jsonb
@@ -1046,6 +1044,37 @@ RETAINED_VECTORS = """SELECT id, content, embedding::text AS vector,
 WHERE %s = ANY(topic_ids) AND id = ANY(%s) AND embedding IS NOT NULL"""
 
 
+# Follow only the affected families. Physical parents include conflicts and
+# flattened history. Logical links also reach split successors and retained rules.
+# UNION over IDs terminates even with reciprocal links.
+DECISION_WRITE_SCOPE = """WITH RECURSIVE family(id) AS (
+    SELECT unnest(%(ids)s::text[])
+    UNION
+    SELECT edge.id FROM family f
+    JOIN project_entries e ON e.id=f.id AND e.space_id=%(space)s AND e.entry_type='decision'
+    CROSS JOIN LATERAL (
+        SELECT e.parent_decision_id::text AS id
+        UNION ALL SELECT e.extra->>'successor_id'
+        UNION ALL SELECT value FROM jsonb_each_text(e.extra->'topic_successors')
+        UNION ALL SELECT jsonb_array_elements_text(
+            e.extra->'partial_replacement'->'retained_ids')
+        UNION ALL SELECT child.id FROM project_entries child
+            WHERE child.space_id=e.space_id AND child.parent_decision_id=e.id
+            AND child.entry_type='decision'
+    ) edge WHERE edge.id IS NOT NULL
+)
+SELECT e.id, e.topic_ids FROM family f JOIN project_entries e ON e.id=f.id
+WHERE e.space_id=%(space)s AND e.entry_type='decision'"""
+
+
+LOCK_PUBLICATION_ENTRIES = """SELECT id, topic_ids FROM project_entries
+WHERE space_id=%s AND id=ANY(%s::text[]) ORDER BY id FOR UPDATE"""
+
+
+LOCK_BATCH_JOBS = """SELECT episode_id FROM add_jobs WHERE space_id=%s AND episode_id=ANY(%s)
+ORDER BY episode_id FOR UPDATE"""
+
+
 BOUND_TOPICS = """SELECT t.id FROM topics t WHERE t.space_id=%s AND t.id=ANY(%s)
 ORDER BY t.id FOR UPDATE OF t"""
 
@@ -1097,7 +1126,7 @@ WHERE episode_id = ANY(%s::text[])
 
 
 ADVANCE_FORMATION = """UPDATE spaces SET last_formation_time = %s
-WHERE id = %s"""
+WHERE id = %s AND (last_formation_time IS NULL OR last_formation_time < %s)"""
 
 
 FORMATION_HELD = """SELECT 1 FROM add_jobs WHERE episode_id=%s AND space_id=%s
@@ -1398,9 +1427,11 @@ def decision_statements(*, lock: bool) -> str:
            extra->'sources'->0->>'author_name' AS author_name,
            extra->'sources'->0->>'author_role' AS author_role
     FROM project_entries WHERE space_id=%s AND entry_type='decision'
-    AND ((%s AND {_LIVE_DECISION}) OR id=ANY(%s::text[]))
-    ORDER BY chat_time,id"""
-    return statement + (" FOR UPDATE" if lock else "")
+    AND ((%s AND {_LIVE_DECISION}) OR id=ANY(%s::text[]))"""
+    if lock:
+        # Lock in the same order as other Entry writers, then restore business order.
+        statement = f"SELECT * FROM ({statement} ORDER BY id FOR UPDATE) AS held"
+    return statement + " ORDER BY chat_time,id"
 
 
 # Formation replays original drafts only. Follow retained IDs across successive
@@ -1871,6 +1902,18 @@ def get_merged_decision(schema: str) -> str:
     ORDER BY e.id LIMIT 1"""
 
 
+def decision_topic_ids(schema: str) -> str:
+    return f"""SELECT e.space_id, e.topic_ids FROM {schema}.project_entries e
+    JOIN {schema}.spaces s ON s.id = e.space_id
+    WHERE e.id = %s AND e.entry_type = 'decision' AND e.status = %s AND e.update_time = %s
+    FOR KEY SHARE OF s"""
+
+
+def lock_rank_topics(schema: str) -> str:
+    return f"""SELECT id FROM {schema}.topics
+    WHERE space_id = %s AND id = ANY(%s) ORDER BY id FOR NO KEY UPDATE"""
+
+
 def update_decision(schema: str) -> str:
     return f"""WITH updated AS (
         UPDATE {schema}.project_entries SET content = %s,
@@ -1885,6 +1928,51 @@ def update_decision(schema: str) -> str:
         DELETE FROM {schema}.project_entries c USING updated
         WHERE c.parent_decision_id = updated.id AND c.status = %s)
     SELECT topic_ids FROM updated"""
+
+
+def lock_removal_spaces(schema: str, *, exclusive: bool) -> str:
+    mode = "UPDATE" if exclusive else "KEY SHARE"
+    return f"""SELECT id FROM {schema}.spaces
+    WHERE id IN (SELECT space_id FROM {schema}.topics WHERE id = ANY(%s))
+    ORDER BY id FOR {mode}"""
+
+
+def removal_jobs(schema: str, *, lock: bool) -> str:
+    # A Formation owner can be outside the Episodes assigned to a removed Topic.
+    return f"""SELECT j.episode_id FROM {schema}.add_jobs j
+    WHERE j.episode_id IN (
+        SELECT id FROM {schema}.episodes
+        WHERE space_id = ANY(%(spaces)s) AND topic_ids && %(topics)s::text[]
+        UNION ALL
+        SELECT episode_id FROM {schema}.add_jobs
+        WHERE space_id = ANY(%(spaces)s) AND organize_result ? 'formation_plan'
+          AND EXISTS (
+            SELECT 1 FROM jsonb_array_elements(
+                organize_result->'formation_plan'->'assignments') a
+            WHERE a->'topic'->>'id' = ANY(%(topics)s))
+    ) ORDER BY j.episode_id {"FOR UPDATE OF j" if lock else ""}"""
+
+
+def lock_removal_topics(schema: str) -> str:
+    return f"""SELECT id, space_id FROM {schema}.topics
+    WHERE space_id = ANY(%(spaces)s) AND id = ANY(%(topics)s) ORDER BY id FOR UPDATE"""
+
+
+def lock_removal_entries(schema: str) -> str:
+    # Include children affected by ON DELETE CASCADE even if their own arrays differ.
+    return f"""WITH affected AS (
+        SELECT id FROM {schema}.project_entries WHERE topic_ids && %s::text[]
+    ) SELECT id FROM {schema}.project_entries
+    WHERE id IN (
+        SELECT id FROM affected
+        UNION ALL
+        SELECT c.id FROM {schema}.project_entries c JOIN affected p ON p.id=c.parent_decision_id
+    ) ORDER BY id FOR UPDATE"""
+
+
+def lock_removal_episodes(schema: str) -> str:
+    return f"""SELECT id FROM {schema}.episodes WHERE topic_ids && %s::text[]
+    ORDER BY id FOR NO KEY UPDATE"""
 
 
 def delete_topics(schema: str) -> str:
@@ -2613,17 +2701,37 @@ def _overview_queues(schema: str, *, scoped: bool = False) -> str:
     Publishing overview_done removes only this Topic, in the header transaction.
     """
     prefix = f"{schema}." if schema else ""
+    # Keep one narrow row per job, including predecessors with no pending fields.
+    # Otherwise every recursive join can sort or hash the full drafts and Topic history.
     return f"""active_jobs AS (
-        SELECT episode_id,space_id,accept_time,organize_result->'s4_hot' AS hot,
+        SELECT episode_id,space_id,accept_time,r.s4_hot AS hot,
             CASE WHEN stage=4 THEN previous_episode_id END AS prior,
-            CASE WHEN stage=4 THEN organize_result->'topic_plan'
-                 ELSE organize_result->'formation_plan' END AS plan,
-            organize_result->'s4_overview_holder' AS holder,
+            (plan->>'s4_started_at')::float8 AS started,
+            r.s4_overview_holder AS holder,
             CASE WHEN stage=4 AND lease_until>now() THEN lease_token
-                 WHEN stage=5 AND (organize_result#>>'{{formation_run,until}}')::float8
-                    > extract(epoch from now()) THEN organize_result#>>'{{formation_run,token}}'
-            END AS token
+                 WHEN stage=5 AND (r.formation_run->>'until')::float8
+                    > extract(epoch from now()) THEN r.formation_run->>'token'
+            END AS token,
+            ARRAY(
+                SELECT jsonb_build_object('tid',a#>>'{{topic,id}}','field',field)
+                FROM jsonb_array_elements(plan->'assignments') a
+                CROSS JOIN (VALUES ('topic_summary'),('topic_description')) f(field)
+                WHERE nullif(plan->'attachment','null'::jsonb)<>'{{}}'::jsonb
+                  AND a->>'overview_done' IS DISTINCT FROM 'true'
+                  AND a#>>'{{topic,id}}' IS NOT NULL
+                  AND NOT coalesce(a->'overview_fields' ? field,false)
+            ) AS tickets
         FROM {prefix}add_jobs
+        -- Extract from the large JSON value once. A non-object, like SQL NULL,
+        -- supplies no plan but must not drop the predecessor or fail the poll.
+        CROSS JOIN LATERAL jsonb_to_record(
+            jsonb_path_query_first(organize_result, 'strict $ ? (@.type() == "object")')
+        ) AS r(
+            topic_plan jsonb,formation_plan jsonb,s4_hot jsonb,
+            s4_overview_holder jsonb,formation_run jsonb)
+        CROSS JOIN LATERAL (
+            SELECT CASE WHEN stage=4 THEN r.topic_plan ELSE r.formation_plan END AS plan
+        ) AS selected
         WHERE {"space_id=%s AND" if scoped else ""}
           (stage=4 OR (stage=5 AND organize_result ? 'formation_plan'
             AND (coalesce((organize_result#>>'{{formation_run,failures}}')::int,0)<3
@@ -2631,23 +2739,20 @@ def _overview_queues(schema: str, *, scoped: bool = False) -> str:
     ), overview_order(episode_id,entered,depth) AS (
         -- A restored or reattached predecessor may now have a later timestamp
         -- than its successor. Never let that successor block its own S4 gate.
-        SELECT j.episode_id,(j.plan->>'s4_started_at')::float8,0
+        SELECT j.episode_id,j.started,0
         FROM active_jobs j
         WHERE NOT EXISTS (SELECT FROM active_jobs p WHERE p.episode_id=j.prior)
         UNION ALL
-        SELECT j.episode_id,greatest(p.entered,(j.plan->>'s4_started_at')::float8),p.depth+1
+        SELECT j.episode_id,greatest(p.entered,j.started),p.depth+1
         FROM active_jobs j JOIN overview_order p ON p.episode_id=j.prior
     ), overview_positions AS MATERIALIZED (
-        SELECT episode_id,a#>>'{{topic,id}}' AS tid,field,
-            row_number() OVER (PARTITION BY space_id,a#>>'{{topic,id}}',field ORDER BY
-                (holder->>'token'=token AND holder->'fields'->(a#>>'{{topic,id}}') ? field) IS TRUE DESC,
+        SELECT episode_id,tid,field,
+            row_number() OVER (PARTITION BY space_id,tid,field ORDER BY
+                (holder->>'token'=token AND holder->'fields'->tid ? field) IS TRUE DESC,
                 entered NULLS FIRST,depth,accept_time,episode_id) AS pos
         FROM active_jobs JOIN overview_order USING (episode_id)
-        CROSS JOIN LATERAL jsonb_array_elements(plan->'assignments') a
-        CROSS JOIN (VALUES ('topic_summary'),('topic_description')) f(field)
-        WHERE nullif(plan->'attachment','null'::jsonb)<>'{{}}'::jsonb
-          AND a->>'overview_done' IS DISTINCT FROM 'true' AND a#>>'{{topic,id}}' IS NOT NULL
-          AND NOT coalesce(a->'overview_fields' ? field,false)
+        CROSS JOIN LATERAL unnest(tickets) ticket
+        CROSS JOIN LATERAL (SELECT ticket->>'tid' AS tid,ticket->>'field' AS field) f
     )"""
 
 
@@ -2788,7 +2893,7 @@ def _edit_queues(schema: str, *, scoped: bool = False) -> str:
 
 def _ready_edit() -> str:
     # If a multi-root edit is blocked, only independent work in the saved
-    # plan may proceed. acquire() rechecks this snapshot under the Space lock.
+    # plan may proceed. acquire() rechecks the queue after locking its targets.
     return f"""AND ((
             NOT EXISTS (SELECT FROM overview_positions p WHERE p.episode_id=j.episode_id AND p.pos>1)
             AND NOT EXISTS (SELECT FROM waiting_ops WHERE episode_id=j.episode_id))
@@ -3037,7 +3142,17 @@ WHERE episode_id=%s AND stage=5"""
 SAVE_ENTRY_CHECKPOINT = """UPDATE add_jobs SET organize_result = organize_result || %s::jsonb
 WHERE episode_id=%s AND stage=4 AND lease_token=%s AND lease_until > clock_timestamp()"""
 
-# Order under the same short Space gate used for commits. No advisory/session lock.
+# One owner can request several queue positions, even for entries that do not
+# exist yet. Sort the actual lock IDs, independent of call-site or entry order.
+HOT_OWNER = """SELECT organize_result->'s4_hot' AS hot FROM add_jobs
+WHERE episode_id=%s AND space_id=%s AND organize_result ? 's4_hot' FOR UPDATE"""
+
+LOCK_HOT_TARGETS = """SELECT pg_advisory_xact_lock(lock_id) FROM (
+    SELECT DISTINCT hashtextextended(
+        jsonb_build_array(current_schema(), 's4_hot', %s::text, target)::text, 0) AS lock_id
+    FROM unnest(%s::text[]) AS keys(target) ORDER BY lock_id
+) AS locks"""
+
 HOT_DECISION_PARENTS = """SELECT id,parent_decision_id FROM project_entries
 WHERE space_id=%s AND entry_type='decision' AND status=1 AND parent_decision_id IS NOT NULL
 AND id=ANY(%s::text[])"""
