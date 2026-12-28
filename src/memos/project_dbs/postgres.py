@@ -61,8 +61,8 @@ from memos.project_dbs.postgres_rows import (
     topic_from_row,
 )
 from memos.project_dbs.postgres_writer import (
-    forget_topics,
     refresh_topic_ranks,
+    remove_topics,
     tuple_cursor,
     write_change_set,
 )
@@ -539,32 +539,37 @@ class PostgresProjectDB(BaseProjectDB):
         if expected_update_time.tzinfo is None:
             raise ValueError("expected_update_time must be timezone-aware")
         with self._tx() as cur:
-            # The conflicts go only when the decision was updated.
+            # Rank refresh writes all member Topics. Take them before the Decision,
+            # in the same order as publication, even for a shared Decision.
+            target = (decision_id, int(EntryStatus.ACTIVE), expected_update_time)
+            cur.execute(sql.decision_topic_ids(self.schema), target)
+            scope = cur.fetchone()
+            if scope is None:
+                raise UpdateConflictError(
+                    f"Decision {decision_id} changed since {expected_update_time.isoformat()}"
+                )
+            cur.execute(sql.lock_rank_topics(self.schema), scope)
+            locked = {row[0] for row in cur.fetchall()}
             cur.execute(
                 sql.update_decision(self.schema),
-                (content, embedding, decision_id, int(EntryStatus.ACTIVE), expected_update_time,
-                 int(EntryStatus.CONFLICT)),
-            )  # fmt: skip
+                (content, embedding, *target, int(EntryStatus.CONFLICT)),
+            )
             row = cur.fetchone()
-            if row is None:
+            # A move can add a Topic while we wait without changing the content
+            # timestamp. Roll back rather than take more Topic locks after the Entry.
+            if row is None or not locked.issuperset(row[0] or []):
                 raise UpdateConflictError(
                     f"Decision {decision_id} changed since {expected_update_time.isoformat()}"
                 )
             refresh_topic_ranks(cur, list(row[0] or []), self.schema)  # its open conflicts are gone
 
     def delete_topics(self, topic_ids: list[str]) -> None:
-        if not topic_ids:
-            return
-        with self._tx() as cur:
-            # An entry or Episode can belong to several Topics: a deleted Topic is taken out of
-            # the array, and a row left with no Topic is removed (children follow their decision).
-            forget_topics(cur, list(topic_ids), self.schema)
-            cur.execute(sql.delete_topics(self.schema), (list(topic_ids),))
+        remove_topics(self._tx, topic_ids, self.schema)
 
     def clear_space(self, space_id: str) -> None:
         with self._tx() as cur:
-            # FOR UPDATE waits for in-flight write_change_set (FOR KEY SHARE) and Add
-            # acceptance (FOR SHARE) on this space.
+            # FOR UPDATE waits for write_change_set and Add acceptance, both of which hold
+            # FOR KEY SHARE on this space.
             if not self._lock_space(cur, space_id, exclusive=True):
                 raise SpaceNotFoundError(f"Space not found: {space_id}")
             self._lock_space_jobs(cur, space_id)
