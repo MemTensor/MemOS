@@ -60,13 +60,20 @@ describe("storage/keyword.prepareFtsMatch", () => {
 });
 
 describe("storage/keyword.extractPatternTerms", () => {
-  it("returns 2-char ASCII tokens (not 1-char, not ≥3)", () => {
-    const out = extractPatternTerms("up   docker py be do");
-    expect(out).toContain("up");
-    expect(out).toContain("py");
-    expect(out).toContain("be");
-    expect(out).toContain("do");
+  it("returns 2-char content/tech ASCII tokens while filtering English function words", () => {
+    const out = extractPatternTerms("go docker py ts db v2 we do us is or to of in on at it be up");
+    expect(out).toEqual(expect.arrayContaining(["go", "py", "ts", "db", "v2"]));
     expect(out).not.toContain("docker");
+    for (const stop of ["we", "do", "us", "is", "or", "to", "of", "in", "on", "at", "it", "be", "up"]) {
+      expect(out).not.toContain(stop);
+    }
+  });
+
+  it("drops 2-letter English stopwords from natural-language questions", () => {
+    expect(extractPatternTerms("what do we usually talk about")).toEqual([]);
+    expect(extractPatternTerms("how is our ci setup on go")).toEqual(
+      expect.arrayContaining(["ci", "go"]),
+    );
   });
 
   it("emits CJK bigrams over each CJK run", () => {

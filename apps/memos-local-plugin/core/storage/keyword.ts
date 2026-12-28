@@ -34,6 +34,14 @@ const EXACT_IDENTIFIER_TOKEN = /[A-Za-z0-9_:-]{12,}/g;
  * Exact two-character queries are still kept below, preserving names.
  */
 const CJK_PATTERN_NOISE = /[我你他她它的了呢吗么还记得是有想请问谁哪帮]/u;
+/**
+ * High-frequency 2-letter English function words that match huge slices of
+ * English traces via `LIKE '%xx%'` and crowd out semantic hits at score 1.0.
+ */
+const ASCII_PATTERN_STOPWORDS = new Set([
+  "am", "an", "as", "at", "be", "by", "do", "he", "if", "in", "is", "it",
+  "me", "my", "no", "of", "on", "or", "so", "to", "up", "us", "we",
+]);
 
 export type FtsTokenizerMode = "trigram" | "cjk";
 
@@ -156,10 +164,11 @@ export function extractPatternTerms(query: string): string[] {
   const cleaned = String(query).replace(PUNCT, " ");
   const out = new Set<string>();
 
-  // Short ASCII tokens (length === 2). Length 1 is too noisy.
+  // Short ASCII tokens (length === 2). Length 1 and English function words are too noisy.
   for (const tok of cleaned.split(/\s+/).filter(Boolean)) {
     if (tok.length === PATTERN_MIN && /[^\u4e00-\u9fff]/.test(tok)) {
-      out.add(tok.toLowerCase());
+      const lower = tok.toLowerCase();
+      if (!ASCII_PATTERN_STOPWORDS.has(lower)) out.add(lower);
     }
   }
 
