@@ -1873,6 +1873,18 @@ def get_merged_decision(schema: str) -> str:
     ORDER BY e.id LIMIT 1"""
 
 
+def decision_topic_ids(schema: str) -> str:
+    return f"""SELECT e.space_id, e.topic_ids FROM {schema}.project_entries e
+    JOIN {schema}.spaces s ON s.id = e.space_id
+    WHERE e.id = %s AND e.entry_type = 'decision' AND e.status = %s AND e.update_time = %s
+    FOR KEY SHARE OF s"""
+
+
+def lock_rank_topics(schema: str) -> str:
+    return f"""SELECT id FROM {schema}.topics
+    WHERE space_id = %s AND id = ANY(%s) ORDER BY id FOR NO KEY UPDATE"""
+
+
 def update_decision(schema: str) -> str:
     return f"""WITH updated AS (
         UPDATE {schema}.project_entries SET content = %s,
