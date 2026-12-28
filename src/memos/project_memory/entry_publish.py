@@ -24,7 +24,7 @@ from .add_commit import (
 )
 from .add_index import index_changeset
 from .add_merge import attach_metadata, prepare_merge
-from .add_store import json_value, load_episode
+from .add_store import json_value, load_episode_header
 from .config import enabled_entry_types, s4_settings
 from .entry_budget import remaining
 from .entry_conflicts import emit, lock_space, observe, retryable, start_s4
@@ -189,7 +189,7 @@ def _progress(ctx: StepContext, changes: dict, job: AddJob | None, run: Formatio
     field = "formation_plan" if run else "topic_plan"
     with ctx.store.transaction() as cur:
         scope = lock_space(cur, space, owner, "formation_publish" if run else "publish")
-        row = load_episode(cur, owner, lock=True)
+        row = load_episode_header(cur, owner, lock=True)
         if not row or row["space_id"] != space:
             raise EpisodeFenceError("S4 owner no longer belongs to this Space")
         _fence(scope, row["accept_time"])

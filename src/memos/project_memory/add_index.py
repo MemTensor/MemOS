@@ -252,7 +252,12 @@ def index_changeset(
     batch = out.get("decision_batch")
     if batch:
         for key, row in batch["rows"].items():
-            if key in batch.get("joins", {}) or key in batch.get("joined_replays", {}):
+            # A stored join target can change or disappear before commit.
+            # Same-batch joins never need a standalone fallback vector.
+            target = batch.get("joins", {}).get(key)
+            if (target and target not in batch["snapshot"]) or key in batch.get(
+                "joined_replays", {}
+            ):
                 continue
             if key not in batch["snapshot"] and not row.get("embedding"):
                 texts.append(decision_text(row))

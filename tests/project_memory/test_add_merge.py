@@ -353,7 +353,7 @@ def test_an_agent_report_of_other_progress_stays_in_the_timeline():
     assert contents == ["README 已更新"]
 
 
-def test_an_earlier_agent_restatement_is_not_progress():
+def test_timeline_insert_is_independent_of_a_later_decision():
     plan = plan_for({"kind": "decision", "content": "Export CSV."})
     episode = plan["assignments"][0]["episodes"][0]
     decision = episode["drafts"][0]
@@ -374,7 +374,25 @@ def test_an_earlier_agent_restatement_is_not_progress():
 
     change = plan_new_entries(plan)
 
-    assert change["topics"][0]["topic"]["timeline"] == []
+    (event,) = change["topics"][0]["topic"]["timeline"]
+    assert event["content"] == "Export CSV."
+    assert change["draft_entries"]["report"]["entries"] == [event["id"]]
+
+
+def test_timeline_distinct_drafts_can_share_a_quote_and_replay_without_edits():
+    plan = plan_for({"kind": "timeline", "content": "Export deployed."})
+    assignment = plan["assignments"][0]
+    drafts = assignment["episodes"][0]["drafts"]
+    drafts[0]["quote"] = "Export deployed, search restored."
+    drafts.append(dict(drafts[0], draft_id="other", content="Search restored."))
+
+    first = prepare_merge(Writer(), plan)
+    stored = first["topics"][0]["topic"]["timeline"]
+    assert {r["content"] for r in stored} == {"Export deployed.", "Search restored."}
+    assignment["topic"]["timeline"] = deepcopy(stored)
+    again = prepare_merge(Writer(), plan)
+    assert again["topics"][0]["topic"]["timeline"] == stored
+    assert again["topics"][0]["append"]["timeline"] == []
 
 
 def test_experience_rows_in_the_previous_shape_are_still_read():

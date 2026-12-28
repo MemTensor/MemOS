@@ -49,7 +49,15 @@ def cards(add_store, space):
 
 
 def prepare(
-    store, space, did, *replies, topics="A", sibling=None, conversation_id=None, draft=None
+    store,
+    space,
+    did,
+    *replies,
+    topics="A",
+    sibling=None,
+    conversation_id=None,
+    draft=None,
+    retry=None,
 ):
     plan = plan_with()
     plan.update(space_id=space, attachment={"created_topic_ids": []})
@@ -66,7 +74,7 @@ def prepare(
         if sibling:
             ep["drafts"].append({**ep["drafts"][0], "draft_id": "zzz"})
             plan["entry_routes"]["zzz"] = list(topics)
-    calls = iter([list(replies), [sibling]])
+    calls = iter([list(replies), [retry or sibling]])
     return prepare_merge(Hub(lambda ids: next(calls)), plan, store=store)
 
 
@@ -113,7 +121,8 @@ def test_confirmation_rechecks_only_attested_content(cards, space, changed):
     stale = prepare(cards, space, "cf", {**action("X"), "confirmed_fields": ["apply_steps"]})
     fields = {"apply_steps": "替换"} if changed else {"why": "补充"}
     assert write(cards, prepare(cards, space, "new", change(**fields))) == []
-    assert write(cards, stale) == []
+    failures = write(cards, stale)
+    assert bool(failures) is changed
     data = stored(cards)["extra"]
     assert len(data["sources"]) == (1 if changed else 2)
     assert data["item_version"] == 2
@@ -264,12 +273,15 @@ def test_split_authorizes_new_evidence_without_requiring_historical_episode(
             add_commit._bound_episodes(cur, changes, plan)
 
 
-def test_invalid_branch_scope_does_not_change_or_duplicate_a_card(cards, space):
+def test_invalid_branch_scope_preserves_draft_without_changing_shared_card(cards, space):
     share(cards)
     changes = prepare(cards, space, "local", {**change(why="仅限 A"), "topic_ids": ["C"]})
     assert not write(cards, changes)
-    assert changes["draft_entries"]["local"]["dropped"]
-    assert under(cards, "A")["id"] == under(cards, "B")["id"] == "X"
+    (key,) = changes["draft_entries"]["local"]["entries"]
+    assert key not in ("X", "Y")
+    assert stored(cards, key)["topic_ids"] == ["A"]
+    assert stored(cards, "X")["extra"]["item_version"] == 1
+    assert under(cards, "B")["id"] == "X"
 
 
 def test_two_deferred_edits_do_not_turn_queue_wait_into_a_conflict(cards, space, monkeypatch):
@@ -490,3 +502,87 @@ def test_queued_edit_can_still_create_its_branch_if_no_split_yet(cards, space, m
     assert under(cards, "B")["id"] == "X"
     assert not under(cards, "B")["extra"]["card"]["why"]
     assert under(cards, "A")["extra"]["card"]["why"] == "排队更新"
+
+
+def test_rewrite_preserves_initial_topic_scope_when_model_only_returns_text(cards, space):
+    share(cards)
+    partial = {**action("X", "update"), "topic_ids": ["A"]}
+    retry = {"target_id": "X", "card": {"apply_steps": "只更新 A"}}
+    changes = prepare(cards, space, "local", partial, topics="AB", retry=retry)
+    assert not write(cards, changes)
+    assert under(cards, "A")["extra"]["card"]["apply_steps"] == "只更新 A"
+    assert under(cards, "B")["extra"]["card"]["apply_steps"] == "检查连接池"
+
+
+def test_invalid_rewrite_persists_draft_under_the_original_version_fence(cards, space):
+    first = action("X", "update")
+    fallback = prepare(cards, space, "edit", first, retry=first)
+    assert not write(cards, fallback)
+    row = stored(cards)["extra"]
+    assert row["item_version"] == 2
+    assert row["history"][0]["card"]["apply_steps"] == "检查连接池"
+    assert row["card"]["apply_steps"] == "先查连接池上限"
+    assert row["sources"][-1]["conversation_id"] == "edit"
+
+
+@pytest.mark.parametrize(
+    "race", ["confirmation", "revision", "reused-id", "chronology", "deleted", "sibling"]
+)
+def test_rebased_experience_preserves_stale_draft_once_without_another_model_call(
+    cards, space, race
+):
+    from memos.project_memory.add_attachment import refresh_topic_plan
+    from memos.project_memory.entry_progress import advance_plan
+
+    if race in {"revision", "reused-id"}:
+        assert not write(cards, prepare(cards, space, "v1", change(why="已修复")))
+        assert not write(cards, prepare(cards, space, "v2", change(why="再次修订")))
+        revision = "X@1" if race == "revision" else "X@0"
+        stale = prepare(cards, space, "pending", {**change(), "target_revision_id": revision})
+        with cards.transaction() as cur:
+            cur.execute(
+                "UPDATE project_entries SET extra=extra-'history',version=version+1 WHERE id='X'"
+            )
+    else:
+        replies = [action("X")]
+        if race == "sibling":
+            replies.append(action("Y"))
+        stale = prepare(cards, space, "pending", *replies)
+        if race == "chronology":
+            with cards.transaction() as cur:
+                cur.execute(
+                    "UPDATE project_entries SET chat_time='2030-01-01',version=version+1 WHERE id='X'"
+                )
+        else:
+            assert not write(cards, prepare(cards, space, "other", change(apply_steps="并行修订")))
+    before = stored(cards)
+    failures = write(cards, stale)
+    assert len(failures) == 1 and failures[0]["draft_ids"] == ["pending"]
+    assert stored(cards) == before
+    plan = plan_with()
+    plan.update(
+        space_id=space, attachment={"created_topic_ids": []}, entry_routes={"pending": ["A"]}
+    )
+    plan["assignments"] = plan["assignments"][:1]
+    ep = plan["assignments"][0]["episodes"][0]
+    ep.update(space_id=space, conversation_id="pending")
+    ep["drafts"][0]["draft_id"] = "pending"
+    advance_plan(plan, stale, failures)
+    assert not ep["drafts"][0]["committed"]
+    if race == "deleted":
+        with cards.transaction() as cur:
+            cur.execute("DELETE FROM project_entries WHERE id='X'")
+    hub = Hub(lambda ids: pytest.fail("Replay must use the extracted draft"))
+    retry = prepare_merge(hub, refresh_topic_plan(cards, plan), store=cards)
+    assert not write(cards, retry)
+    keys = retry["draft_entries"]["pending"]["entries"]
+    if race == "deleted":
+        assert not keys and stored(cards) is None
+    elif race == "sibling":
+        assert not keys and len(stored(cards, "Y")["extra"]["sources"]) == 1
+    else:
+        (key,) = keys
+        assert key not in ("X", "Y") and stored(cards) == before
+        assert stored(cards, key)["extra"]["card"]["apply_steps"] == "先查连接池上限"
+    advance_plan(plan, retry, [])
+    assert ep["drafts"][0]["committed"]

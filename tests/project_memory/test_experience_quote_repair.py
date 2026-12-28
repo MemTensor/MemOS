@@ -156,9 +156,24 @@ def test_review_can_still_reject_a_relocated_draft():
     assert note["reason"] == "experience_review_facts_supported"
 
 
-@pytest.mark.parametrize("kind", ["decision", "timeline"])
-def test_other_entry_types_never_relocate_a_bad_quote(kind):
-    writer = Writer(_output(kind=kind, message_id="ask"))
-    result = extract_episode(writer, {"id": "e"}, _rows(), entry_types=[kind])
+def test_decision_never_relocates_a_bad_quote():
+    writer = Writer(_output(kind="decision", message_id="ask"))
+    result = extract_episode(writer, {"id": "e"}, _rows(), entry_types=["decision"])
     assert not result["drafts"]
     assert result["draft_notes"][0]["reason"] == "quote_not_found"
+
+
+def test_timeline_falls_back_to_the_named_message_even_when_another_matches():
+    from memos.project_memory.add_commit import _assert_witnesses
+
+    messages = _rows()
+    writer = Writer(_output(kind="timeline", message_id="ask"))
+    result = extract_episode(writer, {"id": "e"}, messages, entry_types=["timeline"])
+    (draft,) = result["drafts"]
+    (ref,) = draft["source_refs"]
+    assert ref["message_id"] == "ask"
+    assert draft["sources"][0]["message_ids"] == ["ask"]
+    assert draft["quote"] == messages[0]["content"] != QUOTE
+    assert draft["evidence"] == [{"ref": ref, "quote": draft["quote"]}]
+    assert len(writer.inputs("episode.extract.timeline")) == 1
+    _assert_witnesses(None, {"id": "e", "messages": messages, "drafts": [draft]})

@@ -39,16 +39,10 @@ def _extract(writer, request, quote, prior=()):
         "API 已决定使用 CSV。",
     ],
 )
-def test_no_raw_output_or_decision_even_without_judge(text):
+def test_sourced_report_is_kept_without_regex_filtering(text):
     result = _extract(Writer(_output(text, text)), "请检查导出。", text)
-    assert result["drafts"] == []
-
-
-def test_unsupported_value_never_falls_back_to_quote():
-    quote = '{"status":"success"}'
-    result = _extract(Writer(_output("导出服务已发布 999 个版本。", quote)), "请发布。", quote)
-    assert not result["drafts"]
-    assert result["draft_notes"][0]["reason"] == "timeline_unwitnessed_value"
+    (draft,) = result["drafts"]
+    assert draft["quote"] == draft["content"] == text
 
 
 @pytest.mark.parametrize(
@@ -101,24 +95,6 @@ def test_product_name_in_request_does_not_override_model_language_verdict():
     assert result["drafts"][0]["content"] == quote
 
 
-@pytest.mark.parametrize("broken", ["The service was restored.", '{"status":"ok"}'])
-def test_repair_cannot_change_language_or_copy_raw_output(broken):
-    draft = dict(_output("服务已恢复。", "Service restored.")["drafts"][0], draft_id="d")
-
-    class Repair:
-        def write(self, scope, prompt, inputs):
-            assert "language of the user's input" in prompt
-            return {"draft": {"content": broken}}
-
-    assert repair_draft(Repair(), draft, "retry") == draft
-
-
-def test_raw_json_alone_cannot_witness_a_made_up_event():
-    quote = '{"status":"success"}'
-    writer = Writer(_output("导出已完成。", quote))
-    assert _extract(writer, "请导出报表。", quote)["drafts"] == []
-
-
 def test_user_language_follows_each_turn_and_ignores_technical_names():
     quote = "The build was released."
     writer = Writer(_output(quote, quote))
@@ -135,7 +111,7 @@ def test_unsure_is_not_proof_of_a_state_change():
     assert not _extract(writer, "检查导出。", quote)["drafts"]
 
 
-def test_duplicate_reports_do_not_feed_formation_or_metadata():
+def test_repeated_reports_retain_their_own_sources_until_retrieval():
     request_text = "导出采用 CSV。"
     messages = [
         row("choice", "user", request_text),
@@ -174,11 +150,13 @@ def test_duplicate_reports_do_not_feed_formation_or_metadata():
         }
     )
     result = extract_episode(writer, {"id": "ep"}, messages)
-    assert [(d["kind"], d["content"]) for d in result["drafts"]] == [
-        ("decision", request_text),
-        ("timeline", "导出服务已上线。"),
+    assert [(d["kind"], d["source_refs"][0]["message_id"]) for d in result["drafts"]] == [
+        ("decision", "choice"),
+        ("timeline", "result"),
+        ("timeline", "result"),
+        ("timeline", "repeat"),
     ]
-    assert result["dropped_drafts"] == 2
+    assert result["dropped_drafts"] == 0
 
 
 @pytest.mark.parametrize("with_decision", [False, True])
@@ -232,57 +210,10 @@ _RULE = "发布负责人正式决定连续三次校验失败暂停发布。"
 _PAUSED = "发布因连续三次校验失败已暂停。"
 
 
-@pytest.mark.parametrize("quote", [_RULE, "连续三次校验失败暂停发布", "暂停发布"])
-def test_rule_survives_even_when_both_timeline_models_invent_an_outcome(quote):
-    message = _RULE + "另行确认每日三份报表。"
-    output = _output(_PAUSED, quote)
-    output["drafts"].append(
-        {"kind": "decision", "message_id": "result", "quote": _RULE, "content": _RULE}
-    )
-    writer = Writer(output)
-
-    def judge(scope, state, questions):
-        return {
-            key: Answer(
-                key,
-                "yes" if key.startswith(("state_change:", "statement:")) else "no",
-            )
-            for key in questions
-        }
-
-    writer.judge = judge
-    result = extract_episode(writer, {"id": "ep"}, [row("result", "user", message)])
-    assert [(d["kind"], d["content"]) for d in result["drafts"]] == [("decision", _RULE)]
-    assert writer.inputs(timeline.SCOPE)[1]["validation_errors"]["drafts"][0]["reason"] == (
-        "timeline_conditional_rule"
-    )
-
-
-@pytest.mark.parametrize(
-    ("message", "quote", "content"),
-    [
-        (_RULE + "另行确认每日三份报表。", _RULE + "另行确认每日三份报表。", _PAUSED),
-        ("若发布已暂停，请通知负责人。", "发布已暂停", "发布已暂停。"),
-        ("若连续三次校验失败，则暂停发布。", "暂停发布", _PAUSED),
-        ("连续三次校验失败时暂停发布。", "连续三次校验失败时暂停发布", _PAUSED),
-        ("如果监控告警，立即回滚服务。报表已完成。", "立即回滚服务", "服务已回滚。"),
-        ("已决定若主库超时就切换备用库。", "已决定若主库超时就切换备用库。", "已切换备用库。"),
-        (_RULE + "报表已完成。", _RULE + "报表已完成。", _PAUSED),
-        (_RULE + "已连续三次校验失败。", _RULE + "已连续三次校验失败。", _PAUSED),
-        (
-            "负责人已正式决定连续三次校验失败暂停发布。",
-            "负责人已正式决定连续三次校验失败暂停发布。",
-            _PAUSED,
-        ),
-        ("连续三次校验失败暂停发布。", "暂停发布", _PAUSED),
-        ("Pause rollout if validation fails.", "Pause rollout", "Rollout was paused."),
-    ],
-)
-def test_conditional_evidence_is_rejected_without_a_judge(message, quote, content):
-    writer = Writer(_output(content, quote))
-    result = extract_episode(writer, {"id": "ep"}, [row("result", "user", message)])
-    assert result["drafts"] == []
-    assert result["draft_notes"][0]["reason"] == "timeline_conditional_rule"
+def test_prompt_keeps_conditions_separate_from_reported_events():
+    prompt = timeline.prompt({})
+    assert "A rule about what to do if a trigger fires is not an event" in prompt
+    assert "validation_errors" not in prompt
 
 
 @pytest.mark.parametrize(
@@ -314,24 +245,6 @@ def test_valid_timeline_needs_no_verdict():
     assert _extract(writer, "请检查发布。", _PAUSED)["drafts"][0]["content"] == _PAUSED
 
 
-def test_repair_cannot_turn_a_conditional_clause_into_an_event():
-    draft = dict(
-        _output("发布闸门已配置。", "暂停发布")["drafts"][0],
-        draft_id="d",
-        message_text=_RULE,
-        source_refs=[{"start": _RULE.index("暂停发布"), "end": len(_RULE) - 1}],
-    )
-
-    class Repair:
-        def write(self, scope, prompt, inputs):
-            return {"draft": {"content": _PAUSED}}
-
-        def judge(self, scope, state, questions):
-            return {k: Answer(k, "yes") for k in questions}
-
-    assert repair_draft(Repair(), draft, "retry") == draft
-
-
 def test_repeated_state_after_an_intervening_change_survives_extraction_and_merge():
     from memos.project_memory.add_merge import prepare_merge
     from tests.project_memory.test_add_merge import plan_for
@@ -344,12 +257,12 @@ def test_repeated_state_after_an_intervening_change_survives_extraction_and_merg
         drafts.append({"kind": "timeline", "message_id": str(i), "content": text, "quote": text})
     writer = Writer({"episode_summary": "发布任务已暂停。", "drafts": drafts[::-1]})
     result = extract_episode(writer, {"id": "episode"}, messages, entry_types={"timeline"})
-    assert [d["source_refs"][0]["message_id"] for d in result["drafts"]] == ["2", "3", "4"]
+    assert [d["source_refs"][0]["message_id"] for d in result["drafts"]] == ["2", "3", "4", "5"]
     plan = plan_for({})
     plan["assignments"][0]["episodes"][0]["drafts"] = result["drafts"]
     topic = prepare_merge(writer, plan)["topics"][0]["topic"]
-    assert [r["content"] for r in topic["timeline"]] == events[:3]
-    assert [r["message_seq"] for r in topic["timeline"]] == [2, 3, 4]
+    assert [r["content"] for r in topic["timeline"]] == events
+    assert [r["message_seq"] for r in topic["timeline"]] == [2, 3, 4, 5]
 
 
 def test_late_turns_reach_timeline_in_chat_order_with_message_times():
@@ -385,41 +298,6 @@ def test_late_turns_reach_timeline_in_chat_order_with_message_times():
     assert messages[0]["message_seq"] == 1
 
 
-@pytest.mark.parametrize(
-    "text",
-    [
-        "下载链接延长至 48 小时的方案不采用。",
-        "延长到 48 小时的提议已被否决。",
-        "The 48-hour proposal was rejected.",
-    ],
-)
-def test_rejected_proposal_alone_is_not_a_delivery(text):
-    result = _extract(Writer(_output(text, text)), "请跟进。" if "方案" in text else "Check.", text)
-    assert not result["drafts"]
-    assert result["draft_notes"][0]["reason"] == "timeline_repeats_decision"
-
-
-@pytest.mark.parametrize(
-    ("message", "content", "keep"),
-    [
-        ("评审已决定将生产导出验收上限从20条调至50条。", "生产导出验收上限已调至50条。", True),
-        ("评审正式决定把交付范围缩小至客户端。", "交付范围已缩小至客户端。", True),
-        ("评审已决定将生产导出验收上限从20条调至50条。", "生产导出已通过验收。", False),
-        ("评审已决定将生产导出验收上限调至50条。", "生产导出验收上限从40条调至50条。", False),
-        ("如果评审已决定将生产导出验收上限调至50条。", "生产导出验收上限已调至50条。", False),
-        ("若压测成功，评审决定将生产导出验收上限调至50条。", "生产导出验收上限已调至50条。", False),
-        ("评审尚未决定将生产导出验收上限调至50条。", "生产导出验收上限已调至50条。", False),
-        ("评审已决定将生产导出验收上限调至50条。", "生产导出验收上限已调至50条并上线。", False),
-    ],
-)
-def test_a_confirmed_standard_change_only_witnesses_the_standard(message, content, keep):
-    writer = Writer(_output(content, message))
-    result = extract_episode(
-        writer, {"id": "ep"}, [row("result", "user", message)], entry_types={"timeline"}
-    )
-    assert bool(result["drafts"]) is keep
-
-
 def test_backfilled_episode_does_not_use_a_newer_episode_as_its_past():
     writer = Writer({"episode_summary": "服务已暂停。", "drafts": []})
     previous = row("future", "user", "服务已恢复。", chat_time="2026-12-01T10:00:00Z")
@@ -437,22 +315,104 @@ def test_backfilled_episode_does_not_use_a_newer_episode_as_its_past():
         assert not inputs.get("previous_summary")
 
 
-def test_repair_can_confirm_a_change_without_rejudging():
+def test_repair_replays_the_original_timeline_without_a_model_call():
     draft = dict(_output("服务已恢复。", "Service restored.")["drafts"][0], draft_id="d")
 
     class Repair:
         def write(self, scope, prompt, inputs):
-            assert "verified_change" in prompt
-            return {"draft": {"content": "服务运行已恢复。", "verified_change": True}}
+            pytest.fail("Timeline insert must not invoke draft repair")
 
-    assert repair_draft(Repair(), draft, "retry")["content"] == "服务运行已恢复。"
+    assert repair_draft(Repair(), draft, "retry") is draft
 
 
-def test_repair_cannot_certify_a_value_absent_from_the_quote():
-    draft = dict(_output("服务已恢复。", "Service restored.")["drafts"][0], draft_id="d")
+def test_timeline_revision_keeps_the_report_without_semantic_retries():
+    quote = "若校验通过，云堤通道每批从 44 张调到 62 张。"
+    content = "云堤通道的验收规则更新为每批 62 张。"
+    writer = Writer(_output(content, quote))
+    result = _extract(writer, "请确认上限。", quote)
+    assert len(writer.inputs(timeline.SCOPE)) == 1
+    (report,) = result["drafts"]
+    assert (report["quote"], report["content"]) == (quote, content)
+    assert not result["draft_notes"]
 
-    class Repair:
-        def write(self, scope, prompt, inputs):
-            return {"draft": {"content": "服务已恢复，运行了 20 分钟。", "verified_change": True}}
 
-    assert repair_draft(Repair(), draft, "retry") == draft
+@pytest.mark.parametrize("fault", ["source", "schema", "parse"])
+def test_invalid_timeline_keeps_the_decision_and_makes_one_call(fault):
+    from unittest.mock import Mock
+
+    from memos.project_memory.judge import LLMBackend
+
+    report = _output("published", "published")["drafts"][0]
+    if fault == "source":
+        report["message_id"] = "missing"
+    provider = Mock()
+    provider.generate.return_value = "invalid json"
+    backend = LLMBackend(provider, retries=2)
+
+    class BrokenTimeline(Writer):
+        def _answer(self, scope, index):
+            if scope == timeline.SCOPE:
+                if fault == "parse":
+                    return backend.generate(scope, "extract", {})
+                return {} if fault == "schema" else {"drafts": [report]}
+            return super()._answer(scope, index)
+
+    text = "Use CSV."
+    decision = {"kind": "decision", "message_id": "m", "content": text, "quote": text}
+    writer = BrokenTimeline({"episode_summary": text, "drafts": [decision]})
+    result = extract_episode(
+        writer,
+        {"id": "e"},
+        [row("m", "user", text), row("result", "assistant", "published")],
+        entry_types={"decision", "timeline"},
+    )
+    assert len(writer.inputs(timeline.SCOPE)) == 1
+    if fault == "parse":
+        provider.generate.assert_called_once()
+    assert [d["kind"] for d in result["drafts"]] == ["decision"]
+    assert result["draft_notes"]
+
+
+@pytest.mark.parametrize("attachment", [False, True])
+def test_timeline_falls_back_to_a_bounded_real_span_on_an_identified_source(attachment):
+    from memos.project_memory.add_commit import _assert_witnesses
+    from memos.project_memory.add_limits import LIMITS
+
+    source = "  发布已完成。" + "资料" * LIMITS.quote
+    output = _output("发布完成。", "not an exact quote")
+    messages = [row("request", "user", "汇报发布进度。"), row("result", "assistant", source)]
+    path = "/content"
+    if attachment:
+        path = "/attachments/0/text"
+        output["drafts"][0]["source_path"] = path
+        messages[1].update(content="见附件。", attachments=[{"text": source, "status": "done"}])
+    writer = Writer(output)
+    result = extract_episode(writer, {"id": "e"}, messages, entry_types={"timeline"})
+    assert len(writer.inputs(timeline.SCOPE)) == 1
+    (draft,) = result["drafts"]
+    (ref,) = draft["source_refs"]
+    assert ref["source_path"] == path
+    assert draft["quote"] == source[ref["start"] : ref["end"]]
+    assert draft["quote"].startswith("发布已完成。")
+    assert len(draft["quote"]) <= LIMITS.quote
+    assert draft["content"] == "发布完成。"
+    _assert_witnesses(None, {"id": "e", "messages": messages, "drafts": [draft]})
+
+
+def test_timeline_fallback_cannot_use_an_unrelated_message_field():
+    writer = Writer(_output("发布完成。", "member"))
+    writer.answers[0]["drafts"][0]["source_path"] = "/origin_user_id"
+    result = _extract(writer, "汇报进度。", "发布情况待确认。")
+    assert not result["drafts"]
+    assert len(writer.inputs(timeline.SCOPE)) == 1
+
+
+def test_timeline_does_not_require_decision_origin_or_typed_optional_lists():
+    text = "The report was published."
+    output = _output(text, text)
+    output["drafts"][0].update(origin="adopted", key_values=5, current_state_clues=2)
+    result = _extract(Writer(output), "Publish the report.", text)
+    (draft,) = result["drafts"]
+    assert draft["origin"] == "delegated"
+    assert draft["quote"] == text
+    assert draft["key_values"] == draft["current_state_clues"] == []

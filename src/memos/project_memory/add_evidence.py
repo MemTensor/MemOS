@@ -153,11 +153,6 @@ def _tool_action(name: str) -> str:
     return "mention"
 
 
-def statement_key(row: dict) -> str:
-    """Full statement identity shared by extraction and merge. See SQL _visible_progress."""
-    return "".join(str(row.get("content") or "").split()).rstrip("。.!！")
-
-
 def timeline_order(row: dict) -> tuple:
     """Order progress by report time, then source position. Old rows retain stable ties."""
     reported = time_key(row.get("time") or row.get("chat_time"))

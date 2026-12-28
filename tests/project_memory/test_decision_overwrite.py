@@ -167,7 +167,7 @@ def test_displaced_objection_is_not_carried_to_the_next_window():
 
 
 @pytest.mark.parametrize("write", ["create", "overwrite"])
-def test_partial_change_does_not_silently_drop_unchanged_terms(write):
+def test_explicit_overwrite_takes_precedence_over_partial_selection_hint(write):
     hub = Mock()
     old = dict(event("d0", 1), content="Limit is 3, interval is 10 seconds.")
     new = dict(event("d1", 2), content="Change only the interval to 20 seconds.")
@@ -184,5 +184,5 @@ def test_partial_change_does_not_silently_drop_unchanged_terms(write):
         retained={},
         history_matches={"d1": [{"id": "d0", "pending": True}]},
     )
-    assert "d0" not in result and "reject" in result["d1"]
-    assert hub.write.call_count == 2
+    assert result["d0"]["target_id"] == "d1" and result["d1"]["write_type"] == "overwrite"
+    hub.write.assert_called_once()

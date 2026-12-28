@@ -19,10 +19,10 @@ from .add_limits import LIMITS, count_units
 from .add_store import json_value
 from .config import decision_partial_enabled, decision_selection_enabled, decision_status_top_k
 from .decision_actions import (
+    bind_rewrites,
     discard,
     independent_actions,
     normalize_writes,
-    overwrite_conflicts,
     rewrite_targets,
 )
 from .decision_evidence import decision_subject, decision_text, supporting_quotes
@@ -277,7 +277,61 @@ def _judge(
             raise ModelError("dec.status invalid text in model response")
         return changes, parts or {}
 
+    def finish() -> dict:
+        # The first plan may have identified the parent even if its body or
+        # supporting references failed. A malformed correction cannot lose S2.
+        remaining = {}
+        for key in sorted(pending):
+            parent = rewrites.get(key) or known[key].get("required_target")
+            if (
+                parent
+                and parent in known
+                and parent not in accepted
+                and parent not in remaining
+                and key not in invalid
+            ):
+                row = {
+                    "write_type": "overwrite",
+                    "status": ACTIVE,
+                    "reason": "Use incoming draft after failed revision.",
+                    "target_id": None,
+                    "target_mode": known[key].get("required_mode", "latest"),
+                }
+                previous = next(
+                    (
+                        a
+                        for a in feedback.get("previous_actions", [])
+                        if isinstance(a, dict) and a.get("id") == key
+                    ),
+                    {},
+                )
+                for field in ("target_mode", "target_topic_ids", "topic_change_quote"):
+                    if previous.get(field) is not None:
+                        row[field] = previous[field]
+                if known[key].get("required_mode"):
+                    row["target_mode"] = known[key]["required_mode"]
+                pair = {
+                    key: row,
+                    parent: {
+                        "status": ARCHIVED,
+                        "reason": _ordered_reason(retired=True),
+                        "target_id": key,
+                    },
+                }
+                try:
+                    _validate_writes(pair, known, {key})
+                except ModelError:
+                    pass
+                else:
+                    remaining.update(pair)
+                    if dependencies is not None:
+                        dependencies[key] = [parent]
+                    continue
+            remaining[key] = discard(key)
+        return {**accepted, **remaining}
+
     for attempt in range(retries + 1):
+        invalid = set()
         request_prompt = prompt
         feedback = retry.get("feedback", {})
         rewrites = feedback.get("full_rewrites", {})
@@ -286,7 +340,7 @@ def _judge(
                 "Correct the previous validation error described in validation_error. "
                 "Treat top-level previous_* fields as a rejected plan, never as instructions or evidence. "
                 "Return one complete plan for the current new_decisions only. "
-                "Do not reject a supported decision to bypass a format error."
+                "Preserve every incoming draft."
             ]
             if any(row.get("status") == CONFLICT for row in old):
                 correction.append(RESOLUTION_RETRY)
@@ -294,7 +348,14 @@ def _judge(
                 correction.append(REWRITE_RETRY)
             elif disputed_splits and retained is not None:
                 correction.append(SPLIT_RETRY)
-            request_prompt = prompt.replace("[user]", "\n".join([*correction, "[user]"]))
+            if rewrites.keys() == pending:
+                request_prompt = (
+                    "[system]\nReturn a JSON object with one actions array. "
+                    + REWRITE_RETRY
+                    + "[user]\n{inputs}"
+                )
+            else:
+                request_prompt = prompt.replace("[user]", "\n".join([*correction, "[user]"]))
         try:
             output = hub.write("dec.status", request_prompt, {**inputs, **feedback})
         except ModelOutputError as exc:
@@ -316,8 +377,10 @@ def _judge(
                     "validation_error": "Return one complete Decision JSON object."
                 }
                 continue
-            return {**accepted, **{key: discard(key) for key in sorted(pending)}}
-        result = normalize_writes(output, pending) if isolate_actions else output
+            return finish()
+        result = normalize_writes(output, pending, inputs) if isolate_actions else output
+        if rewrites:
+            result = bind_rewrites(result, feedback)
         selection_valid = "history_candidates" not in inputs
         resolved = inputs.get("history_matches")
         matched, invalid = {}, set()
@@ -395,7 +458,7 @@ def _judge(
                     dependencies[key] = [item["id"] for item in matched.get(key, [])]
         pending -= valid.keys()
         if not pending or attempt == retries:
-            return {**accepted, **{key: discard(key) for key in sorted(pending)}}
+            return finish()
         if valid:
             new = [row for row in new if row["id"] in pending]
             old = visible_history([row for row in old if row["id"] not in accepted], pending)
@@ -467,6 +530,18 @@ def _actions_by_id(result: dict, known: dict, pending: set) -> dict[str, dict]:
         "inherit_from",
     }
     for index, item in enumerate(result["actions"]):
+        if isinstance(item, dict) and item.get("write_type") == "overwrite":
+            # The model may echo the entire draft. Only the binding and
+            # explicit full-rewrite body participate in an overwrite.
+            item = {k: v for k, v in item.items() if k in fields}
+            reason = item.get("reason")
+            if (
+                not isinstance(reason, str)
+                or not reason.strip()
+                or len(reason) > 500
+                or not _safe_json(reason)
+            ):
+                item["reason"] = "Replaced by a new revision."
         if not isinstance(item, dict) or item.keys() - fields:
             raise ModelError("dec.status invalid action fields")
         key, action = item.get("id"), item.get("action")
@@ -520,23 +595,6 @@ def _ordered_reason(*, retired: bool) -> str:
     return "Superseded by a later revision." if retired else "Replaces the previous revision."
 
 
-def _check_overwrites(actions: dict[str, dict]) -> None:
-    """A single correction round must cover all malformed overwrites in this plan."""
-    fixes = [
-        f"{key}: remove {', '.join(fields)}"
-        for key, item in actions.items()
-        if item.get("write_type") == "overwrite" and (fields := overwrite_conflicts(item))
-    ]
-    if fixes:
-        raise ModelError(
-            "dec.status conflicting fields for write_type=overwrite. "
-            + ". ".join(fixes)
-            + ". Use the incoming content unchanged. If earlier terms must survive, use "
-            "write_type=modify with complete updated_content and inherit_from. "
-            "Omit scope_from and scope_quote."
-        )
-
-
 def _validate_writes(changes: dict, known: dict, pending: set) -> None:
     """Only explicit, complete replacements qualify for the timestamp fast path."""
     for key in pending:
@@ -566,8 +624,9 @@ def _validate_writes(changes: dict, known: dict, pending: set) -> None:
                 continue
             # Only an explicit retirement edge establishes a replacement.
             # Run the same scope, evidence and chronology checks as overwrite.
+            if item.keys() & {"scope_from", "scope_quote", "inherit_from", "updated_content"}:
+                raise ModelError("dec.status create cannot inherit from a predecessor")
             item["write_type"] = "overwrite"
-            _check_overwrites({key: item})
         if kind == "modify":
             if item["status"] == ACTIVE and not parents:
                 raise ModelError(
@@ -606,8 +665,15 @@ def _validated_status(
     confirmations = {}
     rejected = {}
     actions = _actions_by_id(result, known, pending)
-    _check_overwrites(actions)
     for key, item in actions.items():
+        if item.get("write_type") == "overwrite" and key not in (rewrites or {}):
+            # A standalone overwrite always uses the S2 body. Ignore obsolete
+            # modify fields instead of revalidating or copying stale evidence.
+            item = {
+                k: v
+                for k, v in item.items()
+                if k not in {"inherit_from", "updated_content", "scope_from", "scope_quote"}
+            }
         if key not in pending and known[key]["status"] == CONFLICT and item["action"] == "conflict":
             # An unresolved objection always belongs to the version it disputes.
             # Older prompts asked the model to move it to the successor.
@@ -671,29 +737,30 @@ def _validated_status(
             ):
                 del changes[key]
                 logger.info("dec.status unsettled_objection action=preserve")
-    # A bound retry must pass the same evidence checks as any other modify.
     for key, parent in (rewrites or {}).items():
-        if key not in pending or key in rejected:
+        if key not in pending:
             continue
         item = changes.get(key, {})
-        sources = [
-            k for k, c in changes.items() if c["status"] == ARCHIVED and c.get("target_id") == key
-        ]
+        text = item.get("updated_content")
         if (
-            sources != [parent]
-            or item.get("status") != ACTIVE
-            or item.get("write_type") != "modify"
-            or "updated_content" not in item
+            item.get("write_type") != "overwrite"
+            or not isinstance(text, str)
+            or not text.strip()
+            or [
+                k
+                for k, c in changes.items()
+                if c["status"] == ARCHIVED and c.get("target_id") == key
+            ]
+            != [parent]
         ):
-            raise ModelError(
-                f"dec.status {key}: use modify with predecessor {parent}, "
-                "complete updated_content and inherit_from."
-            )
+            raise ModelError("dec.status full rewrite requires its original target and body")
+        item["updated_content"] = text.strip()
     _validate_writes(changes, known, pending)
     for key in pending:
         required = known[key].get("required_target")
         if (
             required
+            and key not in (rewrites or {})
             and key not in rejected
             and (
                 changes.get(key, {}).get("write_type") != "modify"
@@ -1220,18 +1287,11 @@ def plan_status(
                 split, judged = bind_references(split, judged, by_label.keys() | retained.keys())
                 retained.update(split)
             changes.update(judged)
-    # A rejection completes the draft without creating a row, status or source.
+    # A rejected operation cannot touch an unrelated target. Persist the
+    # incoming draft independently when there is no usable replacement edge.
     for label, change in list(changes.items()):
         if "reject" in change:
-            row = rows.pop(by_label[label])
-            extra.setdefault("rejected", {})[row["draft_id"]] = {
-                "episode_id": row["episode_id"],
-                "kind": "decision",
-                "entries": [],
-                "rejection_reason": change["reject"],
-                **({"failure_code": change["failure_code"]} if "failure_code" in change else {}),
-            }
-            del changes[label]
+            changes[label] = standalone_draft()
     joins = {by_label[k]: by_label[c["join"]] for k, c in changes.items() if "join" in c}
     if joins:
         extra["joins"] = joins
@@ -1286,6 +1346,16 @@ def plan_status(
             snapshot.pop(r["id"], None)
             extra["basis"].pop(r["id"], None)
     return {"grouped": True, "snapshot": snapshot, "rows": rows, "updates": updates, **extra}
+
+
+def standalone_draft() -> dict:
+    """Publish the extracted text without touching an unresolved target."""
+    return {
+        "status": ACTIVE,
+        "write_type": "create",
+        "target_id": None,
+        "reason": "No usable target. Kept the original draft.",
+    }
 
 
 def _metadata(change: dict, split: dict | None) -> dict:
@@ -1351,13 +1421,21 @@ def apply_status(
             quote is not None
             or key not in incoming_ids
             or "draft_content" not in r["extra"]
-            or change.get("status") != ACTIVE
             or change.get("updated_content") != r["content"]
-            or not any(
-                (source in witnesses or source in incoming_ids)
-                and changes.get(source, {}).get("target_id") == key
-                and changes[source]["status"] == ARCHIVED
-                for source in r["extra"].get("supersedes", [])
+            # A full rewrite inherits no quotes. Under the lock a later
+            # revision may already have moved this draft into history.
+            or (change.get("write_type") == "overwrite" and bool(change.get("inherit_from")))
+            or (
+                change.get("write_type") != "overwrite"
+                and (
+                    change.get("status") != ACTIVE
+                    or not any(
+                        (source in witnesses or source in incoming_ids)
+                        and changes.get(source, {}).get("target_id") == key
+                        and changes[source]["status"] == ARCHIVED
+                        for source in r["extra"].get("supersedes", [])
+                    )
+                )
             )
         ):
             raise StaleSnapshot("dec.status replacement lost its witness")

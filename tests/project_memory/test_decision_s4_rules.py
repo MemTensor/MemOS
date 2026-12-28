@@ -121,7 +121,7 @@ def test_ambiguous_historical_selection_cannot_guess_between_same_rule_revisions
     }
     plan = db.stage(store, space, "edit", 5, "Correct the old rule")
     changes = prepare_merge(hub, plan, store=store)
-    assert hub.write.call_count == 2 and not changes["draft_entries"]["edit"]["entries"]
+    assert hub.write.call_count == 2 and changes["draft_entries"]["edit"]["entries"]
     db.commit(store, changes)
     assert fetch(store)["New rule"]["status"] == 0
 

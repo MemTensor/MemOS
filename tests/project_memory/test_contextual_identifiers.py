@@ -70,7 +70,7 @@ def test_member_project_names_agent_result_without_copying_the_background():
 def test_unseen_partial_or_ambiguous_identifier_cannot_supply_scope(background):
     quote = "本项目已上线。"
     messages = [row("result", "user", background + quote)]
-    assert not extract(messages, quote, "HX731 已上线。")["drafts"]
+    assert extract(messages, quote, "HX731 已上线。", "decision")["drafts"][0]["content"] == quote
 
 
 @pytest.mark.parametrize("case", ["agent", "tool", "other_session", "future", "late", "suffix"])
@@ -90,23 +90,23 @@ def test_only_earlier_member_context_may_supply_an_uncited_identifier(case):
     else:
         event["content"] += intro["content"]
         messages = [event]
-    assert not extract(messages, quote, "HX731 已上线。")["drafts"]
+    assert extract(messages, quote, "HX731 已上线。", "decision")["drafts"][0]["content"] == quote
 
 
 @pytest.mark.parametrize("kind", ["timeline", "decision", "experience"])
 @pytest.mark.parametrize("value", ["900", "src/report.py"])
-def test_background_cannot_supply_an_uncited_quantity_or_path(kind, value):
+def test_background_does_not_expand_the_source_quote(kind, value):
     quote = "本项目已完成导出。"
     messages = [row("result", "user", f"项目 HX731。旧配置 {value}。{quote}")]
     result = extract(messages, quote, f"HX731 已完成导出 {value}。", kind)
     if kind == "timeline":
-        assert not result["drafts"]
+        assert result["drafts"][0]["quote"] == quote
     else:
         assert result["drafts"][0]["content"] == quote
         assert value in result["draft_notes"][0]["unwitnessed"]
 
 
-@pytest.mark.parametrize("kind", ["timeline", "decision", "experience"])
+@pytest.mark.parametrize("kind", ["decision", "experience"])
 def test_identifier_cannot_expand_to_a_different_code_in_the_draft(kind):
     quote = "本项目的导出功能已上线。"
     messages = [row("result", "user", "项目 HX731。" + quote)]
@@ -132,7 +132,7 @@ def test_timeline_prompt_separates_project_name_from_old_setting():
     }
     writer = Writer({"episode_summary": "配置更新", "drafts": [item]})
     result = extract_episode(writer, {"id": "ep"}, messages, entry_types=["timeline"])
-    assert not result["drafts"]
+    assert result["drafts"][0]["quote"] == quote
     prompt = timeline.prompt({})
     assert "project identifier" in prompt
     assert "previous setting" in prompt
@@ -146,7 +146,7 @@ def test_project_context_does_not_turn_a_question_into_a_decision():
     assert result["draft_notes"][0]["reason"] == "not_a_decision_statement"
 
 
-def test_project_code_outside_the_reading_window_cannot_supply_scope():
+def test_timeline_evidence_uses_only_the_current_message():
     quote = "本项目已恢复服务。"
     messages = [
         row("intro", "user", "项目 HX731。", turn_id="intro"),
@@ -162,7 +162,8 @@ def test_project_code_outside_the_reading_window_cannot_supply_scope():
     drafts, notes = _verify_drafts(
         [raw], {"id": "ep"}, messages, [], [], visible_text={"result": quote}
     )
-    assert not drafts and notes[0]["reason"] == "timeline_unwitnessed_value"
+    assert drafts[0]["quote"] == quote
+    assert not notes
 
 
 @pytest.mark.parametrize(
@@ -198,8 +199,8 @@ def test_decision_can_expand_a_reference_with_a_parenthetical_description():
     assert (draft["content"], draft["quote"]) == (content, quote)
 
 
-@pytest.mark.parametrize(("pause", "retained"), [(12, True), (13, False)])
-def test_rollout_history_checks_the_project_label_separately_from_the_percentage(pause, retained):
+@pytest.mark.parametrize("pause", [12, 13])
+def test_rollout_history_preserves_both_source_quotes(pause):
     intro = "The project code is QT812."
     stopped = "This project paused rollout at 12%."
     resumed = "This project resumed rollout to 25%."
@@ -225,13 +226,10 @@ def test_rollout_history_checks_the_project_label_separately_from_the_percentage
     ]
     writer = Writer({"episode_summary": "Rollout", "drafts": drafts})
     result = extract_episode(writer, {"id": "ep"}, messages, entry_types={"timeline"})
-    expected = drafts if retained else drafts[1:]
     assert [(d["content"], d["quote"]) for d in result["drafts"]] == [
-        (d["content"], d["quote"]) for d in expected
+        (d["content"], d["quote"]) for d in drafts
     ]
-    assert [n["reason"] for n in result["draft_notes"]] == (
-        [] if retained else ["timeline_unwitnessed_value"]
-    )
+    assert not result["draft_notes"]
 
 
 @pytest.mark.parametrize("separate", [False, True])
@@ -247,40 +245,3 @@ def test_rollout_version_in_a_visible_project_name_preserves_a_short_pause_quote
     assert draft["quote"] == quote
     (ref,) = draft["source_refs"]
     assert messages[-1]["content"][ref["start"] : ref["end"]] == quote
-
-
-@pytest.mark.parametrize(
-    ("intro", "content"),
-    [
-        ("云桥服务 V2.0", "云桥服务 V3.0 在 12% 暂停。"),
-        ("云桥服务 V2.0", "云桥服务 V2.0 在 15% 暂停。"),
-        ("云桥服务 V2.0", "云桥服务 V2.0 在 12% 暂停，失败 0 次。"),
-        ("云桥服务 V2.0", "迁移到 V2.0，已暂停。"),
-        ("云桥服务 V2.0 和 V3.1", "云桥服务 V2.0 在 12% 暂停。"),
-        ("云桥服务 V2.0.1", "云桥服务 V2.0 在 12% 暂停。"),
-    ],
-)
-def test_version_label_never_supplies_an_outcome_or_ambiguous_scope(intro, content):
-    quote = "当前已放量至 12%，因告警暂停"
-    assert not extract([row("result", "user", intro + "。" + quote)], quote, content)["drafts"]
-
-
-@pytest.mark.parametrize(
-    ("label", "progress", "accepted"),
-    [
-        ("HX731 V2.0", "12%", True),
-        ("HX731 V2.0", "15%", False),
-        ("HX731 V2.0", "12%，失败 0 次", False),
-        ("HX732 V2.0", "12%", False),
-        ("HX731 V2.1", "12%", False),
-    ],
-)
-def test_project_code_and_version_do_not_supply_rollout_values(label, progress, accepted):
-    quote = "已暂停放量，进度 12%。"
-    messages = [
-        row("intro", "user", "HX731 V2.0 发布记录。", turn_id="intro"),
-        row("result", "user", quote),
-    ]
-    content = f"{label} 已暂停放量，进度 {progress}。"
-    drafts = extract(messages, quote, content)["drafts"]
-    assert bool(drafts) is accepted

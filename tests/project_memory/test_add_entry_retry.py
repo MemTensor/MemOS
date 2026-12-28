@@ -280,7 +280,7 @@ def test_s4_repairs_the_failed_drafts_and_marks_the_rest_committed():
 
 
 @pytest.mark.parametrize("reused", [False, True])
-def test_timeline_repair_checks_the_original_request_in_one_call(reused):
+def test_timeline_retry_preserves_the_draft_without_model_or_message_reads(reused):
     draft = {
         "kind": "timeline",
         "draft_id": "d",
@@ -298,37 +298,13 @@ def test_timeline_repair_checks_the_original_request_in_one_call(reused):
     hub = RepairHub({"draft": {"content": draft["quote"], "verified_change": True}})
     hub.judge = Mock()
     step = _step(EntryStep, hub)
-    request = "Draw a latency chart."
-    step.store.load_episode.return_value = {
-        "messages": [
-            {"role": "user", "turn_id": "1", "message_id": "ask", "content": request},
-            {
-                "role": "assistant",
-                "turn_id": "1",
-                "message_id": "answer",
-                "message_seq": 2,
-                "content": draft["quote"],
-            },
-            {"role": "user", "turn_id": "2", "message_id": "next", "content": "Now publish it."},
-        ]
-    }
-    if reused:
-        step.store.load_episode.return_value["messages"].append(
-            {
-                "role": "assistant",
-                "turn_id": "2",
-                "message_id": "answer",
-                "message_seq": 4,
-                "content": "Published.",
-            }
-        )
     job = _job(organize_result=JsonPart.model_validate(data))
     step._repair(job, job.organize_result.model_dump())
-    assert [scope for scope, _ in hub.calls] == ["draft.repair"]
-    assert hub.calls[0][1]["user_language_sample"] == request
+    assert not hub.calls
+    step.store.load_episode.assert_not_called()
     hub.judge.assert_not_called()
     plan = job.organize_result.model_dump()["topic_plan"]
-    assert plan["staging_episode"]["drafts"][0]["content"] == draft["quote"]
+    assert plan["staging_episode"]["drafts"][0] == {**draft, "committed": False}
 
 
 def test_experience_repair_only_accepts_extracted_card_fields():

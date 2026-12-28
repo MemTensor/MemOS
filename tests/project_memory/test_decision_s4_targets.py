@@ -275,7 +275,7 @@ def test_rebase_requires_one_complete_unchanged_clause(latest):
 
 
 @pytest.mark.parametrize("busy", [False, True])
-def test_rewritten_content_waits_for_modify_lane(setup, monkeypatch, busy):
+def test_full_rewrite_bypasses_modify_lane(setup, monkeypatch, busy):
     from unittest.mock import Mock
 
     store, _, _, _, space, _ = setup
@@ -308,12 +308,8 @@ def test_rewritten_content_waits_for_modify_lane(setup, monkeypatch, busy):
         )
     receipt = db.commit(store, changes)
     rows = fetch(store)
-    if busy:
-        (failure,) = receipt["entries_failed"]
-        assert failure["write_type"] == "modify" and failure["deferred"]
-        assert failure["decision_edit"]["after"] == full
-        assert full not in rows and rows["Blue pool, closed Mondays"]["status"] == 0
-    else:
-        assert rows[full]["status"] == 0 and rows[full]["embedding"] is not None
-        assert rows["Blue pool, closed Mondays"]["status"] == 1
-        assert rows[full]["extra"]["draft_content"] == "Now closed Fridays"
+    assert not receipt.get("entries_failed")
+    assert rows[full]["status"] == 0 and rows[full]["embedding"] is not None
+    assert rows["Blue pool, closed Mondays"]["status"] == 1
+    assert rows[full]["extra"]["draft_content"] == "Now closed Fridays"
+    assert [s["quote"] for s in rows[full]["extra"]["sources"]] == ["Now closed Fridays"]
