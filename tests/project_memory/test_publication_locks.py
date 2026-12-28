@@ -305,7 +305,8 @@ def test_decision_replacement_while_waiting_restarts_before_rank_lock(store, mon
         publication_locks.lock_publication(cur, changes, set())
 
 
-def test_split_cannot_restore_deleted_membership(store):
+@pytest.mark.parametrize("branch_exists", [False, True])
+def test_split_cannot_restore_deleted_membership(store, branch_exists):
     from memos.project_memory.add_merge import StaleSnapshot
     from memos.project_memory.publication_locks import lock_publication
 
@@ -313,6 +314,10 @@ def test_split_cannot_restore_deleted_membership(store):
         cur.execute("""INSERT INTO project_entries
           (id, topic_ids, space_id, entry_type, content, chat_time)
           VALUES ('e','{a,c}','space','experience','pool',now())""")
+        if branch_exists:
+            cur.execute("""INSERT INTO project_entries
+              (id, topic_ids, space_id, entry_type, content, chat_time)
+              VALUES ('split','{a}','space','experience','existing branch',now())""")
     draft = {
         "kind": "experience",
         "entries": ["e"],

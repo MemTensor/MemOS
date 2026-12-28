@@ -137,13 +137,11 @@ def lock_publication(cur: Any, changes: dict, assigned: set[str]) -> set[str]:
         cur.execute(sql.LOCK_PUBLICATION_ENTRIES, (space, sorted(entries)))
         held = {row["id"]: row["topic_ids"] for row in cur.fetchall()}
         for edit in splits:
-            source = edit["target_id"]
-            if (
-                source in held
-                and edit["destination_id"] not in held
-                and not set(edit.get("split_topics", ())).issubset(
-                    present.intersection(held[source])
-                )
+            # Follow the row the writer will actually edit. Another transaction
+            # may have created the branch and detached one of its Topics.
+            membership = held.get(edit["destination_id"], held.get(edit["target_id"]))
+            if membership is not None and not set(edit.get("split_topics", ())).issubset(
+                present.intersection(membership)
             ):
                 raise StaleSnapshot("Experience split lost an assigned Topic")
     if decisions:
