@@ -460,9 +460,11 @@ def insert_message(schema: str) -> str:
 CURRENT_TIME = "SELECT clock_timestamp() AS current_time"
 
 
+# The storage API keeps project_id fixed. Clear and delete take FOR UPDATE,
+# while Formation can advance last_formation_time during Add.
 LOCK_ACCEPTANCE_SPACES = """SELECT s.id, s.project_id, s.resource_bindings
 FROM spaces s WHERE s.id = ANY(%s::text[])
-ORDER BY s.id FOR SHARE OF s"""
+ORDER BY s.id FOR KEY SHARE OF s"""
 
 
 CONVERSATION_SEQUENCES = """SELECT COALESCE(MAX(message_seq), 0) AS last_seq,

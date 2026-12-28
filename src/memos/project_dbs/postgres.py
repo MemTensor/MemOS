@@ -563,8 +563,8 @@ class PostgresProjectDB(BaseProjectDB):
 
     def clear_space(self, space_id: str) -> None:
         with self._tx() as cur:
-            # FOR UPDATE waits for in-flight write_change_set (FOR KEY SHARE) and Add
-            # acceptance (FOR SHARE) on this space.
+            # FOR UPDATE waits for write_change_set and Add acceptance, both of which hold
+            # FOR KEY SHARE on this space.
             if not self._lock_space(cur, space_id, exclusive=True):
                 raise SpaceNotFoundError(f"Space not found: {space_id}")
             self._lock_space_jobs(cur, space_id)
