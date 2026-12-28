@@ -246,8 +246,12 @@ class MilvusVecDB(BaseVecDB):
                 filter=expr,
             )
 
+            # Preference retrieval sorts descending. Only dense L2 reports
+            # a smaller value for a better hit. BM25 and fusion return scores.
+            is_l2 = search_type == "dense" and self._get_metric_type() == "L2"
             items = []
             for hit in results[0]:
+                distance = float(hit["distance"])
                 entity = hit.get("entity", {})
 
                 items.append(
@@ -257,7 +261,7 @@ class MilvusVecDB(BaseVecDB):
                         original_text=entity.get("original_text"),
                         vector=entity.get("vector"),
                         payload=entity.get("payload", {}),
-                        score=1 - float(hit["distance"]),
+                        score=1 - distance if is_l2 else distance,
                     )
                 )
         except Exception as e:
