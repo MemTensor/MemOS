@@ -11,6 +11,9 @@ from memos.project_dbs.postgres_rows import TOPIC_FIELDS as ENTRY_FIELDS
 from memos.project_memory.types import MERGE_CARD_FIELDS
 
 
+SEARCH_WINDOW_SECONDS = 0.35
+
+
 def budget(seconds: float) -> float:
     """Scale a retrieval time budget. MEMOS_PROJECT_RETRIEVAL_TIME_SCALE defaults to 1 (production
     budgets); a remote database or embedding service in tests and evaluations may need more."""

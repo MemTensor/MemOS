@@ -1622,3 +1622,24 @@ def test_multi_space_inventory_query_with_saturated_document_topics(client, serv
         assert len(project["topics"]) == 9
         assert project["topics"][0]["id"] == "shop-0-1"
         assert "rule-shop-0-1" in {row["id"] for row in project["decisions"]}
+
+
+def test_turn_and_episode_vectors_can_use_spare_time_on_the_same_snapshot(service, monkeypatch):
+    import asyncio
+
+    monkeypatch.setenv("MEMOS_PROJECT_RETRIEVAL_TIME_SCALE", "1")
+
+    def slower(query):
+        def run(cur, *args, **kwargs):
+            cur.execute("SELECT pg_sleep(0.060)")
+            return query(cur, *args, **kwargs)
+
+        return run
+
+    db = service.store.db
+    scope = Scope("tenant", ("A",))
+    expected = asyncio.run(service.search(scope, "release", None, ["project"], 5))
+    assert "degraded" not in expected
+    for name in ("search_turns_by_embedding", "search_episodes_by_embedding"):
+        monkeypatch.setattr(db, name, slower(getattr(db, name)))
+    assert asyncio.run(service.search(scope, "release", None, ["project"], 5)) == expected

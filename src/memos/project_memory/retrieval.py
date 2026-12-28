@@ -19,7 +19,7 @@ from memos.project_memory.index import Vector, reciprocal_rank, terms
 from memos.project_memory.search_ranking import RankingWriter
 from memos.project_memory.store import ChannelRead, Hit, RetrievalUnavailableError, Scope
 from memos.project_memory.types import time_key
-from memos.project_memory.views import budget
+from memos.project_memory.views import SEARCH_WINDOW_SECONDS, budget
 
 
 if TYPE_CHECKING:
@@ -40,6 +40,36 @@ PERSONAL_GROUPS = {
 
 class RetrievalTimeoutError(RetrievalUnavailableError):
     """All requested search channels timed out."""
+
+
+class _SearchBudget:
+    """Absolute deadlines shared by all three project readers."""
+
+    def __init__(self, started: float, fanout: float) -> None:
+        self.hard_deadline = started + budget(0.50)
+        self.base_deadline = min(self.hard_deadline, fanout + budget(SEARCH_WINDOW_SECONDS))
+        self.finish_margin = budget(0.02)
+        # Even late validation must leave a chance for a text-only search.
+        self.model_timeout = budget(0.25)
+        self.vector_deadline = min(
+            fanout + self.model_timeout, self.hard_deadline - self.finish_margin - budget(0.05)
+        )
+
+    def queued_vector_deadline(self, acquired: float) -> float:
+        # Only a saturated provider gets queue credit. Never lengthen an actual
+        # model call or borrow from the final 150 ms of SQL time for this credit.
+        latest = self.hard_deadline - self.finish_margin - budget(0.15)
+        return max(
+            self.vector_deadline,
+            min(acquired + self.model_timeout, self.vector_deadline + budget(0.07), latest),
+        )
+
+    def project_deadline(self, ready: float) -> float:
+        # Keep the normal 350 ms target. Slow embeddings may use spare validation
+        # time to leave up to 230 ms for database work, including pool checkout.
+        ready = min(ready, self.vector_deadline)
+        target = ready + budget(0.23) + self.finish_margin
+        return min(self.hard_deadline, max(self.base_deadline, target))
 
 
 def mix(lanes: list[list[Hit]], limit: int) -> tuple[list[Hit], bool]:
@@ -166,6 +196,15 @@ def _discount_echoes(project, selected, limit, threshold, query):
     ]
 
 
+def _provider_workers() -> int:
+    """One per-process limit for query embeddings and personal recall."""
+    try:
+        workers = int(os.getenv("MEMOS_PROJECT_SEARCH_PROVIDER_WORKERS") or 12)
+    except ValueError:
+        return 12
+    return workers if 1 <= workers <= 16 else 12
+
+
 class ProjectRetrieval:
     def __init__(
         self,
@@ -174,8 +213,9 @@ class ProjectRetrieval:
     ):
         self.store = store
         self.embed = embed
-        self.providers = ThreadPoolExecutor(max_workers=8, thread_name_prefix="memos-project")
-        self.provider_slots = BoundedSemaphore(8)
+        workers = _provider_workers()
+        self.providers = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="memos-project")
+        self.provider_slots = BoundedSemaphore(workers)
         self.readers = ThreadPoolExecutor(max_workers=32, thread_name_prefix="memos-project-read")
 
         self._ranking_writer = (
@@ -231,9 +271,10 @@ class ProjectRetrieval:
             project_ready.set_result([])
 
         fanout = monotonic()
-        deadline = min(started + budget(0.46), fanout + budget(0.30))
-        read_deadline = deadline - budget(0.02)
-        vector_deadline = min(read_deadline, fanout + budget(0.23))
+        window = _SearchBudget(started, fanout)
+        deadline = window.base_deadline
+        read_deadline = deadline - window.finish_margin
+        vector_deadline = window.vector_deadline
         failures: dict[str, type[Exception]] = {}
         degraded: set[str] = set()
         embed = self.embed if search_project else None
@@ -241,16 +282,18 @@ class ProjectRetrieval:
         vector_error = None
         finished = Event()
 
-        def embedding() -> Vector | None:
+        def embedding(*, queued: bool = False) -> Vector | None:
             nonlocal vector_error
-            queue_ms["vector"] = (monotonic() - fanout) * 1000
+            began = monotonic()
+            queue_ms["vector"] = (began - fanout) * 1000
             try:
-                if finished.is_set() or monotonic() >= vector_deadline:
+                if finished.is_set() or began >= vector_deadline:
                     return None
-                with embedding_deadline(vector_deadline):
+                cutoff = window.queued_vector_deadline(began) if queued else vector_deadline
+                with embedding_deadline(cutoff):
                     result = embed(query)
                 self.store.validate_vector(result)
-                if monotonic() < vector_deadline:
+                if monotonic() < cutoff:
                     return result
             except Exception as exc:
                 vector_error = type(exc).__name__
@@ -271,6 +314,7 @@ class ProjectRetrieval:
             if embed is None or finished.is_set():
                 return None
             future = shared_vector
+            cutoff = vector_deadline
             if future is None:
                 # Mixed recall shares these slots and may already be waiting
                 # on project_ready. Keep its immediate full-text fallback.
@@ -280,13 +324,14 @@ class ProjectRetrieval:
                 # embedding budget, without holding any SQL worker or connection.
                 try:
                     future = self._submit_provider(
-                        embedding, wait=max(0, vector_deadline - monotonic())
+                        lambda: embedding(queued=True), wait=max(0, vector_deadline - monotonic())
                     )
+                    cutoff = window.queued_vector_deadline(monotonic())
                 except TimeoutError:
                     vector_error = "ProviderBusy"
                     return None
             try:
-                return future.result(timeout=max(0, vector_deadline - monotonic()))
+                return future.result(timeout=max(0, cutoff - monotonic()))
             except FutureTimeoutError:
                 future.cancel()
                 return None
@@ -300,11 +345,12 @@ class ProjectRetrieval:
 
         def invoke(name: str, queued: float, call: Callable, *args):
             queue_ms[name] = (monotonic() - queued) * 1000
-            if finished.is_set() or monotonic() >= read_deadline:
+            if finished.is_set() or monotonic() >= reads[name].read_deadline:
                 raise TimeoutError
-            with db_context(f"search_{name}"), db_deadline(deadline):
+            channel_deadline = reads[name].read_deadline + window.finish_margin
+            with db_context(f"search_{name}"), db_deadline(channel_deadline):
                 result = call(scope, query, reads[name], *args, limit, threshold, filters)
-            if monotonic() > deadline:
+            if monotonic() > channel_deadline:
                 raise TimeoutError
             return result
 
@@ -315,7 +361,8 @@ class ProjectRetrieval:
             queued = monotonic()
             if finished.is_set():
                 return {}
-            if queued >= read_deadline:
+            complete_by = window.project_deadline(queued) if embed is not None else deadline
+            if queued >= complete_by - window.finish_margin:
                 raise TimeoutError
             jobs = {}
             for name, call, args in (
@@ -323,6 +370,7 @@ class ProjectRetrieval:
                 ("evidence", self.store.search_messages, ()),
                 ("episodes", self.store.search_episodes, ()),
             ):
+                reads[name].read_deadline = complete_by - window.finish_margin
                 reads[name].vector = vector
                 jobs[name] = self.readers.submit(
                     copy_context().run, invoke, name, queued, call, *args
@@ -339,7 +387,10 @@ class ProjectRetrieval:
                 return job.result()
             wrapped = asyncio.wrap_future(job)
             try:
-                done, _ = await asyncio.wait([wrapped], timeout=max(0, deadline - monotonic()))
+                channel_deadline = reads[name].read_deadline + window.finish_margin
+                done, _ = await asyncio.wait(
+                    [wrapped], timeout=max(0, channel_deadline - monotonic())
+                )
                 if done:
                     return wrapped.result()
                 # SQL timeouts normally roll back to a savepoint. A stalled driver
