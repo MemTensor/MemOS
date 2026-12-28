@@ -123,3 +123,108 @@ def test_last_good_window_survives_a_later_summary_failure_and_resume():
         == result
     )
     assert not resumed.calls
+
+
+def test_switched_work_cannot_borrow_history_or_its_numbers_for_summary():
+    current = "北馆负责举办棋赛"
+    prior = row("p", "user", "剧场可容纳 99 人")
+    writer = Writer(
+        {
+            "episode_summary": "北馆举办 99 人棋赛",
+            "drafts": [
+                {"kind": "decision", "message_id": "one", "content": current, "quote": current}
+            ],
+        },
+        {"episode_summary": "棋赛将在北馆举行。"},
+    )
+    result = extract_episode(
+        writer,
+        {
+            "id": "episode",
+            "boundary": {"continues_previous": False},
+            "previous": {"episode_summary": "剧场可容纳 99 人"},
+        },
+        [row("one", "user", current)],
+        [prior],
+        entry_types=["decision"],
+    )
+    assert result["episode_summary"] == "棋赛将在北馆举行。"
+    first, repair = writer.inputs("episode.summary")
+    assert "剧场" not in str(first) + str(repair)
+    assert repair["validation_errors"]["summary"]["unwitnessed"] == ["99"]
+    assert writer.inputs("episode.extract.decision")[0]["prior"][0]["id"] == "p"
+
+
+@pytest.mark.parametrize("suffix", ["", "，观众席采用三面环绕。"])
+def test_copy_of_previous_summary_is_repaired_even_when_it_appends_one_fact(suffix):
+    old = "剧团海报采用靛蓝，主道具选木船，排练地点在西楼礼堂，演出服采用亚麻布。"
+    current = "请记下剧场的观众席采用三面环绕"
+    fresh = "剧场观众席布局确定为三面环绕。"
+    writer = Writer(
+        {
+            "episode_summary": old.rstrip("。") + suffix,
+            "drafts": [
+                {"kind": "decision", "message_id": "one", "content": current, "quote": current}
+            ],
+        },
+        {"episode_summary": fresh},
+    )
+    result = extract_episode(
+        writer,
+        {"id": "episode", "previous": {"episode_summary": old}},
+        [row("one", "user", current)],
+        [row("p", "user", old)],
+        entry_types=["decision"],
+    )
+    assert result["episode_summary"] == fresh
+    first, repair = writer.inputs("episode.summary")
+    assert "previous_summary" not in first
+    assert "reference_only" in first and "prior" not in first
+    assert repair["validation_errors"]["summary"]["reason"] == "summary_copied_previous"
+    assert "reference_only" not in repair
+
+
+def test_adoption_keeps_prior_evidence_and_validates_the_referenced_value():
+    old = "重试次数有两个方案。"
+    source = "采用第二个方案"
+    choice = "重试上限确定为 5 次。"
+    writer = Writer(
+        {
+            "episode_summary": choice,
+            "drafts": [
+                {"kind": "decision", "message_id": "one", "content": source, "quote": source}
+            ],
+        }
+    )
+    prior = row("p", "assistant", "第一种是 3 次，第二种是 5 次。")
+    result = extract_episode(
+        writer,
+        {
+            "id": "ep",
+            "previous": {"episode_summary": old},
+            "boundary": {"continues_previous": True},
+        },
+        [row("one", "user", source)],
+        [prior],
+        entry_types=["decision"],
+    )
+    (inputs,) = writer.inputs("episode.summary")
+    assert inputs["reference_only"]["messages"][0]["content"] == prior["content"]
+    assert old not in str(inputs)
+    assert result["episode_summary"] == choice
+
+
+def test_batch_summary_instructions_follow_data_on_initial_and_repair_calls():
+    messages = [
+        row(f"m{i}", "user", text, turn_id=f"turn{i}")
+        for i, text in enumerate(["场地选北馆", "棋盘用榉木", "饮品选茶水", "裁判着蓝衣"])
+    ]
+    writer = Writer(
+        {"episode_summary": "棋赛有 99 人", "drafts": []}, {"episode_summary": "棋赛在北馆举行。"}
+    )
+    extract_episode(writer, {"id": "batch"}, messages, entry_types=["decision"])
+    initial, repair = writer.inputs("episode.summary")
+    for payload in [initial, repair]:
+        assert "most important one or two concrete choices" in payload["briefing"]
+        assert list(payload).index("briefing") > list(payload).index("episode")
+    assert "briefing" not in writer.inputs("episode.extract.decision")[0]

@@ -111,7 +111,7 @@ def _summary_once(
 ) -> tuple[str, Any, dict | None]:
     """One summary call of a window; a bad summary is reported, not retried here."""
     prompt = summary.prompt(_LIMITS)
-    inputs = {**model_inputs, "validation_errors": {"summary": error}} if error else model_inputs
+    inputs = summary.inputs_for_summary(model_inputs, error)
     try:
         output = hub.write(summary.SCOPE, prompt, inputs)
     except ModelOutputError:
@@ -124,6 +124,8 @@ def _summary_once(
             {"reason": "summary_invalid_schema", "expected": "episode_summary string"},
         )
     candidate = cut_at_sentence(summary.without_ordinals(candidate), LIMITS.episode_summary)[0]
+    if summary.copied_previous(candidate, model_inputs):
+        return "", carry, {"reason": "summary_copied_previous"}
     if missing := unwitnessed_tokens(candidate, corpus):
         return (
             "",
@@ -450,9 +452,13 @@ def extract_episode(
             for note in agent_notes
         ]
     sources = messages + previous_messages
+    # S1 may split independent work within one conversation. Keep full history for
+    # draft attribution, but exclude it from both summary input and numeric evidence.
+    switched = (episode.get("boundary") or {}).get("continues_previous") is False
+    evidence = messages if switched else sources
     corpus = "\n".join(
-        [row.get("content") or "" for row in sources]
-        + [item["text"] for row in sources for item in _attachment_inputs(row)]
+        [row.get("content") or "" for row in evidence]
+        + [item["text"] for row in evidence for item in _attachment_inputs(row)]
     )
 
     kinds = [kind for kind in _KIND_ORDER if kind in enabled]
@@ -482,6 +488,7 @@ def extract_episode(
                 sources,
                 previous_summary,
                 episode.get("episode_summary"),
+                switched,
                 anchors,
                 index_map.aliases,
                 input_budget,
@@ -489,6 +496,7 @@ def extract_episode(
                 kinds,
                 LIMITS,
                 extraction_prompt(kinds),
+                summary.BATCH_BRIEFING,
                 (experience_review.prompt(), sample) if experience.KIND in enabled else None,
                 models,
                 [[row["id"] for row in window] for window in windows],
@@ -681,6 +689,9 @@ def extract_episode(
                         evidence,
                     )
                 ] = key
+            summary_inputs = model_inputs
+            if switched and index == 1:
+                summary_inputs = {**model_inputs, "prior": [], "previous_summary": ""}
             # An empty summary is valid until another task supplies drafts. Preserve
             # the result across retries, and only repair it once the drafts are known.
             summary_error = None
@@ -692,7 +703,7 @@ def extract_episode(
                         contextvars.copy_context().run,
                         _summary_once,
                         hub,
-                        model_inputs,
+                        summary_inputs,
                         corpus,
                         carry,
                         None,
@@ -756,7 +767,7 @@ def extract_episode(
                 try:
                     window_summary, window_carry, summary_error = _repair_summary(
                         hub,
-                        model_inputs,
+                        summary_inputs,
                         corpus,
                         carry,
                         bool(window_drafts or window_dropped),

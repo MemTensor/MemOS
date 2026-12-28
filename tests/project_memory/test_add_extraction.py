@@ -580,11 +580,13 @@ def test_retries_invalid_summary_and_keeps_verified_drafts(summary, reason):
         assert feedback["unwitnessed"] == ["safe_bulk_insert/upsert"]
 
 
-def test_extraction_summary_leads_with_every_requested_deliverable():
+def test_extraction_summary_distinguishes_current_work_from_reference_material():
     from memos.project_memory.add_extraction import _EXTRACT
 
     assert "Start with the requested deliverable" in _EXTRACT
-    assert "Name every independent requirement" in _EXTRACT
+    assert "reference_only" in _EXTRACT
+    assert "Do not enumerate decisions" in _EXTRACT
+    assert "running_summary" in _EXTRACT
     assert "retain original identifiers" in _EXTRACT
 
 
@@ -1724,7 +1726,14 @@ def _tool_explanation(mid, content, role="assistant", **kwargs):
 
 def _window_size(inputs):
     return len(
-        json.dumps([inputs["prior"], inputs["episode"]], ensure_ascii=False, separators=(",", ":"))
+        json.dumps(
+            [
+                inputs.get("prior", inputs.get("reference_only", {}).get("messages", [])),
+                inputs["episode"],
+            ],
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
     )
 
 
