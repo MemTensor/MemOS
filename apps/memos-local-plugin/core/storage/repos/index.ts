@@ -84,6 +84,7 @@ export { makeSkillsRepo } from "./skills.js";
 export { makeTracePolicyLinksRepo } from "./trace-policy-links.js";
 export { makeTracesRepo } from "./traces.js";
 export { makeWorldModelRepo } from "./world_model.js";
+export { MAX_PAGE_LIMIT } from "./_helpers.js";
 
 /**
  * SQL-only embedding maintenance stats — see `./embedding_maintenance.ts`

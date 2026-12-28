@@ -24,7 +24,7 @@
 import type { Embedder } from "../embedding/types.js";
 import type { LlmClient } from "../llm/types.js";
 import type { Logger } from "../logger/types.js";
-import type { Repos } from "../storage/repos/index.js";
+import { MAX_PAGE_LIMIT, type Repos } from "../storage/repos/index.js";
 import { now as nowMs } from "../time.js";
 import { ids } from "../id.js";
 import type {
@@ -94,6 +94,7 @@ export async function runSkill(
   let crystallized = 0;
   let rebuilt = 0;
   let rejected = 0;
+  let superseded = 0;
 
   for (const decision of eligibility.decisions) {
     if (decision.action === "skip") continue;
@@ -200,16 +201,39 @@ export async function runSkill(
     );
     // Candidate always — verifier ok is not enough to auto-promote.
     // Lifecycle transitions happen via feedback, never on insert.
-    const row: SkillRow = { ...built.row, status: "candidate" };
+    let row: SkillRow = { ...built.row, status: "candidate" };
 
     // If rebuilding, start from the existing skill's trial counters but
     // reset η toward the recomputed value — existing practitioner skills
     // lose credibility when the underlying policy shifts materially.
     if (decision.action === "rebuild" && decision.existingSkill) {
       row.eta = recomputeEta(decision.existingSkill, decision.policy, config);
+      row = repos.skills.upsertWithUniqueName(row);
+    } else {
+      // Atomic check-then-insert inside a SQLite transaction (`db.tx`, which
+      // opens a deferred transaction via better-sqlite3's `.transaction()`),
+      // so a concurrent writer sharing this store fails on write-upgrade
+      // snapshot conflict instead of slipping a duplicate live skill between
+      // the lookup and the write.
+      const saved = repos.skills.insertIfNoLiveForPolicy(decision.policy.id, row);
+      if (!saved.inserted) {
+        superseded += 1;
+        warnings.push({
+          policyId: decision.policy.id,
+          reason: "superseded-by-live-skill",
+        });
+        bus.emit({
+          kind: "skill.failed",
+          at: nowMs(),
+          policyId: decision.policy.id,
+          stage: "persist",
+          reason: "superseded-by-live-skill",
+        });
+        timings.persist += nowMs() - tPersist;
+        continue;
+      }
+      row = saved.row;
     }
-
-    repos.skills.upsert(row);
     if (!row.vec && deps.embedder) {
       repos.embeddingRetryQueue.enqueue({
         id: `er_${ids.span()}`,
@@ -260,6 +284,7 @@ export async function runSkill(
     crystallized,
     rebuilt,
     rejected,
+    superseded,
     warnings: warnings.length,
     timings,
   });
@@ -270,6 +295,7 @@ export async function runSkill(
     crystallized,
     rebuilt,
     rejected,
+    superseded,
     startedAt,
     completedAt,
     warnings,
@@ -347,14 +373,20 @@ function gatherPolicies(input: RunSkillInput, repos: Repos): PolicyRow[] {
   return repos.policies.list({ status: "active", limit: 200 });
 }
 
+const SKILL_INDEX_PAGE_SIZE = MAX_PAGE_LIMIT;
+const MAX_NAMING_SPACE = 500;
+
 function buildSkillIndex(repos: Repos): Map<string, SkillRow> {
   const out = new Map<string, SkillRow>();
-  const all = repos.skills.list({ limit: 500 });
-  for (const s of all) {
-    if (s.status === "archived") continue;
-    for (const pid of s.sourcePolicyIds) {
-      if (!out.has(pid)) out.set(pid, s);
+  for (let offset = 0; ; offset += SKILL_INDEX_PAGE_SIZE) {
+    const page = repos.skills.list({ limit: SKILL_INDEX_PAGE_SIZE, offset });
+    for (const s of page) {
+      if (s.status === "archived") continue;
+      for (const pid of s.sourcePolicyIds) {
+        if (!out.has(pid)) out.set(pid, s);
+      }
     }
+    if (page.length < SKILL_INDEX_PAGE_SIZE) break;
   }
   return out;
 }
@@ -366,9 +398,19 @@ async function runCrystallize(
   skillsByPolicy: Map<string, SkillRow>,
   deps: RunSkillDeps,
 ): Promise<CrystallizeResult> {
+  const ownerKind = policy.ownerAgentKind ?? "unknown";
+  const ownerProfile = policy.ownerProfileId ?? "default";
   const namingSpace = Array.from(
-    new Set(Array.from(skillsByPolicy.values()).map((s) => s.name)),
-  );
+    new Set(
+      Array.from(skillsByPolicy.values())
+        .filter(
+          (s) =>
+            (s.ownerAgentKind ?? "unknown") === ownerKind &&
+            (s.ownerProfileId ?? "default") === ownerProfile,
+        )
+        .map((s) => s.name),
+    ),
+  ).slice(0, MAX_NAMING_SPACE);
   // The most recent contributing episode is the natural "trigger" the
   // user expects to see on the Logs page (skill events appear right
   // after the episode they were synthesised from). Falls back to the

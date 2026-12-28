@@ -416,4 +416,116 @@ describe("skill/runSkill (integration)", () => {
     expect(r.warnings[0]?.reason).toBe("no-evidence");
     expect(events.some((e) => e.kind === "skill.failed")).toBe(true);
   });
+
+  it("sees live skills older than the newest 500 and does not mint a duplicate", async () => {
+    const h = open();
+    const { policyId } = seedFullCandidate(h);
+    const baseTime = 1_700_000_000_000;
+    const oldSkill = seedSkill(h, {
+      id: "sk_old" as SkillId,
+      name: "old_policy_skill",
+      sourcePolicyIds: [policyId],
+      status: "active",
+      updatedAt: baseTime as ReturnType<typeof seedSkill>["updatedAt"],
+      createdAt: baseTime as ReturnType<typeof seedSkill>["createdAt"],
+    });
+    for (let i = 0; i < 505; i++) {
+      const ts = (baseTime + 1_000 + i) as ReturnType<typeof seedSkill>["updatedAt"];
+      seedSkill(h, {
+        id: `sk_newer_${i}` as SkillId,
+        name: `newer_skill_${i}`,
+        sourcePolicyIds: [`po_other_${i}` as PolicyId],
+        status: "active",
+        updatedAt: ts,
+        createdAt: ts,
+      });
+    }
+    const policy = h.repos.policies.getById(policyId)!;
+    h.repos.policies.upsert({
+      ...policy,
+      updatedAt: baseTime as typeof policy.updatedAt,
+    });
+
+    let llmCalls = 0;
+    const { deps } = makeDeps(h, {
+      llm: fakeLlm({
+        completeJson: {
+          "skill.crystallize": () => {
+            llmCalls += 1;
+            return makeDraft({ name: "duplicate_skill_should_not_exist" });
+          },
+        },
+      }),
+    });
+
+    const r = await runSkill({ trigger: "l2.policy.induced", policyId }, deps);
+    expect(llmCalls).toBe(0);
+    expect(r.crystallized).toBe(0);
+    expect(h.repos.skills.findLiveByPolicyId(policyId)?.id).toBe(oldSkill.id);
+    expect(h.repos.skills.getByName("duplicate_skill_should_not_exist")).toBeNull();
+  });
+
+  it("drops a crystallized draft when another live skill appears during the LLM call", async () => {
+    const h = open();
+    const { policyId } = seedFullCandidate(h);
+    const { deps, events } = makeDeps(h, {
+      llm: fakeLlm({
+        completeJson: {
+          "skill.crystallize": () => {
+            seedSkill(h, {
+              id: "sk_winner" as SkillId,
+              name: "winner_skill",
+              sourcePolicyIds: [policyId],
+              status: "candidate",
+            });
+            return makeDraft({ name: "stale_loser_skill" });
+          },
+        },
+      }),
+    });
+
+    const r = await runSkill({ trigger: "l2.policy.induced", policyId }, deps);
+    expect(r.crystallized).toBe(0);
+    expect(r.rejected).toBe(0);
+    expect(r.superseded).toBe(1);
+    expect(r.warnings).toContainEqual({
+      policyId,
+      reason: "superseded-by-live-skill",
+    });
+    expect(events.some((e) => e.kind === "skill.crystallized")).toBe(false);
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        kind: "skill.failed",
+        policyId,
+        stage: "persist",
+        reason: "superseded-by-live-skill",
+      }),
+    );
+    expect(h.repos.skills.getByName("winner_skill")).not.toBeNull();
+    expect(h.repos.skills.getByName("stale_loser_skill")).toBeNull();
+    expect(h.repos.skills.findLiveByPolicyId(policyId)?.id).toBe("sk_winner");
+  });
+
+  it("suffixes a colliding skill name on crystallize instead of overwriting an existing row", async () => {
+    const h = open();
+    const { policyId } = seedFullCandidate(h);
+    const existing = seedSkill(h, {
+      id: "sk_existing_name" as SkillId,
+      name: "shared_skill_name",
+      sourcePolicyIds: ["po_unrelated" as PolicyId],
+      status: "active",
+    });
+    const { deps } = makeDeps(h, {
+      llm: fakeLlm({
+        completeJson: {
+          "skill.crystallize": makeDraft({ name: "shared_skill_name" }),
+        },
+      }),
+    });
+
+    const r = await runSkill({ trigger: "manual", policyId }, deps);
+    expect(r.crystallized).toBe(1);
+    expect(h.repos.skills.getById(existing.id)?.name).toBe("shared_skill_name");
+    expect(h.repos.skills.findLiveByPolicyId(policyId)?.name).toBe("shared_skill_name_2");
+  });
 });

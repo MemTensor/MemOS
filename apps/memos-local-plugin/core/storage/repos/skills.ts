@@ -3,10 +3,11 @@ import type { SkillListFilter, StorageDb } from "../types.js";
 import { buildInsert, buildUpdate } from "../tx.js";
 import { scanAndTopK, type VectorHit } from "../vector.js";
 import {
-  buildPageClauses,
+  clampLimit,
   fromBlob,
   fromJsonText,
   joinWhere,
+  MAX_PAGE_LIMIT,
   normalizeShareForStorage,
   ownerFieldsFromRaw,
   ownerParamsFromRow,
@@ -18,6 +19,11 @@ export const IDLE_ARCHIVE_BATCH_LIMIT = 500;
 
 const IDLE_ARCHIVE_PREDICATE =
   "status = 'active' AND eta < @min_eta AND COALESCE(last_used_at, created_at) <= @cutoff";
+
+const LIVE_FOR_POLICY_WHERE =
+  "status != 'archived' AND EXISTS (SELECT 1 FROM json_each(skills.source_policies_json) j WHERE j.value = @policy_id)";
+
+const MAX_NAME_SUFFIX = 50;
 
 const COLUMNS = [
   "id",
@@ -164,6 +170,48 @@ export function makeSkillsRepo(db: StorageDb) {
       return r ? mapRow(r) : null;
     },
 
+    findLiveByPolicyId(policyId: string): SkillRow | null {
+      const sql = `
+        SELECT ${COLUMNS.join(", ")}
+          FROM skills
+         WHERE ${LIVE_FOR_POLICY_WHERE}
+         ORDER BY updated_at DESC, id DESC
+         LIMIT 1`;
+      const row = db
+        .prepare<{ policy_id: string }, RawSkillRow>(sql)
+        .get({ policy_id: policyId });
+      return row ? mapRow(row) : null;
+    },
+
+    upsertWithUniqueName(row: SkillRow): SkillRow {
+      return db.tx(() => {
+        const name = pickUniqueSkillName(db, row);
+        const nextRow: SkillRow = name === row.name ? row : { ...row, name };
+        upsert.run(rowToParams(nextRow));
+        return nextRow;
+      });
+    },
+
+    insertIfNoLiveForPolicy(
+      policyId: string,
+      row: SkillRow,
+    ): { inserted: boolean; row: SkillRow } {
+      return db.tx(() => {
+        const liveSql = `
+          SELECT 1
+            FROM skills
+           WHERE ${LIVE_FOR_POLICY_WHERE}
+           LIMIT 1`;
+        if (db.prepare<{ policy_id: string }>(liveSql).get({ policy_id: policyId })) {
+          return { inserted: false, row };
+        }
+        const name = pickUniqueSkillName(db, row);
+        const nextRow: SkillRow = name === row.name ? row : { ...row, name };
+        upsert.run(rowToParams(nextRow));
+        return { inserted: true, row: nextRow };
+      });
+    },
+
     list(filter: SkillListFilter = {}): SkillRow[] {
       const fragments: string[] = [];
       const params: Record<string, unknown> = {};
@@ -176,7 +224,10 @@ export function makeSkillsRepo(db: StorageDb) {
         params.min_eta = filter.minEta;
       }
       const where = joinWhere(fragments);
-      const page = buildPageClauses(filter, "updated_at");
+      const dir = filter.newestFirst !== false ? "DESC" : "ASC";
+      const limit = clampLimit(filter.limit ?? MAX_PAGE_LIMIT);
+      const offset = Math.max(filter.offset ?? 0, 0);
+      const page = `ORDER BY updated_at ${dir}, id ${dir} LIMIT ${limit} OFFSET ${offset}`;
       const sql = `SELECT ${COLUMNS.join(", ")} FROM skills ${where} ${page}`;
       return db.prepare<typeof params, RawSkillRow>(sql).all(params).map(mapRow);
     },
@@ -403,6 +454,34 @@ export function makeSkillsRepo(db: StorageDb) {
       return res.changes > 0;
     },
   };
+}
+
+function pickUniqueSkillName(db: StorageDb, row: SkillRow): string {
+  const owner = ownerParamsFromRow(row);
+  const ownerKind = owner.owner_agent_kind as string;
+  const ownerProfile = owner.owner_profile_id as string;
+  const names = new Set(
+    db
+      .prepare<
+        { owner_agent_kind: string; owner_profile_id: string },
+        { id: string; name: string }
+      >(
+        `SELECT id, name FROM skills WHERE owner_agent_kind = @owner_agent_kind AND owner_profile_id = @owner_profile_id`,
+      )
+      .all({ owner_agent_kind: ownerKind, owner_profile_id: ownerProfile })
+      .filter((r) => r.id !== row.id)
+      .map((r) => r.name),
+  );
+  if (!names.has(row.name)) return row.name;
+  for (let suffix = 2; suffix <= MAX_NAME_SUFFIX; suffix++) {
+    const candidate = `${row.name}_${suffix}`;
+    if (!names.has(candidate)) return candidate;
+  }
+  const shortFallback = `${row.name}_${row.id.slice(-6)}`;
+  if (!names.has(shortFallback)) return shortFallback;
+  const fullFallback = `${row.name}_${row.id}`;
+  if (!names.has(fullFallback)) return fullFallback;
+  throw new Error(`[skills] could not pick a unique name for skill ${row.id}`);
 }
 
 function trialEtaWithPrior(
