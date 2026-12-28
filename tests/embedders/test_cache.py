@@ -225,3 +225,21 @@ def test_core_import_does_not_require_optional_cachetools():
     )
 
     assert result.returncode == 0, result.stderr
+
+
+def test_expiry_during_batch_lookup_does_not_strand_inflight_text(monkeypatch):
+    from cachetools import TTLCache
+
+    _enable_optimization(monkeypatch, ttl_seconds="10")
+    backend = _backend()
+    embedder = CachingEmbedder(backend)
+    # The first read of the existing key sees a hit. A second read would expire it.
+    ticks = iter([0, 9])
+    embedder._cache = TTLCache(maxsize=32, ttl=10, timer=lambda: next(ticks, 10))
+    embedder._cache["cached"] = (6.0, 1.0)
+
+    assert embedder.embed(["new", "cached"]) == [[3.0, 0.0], [6.0, 1.0]]
+    assert embedder.cache_info()["inflight"] == 0
+    backend.embed.assert_called_once_with(["new"])
+    assert embedder.embed(["cached"]) == [[6.0, 0.0]]
+    backend.embed.assert_called_with(["cached"])

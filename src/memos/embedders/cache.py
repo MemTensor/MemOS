@@ -136,12 +136,23 @@ class CachingEmbedder(BaseEmbedder):
                 if request_cache is not None and text in request_cache:
                     resolved[text] = request_cache[text]
                     local_stats["request_hits"] += 1
-                elif self._cache is not None and text in self._cache:
-                    resolved[text] = self._cache[text]
-                    if request_cache is not None:
-                        request_cache[text] = resolved[text]
-                    local_stats["ttl_hits"] += 1
-                elif text in self._inflight:
+                    continue
+
+                if self._cache is not None:
+                    # TTL can expire between a membership check and a read,
+                    # even under the lock. A miss must not abandon owned futures.
+                    try:
+                        cached = self._cache[text]
+                    except KeyError:
+                        pass
+                    else:
+                        resolved[text] = cached
+                        if request_cache is not None:
+                            request_cache[text] = cached
+                        local_stats["ttl_hits"] += 1
+                        continue
+
+                if text in self._inflight:
                     waiting[text] = self._inflight[text]
                     local_stats["singleflight_joins"] += 1
                 else:
