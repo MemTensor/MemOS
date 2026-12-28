@@ -13,6 +13,7 @@ import os
 import re
 import time
 
+from collections import Counter
 from collections.abc import Mapping
 from copy import copy
 from dataclasses import dataclass
@@ -719,7 +720,30 @@ class ModelHub:
         inputs: Any | None = None,
         placeholders: dict[str, str] | None = None,
     ) -> dict[str, Any] | list[dict[str, Any]]:
-        return self._require(self.llm_backend).generate(scope, prompt, inputs, placeholders)
+        result = self._require(self.llm_backend).generate(scope, prompt, inputs, placeholders)
+        if scope == "episode.extract.decision" and isinstance(result, dict):
+            # Import here because the extraction package itself depends on ModelHub.
+            from .extract import decision
+
+            drafts = result.get("drafts")
+            if isinstance(drafts, list):
+                rules = decision.expand_rules(drafts)
+                kept, rejected = decision.filter_rules(result.get("clauses"), rules)
+                # Only log fixed reason codes and counts, never the member's text.
+                for reason, count in Counter(item["reason"] for item in rejected).items():
+                    if reason in ("execution", "other"):
+                        logger.info(
+                            "[ProjectMemory] scope=%s action=filter field=clauses reason=%s count=%d",
+                            scope,
+                            reason,
+                            count,
+                        )
+                    else:
+                        log_model_issue(
+                            scope, reason, action="filter", field="clauses", count=count
+                        )
+                return {"drafts": kept}
+        return result
 
 
 def one(answers: dict[str, Answer], q: str) -> Answer:
