@@ -31,13 +31,16 @@ def truncate_data(data: list[str | dict[str, Any] | Any], max_tokens: int) -> li
     truncated_string = ""
     for item in data:
         if isinstance(item, SourceMessage):
-            content = getattr(item, "content", "")
-            chat_time = getattr(item, "chat_time", "")
-            if not content:
-                continue
-            truncated_string += f"[{chat_time}]: {content}\n"
-            if get_encoded_tokens(truncated_string) > max_tokens:
-                break
+            content, chat_time = item.content, item.chat_time
+        elif isinstance(item, dict):
+            content, chat_time = item.get("content"), item.get("chat_time")
+        else:
+            continue
+        if not isinstance(content, str) or not content:
+            continue
+        truncated_string += f"[{chat_time}]: {content}\n"
+        if get_encoded_tokens(truncated_string) > max_tokens:
+            break
     return truncated_string
 
 

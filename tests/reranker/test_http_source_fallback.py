@@ -84,8 +84,11 @@ def test_factory_reranks_primary_text_without_sources(received_requests, item, e
 
 
 @pytest.mark.parametrize("response_format", ["results", "data"])
-def test_mixed_candidates_keep_document_index_alignment(monkeypatch, response_format):
+@pytest.mark.parametrize("serialized", [False, True])
+def test_mixed_candidates_keep_document_index_alignment(monkeypatch, response_format, serialized):
     source = SourceMessage(role="user", content="Synthetic conversation")
+    if serialized:
+        source = source.model_dump()
     candidates = [
         {"memory": "First memory", "metadata": {}},
         {"memory": "Second memory", "metadata": {"sources": [source]}},
