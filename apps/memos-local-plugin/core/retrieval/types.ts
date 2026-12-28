@@ -477,7 +477,7 @@ export interface RetrievalRepos {
        * Optional LLM-generated summary for this trace. Nullable when
        * the summarizer failed open at capture time.
        */
-      summary?: string | null;
+      summary: string | null;
       reflection: string | null;
       value: number;
       priority: number;
@@ -503,7 +503,7 @@ export interface RetrievalRepos {
       ts: EpochMs;
       userText: string;
       agentText: string;
-      summary?: string | null;
+      summary: string | null;
       reflection: string | null;
       value: number;
       priority: number;
