@@ -868,9 +868,6 @@ def _rank_progress(*, include_unfiled: bool = False) -> str:
     )"""
 
 
-SELECTED_TOPIC_IDS = f"SELECT t.id FROM topics t WHERE {SELECTED_TOPICS}"
-
-
 COMMIT_TOPIC_HEADERS = f"""SELECT t.id, t.space_id, t.topic_name, t.topic_summary,
     t.topic_description, t.version, t.extra, t.embedding IS NOT NULL AS embedding
     FROM topics t WHERE {SELECTED_TOPICS}"""

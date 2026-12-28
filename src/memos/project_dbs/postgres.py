@@ -1148,12 +1148,12 @@ class PostgresProjectDB(BaseProjectDB):
         if AddStage(target_stage) <= job.stage:
             raise ValueError(f"A job moves forward: {job.stage} -> {target_stage}")
         values = _job_values(job)
-        # Match acceptance's conversation/Space lock order. S3 and S4 write under the
-        # exclusive Space gate also taken by Formation, so acquire it before the job.
+        # Space lifecycle before Job, matching clear/delete. S3 serializes queue
+        # registration only on the Topics selected by the current Episode.
         with self._cursor(cur) as cur:
             if job.stage == AddStage.SEGMENT:
                 self._lock_add_conversation(cur, job.conversation_key)
-            exclusive = job.stage in (AddStage.ORGANIZE_TOPICS, AddStage.ORGANIZE_ENTRIES)
+            exclusive = job.stage == AddStage.ORGANIZE_ENTRIES
             self._lock_space(cur, job.space_id, exclusive=exclusive)
             # Check the lease before any business write and lock the job before its Episode.
             self._update_held_job(

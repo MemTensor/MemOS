@@ -279,7 +279,7 @@ def _attach_topics(cur: Any, plan: dict, episodes: dict) -> tuple[dict, list[str
     # Only the target's presence is checked, not topics.version: other Episodes' S4 commits
     # (entries, sources, a rewritten summary) do not invalidate an assignment.
     if ids:
-        cur.execute(sql.SELECTED_TOPIC_IDS, (space, list(ids)))
+        cur.execute(sql.BOUND_TOPICS, (space, list(ids)))
         if {row["id"] for row in cur.fetchall()} != set(ids):
             raise StaleSnapshot("Attachment target no longer in scope")
     if creates:
@@ -363,7 +363,7 @@ def attach_plan(cur: Any, plan: dict, *, carrier_id: str | None = None) -> dict:
     space = plan["space_id"]
     formation = plan["formation"]
     owner = carrier_id or plan["assignments"][0]["episodes"][0]["id"]
-    scope = read_space(cur, space, lock=True)
+    scope = read_space(cur, space, lock=True, shared=carrier_id is not None)
     current = load_episode(cur, owner, lock=True)
     if current is None or current["space_id"] != space:
         raise EpisodeFenceError("Attachment owner no longer exists in the Space")
@@ -380,22 +380,24 @@ def attach_plan(cur: Any, plan: dict, *, carrier_id: str | None = None) -> dict:
         existing = current["organize_result"].get("formation_plan")
         if existing and existing["attachment"]["key"] == key:
             return existing
-    # Sample after acquiring the Space gate. The locking SELECT may have
-    # evaluated its timestamp before it started waiting for a competing S3.
-    cur.execute(sql.CURRENT_TIME)
-    out["s4_started_at"] = cur.fetchone()["current_time"].timestamp()
     episodes = _staged_episodes(cur, out, current if carrier_id else None)
     for ep in episodes.values():
         _fence(scope, ep["accept_time"])
         _assert_witnesses(cur, ep)
-    if staged := out.get("staging_episode"):
+    staged = out.get("staging_episode")
+    if not staged:
+        ids, created = _attach_topics(cur, out, episodes)
+    # Register under the same Topic locks as the overview claim. Sample after any
+    # wait so a late attachment cannot jump ahead of a previously committed head.
+    cur.execute(sql.CURRENT_TIME)
+    out["s4_started_at"] = cur.fetchone()["current_time"].timestamp()
+    if staged:
         if out["assignments"] or staged["id"] != carrier_id or staged["space_id"] != space:
             raise EpisodeFenceError("Invalid unfiled Episode plan")
         if current["drafts"] != staged["drafts"] or current["topic_ids"]:
             raise StaleSnapshot("Episode drafts or Topic assignment changed")
         cur.execute(sql.MERGE_ORGANIZE_RESULT, (json_value({"topic_plan": out}), owner))
         return out
-    ids, created = _attach_topics(cur, out, episodes)
     # Do not let the legacy fallback choose a destination before S4 has scores.
     candidates = entry_candidates(out["assignments"], enabled_entry_types())
     unresolved = (
