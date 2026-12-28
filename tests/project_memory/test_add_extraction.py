@@ -580,11 +580,14 @@ def test_retries_invalid_summary_and_keeps_verified_drafts(summary, reason):
         assert feedback["unwitnessed"] == ["safe_bulk_insert/upsert"]
 
 
-def test_extraction_summary_leads_with_every_requested_deliverable():
+def test_extraction_summary_distinguishes_current_work_from_reference_material():
     from memos.project_memory.add_extraction import _EXTRACT
 
     assert "Start with the requested deliverable" in _EXTRACT
-    assert "Name every independent requirement" in _EXTRACT
+    assert "reference_only" in _EXTRACT
+    assert "Do not enumerate decisions" in _EXTRACT
+    assert "Avoid role narration" in _EXTRACT
+    assert "running_summary" in _EXTRACT
     assert "retain original identifiers" in _EXTRACT
 
 
@@ -605,7 +608,7 @@ def test_path_tokens_still_need_their_own_boundaries(claimed, source):
     assert unwitnessed_tokens(claimed, source)
 
 
-def test_summary_stays_empty_when_repairs_exhausted():
+def test_summary_uses_current_quote_when_repairs_exhausted():
     quote = "重试次数改为 10，接口 api/v10，另记 3 次"
     writer = Writer(
         {
@@ -616,7 +619,7 @@ def test_summary_stays_empty_when_repairs_exhausted():
         }
     )
     result = extract_episode(writer, {"id": "episode"}, [row("one", "user", quote)])
-    assert result["episode_summary"] == ""
+    assert result["episode_summary"] == quote
     assert result["extract_status"] == "drafted"
     assert [draft["content"] for draft in result["drafts"]] == ["重试 10 次"]
     assert len(writer.inputs("episode.summary")) == 3
@@ -931,6 +934,9 @@ def test_a_long_episode_is_windowed_and_the_previous_window_passes_carry():
     assert summaries[0]["window"] == {"index": 1, "total": 2}
     assert summaries[1]["window"]["carry"] == {"unresolved": ["是否采用 x"]}
     assert summaries[1]["running_summary"] == "先按 x 做"
+    assert "state the rule itself" not in summaries[0].get("briefing", "")
+    assert "state the rule itself" in summaries[1]["briefing"]
+    assert all("briefing" not in payload for payload in writer.inputs("episode.extract.decision"))
     assert [d["source_refs"][0]["message_id"] for d in result["drafts"]] == ["m1", "m5"]
     assert result["episode_summary"] == "先按 x 做，再看后续"
     assert result["windows_done"] == 2
@@ -1724,7 +1730,14 @@ def _tool_explanation(mid, content, role="assistant", **kwargs):
 
 def _window_size(inputs):
     return len(
-        json.dumps([inputs["prior"], inputs["episode"]], ensure_ascii=False, separators=(",", ":"))
+        json.dumps(
+            [
+                inputs.get("prior", inputs.get("reference_only", {}).get("messages", [])),
+                inputs["episode"],
+            ],
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
     )
 
 
