@@ -164,6 +164,27 @@ export function makeSkillsRepo(db: StorageDb) {
       return r ? mapRow(r) : null;
     },
 
+    getByOwnerName(
+      ownerAgentKind: string | undefined,
+      ownerProfileId: string | undefined,
+      name: string,
+    ): SkillRow | null {
+      const params = {
+        owner_agent_kind: ownerAgentKind ?? "unknown",
+        owner_profile_id: ownerProfileId ?? "default",
+        name,
+      };
+      const sql = `
+        SELECT ${COLUMNS.join(", ")}
+          FROM skills
+         WHERE owner_agent_kind = @owner_agent_kind
+           AND owner_profile_id = @owner_profile_id
+           AND name = @name
+         LIMIT 1`;
+      const row = db.prepare<typeof params, RawSkillRow>(sql).get(params);
+      return row ? mapRow(row) : null;
+    },
+
     findLiveByPolicyId(policyId: string): SkillRow | null {
       const sql = `
         SELECT ${COLUMNS.join(", ")}

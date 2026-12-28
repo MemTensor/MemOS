@@ -25,6 +25,7 @@ import type { Embedder } from "../embedding/types.js";
 import type { LlmClient } from "../llm/types.js";
 import type { Logger } from "../logger/types.js";
 import type { Repos } from "../storage/repos/index.js";
+import { MAX_PAGE_LIMIT } from "../storage/repos/_helpers.js";
 import { now as nowMs } from "../time.js";
 import { ids } from "../id.js";
 import type {
@@ -221,8 +222,19 @@ export async function runSkill(
         policyId: decision.policy.id,
         reason: "superseded-by-live-skill",
       });
+      bus.emit({
+        kind: "skill.failed",
+        at: nowMs(),
+        policyId: decision.policy.id,
+        stage: "persist",
+        reason: "superseded-by-live-skill",
+      });
       timings.persist += nowMs() - tPersist;
       continue;
+    }
+
+    if (decision.action === "crystallize") {
+      row.name = uniqueSkillName(row, repos);
     }
 
     repos.skills.upsert(row);
@@ -365,8 +377,29 @@ function gatherPolicies(input: RunSkillInput, repos: Repos): PolicyRow[] {
   return repos.policies.list({ status: "active", limit: 200 });
 }
 
-const SKILL_INDEX_PAGE_SIZE = 500;
+const SKILL_INDEX_PAGE_SIZE = MAX_PAGE_LIMIT;
 const MAX_NAMING_SPACE = 500;
+
+function uniqueSkillName(row: SkillRow, repos: Repos): string {
+  const existing = repos.skills.getByOwnerName(
+    row.ownerAgentKind,
+    row.ownerProfileId,
+    row.name,
+  );
+  if (!existing || existing.id === row.id) return row.name;
+  for (let suffix = 2; ; suffix++) {
+    const candidate = `${row.name}_${suffix}`;
+    if (
+      !repos.skills.getByOwnerName(
+        row.ownerAgentKind,
+        row.ownerProfileId,
+        candidate,
+      )
+    ) {
+      return candidate;
+    }
+  }
+}
 
 function buildSkillIndex(repos: Repos): Map<string, SkillRow> {
   const out = new Map<string, SkillRow>();
@@ -390,8 +423,18 @@ async function runCrystallize(
   skillsByPolicy: Map<string, SkillRow>,
   deps: RunSkillDeps,
 ): Promise<CrystallizeResult> {
+  const ownerKind = policy.ownerAgentKind ?? "unknown";
+  const ownerProfile = policy.ownerProfileId ?? "default";
   const namingSpace = Array.from(
-    new Set(Array.from(skillsByPolicy.values()).map((s) => s.name)),
+    new Set(
+      Array.from(skillsByPolicy.values())
+        .filter(
+          (s) =>
+            (s.ownerAgentKind ?? "unknown") === ownerKind &&
+            (s.ownerProfileId ?? "default") === ownerProfile,
+        )
+        .map((s) => s.name),
+    ),
   ).slice(0, MAX_NAMING_SPACE);
   // The most recent contributing episode is the natural "trigger" the
   // user expects to see on the Logs page (skill events appear right
