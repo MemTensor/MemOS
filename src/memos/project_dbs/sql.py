@@ -2790,7 +2790,7 @@ def _edit_queues(schema: str, *, scoped: bool = False) -> str:
 
 def _ready_edit() -> str:
     # If a multi-root edit is blocked, only independent work in the saved
-    # plan may proceed. acquire() rechecks this snapshot under the Space lock.
+    # plan may proceed. acquire() rechecks the queue after locking its targets.
     return f"""AND ((
             NOT EXISTS (SELECT FROM overview_positions p WHERE p.episode_id=j.episode_id AND p.pos>1)
             AND NOT EXISTS (SELECT FROM waiting_ops WHERE episode_id=j.episode_id))
@@ -3039,7 +3039,17 @@ WHERE episode_id=%s AND stage=5"""
 SAVE_ENTRY_CHECKPOINT = """UPDATE add_jobs SET organize_result = organize_result || %s::jsonb
 WHERE episode_id=%s AND stage=4 AND lease_token=%s AND lease_until > clock_timestamp()"""
 
-# Order under the same short Space gate used for commits. No advisory/session lock.
+# One owner can request several queue positions, even for entries that do not
+# exist yet. Sort the actual lock IDs, independent of call-site or entry order.
+HOT_OWNER = """SELECT organize_result->'s4_hot' AS hot FROM add_jobs
+WHERE episode_id=%s AND space_id=%s AND organize_result ? 's4_hot' FOR UPDATE"""
+
+LOCK_HOT_TARGETS = """SELECT pg_advisory_xact_lock(lock_id) FROM (
+    SELECT DISTINCT hashtextextended(
+        jsonb_build_array(current_schema(), 's4_hot', %s::text, target)::text, 0) AS lock_id
+    FROM unnest(%s::text[]) AS keys(target) ORDER BY lock_id
+) AS locks"""
+
 HOT_DECISION_PARENTS = """SELECT id,parent_decision_id FROM project_entries
 WHERE space_id=%s AND entry_type='decision' AND status=1 AND parent_decision_id IS NOT NULL
 AND id=ANY(%s::text[])"""
