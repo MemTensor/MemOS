@@ -501,6 +501,22 @@ class PostgresAddStore:
         return staged
 
 
+def lock_batch_jobs(cur: Any, space: str, owner: str, batch: dict) -> None:
+    """Prelock a multi-Episode batch in ID order before loading its owner or any Topic.
+
+    The planning owner, the first assignment and the final receipt owner can differ.
+    A single owner already has a locking read (or a guarded stage update).
+    """
+    ids = {owner}
+    ids.update(u["episode_id"] for u in batch.get("staged_updates", ()))
+    ids.update(
+        ep["id"] for a in batch.get("assignments", ()) for ep in a.get("episodes", ()) if "id" in ep
+    )
+    ids.update(eid for edit in batch.get("topics", ()) for eid in edit["episode_ids"])
+    if len(ids) > 1:
+        cur.execute(sql.LOCK_BATCH_JOBS, (space, sorted(ids)))
+
+
 def load_episode_header(
     cursor: Any, episode_id: str, *, lock: bool = False
 ) -> dict[str, Any] | None:

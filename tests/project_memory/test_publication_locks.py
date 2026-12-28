@@ -35,3 +35,53 @@ def test_s3_only_serializes_registration_for_the_same_topic(store):
             attach_plan(other, same, carrier_id="3")
     assert store.load_episode("2")["topic_ids"] == [b["id"]]
     assert not store.load_episode("3")["topic_ids"]
+
+
+@pytest.mark.parametrize("operation", ["attach", "resume", "claim", "plan", "defer"])
+def test_formation_coordination_can_overlap_an_unrelated_s3(store, operation, monkeypatch):
+    from contextlib import contextmanager
+
+    from memos.project_memory.add_attachment import attach_formation, pending_formation_plans
+    from memos.project_memory.formation_run import FormationPlanning, FormationRun
+
+    plan = make_plan(store, "detached", standalone=True)
+    ordinary = make_plan(store, "live")
+    staged = store.read_staged("space")
+    planner = FormationPlanning(store, "space", staged)
+    if operation in {"resume", "claim"}:
+        attached = attach_formation(store, plan)
+    if operation in {"attach", "defer"}:
+        assert planner.claim() is None
+    transaction = store.transaction
+
+    @contextmanager
+    def limited():
+        with transaction() as cur:
+            cur.execute("SET LOCAL lock_timeout = '300ms'")
+            yield cur
+
+    with transaction() as holder:
+        attach_plan(holder, ordinary, carrier_id="live")
+        monkeypatch.setattr(store, "transaction", limited)
+        if operation == "plan":
+            assert planner.claim() is None
+        elif operation == "attach":
+            assert planner.attach(plan)["attachment"]["owner"] == "detached"
+        elif operation == "defer":
+            planner.defer(staged, "RETRY")
+        elif operation == "resume":
+            assert pending_formation_plans(store, "space") == [attached]
+        else:
+            assert FormationRun(store, attached).claim(False) == (attached, None)
+
+
+def test_delayed_formation_cannot_rewind_last_formation_time(store):
+    from datetime import timedelta
+
+    from memos.project_memory.add_commit import _advance_formation
+
+    now = store.read_space("space")["commit_clock"]
+    with store.transaction() as cur:
+        _advance_formation(cur, "space", now)
+        _advance_formation(cur, "space", now - timedelta(seconds=1))
+    assert store.read_space("space")["last_formation_time"] == now

@@ -25,7 +25,7 @@ from .add_commit import (
 from .add_extraction import jsonable
 from .add_layout import current_schema, load_space_topics, mark_topics, topic_create
 from .add_merge import StaleSnapshot
-from .add_store import PostgresAddStore, json_value, load_episode, read_space
+from .add_store import PostgresAddStore, json_value, load_episode, lock_batch_jobs, read_space
 from .config import enabled_entry_types, experience_topic_mode
 from .entry_checkpoint import digest
 from .entry_recall import recall_entries
@@ -350,7 +350,9 @@ def _plan_view(plan: dict) -> None:
     plan["topic_updates"] = updates
 
 
-def attach_plan(cur: Any, plan: dict, *, carrier_id: str | None = None) -> dict:
+def attach_plan(
+    cur: Any, plan: dict, *, carrier_id: str | None = None, planning: tuple[str, str] | None = None
+) -> dict:
     """Persist ownership and all unresolved candidates in the caller's transaction.
 
     With `carrier_id` the plan is that Episode's own (S3): the caller holds its job's lease.
@@ -363,7 +365,9 @@ def attach_plan(cur: Any, plan: dict, *, carrier_id: str | None = None) -> dict:
     space = plan["space_id"]
     formation = plan["formation"]
     owner = carrier_id or plan["assignments"][0]["episodes"][0]["id"]
-    scope = read_space(cur, space, lock=True, shared=carrier_id is not None)
+    scope = read_space(cur, space, lock=True, shared=True)
+    if not carrier_id:
+        lock_batch_jobs(cur, space, planning[0] if planning else owner, plan)
     current = load_episode(cur, owner, lock=True)
     if current is None or current["space_id"] != space:
         raise EpisodeFenceError("Attachment owner no longer exists in the Space")
@@ -415,6 +419,12 @@ def attach_plan(cur: Any, plan: dict, *, carrier_id: str | None = None) -> dict:
     out["attachment"] = {"key": key, "owner": owner, "created_topic_ids": created}
     _plan_view(out)
     if formation:
+        # A wait for another Job or Topic may outlive the planning lease.
+        # Check immediately before replacing the staged state (including its token).
+        if planning:
+            cur.execute(sql.PLANNING_HELD, (planning[0], space, planning[1]))
+            if not cur.fetchone():
+                raise StaleSnapshot("Formation planning lost ownership")
         _write_staged_updates(
             cur, out, episodes, {v: v for v in ids.values()}, now, skip=carrier_id
         )

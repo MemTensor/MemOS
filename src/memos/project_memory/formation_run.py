@@ -12,7 +12,7 @@ from memos.project_dbs import sql
 from memos.project_dbs.exceptions import LeaseLostError
 
 from .add_merge import StaleSnapshot
-from .add_store import json_value, load_episode, read_space
+from .add_store import json_value, load_episode, lock_batch_jobs, read_space
 from .config import s4_settings
 from .entry_budget import MAX_SECONDS
 from .entry_conflicts import lock_space
@@ -103,6 +103,7 @@ class FormationRun:
     def __init__(self, store: Any, plan: dict):
         self.store = store
         self.space = plan["space_id"]
+        self._batch = plan
         self.attachment = plan["attachment"]
         self.owner = self.attachment["owner"]
         self.token = str(uuid4())
@@ -183,7 +184,8 @@ class FormationRun:
 
     def claim(self, force: bool) -> tuple[dict | None, str | None]:
         with self.store.transaction() as cur:
-            scope = lock_space(cur, self.space, self.owner, "formation_claim")
+            scope = lock_space(cur, self.space, self.owner, "formation_claim", shared=True)
+            lock_batch_jobs(cur, self.space, self.owner, self._batch)
             check_formation_session(self.space, cur=cur)
             owner = load_episode(cur, self.owner, lock=True)
             if not scope or not owner or owner["space_id"] != self.space:
@@ -194,7 +196,8 @@ class FormationRun:
             plan = data.get("formation_plan")
             if not plan or plan["attachment"] != self.attachment:
                 return None, "FORMATION_CONFLICT"
-            now = scope["commit_clock"].timestamp()
+            cur.execute(sql.CURRENT_TIME)
+            now = cur.fetchone()["current_time"].timestamp()
             self.claimed_at = now
             state = data.get("formation_run") or {}
             if state.get("key") != self.attachment["key"]:
@@ -300,13 +303,14 @@ class FormationPlanning:
 
     def claim(self) -> str | None:
         with self.store.transaction() as cur:
-            scope = read_space(cur, self.space, lock=True)
+            scope = read_space(cur, self.space, lock=True, shared=True)
             check_formation_session(self.space, cur=cur)
             row = load_episode(cur, self.owner, lock=True)
             if not scope or not row or row["outcome"] != "staged":
                 return "FORMATION_CONFLICT"
             progress = row["organize_result"].get("formation_planning") or {}
-            now = scope["commit_clock"].timestamp()
+            cur.execute(sql.CURRENT_TIME)
+            now = cur.fetchone()["current_time"].timestamp()
             if progress.get("token") and progress["until"] > now:
                 return "FORMATION_RUNNING"
             # Count abandoned calls only for this exact batch. Old singletons
@@ -337,13 +341,9 @@ class FormationPlanning:
         from .add_attachment import attach_plan
 
         with self.store.transaction() as cur:
-            read_space(cur, self.space, lock=True)
-            cur.execute(sql.lock_add_job(), (self.owner,))
+            attached = attach_plan(cur, plan, planning=(self.owner, self.token))
             check_formation_session(self.space, cur=cur)
-            cur.execute(sql.PLANNING_HELD, (self.owner, self.space, self.token))
-            if not cur.fetchone():
-                raise StaleSnapshot("Formation planning lost ownership")
-            return attach_plan(cur, plan)
+            return attached
 
     def defer(self, staged: list[dict], reason: str) -> None:
         """Rotate the entire batch once, preserving the drafts even after repeated outages."""
@@ -364,7 +364,7 @@ class FormationPlanning:
             ],
         }
         with self.store.transaction() as cur:
-            scope = lock_space(cur, self.space, self.owner, "formation_defer")
+            scope = lock_space(cur, self.space, self.owner, "formation_defer", shared=True)
             scoped = _staged_episodes(cur, changes)
             check_formation_session(self.space, cur=cur)
             cur.execute(sql.PLANNING_HELD, (self.owner, self.space, self.token))

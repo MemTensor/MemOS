@@ -987,7 +987,7 @@ WHERE organize_result ? 'formation_plan' ORDER BY space_id"""
 
 HAS_FORMATION_PLAN = """SELECT id FROM spaces WHERE id=%s AND EXISTS(
     SELECT 1 FROM add_jobs WHERE space_id=%s AND organize_result ? 'formation_plan')
-FOR UPDATE"""
+FOR KEY SHARE"""
 
 
 MERGE_ORGANIZE_RESULT = """UPDATE add_jobs SET organize_result = organize_result || %s::jsonb
@@ -1044,6 +1044,10 @@ RETAINED_VECTORS = """SELECT id, content, embedding::text AS vector,
 WHERE %s = ANY(topic_ids) AND id = ANY(%s) AND embedding IS NOT NULL"""
 
 
+LOCK_BATCH_JOBS = """SELECT episode_id FROM add_jobs WHERE space_id=%s AND episode_id=ANY(%s)
+ORDER BY episode_id FOR UPDATE"""
+
+
 BOUND_TOPICS = """SELECT t.id FROM topics t WHERE t.space_id=%s AND t.id=ANY(%s)
 ORDER BY t.id FOR UPDATE OF t"""
 
@@ -1095,7 +1099,7 @@ WHERE episode_id = ANY(%s::text[])
 
 
 ADVANCE_FORMATION = """UPDATE spaces SET last_formation_time = %s
-WHERE id = %s"""
+WHERE id = %s AND (last_formation_time IS NULL OR last_formation_time < %s)"""
 
 
 FORMATION_HELD = """SELECT 1 FROM add_jobs WHERE episode_id=%s AND space_id=%s

@@ -964,7 +964,7 @@ def _receipt_moved(
 
 def _advance_formation(cursor: Any, space: str, now: Any) -> None:
     """Record the last Formation time for this Space."""
-    cursor.execute(sql.ADVANCE_FORMATION, (now, space))
+    cursor.execute(sql.ADVANCE_FORMATION, (now, space, now))
 
 
 def _settled(changes: dict) -> dict:

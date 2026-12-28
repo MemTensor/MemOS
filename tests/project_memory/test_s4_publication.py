@@ -118,7 +118,7 @@ def test_measure_write_gate_without_reporting_an_entry_conflict(monkeypatch):
     cur = object()
     monkeypatch.setattr(entry_conflicts, "read_space", read)
     assert entry_conflicts.lock_space(cur, "s", "episode", "publish") == read.return_value
-    read.assert_called_once_with(cur, "s", lock=True)
+    read.assert_called_once_with(cur, "s", lock=True, shared=False)
     assert log.info.call_args.args[1:] == ("s", "episode", "publish", 25)
     log.warning.assert_not_called()
 
