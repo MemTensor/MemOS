@@ -137,9 +137,10 @@ def test_extract_schedules_independent_windows_only_once_without_new_judges():
     decision = hub.inputs("episode.extract.decision")
     timeline = sorted(hub.inputs("episode.extract.timeline"), key=lambda i: i["window"]["index"])
     full = hub.inputs("episode.summary")
+    assert "briefing" not in full[0] and "briefing" in full[1]
     assert hub.inputs("episode.extract.experience") == [
         {
-            **window,
+            **{key: value for key, value in window.items() if key != "briefing"},
             "prior": [],
             **({"previous_summary": ""} if index == 0 else {}),
             "user_language_sample": "x" * 120,

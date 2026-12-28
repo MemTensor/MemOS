@@ -586,6 +586,7 @@ def test_extraction_summary_distinguishes_current_work_from_reference_material()
     assert "Start with the requested deliverable" in _EXTRACT
     assert "reference_only" in _EXTRACT
     assert "Do not enumerate decisions" in _EXTRACT
+    assert "Avoid role narration" in _EXTRACT
     assert "running_summary" in _EXTRACT
     assert "retain original identifiers" in _EXTRACT
 
@@ -933,6 +934,9 @@ def test_a_long_episode_is_windowed_and_the_previous_window_passes_carry():
     assert summaries[0]["window"] == {"index": 1, "total": 2}
     assert summaries[1]["window"]["carry"] == {"unresolved": ["是否采用 x"]}
     assert summaries[1]["running_summary"] == "先按 x 做"
+    assert "state the rule itself" not in summaries[0].get("briefing", "")
+    assert "state the rule itself" in summaries[1]["briefing"]
+    assert all("briefing" not in payload for payload in writer.inputs("episode.extract.decision"))
     assert [d["source_refs"][0]["message_id"] for d in result["drafts"]] == ["m1", "m5"]
     assert result["episode_summary"] == "先按 x 做，再看后续"
     assert result["windows_done"] == 2

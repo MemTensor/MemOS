@@ -502,6 +502,7 @@ def extract_episode(
                 LIMITS,
                 extraction_prompt(kinds),
                 summary.BATCH_BRIEFING,
+                summary.WINDOW_BRIEFING,
                 (experience_review.prompt(), sample) if experience.KIND in enabled else None,
                 models,
                 [[row["id"] for row in window] for window in windows],
