@@ -1,6 +1,7 @@
 """Fan out once per requested view, combine ranks, then apply one result budget."""
 
 import asyncio
+import os
 
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -15,6 +16,7 @@ from memos.log import get_logger
 from memos.project_dbs.item import EntryStatus
 from memos.project_dbs.pool import db_context, db_deadline
 from memos.project_memory.index import Vector, reciprocal_rank, terms
+from memos.project_memory.search_ranking import RankingWriter
 from memos.project_memory.store import ChannelRead, Hit, RetrievalUnavailableError, Scope
 from memos.project_memory.types import time_key
 from memos.project_memory.views import budget
@@ -176,10 +178,16 @@ class ProjectRetrieval:
         self.provider_slots = BoundedSemaphore(8)
         self.readers = ThreadPoolExecutor(max_workers=32, thread_name_prefix="memos-project-read")
 
+        self._ranking_writer = (
+            RankingWriter() if os.getenv("MEMOS_PROJECT_SEARCH_TRACE") == "1" else None
+        )
+
     def close(self) -> None:
         self.providers.shutdown(wait=False, cancel_futures=True)
         self.readers.shutdown(wait=False, cancel_futures=True)
         self.store.close()
+        if self._ranking_writer is not None:
+            self._ranking_writer.close()
 
     def _submit_provider(self, call: Callable, *args, wait: float = 0) -> Future:
         # A timed-out synchronous provider may keep running. Reserve its slot until
@@ -283,7 +291,12 @@ class ProjectRetrieval:
                 future.cancel()
                 return None
 
-        reads = {name: ChannelRead(read_deadline) for name in ("project", "evidence", "episodes")}
+        writer = self._ranking_writer
+        trace = writer is not None and search_project and writer.available()
+        reads = {
+            name: ChannelRead(read_deadline, ranking=[] if trace else None)
+            for name in ("project", "evidence", "episodes")
+        }
 
         def invoke(name: str, queued: float, call: Callable, *args):
             queue_ms[name] = (monotonic() - queued) * 1000
@@ -471,4 +484,9 @@ class ProjectRetrieval:
                 _discount_echoes(project, selected, limit, threshold, query)
                 for group in ("messages", "episodes"):
                     project[group].sort(key=lambda row: -row["relativity"])
+        if trace:
+            writer.submit(
+                [c for name, state in reads.items() if name not in failures for c in state.ranking],
+                project,
+            )
         return data

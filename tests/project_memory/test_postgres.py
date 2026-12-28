@@ -1591,3 +1591,34 @@ def test_snapshot_import_failure_uses_original_transaction(service, monkeypatch)
     monkeypatch.setattr(module, "execute_search", fail_import)
     assert recall(*args) == expected
     assert attempted == ["import_snapshot"]
+
+
+@pytest.mark.parametrize("count", [5, 20])
+def test_multi_space_inventory_query_with_saturated_document_topics(client, service, count):
+    """Same five rules per space, only the query changes. The embedder is a fixed fixture."""
+    spaces = [f"shop-{n}" for n in range(count)]
+    with sql(service.store) as cur:
+        cur.execute(
+            """
+            INSERT INTO spaces(id, project_id, space_name)
+            SELECT id, 'tenant', id FROM unnest(%s::text[]) id;
+            INSERT INTO topics(id, space_id, topic_name, topic_summary, topic_description, embedding)
+            SELECT id || '-' || n, id,
+                   CASE WHEN id = 'shop-0' AND n = 1 THEN 'inventory hold'
+                        ELSE repeat('retain ', 16) || 'documents' END, '', '',
+                   ARRAY[1.0, CASE WHEN id = 'shop-0' AND n = 1 THEN 0.5 ELSE 1.6 END, 0.0]::real[]::vector
+            FROM unnest(%s::text[]) id CROSS JOIN generate_series(1, 5) n;
+            INSERT INTO project_entries(id, topic_ids, space_id, entry_type, content, chat_time, embedding)
+            SELECT 'rule-' || id, ARRAY[id], space_id, 'decision', topic_name, now(), embedding
+            FROM topics WHERE space_id = ANY(%s)
+        """,
+            (spaces, spaces, spaces),
+        )
+    for query in ("inventory hold", "retain goods"):
+        response = search(client, query, space_ids=spaces, memory_limit_number=9)
+        assert response.status_code == 200
+        assert "degraded" not in response.json()
+        project = response.json()["data"]["project_mem"]
+        assert len(project["topics"]) == 9
+        assert project["topics"][0]["id"] == "shop-0-1"
+        assert "rule-shop-0-1" in {row["id"] for row in project["decisions"]}

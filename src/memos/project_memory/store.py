@@ -35,7 +35,13 @@ from memos.project_dbs.postgres import PostgresProjectDB
 from memos.project_memory import evidence_reads
 from memos.project_memory.add_layout import entry_item
 from memos.project_memory.add_store import add_cursor, task_at
-from memos.project_memory.index import Vector, reciprocal_rank, terms
+from memos.project_memory.index import Vector, terms
+from memos.project_memory.search_ranking import (
+    Candidate,
+    CandidateTrace,
+    lexical_score,
+    rank_candidates,
+)
 from memos.project_memory.topic_projection import entry_snapshot, topic_snapshot
 from memos.project_memory.types import as_list
 from memos.project_memory.views import (
@@ -72,6 +78,7 @@ class ChannelRead:
     vector: Vector | None = None
     partial: bool = False
     fallback: Callable[[], list[dict]] | None = None
+    ranking: list[CandidateTrace] | None = None
 
 
 _QueryVector = Vector | ChannelRead | None
@@ -216,7 +223,7 @@ class _SerialReads:
 
 def _match_score(row, semantic):
     measure = row["measure"]
-    return 1 - measure if semantic else measure / (measure + 0.1)
+    return 1 - measure if semantic else lexical_score(measure)
 
 
 def _extend_unfiled_decisions(db, cur, params, rows, *, semantic):
@@ -299,12 +306,14 @@ def _entry_candidates(db, cur, params, vector=None):
     return rows, partial
 
 
-def _reserve_decision(rows, slots, threshold):
+def _reserve_decision(rows, slots, threshold, preferred=None):
     """Keep one matching active rule within the existing budget, without changing scores."""
     if not 0 < slots < len(rows):
         return
     for index, (score, _, row) in enumerate(rows):
         if score < threshold or row["kind"] != "decision":
+            continue
+        if preferred is not None and row["id"] != preferred:
             continue
         if row["entry"].status == EntryStatus.ACTIVE:
             if index >= slots:
@@ -334,24 +343,72 @@ def _diverse_entries(rows, limit, similarities):
     return selected + pool
 
 
-def _rank_topics(lexical, semantic, session):
-    """The strongest matching row determines relevance; use reciprocal ranks to break ties."""
-    scores = {}
-    for rows, is_vector in ((lexical, False), (semantic, True)):
-        seen = set()
+def _rank_topics(lexical, semantic, threshold, trace, project_peak):
+    candidates = {}
+    for rows, lane in ((lexical, "text"), (semantic, "vector")):
         for rank, row in enumerate(rows, 1):
             key = row["id"]
-            score = _match_score(row, is_vector)
-            if row["current"] and row["kind"] == "topic":
-                score = min(1, score + 0.1)
-            strength, rrf, _ = scores.get(key, (0, 0, row))
-            scores[key] = (
-                max(strength, score),
-                rrf + (0 if key in seen else reciprocal_rank(rank)),
-                row,
+            if key not in candidates:
+                candidates[key] = Candidate(row["kind"] + "s", row, signals={})
+            candidates[key].add(lane, _match_score(row, lane == "vector"), rank)
+    ordered = rank_candidates(candidates, threshold, project_peak=project_peak)
+    if trace is not None:
+        trace.extend(CandidateTrace.capture(c, rank) for rank, c in enumerate(ordered, 1))
+    return [(c.score, c.rrf, c.item) for c in ordered]
+
+
+def _protect_decision(ids, ranked, params, cutoff):
+    """Reserve at most the last root slot for a competitive active decision.
+
+    Work before the expanded Topic cutoff. A rule must be within the same
+    20% margin already allowed for diversity, and pass the normal threshold.
+    """
+    limit = params["limit"]
+    if len(set(params["spaces"])) < 2 or not limit or len(ids) < limit:
+        return None, None
+    for score, _, row in ranked:
+        if score < max(params["threshold"], 0.8 * cutoff):
+            break
+        if row["kind"] != "decision" or row["entry"].status != EntryStatus.ACTIVE:
+            continue
+        if not row["topic_ids"]:
+            if row["group_id"] is not None or (
+                params["filters"]
+                and not any(
+                    f.matches(row["entry"].create_time, row["entry"].update_time)
+                    for f in params["filters"]
+                )
+            ):
+                continue
+            return row["id"], None
+        # A rule attached to several topics needs just one visible parent.
+        parent = next((tid for tid in ids if tid in row["topic_ids"]), None)
+        if parent is not None:
+            position = ids.index(parent)
+            if position >= limit:
+                ids.insert(limit - 1, ids.pop(position))
+            return row["id"], parent
+    return None, None
+
+
+def _trace_shortlist(trace, root_ranks, ids, preferred, limit, threshold):
+    """Mark the first cutoff. Kept rows are reconciled with the response after mixing."""
+    shortlisted = set(ids)
+    for c in trace:
+        if c.group == "topics":
+            c.root_rank = root_ranks.get(c.key)
+            if c.root_rank:
+                c.reason = "time_filter" if c.key in shortlisted else "topic_limit"
+        elif c.score >= threshold:
+            c.parent = min(
+                c.topic_ids,
+                key=lambda tid: root_ranks.get(tid, float("inf")),
+                default=None,
             )
-            seen.add(key)
-    return sorted(scores.values(), key=lambda item: (-item[0], -item[1], item[2]["id"]))
+            c.root_rank = root_ranks.get(c.parent)
+            c.reason = "topic_limit" if c.parent and c.parent not in shortlisted else "entry_limit"
+            if c.key == preferred:
+                c.reserved = c.root_rank is None or c.root_rank > limit
 
 
 def _entries(topic):
@@ -612,12 +669,17 @@ def _policy_choices(
     return list(dict.fromkeys(picked))
 
 
-def _row_messages(hits: list[tuple[float, MessageRowHit]], limit: int, query: str) -> list[dict]:
+def _row_messages(
+    hits: list[tuple[float, MessageRowHit]], limit: int, query: str, trace=None
+) -> list[dict]:
     """Choose original fragments that cover different parts of the query."""
     best = {}
     for score, hit in hits:
         row = hit.row
-        best.setdefault((row.project_id, row.conversation_key, row.message_seq), (score, row))
+        key = (row.project_id, row.conversation_key, row.message_seq)
+        if trace is not None:
+            trace[row.id].reason = "chunk_dedup" if key in best else "message_limit"
+        best.setdefault(key, (score, row))
     query_words = _evidence_terms(query)
     candidates = dict(
         enumerate((score, row, _evidence_terms(row.content)) for score, row in best.values())
@@ -628,12 +690,16 @@ def _row_messages(hits: list[tuple[float, MessageRowHit]], limit: int, query: st
     if policy and len(policy) == len(facets) and not _HISTORICAL_POLICY_QUERY.search(focus):
         # Once each requested rule has a source, keep mixed-scope messages only if
         # they also announce a lasting change. Pure exceptions add conflicting context.
+        before = candidates
         candidates = {
             index: item
             for index, item in candidates.items()
             if index in policy
             or not (_ONE_OFF.search(item[1].content) and not _POLICY_CHANGE.search(item[1].content))
         }
+        if trace is not None:
+            for index in before.keys() - candidates.keys():
+                trace[before[index][1].id].reason = "policy_filter"
     frequency = Counter(word for _, _, words in candidates.values() for word in words & query_words)
     weights = {word: 1 / count for word, count in frequency.items()}
     covered: set[str] = set()
@@ -653,6 +719,8 @@ def _row_messages(hits: list[tuple[float, MessageRowHit]], limit: int, query: st
         index = policy.pop(0) if policy else max(candidates, key=priority)
         score, row, words = candidates.pop(index)
         key = (row.project_id, " ".join(row.content.split()))
+        if trace is not None:
+            trace[row.id].reason = "content_dedup" if key in emitted else "echo"
         if key in emitted:
             continue
         selected.append((score, row))
@@ -682,32 +750,52 @@ def _episode_view(episode: Episode) -> dict:
     }
 
 
-def _rank_episodes(lexical, semantic, limit, threshold):
-    ranked = {hit.episode.id: (hit.score / (hit.score + 0.1), hit.episode) for hit in lexical or ()}
-    for hit in semantic or ():
-        if hit.score > ranked.get(hit.episode.id, (0, None))[0]:
-            ranked[hit.episode.id] = (hit.score, hit.episode)
-    ordered = sorted(ranked.values(), key=lambda item: (-item[0], item[1].id))
+def _rank_episodes(lexical, semantic, limit, threshold, state):
+    candidates = {}
+    for hits, lane in ((lexical, "text"), (semantic, "vector")):
+        for rank, hit in enumerate(hits or (), 1):
+            key = hit.episode.id
+            if key not in candidates:
+                candidates[key] = Candidate(
+                    "episodes", hit.episode, signals={} if state.ranking is not None else None
+                )
+            score = lexical_score(hit.score) if lane == "text" else hit.score
+            candidates[key].add(lane, score, rank)
+    ordered = rank_candidates(candidates, threshold)
+    if state.ranking is not None:
+        trace = []
+        for rank, c in enumerate(ordered, 1):
+            row = CandidateTrace.capture(c, rank)
+            if c.score >= threshold:
+                row.reason = "echo" if rank <= limit else "episode_limit"
+            trace.append(row)
+        state.ranking = trace
     return [
-        {**_episode_view(episode), "relativity": min(1.0, score)}
-        for score, episode in ordered[:limit]
-        if score >= threshold
+        {**_episode_view(c.item), "relativity": min(1.0, c.score)}
+        for c in ordered[:limit]
+        if c.score >= threshold
     ]
 
 
-def _rank_messages(lexical, semantic, limit, threshold, query):
-    ranked = {}
-    for hits, is_lexical in ((lexical, True), (semantic, False)):
-        for hit in hits:
-            score = hit.score / (hit.score + 0.1) if is_lexical else hit.score
-            current = ranked.get(hit.row.id)
-            if current is None or score > current[0]:
-                ranked[hit.row.id] = (score, hit)
-    hits = sorted(
-        (item for item in ranked.values() if item[0] >= threshold),
-        key=lambda item: -item[0],
-    )
-    return _row_messages(hits, limit, query)
+def _rank_messages(lexical, semantic, limit, threshold, query, state, turns=()):
+    candidates = {}
+    for hits, lane in ((lexical, "text"), (semantic, "vector"), (turns, "turn")):
+        for rank, hit in enumerate(hits or (), 1):
+            key = hit.row.id
+            if key not in candidates:
+                candidates[key] = Candidate(
+                    "messages", hit, signals={} if state.ranking is not None else None
+                )
+            score = lexical_score(hit.score) if lane == "text" else hit.score
+            candidates[key].add(lane, score, rank)
+    ordered = rank_candidates(candidates, threshold)
+    hits = [(c.score, c.item) for c in ordered if c.score >= threshold]
+    if state.ranking is None:
+        return _row_messages(hits, limit, query)
+    trace = {c.item.row.id: CandidateTrace.capture(c, rank) for rank, c in enumerate(ordered, 1)}
+    selected = _row_messages(hits, limit, query, trace)
+    state.ranking = list(trace.values())
+    return selected
 
 
 class RetrievalStore:
@@ -900,7 +988,14 @@ class RetrievalStore:
             text, text_partial = lexical or ([], False)
             vec, vec_partial = semantic or ([], False)
             hits = self._topics(
-                cur, params, threshold, topics or [], semantic_topics or [], text, vec
+                cur,
+                params,
+                threshold,
+                topics or [],
+                semantic_topics or [],
+                text,
+                vec,
+                reads.state.ranking,
             )
             return hits, partial or text_partial or vec_partial
 
@@ -928,14 +1023,20 @@ class RetrievalStore:
         for rows, limit in groups:
             rows[:] = _diverse_entries(rows, limit, similarities)
 
-    def _topics(self, cur, params, threshold, topics, topic_vectors, text, vec):
-        session = params["session"]
+    def _topics(self, cur, params, threshold, topics, topic_vectors, text, vec, trace):
+        # Topics and their entries compete for the same root slots. Calibrate
+        # both against the same pool even if only one has semantic matches.
+        project_peak = max(
+            (1 - row["measure"] for lane in (topic_vectors, vec) for row in lane), default=-1.0
+        )
         roots = {
             r["id"]: (score, rank, r)
-            for score, rank, r in _rank_topics(topics, topic_vectors, session)
+            for score, rank, r in _rank_topics(
+                topics, topic_vectors, threshold, trace, project_peak
+            )
         }
         entries = defaultdict(list)
-        ranked = _rank_topics(text, vec, session)
+        ranked = _rank_topics(text, vec, threshold, trace, project_peak)
         unfiled = []
         for score, rank, row in ranked:
             if not row["topic_ids"] and row.get("group_id") is None:
@@ -950,9 +1051,15 @@ class RetrievalStore:
             return -score, -rank, tid
 
         candidates = set(entries) | roots.keys()
-        ids = [tid for tid in sorted(candidates, key=priority) if -priority(tid)[0] >= threshold][
-            : params["k"]
-        ]
+        ids = [tid for tid in sorted(candidates, key=priority) if -priority(tid)[0] >= threshold]
+        if trace is not None:
+            root_ranks = {tid: rank for rank, tid in enumerate(ids, 1)}
+        limit = params["limit"]
+        cutoff = -priority(ids[limit - 1])[0] if 0 < limit <= len(ids) else 0
+        preferred, parent = _protect_decision(ids, ranked, params, cutoff)
+        ids = ids[: params["k"]]
+        if trace is not None:
+            _trace_shortlist(trace, root_ranks, ids, preferred, limit, threshold)
         topics = {tid: roots[tid][2]["topic"] for tid in ids if tid in roots}
         topics.update(
             {
@@ -975,8 +1082,13 @@ class RetrievalStore:
             if competing:
                 self._diversify(cur, competing, params["spaces"])
         for tid in ids:
-            _reserve_decision(entries[tid], _ENTRY_TOPIC_LIMIT, threshold)
-        _reserve_decision(unfiled, params["limit"] - len(ids), threshold)
+            _reserve_decision(
+                entries[tid], _ENTRY_TOPIC_LIMIT, threshold, preferred if tid == parent else None
+            )
+        if preferred and parent is None:
+            _reserve_decision(unfiled, 1, threshold, preferred)
+        else:
+            _reserve_decision(unfiled, params["limit"] - len(ids), threshold)
         self._fill_submitters(
             (
                 row["entry"]
@@ -1043,6 +1155,18 @@ class RetrievalStore:
                     decision=row["entry"] if row["kind"] == "decision" else None,
                 )
             )
+        if preferred and parent is None:
+            for i, hit in enumerate(hits):
+                if hit.group == "decisions" and hit.data["id"] == preferred:
+                    hits.insert(params["limit"] - 1, hits.pop(i))
+                    break
+        if trace is not None:
+            visible = {
+                (hit.group, hit.data["id"]) for root in hits for hit in (root, *root.entries)
+            }
+            for c in trace:
+                if (c.group, c.key) in visible:
+                    c.reason = "root_limit"
         return hits
 
     def search_episodes(
@@ -1064,7 +1188,9 @@ class RetrievalStore:
                 100,
             )
             if lexical is not None:
-                reads.state.fallback = lambda: _rank_episodes(lexical, [], limit, threshold)
+                reads.state.fallback = lambda: _rank_episodes(
+                    lexical, [], limit, threshold, reads.state
+                )
             semantic = reads.read(
                 lambda c, v: self.db.search_episodes_by_embedding(
                     c, spaces, v, limit, filters=filters
@@ -1073,7 +1199,7 @@ class RetrievalStore:
                 semantic=True,
             )
             reads.check_results((lexical,), (semantic,))
-        return _rank_episodes(lexical, semantic, limit, threshold)
+        return _rank_episodes(lexical, semantic, limit, threshold, reads.state)
 
     def search_messages(
         self,
@@ -1102,7 +1228,9 @@ class RetrievalStore:
                 text.append(fulltext(focus, 45))
             lexical = [hit for result in text if result is not None for hit in result]
             if any(result is not None for result in text):
-                reads.state.fallback = lambda: _rank_messages(lexical, [], limit, threshold, query)
+                reads.state.fallback = lambda: _rank_messages(
+                    lexical, [], limit, threshold, query, reads.state
+                )
             rows = reads.read(
                 lambda c, v: self.db.search_message_rows_by_embedding(
                     c, spaces, v, top_k=top_k, filters=filters
@@ -1112,7 +1240,7 @@ class RetrievalStore:
             )
             if rows is not None:
                 reads.state.fallback = lambda: _rank_messages(
-                    lexical, rows, limit, threshold, query
+                    lexical, rows, limit, threshold, query, reads.state
                 )
             turn_rows = reads.read(
                 lambda c, v: self.db.search_turns_by_embedding(
@@ -1122,7 +1250,7 @@ class RetrievalStore:
                 semantic=True,
             )
             reads.check_results(tuple(text), (rows, turn_rows))
-        return _rank_messages(lexical, (rows or []) + (turn_rows or []), limit, threshold, query)
+        return _rank_messages(lexical, rows, limit, threshold, query, reads.state, turn_rows)
 
     def read_message(
         self,
