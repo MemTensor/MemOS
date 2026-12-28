@@ -61,8 +61,8 @@ from memos.project_dbs.postgres_rows import (
     topic_from_row,
 )
 from memos.project_dbs.postgres_writer import (
-    forget_topics,
     refresh_topic_ranks,
+    remove_topics,
     tuple_cursor,
     write_change_set,
 )
@@ -564,13 +564,7 @@ class PostgresProjectDB(BaseProjectDB):
             refresh_topic_ranks(cur, list(row[0] or []), self.schema)  # its open conflicts are gone
 
     def delete_topics(self, topic_ids: list[str]) -> None:
-        if not topic_ids:
-            return
-        with self._tx() as cur:
-            # An entry or Episode can belong to several Topics: a deleted Topic is taken out of
-            # the array, and a row left with no Topic is removed (children follow their decision).
-            forget_topics(cur, list(topic_ids), self.schema)
-            cur.execute(sql.delete_topics(self.schema), (list(topic_ids),))
+        remove_topics(self._tx, topic_ids, self.schema)
 
     def clear_space(self, space_id: str) -> None:
         with self._tx() as cur:

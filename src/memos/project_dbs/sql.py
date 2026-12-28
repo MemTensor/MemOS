@@ -426,9 +426,6 @@ REMOVE_SPACE_TOPICS = "DELETE FROM topics WHERE space_id = %s RETURNING id"
 LOCK_SPACE_FOR_CLEAR = "SELECT clock_timestamp() AS cleared_at FROM spaces WHERE id = %s FOR UPDATE"
 
 
-REMOVE_TOPICS = "DELETE FROM topics WHERE id = ANY(%s::text[]) RETURNING id, space_id"
-
-
 # ---------- Messages, conversation locks and Add acceptance ----------
 
 
@@ -977,6 +974,7 @@ WHERE e.space_id=%s AND e.id=ANY(%s)
 
 FORMATION_PLANS = """SELECT episode_id, organize_result->'formation_plan' AS plan FROM add_jobs
 WHERE space_id=%s AND organize_result ? 'formation_plan'
+AND (%s::text[] IS NULL OR episode_id = ANY(%s::text[]))
 ORDER BY episode_id FOR UPDATE"""
 
 
@@ -1899,6 +1897,51 @@ def update_decision(schema: str) -> str:
         DELETE FROM {schema}.project_entries c USING updated
         WHERE c.parent_decision_id = updated.id AND c.status = %s)
     SELECT topic_ids FROM updated"""
+
+
+def lock_removal_spaces(schema: str, *, exclusive: bool) -> str:
+    mode = "UPDATE" if exclusive else "KEY SHARE"
+    return f"""SELECT id FROM {schema}.spaces
+    WHERE id IN (SELECT space_id FROM {schema}.topics WHERE id = ANY(%s))
+    ORDER BY id FOR {mode}"""
+
+
+def removal_jobs(schema: str, *, lock: bool) -> str:
+    # A Formation owner can be outside the Episodes assigned to a removed Topic.
+    return f"""SELECT j.episode_id FROM {schema}.add_jobs j
+    WHERE j.episode_id IN (
+        SELECT id FROM {schema}.episodes
+        WHERE space_id = ANY(%(spaces)s) AND topic_ids && %(topics)s::text[]
+        UNION ALL
+        SELECT episode_id FROM {schema}.add_jobs
+        WHERE space_id = ANY(%(spaces)s) AND organize_result ? 'formation_plan'
+          AND EXISTS (
+            SELECT 1 FROM jsonb_array_elements(
+                organize_result->'formation_plan'->'assignments') a
+            WHERE a->'topic'->>'id' = ANY(%(topics)s))
+    ) ORDER BY j.episode_id {"FOR UPDATE OF j" if lock else ""}"""
+
+
+def lock_removal_topics(schema: str) -> str:
+    return f"""SELECT id, space_id FROM {schema}.topics
+    WHERE space_id = ANY(%(spaces)s) AND id = ANY(%(topics)s) ORDER BY id FOR UPDATE"""
+
+
+def lock_removal_entries(schema: str) -> str:
+    # Include children affected by ON DELETE CASCADE even if their own arrays differ.
+    return f"""WITH affected AS (
+        SELECT id FROM {schema}.project_entries WHERE topic_ids && %s::text[]
+    ) SELECT id FROM {schema}.project_entries
+    WHERE id IN (
+        SELECT id FROM affected
+        UNION ALL
+        SELECT c.id FROM {schema}.project_entries c JOIN affected p ON p.id=c.parent_decision_id
+    ) ORDER BY id FOR UPDATE"""
+
+
+def lock_removal_episodes(schema: str) -> str:
+    return f"""SELECT id FROM {schema}.episodes WHERE topic_ids && %s::text[]
+    ORDER BY id FOR NO KEY UPDATE"""
 
 
 def delete_topics(schema: str) -> str:

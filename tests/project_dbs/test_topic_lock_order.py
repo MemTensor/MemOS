@@ -57,3 +57,19 @@ def test_decision_edit_waits_for_topic_before_touching_entry(pg_db, space):
     assert pg_db.get_entry(decision.id).content == decision.content
     pg_db.update_decision(decision.id, decision.update_time, "fresh")
     assert pg_db.get_entry(decision.id).content == "fresh"
+
+
+def test_topic_delete_waits_for_topic_before_touching_entries(pg_db, space):
+    topic = add_topic(pg_db, space, "primary")
+    (decision,) = pg_db.list_entries(topic, "decision").items
+    with ThreadPoolExecutor(1) as executor:
+        with pg_db._tx() as cur:
+            cur.execute("SELECT id FROM project_memory.topics WHERE id=%s FOR UPDATE", (topic,))
+            removal = executor.submit(pg_db.delete_topics, [topic])
+            _wait_until_blocked(cur, removal)
+            cur.execute(
+                "SELECT id FROM project_memory.project_entries WHERE id=%s FOR UPDATE NOWAIT",
+                (decision.id,),
+            )
+        removal.result(timeout=5)
+    assert pg_db.get_entry(decision.id) is None

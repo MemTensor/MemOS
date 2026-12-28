@@ -50,9 +50,11 @@ def _retain_bound_assignments(cur: Any, plan: dict) -> list[dict]:
     return surviving
 
 
-def reconcile_formation_plans(cur: Any, space_id: str) -> list[dict]:
-    """Retire invalid work under the caller's Space lock, preserving other jobs and receipts."""
-    cur.execute(sql.FORMATION_PLANS, (space_id,))
+def reconcile_formation_plans(
+    cur: Any, space_id: str, owners: list[str] | None = None
+) -> list[dict]:
+    """Retire invalid work. During deletion only revisit owners locked before the Topics."""
+    cur.execute(sql.FORMATION_PLANS, (space_id, owners, owners))
     pending = []
     for row in cur.fetchall():
         plan = row["plan"]

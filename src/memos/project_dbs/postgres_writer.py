@@ -15,12 +15,13 @@ entry row's own version.
 import json
 import uuid
 
-from collections.abc import Generator, Iterable
-from contextlib import contextmanager
+from collections.abc import Callable, Generator, Iterable
+from contextlib import AbstractContextManager, contextmanager
 from datetime import datetime, timezone
 from typing import Any, Literal
 
 from memos.configs.project_memory_limits import LIMITS, cut_at_sentence
+from memos.log import get_logger
 from memos.project_dbs import sql
 from memos.project_dbs.exceptions import (
     EntryNotFoundError,
@@ -44,6 +45,9 @@ from memos.project_dbs.item import (
 )
 from memos.project_dbs.ranking import RankSignals, rank_time
 from memos.project_dbs.sql import SCHEMA
+
+
+logger = get_logger(__name__)
 
 
 _CARD_COLUMNS = {"id", "content", "chat_time", "user_ids", "embedding"}
@@ -663,6 +667,51 @@ def _merge_topic_header(
         ),
     )
     return sources
+
+
+def remove_topics(
+    transaction: Callable[[], AbstractContextManager[Any]],
+    topic_ids: list[str],
+    schema: str,
+    *,
+    reconcile: Callable[[Any, str, list[str]], Any] | None = None,
+) -> list[str]:
+    """Delete in publication order, optionally pruning affected Formation plans atomically."""
+    if not topic_ids:
+        return []
+    exclusive = False
+    while True:
+        if exclusive:
+            logger.warning("Topic removal using exclusive Space locks after a concurrent binding")
+        with transaction() as cursor:
+            with tuple_cursor(cursor) as cur:
+                cur.execute(sql.lock_removal_spaces(schema, exclusive=exclusive), (topic_ids,))
+                spaces = [row[0] for row in cur.fetchall()]
+                if not spaces:
+                    return []
+                scope = {"spaces": spaces, "topics": topic_ids}
+                cur.execute(sql.removal_jobs(schema, lock=True), scope)
+                owners = [row[0] for row in cur.fetchall()]
+                cur.execute(sql.lock_removal_topics(schema), scope)
+                topics = cur.fetchall()
+                if not topics:
+                    return []
+                removed = [row[0] for row in topics]
+                if not exclusive:
+                    # A new binding may have committed during the Topic wait. Release
+                    # every lock before falling back, never take a new Job after a Topic.
+                    cur.execute(sql.removal_jobs(schema, lock=False), scope)
+                    if not set(owners).issuperset(row[0] for row in cur.fetchall()):
+                        exclusive = True
+                        continue
+                cur.execute(sql.lock_removal_episodes(schema), (removed,))
+                cur.execute(sql.lock_removal_entries(schema), (removed,))
+                forget_topics(cur, removed, schema)
+                cur.execute(sql.delete_topics(schema), (removed,))
+            if reconcile and owners:
+                for space_id in sorted({row[1] for row in topics}):
+                    reconcile(cursor, space_id, owners)
+            return sorted(removed)
 
 
 def forget_topics(cursor: Any, topic_ids: list[str], schema: str = SCHEMA) -> None:
