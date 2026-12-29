@@ -1037,10 +1037,8 @@ def topic_metadata(
     Only the requested fields are validated, retried and returned. Candidate
     scoring travels with the summary and never waits for a description.
 
-    A valid answer over a section target or storage limit gets one compression attempt. Invalid output
-    gets corrective feedback. Preserve a stored summary over unvalidated text. For a
-    new Topic or description, fall back to the last nonempty text within budget.
-    Never use the entry list as a fallback overview.
+    Retry invalid fields with feedback and keep the validated draft if compression fails.
+    For any missing field, keep the stored overview or the new Topic's identity.
     For multi-Topic Episodes, collect scores from the first usable reply. Missing scores
     never trigger a retry and the compression pass cannot change a scored assignment.
     """
@@ -1066,8 +1064,7 @@ def topic_metadata(
         room = {requested: room[requested]}
     prompt = _metadata_prompt(material, room)
     usable, warning = None, None
-    latest: dict[str, str] = {}
-    protect_summary = "summary" in room and bool((topic.get("topic_summary") or "").strip())
+    validated: dict[str, str] = {}
     request_failures = 0
     inputs = dict(material)
     for attempt in range(1, config.OVERVIEW_ATTEMPTS + 1):
@@ -1082,40 +1079,37 @@ def topic_metadata(
                 attempt=attempt,
                 error=exc,
             )
-            if field and isinstance(exc, OverviewTextError):
-                # A plain response is unambiguous only for single-field S4 requests.
-                if not protect_summary:
-                    latest[requested] = exc.text
-                usable = None
+            if isinstance(exc, OverviewTextError):
+                inputs = _retry_inputs(
+                    material, room, None, None, _metadata_error(None, material, room)
+                )
             if isinstance(exc, ModelRequestError):
                 request_failures += 1
-                # Keep the provider retry window only if neither request reached the model.
+                # Keep the provider retry window only if no request reached the model.
                 if request_failures == config.OVERVIEW_ATTEMPTS:
                     raise
             continue
-        if isinstance(metadata, dict):
-            for key in room:
-                value = metadata.get(key)
-                if isinstance(value, str) and value.strip():
-                    # A joint response may still have a valid summary when only
-                    # the description failed. Never replace history with a bad one.
-                    if (
-                        key == "summary"
-                        and protect_summary
-                        and _metadata_error(metadata, material, {"summary": room["summary"]})
-                    ):
-                        continue
-                    latest[key] = value.strip()
-            if "description" in room and isinstance(metadata.get("description"), str):
-                metadata = {**metadata, "description": _without_plan(metadata["description"])}
+        raw = metadata.get("description") if isinstance(metadata, dict) else None
+        if "description" in room and isinstance(raw, str):
+            metadata = {**metadata, "description": _without_plan(raw)}
         if error := _metadata_error(metadata, material, room):
-            # A failed compression can still supply a newer answer.
-            usable = None
             log_model_issue("episode.metadata", "validation", action=action, attempt=attempt)
-            raw = metadata.get("description") if isinstance(metadata, dict) else None
             parts = (
-                _description_parts(raw) if "description" in room and isinstance(raw, str) else None
+                _description_parts(metadata["description"])
+                if "description" in room and isinstance(raw, str)
+                else None
             )
+            if field is None and usable is None:
+                # Legacy joint replies can contain one good field. Check the two
+                # together as well, since progress must not repeat the goal.
+                if not _metadata_error(metadata, material, {"summary": room["summary"]}):
+                    validated["summary"] = metadata["summary"].strip()
+                if parts and not _metadata_error(
+                    metadata, material, {"description": room["description"]}
+                ):
+                    validated["description"] = _render_description(parts)
+                if validated.keys() == room.keys() and _metadata_error(validated, material, room):
+                    del validated["description"]
             inputs = _retry_inputs(material, room, None, parts, error)
             continue
         if pending and scores is not None and usable is None:
@@ -1142,7 +1136,6 @@ def topic_metadata(
             if "summary" in room and count_units(usable["summary"]) <= room["summary"]:
                 candidate["summary"] = usable["summary"]
             if _metadata_error(candidate, material, room):
-                usable = None
                 continue
         usable = candidate
         parts = _description_parts(usable["description"]) if "description" in room else None
@@ -1151,19 +1144,9 @@ def topic_metadata(
             break
     else:
         if usable is None:
-            # Preserve prose only. An invalid overview cannot supply routing decisions.
-            warning = (
-                "METADATA_UNVALIDATED" if latest.keys() == room.keys() else "METADATA_FALLBACK"
-            )
-            values = {**_fallback(topic), **latest}
-            return (
-                {
-                    f"topic_{key}": cut_at_sentence(values[key], limit)[0]
-                    for key, limit in room.items()
-                },
-                f"{warning}:{topic.get('id')}",
-            )
-        if any(count_units(usable[key]) > room[key] for key in room):
+            usable = {**_fallback(topic), **validated}
+            warning = f"METADATA_FALLBACK:{topic.get('id')}"
+        elif any(count_units(usable[key]) > room[key] for key in room):
             warning = f"METADATA_TRUNCATED:{topic.get('id')}"
         if "summary" in room:
             usable["summary"] = cut_at_sentence(usable["summary"], room["summary"])[0]
