@@ -171,6 +171,32 @@ def test_prior_member_supports_value_without_taking_ownership():
     assert support["quote"] == DEFAULT
 
 
+@pytest.mark.parametrize("verified_first", [True, False])
+@pytest.mark.parametrize("regenerate", [True, False])
+def test_duplicate_rule_keeps_verified_member_evidence(verified_first, regenerate):
+    content = "支付 API 的超时时间为 60 秒。" if regenerate else MERGED
+    reply = output(content)
+    rules = reply["drafts"][0]["rules"]
+    rules.append({"quote": PAYMENT, "content": "支付 API 超时 600 秒。" if regenerate else content})
+    if not verified_first:
+        rules.reverse()
+    hub = Writer(reply, decision_rewrite=content if regenerate else None)
+    result = extract_episode(
+        hub,
+        {"id": "e"},
+        [row("m1", "user", DEFAULT, turn_id="m1"), row("m2", "user", PAYMENT, turn_id="m2")],
+        entry_types=["decision"],
+    )
+
+    (kept,) = result["drafts"]
+    assert kept["content"] == content
+    assert [s["quote"] for s in kept["supporting_sources"]] == [DEFAULT]
+    assert len(hub.inputs("episode.review.decision")) == int(regenerate)
+    assert result["dropped_drafts"] == 1
+    if not regenerate:
+        assert not result["draft_notes"]
+
+
 def test_each_rule_uses_only_its_own_supporting_spans():
     upload = "上传 API 超时时间为 500 毫秒。"
     first = row("m1", "user", DEFAULT, turn_id="m1")

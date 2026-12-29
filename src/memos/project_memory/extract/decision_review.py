@@ -142,13 +142,14 @@ def review_quotes(hub: ModelHub, drafts: list[dict], notes: list[dict], budget: 
             if key in regenerated:
                 notes[i]["draft_id"] = regenerated[key]["draft_id"]
 
-    # Regenerating two rules can produce the same verified statement.
+    # A rewrite can match an already verified rule. Prefer the original
+    # evidence, including earlier member sources the reviewer never saw.
     kept = {}
     for draft in drafts:
         key = draft["draft_id"]
-        if key in pending:
-            if key not in regenerated:
-                continue
-            draft = regenerated[key]
-        kept[draft["draft_id"]] = draft
+        if key not in pending:
+            kept[key] = draft
+        elif key in regenerated:
+            replacement = regenerated[key]
+            kept.setdefault(replacement["draft_id"], replacement)
     return list(kept.values())
