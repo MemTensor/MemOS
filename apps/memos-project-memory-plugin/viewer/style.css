@@ -1074,6 +1074,15 @@ main:has(#sessions:not([hidden])) .topbar { margin-bottom:0; }
 #agent-list .card { padding:20px; }
 #agent-list .agent-title { flex-wrap:wrap; gap:6px; margin-bottom:12px; }
 #agent-list .agent-title h2 { margin:0; overflow-wrap:anywhere; }
+#agent-list .hook-review:not(:empty) {
+  margin:0 0 14px; padding:12px 14px; font-size:13px; line-height:1.6;
+  color:#3e4c62; background:#f5f6ff; border-radius:10px; overflow-wrap:anywhere;
+}
+#agent-list .hook-review strong { color:#3e389c; }
+#agent-list .hook-review p { margin:0; }
+#agent-list .hook-review ol { margin:6px 0 0; padding-left:1.4em; }
+#agent-list .hook-review li::marker { color:var(--accent); font-weight:600; }
+#agent-list .hook-review li + li { margin-top:6px; }
 #agent-list .metadata { grid-template-columns:72px minmax(0,1fr); gap:8px; }
 #agent-list .actions button { white-space:normal; font-size:12px; padding:8px 10px; }
 #agent-list .actions button.unavailable:disabled {
