@@ -1375,10 +1375,16 @@ update_time=clock_timestamp(), extra=jsonb_set(extra,'{topic_successors}',
   COALESCE(extra->'topic_successors','{}'::jsonb) || %s::jsonb)
 WHERE space_id=%s AND id=%s AND entry_type='decision' AND status=0"""
 
+# Keep the disputed text, scope and embedding when only some members withdraw.
+CONTINUE_OBJECTION = """INSERT INTO project_entries
+(id,space_id,topic_ids,entry_type,status,parent_decision_id,content,chat_time,user_ids,extra,embedding)
+SELECT %s,space_id,topic_ids,entry_type,status,parent_decision_id,content,%s,%s,%s,embedding
+FROM project_entries WHERE space_id=%s AND id=%s AND entry_type='decision' AND status=2"""
+
 APPEND_DECISION_CONFIRMATIONS = """UPDATE project_entries SET user_ids=%s, topic_ids=%s,
 extra=extra || %s::jsonb, version=version+1,
 update_time=GREATEST(clock_timestamp(), update_time + interval '1 microsecond')
-WHERE space_id=%s AND id=%s AND entry_type='decision' AND status IN (0,1)"""
+WHERE space_id=%s AND id=%s AND entry_type='decision' AND status IN (0,1,2)"""
 
 REFERENCED_DECISION_HISTORY = """SELECT ref.draft,h.*
 FROM jsonb_to_recordset(%s::jsonb) AS ref(
@@ -2122,6 +2128,7 @@ def search_entries(
     conversation_id: str | None,
     *,
     candidates_only: bool = False,
+    per_unfiled_space: int | None = None,
 ) -> tuple[str, list[Any]]:
     measure, terms, condition, order = _ranking("x", query)
     params = _search_params(schema, query)
@@ -2188,14 +2195,23 @@ def search_entries(
     # Preserve relevance. At the per-topic cutoff, prefer recent progress among
     # equal scores, and use source position when a report contains multiple changes.
     ties = "report_time DESC NULLS LAST, source_position NULLS FIRST"
+    # Retain a constant upper bound so PostgreSQL can stop row_number() early
+    # in each partition. Apply the narrower bucket limit before the global LIMIT.
+    cutoff = "position <= %s"
+    if per_unfiled_space is None or per_unfiled_space == per_topic:
+        params.append(per_topic)
+    else:
+        cutoff += """ AND position <= CASE WHEN ranked.topic_id = 'unfiled:' || ranked.space_id
+                          THEN %s ELSE %s END"""
+        params.extend([max(per_topic, per_unfiled_space), per_unfiled_space, per_topic])
     statement = f"""SELECT ranked.topic_id, ranked.id, ranked.measure{metadata} FROM (
             SELECT scored.*, row_number() OVER (
                 PARTITION BY topic_id ORDER BY measure {order}, {ties}, id) AS position
             FROM ({best}) scored) ranked
         LEFT JOIN {schema}.topics t ON t.id = ranked.topic_id
-        WHERE position <= %s
+        WHERE {cutoff}
         ORDER BY measure {order}, {current}, {ties}, ranked.id, ranked.space_id LIMIT %s"""
-    return statement, [*params, per_topic, conversation_id, top_k]
+    return statement, [*params, conversation_id, top_k]
 
 
 def visible_episodes(

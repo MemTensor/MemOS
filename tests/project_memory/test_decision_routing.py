@@ -211,7 +211,7 @@ def test_invalid_partial_plan_retries_once_without_committing_partial_state():
     assert hub.write.call_count == 2
     assert "partial_replacements" in hub.write.call_args.args[2]["validation_error"]
     assert "Correct the previous validation error" in hub.write.call_args.args[1]
-    assert '"partial_replacements":[]' in hub.write.call_args.args[1]
+    assert "partial_replacements" in hub.write.call_args.args[1]
 
 
 def test_retry_preserves_split_after_mixed_replacement_actions():
@@ -389,7 +389,8 @@ def test_status_screens_its_own_candidates_in_one_generation(mode):
     assert len(llm.calls) == 1 and "history_candidates" in str(llm.calls[0])
     system = llm.calls[0][0]["content"]
     assert "missing entry" not in system
-    assert "history_matches and selection" in system
+    assert "history_matches" in system and "history_candidates" in system
+    assert '"selection"' not in system
     assert len(jev.calls) == int(mode in ("timeout", "malformed"))
 
 

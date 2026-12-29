@@ -656,6 +656,7 @@ def _draft(
         ):
             proposals.append({"ref": context, "quote": quote, "kind": "assistant_proposal"})
     agent_citations = []
+    review_quote = False
     if is_decision and origin == "adopted":
         citations = _agent_citation_refs(
             raw.get("agent_citations"),
@@ -676,6 +677,7 @@ def _draft(
                 content, source_quote, [text_at(r, "/content") or "" for r in support.values()]
             )
         ):
+            review_quote = content != source_quote
             content = source_quote
     if origin == "adopted" and not (member_statement and (proposals or agent_citations)):
         return drop("adoption_without_proposal")
@@ -726,8 +728,12 @@ def _draft(
         if origin == "adopted":
             # An unsupported proposal cannot be replaced with a bare "I agree".
             return drop("unsupported_adopted_content")
-        _note(notes, raw, "content_replaced_by_quote", unwitnessed=missing)
-        content = source_quote if is_decision else raw["quote"].strip()
+        if is_decision:
+            review_quote = True
+            content = source_quote
+        else:
+            _note(notes, raw, "content_replaced_by_quote", unwitnessed=missing)
+            content = raw["quote"].strip()
         member_sources = []
     origin = "adopted" if origin == "adopted" else "member" if member_statement else "delegated"
     author = member.get("role_id") or member.get("origin_user_id") or member.get("user_id")
@@ -819,6 +825,16 @@ def _draft(
             # Keep only explanations grounded in a verified field.
             draft["card"]["why"] = None
     if is_decision:
+        if review_quote:
+            # Provisional until all windows have finished. A semantic rejection
+            # must not send this window back through the extraction retry loop.
+            _note(
+                notes,
+                raw,
+                "decision_quote_pending",
+                draft_id=draft["draft_id"],
+                unwitnessed=missing,
+            )
         draft["author_role"] = speaker_role(member, draft["author_name"])
         if member_sources:
             draft["supporting_sources"] = member_sources

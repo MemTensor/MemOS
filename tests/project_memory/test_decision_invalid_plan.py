@@ -80,7 +80,7 @@ def test_invalid_successor_isolated_from_valid_overwrite(invalid):
     assert changes["b"]["target_id"] == "z" and changes["z"]["write_type"] == "overwrite"
 
 
-def test_failed_split_uses_new_draft_and_preserves_independent_create():
+def test_failed_split_skips_draft_and_preserves_independent_create():
     from tests.project_memory import test_decision_retained as partial
 
     old, new, updates, split = partial._case()
@@ -91,8 +91,8 @@ def test_failed_split_uses_new_draft_and_preserves_independent_create():
         "retained_verified": {"D1": False},
     }
     changes = judge_batch(hub, [old], [new, event("x", 3)], retained=parts, isolate_actions=True)
-    assert not parts and changes["D1"]["target_id"] == "D2"
-    assert changes["D2"]["write_type"] == "overwrite"
+    assert not parts and "D1" not in changes
+    assert changes["D2"]["failure_code"] == "DECISION_VALIDATION_FAILED"
     assert changes["x"]["status"] == 0
 
 
@@ -149,7 +149,8 @@ def test_one_bad_join_does_not_undo_its_target_or_other_confirmations(same_batch
     changes = judge_batch(hub, old, new, isolate_actions=True)
     assert "reject" in changes["bad"] and changes["good"] == {"join": "root"}
     assert not same_batch or changes["root"]["status"] == 0
-    hub.write.assert_called_once()
+    assert hub.write.call_count == 2
+    assert hub.write.call_args.args[2]["new_decisions"] == [event("bad", 3)]
 
 
 def test_historical_amendment_cannot_outlive_a_failed_parent_change():
@@ -305,8 +306,8 @@ def test_full_rewrite_cannot_switch_parent_or_store_unusable_text(parent, text):
         },
     ]
     result = judge_batch(hub, [event("a", 1), event("b", 1)], [event("x", 2)], isolate_actions=True)
-    assert set(result) == {"a", "x"} and result["a"]["target_id"] == "x"
-    assert result["x"]["write_type"] == "overwrite" and "updated_content" not in result["x"]
+    assert set(result) == {"x"}
+    assert result["x"]["failure_code"] == "DECISION_VALIDATION_FAILED"
 
 
 def test_invalid_parent_on_hot_retry_uses_server_pinned_original():

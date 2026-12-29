@@ -17,7 +17,7 @@ from fastapi.testclient import TestClient
 from memos.api.product_models import GetMemoryResponse, ProjectSearchResponse, SearchResponse
 from memos.project_memory.index import Vector
 from memos.project_memory.retrieval import ProjectRetrieval
-from memos.project_memory.store import RetrievalStore, Scope
+from memos.project_memory.store import ChannelRead, RetrievalStore, Scope
 from memos.project_memory.views import budget
 from tests.project_memory.helpers import install_project_schema, project_db_on
 
@@ -365,6 +365,8 @@ def test_large_topic_lookup_uses_one_connection_and_returns_all_sources(client, 
             FROM (VALUES ('decision',70),('experience',6),('timeline',154)) AS counts(kind, total)
             CROSS JOIN LATERAL generate_series(1, total) n
             JOIN project_entries seed ON seed.entry_type = kind AND seed.status=0 AND seed.topic_ids=ARRAY['topic_db'];
+            UPDATE project_entries SET extra = jsonb_build_object('subject', 'subject ' || id)
+                WHERE entry_type='decision' AND status=0 AND id <> 'decision-1';
             UPDATE project_entries SET extra = extra || '{"sources":[{"conversation_id":"builder","message_id":"u"}]}'::jsonb
                 WHERE id='decision-1';
             INSERT INTO add_jobs (episode_id, space_id, conversation_key, user_id,
@@ -378,6 +380,13 @@ def test_large_topic_lookup_uses_one_connection_and_returns_all_sources(client, 
     ):
         data = get(client, "topic_db").json()["data"]
     assert [len(data[key]) for key in ("decisions", "experiences", "timeline")] == [71, 7, 155]
+    assert {d["id"]: (d["content"], d["subject"]) for d in data["decisions"]} == {
+        "decision-1": ("release now", None),
+        **{
+            f"decision_more_{n}": (f"decision{n}", f"subject decision_more_{n}")
+            for n in range(1, 71)
+        },
+    }
     decision = next(item for item in data["decisions"] if item["id"] == "decision-1")
     assert decision["sources"][0]["user_ids"] == ["member"]
     assert decision["history"]
@@ -512,6 +521,7 @@ def test_experience_source_submitters_across_queries(client, service):
 def test_search_conflict_id_reads_its_own_detail(client, service):
     with sql(service.store) as cur:
         cur.execute("""
+            UPDATE project_entries SET extra='{"subject":[]}' WHERE id='old';
             INSERT INTO project_entries
                 (id,topic_ids,space_id,entry_type,status,parent_decision_id,content,chat_time,
                  user_ids,extra,create_time)
@@ -533,6 +543,9 @@ def test_search_conflict_id_reads_its_own_detail(client, service):
     assert "history" not in conflict and "conflicts" not in conflict
     current = details["decision-1"]
     assert current["id"] == "decision-1" and current["content"] == "release now"
+    assert current["conflicts"][0]["subject"] is None
+    assert current["history"][0]["id"] == "old"
+    assert current["history"][0]["subject"] is None
     assert current["conflicts"][0]["id"] == conflict["id"]
     assert current["conflicts"][0]["sources"] == conflict["sources"]
     assert get(client, "old").json()["data"] == current
@@ -554,6 +567,42 @@ def test_search_conflict_id_reads_its_own_detail(client, service):
     assert historical == get(client, "decision-1").json()["data"]
     assert historical["id"] == "decision-1" and "conflicts" not in historical
     assert historical["history"][0]["conflicts"] == current["conflicts"]
+
+
+def test_decision_reads_keep_each_versions_id_content_and_subject(client, service):
+    with sql(service.store) as cur:
+        cur.execute("""
+            UPDATE project_entries SET extra='{"subject":"Release date"}' WHERE id='decision-1';
+            UPDATE project_entries SET extra='{"subject":"Original date"}' WHERE id='old';
+            INSERT INTO project_entries
+                (id,topic_ids,space_id,entry_type,status,parent_decision_id,content,chat_time,extra)
+            VALUES ('objection','{topic_db}','A','decision',2,'decision-1','wait',now(),
+                    '{"subject":"Review deadline"}'),
+                   ('prior_objection','{topic_db}','A','decision',2,'old','cancel',now(),
+                    '{"subject":"Original scope"}');
+            UPDATE project_entries SET extra=extra || '{"sources":[
+                {"message_id":"a","user_ids":["alice"]},
+                {"type":"confirmation","message_id":"b","user_ids":["bob"]}
+            ]}'::jsonb WHERE id IN ('old','objection','prior_objection');
+        """)
+    (listed,) = client.post(
+        "/product/get_memory", json={"topic_id": "topic_db", "type": "decision"}
+    ).json()["data"]["entry_detail_list"]
+    (in_topic,) = get(client, "topic_db").json()["data"]["decisions"]
+    detail = get(client, "decision-1").json()["data"]
+
+    def fields(row):
+        return row["id"], row["content"], row["subject"]
+
+    for decision in (listed, in_topic, detail):
+        (prior,) = decision["history"]
+        assert fields(decision) == ("decision-1", "release now", "Release date")
+        assert fields(prior) == ("old", "release later", "Original date")
+        assert fields(decision["conflicts"][0]) == ("objection", "wait", "Review deadline")
+        assert fields(prior["conflicts"][0]) == ("prior_objection", "cancel", "Original scope")
+        for child in (prior, decision["conflicts"][0], prior["conflicts"][0]):
+            assert [source["user_ids"] for source in child["sources"]] == [["alice"], ["bob"]]
+    assert fields(get(client, "objection").json()["data"]) == fields(detail["conflicts"][0])
 
 
 def test_unfiled_conflict_cannot_expose_a_pending_parent(service):
@@ -821,6 +870,37 @@ def test_tenant_clear_and_partial_scope(client, service):
     assert get(client, "topic_db").json()["data"] == {}
 
 
+def test_unfiled_candidate_limit_is_per_space_and_lane(service):
+    with sql(service.store) as cur:
+        cur.execute(
+            """INSERT INTO project_entries
+               (id, space_id,topic_ids,entry_type,content,chat_time,embedding,extra)
+               SELECT 'cap_' || bucket || '_' || n, space_id,topics,'timeline',
+                      'captest item ' || n, now() - n * interval '1 second', %s::vector,
+                      jsonb_build_object('episode_id', bucket || '_' || n)
+               FROM (VALUES ('filed', 'A', ARRAY['topic_db']),
+                            ('first', 'A', '{}'::text[]),
+                            ('second', 'empty', '{}'::text[])) AS groups(bucket,space_id,topics)
+               CROSS JOIN generate_series(1,31) n""",
+            (VECTOR.values,),
+        )
+
+    # Inspect both candidate lists before the final root cut and the six-entry projection.
+    for limit, expected in [(1, 6), (6, 6), (9, 9), (30, 30)]:
+        state = ChannelRead(time.monotonic() + budget(1), VECTOR, ranking=[])
+        _, partial = service.store.recall(
+            Scope("tenant", ("A", "empty")), "captest", state, None, limit
+        )
+        assert not partial
+        candidates = [c for c in state.ranking if c.key.startswith("cap_")]
+        for lane in ("text", "vector"):
+            assert {c.key for c in candidates if lane in c.signals} == {
+                f"cap_{bucket}_{n}"
+                for bucket, size in (("filed", 6), ("first", expected), ("second", expected))
+                for n in range(1, size + 1)
+            }
+
+
 def test_unfiled_search_hits_have_detail_without_a_topic(client, service):
     with sql(service.store) as cur:
         cur.execute("UPDATE project_entries SET topic_ids = '{}'")
@@ -829,6 +909,7 @@ def test_unfiled_search_hits_have_detail_without_a_topic(client, service):
     assert decision["topic_ids"] == []
     detail = get(client, decision["id"]).json()["data"]
     assert detail["id"] == decision["id"]
+    assert detail["subject"] is None
     assert detail["topic_ids"] == [] and detail["space_id"] == "A"
     assert not detail.get("topic_name")
     assert detail["history"][0]["content"] == "release later"
@@ -1308,11 +1389,12 @@ def test_project_detail_and_topic_list_filter_only_the_returned_object(client, s
         assert preview[field] == topic.json()["data"][field]
 
 
-def test_topic_and_decision_detail_return_stored_update_time(client, service):
+def test_topic_and_decision_reads_return_update_times_and_decision_subject(client, service):
     with sql(service.store) as cur:
         cur.execute("""
             UPDATE topics SET update_time='2021-05-03T01:02:03.123456Z';
-            UPDATE project_entries SET update_time='2021-05-04T01:02:03.654321Z'
+            UPDATE project_entries SET update_time='2021-05-04T01:02:03.654321Z',
+                extra='{"subject":"Release schedule"}'
             WHERE id='decision-1';
         """)
     topic = get(client, "topic_db").json()["data"]
@@ -1328,9 +1410,15 @@ def test_topic_and_decision_detail_return_stored_update_time(client, service):
             "2021-05-03T01:02:03.123456Z"
         )
     for view in (decision, topic["decisions"][0], preview["decisions"][0], decision_page[0]):
+        assert view["id"] == "decision-1"
+        assert view["subject"] == "Release schedule"
+        assert view["content"] == "release now"
         assert datetime.fromisoformat(view["update_time"]) == datetime.fromisoformat(
             "2021-05-04T01:02:03.654321Z"
         )
+    assert "subject" not in topic["experiences"][0] and "subject" not in topic["timeline"][0]
+    (hit,) = search(client, "release", relativity=0).json()["data"]["project_mem"]["decisions"]
+    assert "subject" not in hit
 
 
 def test_timeline_hides_synthetic_and_repeated_facts_before_ranking(client, service):

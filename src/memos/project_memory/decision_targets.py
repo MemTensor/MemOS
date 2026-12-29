@@ -9,10 +9,15 @@ from memos.project_dbs import sql
 from .types import time_key
 
 
+def decision_time(row: dict) -> float:
+    """A promoted vote or retained rule takes effect after its original proposal."""
+    return time_key(row.get("effective_time") or row.get("chat_time"))
+
+
 def at_or_after(operation: dict, existing: dict) -> bool:
     """Prefer source order on ties. Sequence numbers are local to a conversation."""
-    ours = time_key(operation.get("chat_time"))
-    other = time_key(existing.get("chat_time"))
+    ours = decision_time(operation)
+    other = decision_time(existing)
     if ours != other:
         return ours > other
     conversation = operation.get("conversation_id")

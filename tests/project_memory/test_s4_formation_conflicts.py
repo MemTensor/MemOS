@@ -254,7 +254,7 @@ def test_formation_snapshot_rollbacks_have_a_separate_budget(store, pending, mon
         assert state["snapshot_attempts"] == n + 1
 
 
-def test_formation_keeps_unpublished_draft_on_invalid_decision_plan(store, pending):
+def test_formation_skips_unpublished_draft_on_invalid_decision_plan(store, pending):
     runtime, plan = pending
     owner = plan["attachment"]["owner"]
     members = {ep["id"]: ep for a in plan["assignments"] for ep in a["episodes"]}
@@ -284,11 +284,12 @@ def test_formation_keeps_unpublished_draft_on_invalid_decision_plan(store, pendi
         ep = store.load_episode(eid)
         assert ep["topic_ids"] == result["topic_ids"]
         assert not ep["organize_result"].get("formation_error")
-        assert not ep["result"].get("failed_decisions")
-        assert "DECISION_VALIDATION_FAILED" not in ep["result"]["warnings"]
+        assert ep["result"].get("failed_decisions", {}) == (
+            {"unpublished": "DECISION_VALIDATION_FAILED"} if eid == other else {}
+        )
     with store.transaction(readonly=True) as cur:
         cur.execute(
             "SELECT count(*) AS n FROM project_entries WHERE entry_type='decision' AND id=%s",
             (stable_entry_id("decision", f"status:test:{other}:unpublished"),),
         )
-        assert cur.fetchone()["n"] == 1
+        assert cur.fetchone()["n"] == 0

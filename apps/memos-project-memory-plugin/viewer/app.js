@@ -1493,11 +1493,22 @@ function renderSessionDetail(detail) {
 }
 
 function codexHookStatus(authorization) {
-  if (authorization?.status === 'active') return { label: t("已接入"), tone: 'installed', message: t("MemOS Hook 已启用并受信任。") };
-  const guidance = t("请在 ChatGPT 的 Settings → Hooks 或输入框的 Review hooks 中审核并信任 MemOS。使用 codex 命令行时，输入 /hooks。完成后点击“重新检查授权”。");
-  return authorization?.status === 'pending'
-    ? { label: t("待授权"), tone: 'pending', message: t("配置已写入，MemOS Hook 尚未全部信任或启用。{0}", guidance) }
-    : { label: t("待授权"), tone: 'pending', message: t("配置已写入，但无法确认 Hook 授权状态。{0}", guidance) };
+  if (authorization?.status === 'active') return { label: t("已接入"), tone: 'installed',
+    message: t("MemOS Hook 已获信任并启用。请新建会话体验。") };
+  if (authorization?.status !== 'pending') return { label: t("待授权"), tone: 'pending',
+    message: t("配置已写入。暂时无法读取钩子列表，请启动 ChatGPT 或 Codex 后重新检查授权。") };
+  const issues = authorization.issues ?? [];
+  if (issues.some(issue => issue.reason === 'missing')) return { label: t("待授权"), tone: 'pending',
+    message: t("部分 MemOS Hook 缺失或命令已变化。请点击「更新接入配置」，然后重新审核。") };
+  const disabled = issues.length && issues.every(issue => issue.reason === 'disabled');
+  const message = disabled ? t("{0} 个 MemOS Hook 待启用", issues.length)
+    : issues.length ? t("{0} 个 MemOS Hook 待审核", issues.length) : t("请审核 MemOS Hook");
+  return { label: t("待授权"), tone: 'pending', message, steps: [
+    t("打开 ChatGPT「设置 → 钩子」中的「用户配置」（所有项目），或在 Codex 终端输入 /hooks。"),
+    disabled ? t("找到以「MemOS CLI ·」开头的钩子，核对命令后启用。")
+      : t("展开以「MemOS CLI ·」开头的钩子，核对命令后逐项点击「信任」并启用。"),
+    t("回到这里点击「重新检查授权」。"),
+  ] };
 }
 function agentActionMessage(agent, operation) {
   if (agent.id === 'grok-build' && operation !== 'uninstall') {
@@ -1520,7 +1531,8 @@ function agentActionMessage(agent, operation) {
 }
 function agentUsageNotes(agent) {
   const notes = {
-    'codex-cli': [t("在 ChatGPT 的 Settings → Hooks 或 Review hooks 中信任并启用 MemOS。使用 codex 命令行时，输入 /hooks。")],
+    'codex-cli': [t("ChatGPT 桌面端和 Codex 命令行共用同一份用户配置时，只需接入一次。"),
+      t("也可从输入框附近的「审核钩子」（Review hooks）进入。旧版只显示「钩子 1」等编号时，请先更新接入配置。")],
     'cursor-cli': [t("需开启 transcripts；首条请求可能没有记忆概览。")],
     'copilot-cli': [t("无法自动注入时，可通过 Skill 检索记忆。")],
     'grok-build': [t("首条请求无记忆概览，可通过 Skill 检索。")],
@@ -1572,20 +1584,6 @@ async function renderAgents({ backgroundAuthorization = false } = {}) {
       : badge(agent.installed ? 'installed' : 'unverified', agent.installed ? t("已接入") : t("未接入"));
     const name = el('h2', agentDisplayName(agent.id, agent.name));
     heading.append(name, status); card.append(heading);
-    if (authorization) {
-      const message = el('p', '', 'muted');
-      attr(message, 'aria-live', 'polite');
-      card.append(message);
-      checkAuthorization = async () => {
-        const result = await api('/api/adapters/codex-cli/authorization').catch(() => ({ status: 'unknown' }));
-        if (!current() || adapters !== available) return;
-        agent.authorization = result;
-        const next = codexHookStatus(result);
-        heading.replaceChildren(name, badge(next.tone, next.label));
-        setText(message, next.message);
-        return agent;
-      };
-    }
     const supported = agent.versionBefore ? t("早于 {0}", agent.versionBefore)
       : agent.minimumVersion ? t("{0} 及以上", agent.minimumVersion)
       : Array.isArray(agent.versions) ? joinText(agent.versions, ', ') : JSON.stringify(agent.versions ?? null);
@@ -1594,8 +1592,32 @@ async function renderAgents({ backgroundAuthorization = false } = {}) {
       'not-detected': t("未检测到宿主"), incompatible: t("不兼容"),
     };
     const version = agent.id === 'codex-cli' ? agent.version?.replace(/^codex(?:[- ]cli)?\s+/i, '') : agent.version;
-    info(card, [[t("宿主检测"), agent.detected ? t("已检测到") : t("未检测到")], [t("探测版本"), version],
-      [t("适配版本"), supported], [t("兼容核对"), compatibility[agent.support] ?? t("待核实")]]);
+    const source = { chatgpt: t("ChatGPT 内置 Codex"), desktop: t("Codex 桌面版"), cli: t("Codex 命令行") }[agent.codexHost];
+    const versionUnknown = authorization && !agent.detected;
+    const detection = source ?? (agent.detected ? t("已检测到") : versionUnknown ? t("未能读取版本") : t("未检测到"));
+    const support = versionUnknown ? t("待核实") : compatibility[agent.support] ?? t("待核实");
+    info(card, [[t("宿主检测"), detection], [t("探测版本"), version],
+      [t("适配版本"), supported], [t("兼容核对"), support]]);
+    if (authorization) {
+      const message = el('div', '', 'hook-review');
+      attr(message, 'aria-live', 'polite');
+      card.append(message);
+      checkAuthorization = async () => {
+        const result = await api('/api/adapters/codex-cli/authorization').catch(() => ({ status: 'unknown' }));
+        if (!current() || adapters !== available) return;
+        agent.authorization = result;
+        const next = codexHookStatus(result);
+        heading.replaceChildren(name, badge(next.tone, next.label));
+        message.replaceChildren(el(next.steps ? 'strong' : 'p', next.message));
+        if (next.steps) {
+          const steps = el('ol');
+          for (const step of next.steps) steps.append(el('li', step));
+          message.append(steps);
+        }
+        recheck.className = next.steps ? '' : 'secondary';
+        return agent;
+      };
+    }
     if (agent.id === 'cursor-cli' && incompatible) card.append(el('p', t("此版本请通过 Grok Build 接入。"), 'muted'));
     if (agent.id === 'kimi-code' && incompatible && agent.minimumVersion) card.append(el('p', t("请将 Kimi Code 升级到 {0} 或更高版本。", agent.minimumVersion), 'muted'));
     if (agent.id === 'workbuddy' && incompatible && agent.minimumVersion) card.append(el('p', t("请确认 WorkBuddy 桌面版已升级到 {0} 或更高版本。", agent.minimumVersion), 'muted'));
@@ -1619,6 +1641,12 @@ async function renderAgents({ backgroundAuthorization = false } = {}) {
     }
     const controls = el('div', '', 'actions'), notice = el('div', '', 'notice');
     notice.hidden = true; attr(notice, 'role', 'status'); attr(notice, 'aria-live', 'polite');
+    const recheck = authorization && button(t("重新检查授权"), async () => {
+      const generation = noticeGeneration;
+      const latest = await renderAgents();
+      if (latest && pageName() === 'agents' && generation === noticeGeneration) notifyAgent(agentActionMessage(latest, 'repair'));
+    });
+    if (recheck) controls.append(recheck);
     for (const [label, operation] of agent.installed ? [[t("更新接入配置"), 'repair'], [t("停止接入"), 'uninstall']] : [[t("接入 MemOS"), 'install']]) {
       const blocked = operation !== 'uninstall' && (incompatible || ((agent.versionBefore || agent.minimumVersion) && !agent.detected));
       if (blocked) {
@@ -1630,11 +1658,6 @@ async function renderAgents({ backgroundAuthorization = false } = {}) {
         controls.append(button(label, () => changeAdapter(agent, operation, notice, skillDirectory?.value?.trim() || undefined), operation === 'install' ? '' : 'secondary'));
       }
     }
-    if (authorization) controls.append(button(t("重新检查授权"), async () => {
-      const generation = noticeGeneration;
-      const latest = await renderAgents();
-      if (latest && pageName() === 'agents' && generation === noticeGeneration) notifyAgent(agentActionMessage(latest, 'repair'));
-    }));
     card.append(controls, notice); list.append(card);
   }
   if (!adapters.length) empty(list, t("未加载 Agent 配置"));

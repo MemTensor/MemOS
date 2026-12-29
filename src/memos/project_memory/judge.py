@@ -347,6 +347,7 @@ class LLMBackend:
         strict = scope in {
             "dec.select",
             "dec.status",
+            "episode.review.decision",
             "episode.review.experience",
             "episode.formation",
         }
@@ -354,7 +355,13 @@ class LLMBackend:
         attempts = (
             1
             if scope
-            in {"dec.select", "episode.assign", "episode.formation", "episode.extract.timeline"}
+            in {
+                "dec.select",
+                "episode.assign",
+                "episode.formation",
+                "episode.extract.timeline",
+                "episode.review.decision",
+            }
             else self.retries + 1
         )
         bounded = remaining() is not None

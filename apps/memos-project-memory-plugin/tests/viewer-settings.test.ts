@@ -230,6 +230,8 @@ test('the user ID and history settings switch between Chinese and English', asyn
     // @ts-expect-error Viewer is browser JavaScript.
     const view = await import('../viewer/view.js');
     let status = 'pending', unavailable = false;
+    let issues = [{ eventName: 'PreCompact', reason: 'untrusted' }];
+    let host: string | undefined = 'chatgpt';
     const requests: string[] = [];
     const source = (await readFile(new URL('../viewer/app.js', import.meta.url), 'utf8'))
       .replace(/^import .*?;\n/gm, '').replace(/\nreload\(\)\.catch\([\s\S]*$/, '');
@@ -238,15 +240,21 @@ test('the user ID and history settings switch between Chinese and English', asyn
         requests.push(path);
         if (unavailable && path.endsWith('/authorization')) throw new Error('offline');
         return { ok: true, json: async () => path === '/api/adapters?defaultsOnly=1'
-          ? [{ id: 'codex-cli', name: 'Codex CLI', version: 'codex-cli 0.177.4', installed: true, limitations: ['Hook trust'] }]
-          : path.endsWith('/authorization') ? { status } : { installed: true, authorization: { status } } };
+          ? [{ id: 'codex-cli', name: 'Codex CLI', version: host ? 'codex-cli 0.177.4' : null,
+            detected: !!host, codexHost: host, versions: ['0.149.0'], support: host ? 'unverified' : 'not-detected',
+            installed: true, limitations: ['Hook trust'] }]
+          : path.endsWith('/authorization') ? { status, issues } : { installed: true, authorization: { status, issues } } };
       } };
     runInNewContext(source + '\nreload = renderAgents; globalThis.app = { renderAgents, changeAdapter };', context);
     await context.app.renderAgents();
     assert.match(node('#agent-list').text, /待授权/);
     assert.match(node('#agent-list').text, /ChatGPT.*0\.177\.4/s);
     assert.doesNotMatch(node('#agent-list').text, /Codex CLI|codex-cli 0\./);
-    assert.match(node('#agent-list').text, /Settings.*Hooks/);
+    assert.match(node('#agent-list').text, /ChatGPT 内置 Codex/);
+    assert.match(node('#agent-list').text, /钩子.*用户配置.*MemOS CLI ·.*信任.*启用/s);
+    assert.match(node('#agent-list').text, /1 个.*Hook/);
+    assert.match(node('#agent-list').text, /\/hooks/);
+    assert.doesNotMatch(node('#agent-list').text, /未检测到宿主|版本匹配|全部信任/);
     assert.doesNotMatch(node('#agent-list').text, /已接入/);
     status = 'active';
     const recheck = all(node('#agent-list')).find(item => item.textContent === '重新检查授权');
@@ -254,10 +262,18 @@ test('the user ID and history settings switch between Chinese and English', asyn
     await recheck.listeners.click!({ currentTarget: recheck });
     assert.match(node('#agent-list').text, /已接入/);
     assert.match(node('#agent-notice').text, /已接入/);
+    assert.doesNotMatch(node('#agent-list').text, /逐项点击|个 MemOS Hook 待/);
     status = 'pending';
+    host = undefined;
+    issues = [{ eventName: 'PostCompact', reason: 'disabled' }];
     await context.app.changeAdapter({ id: 'codex-cli', name: 'Codex', installed: true }, 'repair', new Element());
     assert.match(node('#agent-notice').text, /待授权/);
     assert.doesNotMatch(node('#agent-notice').text, /已接入/);
+    assert.match(node('#agent-list').text, /启用/);
+    assert.doesNotMatch(node('#agent-list').text, /未检测到宿主/);
+    issues = [{ eventName: 'Stop', reason: 'missing' }];
+    await context.app.renderAgents();
+    assert.match(node('#agent-list').text, /缺失.*更新接入配置/);
     unavailable = true;
     await context.app.renderAgents();
     assert.match(node('#agent-list').text, /待授权/);

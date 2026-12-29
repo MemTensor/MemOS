@@ -59,6 +59,7 @@ from memos.project_memory.views import (
 
 logger = get_logger(__name__)
 _ENTRY_TOPIC_LIMIT = 6
+_UNFILED_WEIGHT = 0.95
 _MIN_ENTRY_SIMILARITY = 0.35
 _PROJECT_VECTOR_MS = 140
 _MESSAGE_VECTOR_MS = 150
@@ -135,6 +136,29 @@ def _topic_priority(roots, entries):
     return priority
 
 
+def _rank_project_roots(
+    hits: list[Hit], scores: list[float], filed_count: int, limit: int, reserved: int | None
+) -> list[Hit]:
+    """Rank Topic groups and standalone entries without changing their public scores."""
+    if not filed_count or filed_count == len(hits):
+        return hits
+
+    # Stable ties favor Topics, which precede the unfiled entries in hits.
+    order = sorted(range(len(hits)), key=scores.__getitem__, reverse=True)
+    if filed_count < limit < len(hits):
+        # Keep the existing diversity and decision choices for the slots won by
+        # unfiled entries. Each winner still ranks by its own weighted score.
+        winners = {i for i in order[:limit] if i < filed_count}
+        unfiled_slots = limit - len(winners)
+        winners.update(range(filed_count, filed_count + unfiled_slots))
+        order.sort(key=lambda i: i not in winners)
+    elif reserved is not None and order.index(reserved) >= limit:
+        # A multi-space decision or its parent can fall below K after merging.
+        order.remove(reserved)
+        order.insert(limit - 1, reserved)
+    return [hits[i] for i in order]
+
+
 @dataclass
 class _TopicSelection:
     """Fully loaded search results. No cursor is needed for public projections."""
@@ -155,9 +179,14 @@ class _TopicSelection:
         preferred, parent = self.preferred, self.parent
         priority = _topic_priority(roots, entries)
         hits = []
+        root_scores = []
+        reserved = None
         for tid in ids:
             topic = topics[tid]
             score, rank, _ = priority(tid)
+            root_scores.append(-score)
+            if tid == parent:
+                reserved = len(hits)
             related = tuple(
                 Hit(
                     row["kind"] + "s",
@@ -201,6 +230,9 @@ class _TopicSelection:
                 for condition in params["filters"]
             ):
                 continue
+            root_scores.append(strength * _UNFILED_WEIGHT)
+            if preferred and parent is None and row["id"] == preferred:
+                reserved = len(hits)
             hits.append(
                 Hit(
                     row["kind"] + "s",
@@ -211,11 +243,7 @@ class _TopicSelection:
                     decision=row["entry"] if row["kind"] == "decision" else None,
                 )
             )
-        if preferred and parent is None:
-            for i, hit in enumerate(hits):
-                if hit.group == "decisions" and hit.data["id"] == preferred:
-                    hits.insert(params["limit"] - 1, hits.pop(i))
-                    break
+        hits = _rank_project_roots(hits, root_scores, len(ids), params["limit"], reserved)
         if trace is not None:
             visible = {
                 (hit.group, hit.data["id"]) for root in hits for hit in (root, *root.entries)
@@ -290,6 +318,7 @@ def _ranked(db: BaseProjectDB, cur, kind, params, *, semantic=False):
         hits = search(
             cur, spaces, query, top_k=params["entry_candidates"],
             per_topic=params.get("per_topic", _ENTRY_TOPIC_LIMIT),
+            per_unfiled_space=params.get("per_unfiled_space"),
             entry_types=params["entry_types"], conversation_id=session, filters=params["filters"],
             topic_ids=params.get("topic_ids"), **options,
         )  # fmt: skip
@@ -430,7 +459,7 @@ def _match_score(row, semantic):
 
 
 def _extend_unfiled_decisions(db, cur, params, lane, *, semantic):
-    """Only a full synthetic per-Space bucket can hide more unfiled Decisions."""
+    """Keep the existing decision supplement even when the initial search widens."""
     rows = lane.rows
     expand = params["unfiled_decision_limit"] > _ENTRY_TOPIC_LIMIT
     buckets = defaultdict(list)
@@ -480,9 +509,12 @@ def _entry_candidates(db, cur, params, vector=None):
     semantic = vector is not None
     if semantic:
         params = {**params, "vector": vector}
-        rows = _semantic_rows(db, cur, "entry", params)
+    # Only widen the initial mixed search. Decision-only reads keep their own limits.
+    initial = {**params, "per_unfiled_space": max(_ENTRY_TOPIC_LIMIT, params["limit"])}
+    if semantic:
+        rows = _semantic_rows(db, cur, "entry", initial)
     else:
-        rows = _ranked(db, cur, "entry", params)
+        rows = _ranked(db, cur, "entry", initial)
     lane = _EntryLane(rows)
     # A full mixed bucket can hide its only matching rule even for top_k=1.
     for extend in (_extend_unfiled_decisions, _extend_mixed_topics):
@@ -706,7 +738,8 @@ def _search_conflicts(cards) -> list[dict]:
             **_search_statement(card, card.source),
             "id": card.id,
             "chat_time": card.chat_time.isoformat(),
-            "sources": [_search_source(card.source)] if card.source else [],
+            **({"speaker": ", ".join(card.user_ids)} if card.confirmations else {}),
+            "sources": [_search_source(s) for s in card.member_sources],
         }
         for card in cards
     ]
@@ -1130,12 +1163,12 @@ class RetrievalStore:
             sources = list(entry.extra.sources)
             if isinstance(entry, Decision):
                 for child in (*entry.history, *entry.conflicts):
-                    if child.source:
-                        sources.append(child.source)
+                    sources.extend(child.member_sources)
                 for child in entry.history:
                     if child.change_source:
                         sources.append(child.change_source)
-                    sources.extend(c.source for c in child.conflicts if c.source)
+                    for conflict in child.conflicts:
+                        sources.extend(conflict.member_sources)
             missing.extend(
                 (entry.space_id, source)
                 for source in sources

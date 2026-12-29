@@ -38,7 +38,7 @@ def test_blank_write_defaults_to_modify_with_versioning(setup, write):
     "bad", ["bad_type", "bad_target", "missing_type", "join", "missing_action"]
 )
 @pytest.mark.parametrize("repair", [False, True])
-def test_repair_only_bad_item_and_keep_both_drafts(setup, monkeypatch, bad, repair, caplog):
+def test_repair_only_bad_item_and_skip_exhausted_action(setup, monkeypatch, bad, repair, caplog):
     store, plan = _same_batch_plan(setup, monkeypatch, False, "valid", "invalid")
     hub = Mock()
     calls = []
@@ -63,12 +63,12 @@ def test_repair_only_bad_item_and_keep_both_drafts(setup, monkeypatch, bad, repa
 
     hub.write.side_effect = answer
     changes = prepare_merge(hub, plan, store=store)
-    assert calls == [["valid", "invalid"]] + ([] if bad == "join" else [["invalid"]])
-    accepted = repair and bad != "join"
-    assert changes["draft_entries"]["later"]["entries"]
+    assert calls == [["valid", "invalid"], ["invalid"]]
+    accepted = repair
+    assert bool(changes["draft_entries"]["later"]["entries"]) == accepted
     assert len([r for r in caplog.records if "s4_invalid_action" in r.message]) == int(not accepted)
     db.commit(store, changes)
-    assert set(fetch(store)) == {"valid", "invalid"}
+    assert set(fetch(store)) == ({"valid", "invalid"} if repair else {"valid"})
 
 
 @pytest.mark.parametrize("retries", [0, 2])
@@ -80,9 +80,10 @@ def test_repair_count_configurable(setup, monkeypatch, retries):
     hub.write.return_value = {"actions": [dict(db.change("d0", "active"), write_type="invalid")]}
     changes = prepare_merge(hub, plan, store=store)
     assert hub.write.call_count == retries + 1
-    assert changes["draft_entries"]["base"]["entries"]
-    db.commit(store, changes)
-    assert fetch(store)["base"]["status"] == 0
+    assert changes["draft_entries"]["base"]["entries"] == []
+    receipt = db.commit(store, changes)
+    assert receipt["failed_decisions"] == {"base": "DECISION_VALIDATION_FAILED"}
+    assert not fetch(store)
 
 
 @pytest.mark.parametrize("target", ["d0", "latest"])
@@ -101,7 +102,7 @@ def test_direct_overwrite_needs_only_the_target_and_preserves_history(setup, tar
     assert rows["Export 44 photos"]["parent_decision_id"] == rows["Export 62 photos"]["id"]
 
 
-def test_malformed_rewrite_uses_the_draft_on_the_original_target(setup):
+def test_exhausted_rewrite_leaves_original_untouched(setup):
     store, _, _, _, space, _ = setup
     db.commit(store, prepare(store, db.stage(store, space, "seed", 1, "Export 44 photos")))
     hub = Mock()
@@ -124,8 +125,8 @@ def test_malformed_rewrite_uses_the_draft_on_the_original_target(setup):
     assert hub.write.call_count == 2
     db.commit(store, changes)
     rows = fetch(store)
-    assert rows["Export 62 photos"]["status"] == 0
-    assert rows["Export 44 photos"]["status"] == 1
+    assert list(rows) == ["Export 44 photos"]
+    assert rows["Export 44 photos"]["status"] == 0
 
 
 def test_full_rewrite_can_arrive_after_a_newer_revision(setup):

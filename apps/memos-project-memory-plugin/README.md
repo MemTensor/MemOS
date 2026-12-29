@@ -31,7 +31,7 @@ npm run viewer
 
 | 默认检测的 Agent | 使用提示 |
 | --- | --- |
-| ChatGPT | 如果显示「待授权」，在 ChatGPT 的 Settings → Hooks 或 Review hooks 中信任并启用 MemOS，也可以在 codex 命令行输入 `/hooks`。回到 Viewer 点击「重新检查授权」。 |
+| ChatGPT | [审核并启用 MemOS CLI 钩子](#chatgpt-与-codex-授权)，再回到 Viewer 点击「重新检查授权」。 |
 | Claude Code、WorkBuddy（5.13.1 及以上） | 在会话中可以请 Agent 检索或保存记忆。若出现工具或命令授权提示，按需确认。 |
 | DeepSeek Harness（DSH） | 安装后按平常方式启动，例如 `dsh web`。 |
 | GitHub Copilot CLI | 使用原生工具时需启用 `--experimental`，并信任扩展和采集 Hook。 |
@@ -43,6 +43,15 @@ npm run viewer
 | 千问办公 | 千问办公 macOS 版 2.3.4 和 2.4.7 支持个人账号接入，不补传历史。若无法自动识别账号，在 Viewer 手动指定当前账号的 Skill 目录。更新后重新加载 MCP 服务。 |
 
 在支持 Skill 的 Agent 中，`memos-memory` 用于检索和保存记忆，`memos-space` 管理项目空间，`memos-kb` 管理知识库和文件，`memos-admin` 帮助你管理接入和配置。
+
+### ChatGPT 与 Codex 授权
+
+在「Agent 接入」中选择 ChatGPT。桌面端和命令行共用同一份用户配置时只需接入一次。macOS 上优先使用运行中的桌面应用内置 Codex，其次查找终端中的 `codex`，最后检查标准应用目录。版本核对和钩子授权是两项独立检查。
+
+1. 点击「接入 MemOS」。如果已经接入旧版，只看到「钩子 1」等编号，先点击「更新接入配置」。
+2. 在 ChatGPT「设置 → 钩子」（Settings → Hooks）或输入框附近的「审核钩子」（Review hooks）中打开「用户配置」（所有项目）。也可以在 Codex 命令行中输入 `/hooks`。
+3. 展开以 `MemOS CLI ·` 开头的条目。核对命令指向本次安装的 `memos-project-memory-plugin/dist/adapters/codex-cli/index.js`，再逐项点击「信任」并启用。仅在确认命令后授权，不要按编号判断归属。
+4. 在 Viewer 点击「重新检查授权」。显示「接入已生效」后新建会话。若显示「配置待修复」，先更新接入配置并重新审核。
 
 ### 更新和卸载
 

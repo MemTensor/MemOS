@@ -8,7 +8,9 @@ from typing import TYPE_CHECKING
 from memos.log import get_logger
 
 from .decision_evidence import decision_subject
+from .decision_join import JoinPlanError
 from .decision_plan import bind_references, independent_plans
+from .decision_select import SelectionPendingError
 from .judge import ModelError
 from .types import time_key
 
@@ -156,7 +158,7 @@ def normalize_writes(result: dict, pending: set, inputs: dict) -> dict:
 
 
 def discard(key: str, *, join: bool = False, code: str = "DECISION_VALIDATION_FAILED") -> dict:
-    """Reject only the invalid action. The planner can still insert the draft."""
+    """Return a terminal failure for the invalid draft only."""
     kind = "join" if join else "write"
     logger.warning(
         "s4_invalid_action entry_type=decision id=%s action=%s reason=%s invalid_operation=true",
@@ -175,6 +177,9 @@ def independent_actions(
     for plan, keys in independent_plans(result, pending, old):
         try:
             changes, parts = validate(plan, keys)
+        except (JoinPlanError, SelectionPendingError):
+            # Leave this component pending for the existing correction round.
+            continue
         except ModelError:
             # A join never has a successor. Isolate it only if its ID is
             # unambiguous. Duplicate actions still need a corrected plan.
@@ -199,14 +204,13 @@ def independent_actions(
             try:
                 changes, parts = validate({**plan, "actions": base}, remaining)
             except ModelError:
-                accepted.update({key: discard(key, join=True) for key in joins})
                 continue
             for key, join in joins.items():
                 try:
                     checked, _ = validate({**plan, "actions": [*base, join]}, remaining | {key})
                     changes[key] = checked[key]
                 except ModelError:
-                    changes[key] = discard(key, join=True)
+                    continue
         parts, changes = bind_references(parts, changes, pending | retained.keys())
         accepted.update(changes)
         retained.update(parts)
