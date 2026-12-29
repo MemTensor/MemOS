@@ -1,5 +1,6 @@
 import { encodeTraceRaw } from '../../storage/trace-content.ts';
-import { readFile } from 'node:fs/promises';
+import { open, readFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -34,14 +35,59 @@ function nativeRows(transcript: string): NativeRow[] {
   }
   return [...rows.values()];
 }
+// Prompt identity only needs the event links and a few host fields. Do not
+// replay task bodies or re-read the entire file when hook.start is appended late.
+class InvocationIndex {
+  private offset = 0;
+  private fileId?: string;
+  private rows = new Map<string, NativeRow>();
+  private signatures = new Map<string, string>();
+
+  async refresh(path: string) {
+    const file = await open(path, 'r');
+    try {
+      const stat = await file.stat();
+      const id = stat.dev+':'+stat.ino;
+      if (!stat.isFile() || this.fileId && (this.fileId !== id || stat.size < this.offset))
+        throw new Error('Copilot native event source changed during identity verification');
+      this.fileId = id;
+      const bytes = Buffer.alloc(stat.size - this.offset);
+      let at = 0;
+      while (at < bytes.length) {
+        const { bytesRead } = await file.read(bytes, at, bytes.length-at, this.offset+at);
+        if (!bytesRead) throw new Error('Copilot native event source truncated');
+        at += bytesRead;
+      }
+      const end = bytes.lastIndexOf(10)+1;
+      for (const line of bytes.subarray(0,end).toString('utf8').split('\n')) {
+        if (!line.trim()) continue;
+        const row = sourceRow(object(JSON.parse(line)));
+        if (typeof row.id !== 'string' || !row.id) throw new Error('Copilot 原生事件缺少稳定 ID');
+        const hash = createHash('sha256').update(JSON.stringify(row)).digest('hex');
+        if (this.signatures.has(row.id) && this.signatures.get(row.id)!==hash)
+          throw new Error('Copilot 原生事件 ID 内容冲突');
+        this.signatures.set(row.id,hash);
+        const data = object(row.data), input = object(data.input);
+        const metadata = row.type === 'session.start' ? { sessionId:data.sessionId, context:{cwd:object(data.context).cwd} }
+          : {hookType:data.hookType,hookInvocationId:data.hookInvocationId,
+             input:{sessionId:input.sessionId,timestamp:input.timestamp,cwd:input.cwd}};
+        this.rows.set(row.id,{id:row.id,parentId:row.parentId,agentId:row.agentId,type:row.type,data:metadata});
+      }
+      this.offset += end;
+      return [...this.rows.values()];
+    } finally { await file.close(); }
+  }
+}
+
 /** The CLI emits hook.start before invoking the command, but its disk append
  * can lag the callback. Wait for exact native evidence, never a newer turn. */
 async function hookInvocation(event: AgentEvent, name: string, env: NodeJS.ProcessEnv, pendingOnly: boolean): Promise<string> {
   const input = object(event.raw), deadlineAt = currentBudget().deadlineAt;
+  const index = new InvocationIndex();
   for (let attempt = 0; attempt < 30; attempt++) {
     throwIfExpired(deadlineAt);
     let rows: NativeRow[] = [];
-    try { rows = nativeRows(await readFile(transcriptPath(event, env), 'utf8')); }
+    try { rows = await index.refresh(transcriptPath(event, env)); }
     catch (error) { if (object(error).code !== 'ENOENT') throw error; }
     throwIfExpired(deadlineAt);
     const closed = new Set(rows.filter(row => !row.agentId && row.type === 'hook.end' && object(row.data).hookType === name)
@@ -381,7 +427,7 @@ export async function copilotEvent(event: AgentEvent, name: string, env: NodeJS.
   if (name === 'userPromptTransformed') {
     if (typeof timestamp !== 'number' || !Number.isFinite(timestamp) || typeof input.prompt !== 'string')
       throw new Error('Copilot 提交缺少可靠时间标识或原始输入');
-    const invocation = event.nativeTurnId ? '' : await hookInvocation(event, name, env, true);
+    const invocation = event.nativeTurnId ? '' : textField(input, 'hookInvocationId') ?? await hookInvocation(event, name, env, true);
     const turnKey = event.nativeTurnId ?? submissionKey(input, invocation);
     return { ...event, nativeTurnId: undefined, turnKey, records: [{
       sourceId: `hook:${event.nativeSessionId}:${turnKey}`,

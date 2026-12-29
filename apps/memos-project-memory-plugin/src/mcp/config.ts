@@ -35,7 +35,9 @@ function parent(root: Record<string, any>, keys: string[], create: boolean) {
 export async function prepareJsonMcp(plan: InstallPlan, path: string, keys: string[], entry: unknown) {
     const before = await readText(path);
     const text = plan.configs.find(file => file.path === path)?.text ?? before;
-    const root = parseMcpJson(text), target = parent(root, keys, true)!;
+    // The desktop host creates an empty mcp_config.json before the first server.
+    const document = plan.id === 'antigravity-app' && !text?.trim() ? '{}' : text;
+    const root = parseMcpJson(document), target = parent(root, keys, true)!;
     const key = keys.at(-1)!;
     const previous = plan.previous.mcpConfig as McpConfig | undefined;
     if (previous && previous.agentType !== plan.id) throw new Error('MCP configuration belongs to another Agent');
@@ -43,7 +45,7 @@ export async function prepareJsonMcp(plan: InstallPlan, path: string, keys: stri
         throw new Error('MCP configuration location changed; uninstall the previous integration before installing to another location');
     if (Object.hasOwn(target, key) && JSON.stringify(target[key]) !== JSON.stringify(previous?.entry))
         throw new Error('MCP registration is user-managed or modified: ' + path);
-    configuration(plan, path, before, patchMcpJson(text, keys, entry));
+    configuration(plan, path, before, patchMcpJson(document, keys, entry));
     plan.manifest!.mcpConfig = { agentType: plan.id, path, format: 'json', keys, entry } satisfies McpConfig;
 }
 

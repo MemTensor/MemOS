@@ -34,7 +34,9 @@ export class CursorCapture {
     return next;
   }
   context(event: AgentEvent, live = true): Promise<{ sessionId: string; conversationId: string | null } | undefined> {
-    return this.serial(async () => {
+    // Admission writes only the current generation. A previous Stop may still be
+    // reading an unrelated transcript in the serialized completion queue.
+    const admit = async () => {
       if (this.closed) return;
       const known = this.store.row("SELECT id FROM sessions WHERE agentType='cursor-cli' AND nativeSessionId=?", event.nativeSessionId);
       const parent = event.parentNativeSessionId && this.store.row("SELECT id FROM sessions WHERE agentType='cursor-cli' AND nativeSessionId=?", event.parentNativeSessionId);
@@ -98,11 +100,12 @@ export class CursorCapture {
           this.store.db.prepare('UPDATE cursor_receipts SET event=? WHERE id=?').run(JSON.stringify(receipt), String(row.id));
         }
       }
-      await this.collect();
+      if (event.event !== 'turn-start') await this.collect();
       if (this.closed) return;
       const current = this.store.session(session.id)!;
       return { sessionId: current.id, conversationId: current.currentTurnId };
-    });
+    };
+    return event.event === 'turn-start' ? admit() : this.serial(admit);
   }
   flush(): Promise<void> { return this.serial(() => this.closed ? Promise.resolve() : this.collect()); }
   private claimed(sessionId: string, nativeTurnId: string, offset: number) {
