@@ -69,12 +69,14 @@ def load_children(
 
     def child(row):
         data = _entry_data(row)
+        subject = data["extra"].get("subject")
         return data, {
+            **data["extra"],
             "id": data["id"],
+            "subject": subject if isinstance(subject, str) else None,
             "content": data["content"],
             "chat_time": data["chat_time"],
             "user_ids": data["user_ids"],
-            **data["extra"],
             "create_time": data["create_time"],
         }
 

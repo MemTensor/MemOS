@@ -88,6 +88,13 @@ def test_decision_defaults_and_embedding_excluded():
     assert "embedding" not in card.model_dump()
 
 
+@pytest.mark.parametrize("model", [DecisionCard, ConflictCard])
+def test_decision_child_subject_is_read_only(model):
+    card = model(id="child", content="Delay", chat_time=NOW, user_ids=[], subject="Release")
+    assert card.subject == "Release"
+    assert "subject" not in card.model_dump()
+
+
 def test_topic_assembles_entries():
     topic = Topic(
         id="topic_1",
