@@ -369,3 +369,39 @@ def test_all_join_batch_must_retry_with_a_surviving_root(targets):
     assert changes["a"]["status"] == 0
     if len(targets) == 2:
         assert changes["b"] == {"join": "a"}
+
+
+@pytest.mark.parametrize(
+    ("existing", "incoming", "retry"),
+    [
+        ("Timeout 75 seconds", "Team approved 90 seconds", True),
+        ("Timeout 75 seconds", "Team approved 1.5 minutes", True),
+        ("Timeout 90 seconds", "I agree with 90000 ms", False),
+        ("Timeout 90 seconds", "I agree", False),
+        ("Timeout 90 seconds", "Keep 90 seconds, reject 75 seconds", False),
+    ],
+)
+def test_join_checks_a_single_explicit_duration_before_appending(existing, incoming, retry):
+    hub = Mock()
+    hub.write.side_effect = [
+        {"actions": [join("n", "root")]},
+        {
+            "actions": [
+                db.change("root", "archived", "n"),
+                dict(db.change("n", "active"), write_type="overwrite"),
+            ]
+        },
+    ]
+    changes = judge_batch(
+        hub,
+        [dict(db.event("root", 1), content=existing)],
+        [dict(db.event("n", 2), content=incoming)],
+        isolate_actions=True,
+    )
+    assert hub.write.call_count == (2 if retry else 1)
+    if retry:
+        assert "overwrite" in hub.write.call_args.args[2]["validation_error"]
+        assert changes["root"]["status"] == 1
+        assert changes["n"]["write_type"] == "overwrite"
+    else:
+        assert changes == {"n": {"join": "root"}}

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 from collections import defaultdict
 from typing import Any
 
@@ -9,6 +11,7 @@ from memos.project_dbs import sql
 from memos.project_dbs.item import EntryStatus
 from memos.project_dbs.postgres_writer import stable_entry_id
 
+from ._input_language import INPUT_PATTERNS
 from .add_store import json_value
 from .judge import ModelError
 from .types import time_key
@@ -36,6 +39,14 @@ def _surviving_root(target: str, changes: dict, known: dict, pending: set) -> bo
     return successor in pending and changes.get(successor, {}).get("status") == EntryStatus.ACTIVE
 
 
+def _single_duration(row: dict) -> str | None:
+    """Leave mixed values, dates and references to the judge."""
+    values = re.findall(INPUT_PATTERNS["literal"], row.get("content") or "")
+    if len(values) == 1 and re.fullmatch(INPUT_PATTERNS["duration"], values[0]):
+        return values[0]
+    return None
+
+
 def validate_joins(
     joins: dict[str, str], changes: dict, known: dict, pending: set, pairs: set | None
 ) -> None:
@@ -51,6 +62,16 @@ def validate_joins(
             )
         if target not in pending and pairs is not None and frozenset((key, target)) not in pairs:
             raise ModelError("dec.status unselected join")
+        if (incoming := _single_duration(known[key])) and (
+            prior := _single_duration(known[target])
+        ):
+            from .extract.soft import unsupported_values
+
+            if unsupported_values(incoming, prior, space_decision=True):
+                raise JoinPlanError(
+                    f"dec.status join for {key} would confirm a different duration. "
+                    "Use overwrite for a complete ruling or conflict for an unresolved difference."
+                )
         # Concurrent sessions can persist the later confirmation first. Only a
         # scope change or the choice of a new root within this batch needs ordering.
         root = known[target]
@@ -241,8 +262,6 @@ def apply_joins(
 
 def confirmed(content: str, witness: str) -> bool:
     """Compare a full rule, or one exact and unique complete clause."""
-    import re
-
     if not isinstance(witness, str) or not witness.strip():
         return False
     if content == witness:
