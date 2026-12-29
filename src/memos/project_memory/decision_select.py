@@ -35,50 +35,26 @@ class SelectionPendingError(ModelError):
 
 
 def inline_instructions() -> str:
-    relations = "\n".join(f"{code}: {label}." for code, (_, label) in _RELATIONS.items())
     return f"""
-For each new ID in history_candidates, first identify affected historical parents from
-its own list only. Read objections as context. An objection ID or another new ID
-cannot be a selection target. For an explicitly cited archived alias, select the owning
-active parent, never its .h ID. For a same-batch revision use actions alone and
-mark "none" for history when no old parent is affected. Use history_clauses for clause IDs. Match actor,
-scope, object, action and condition. Mere topic overlap or applying a rule is not a match.
-Compare history_topics with incoming topics, episode summary and the original quote.
-Reject similar wording for unrelated deliverables, such as contracts versus software docs.
-Check narrower overrides of a general rule. Include a selection object alongside actions.
-For EVERY such new ID give "matched" or "none". For each match also add
-"incomingID:parentID":"relation:clauseID" for the main affected clause. Omit unrelated pairs.
-Use "none" for a rejected draft.
-Example: "selection":{{"d1":"matched","d1:d0":"partial:d0.c1","d2":"none"}}.
-Treat these matches as additions to history_matches for this same status response.
-Limit matches to {MAX_TARGETS} distinct parents per new ID. Never truncate. If evidence
-is missing or more are needed return only {{"needs_evidence":true}}.
-{relations}
-Compare the authors of existing and new decisions. Different members stating incompatible
-values in the same scope means conflict unless the quote revises or settles the requirement.
-"The limit is set to 8" after another member set 5 is conflict. "Raise the limit to 8" is
-update. A final agreement on a disputed limit is resolve.
-For each settled objection, read parent_decision_id. Select resolve on THAT parent
-even if another active candidate already states the winning value. Use replace for
-other displaced parents without objections. Before returning, check every existing
-ID in scope, including duplicates. For a complete ruling, each displaced active
-(status 0) and settled objection (status 2) needs its OWN archived action.
-Selection alone never archives a row. Never omit an ID because its value won.
+Choose targets for each new ID only from its own history_candidates and
+history_matches, their objections or explicitly cited versions, and earlier
+drafts in this batch. Check history_topics and history_clauses against the
+incoming quote, object, scope and conditions. Similar wording for different
+deliverables is insufficient. Express each choice directly in its action.
+Limit historical targets to {MAX_TARGETS} distinct parents per new ID. If more
+are needed or crucial evidence is missing, return only {{"needs_evidence":true}}.
+
 Example: d0 sets 5, d1 and d2 object with 8 and 7. After reviewing all positions,
-the original speaker reports the team's final limit of 8 (d3). Return:
-{{"actions":[
-  {{"id":"d3","action":"active","target_id":null,"write_type":"overwrite","reason":"Final ruling."}},
-  {{"id":"d0","action":"archived","target_id":"d3","reason":"Replaced."}},
-  {{"id":"d1","action":"archived","target_id":"d3","reason":"Adopted."}},
-  {{"id":"d2","action":"archived","target_id":"d3","reason":"Resolved."}}],
- "selection":{{"d3":"matched","d3:d0":"resolve:d0.c1"}},"partial_replacements":[]}}
-If d3 merely supports d1, join d1 in actions and select its active parent d0:
-{{"actions":[{{"id":"d3","action":"join","target_id":"d1"}}],
- "selection":{{"d3":"matched","d3:d0":"join:d0.c1"}},"partial_replacements":[]}}
-If a supporter of d1 says "I withdraw 8 and personally support 5 now", use only:
-{{"actions":[{{"id":"d3","action":"join","target_id":"d0"}}],
- "selection":{{"d3":"matched","d3:d0":"join:d0.c1"}},"partial_replacements":[]}}
-The writer removes that member from d1. Omit d1 even if nobody else supports it.
+the original speaker reports the team's final limit of 8 (d3). Return
+{{"actions":[{{"id":"d3","action":"overwrite","target_id":"d0"}}]}}
+If d3 merely supports d1, return
+{{"actions":[{{"id":"d3","action":"join","target_id":"d1"}}]}}
+If a supporter of d1 says "I withdraw 8 and personally support 5 now", return
+{{"actions":[{{"id":"d3","action":"join","target_id":"d0"}}]}}
+
+If instead d0 and d1 are BOTH active rules for the same limit and d2 applies
+to a separate environment, a final ruling on the shared limit (d3) uses
+{{"actions":[{{"id":"d3","action":"overwrite","target_ids":["d0","d1"]}}]}}
 """
 
 
