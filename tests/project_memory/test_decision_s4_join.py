@@ -5,6 +5,7 @@ from unittest.mock import Mock
 import pytest
 
 from memos.project_memory.add_merge import prepare_merge
+from memos.project_memory.store import Scope
 from tests.project_memory import test_decision_status as db
 from tests.project_memory.test_decision_join import join, member
 from tests.project_memory.test_decision_overwrite import overwrite
@@ -143,3 +144,42 @@ def test_join_without_a_surviving_target_preserves_the_incoming_draft(setup):
     assert list(rows) == [content]
     assert rows[content]["embedding"] is not None
     assert later["draft_entries"]["bob"]["entries"] == [rows[content]["id"]]
+
+
+@pytest.mark.parametrize("other_member", [True, False])
+@pytest.mark.parametrize("confirmation", ["whole", "clause", "earlier"])
+def test_join_retires_only_the_switching_members_earlier_objection(
+    setup, other_member, confirmation
+):
+    store, _, reader, tenant, space, _ = setup
+    seed = prepare(store, member(store, space, "seed", 1, RULE))
+    db.commit(store, seed)
+
+    def oppose(old, key):
+        return [db.change(key, "conflict", old[0]["id"])]
+
+    db.commit(store, prepare(store, db.stage(store, space, "vote", 3, "No access"), oppose))
+    if other_member:
+        db.commit(store, prepare(store, member(store, space, "bob", 4, "Staff only"), oppose))
+
+    def agree(old, key):
+        action = join(key, old[0]["id"])
+        if confirmation == "clause":
+            action["confirmed_content"] = "validity: 1 day"
+        return [action]
+
+    day = 2 if confirmation == "earlier" else 5
+    plan = db.stage(store, space, "agree", day, "I agree with " + RULE)
+    changes = prepare(store, plan, agree)
+    assert not db.commit(store, changes).get("entries_failed")
+    rows = fetch(store)
+    assert rows[RULE]["status"] == 0 and rows[RULE]["user_ids"] == ["seed", "user"]
+    assert rows["No access"]["status"] == (1 if confirmation == "whole" else 2)
+    assert rows["No access"]["parent_decision_id"] == root_of(seed)
+    if other_member:
+        assert rows["Staff only"]["status"] == 2
+    result = reader.get(Scope(tenant, (space,)), root_of(seed))
+    assert len(result.get("conflicts", [])) == other_member + (confirmation != "whole")
+    if confirmation == "whole":
+        assert rows["No access"]["extra"]["objection_to"] == root_of(seed)
+        assert [item["content"] for item in result["history"]] == ["No access"]

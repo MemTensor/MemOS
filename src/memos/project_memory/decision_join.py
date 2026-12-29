@@ -262,7 +262,8 @@ def apply_existing_joins(
     if not existing:
         return batch, set()
     affected = set()
-    chain = lineage(cur, space, list(set(existing.values())))
+    parents = set(existing.values())
+    chain = lineage(cur, space, list(parents))
     resolved = {}
     for key, source in existing.items():
         row = batch["rows"][key]
@@ -271,7 +272,19 @@ def apply_existing_joins(
             source if operation.get("target_mode") == "fixed" else follow_target(chain, source, row)
         )
         resolved[key] = target
-    candidates = set(resolved.values()) | set(existing.values())
+    candidates = set(resolved.values()) | parents
+    # These objections already belong to the publication dependency set.
+    # Never withdraw an objection first seen after judgment.
+    objections = defaultdict(list)
+    for item, (status, parent, _) in batch["snapshot"].items():
+        if (
+            status == EntryStatus.CONFLICT
+            and parent in parents
+            and item not in batch["updates"]
+            and parent not in batch["updates"]
+        ):
+            objections[parent].append(item)
+            candidates.add(item)
     prior = _read(cur, space, sorted(candidates), lock=True, selected=[])
     current = {r["id"]: r for r in prior}
     receipts = batch.setdefault("join_results", {})
@@ -292,6 +305,32 @@ def apply_existing_joins(
         else:
             updates[key] = standalone_draft()
             receipts[row["draft_id"]] = [key]
+    for key, target in joins.items():
+        row, root = batch["rows"][key], current[target]
+        # Only switching to the entire live rule withdraws a personal vote.
+        # Reconfirmations and historical or clause-only evidence leave it open.
+        if (
+            target != existing[key]
+            or root["status"] != EntryStatus.ACTIVE
+            or row["extra"]["confirmed_content"] != root["content"]
+            or len(row["user_ids"]) != 1
+            or row["user_ids"][0] in root["user_ids"]
+        ):
+            continue
+        for item in objections[target]:
+            vote = current.get(item)
+            if (
+                vote
+                and vote["status"] == EntryStatus.CONFLICT
+                and vote["parent_decision_id"] == target
+                and vote["user_ids"] == row["user_ids"]
+                and time_key(vote["chat_time"]) < time_key(row["chat_time"])
+            ):
+                updates[item] = {
+                    "status": EntryStatus.ARCHIVED,
+                    "target_id": target,
+                    "reason": "The objecting member subsequently confirmed this rule.",
+                }
     part = {
         "rows": {k: batch["rows"][k] for k in existing},
         "snapshot": _snapshot(prior),
