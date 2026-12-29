@@ -973,6 +973,7 @@ def _verify_drafts(
         history[mid] = row
 
     valid = {}
+    verified: set[str] = set()
     notes: list[dict] = []
     for item in raw_drafts:
         if (
@@ -1065,6 +1066,7 @@ def _verify_drafts(
                 and str(later.get("turn_id") or "") == turn
                 and mid not in prior_to[str(row["message_id"])]
             }
+        note_start = len(notes)
         draft = _draft(
             episode,
             item,
@@ -1081,7 +1083,21 @@ def _verify_drafts(
             visible_text=visible_text,
         )
         if draft:
-            valid[draft["draft_id"]] = draft
+            key = draft["draft_id"]
+            # Context is not part of the stable ID. A copy missing the supporting
+            # member quote must not put its already verified sibling up for review.
+            if any(n["reason"] == "decision_quote_pending" for n in notes[note_start:]):
+                valid.setdefault(key, draft)
+            else:
+                valid[key] = draft
+                if draft["kind"] == "decision":
+                    verified.add(key)
+    if verified:
+        notes = [
+            n
+            for n in notes
+            if n["reason"] != "decision_quote_pending" or n["draft_id"] not in verified
+        ]
     return legacy.restore(list(valid.values())), legacy.restore(notes)
 
 
