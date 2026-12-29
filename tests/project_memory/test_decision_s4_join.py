@@ -404,3 +404,67 @@ def test_late_action_cannot_reverse_a_later_consensus_or_confirmation(setup, lat
     assert not db.commit(store, edit).get("entries_failed")
     active = [r["id"] for r in fetch(store).values() if r["status"] == 0]
     assert active == [root_of(vote if target else seed)]
+
+
+def test_switch_between_objections_only_moves_the_member_who_switched(setup):
+    store, _, reader, tenant, space, _ = setup
+    seed = prepare(store, member(store, space, "alice", 1, "Limit 60 seconds"))
+    db.commit(store, seed)
+
+    def oppose(old, key):
+        return [db.change(key, "conflict", old[0]["id"])]
+
+    db.commit(store, prepare(store, db.stage(store, space, "bob", 2, "Limit 90 seconds"), oppose))
+    db.commit(store, prepare(store, member(store, space, "carol", 3, "Limit 75 seconds"), oppose))
+    for who, name, day, value in [(member, "dan", 4, 90), (db.stage, "switch", 5, 75)]:
+        plan = who(store, space, name, day, f"Support {value} seconds")
+        change = prepare(
+            store,
+            plan,
+            lambda old, key, value=value: [join(key, old[1 if value == 90 else 2]["id"])],
+        )
+        assert not db.commit(store, change).get("entries_failed")
+    result = reader.get(Scope(tenant, (space,)), root_of(seed))
+    assert result["content"] == "Limit 60 seconds"
+    assert {v["content"]: v["user_ids"] for v in result["conflicts"]} == {
+        "Limit 90 seconds": ["dan"],
+        "Limit 75 seconds": ["carol", "user"],
+    }
+    assert [r["user_ids"] for r in result["history"]] == [["user", "dan"]]
+
+
+def test_last_active_supporter_can_follow_the_first_to_an_objection(setup):
+    store, _, _, _, space, _ = setup
+    db.commit(store, prepare(store, db.stage(store, space, "alice", 1, "Limit 60 seconds")))
+
+    def switch(old, key):
+        return [join(key, old[1]["id"])]
+
+    db.commit(
+        store,
+        prepare(
+            store,
+            member(store, space, "dan", 2, "Keep 60 seconds"),
+            lambda old, key: [join(key, old[0]["id"])],
+        ),
+    )
+    db.commit(
+        store,
+        prepare(
+            store,
+            member(store, space, "bob", 3, "Limit 90 seconds"),
+            lambda old, key: [db.change(key, "conflict", old[0]["id"])],
+        ),
+    )
+    db.commit(
+        store, prepare(store, db.stage(store, space, "move", 4, "Support 90 seconds"), switch)
+    )
+    original = fetch(store)["Limit 60 seconds"]
+    assert original["status"] == 0 and original["user_ids"] == ["dan"]
+    assert original["extra"]["sources"][0]["user_ids"] == ["user"]
+    plan = member(store, space, "last", 5, "Support 90 seconds", user="dan")
+    db.commit(store, prepare(store, plan, switch))
+    rows = fetch(store)
+    assert rows["Limit 60 seconds"]["status"] == 1
+    assert rows["Limit 90 seconds"]["status"] == 0
+    assert rows["Limit 90 seconds"]["user_ids"] == ["bob", "user", "dan"]

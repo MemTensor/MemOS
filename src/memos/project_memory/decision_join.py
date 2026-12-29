@@ -334,14 +334,11 @@ def continue_objection(cur: Any, space: str, vote: dict, leaving: list[str]) -> 
 
 def _last_position(position: dict, user: str) -> float:
     """A late switch cannot undo the same member's later confirmation."""
-    return max(
-        (
-            time_key(s.get("chat_time"))
-            for s in position.get("extra", {}).get("sources", ())
-            if user in s.get("user_ids", ()) and s.get("type") == "confirmation"
-        ),
-        default=decision_time(position),
-    )
+    latest = decision_time(position)
+    for source in position.get("extra", {}).get("sources", ()):
+        if user in source.get("user_ids", ()) and source.get("type") == "confirmation":
+            latest = max(latest, time_key(source.get("chat_time")))
+    return latest
 
 
 def unifying_join(row: dict, target: str, known: dict, witness: str | None) -> str | None:
@@ -429,13 +426,14 @@ def apply_existing_joins(
         roots = sorted(set(votes.values()))
         cur.execute(sql.DECISION_FAMILIES, (space, roots, roots))
         candidates.update(r["id"] for r in cur.fetchall())
+    families = parents | set(votes.values())
     # These objections already belong to the publication dependency set.
     # Never withdraw an objection first seen after judgment.
     objections = defaultdict(list)
     for item, (status, parent, _) in batch["snapshot"].items():
         if (
             status == EntryStatus.CONFLICT
-            and parent in parents
+            and parent in families
             and item not in batch["updates"]
             and parent not in batch["updates"]
         ):
@@ -471,49 +469,69 @@ def apply_existing_joins(
             break
         else:
             raise StaleSnapshot("dec.status lost join target")
-    for key, target in joins.items():
-        row, root = batch["rows"][key], current[target]
-        if root["status"] == EntryStatus.CONFLICT:
-            parent = unifying_join(row, target, current, row["extra"]["confirmed_content"])
-            if (
-                parent
-                and parent not in batch["updates"]
-                and target not in batch["updates"]
-                and parent not in joins.values()
-                and not any(c.get("target_id") == parent for c in batch["updates"].values())
-            ):
+    for key, target in sorted(
+        joins.items(), key=lambda pair: decision_time(batch["rows"][pair[0]])
+    ):
+        row, position = batch["rows"][key], current[target]
+        if (
+            target != existing[key]
+            or position["status"] not in (EntryStatus.ACTIVE, EntryStatus.CONFLICT)
+            or row["extra"]["confirmed_content"] != position["content"]
+            or len(row["user_ids"]) != 1
+            or row["user_ids"][0] in position["user_ids"]
+        ):
+            continue
+        user = row["user_ids"][0]
+        parent = position["parent_decision_id"] or target
+        if parent in batch["updates"] or target in batch["updates"]:
+            continue
+        if (
+            target != parent
+            and parent not in joins.values()
+            and not any(c.get("target_id") == parent for c in batch["updates"].values())
+        ):
+            root = current[parent]
+            if unifying_join(row, target, current, row["extra"]["confirmed_content"]):
                 updates[parent] = {
                     "status": EntryStatus.ARCHIVED,
                     "target_id": target,
                     "reason": "The last opponent adopted the other position.",
                     "promote_at": row["chat_time"],
                 }
-            continue
-        # Only switching to the entire live rule withdraws a personal vote.
-        # Reconfirmations and historical or clause-only evidence leave it open.
-        if (
-            target != existing[key]
-            or root["status"] != EntryStatus.ACTIVE
-            or row["extra"]["confirmed_content"] != root["content"]
-            or len(row["user_ids"]) != 1
-            or row["user_ids"][0] in root["user_ids"]
-        ):
-            continue
-        for item in objections[target]:
+            elif (
+                user in root["user_ids"]
+                and len(root["user_ids"]) > 1
+                and _last_position(root, user) < decision_time(row)
+            ):
+                # Keep the rule and its original sources intact. Only the set
+                # of current supporters changes when one coauthor switches.
+                root["user_ids"] = [u for u in root["user_ids"] if u != user]
+                cur.execute(
+                    sql.APPEND_DECISION_CONFIRMATIONS,
+                    (root["user_ids"], root["topic_ids"], json_value({}), space, parent),
+                )
+                if cur.rowcount != 1:
+                    raise StaleSnapshot("dec.status lost shared decision")
+                affected.update(root["topic_ids"])
+        # A switch to either the parent or another objection retires only
+        # this member's earlier position. Its history stays under the parent.
+        for item in objections[parent]:
+            if item == target:
+                continue
             vote = current.get(item)
             if (
                 vote
                 and vote["status"] == EntryStatus.CONFLICT
-                and vote["parent_decision_id"] == target
-                and row["user_ids"][0] in vote["user_ids"]
-                and _last_position(vote, row["user_ids"][0]) < time_key(row["chat_time"])
+                and vote["parent_decision_id"] == parent
+                and user in vote["user_ids"]
+                and _last_position(vote, user) < decision_time(row)
             ):
                 change = updates.setdefault(
                     item,
                     {
                         "status": EntryStatus.ARCHIVED,
-                        "target_id": target,
-                        "reason": "The objecting member subsequently confirmed this rule.",
+                        "target_id": parent,
+                        "reason": "A member switched to another position.",
                         "leaving": [],
                     },
                 )

@@ -26,16 +26,17 @@ def embed(texts):
     return [[1.0, 0.0, 0.0] for _ in texts]
 
 
-def member(store, space, name, day, text):
+def member(store, space, name, day, text, *, user=None):
+    user = user or name
     plan = db.stage(store, space, name, day, text)
     draft = plan["staging_episode"]["drafts"][0]
-    draft["authors"] = [name]
+    draft["authors"] = [user]
     with store.transaction() as cur:
         cur.execute(
             """UPDATE add_jobs SET drafts=%s, user_id=%s,
             organize_result=jsonb_set(organize_result,'{task_owners,task,user_id}',%s)
             WHERE episode_id=%s""",
-            (json_value([draft]), name, json_value(name), name),
+            (json_value([draft]), user, json_value(user), name),
         )
     plan["staging_episode"] = store.load_episode(name)
     return plan
