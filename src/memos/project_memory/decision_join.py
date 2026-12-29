@@ -389,6 +389,33 @@ def _promote_vote(cur: Any, space: str, root: dict, vote: str, when: str) -> Non
         cur.execute(sql.BIND_DECISION_TOPICS, (space, vote, topics, topics))
 
 
+def defer_new_objection_joins(part: dict, batch: dict) -> dict | None:
+    """Insert a new objection before evaluating switches to it in the same transaction."""
+    joins = {
+        key: target
+        for key, target in part["joins"].items()
+        if target in part["rows"]
+        and part["updates"].get(target, {}).get("status") == EntryStatus.CONFLICT
+        and key not in part["joined_replays"]
+    }
+    if not joins:
+        return None
+    snapshot = dict(part["snapshot"])
+    for target in set(joins.values()):
+        snapshot[target] = (EntryStatus.CONFLICT, part["updates"][target]["target_id"], 1)
+    for key in joins:
+        del part["joins"][key]
+    return {
+        "rows": {key: part["rows"].pop(key) for key in joins},
+        "joins": joins,
+        "updates": {},
+        "snapshot": snapshot,
+        "basis": {target: part["rows"][target] for target in joins.values()},
+        "confirmations": batch.get("confirmations", {}),
+        "join_results": batch["join_results"],
+    }
+
+
 def apply_existing_joins(
     cur: Any, space: str, batch: dict, ids: dict, scoped: dict
 ) -> tuple[dict, set]:

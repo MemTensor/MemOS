@@ -284,10 +284,8 @@ def test_switching_member_leaves_the_other_vote_open(setup, switch, leave_first)
         assert result["user_ids"] == ["seed", "user"]
 
 
-def test_support_and_withdrawal_in_one_commit_leave_new_supporter(setup, monkeypatch):
-    store, plan = _same_batch_plan(
-        setup, monkeypatch, False, "I support 90 seconds", "I confirm 60 seconds"
-    )
+def _two_members(setup, monkeypatch, first, second):
+    store, plan = _same_batch_plan(setup, monkeypatch, False, first, second)
     space = plan["space_id"]
     episode = plan["assignments"][0]["episodes"][0]
     episode["drafts"][0].update(authors=["dan"], origin_task_id="support")
@@ -305,6 +303,13 @@ def test_support_and_withdrawal_in_one_commit_leave_new_supporter(setup, monkeyp
             (json_value(episode["drafts"]), json_value({"user_id": "dan"})),
         )
     plan["assignments"][0]["episodes"][0] = store.load_episode("both")
+    return store, plan, space
+
+
+def test_support_and_withdrawal_in_one_commit_leave_new_supporter(setup, monkeypatch):
+    store, plan, space = _two_members(
+        setup, monkeypatch, "I support 90 seconds", "I confirm 60 seconds"
+    )
     seed = prepare(store, member(store, space, "seed", 1, "Limit 60 seconds"))
     db.commit(store, seed)
     vote = prepare(
@@ -468,3 +473,37 @@ def test_last_active_supporter_can_follow_the_first_to_an_objection(setup):
     assert rows["Limit 60 seconds"]["status"] == 1
     assert rows["Limit 90 seconds"]["status"] == 0
     assert rows["Limit 90 seconds"]["user_ids"] == ["bob", "user", "dan"]
+
+
+@pytest.mark.parametrize("other", ["none", "third", "outsider"])
+def test_joining_a_new_objection_matches_separate_commits(setup, monkeypatch, other):
+    store, plan, space = _two_members(
+        setup, monkeypatch, "Limit 90 seconds", "I support 90 seconds"
+    )
+    author = member if other == "outsider" else db.stage
+    db.commit(store, prepare(store, author(store, space, "seed", 1, "Limit 60 seconds")))
+    if other == "third":
+        db.commit(
+            store,
+            prepare(
+                store,
+                member(store, space, "carol", 2, "Limit 75 seconds"),
+                lambda old, key: [db.change(key, "conflict", old[0]["id"])],
+            ),
+        )
+    hub = Mock()
+    vote, support = ("d2", "d3") if other == "third" else ("d1", "d2")
+    hub.write.return_value = {
+        "actions": [{"id": vote, "action": "conflict", "target_id": "d0"}, join(support, vote)]
+    }
+    changes = prepare_merge(hub, plan, store=store)
+    assert not db.commit(store, changes).get("entries_failed")
+    rows = fetch(store)
+    winner = rows["Limit 90 seconds"]
+    assert winner["user_ids"] == ["dan", "user"]
+    if other == "none":
+        assert rows["Limit 60 seconds"]["parent_decision_id"] == winner["id"]
+        assert rows["Limit 60 seconds"]["status"] == 1 and winner["status"] == 0
+        assert winner["extra"]["effective_time"] == db.event("support", 4)["chat_time"]
+    else:
+        assert rows["Limit 60 seconds"]["status"] == 0 and winner["status"] == 2
