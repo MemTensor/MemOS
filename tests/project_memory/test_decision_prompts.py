@@ -261,6 +261,8 @@ def test_split_example_lets_the_writer_retire_the_earlier_draft():
 
     prompt = decision_prompts.status_prompt(partial=True, screened=False)
     example = next(x for x in _status_examples(prompt) if x.get("partial_replacements"))
+    (split,) = example["partial_replacements"]
+    assert "replaced_by" not in split and "ref" not in split["retained"][0]
     assert example["actions"] == [
         {"id": "d0", "action": "create"},
         {"id": "d1", "action": "modify", "target_id": "d0"},

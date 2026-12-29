@@ -5,6 +5,30 @@ from __future__ import annotations
 from .decision_select import MAX_TARGETS
 
 
+def _bind_splits(partials: list, edges: dict, incoming: dict) -> list:
+    """Derive split links and local IDs while leaving content and quote checks intact."""
+    result = []
+    index = 0
+    for group in partials:
+        if not isinstance(group, dict) or not isinstance(group.get("old_id"), str):
+            result.append(group)
+            continue
+        successors = edges.get(group["old_id"], [])
+        group = {"replaced_by": successors, **group}
+        if group["replaced_by"] != successors or any(
+            incoming[k].get("write_type") != "modify" for k in successors
+        ):
+            group["replaced_by"] = []
+        if isinstance(group.get("retained"), list):
+            retained = []
+            for item in group["retained"]:
+                index += 1
+                retained.append({"ref": f"R{index}", **item} if isinstance(item, dict) else item)
+            group["retained"] = retained
+        result.append(group)
+    return result
+
+
 def expand_operations(output: dict, inputs: dict) -> tuple[dict, dict | None]:
     """Derive predecessor edges and candidate matches. Keep legacy plans readable."""
     actions = output.get("actions") if isinstance(output, dict) else None
@@ -31,6 +55,11 @@ def expand_operations(output: dict, inputs: dict) -> tuple[dict, dict | None]:
     candidates = inputs.get("history_candidates", {})
     matches = {}
     partials = output.get("partial_replacements", [])
+    split_parents = {
+        part["old_id"]
+        for part in (partials if isinstance(partials, list) else [])
+        if isinstance(part, dict) and isinstance(part.get("old_id"), str)
+    }
     rows = []
     incoming = {}
     edges = {}
@@ -58,7 +87,7 @@ def expand_operations(output: dict, inputs: dict) -> tuple[dict, dict | None]:
             continue
         if (
             op == "modify"
-            and not partials
+            and target not in split_parents
             and not {"updated_content", "inherit_from"} <= raw.keys()
         ):
             rows.append({"id": key, "action": "incomplete_modify"})
@@ -79,6 +108,8 @@ def expand_operations(output: dict, inputs: dict) -> tuple[dict, dict | None]:
             row.setdefault("reason", "Member statement.")
         rows.append(row)
         incoming[key] = row
+    if isinstance(partials, list) and partials:
+        partials = _bind_splits(partials, edges, incoming)
     for source, successors in edges.items():
         if len(successors) > 1 and not (
             isinstance(partials, list)
@@ -110,7 +141,7 @@ def expand_operations(output: dict, inputs: dict) -> tuple[dict, dict | None]:
                     "reason": "Replaced by a later statement.",
                 }
             )
-    return {"partial_replacements": [], **output, "actions": rows}, matches
+    return {**output, "partial_replacements": partials, "actions": rows}, matches
 
 
 def resolve_disputes(

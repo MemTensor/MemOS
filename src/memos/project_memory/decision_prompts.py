@@ -408,8 +408,7 @@ On a previously narrowed decision, respect all previous_changes and use the late
 effective_time. Never restore an excluded case based on the original quote.
 Copy old_quote from the old quote or one of its supporting_sources quotes.
 Copy each change quote from the corresponding new quote. Use exact substrings
-in the source language. Use a unique R1, R2, ... per retained item. List all
-replacements in replaced_by.
+in the source language. The writer derives links and IDs from the modify actions.
 Suppose two new decisions arrive together. The first says "All reports are due on Monday".
 The second cites the first and says "Finance reports are now due on Friday".
 In the same response, verify that all remainders together cover exactly the unchanged
@@ -418,8 +417,8 @@ and unit against old_quote. Use change_quotes only for excluded cases. Honor pre
 For each split old_id report true in retained_verified only after this check. If uncertain
 return needs_evidence instead. Both decisions above cover Finance. Return the following JSON.
 {"actions":[{"id":"d0","action":"create"},{"id":"d1","action":"modify","target_id":"d0"}],
-"retained_verified":{"d0":true},"partial_replacements":[{"old_id":"d0","replaced_by":["d1"],"retained":[
-{"ref":"R1","content":"All non-finance reports are due on Monday.",
+"retained_verified":{"d0":true},"partial_replacements":[{"old_id":"d0","retained":[
+{"content":"All non-finance reports are due on Monday.",
 "old_quote":"All reports are due on Monday","change_quotes":[
 {"id":"d1","quote":"Finance reports are now due on Friday"}]}]}]}
 For complete replacements, compatible additions, unconfirmed proposals, one-off

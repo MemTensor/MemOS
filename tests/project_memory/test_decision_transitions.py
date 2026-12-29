@@ -187,3 +187,25 @@ def test_invalid_ruling_scope_returns_feedback_before_retrying(topics):
     changes = judge(family(), [], hub=hub)
     assert "target_topic_ids" in hub.write.call_args.args[2]["validation_error"]
     assert all(changes[k]["target_id"] == "x" for k in "abc")
+
+
+def test_split_is_derived_from_its_own_modify_action_only():
+    from tests.project_memory.test_decision_routing import NEW, OLD, REST, _event, _partial
+
+    hub = Mock()
+    data = _partial("a", "x")
+    part = data["partial_replacements"][0]
+    del part["replaced_by"], part["retained"][0]["ref"]
+    data["actions"] = [act("modify", "a"), act("modify", "b", key="y")]
+    hub.write.return_value = data
+    parts = {}
+    result = judge_batch(
+        hub,
+        [_event("a", 1, OLD), event("b", 1)],
+        [_event("x", 2, NEW), event("y", 3)],
+        retained=parts,
+        isolate_actions=True,
+    )
+    assert result["a"]["target_id"] == "x"
+    assert parts["R1"]["content"] == REST and parts["R1"]["replaced_by"] == ["x"]
+    assert "b" not in result and "failure_code" in result["y"]
