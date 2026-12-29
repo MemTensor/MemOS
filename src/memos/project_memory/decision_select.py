@@ -16,7 +16,7 @@ _SELECTION = {
     "incomplete": "A necessary target or evidence is missing.",
 }
 _RELATIONS = {
-    "join": ("possible_join", "Confirm the same requirement without changing it"),
+    "join": ("possible_join", "Confirm the same rule or an open objection without changing it"),
     "update": ("possible_update", "Explicitly revise a value or condition"),
     "replace": ("possible_replace", "Supersede an entire Decision"),
     "partial": ("possible_partial_replace", "Affect only part of the content or scope"),
@@ -72,7 +72,9 @@ the original speaker reports the team's final limit of 8 (d3). Return:
   {{"id":"d1","action":"archived","target_id":"d3","reason":"Adopted."}},
   {{"id":"d2","action":"archived","target_id":"d3","reason":"Resolved."}}],
  "selection":{{"d3":"matched","d3:d0":"resolve:d0.c1"}},"partial_replacements":[]}}
-If d3 merely supports d1, use conflict targeting d0 and select conflict:d0.c1.
+If d3 merely supports d1, join d1 in actions and select its active parent d0:
+{{"actions":[{{"id":"d3","action":"join","target_id":"d1"}}],
+ "selection":{{"d3":"matched","d3:d0":"join:d0.c1"}},"partial_replacements":[]}}
 """
 
 

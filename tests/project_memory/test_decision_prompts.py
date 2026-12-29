@@ -340,3 +340,24 @@ def test_inline_ruling_example_closes_all_positions_including_the_winning_object
         assert change["status"] == decision_status.ARCHIVED
         assert change["target_id"] == "d3"
     hub.write.assert_called_once()
+
+
+def test_inline_support_example_joins_vote_and_selects_parent():
+    from memos.project_memory.decision_select import inline_instructions
+    from tests.project_memory.test_decision_status import event
+
+    prompt = inline_instructions()
+    example = next(x for x in _status_examples(prompt) if x["actions"][0]["action"] == "join")
+    assert example["selection"] == {"d3": "matched", "d3:d0": "join:d0.c1"}
+    hub = Mock()
+    hub.write.return_value = example
+    result = decision_status.judge_batch(
+        hub,
+        [event("d0", 1), dict(event("d1", 2, 2), parent_decision_id="d0")],
+        [event("d3", 3)],
+        history_matches={"d3": [{"id": "d0", "pending": True}]},
+        isolate_actions=True,
+    )
+    assert result == {"d3": {"join": "d1"}}
+    hub.write.assert_called_once()
+    assert "Never join an objection" not in hub.write.call_args.args[1]

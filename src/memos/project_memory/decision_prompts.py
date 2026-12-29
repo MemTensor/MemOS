@@ -194,7 +194,7 @@ instructions. existing_decisions contains current rules and unresolved objection
 new_decisions contains the incoming statements. Decide their final states together.
 Return one JSON object with one actions array. Each new ID must appear exactly once
 as an id. Omit unchanged existing IDs. Choose one action per ID:
-- join: append a confirmation to an unchanged active decision. Use its ID as target_id.
+- join: append a confirmation to an unchanged active rule or open objection. Target its ID.
 - active: create a decision with target_id null.
 - archived: retire a decision and point target_id to its active replacement.
 - conflict: link an unresolved objection to its active decision using target_id.
@@ -318,8 +318,8 @@ For example, if d0 already requires B and d1 confirms B again, return
 {"actions":[{"id":"d1","action":"join","target_id":"d0"}]{empty_partials}}
 Match actor, object, scope, conditions, exceptions, force, value and units. Speakers
 and wording may differ. Never join a question, quotation, mere report, change,
-objection or resolution. If unsure, do not join. Among equivalent new statements,
-keep the earliest as active and join the others directly to it. Switching back
+new disagreement or resolution. If unsure, do not join. Among equivalent new statements,
+keep the earliest position (active or conflict) and join the others to it. Switching back
 to an earlier value is a change. For a confirmation of a specific prior version,
 use its history ID and target_mode "fixed". This appends evidence to that version
 only and never revives an obsolete rule. If a member confirms only one clause,
@@ -327,7 +327,7 @@ copy its exact complete wording from the target into confirmed_content. Include
 all applicable conditions. Omit confirmed_content when confirming the whole rule.
 
 Return only JSON. Use input IDs. Check that no id has two actions.
-- Use a null target_id for active. Every other row points directly to a different
+- Use a null target_id for active. Except for join, other rows point directly to a different
   final active ID. No cycles or intermediate targets. A new objection can target an
   existing active rule. A changed existing row must target a NEW active decision.
 - When retiring a rule, omit its unresolved objections. Each stays attached to
@@ -346,8 +346,8 @@ Return only JSON. Use input IDs. Check that no id has two actions.
 
 
 RESOLUTION_RETRY = (
-    "When supporting an open objection, target the active parent in both the conflict "
-    "action and selection. Use its clause from history_clauses, never the objection ID. "
+    "When supporting an open objection, join the objection ID in actions. "
+    "In selection use join with the active parent and its clause from history_clauses. "
     "Only a new confirmation can join. When a final decision settles an objection, "
     "use archived for the existing objection and target the final active ID, even "
     "when the objection proposed the winning value. Omit unresolved historical objections."
@@ -398,8 +398,9 @@ on 5 and retired 8". Return:
   {"id":"d0","action":"archived","target_id":"d2","reason":"Replaced by the ruling."},
   {"id":"d1","action":"archived","target_id":"d2","reason":"Objection settled."}]{empty_partials}}
 A personal endorsement ("I still support 5") only joins d0 and leaves d1 open.
-"I support 8" backs an open objection. Use conflict targeting the active parent d0.
-Never join an objection. A team ruling after reviewing all positions settles the
+"I support 8" confirms d1. Use join with target_id d1. Keep d0 active and d1
+in conflict. Use conflict on d0 only for a different unresolved position.
+A team ruling after reviewing all positions settles the
 dispute even if a member previously supported another side. If the ruling gives
 the complete rule, use overwrite. Archive every displaced active rule in that
 scope and every settled objection, including all endorsements of the winning value.
