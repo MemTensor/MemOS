@@ -282,8 +282,16 @@ def coerce_scene_data(scene_data: SceneDataInput, scene_type: str) -> list[Messa
 
             parsed = urlparse(s)
             looks_like_url = parsed.scheme in {"http", "https", "oss", "s3", "gs", "cos"}
-            looks_like_path = ("/" in s) or ("\\" in s)
-            looks_like_file = bool(FILE_EXT_RE.search(s)) or looks_like_url or looks_like_path
+            has_path_prefix = s.startswith(("/", "\\", "./", "../", "~/")) or bool(
+                re.match(r"^[A-Za-z]:[\\/]", s)
+            )
+            looks_like_path = has_path_prefix or (
+                "\n" not in s
+                and "\r" not in s
+                and not re.search(r"\s", s)
+                and bool(FILE_EXT_RE.search(s))
+            )
+            looks_like_file = looks_like_url or looks_like_path
 
             # Case A: Local filesystem path
             if os.path.exists(s):
