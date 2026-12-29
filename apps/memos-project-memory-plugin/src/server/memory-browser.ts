@@ -1,9 +1,11 @@
 import { createHash } from 'node:crypto';
-import { accountSpaceList } from '../cloud/personal.ts';
+import { accountSpaceList, type PersonalResult } from '../cloud/personal.ts';
+import { failure, operationFailure, ReadFailure } from '../cloud/errors.ts';
 import { invalidResponse, verifyPage } from './memory-access.ts';
 import { profiles } from '../adapters/registry.ts';
 import { object } from '../adapters/_shared/transcript.ts';
 import type { PluginService } from './service.ts';
+import { completeSpaceList } from './space-access.ts';
 
 export async function memorySpaces(service: PluginService) {
     const result = await service.listSpaces({ scope: 'account' });
@@ -11,6 +13,98 @@ export async function memorySpaces(service: PluginService) {
     const list = accountSpaceList(result.data);
     if (!list) throw new Error('MemOS list/space response lacks the Space list');
     return { list: list.filter(row => !service.spaceAccess.blocked(String(object(row).space_id))) };
+}
+
+function observedUserIds(topics: Record<string, unknown>[]) {
+    const ids = new Set<string>();
+    for (const topic of topics) {
+        const entries = [topic, ...[topic.decisions, topic.experiences, topic.timeline].flatMap(value =>
+            Array.isArray(value) ? value.map(object) : [])];
+        for (const entry of entries) {
+            const values = Array.isArray(entry.user_ids) ? entry.user_ids : [entry.user_id];
+            for (const value of values) if (typeof value === 'string' && value.trim()) ids.add(value);
+        }
+    }
+    return [...ids].sort();
+}
+
+export async function readSpaceInventory(service: PluginService) {
+    // A preview reads the account inventory without reconciling local bindings.
+    const inventory = await service.personal.execute('space list', {});
+    if (!inventory.ok) throw new ReadFailure({ ...failure(inventory.status, 'Space inventory is unavailable'),
+        error: inventory.error ?? { message: 'Space inventory is unavailable' } });
+    const denied = new Map<string, string>();
+    const spaces = completeSpaceList(inventory.data, denied);
+    if (!spaces) invalidResponse('The available Space list is incomplete');
+    return { spaces, denied };
+}
+
+export async function readSpaceOverview(service: PluginService, spaceId: string, name: string, revision: number, limit = 10, signal?: AbortSignal) {
+    const accessRevision = service.spaceAccess.revision;
+    const check = () => {
+        if (revision !== service.config.revision)
+            throw new ReadFailure(failure('UNAVAILABLE', 'Cloud connection changed during the request'));
+        if (service.spaceAccess.invalidated(accessRevision, [spaceId]))
+            throw new ReadFailure(failure('FORBIDDEN', 'Space access changed during the request'));
+    };
+    check();
+    const [metadata, preview] = await Promise.all([
+        service.cloud.call('get/space', { space_id: spaceId }, {}, { signal }),
+        spaceTopicPage(service, spaceId, 1, limit, check, { signal }),
+    ]);
+    check();
+    const topics: Record<string, unknown>[] = preview.topic_detail_list;
+    return {
+        spaceId,
+        name: typeof metadata.space_name === 'string' ? metadata.space_name : name,
+        instructions: typeof metadata.instructions === 'string' ? metadata.instructions : '',
+        topicCount: preview.total,
+        topics: topics.map(topic => ({
+            id: topic.id,
+            name: typeof topic.topic_name === 'string' ? topic.topic_name : '',
+            updatedAt: typeof topic.update_time === 'string' ? topic.update_time : null,
+            summary: typeof topic.topic_summary === 'string' ? topic.topic_summary : '',
+        })),
+        observedUserIds: observedUserIds(topics),
+        boundOnThisDevice: currentBindings(service).some(binding => binding.spaceId === spaceId),
+    };
+}
+
+export async function showSpace(service: PluginService, input: Record<string, unknown>, hostContext?: unknown): Promise<PersonalResult> {
+    if (!input || typeof input !== 'object' || Object.keys(input).some(key => key !== 'target')
+        || typeof input.target !== 'string' || !input.target.trim())
+        return failure('INVALID_INPUT', 'Provide a Space ID or exact name');
+    const target = input.target.trim();
+    const revision = service.config.revision;
+    if (hostContext !== undefined && !await service.projectContext(hostContext))
+        return failure('CONTEXT_MISSING', 'The originating user turn is unavailable');
+    try {
+        const { spaces, denied } = await readSpaceInventory(service);
+        if (hostContext !== undefined && !await service.projectContext(hostContext))
+            return failure('CONTEXT_MISSING', 'The originating user turn is unavailable');
+        if (revision !== service.config.revision)
+            return failure('UNAVAILABLE', 'Cloud connection changed during the request');
+        if (denied.has(target) || spaces.has(target) && service.spaceAccess.blocked(target))
+            return failure('FORBIDDEN', 'The Space is not accessible with the current cloud connection');
+        const candidates = [...spaces].filter(([id, name]) => !service.spaceAccess.blocked(id)
+            && (spaces.has(target) ? id === target : name === target)).map(([spaceId, name]) => ({ spaceId, name }));
+        if (!candidates.length) return failure('NOT_FOUND', 'No accessible Space matches the ID or exact name');
+        if (candidates.length > 1) return { ok: true, status: 'AMBIGUOUS', data: { candidates }, error: null };
+
+        const { spaceId, name } = candidates[0]!;
+        const accessRevision = service.spaceAccess.revision;
+        const overview = await readSpaceOverview(service, spaceId, name, revision);
+        const project = hostContext === undefined ? undefined : await service.projectSpacesDialog({ context: hostContext });
+        if (project && !project.ok) return { ...project, data: null };
+        if (revision !== service.config.revision) return failure('UNAVAILABLE', 'Cloud connection changed during the request');
+        if (service.spaceAccess.invalidated(accessRevision, [spaceId]))
+            return failure('FORBIDDEN', 'Space access changed during the request');
+        return { ok: true, status: 'FOUND', data: { ...overview,
+            boundToCurrentProject: project?.data ? project.data.spaces.some(space => space.spaceId === spaceId) : null,
+        }, error: null };
+    } catch (error) {
+        return operationFailure(error, service.error(error));
+    }
 }
 
 function currentBindings(service: PluginService) {

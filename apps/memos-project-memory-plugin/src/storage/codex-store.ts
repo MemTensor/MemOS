@@ -456,9 +456,9 @@ AND NOT EXISTS (SELECT 1 FROM codex_rounds r WHERE r.conversationId=batches.conv
             }
         });
     }
-    reserveContext(nativeSessionId: string, nativeTurnId: string, rootTurnId = nativeTurnId, source?: CodexSnapshot) {
+    reserveContext(nativeSessionId: string, nativeTurnId: string, rootTurnId = nativeTurnId, source?: Pick<CodexSnapshot, 'nativeSessionId' | 'cwd' | 'sourceKind'>) {
         if (!nativeTurnId || !rootTurnId) return undefined;
-        const metadata = this.metadata().get(nativeSessionId) ?? (source?.nativeSessionId === nativeSessionId ? source : undefined);
+        const metadata = this.metadata([nativeSessionId]).get(nativeSessionId) ?? (source?.nativeSessionId === nativeSessionId ? source : undefined);
         if (metadata?.sourceKind !== 'user' || !isAbsolute(metadata.cwd)) return undefined;
         return this.transaction(() => {
             const known = this.context(nativeSessionId, nativeTurnId);

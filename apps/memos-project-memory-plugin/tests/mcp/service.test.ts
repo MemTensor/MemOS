@@ -317,9 +317,17 @@ test('ordinary cloud reads keep their payload when task queries expose the cloud
     assert.deepEqual(await f.service.cloud.callRaw('get/status',{task_id}),expected);
     assert.deepEqual(await f.service.cloud.taskStatus(task_id),{code:0, data:expected});
 });
-test('CLI and MCP use the upload user ID only for project writes', async t => {
+test('confirmed user ID changes apply to CLI and MCP without losing project access', async t => {
     const f = await fixture(t);
-    f.service.configure({ uploadUserId: 'alice' });
+    const connection = f.service.store.connectionId();
+    const preview = await f.cli('config', 'set', 'defaults.user_id', 'alice');
+    assert.equal(preview.status, 'CONFIRMATION_REQUIRED');
+    assert.match(preview.error!.message, /Personal memories under "memos-cli" can no longer be retrieved/);
+    assert.equal(f.service.config.value.userId, 'memos-cli');
+    const { confirmationToken } = preview.data as { confirmationToken: string };
+    assert.equal((await f.cli('config', 'set', 'defaults.user_id', 'alice', '--confirm-user-id-change', confirmationToken)).status, 'OK');
+    assert.equal(f.service.store.connectionId(), connection);
+    assert.deepEqual((await f.cli('config', 'get', 'defaults.user_id')).data, { key: 'defaults.user_id', value: 'alice' });
     assert.equal((await f.cli('add', 'from CLI')).status, 'ACCEPTED');
     assert.equal((await f.call('add_materials', { messages: [{ role: 'user', content: 'from MCP' }] })).status, 'ACCEPTED');
     assert.equal((await f.call('add_conclusions', { conclusions: ['decision'] })).status, 'ACCEPTED');
@@ -330,7 +338,7 @@ test('CLI and MCP use the upload user ID only for project writes', async t => {
     assert.equal(f.calls.length, 7);
     for (const { path, body } of f.calls) {
         const write = path.endsWith('/add/message');
-        assert.equal(body.user_id, write ? 'alice' : 'memos-cli', path);
+        assert.equal(body.user_id, 'alice', path);
         if (write) assert.deepEqual(body.space_ids, ['A']);
     }
 });

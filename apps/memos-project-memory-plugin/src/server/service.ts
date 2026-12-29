@@ -6,6 +6,7 @@ import { createHmac, timingSafeEqual } from 'node:crypto';
 import { setImmediate as yieldToIO } from 'node:timers/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { realpathSync } from 'node:fs';
+import { directoryKey } from '../storage/directory-bindings.ts';
 import { Worker } from 'node:worker_threads';
 import { qwenworkRecords } from '../adapters/qwenwork-cn/capture.ts';
 import { isoTime, object } from '../adapters/_shared/transcript.ts';
@@ -33,6 +34,7 @@ import { CodexCapture, type CodexCaptureOptions } from './codex-capture.ts';
 import { ShellCalls, mcpCallSignature } from './shell-calls.ts';
 import { AutomaticHistory } from './automatic-history.ts';
 import { SpaceAccess } from './space-access.ts';
+import { SpaceSwitch } from './space-switch.ts';
 import { AutomaticSpace } from './automatic-space.ts';
 import { addMemory } from './add.ts';
 export type { AddResult } from './add.ts';
@@ -130,6 +132,7 @@ export class PluginService {
     readonly history: HistoryService;
     readonly deliveries: Deliveries;
     readonly spaceAccess: SpaceAccess;
+    readonly spaceSwitch = new SpaceSwitch(this);
     private readonly automatic: AutomaticHistory;
     private readonly automaticSpace: AutomaticSpace;
     private preparing: Promise<void> | null = null;
@@ -317,13 +320,17 @@ export class PluginService {
     }
     configure(value: Parameters<Configuration['update']>[0]) {
         const previous = connectionIdentity(this.config.value);
+        const previousUserId = this.config.value.userId;
         const result = this.config.update(value);
-        if (connectionIdentity(this.config.value) !== previous) {
+        const connectionChanged = connectionIdentity(this.config.value) !== previous;
+        if (connectionChanged || this.config.value.userId !== previousUserId) {
+            this.retrievalConnectionRevision++;
+            this.turnRetrievals.clear();
+        }
+        if (connectionChanged) {
             this.uploadThrottle = undefined;
             this.spaceAccess.reset();
             if (this.background && !connectionError(this.config.value)) void this.spaceAccess.refresh();
-            this.retrievalConnectionRevision++;
-            this.turnRetrievals.clear();
             const time = new Date().toISOString();
             for (const scope of this.store.memory.all()) {
                 this.store.memory.deactivate(scope.id, time);
@@ -421,7 +428,7 @@ export class PluginService {
         return this.store.memory.all(true).filter(scope => !scope.spaceIds.length || this.store.matchesConnection(scope.connectionId)).map(scope => {
             const configured = this.store.memory.configured(scope.agentType);
             const bindingStatus = scope.spaceIds.length ? 'bound'
-                : creating.has(scope.id) || this.automaticSpace.isManualCreation(scope.agentType, scope.agentType === 'codex-cli' ? scope.projectId : scope.root) ? 'creating' : 'unbound';
+                : creating.has(scope.id) || this.automaticSpace.isManualCreation(directoryKey(scope.root, scope.projectId) ?? scope.root) ? 'creating' : 'unbound';
             return { ...scope, bindingStatus, configured, active: configured && !!scope.enabledAt && scope.spaceIds.length > 0
                 && scope.connectionId === connectionIdentity(this.config.value) };
         });
@@ -514,14 +521,23 @@ export class PluginService {
                 add({ name: project.name, root: project.root });
         }
         const projects = new Map<string, Project & { id?: string; spaceIds?: string[]; bindingStatus?: string }>();
-        const scopes = new Map(this.store.memory.all(true).filter(scope => scope.agentType === agentType).map(scope => [scope.projectId, scope]));
+        const allScopes = this.store.memory.all(true);
+        const scopes = new Map(allScopes.filter(scope => scope.agentType === agentType).map(scope => [scope.projectId, scope]));
+        const byDirectory = new Map<string, string>();
+        for (const peer of allScopes) {
+            if (!peer.spaceIds.length || !this.store.matchesConnection(peer.connectionId)) continue;
+            const key = directoryKey(peer.root, peer.projectId);
+            if (key && !byDirectory.has(key)) byDirectory.set(key, peer.id);
+        }
         const registered = this.store.rows('SELECT * FROM projects ORDER BY createdAt,rowid');
         for (const candidate of candidates) {
             const root = candidate.root ? resolve(candidate.root) : '';
             const project = candidate.workspaceFile || candidate.bindingUnavailable ? undefined : candidate.hostProjectId ? registered.find(project => project.id === codexProjectKey(candidate.hostProjectId!))
                 : registered.find(project => !isCodexProjectKey(String(project.id)) && root === project.root);
             const scope = project && scopes.get(String(project.id));
-            const binding = scope ? this.store.binding(scope.id) : undefined;
+            const key = !candidate.workspaceFile && !candidate.bindingUnavailable && directoryKey(root, candidate.hostProjectId ? codexProjectKey(candidate.hostProjectId) : undefined);
+            const peer = key && byDirectory.get(key);
+            const binding = (scope && this.store.binding(scope.id)) ?? (peer ? this.store.binding(peer) : undefined);
             const foreign = binding?.spaceIds.length && !this.store.matchesConnection(binding.connectionId);
             projects.set(candidate.hostProjectId ?? candidate.workspaceKey ?? root, { ...candidate, root, ...(project ? { id: String(project.id) } : {}), ...(foreign ? { bindingStatus: 'other-connection' } : binding ? { spaceIds: binding.spaceIds, bindingStatus: binding.status } : {}) });
         }
@@ -560,13 +576,19 @@ export class PluginService {
         const binding = known && this.store.binding(known.id);
         if (binding && binding.connectionId !== connectionId && binding.status !== 'unbound')
             throw new Error('A binding cannot switch cloud connections');
-        if (binding?.status === 'creating' || this.automaticSpace.isManualCreation(agentType, projectKey ?? root))
+        const members = this.store.directoryBindings.members(root, projectKey);
+        if (members.some(peer => this.store.binding(String(peer.id))?.status === 'creating')
+            || this.automaticSpace.isManualCreation(projectKey || root || ''))
             throw Object.assign(new Error(creatingSpace), { uncertain: false });
-        if (binding && binding.spaceIds.length >= 20 && (creating || !binding.spaceIds.includes(value.trim())))
+        const targets = new Set(members.flatMap(row => {
+            const association = this.store.binding(String(row.id));
+            return association && this.store.matchesConnection(association.connectionId) ? association.spaceIds : [];
+        }));
+        if (targets.size >= 20 && (creating || !targets.has(value.trim())))
             throw new Error('A project cannot bind more than 20 Spaces');
         let spaceId: string | undefined;
         let spaceName = '';
-        const finishCreation = creating ? this.automaticSpace.startManualCreation(agentType, projectKey ?? root) : undefined;
+        const finishCreation = creating ? this.automaticSpace.startManualCreation(projectKey || root || '') : undefined;
         try {
             if (creating) {
                 const context = this.cloudContext(undefined, { agentType, projectName: name || basename(root), ...(known ? { scopeId: known.id, projectId: known.projectId } : {}) });
@@ -587,16 +609,27 @@ export class PluginService {
                 throw new Error('The cloud connection changed; rebind the project');
             const discoveredName = agentType === 'doubao-work' && this.projectCache.get(agentType)?.find(candidate => candidate.root === resolve(root))?.name;
             const target = spaceId;
+            const alreadyShared = members.some(member => {
+                const active = this.store.binding(String(member.id));
+                return active && this.store.matchesConnection(active.connectionId) && active.spaceIds.includes(target);
+            });
             const project = this.automatic.bind(known?.id, target, () => {
+                if (!binding?.spaceIds.length && (alreadyShared || targets.size > 0)) {
+                    const owner = native ? this.store.ensureCodexProject(native) : this.store.projectForDirectory(root)
+                        ?? this.store.createProject(basename(root) || root, root);
+                    if (this.store.directoryBindings.inherit(this.store.memory.ensure(owner.id, agentType)) === 'conflict')
+                        throw new Error('Existing Space bindings for this directory differ. Review the current project bindings before joining.');
+                }
                 const result = this.store.bindProject(discoveredName || name || basename(root) || root,
                     root, target, baseUrl, agentType, spaceName, !!contextToken, native);
+                this.store.directoryBindings.attach(result.scopeId, target, spaceName);
                 const trigger = creating && contextToken ? this.store.creation.get(contextToken) : undefined;
                 if (trigger) this.store.creation.grantCreation(result.scopeId,target,trigger.nativeSessionId,trigger.nativeTurnId);
                 return result;
-            });
+            }, !alreadyShared);
             if (!creating) spaceName = this.store.spaces(project.scopeId).find(space => space.spaceId === target)?.name ?? '';
             this.wake();
-            if (agentType === 'doubao-work') await this.doubao.configure();
+            if (this.store.directoryBindings.includesDoubao(project.scopeId)) await this.doubao.configure();
             if (creating) await this.refreshOverview(project.scopeId, spaceId);
             const host = contextToken ? await this.projectContext(contextToken) : undefined;
             const overview = contextToken && (!host || this.store.revokedSession(host.agentType, host.nativeSessionId))
@@ -868,10 +901,12 @@ export class PluginService {
             return fail('INVALID_INPUT', 'Listing requires no arguments; the current session determines the project and Agent');
         const context = await this.projectContext(input.context);
         if (!context) return fail('CONTEXT_MISSING', 'Valid current-session identity is missing');
-        const { agentType, root, spaces, projectKey } = this.localProjectSpaces(context);
-        const pending = this.store.row(`SELECT b.status FROM bindings b JOIN project_agents a ON a.id=b.objectId
-            JOIN projects p ON p.id=a.projectId WHERE (CASE WHEN a.agentType='codex-cli' THEN p.id ELSE p.root END)=? AND a.agentType=? AND b.spaceId IS NULL`, projectKey ?? root, agentType);
-        const notice = pending?.status === 'creating' || this.automaticSpace.isManualCreation(agentType, projectKey ?? root) ? creatingSpace : undefined;
+        const { agentType, root, spaces, projectKey, members } = this.localProjectSpaces(context);
+        const pending = members.some(member => this.store.binding(String(member.id))?.status === 'creating');
+        let notice: string | undefined;
+        if (pending || this.automaticSpace.isManualCreation(projectKey || root || '')) notice = creatingSpace;
+        else if (this.store.directoryBindings.conflict(members.map(row => String(row.id))))
+            notice = 'Existing Agent bindings for this directory differ. Review the Space list and explicitly remove unwanted bindings before sharing.';
         return { ok: true, status: spaces.length ? 'FOUND' : 'EMPTY', data: { agentType, root, spaces, ...(notice ? { notice } : {}) }, error: null };
     }
     private localProjectSpaces(context: CreationContext) {
@@ -881,17 +916,17 @@ export class PluginService {
         if (!projectKey && !this.store.row('SELECT id FROM projects WHERE root=?', root)) {
             try { root = realpathSync(root); } catch { /* Keep the host's absolute path when the directory is unavailable. */ }
         }
-        const bindings = context.agentType === 'codex-cli' && !projectKey ? [] : this.store.rows(`SELECT a.id AS scopeId,b.spaceId,b.name,b.status FROM bindings b
-            JOIN project_agents a ON a.id=b.objectId JOIN projects p ON p.id=a.projectId
-            WHERE (CASE WHEN ? IS NULL THEN p.root ELSE p.id END)=? AND (a.agentType<>'codex-cli' OR ? IS NOT NULL)
-            AND b.spaceId IS NOT NULL AND (? IS NULL OR b.connectionId=?) ORDER BY b.rowid`,
-            projectKey ?? null, projectKey ?? root, projectKey ?? null, connectionError(this.config.value) ? null : this.store.connectionId(), this.store.connectionId());
+        const members = context.agentType === 'codex-cli' && !projectKey ? [] : this.store.directoryBindings.members(root, projectKey);
+        const bindings = this.store.rows(`SELECT objectId AS scopeId,spaceId,name,status FROM bindings
+            WHERE objectId IN (SELECT value FROM json_each(?)) AND spaceId IS NOT NULL
+            AND (? IS NULL OR connectionId=?) ORDER BY rowid`,
+            JSON.stringify(members.map(member => member.id)), connectionError(this.config.value) ? null : this.store.connectionId(), this.store.connectionId());
         const unique = new Map<string, { spaceId: string; name: string }>();
         for (const binding of bindings) {
             const spaceId = String(binding.spaceId), name = String(binding.name);
             if (!unique.has(spaceId) || !unique.get(spaceId)!.name && name) unique.set(spaceId, { spaceId, name });
         }
-        return { agentType: context.agentType, root, projectKey, bindings, spaces: [...unique.values()] };
+        return { agentType: context.agentType, root, projectKey, members, bindings, spaces: [...unique.values()] };
     }
     async unbindDialog(input: { context?: unknown; spaceId?: unknown }): Promise<UnbindResult> {
         const fail = (status: UnbindResult['status'], message: string): UnbindResult => ({ ok: false, status, data: null, error: { message } });
@@ -930,6 +965,28 @@ export class PluginService {
         if (!scope) throw new Error('Binding target not found');
         if (!this.store.matchesConnection(scope.connectionId)) return [];
         return this.store.spaces(objectId);
+    }
+    replaceSpace(scopeId: string, from: string, to: string, name: string) {
+        const scope = this.store.memory.get(scopeId);
+        if (!scope?.spaceIds.includes(from) || from === to || !this.store.matchesConnection(scope.connectionId))
+            throw new Error('The Space binding to replace has changed');
+        const alreadyBound = scope.spaceIds.includes(to);
+        this.automatic.bind(scopeId, to, () => {
+            this.store.directoryBindings.remove(scopeId, from);
+            const binding = this.store.bind(scopeId, to, this.config.value.baseUrl, name, true);
+            this.store.directoryBindings.attach(scopeId, to, name);
+            return binding;
+        });
+        this.automatic.bindingChanged();
+        this.wake();
+        if (this.store.directoryBindings.includesDoubao(scopeId)) void this.doubao.configure().catch(error => this.diagnostic(error));
+        return {
+            spaces: this.store.spaces(scopeId),
+            uploadStartsNextTurn: !alreadyBound,
+            historyBackfillScheduled: !alreadyBound && !!this.store.row(
+                `SELECT 1 FROM auto_history_jobs j JOIN bindings b ON b.objectId=j.scopeId AND b.spaceId=j.spaceId AND b.boundAt=j.cutoff
+                WHERE j.scopeId=? AND j.spaceId=? AND j.phase IN ('scan','upload')`, scopeId, to),
+        };
     }
     /** Only the interactive entry point may run lifecycle operations or retrieval. */
     async event(input: AgentEvent): Promise<EventResult> {
@@ -1182,19 +1239,34 @@ export class PluginService {
         const revision = this.config.revision;
         await this.spaceAccess.require(spaceId);
         if (this.config.revision !== revision) throw new Error('The cloud connection changed; rebind the project');
-        const result = this.automatic.bind(objectId, spaceId, () => this.store.bind(objectId, spaceId, this.config.value.baseUrl));
+        const inherited = this.store.directoryBindings.peers(objectId).some(peer => this.store.binding(peer)?.spaceIds.includes(spaceId));
+        const result = this.automatic.bind(objectId, spaceId, () => {
+            if (this.store.directoryBindings.inherit(objectId) === 'conflict')
+                throw new Error('Existing Space bindings for this directory differ. Review the current project bindings before joining.');
+            const binding = this.store.bind(objectId, spaceId, this.config.value.baseUrl);
+            this.store.directoryBindings.attach(objectId, spaceId);
+            return binding;
+        }, !inherited);
         this.wake();
-        if (scope.agentType === 'doubao-work') await this.doubao.configure();
+        if (this.store.directoryBindings.includesDoubao(objectId)) await this.doubao.configure();
         return { ...result, overview: this.cachedOverview(objectId) };
     }
     unbind(scopeId: string, spaceId: string) {
         const binding = this.store.binding(scopeId);
         if (binding && !connectionError(this.config.value) && !this.store.matchesConnection(binding.connectionId))
             throw new Error('Switch back to the original cloud connection to manage this binding');
-        const result = this.store.unbind(scopeId, spaceId);
+        this.store.db.exec('SAVEPOINT unbind_project');
+        let result;
+        try {
+            result = this.store.directoryBindings.remove(scopeId, spaceId);
+            this.store.db.exec('RELEASE unbind_project');
+        } catch (error) {
+            this.store.db.exec('ROLLBACK TO unbind_project; RELEASE unbind_project');
+            throw error;
+        }
         this.automatic.bindingChanged();
         this.wake();
-        if (this.store.memory.get(scopeId)?.agentType === 'doubao-work') void this.doubao.configure();
+        if (this.store.directoryBindings.includesDoubao(scopeId)) void this.doubao.configure();
         return result;
     }
     add(input: Record<string, unknown>) { return addMemory(this, input); }
@@ -1370,7 +1442,7 @@ export class PluginService {
     }
     private async sendDelivery(delivery: Record<string, any>) {
         const attempts = Number(delivery.attempts) + 1;
-        const userId = delivery.userId ?? this.config.value.uploadUserId;
+        const userId = delivery.userId ?? this.config.value.userId;
         this.deliveries.update(delivery, { status: 'sending', attempts, userId });
         try {
             const data = await this.cloud.call<{ success: boolean; task_id?: string; status?: string }>('add/message',

@@ -13,9 +13,9 @@ import type { AgentEvent } from '../adapters/types.ts';
 import { LOCAL_API_VERSION, SUPPORTED_API_VERSIONS, currentRuntimeRevision } from '../runtime/revision.ts';
 import { maxBodyBytes, PayloadTooLarge } from '../adapters/_shared/client.ts';
 import { personalMemory, adminCommand } from './personal.ts';
-import { memoryFilters, memorySpaces, memoryPage, scopedTopics, topicScope } from './memory-browser.ts';
+import { memoryFilters, memorySpaces, memoryPage, scopedTopics, showSpace, topicScope } from './memory-browser.ts';
 import { contextWorkMs, throwIfExpired } from '../adapters/_shared/deadline.ts';
-import { unifiedUrl } from '../config/config.ts';
+import { unifiedUrl, UserIdConfirmationRequired } from '../config/config.ts';
 
 const maxCaptureTransfers = 16;
 const hookPosts = new Set(['/api/events', '/api/create-context', '/api/context-delivery']);
@@ -104,6 +104,8 @@ export function createLocalServer(service: PluginService, lifecycle: () => strin
             if (res.destroyed) return;
             if (error instanceof CaptureTransferError) return json({ error: error.message }, error.status);
             if (error instanceof CaptureCapacityError) return json({ error: error.message }, 507);
+            if (error instanceof UserIdConfirmationRequired)
+                return json({ error: error.message, userIdChange: error.change }, 409);
             json(requestError(service, error), 400);
         }
     });
@@ -171,6 +173,10 @@ async function dispatchApi(service: PluginService, method: string | undefined, u
         return json(await service.unbindDialog(body));
     if (path === '/api/spaces/list' && method === 'POST')
         return json(await service.listSpaces(body, hostContext));
+    if (path === '/api/spaces/show' && method === 'POST')
+        return json(await showSpace(service, body, hostContext));
+    if (path === '/api/spaces/switch' && method === 'POST')
+        return json(await service.spaceSwitch.run(body, hostContext));
     if (path === '/api/project-spaces' && method === 'POST')
         return json(await service.projectSpacesDialog(body));
     if ((path === '/api/codex-shell-call'||path==='/api/shell-call') && method === 'POST')

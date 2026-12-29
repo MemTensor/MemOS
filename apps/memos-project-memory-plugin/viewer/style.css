@@ -731,6 +731,38 @@ h1 {
   padding:17px 27px;
   border-top:1px solid #edf0f6;
   background:#fcfcff}
+.user-id-dialog h2 { margin:0; }
+.user-id-comparison {
+  display:grid;
+  grid-template-columns:repeat(2,minmax(0,1fr));
+  gap:30px;
+  margin:16px 0;
+}
+.user-id-comparison div {
+  position:relative;
+  min-width:0;
+  padding:10px 12px;
+  border:1px solid var(--line);
+  border-radius:8px;
+  background:#f8f9fd;
+}
+.user-id-comparison div:first-child::after {
+  content:'→';
+  position:absolute;
+  inset-inline-end:-23px;
+  top:50%;
+  transform:translateY(-50%);
+  color:#66758b;
+}
+.user-id-comparison div:last-child { background:var(--accent-soft); border-color:#dedbff; }
+.user-id-comparison dt { color:#57657c; font-size:12px; }
+.user-id-comparison dd {
+  margin:3px 0 0;
+  font-family:ui-monospace,monospace;
+  font-weight:600;
+  overflow-wrap:anywhere;
+}
+#user-id-impact { margin:0; color:#435169; }
 @media(max-width:1000px) {
   .project-selection { grid-template-columns:180px minmax(0,420px); }
 }

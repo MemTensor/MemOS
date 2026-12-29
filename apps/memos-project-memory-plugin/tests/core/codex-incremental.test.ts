@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { readCodexRollout } from '../../src/adapters/codex-cli/rollout.ts';
-import { codexProject, PluginService } from '../helpers/configured-service.ts';
+import { accountSpaces, codexProject, PluginService } from '../helpers/configured-service.ts';
 import { createLocalServer } from '../../src/server/http.ts';
 
 const row = (type: string, payload: object, ordinal: number) => ({ type, payload, ordinal, timestamp: new Date(Date.UTC(2026, 0, 1) + ordinal * 1000).toISOString() });
@@ -238,8 +238,15 @@ test('late root attribution moves an execution atomically and preserves canonica
   assert.equal(service.store.rows('SELECT * FROM traces').length, 2);
 });
 
-test('a new-session Hook arriving during capture is processed before its context returns', async t => {
-  const { service, sources, project } = await fixture(t, ['before-hook', 'concurrent-hook']);
+test('a new prompt resolves while history is blocked and the next poll reconciles its reservation', async t => {
+  const { service, sources, project } = await fixture(t, ['before-hook', 'concurrent-hook'], true);
+  accountSpaces(service, 'A');
+  service.cloud.call = async <T>(endpoint: string, input: any) => {
+    assert.equal(endpoint, 'search/memory');
+    assert.deepEqual(input.space_ids, ['A']);
+    assert.equal(input.query, 'current question');
+    return { content: 'project match' } as T;
+  };
   await writeFile(join(sources, 'rollout-before-hook.jsonl'), jsonl([meta('before-hook', project), ...turn('before', 1)]));
   await service.codex.flush(true);
   const capture = service.codex as unknown as {read(force: boolean): Promise<unknown>};
@@ -257,14 +264,17 @@ test('a new-session Hook arriving during capture is processed before its context
   await planned;
   const path = join(sources, 'rollout-concurrent-hook.jsonl');
   await writeFile(path, jsonl([meta('concurrent-hook', project), ...turn('new-hook', 10).slice(0, 2)]));
-  const hook = service.codex.context({agentType:'codex-cli', nativeSessionId:'concurrent-hook', nativeTurnId:'new-hook', cwd:project,
-    event:'turn-start', records:[], raw:{transcript_path:path}});
-  for (let i = 0; i < 1000 && !service.store.row("SELECT 1 FROM codex_receipts WHERE json_extract(event,'$.nativeSessionId')='concurrent-hook'"); i++)
-    await new Promise<void>(resolve => setImmediate(resolve));
-  release(); await polling;
-  const context = await hook;
-  assert.ok(context, 'the originating Hook must receive this new session context');
+  const result = await service.event({agentType:'codex-cli', nativeSessionId:'concurrent-hook', nativeTurnId:'new-hook', cwd:project,
+    event:'turn-start', userInput:'current question', records:[], raw:{transcript_path:path}});
+  assert.equal(result.retrieval?.status, 'FOUND');
+  assert.ok(result.context.includes('project match'));
+  const { sessionId, conversationId } = result;
+  assert.ok(conversationId);
+  const context = { sessionId, conversationId };
   assert.equal(service.store.session(context.sessionId)!.nativeSessionId, 'concurrent-hook');
+  release(); await polling;
+  await service.codex.flush();
+  assert.deepEqual(service.store.contextForCodex('concurrent-hook', 'new-hook'), context);
   assert.equal(service.store.row("SELECT status FROM codex_receipts WHERE json_extract(event,'$.nativeSessionId')='concurrent-hook'")!.status, 'processed');
 });
 
@@ -274,6 +284,8 @@ test('a warmed Hook validates only relevant sources when an unrelated directory 
   await mkdir(unrelated);
   await writeFile(join(sources, 'rollout-hook-local.jsonl'), jsonl([meta('hook-local', project), ...turn('local', 1).slice(0, 2)]));
   await service.codex.flush(true);
+  // The interactive reader has a separate directory cache from the background planner.
+  assert.equal(await service.codex.activation({agentType:'codex-cli', nativeSessionId:'hook-local', cwd:project}), true);
   const {chmod} = await import('node:fs/promises');
   await chmod(unrelated, 0);
   try {

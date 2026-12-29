@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { Configuration, connectionIdentity } from '../../src/config/config.ts';
+import { Configuration, connectionIdentity, UserIdConfirmationRequired } from '../../src/config/config.ts';
 import { CloudClient } from '../../src/cloud/client.ts';
 import { PersonalCloud } from '../../src/cloud/personal.ts';
 import { createServer } from 'node:http';
@@ -43,19 +43,34 @@ import { once } from 'node:events';
       assert.equal(config.public().keyConfigured, false);
   });
 
-  test('project upload username persists independently of the connection and search identity', t => {
+  test('changing the single user ID requires confirmation and preserves the connection across restart', t => {
       const { directory, home } = fixture(t);
       const config = new Configuration(directory, { env: {}, home });
       const connection = connectionIdentity(config.value);
-      assert.equal(config.public().uploadUserId, 'memos-cli');
       const name = 'Ab-_' + '1'.repeat(16);
-      config.update({ uploadUserId: name });
+      let confirmation: string | undefined;
+      assert.throws(() => config.update({ userId: name }), (error: unknown) => {
+          if (!(error instanceof UserIdConfirmationRequired)) return false;
+          confirmation = error.change.confirmationToken;
+          return /personal memories.*can no longer be retrieved/i.test(error.message);
+      });
+      assert.equal(config.value.userId, 'memos-cli');
       for (const invalid of ['', 'a b', '中文', 'a/b', name + 'x', null, 42])
-          assert.throws(() => config.update({ uploadUserId: invalid as string }), /upload username/i);
+          assert.throws(() => config.update({ userId: invalid as string }), /user ID/i);
+      config.update({ userId: name, confirmUserIdChange: confirmation });
       const reload = new Configuration(directory, { env: {}, home });
-      assert.equal(reload.public().uploadUserId, name);
-      assert.equal(reload.value.userId, 'memos-cli');
+      assert.equal(reload.public().userId, name);
       assert.equal(connectionIdentity(reload.value), connection);
+      assert.throws(() => reload.update({ userId: 'memos-cli', confirmUserIdChange: confirmation }), /personal memories/i);
+  });
+
+  test('upgrade discards the separate upload label without changing the active user ID', t => {
+      const { directory, home } = fixture(t);
+      const config = new Configuration(directory, { env: {}, home });
+      writeFileSync(config.path, JSON.stringify({ ...config.value, uploadUserId: 'old-upload-label' }));
+      const reloaded = new Configuration(directory, { env: {}, home });
+      assert.equal(reloaded.public().userId, 'memos-cli');
+      assert.equal(Object.hasOwn(JSON.parse(readFileSync(config.path, 'utf8')), 'uploadUserId'), false);
   });
 
   test('old cloud CLI scalar configuration migrates without overriding an existing plugin key', t => {

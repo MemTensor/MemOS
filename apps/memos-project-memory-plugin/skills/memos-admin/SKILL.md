@@ -50,7 +50,7 @@ Remove only the target's MemOS-managed content, preserving other integrations, c
 
 ## Configuration compatibility
 
-`config show/get/set` retain the older cloud CLI's dotted keys through the local server. `platform.base_url` is shared across capabilities. Server environment uses `MEMOS_BASE_URL` and `MEMOS_API_PREFIX` for domain and path; all capabilities share `platform.api_key`. `defaults.user_id` is fixed to `memos-cli`; `defaults.framework` is attribution, not installed-integration state.
+`config show/get/set` retain the older cloud CLI's dotted keys through the local server. `platform.base_url` is shared across capabilities. Server environment uses `MEMOS_BASE_URL` and `MEMOS_API_PREFIX` for domain and path; all capabilities share `platform.api_key`. `defaults.user_id` is the shared MemOS user ID and defaults to `memos-cli`. Changing it requires explicit confirmation after explaining the effect on personal memory. Follow [configuration.md](references/configuration.md) for the confirmation command. `defaults.framework` is attribution, not installed-integration state.
 
 Do not repeat full sensitive values. This plugin masks API keys in show/get/set; never overwrite a credential with masked text.
 

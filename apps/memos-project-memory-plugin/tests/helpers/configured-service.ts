@@ -4,6 +4,7 @@ import { homedir, tmpdir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
 import { PluginService as Service } from '../../src/server/service.ts';
 import { Store as Storage } from '../../src/storage/store.ts';
+import { UserIdConfirmationRequired } from '../../src/config/config.ts';
 import { profiles } from '../../src/adapters/registry.ts';
 
 export function configureAgent(home: string, agentType: string) {
@@ -49,6 +50,14 @@ export class PluginService extends Service {
         const home = options.home ?? join(dataDir, 'fixture-agent-home');
         super(dataDir, { ...options, home });
         configureBoundAgents(this.store, home);
+    }
+}
+
+export function changeUserId(service: Service, userId: string) {
+    try { service.configure({ userId }); }
+    catch (error) {
+        if (!(error instanceof UserIdConfirmationRequired)) throw error;
+        service.configure({ userId, confirmUserIdChange: error.change.confirmationToken });
     }
 }
 

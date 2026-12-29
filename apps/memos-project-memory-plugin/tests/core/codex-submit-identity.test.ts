@@ -41,6 +41,7 @@ for (const newTurnFlushed of [false, true]) test(`Codex submit without a native 
   assert.equal(service.store.rows("SELECT * FROM codex_receipts WHERE json_extract(event,'$.raw.hook_event_name')='UserPromptSubmit'").length, 1,
     'the observational receipt must still be admitted');
   if (newTurnFlushed) {
+    await service.codex.flush();
     const captured = service.store.row("SELECT message FROM traces WHERE json_extract(message,'$.content')='question-new'");
     assert.equal(JSON.parse(String(captured?.message)).chat_time, timestamp(5));
   }

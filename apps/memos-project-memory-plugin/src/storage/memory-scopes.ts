@@ -19,7 +19,7 @@ export interface MemoryScope {
     enabledAt: string | null;
 }
 
-/** A project is discoverable independently; only its Agent binding admits memory work. */
+/** A project is discoverable independently; the directory shares destinations while each host retains its capture identity. */
 export class MemoryScopes {
     private store: Store;
     private writable: boolean;
@@ -132,6 +132,8 @@ ON CONFLICT(projectId,agentType) DO UPDATE SET id=excluded.id`).run(projectId, a
             : this.store.projectForDirectory(root) ?? (create && this.writable ? this.store.createProject(name,root) : undefined);
         const id = !project ? '' : create && this.writable ? this.ensure(project.id,agentType)
             : String(this.store.row('SELECT id FROM project_agents WHERE projectId=? AND agentType=?',project.id,agentType)?.id ?? '');
+        if (id && create && this.writable && this.store.config && !this.store.binding(id))
+            this.store.directoryBindings.inherit(id);
         return { id, agentType, projectId: project?.id ?? '', root, name, enabledAt, spaceIds: [], connectionId: '', baseUrl: '' };
     }
     localSession(session: Pick<Session, 'objectId' | 'agentType' | 'cwd' | 'parentNativeSessionId' | 'nativeSessionId'>) {

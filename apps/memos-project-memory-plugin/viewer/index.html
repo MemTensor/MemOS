@@ -39,7 +39,7 @@
             <button type="button" class="metric-help-toggle" aria-label="Space 绑定说明" popovertarget="project-binding-help">?</button>
             <div id="project-binding-help" class="dropdown-surface inline-help-popover" popover>
               <p>Agent 接入并配置云连接后，系统会为尚未绑定的工作目录自动创建并绑定 Space</p>
-              <p>如果希望不同 Agent 的工作目录在同一个 Space 中沉淀记忆、开展协作，可以选择「绑定已有 Space」</p>
+              <p>ChatGPT 按侧边栏项目独立绑定。其他 Agent 按工作目录共享绑定，父子目录分别管理。</p>
             </div>
           </div>
         </div>
@@ -172,9 +172,9 @@
           <label for="settings-api-key">MemOS API Key</label>
           <div><input id="settings-api-key" name="apiKey" type="password" autocomplete="new-password" spellcheck="false"><button id="toggle-api-key" type="button" class="secondary" aria-label="显示 API Key" aria-controls="settings-api-key" aria-pressed="false">显示</button><button id="clear-api-key" type="button" class="secondary" aria-label="清除 API Key">清除</button></div>
         </div>
-        <label for="settings-upload-user-id">上传用户名
-          <input id="settings-upload-user-id" name="uploadUserId" type="text" required pattern="[A-Za-z0-9_\-]{1,20}" autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="upload-user-id-help">
-          <small id="upload-user-id-help">仅用于项目记忆上传。限 1–20 个英文字母、数字、下划线或连字符。</small>
+        <label for="settings-user-id">用户标识
+          <input id="settings-user-id" name="userId" type="text" required pattern="[A-Za-z0-9_\-]{1,20}" autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="user-id-help">
+          <small id="user-id-help">用于 MemOS 记忆读写。限 1–20 个英文字母、数字、下划线或连字符。</small>
         </label>
         <h3>自动历史上传</h3>
         <div class="inline-form">
@@ -187,6 +187,22 @@
       </form>
 
     </div>
+  </dialog>
+  <dialog id="user-id-dialog" class="space-create-dialog user-id-dialog" aria-labelledby="user-id-dialog-title" aria-describedby="user-id-impact">
+    <form method="dialog">
+      <div class="space-create-body">
+        <h2 id="user-id-dialog-title">更改用户标识</h2>
+        <dl class="user-id-comparison">
+          <div><dt>当前标识</dt><dd id="user-id-current"></dd></div>
+          <div><dt>新标识</dt><dd id="user-id-next"></dd></div>
+        </dl>
+        <p id="user-id-impact">更改后，新标识将无法检索原标识下的个人记忆。切回原标识即可重新检索。</p>
+      </div>
+      <div class="space-create-actions">
+        <button class="secondary" value="cancel" autofocus>取消</button>
+        <button value="confirm">确认更改</button>
+      </div>
+    </form>
   </dialog>
   <script type="module" src="/app.js"></script>
 </body></html>

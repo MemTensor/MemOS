@@ -426,10 +426,15 @@ import { captureUploads } from '../helpers/capture-uploads.ts';
       Reflect.deleteProperty(f.service.cloud,'call');
       const local = await listen(createLocalServer(f.service));
       f.service.start();
-      const settings = await fetch(local+'/api/config',{method:'PUT',headers:{'Content-Type':'application/json'},
-          body:JSON.stringify({uploadUserId:'Alice-01'})});
+      const configure = (body: Record<string, unknown>) => fetch(local+'/api/config',{method:'PUT',
+          headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
+      const preview = await configure({userId:'Alice-01'});
+      assert.equal(preview.status,409);
+      assert.equal(f.service.config.value.userId,'memos-cli');
+      const { userIdChange } = await preview.json();
+      const settings = await configure({userId:'Alice-01',confirmUserIdChange:userIdChange.confirmationToken});
       assert.equal(settings.status,200);
-      assert.equal((await settings.json()).uploadUserId,'Alice-01');
+      assert.equal((await settings.json()).userId,'Alice-01');
       const response = await fetch(local+'/api/projects',{method:'POST',headers:{'Content-Type':'application/json'},
           body:JSON.stringify({hostProjectId:f.hostProjectId,agentType:'codex-cli',spaceId:'fixture'})});
       assert.equal(response.status,200,await response.text());

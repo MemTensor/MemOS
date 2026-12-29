@@ -129,6 +129,7 @@ async function monitorConnection() {
   setTimeout(monitorConnection, 10000);
 }
 let settingsTrigger;
+let confirmingUserId = false;
 const defaultPage = 'projects';
 const pageInfo = {
   projects: t("项目与空间"),
@@ -174,6 +175,7 @@ async function request(path, options = {}) {
     const error = new Error(result.error?.message ?? result.error ?? result.message ?? `请求失败：${response.status}`);
     error.status = response.status;
     if (typeof result.spaceId === 'string') error.spaceId = result.spaceId;
+    if (response.status === 409 && result.userIdChange?.confirmationToken) error.userIdChange = result.userIdChange;
     throw error;
   }
   return response;
@@ -1077,6 +1079,7 @@ function openProjectSpaces(project, trigger) {
   header.append(heading, close); dialog.append(header, body);
   let spaces = [], active = true;
   const showNotice = (message, error = false) => { setText(notice, errorText(message)); notice.hidden = false; notice.className = error ? 'notice error' : 'notice'; };
+  heading.append(el('p', project.agentType === 'codex-cli' ? t("解绑只影响当前 ChatGPT 项目。") : t("解绑会同步影响同目录下共享绑定的 Agent。"), 'hint'));
   const copySpace = async spaceId => {
     try { await navigator.clipboard.writeText(spaceId); showNotice(t("Space ID 已复制。")); }
     catch { showNotice(t("复制失败，请手动选择 Space ID 复制。"), true); }
@@ -1491,17 +1494,17 @@ function renderSessionDetail(detail) {
 }
 
 function codexHookStatus(authorization) {
-  if (authorization?.status === 'active') return { label: t("接入已生效"), tone: 'installed',
+  if (authorization?.status === 'active') return { label: t("已接入"), tone: 'installed',
     message: t("MemOS Hook 已获信任并启用。请新建会话体验。") };
-  if (authorization?.status !== 'pending') return { label: t("授权待核验"), tone: 'unverified',
+  if (authorization?.status !== 'pending') return { label: t("待授权"), tone: 'pending',
     message: t("配置已写入。暂时无法读取钩子列表，请启动 ChatGPT 或 Codex 后重新检查授权。") };
   const issues = authorization.issues ?? [];
-  if (issues.some(issue => issue.reason === 'missing')) return { label: t("配置待修复"), tone: 'pending',
+  if (issues.some(issue => issue.reason === 'missing')) return { label: t("待授权"), tone: 'pending',
     message: t("部分 MemOS Hook 缺失或命令已变化。请点击「更新接入配置」，然后重新审核。") };
   const disabled = issues.length && issues.every(issue => issue.reason === 'disabled');
   const message = disabled ? t("{0} 个 MemOS Hook 待启用", issues.length)
     : issues.length ? t("{0} 个 MemOS Hook 待审核", issues.length) : t("请审核 MemOS Hook");
-  return { label: t("已安装 · 待授权"), tone: 'pending', message, steps: [
+  return { label: t("待授权"), tone: 'pending', message, steps: [
     t("打开 ChatGPT「设置 → 钩子」中的「用户配置」（所有项目），或在 Codex 终端输入 /hooks。"),
     disabled ? t("找到以「MemOS CLI ·」开头的钩子，核对命令后启用。")
       : t("展开以「MemOS CLI ·」开头的钩子，核对命令后逐项点击「信任」并启用。"),
@@ -1578,8 +1581,7 @@ async function renderAgents({ backgroundAuthorization = false } = {}) {
     const authorization = agent.id === 'codex-cli' && agent.installed;
     const incompatible = agent.support === 'incompatible';
     const card = el('section', '', 'card'), heading = el('div', '', 'agent-title');
-    const status = incompatible ? badge('blocked', agent.installed ? t("已安装") : t("不兼容"))
-      : authorization ? badge('unverified', t("正在检查授权…"))
+    const status = authorization ? badge('unverified', t("正在检查授权…"))
       : badge(agent.installed ? 'installed' : 'unverified', agent.installed ? t("已接入") : t("未接入"));
     const name = el('h2', agentDisplayName(agent.id, agent.name));
     heading.append(name, status); card.append(heading);
@@ -1675,7 +1677,8 @@ function updateApiKeyVisibility(visible = false) {
 function renderSettings() {
   const form = $('#config-form');
   form.elements.baseUrl.value = config.baseUrl ?? '';
-  form.elements.uploadUserId.value = config.uploadUserId;
+  form.elements.userId.defaultValue = config.userId;
+  form.elements.userId.value = config.userId;
   setSelectValue(form.elements.historyLookbackUnit, config.historyLookback.unit);
   form.elements.historyLookbackCount.value = config.historyLookback.count;
   form.elements.historyLookbackCount.max = config.historyLimits[config.historyLookback.unit];
@@ -1687,6 +1690,23 @@ function renderSettings() {
   form.elements.apiKey.placeholder = config.keyConfigured ? '*****' : '';
   updateApiKeyVisibility();
   $('#clear-api-key').disabled = !config.keyConfigured;
+}
+function confirmUserIdChange({ currentUserId, userId }) {
+  const dialog = $('#user-id-dialog');
+  const settings = $('#settings-dialog');
+  setText($('#user-id-current'), currentUserId);
+  setText($('#user-id-next'), userId);
+  dialog.returnValue = '';
+  dialog.showModal();
+  confirmingUserId = true;
+  settings.setAttribute('closedby', 'none');
+  return new Promise(resolve => {
+    dialog.addEventListener('close', () => {
+      confirmingUserId = false;
+      settings.removeAttribute('closedby');
+      resolve(dialog.returnValue === 'confirm');
+    }, { once: true });
+  });
 }
 function openSettings(trigger = $('#open-settings')) {
   return action(trigger, async () => {
@@ -1928,17 +1948,26 @@ $('#config-form').addEventListener('submit', (event) => {
   return action(form.querySelector('button[type="submit"]'), async () => {
     try {
       const body = {
-        uploadUserId: form.elements.uploadUserId.value,
         historyLookback: { count: Number(form.elements.historyLookbackCount.value), unit: form.elements.historyLookbackUnit.value },
         historyTurnLimit: Number(form.elements.historyTurnLimit.value),
       };
       const baseUrl = form.elements.baseUrl.value.trim();
+      if (form.elements.userId.value !== form.elements.userId.defaultValue) body.userId = form.elements.userId.value;
       if (baseUrl !== (config.baseUrl ?? '')) body.baseUrl = baseUrl;
       if (form.elements.apiKey.value && form.elements.apiKey.value !== revealedSavedKey || clearSavedKey) {
         body.apiKey = form.elements.apiKey.value;
         body.authMode = 'token';
       }
-      config = await api('/api/config', body, 'PUT');
+      try {
+        config = await api('/api/config', body, 'PUT');
+      } catch (error) {
+        if (!error.userIdChange) throw error;
+        if (!await confirmUserIdChange(error.userIdChange)) {
+          form.elements.userId.focus();
+          return;
+        }
+        config = await api('/api/config', { ...body, confirmUserIdChange: error.userIdChange.confirmationToken }, 'PUT');
+      }
       if (Object.hasOwn(body, 'apiKey') || Object.hasOwn(body, 'baseUrl')) {
         clearSpaceViews();
       }
@@ -1990,6 +2019,9 @@ $('#config-form').addEventListener('input', event => {
 });
 $('#open-settings').addEventListener('click', event => openSettings(event.currentTarget));
 $('#close-settings').addEventListener('click', () => $('#settings-dialog').close());
+$('#settings-dialog').addEventListener('cancel', event => {
+  if (confirmingUserId) event.preventDefault();
+});
 $('#settings-dialog').addEventListener('close', () => {
   $('#settings-api-key-help').hidePopover?.();
   keyVisibilityRequest++; revealedSavedKey = null;

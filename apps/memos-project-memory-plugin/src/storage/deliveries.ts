@@ -93,7 +93,7 @@ function receiptLayout(row: Row, receipts: Message[]): Row[] {
 /** One immutable batch body, with independent receipts for each destination. */
 export class Deliveries {
     private store: Store;
-    private budget(sessionId: string, spaceId: string, userId = this.store.config?.value.uploadUserId ?? '') {
+    private budget(sessionId: string, spaceId: string, userId = this.store.config?.value.userId ?? '') {
         return uploadBudget(this.store.uploadMaxTokens, userId, this.store.session(sessionId)!, spaceId);
     }
     private projectCalls<T extends Row>(rows: T[], budget: UploadBudget) {
@@ -349,7 +349,7 @@ ORDER BY COALESCE(CASE WHEN m.traceId IS NOT NULL THEN json_extract(t.message,'$
         if (held && missing.length) throw new Error('此 Space 已有上传结果待核对的轨迹；已停止自动重试并保留原快照');
         return missing;
     }
-    request(sessionId: string, spaceId: string, messages: Message[], userId = this.store.config?.value.uploadUserId ?? '') {
+    request(sessionId: string, spaceId: string, messages: Message[], userId = this.store.config?.value.userId ?? '') {
         return messageRequest(userId, this.store.session(sessionId)!, spaceId, messages);
     }
     private time(row: Row): string {
