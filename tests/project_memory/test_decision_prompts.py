@@ -287,15 +287,16 @@ def test_category_preserves_storage_contract_and_source(category, stored):
 
 def test_status_contract_and_scope_label():
     hub = Mock()
-    hub.write.return_value = {"actions": [{"id": "n", "action": "active", "reason": "Approved"}]}
+    hub.write.return_value = {"actions": [{"id": "n", "action": "create"}]}
     decision_status.judge_batch(hub, [], [{"id": "n"}])
     _, prompt, _ = hub.write.call_args.args
     check_english(prompt)
     system, user = split_prompt(prompt)
     assert user == "{inputs}"
     for field in (
-        "archived",
-        "active",
+        "create",
+        "modify",
+        "overwrite",
         "conflict",
         "target_id",
         "updated_content",
@@ -306,7 +307,8 @@ def test_status_contract_and_scope_label():
     ):
         assert field in system
     assert "unchanged" in system.lower()
-    assert "Preserve every incoming draft" in system
+    assert "one action per new ID" in system
+    assert "write_type" not in system
     assert "adopted_proposals" in system and "explicit acceptance" in system
     assert "for a particular milestone counts" not in system
     assert "use reject" not in system
@@ -320,7 +322,7 @@ def test_status_contract_and_scope_label():
 def test_partial_update_keeps_the_original_decision_language():
     hub = Mock()
     hub.write.return_value = {
-        "actions": [{"id": "n", "action": "active", "reason": "已确认"}],
+        "actions": [{"id": "n", "action": "create", "reason": "已确认"}],
         "partial_replacements": [],
     }
     decision_status.judge_batch(hub, [], [{"id": "n"}], retained={})
@@ -343,20 +345,21 @@ def test_status_example_is_valid_and_carries_only_the_missing_condition():
         for item in _status_examples(decision_status.PROMPT)
         if any("inherit_from" in action for action in item["actions"])
     )
-    archived, active = example["actions"]
+    (amendment,) = example["actions"]
+    assert amendment["action"] == "modify"
     hub = Mock()
     hub.write.return_value = example
     old = {
-        "id": archived["id"],
+        "id": amendment["target_id"],
         "content": "Only staff may publish. Guests excluded. Approval lasts one day.",
         "quote": "Only staff may publish. Guests excluded. Approval lasts one day.",
         "chat_time": "2025-01-01",
         "status": 0,
         "parent_decision_id": None,
     }
-    new = {"id": active["id"], "content": "Also allow auditors.", "chat_time": "2025-01-02"}
+    new = {"id": amendment["id"], "content": "Also allow auditors.", "chat_time": "2025-01-02"}
     decision = decision_status.judge_batch(hub, [old], [new])[new["id"]]
-    assert active["inherit_from"] == [old["id"]]
+    assert amendment["inherit_from"] == [old["id"]]
     assert decision["inherit_from"] == [(old["id"], 0)]
     assert "only staff and auditors" in decision["updated_content"]
     assert "Guests remain excluded" in decision["updated_content"]
@@ -368,27 +371,21 @@ def test_status_example_is_valid_and_carries_only_the_missing_condition():
 def test_action_examples_share_one_contract(partial, screened):
     prompt = decision_prompts.status_prompt(partial=partial, screened=screened)
     examples = _status_examples(prompt)
-    assert len(examples) == (6 if partial else 5)
-    ruling = next(
-        item for item in examples if sum(a["action"] == "archived" for a in item["actions"]) == 2
-    )
-    (winner,) = [a for a in ruling["actions"] if a["action"] == "active"]
-    assert winner["write_type"] == "overwrite"
-    assert all(a["target_id"] == winner["id"] for a in ruling["actions"] if a != winner)
-    replacement = next(
-        item
-        for item in examples
-        if any(a.get("write_type") == "overwrite" for a in item["actions"])
-    )
-    old_action, new_action = replacement["actions"]
-    assert old_action["action"] == "archived" and old_action["target_id"] == new_action["id"]
-    assert new_action["action"] == "active" and new_action["write_type"] == "overwrite"
-
+    assert {item["action"] for x in examples for item in x["actions"]} == {
+        "create",
+        "overwrite",
+        "modify",
+        "join",
+        "conflict",
+    }
     for example in examples:
-        assert ("partial_replacements" in example) == partial
+        assert "selection" not in example
+        assert bool(example.get("partial_replacements")) == ("retained_verified" in example)
         actions = example["actions"]
         assert len({item["id"] for item in actions}) == len(actions)
-        assert all(item["action"] in {"active", "archived", "conflict", "join"} for item in actions)
+        assert all("write_type" not in item for item in actions)
+        if "partial_replacements" not in example:
+            assert len(actions) == 1
     assert any(
         item["actions"] == [{"id": "d1", "action": "join", "target_id": "d0"}] for item in examples
     )
@@ -401,6 +398,31 @@ def test_action_examples_share_one_contract(partial, screened):
     assert set(changes) == {"d1"}
     assert changes["d1"]["status"] == decision_status.CONFLICT
     assert changes["d1"]["target_id"] == "d0"
+
+
+def test_split_example_lets_the_writer_retire_the_earlier_draft():
+    from tests.project_memory.test_decision_status import event
+
+    prompt = decision_prompts.status_prompt(partial=True, screened=False)
+    example = next(x for x in _status_examples(prompt) if x.get("partial_replacements"))
+    (split,) = example["partial_replacements"]
+    assert "replaced_by" not in split and "ref" not in split["retained"][0]
+    assert example["actions"] == [
+        {"id": "d0", "action": "create"},
+        {"id": "d1", "action": "modify", "target_id": "d0"},
+    ]
+    old, new = "All reports are due on Monday.", "Finance reports are now due on Friday."
+    drafts = [
+        dict(event("d0", 1), content=old, quote=old),
+        dict(event("d1", 2), content=new, quote=new),
+    ]
+    hub, parts = Mock(), {}
+    hub.write.return_value = example
+    result = decision_status.judge_batch(hub, [], drafts, retained=parts, isolate_actions=True)
+    assert result["d0"]["status"] == decision_status.ARCHIVED
+    assert result["d1"]["status"] == decision_status.ACTIVE
+    assert parts["R1"]["content"] == "All non-finance reports are due on Monday."
+    hub.write.assert_called_once()
 
 
 def test_draft_repair_and_other_lanes_remain_separate(monkeypatch):
@@ -456,3 +478,105 @@ def test_selection_and_late_instructions_follow_the_shared_write_rules(partial):
     assert "scope_quote" in base
     assert "the usual case" not in base and "modify: rare" not in base
     assert 'write_type "overwrite", updated_content' not in decision_prompts.REWRITE_RETRY
+
+
+def test_inline_ruling_example_closes_all_positions_including_the_winning_objection():
+    from memos.project_memory.decision_select import inline_instructions
+    from tests.project_memory.test_decision_status import event
+
+    example = next(
+        x
+        for x in _status_examples(inline_instructions())
+        if x["actions"][0]["action"] == "overwrite"
+    )
+    assert example == {"actions": [{"id": "d3", "action": "overwrite", "target_id": "d0"}]}
+    old = [
+        dict(event("d0", 1), content="Limit 5"),
+        dict(event("d1", 2, 2), parent_decision_id="d0", content="Limit 8"),
+        dict(event("d2", 3, 2), parent_decision_id="d0", content="Limit 7"),
+    ]
+    hub = Mock()
+    hub.write.return_value = example
+    result = decision_status.judge_batch(
+        hub,
+        old,
+        [dict(event("d3", 4), content="The team agreed on 8")],
+        history_matches={"d3": [{"id": "d0", "pending": True}]},
+        isolate_actions=True,
+    )
+    assert result["d3"]["write_type"] == "overwrite"
+    assert result["d3"]["status"] == decision_status.ACTIVE
+    for row in old:
+        change = result[row["id"]]
+        assert change["status"] == decision_status.ARCHIVED
+        assert change["target_id"] == "d3"
+    hub.write.assert_called_once()
+
+
+def test_inline_support_example_joins_vote_without_parent_selection():
+    from memos.project_memory.decision_select import inline_instructions
+    from tests.project_memory.test_decision_status import event
+
+    prompt = inline_instructions()
+    example = next(x for x in _status_examples(prompt) if x["actions"][0]["action"] == "join")
+    assert example == {"actions": [{"id": "d3", "action": "join", "target_id": "d1"}]}
+    hub = Mock()
+    hub.write.return_value = example
+    result = decision_status.judge_batch(
+        hub,
+        [event("d0", 1), dict(event("d1", 2, 2), parent_decision_id="d0")],
+        [dict(event("d3", 3), user_ids=["Dan"])],
+        history_matches={"d3": [{"id": "d0", "pending": True}]},
+        isolate_actions=True,
+    )
+    assert result == {"d3": {"join": "d1"}}
+    hub.write.assert_called_once()
+    assert "Never join an objection" not in hub.write.call_args.args[1]
+
+
+def test_personal_withdrawal_example_joins_parent_without_retiring_shared_vote():
+    from memos.project_memory.decision_select import inline_instructions
+
+    examples = _status_examples(inline_instructions())
+    assert {
+        "actions": [{"id": "d3", "action": "join", "target_id": "d0"}],
+    } in examples
+    assert "personal withdrawal" in decision_prompts.RESOLUTION_RETRY
+
+
+def test_duplicate_ruling_example_targets_only_the_affected_parents():
+    from memos.project_memory.decision_select import inline_instructions
+    from tests.project_memory.test_decision_status import event
+
+    examples = _status_examples(inline_instructions())
+    example = next(item for item in examples if "target_ids" in item["actions"][0])
+    assert example == {"actions": [{"id": "d3", "action": "overwrite", "target_ids": ["d0", "d1"]}]}
+    hub = Mock()
+    hub.write.return_value = example
+    result = decision_status.judge_batch(
+        hub,
+        [event("d0", 1), event("d1", 2), event("d2", 3)],
+        [event("d3", 4)],
+        history_matches={"d3": [{"id": k, "pending": True} for k in ["d0", "d1", "d2"]]},
+        isolate_actions=True,
+    )
+    assert result["d3"]["status"] == decision_status.ACTIVE
+    assert result["d0"]["target_id"] == result["d1"]["target_id"] == "d3"
+    assert "d2" not in result
+    hub.write.assert_called_once()
+
+
+def test_late_example_keeps_newer_rule_without_explicit_status_instructions():
+    from tests.project_memory.test_decision_status import event
+
+    prompt = decision_prompts.status_prompt(screened=False, partial=False, late=True)
+    example = _status_examples(prompt)[-1]
+    (action,) = example["actions"]
+    assert action["action"] == "overwrite" and action["target_id"] == "d0"
+    hub = Mock()
+    hub.write.return_value = example
+    result = decision_status.judge_batch(hub, [event("d0", 3)], [event("d1", 2)])
+    assert "d0" not in result
+    assert result["d1"]["status"] == decision_status.ARCHIVED
+    assert result["d1"]["target_id"] == "d0"
+    hub.write.assert_called_once()

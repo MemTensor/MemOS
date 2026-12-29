@@ -580,6 +580,10 @@ def test_decision_reads_keep_each_versions_id_content_and_subject(client, servic
                     '{"subject":"Review deadline"}'),
                    ('prior_objection','{topic_db}','A','decision',2,'old','cancel',now(),
                     '{"subject":"Original scope"}');
+            UPDATE project_entries SET extra=extra || '{"sources":[
+                {"message_id":"a","user_ids":["alice"]},
+                {"type":"confirmation","message_id":"b","user_ids":["bob"]}
+            ]}'::jsonb WHERE id IN ('old','objection','prior_objection');
         """)
     (listed,) = client.post(
         "/product/get_memory", json={"topic_id": "topic_db", "type": "decision"}
@@ -596,6 +600,8 @@ def test_decision_reads_keep_each_versions_id_content_and_subject(client, servic
         assert fields(prior) == ("old", "release later", "Original date")
         assert fields(decision["conflicts"][0]) == ("objection", "wait", "Review deadline")
         assert fields(prior["conflicts"][0]) == ("prior_objection", "cancel", "Original scope")
+        for child in (prior, decision["conflicts"][0], prior["conflicts"][0]):
+            assert [source["user_ids"] for source in child["sources"]] == [["alice"], ["bob"]]
     assert fields(get(client, "objection").json()["data"]) == fields(detail["conflicts"][0])
 
 

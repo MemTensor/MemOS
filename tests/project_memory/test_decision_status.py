@@ -153,7 +153,7 @@ def test_staged_conflict_resolution_and_retrieval(setup, monkeypatch, select):
 
     def resolve(old, new):
         assert [x["status"] for x in old] == [0, 2]
-        return [change(new, "active"), *(change(x["id"], "archived", new) for x in old)]
+        return [{"id": new, "action": "overwrite", "target_id": old[0]["id"]}]
 
     for day, answer in enumerate([active, conflict, resolve], 1):
         plan = stage(store, space, str(day), day, f"pool size {day}")
@@ -255,17 +255,17 @@ def test_other_space_and_replay_are_excluded(setup):
     assert replay["decision_batch"]["updates"] == {}
 
 
-def test_invalid_judgment_keeps_incoming_decision(setup):
+def test_invalid_judgment_skips_incoming_decision(setup):
     store, _, _, _, space, _ = setup
     hub = Mock()
     hub.write.return_value = {"actions": []}
     changes = prepare_merge(hub, stage(store, space, "bad", 2, "pool"), store=store)
     assert hub.write.call_count == 2
-    assert changes["draft_entries"]["bad"]["entries"]
+    assert not changes["draft_entries"]["bad"]["entries"]
     commit(store, changes)
     with store.transaction(readonly=True) as cur:
         cur.execute("SELECT count(*) AS n FROM project_entries")
-        assert cur.fetchone()["n"] == 1
+        assert cur.fetchone()["n"] == 0
 
 
 def test_attached_and_staged_workers_preserve_ids(setup):

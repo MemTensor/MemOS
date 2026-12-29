@@ -33,20 +33,30 @@ from .decision_history import (
     require_specific_history,
     visible_history,
 )
-from .decision_join import apply_joins, confirmed, joined_replays, objection_replays, validate_joins
+from .decision_join import (
+    apply_joins,
+    confirmed,
+    continue_objection,
+    joined_replays,
+    objection_replays,
+    validate_joins,
+)
 from .decision_plan import bind_references
 from .decision_prompts import RESOLUTION_RETRY, REWRITE_RETRY, SPLIT_RETRY, status_prompt
 from .decision_rebase import recover_edits, retry_sources
 from .decision_recall import prepare_vectors, retrieve, retrieve_candidates, status_guard
 from .decision_retained import materialize_retained, validate_partials
 from .decision_select import (
+    SelectionPendingError,
     inline_inputs,
     inline_instructions,
     inline_matches,
     select_decisions,
     status_matches,
 )
+from .decision_targets import decision_time
 from .decision_topics import plan_splits, split_topics, validate_scope
+from .decision_transitions import expand_operations, resolve_disputes
 from .decision_update import attach_sources, validate_updates
 from .entry_recall import _draft_anchor_keys
 from .judge import ModelError, ModelHub, ModelOutputError, log_model_issue
@@ -226,7 +236,7 @@ def _judge(
     # Processing can finish out of order across sessions. Only send the extra
     # history example when a newer active rule might already be stored.
     latest = max(
-        (time_key(r.get("chat_time")) for r in old if r.get("status") == ACTIVE),
+        (decision_time(r) for r in old if r.get("status") == ACTIVE),
         default=float("-inf"),
     )
     prompt = status_prompt(
@@ -244,7 +254,7 @@ def _judge(
 
     def validate(plan, keys):
         if invalid & keys:
-            raise ModelError(
+            raise SelectionPendingError(
                 f"dec.select incomplete or invalid choices for {sorted(invalid & keys)}. "
                 "Use history_candidates for these IDs and clauses from history_clauses."
             )
@@ -254,7 +264,7 @@ def _judge(
         # existing Decision and must not become a legal target on retry.
         available = known if keys == pending else known_rows(old, rows)
         changes = _validated_status(
-            plan, old, rows, available, keys, pairs, parts, resolved, rewrites
+            plan, old, rows, available, keys, pairs, parts, resolved, rewrites, direct is not None
         )
         parents = {part["old_id"] for part in (parts or {}).values()}
         for key in disputed_splits - parents:
@@ -278,57 +288,8 @@ def _judge(
         return changes, parts or {}
 
     def finish() -> dict:
-        # The first plan may have identified the parent even if its body or
-        # supporting references failed. A malformed correction cannot lose S2.
-        remaining = {}
-        for key in sorted(pending):
-            parent = rewrites.get(key) or known[key].get("required_target")
-            if (
-                parent
-                and parent in known
-                and parent not in accepted
-                and parent not in remaining
-                and key not in invalid
-            ):
-                row = {
-                    "write_type": "overwrite",
-                    "status": ACTIVE,
-                    "reason": "Use incoming draft after failed revision.",
-                    "target_id": None,
-                    "target_mode": known[key].get("required_mode", "latest"),
-                }
-                previous = next(
-                    (
-                        a
-                        for a in feedback.get("previous_actions", [])
-                        if isinstance(a, dict) and a.get("id") == key
-                    ),
-                    {},
-                )
-                for field in ("target_mode", "target_topic_ids", "topic_change_quote"):
-                    if previous.get(field) is not None:
-                        row[field] = previous[field]
-                if known[key].get("required_mode"):
-                    row["target_mode"] = known[key]["required_mode"]
-                pair = {
-                    key: row,
-                    parent: {
-                        "status": ARCHIVED,
-                        "reason": _ordered_reason(retired=True),
-                        "target_id": key,
-                    },
-                }
-                try:
-                    _validate_writes(pair, known, {key})
-                except ModelError:
-                    pass
-                else:
-                    remaining.update(pair)
-                    if dependencies is not None:
-                        dependencies[key] = [parent]
-                    continue
-            remaining[key] = discard(key)
-        return {**accepted, **remaining}
+        # A failed correction grants no permission to create or replace a rule.
+        return {**accepted, **{key: discard(key) for key in sorted(pending)}}
 
     for attempt in range(retries + 1):
         invalid = set()
@@ -378,7 +339,9 @@ def _judge(
                 }
                 continue
             return finish()
-        result = normalize_writes(output, pending, inputs) if isolate_actions else output
+        result, direct = expand_operations(output, inputs)
+        if isolate_actions and direct is None:
+            result = normalize_writes(output, pending, inputs)
         if rewrites:
             result = bind_rewrites(result, feedback)
         selection_valid = "history_candidates" not in inputs
@@ -393,7 +356,9 @@ def _judge(
                     raise ModelError("dec.status requires an object")
                 result = dict(result)
                 selection = result.pop("selection", None)
-                if isolate_actions:
+                if direct is not None and "selection" not in output:
+                    matched = direct
+                elif isolate_actions:
                     matched, invalid = status_matches(inputs, selection, result.get("actions"))
                 else:
                     matched = inline_matches(inputs, selection)
@@ -429,13 +394,24 @@ def _judge(
             if remaining and (targets := rewrite_targets(result, remaining, known)):
                 # An invalid clause need not be cited again. Only a parent already
                 # in the candidate set (or selected upstream) can be bound directly.
-                retry["feedback"]["full_rewrites"] = {
+                bindings = {
                     key: parent
                     for key, parent in targets.items()
-                    if pairs is None
-                    or frozenset((key, parent)) in pairs
-                    or parent in inputs.get("history_candidates", {}).get(key, ())
+                    if not any(
+                        m.get("relation") == "possible_resolution"
+                        for m in (resolved or {}).get(key, ())
+                    )
+                    and not any(
+                        r["status"] == CONFLICT and r["parent_decision_id"] == parent for r in old
+                    )
+                    and (
+                        pairs is None
+                        or frozenset((key, parent)) in pairs
+                        or parent in inputs.get("history_candidates", {}).get(key, ())
+                    )
                 }
+                if bindings:
+                    retry["feedback"]["full_rewrites"] = bindings
             log_model_issue(
                 "dec.status",
                 "invalid_plan",
@@ -559,7 +535,9 @@ def _actions_by_id(result: dict, known: dict, pending: set) -> dict[str, dict]:
             action not in ("join", "reject") and action not in _ACTION_STATUS
         ):
             raise ModelError(
-                f"dec.status choose active, archived, conflict, join or reject for {key}"
+                f"dec.status invalid operation for {key}. Use create without a target, "
+                "overwrite, modify, conflict or join with the exact target_id. "
+                "Use one replacement per target. For modify include updated_content and inherit_from."
             )
         if item.get("target_id") is not None and not isinstance(item["target_id"], str):
             raise ModelError("dec.status invalid target_id")
@@ -642,7 +620,7 @@ def _validate_writes(changes: dict, known: dict, pending: set) -> None:
         parent = parents[0] if len(parents) == 1 else target
         if parent in pending or parent not in known or known[parent].get("status") != ACTIVE:
             continue
-        newer = time_key(known[key]["chat_time"]) >= time_key(known[parent]["chat_time"])
+        newer = decision_time(known[key]) >= decision_time(known[parent])
         if (item["status"] == ACTIVE) == newer:
             continue
         if newer:
@@ -658,7 +636,7 @@ def _validate_writes(changes: dict, known: dict, pending: set) -> None:
 
 
 def _validated_status(
-    result, old, new, known, pending, pairs, retained, matches=None, rewrites=None
+    result, old, new, known, pending, pairs, retained, matches=None, rewrites=None, direct=False
 ) -> dict:
     changes = {}
     joins = {}
@@ -719,24 +697,6 @@ def _validated_status(
             change["target_mode"] = known[key]["required_mode"]
         change["status"] = _ACTION_STATUS[change.pop("action")]
         changes[key] = change
-    # Replacing a rule alone cannot close a dispute. In screened mode require
-    # the explicit resolution relation as well as the archive action. A member
-    # revising their own objection is checked separately below.
-    if matches is not None:
-        for key, item in list(changes.items()):
-            target = item.get("target_id")
-            if (
-                known[key].get("status") == CONFLICT
-                and isinstance(target, str)
-                and changes.get(target, {}).get("status") == ACTIVE
-                and not any(
-                    m["id"] == known[key]["parent_decision_id"]
-                    and m.get("relation") == "possible_resolution"
-                    for m in matches.get(target, [])
-                )
-            ):
-                del changes[key]
-                logger.info("dec.status unsettled_objection action=preserve")
     for key, parent in (rewrites or {}).items():
         if key not in pending:
             continue
@@ -755,6 +715,7 @@ def _validated_status(
         ):
             raise ModelError("dec.status full rewrite requires its original target and body")
         item["updated_content"] = text.strip()
+    resolve_disputes(changes, joins, pending, known, matches, direct, confirmations)
     _validate_writes(changes, known, pending)
     for key in pending:
         required = known[key].get("required_target")
@@ -872,12 +833,12 @@ def _validated_status(
             item.get("write_type") == "overwrite"
             or changes.get(target, {}).get("write_type") == "overwrite"
         ):
-            if time_key(prior["chat_time"]) > time_key(known[target]["chat_time"]):
+            if decision_time(prior) > decision_time(known[target]):
                 raise ModelError("dec.status incorrect overwrite order")
             continue
-        if (status == ARCHIVED or key not in pending) and time_key(
-            prior.get("effective_time") or prior["chat_time"]
-        ) > time_key(known[target].get("effective_time") or known[target]["chat_time"]):
+        if (status == ARCHIVED or key not in pending) and decision_time(prior) > decision_time(
+            known[target]
+        ):
             raise ModelError("dec.status an older event cannot retire a newer one")
     validate_updates(changes, known, pending, replacements, matches or {})
     if retained is not None:
@@ -895,7 +856,13 @@ def _scoped(content: str, quote: str | None) -> str:
 
 
 def _read(
-    cur: Any, space: str, ids: list[str], *, lock: bool = False, selected: list[str] | None = None
+    cur: Any,
+    space: str,
+    ids: list[str],
+    *,
+    lock: bool = False,
+    selected: list[str] | None = None,
+    with_sources: bool = False,
 ) -> list[dict]:
     # Include same-id archived rows only for idempotent replay, never in the prompt.
     cur.execute(
@@ -907,7 +874,7 @@ def _read(
     # stored subject when Formation refreshes vectors using another model.
     # Physical version also changes for membership, confirmations and ranking.
     # Only the logical revision is a concurrency token for an S4 content edit.
-    history = {r["id"]: r for r in rows if r["status"] == CONFLICT or not lock}
+    history = {r["id"]: r for r in rows if r["status"] == CONFLICT or not lock or with_sources}
     if history:
         cur.execute(sql.RETAINED_DECISION_PARENTS, (space, list(history)))
         for parent in cur.fetchall():
@@ -1287,10 +1254,19 @@ def plan_status(
                 split, judged = bind_references(split, judged, by_label.keys() | retained.keys())
                 retained.update(split)
             changes.update(judged)
-    # A rejected operation cannot touch an unrelated target. Persist the
-    # incoming draft independently when there is no usable replacement edge.
     for label, change in list(changes.items()):
-        if "reject" in change:
+        if "failure_code" in change:
+            row = rows.pop(by_label[label])
+            extra.setdefault("rejected", {})[row["draft_id"]] = {
+                "episode_id": row["episode_id"],
+                "kind": "decision",
+                "entries": [],
+                "failure_code": change["failure_code"],
+                "rejection_reason": change["reject"],
+            }
+            del changes[label]
+        elif "reject" in change:
+            # Legacy explicit rejection is distinct from a failed write operation.
             changes[label] = standalone_draft()
     joins = {by_label[k]: by_label[c["join"]] for k, c in changes.items() if "join" in c}
     if joins:
@@ -1304,6 +1280,12 @@ def plan_status(
             **({"write_type": c["write_type"]} if "write_type" in c else {}),
             **({"target_mode": c["target_mode"]} if "target_mode" in c else {}),
             **({"historical_ref": True} if c.get("historical_ref") else {}),
+            **({"close_objections": True} if c.get("close_objections") else {}),
+            **(
+                {"resolved_parents": [by_label[k] for k in c["resolved_parents"]]}
+                if c.get("resolved_parents")
+                else {}
+            ),
             **({"target_topic_ids": c["target_topic_ids"]} if "target_topic_ids" in c else {}),
             "status": c["status"],
             "reason": c["reason"],
@@ -1494,7 +1476,12 @@ def apply_status(
             }
     attach_sources(cur, space, pending, changes, witnesses)
     if joins := batch.get("joins"):
-        eligible = active | {r["id"] for r in prior if r["status"] == ARCHIVED}
+        eligible = {
+            r["id"]: r
+            for r in prior
+            if r["status"] in (ACTIVE, ARCHIVED)
+            or (r["status"] == CONFLICT and r["parent_decision_id"] in active)
+        }
         affected.update(apply_joins(cur, space, joins, pending, eligible, changes))
     versions_by_key = {
         k: [
@@ -1570,7 +1557,10 @@ def apply_status(
         metadata = _metadata(c, links.get(key))
         if known[key]["status"] == CONFLICT:
             metadata["objection_to"] = known[key]["parent_decision_id"]
+            if c.get("leaving"):
+                continue_objection(cur, space, known[key], c["leaving"])
             if changes.get(owner, {}).get("status") == CONFLICT:
+                continue_objection(cur, space, known[key], pending[owner]["user_ids"])
                 owner = owner_of(
                     {"status": ARCHIVED, "target_id": metadata["objection_to"]}, changes
                 )
@@ -1591,10 +1581,11 @@ def apply_status(
     # update_decision clears disputes using the parent's update_time as its fence.
     # Invalidate older edits once per surviving parent, even for child-only changes.
     parents = {change["target_id"] for change in changes.values() if change["status"] == CONFLICT}
+    changed = changes.keys() | set((joins or {}).values())
     parents.update(
         row["parent_decision_id"]
         for row in prior
-        if row["status"] == CONFLICT and row["id"] in changes
+        if row["status"] == CONFLICT and row["id"] in changed
     )
     surviving = (parents & active) - changes.keys()
     if surviving:

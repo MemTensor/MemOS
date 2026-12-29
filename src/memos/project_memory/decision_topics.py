@@ -87,6 +87,13 @@ def validate_scope(action: dict, key: str, parents: list[str], known: dict) -> N
         if not incoming.intersection(candidates):
             raise ModelError("dec.status choose target_topic_ids for a shared predecessor")
         action["target_topic_ids"] = sorted(incoming & candidates)
+    for parent in action.get("resolved_parents", ()):
+        topics = {t["id"] for t in known[parent].get("topics", ())}
+        chosen = set(action.get("target_topic_ids") or incoming)
+        if topics & chosen and topics - chosen:
+            raise ModelError(
+                "dec.status cannot resolve only some Topics. Use modify for a scoped edit."
+            )
     if action.get("target_topic_ids") and any(len(scope) > 1 for scope in scopes):
         _validate_split_text(action, known[key], parents, known)
 
