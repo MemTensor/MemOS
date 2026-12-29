@@ -15,7 +15,7 @@ import pytest
 from memos.context.context import RequestContext, get_current_trace_id, set_request_context
 from memos.log import text_hash
 from memos.project_dbs.base import BaseProjectDB
-from memos.project_dbs.item import Decision, EntryHit, SearchHit, Topic
+from memos.project_dbs.item import Decision, EntryHit, Experience, SearchHit, Timeline, Topic
 from memos.project_memory import search_ranking, store
 from memos.project_memory.index import Vector
 from memos.project_memory.retrieval import ProjectRetrieval
@@ -111,6 +111,96 @@ def episode(key, score):
         ),
         score=score,
     )
+
+
+def entry_hit(key, score, parent=None, kind=Timeline):
+    fields = {}
+    if kind is Experience:
+        fields["extra"] = {"card": {"task": "test", "problem": "build", "apply_steps": "cache"}}
+    return EntryHit(
+        entry=kind(
+            id=key,
+            space_id="s0",
+            topic_ids=[parent] if parent else [],
+            chat_time=NOW,
+            create_time=NOW,
+            content="synthetic event",
+            user_ids=[],
+            **fields,
+        ),
+        topic_id=parent,
+        score=score,
+    )
+
+
+def test_unfiled_timeline_competes_with_nine_topics_and_keeps_attached_entries(db):
+    db.search_topics_by_embedding.return_value = [
+        topic(f"topic-{i}", 0.90 - i / 100) for i in range(9)
+    ]
+    db.search_entries_by_embedding.return_value = [
+        entry_hit("target", 1.0),
+        *(entry_hit(f"filed-{i}", 0.60, f"topic-{i}") for i in range(7)),
+    ]
+    result = search(db, limit=9, spaces=1)
+    assert [t["id"] for t in result["topics"]] == [f"topic-{i}" for i in range(8)]
+    assert {t["id"] for t in result["timelines"]} == {"target", *(f"filed-{i}" for i in range(7))}
+    assert result["timelines"][0]["relativity"] == 1.0
+
+
+@pytest.mark.parametrize("score, wins", [(0.94, False), (0.96, True)])
+@pytest.mark.parametrize(
+    "kind, group", [(Timeline, "timelines"), (Decision, "decisions"), (Experience, "experiences")]
+)
+def test_unfiled_entry_weight_only_changes_root_order(db, score, wins, kind, group):
+    db.search_topics_by_embedding.return_value = [topic("filed", 0.90)]
+    db.search_entries_by_embedding.return_value = [entry_hit("unfiled", score, kind=kind)]
+    result = search(db, spaces=1)
+    assert bool(result["topics"]) is not wins
+    assert [row["relativity"] for row in result[group]] == ([score] if wins else [])
+
+
+def test_weighted_tie_favors_topic_using_its_strongest_entry(db):
+    db.search_topics_by_embedding.return_value = [topic("filed", 0.5)]
+    db.search_entries_by_embedding.return_value = [
+        entry_hit("unfiled", 1.0),
+        entry_hit("child", 0.95, "filed"),
+    ]
+    result = search(db, spaces=1)
+    assert [t["relativity"] for t in result["topics"]] == [0.95]
+    assert [t["id"] for t in result["timelines"]] == ["child"]
+
+
+def test_unfiled_weight_does_not_change_threshold(db):
+    db.search_topics_by_embedding.return_value = [topic("filed", 0.8)]
+    db.search_entries_by_embedding.return_value = [entry_hit("pass", 0.46), entry_hit("fail", 0.44)]
+    result = search(db, limit=3, spaces=1)
+    assert [t["id"] for t in result["timelines"]] == ["pass"]
+    assert result["timelines"][0]["relativity"] == pytest.approx(0.46)
+
+
+@pytest.mark.parametrize("parent", ["filed", None])
+def test_weighted_roots_preserve_multi_space_decision_reservation(db, parent):
+    db.search_topics_by_embedding.return_value = [topic("other", 0.92), topic("filed", 0.80)]
+    db.search_entries_by_embedding.return_value = [
+        entry_hit("target", 1.0),
+        decision("rule", parent, 0.82),
+    ]
+    result = search(db, limit=2)
+    assert [t["id"] for t in result["timelines"]] == ["target"]
+    assert [d["id"] for d in result["decisions"]] == ["rule"]
+
+
+def test_unfiled_decision_keeps_its_slot_without_inheriting_a_higher_score(db, monkeypatch):
+    # With one spare slot the existing policy selects an active rule over a report.
+    monkeypatch.setattr(RetrievalStore, "_diversify", lambda *args: None)
+    db.search_topics_by_embedding.return_value = [topic("filed", 0.90)]
+    db.search_entries_by_embedding.return_value = [
+        entry_hit("report", 1.0),
+        decision("rule", None, 0.70),
+    ]
+    hits, partial = RetrievalStore(db).recall(Scope("tenant", ("s0",)), QUERY, VECTOR, None, 2)
+    assert not partial
+    assert [hit.data["id"] for hit in hits] == ["filed", "rule", "report"]
 
 
 def test_semantic_hit_beats_saturated_text_across_channels(db):

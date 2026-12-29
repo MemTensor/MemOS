@@ -2029,6 +2029,7 @@ def search_entries(
     conversation_id: str | None,
     *,
     candidates_only: bool = False,
+    per_unfiled_space: int | None = None,
 ) -> tuple[str, list[Any]]:
     measure, terms, condition, order = _ranking("x", query)
     params = _search_params(schema, query)
@@ -2095,14 +2096,23 @@ def search_entries(
     # Preserve relevance. At the per-topic cutoff, prefer recent progress among
     # equal scores, and use source position when a report contains multiple changes.
     ties = "report_time DESC NULLS LAST, source_position NULLS FIRST"
+    # Retain a constant upper bound so PostgreSQL can stop row_number() early
+    # in each partition. Apply the narrower bucket limit before the global LIMIT.
+    cutoff = "position <= %s"
+    if per_unfiled_space is None or per_unfiled_space == per_topic:
+        params.append(per_topic)
+    else:
+        cutoff += """ AND position <= CASE WHEN ranked.topic_id = 'unfiled:' || ranked.space_id
+                          THEN %s ELSE %s END"""
+        params.extend([max(per_topic, per_unfiled_space), per_unfiled_space, per_topic])
     statement = f"""SELECT ranked.topic_id, ranked.id, ranked.measure{metadata} FROM (
             SELECT scored.*, row_number() OVER (
                 PARTITION BY topic_id ORDER BY measure {order}, {ties}, id) AS position
             FROM ({best}) scored) ranked
         LEFT JOIN {schema}.topics t ON t.id = ranked.topic_id
-        WHERE position <= %s
+        WHERE {cutoff}
         ORDER BY measure {order}, {current}, {ties}, ranked.id, ranked.space_id LIMIT %s"""
-    return statement, [*params, per_topic, conversation_id, top_k]
+    return statement, [*params, conversation_id, top_k]
 
 
 def visible_episodes(

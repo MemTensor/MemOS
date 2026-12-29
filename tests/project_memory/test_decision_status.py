@@ -605,7 +605,7 @@ def test_unfiled_decisions_can_fill_the_requested_recall_limit(setup, monkeypatc
 
 
 @pytest.mark.parametrize("semantic", [False, True])
-def test_only_unfiled_decisions_can_exceed_the_topic_cap(setup, monkeypatch, semantic):
+def test_unfiled_limit_keeps_decision_supplement_and_filed_cap(setup, monkeypatch, semantic):
     from memos.project_memory.index import Vector
 
     store, _, retrieval, tenant, space, project = setup
@@ -647,12 +647,12 @@ def test_only_unfiled_decisions_can_exceed_the_topic_cap(setup, monkeypatch, sem
     search.assert_called_once()
     assert search.call_args.kwargs["per_topic"] == 6
 
-    # Equal-scoring Timelines take all six original unfiled slots.
+    # Eight Timelines and one Decision fill the nine initial slots. Recover the other rules.
     insert("a", "timeline", [])
     insert("b", "decision", [])
     search.reset_mock()
     hits = recall()
-    assert [h.data["id"] for h in hits if h.group == "timelines"] == [f"a{i}" for i in range(1, 7)]
+    assert [h.data["id"] for h in hits if h.group == "timelines"] == [f"a{i}" for i in range(1, 9)]
     assert {h.data["id"] for h in hits if h.group == "decisions"} == {f"b{i}" for i in range(1, 9)}
     assert [len(h.entries) for h in hits if h.group == "topics"] == [6]
     assert search.call_count == 2

@@ -17,7 +17,7 @@ from fastapi.testclient import TestClient
 from memos.api.product_models import GetMemoryResponse, ProjectSearchResponse, SearchResponse
 from memos.project_memory.index import Vector
 from memos.project_memory.retrieval import ProjectRetrieval
-from memos.project_memory.store import RetrievalStore, Scope
+from memos.project_memory.store import ChannelRead, RetrievalStore, Scope
 from memos.project_memory.views import budget
 from tests.project_memory.helpers import install_project_schema, project_db_on
 
@@ -819,6 +819,37 @@ def test_tenant_clear_and_partial_scope(client, service):
     data = search(client).json()["data"]
     assert all(not hits for hits in data["project_mem"].values())
     assert get(client, "topic_db").json()["data"] == {}
+
+
+def test_unfiled_candidate_limit_is_per_space_and_lane(service):
+    with sql(service.store) as cur:
+        cur.execute(
+            """INSERT INTO project_entries
+               (id, space_id,topic_ids,entry_type,content,chat_time,embedding,extra)
+               SELECT 'cap_' || bucket || '_' || n, space_id,topics,'timeline',
+                      'captest item ' || n, now() - n * interval '1 second', %s::vector,
+                      jsonb_build_object('episode_id', bucket || '_' || n)
+               FROM (VALUES ('filed', 'A', ARRAY['topic_db']),
+                            ('first', 'A', '{}'::text[]),
+                            ('second', 'empty', '{}'::text[])) AS groups(bucket,space_id,topics)
+               CROSS JOIN generate_series(1,31) n""",
+            (VECTOR.values,),
+        )
+
+    # Inspect both candidate lists before the final root cut and the six-entry projection.
+    for limit, expected in [(1, 6), (6, 6), (9, 9), (30, 30)]:
+        state = ChannelRead(time.monotonic() + budget(1), VECTOR, ranking=[])
+        _, partial = service.store.recall(
+            Scope("tenant", ("A", "empty")), "captest", state, None, limit
+        )
+        assert not partial
+        candidates = [c for c in state.ranking if c.key.startswith("cap_")]
+        for lane in ("text", "vector"):
+            assert {c.key for c in candidates if lane in c.signals} == {
+                f"cap_{bucket}_{n}"
+                for bucket, size in (("filed", 6), ("first", expected), ("second", expected))
+                for n in range(1, size + 1)
+            }
 
 
 def test_unfiled_search_hits_have_detail_without_a_topic(client, service):

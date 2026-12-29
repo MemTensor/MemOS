@@ -696,6 +696,8 @@ class PostgresProjectDB(BaseProjectDB):
         conversation_id: str | None,
         min_score: float | None = None,
         _candidates_only: bool = False,
+        *,
+        per_unfiled_space: int | None = None,
     ) -> list[EntryHit] | list[EntryCandidate]:
         """The entry stage of retrieval: ACTIVE entries and decision child rows in the scope
         (and topic_ids when given), a child folded into its decision, the best measure per
@@ -714,6 +716,7 @@ class PostgresProjectDB(BaseProjectDB):
             entry_types,
             conversation_id,
             candidates_only=_candidates_only,
+            per_unfiled_space=per_unfiled_space,
         )
         with self._cursor(cur) as cur:
             execute_search(cur, "entry_vector" if semantic else "entry_fulltext", statement, params)
@@ -769,6 +772,7 @@ class PostgresProjectDB(BaseProjectDB):
         filters: list[TopicFilter] | None = None,
         top_k: int | None = None,
         per_topic: int = 6,
+        per_unfiled_space: int | None = None,
         topic_ids: list[str] | None = None,
         entry_types: list[str] | None = None,
         conversation_id: str | None = None,
@@ -780,6 +784,7 @@ class PostgresProjectDB(BaseProjectDB):
         return self._search_entries(
             cur, query_vec, space_ids, filters, top_k, per_topic, topic_ids,
             entry_types, conversation_id, min_score, _candidates_only,
+            per_unfiled_space=per_unfiled_space,
         )  # fmt: skip
 
     def search_entries_by_fulltext(
@@ -791,6 +796,7 @@ class PostgresProjectDB(BaseProjectDB):
         filters: list[TopicFilter] | None = None,
         top_k: int | None = None,
         per_topic: int = 6,
+        per_unfiled_space: int | None = None,
         topic_ids: list[str] | None = None,
         entry_types: list[str] | None = None,
         conversation_id: str | None = None,
@@ -801,7 +807,7 @@ class PostgresProjectDB(BaseProjectDB):
             return []
         return self._search_entries(
             cur, text, space_ids, filters, top_k, per_topic, topic_ids, entry_types,
-            conversation_id, _candidates_only=_candidates_only,
+            conversation_id, _candidates_only=_candidates_only, per_unfiled_space=per_unfiled_space,
         )  # fmt: skip
 
     # ---------- retrieval reads: Episodes, messages, Turns ----------
