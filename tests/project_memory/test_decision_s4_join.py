@@ -225,6 +225,13 @@ def test_join_objection_keeps_both_members_on_the_vote_through_ruling(setup, set
         assert root["status"] == 0 and root["user_ids"] == ["alice"]
         assert root["update_time"] > parent["update_time"]
         assert child["status"] == 2 and child["parent_decision_id"] == root["id"]
+        from memos.project_memory.store import _search_conflicts
+
+        detail = reader.get(Scope(tenant, (space,)), root["id"])
+        entry = reader.db.get_entry(root["id"])
+        for view in [detail["conflicts"], _search_conflicts(entry.conflicts)]:
+            (objection,) = view
+            assert [s["user_ids"] for s in objection["sources"]] == [["bob"], ["dan"]]
         rule()
     root, child, final = fetch(store).values()
     assert [root["status"], child["status"], final["status"]] == [1, 1, 0]

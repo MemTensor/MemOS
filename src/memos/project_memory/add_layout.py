@@ -122,6 +122,11 @@ def _conflict_items(cards: list[ConflictCard]) -> list[dict]:
             "time": _iso(card.chat_time),
             "user_ids": list(card.user_ids),
             "source": _card_source(card.source),
+            **(
+                {"sources": [_card_source(s) for s in card.member_sources]}
+                if card.confirmations
+                else {}
+            ),
         }
         for seq, card in enumerate(cards, 1)
     ]
