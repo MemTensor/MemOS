@@ -64,6 +64,15 @@ def relative_paths(text: str) -> str:
     return _HOME_PATH.sub("~/", text)
 
 
+def copies_quote(content: str, quote: str) -> bool:
+    """Whitespace, path redaction and final punctuation alone do not constitute a rewrite."""
+
+    def normalize(text: str) -> str:
+        return "".join(relative_paths(text).split()).rstrip(".!?。！？…")
+
+    return normalize(content) == normalize(quote)
+
+
 def jsonable(value: Any) -> Any:
     """Convert PostgreSQL datetime objects at the persisted/message boundary."""
     if isinstance(value, datetime):

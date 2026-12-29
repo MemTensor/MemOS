@@ -128,6 +128,7 @@ def test_review_only_unverified_decisions_and_keep_the_original_evidence():
         [{"id": 1, "standalone": True}, {"id": 1, "standalone": False}],
         [{"id": 1, "standalone": True}],
         [{"id": 1, "standalone": True, "content": RULE}],
+        [{"id": 1, "standalone": True, "content": RULE.replace(" ", "").rstrip("。")}],
         [{"id": 1, "standalone": True, "content": "Timeout set to 91 seconds."}],
         ModelError("unavailable"),
     ],

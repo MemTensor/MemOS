@@ -65,6 +65,7 @@ from .common import (
     _verify_drafts,
     _windows,
     _witness_validations,
+    copies_quote,
     experience_notes,
     jsonable,
 )
@@ -237,19 +238,13 @@ def _regenerate_experiences(
                 if originals:
                     original = originals.pop()
                     content = item.get("content")
-                    if isinstance(content, str) and content.strip() in (
-                        item["quote"].strip(),
-                        original.strip(),
-                    ):
+                    if isinstance(content, str) and copies_quote(content, item["quote"]):
                         continue
                     item = {**item, "quote": original}
                 restored.append(item)
             replacements, _ = _verify_drafts(restored, kinds=frozenset({experience.KIND}), **verify)
             for draft in replacements:
-                if (
-                    draft["draft_id"] in accepted
-                    or draft["content"].strip() == draft["quote"].strip()
-                ):
+                if draft["draft_id"] in accepted or copies_quote(draft["content"], draft["quote"]):
                     continue
                 for note in batch:
                     if draft["source_refs"][0] == note["source_ref"]:

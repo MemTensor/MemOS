@@ -205,6 +205,7 @@ def test_regenerate_unsupported_experience_without_repeating_good_siblings():
     [
         _output(content="Skip the 800 archived records."),
         _output(content=QUOTE),
+        _output(content=QUOTE.rstrip(".") + "!"),
         _output(message_id="result", quote=RESULT, content="Use another message instead."),
         {"drafts": []},
         {"error": "malformed"},

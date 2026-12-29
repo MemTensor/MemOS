@@ -10,7 +10,7 @@ from memos.project_memory.decision_prompts import QUOTE_REVIEW
 from memos.project_memory.judge import ModelError, log_model_issue, to_json_text
 
 from . import soft
-from .common import draft_id, relative_paths
+from .common import copies_quote, draft_id, relative_paths
 
 
 if TYPE_CHECKING:
@@ -86,7 +86,7 @@ def _review(
             if (
                 text
                 and "\x00" not in text
-                and text != quote.strip()
+                and not copies_quote(text, quote)
                 and relative_paths(text) != rejected[key]
                 and count_units(text) <= LIMITS.decision
                 and not soft.unsupported_values(text, quote, space_decision=True)
