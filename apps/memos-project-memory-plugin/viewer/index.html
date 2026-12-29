@@ -15,14 +15,13 @@
     <button id="open-settings" type="button" class="settings-entry secondary">⚙ 设置</button>
   </aside>
   <main>
-    <header class="topbar"><div><h1 id="page-title">项目与空间</h1></div><div class="top-actions"><div class="language-switch" role="group" aria-label="界面语言"><button type="button" data-language="zh" aria-pressed="true" title="切换为中文" lang="zh-CN">CH</button><button type="button" data-language="en" aria-pressed="false" title="切换为英文" lang="en">EN</button></div><button id="pause-overview" class="secondary" type="button" hidden>暂停上传</button><button id="refresh" class="secondary" type="button"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5"/><path d="M6.1 7a7 7 0 0 1 11.6-1L20 9M4 15l2.3 3A7 7 0 0 0 17.9 17"/></svg><span id="refresh-label">刷新</span></button></div></header>
+    <header class="topbar"><div><h1 id="page-title">项目与空间</h1></div><div class="top-actions"><div class="language-switch" role="group" aria-label="界面语言"><button type="button" data-language="zh" aria-pressed="true" title="切换为中文" lang="zh-CN">CH</button><button type="button" data-language="en" aria-pressed="false" title="切换为英文" lang="en">EN</button></div><button id="refresh" class="secondary" type="button"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5"/><path d="M6.1 7a7 7 0 0 1 11.6-1L20 9M4 15l2.3 3A7 7 0 0 0 17.9 17"/></svg><span id="refresh-label">刷新</span></button></div></header>
     <div id="notice" class="notice" role="status" aria-live="polite" hidden></div>
     <section id="overview" class="page" hidden>
       <div class="overview-strip">
         <section class="card runtime-status" aria-label="运行状态">
           <div class="runtime-status-item"><small>本地服务</small><strong id="local-status">正在连接</strong></div>
           <div class="runtime-status-item"><small>云连接</small><strong id="connection">正在读取</strong></div>
-          <div class="runtime-status-item"><small>上传状态</small><strong id="upload-status">正在读取</strong></div>
         </section>
         <div id="metrics" class="metrics"></div>
       </div>
@@ -52,14 +51,14 @@
             <div class="project-space-section">
               <p class="project-field-label">绑定方式</p>
               <div class="project-space-tabs" role="tablist" aria-label="选择绑定方式">
-                <button id="space-mode-create" class="project-space-tab" type="button" role="tab" aria-selected="true" aria-controls="project-space-panel"><span aria-hidden="true">＋</span>新建 Space</button>
-                <button id="space-mode-bind" class="project-space-tab" type="button" role="tab" aria-selected="false" aria-controls="project-space-panel" tabindex="-1"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="m10 13 4-4M8 15l-1 1a4 4 0 0 1-6-6l4-4a4 4 0 0 1 6 0m2 3 1-1a4 4 0 0 1 6 6l-4 4a4 4 0 0 1-6 0"/></svg>绑定已有 Space</button>
+                <button id="space-mode-bind" class="project-space-tab" type="button" role="tab" aria-selected="true" aria-controls="project-space-panel"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="m10 13 4-4M8 15l-1 1a4 4 0 0 1-6-6l4-4a4 4 0 0 1 6 0m2 3 1-1a4 4 0 0 1 6 6l-4 4a4 4 0 0 1-6 0"/></svg>绑定已有 Space</button>
+                <button id="space-mode-create" class="project-space-tab" type="button" role="tab" aria-selected="false" aria-controls="project-space-panel" tabindex="-1"><span aria-hidden="true">＋</span>新建 Space</button>
               </div>
-              <div id="project-space-panel" role="tabpanel" aria-labelledby="space-mode-create">
+              <div id="project-space-panel" role="tabpanel" aria-labelledby="space-mode-bind">
                 <div class="project-space-entry">
-                  <label id="space-create-field">Space 名称（选填）<input name="spaceName" disabled placeholder="留空使用项目文件夹名" autocomplete="off" aria-describedby="project-space-help"></label>
-                  <label id="space-bind-field" hidden>Space<select name="spaceId" disabled aria-describedby="project-space-help"><option value="">选择 Space</option></select></label>
-                  <button type="submit" disabled><span id="project-submit-label">新建并绑定</span></button>
+                  <label id="space-create-field" hidden>Space 名称（选填）<input name="spaceName" disabled placeholder="留空使用项目文件夹名" autocomplete="off" aria-describedby="project-space-help"></label>
+                  <label id="space-bind-field">Space<select name="spaceId" required disabled aria-describedby="project-space-help"><option value="">选择 Space</option></select></label>
+                  <button type="submit" disabled><span id="project-submit-label">绑定 Space</span></button>
                 </div>
                 <p id="project-space-help" class="hint" role="status" hidden></p>
               </div>
@@ -148,7 +147,7 @@
     <div class="viewer-drawer-header"><div><p id="memory-context" class="hint"></p><h2 id="memory-entry-title" tabindex="-1">Topic 详情</h2>
       <dl class="memory-topic-times"><div><dt>Topic ID</dt><dd id="memory-topic-id"></dd></div><div><dt>创建时间</dt><dd id="memory-created"></dd></div><div><dt>更新时间</dt><dd id="memory-updated"></dd></div></dl></div><button id="close-memory" type="button" class="text-button drawer-close" aria-label="关闭 Topic 详情">×</button></div>
     <div class="viewer-drawer-body">
-      <p id="memory-summary"></p>
+      <div id="memory-summary"></div>
       <div class="memory-detail-controls"><div id="memory-types" role="group" aria-label="记录分类"></div><button id="refresh-memory-entries" type="button" class="text-button"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5"/><path d="M6.1 7a7 7 0 0 1 11.6-1L20 9M4 15l2.3 3A7 7 0 0 0 17.9 17"/></svg><span>刷新</span></button></div>
       <div id="memory-detail-notice" class="notice error" role="alert" hidden></div>
       <div id="memory-entries" aria-live="polite"></div><div id="memory-entry-pages"></div>

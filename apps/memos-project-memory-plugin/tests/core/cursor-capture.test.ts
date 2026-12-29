@@ -1,7 +1,7 @@
 import { cloudMessages } from '../../src/cloud/message-ids.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, writeFile, appendFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, writeFile, appendFile, rm } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { dirname, join } from 'node:path';
@@ -134,7 +134,7 @@ test('Cursor preserves third-party Skill reads and uploads unresolved calls with
   }
 });
 
-test('Cursor keeps pause-overlapping rounds local across restart and exposes them only to a later automatic history selection', async t => {
+test('Cursor keeps legacy pause-overlapping rounds local after upgrade and exposes them to a later history selection', async t => {
   const f = await fixture(t);
   const nativeTimes = new Map<string, string>();
   const timed = (role: string, text: string) => {
@@ -150,13 +150,14 @@ test('Cursor keeps pause-overlapping rounds local across restart and exposes the
     await f.hook('stop', { status: 'completed' }, key);
   };
   await submit('crossing');
-  f.service.configure({ paused: true });
+  const pausedAt = Date.now();
   await finish('crossing');
   await submit('paused');
   await f.hook('stop', { status: 'completed' }, 'paused');
-  await f.service.sync();
+  const configPath = f.service.config.path;
+  await writeFile(configPath, JSON.stringify({ ...JSON.parse(await readFile(configPath, 'utf8')), paused: true,
+    uploadPauses: [{ start: pausedAt }] }));
   f.restart();
-  f.service.configure({ paused: false });
   await appendFile(f.path, line(timed('assistant', 'paused answer')) + line({ type: 'turn_ended', status: 'success' }));
   await f.service.sync();
   assert.equal(f.uploads.length, 0);

@@ -311,9 +311,7 @@ const wireBudget = (limit: number) => uploadBudget(limit, 'user', { id: 'session
       assert.throws(()=>deliveries.resolveReview({...review,spaceId:'other',decision}));
       assert.throws(()=>deliveries.resolveReview({...review,decision:'invalid'}));
       t.mock.timers.enable({apis:['Date'],now:Date.now()+3000});
-      f.service.configure({uploadMaxTokens:180,paused:true});
-      if(decision==='retry') assert.throws(()=>deliveries.resolveReview({...review,decision}));
-      f.service.configure({paused:false});
+      f.service.configure({uploadMaxTokens:180});
       if(decision==='retry') {
           const full=t.mock.method(deliveries,'canQueue',()=>false);
           assert.throws(()=>deliveries.resolveReview({...review,decision}));

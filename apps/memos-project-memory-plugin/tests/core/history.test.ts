@@ -514,12 +514,12 @@ import { captureUploads } from '../helpers/capture-uploads.ts';
    const project=await service.bindProject({hostProjectId,spaceId:'A',agentType:'codex-cli'});
    assert.equal(service.store.row('SELECT phase FROM auto_history_jobs')?.phase,'scan');
    assert.equal(service.store.rows('SELECT id FROM traces').length,0);
-   let pauseAfterFirst = true;
    const imported: string[][] = [];
    const { call, uploads } = captureUploads();
+   const next = service.deliveries.nextPending.bind(service.deliveries);
+   t.mock.method(service.deliveries, 'nextPending', () => uploads.length ? undefined : next());
    const send: typeof call = async <T>(endpoint: string, body: unknown) => {
      if (endpoint === 'add/message') {
-       if (pauseAfterFirst) { pauseAfterFirst=false;service.configure({paused:true}); }
        const sessions = service.store.rows('SELECT nativeSessionId FROM sessions ORDER BY nativeSessionId');
        imported.push(sessions.map(row => String(row.nativeSessionId)));
      }
@@ -528,7 +528,6 @@ import { captureUploads } from '../helpers/capture-uploads.ts';
    service.cloud.call=send;
    await service.sync();
    assert.equal(uploads.length,1);assert.deepEqual(imported,[['old']]);
-   assert.equal(service.config.value.paused,true);
    assert.equal(service.store.row('SELECT phase FROM auto_history_jobs')?.phase,'upload');
    const accepted = service.store.rows("SELECT id,messages,attempts,status FROM batches WHERE uploaded=1 ORDER BY id");
    assert.equal(accepted.length,1);
@@ -536,8 +535,6 @@ import { captureUploads } from '../helpers/capture-uploads.ts';
    const manifest = service.store.rows('SELECT * FROM auto_history_sessions ORDER BY position');
    await service.stop();service=new PluginService(data,{home:dir,codexRoots:[sources]});service.cloud.call=send; accountSpaces(service, 'A','B');
    assert.deepEqual(service.store.rows('SELECT * FROM auto_history_sessions ORDER BY position'),manifest);
-   await service.sync();assert.equal(uploads.length,1);
-   service.configure({paused:false});
    await service.sync();
    assert.equal(uploads.length,4);assert.ok(uploads.every(body=>countUploadText(JSON.stringify(body))<=800));
    assert.deepEqual(uploads.map(body=>String(body.messages[0]!.content).slice(0,3)),['old','大大大','大大大','new']);

@@ -110,7 +110,7 @@ test('Pi serializes a segmented tool result before the following trace and store
     server.listen(0,'127.0.0.1'); await once(server,'listening');
     const address = server.address(); assert.ok(address && typeof address !== 'string');
     process.env.MEMOS_PM_URL = 'http://127.0.0.1:' + address.port;
-    service.configure({apiKey:'fixture', paused:true});
+    service.configure({apiKey:'fixture'});
     service.store.bindProject('fixture',home,'space',service.config.value.baseUrl,'pi');
     const session = service.store.registerSession({agentType:'pi',nativeSessionId:'s',cwd:home});
     service.store.startTurn(session.id,'turn');

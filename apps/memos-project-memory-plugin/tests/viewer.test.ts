@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { runInNewContext } from 'node:vm';
+import MarkdownIt from 'markdown-it';
 import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
 
 // viewer
@@ -187,6 +188,7 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
       return nodes.get(selector)!;
     };
     const document = {querySelector: node, querySelectorAll: () => [], createElement: (tag: string) => new Element(tag),
+      createTextNode: (text: string) => Object.assign(new Element('#text'), {textContent: text}),
       createElementNS: (_ns: string, tag: string) => new Element(tag), addEventListener() {}, body: new Element('body')};
     (globalThis as any).document = document;
     // @ts-expect-error viewer intentionally uses plain browser JavaScript
@@ -195,7 +197,7 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
       .replace(/^import .*?;\n/gm, '').replace(/\nreload\(\)\.catch\([\s\S]*$/, '');
     // @ts-expect-error Browser pager is plain JavaScript.
     const { TopicPager } = await import('../viewer/topic-pager.js');
-    const context: any = {...view, TopicPager, document, Date, URLSearchParams, AbortController, AbortSignal,
+    const context: any = {...view, MarkdownIt, TopicPager, document, Date, URLSearchParams, AbortController, AbortSignal,
       setTimeout(callback: () => void) { return timers.push(callback); }, window:{location:{hash:'#memories'},
         addEventListener(name: string, fn: () => Promise<void>) { windowListeners[name] = fn; }},
       fetch: async (path: string, options: RequestInit) => {
@@ -232,9 +234,11 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
   test('overview keeps three metrics and only recent sessions, with no review or diagnostic UI', async () => {
     const html = await readFile(new URL('../viewer/index.html', import.meta.url), 'utf8');
     assert.doesNotMatch(html, /diagnostic-|upload-reviews|attention-list|需关注批次|需处理事项/);
+    assert.equal(html.includes('id="upload-status"'), false);
+    assert.equal(html.includes('id="pause-overview"'), false);
     const session = { id:'one', agentType:'codex-cli', projectId:'p1', title:'今日会话', turnCount:7, updatedAt:'2026-12-24T00:00:00Z' };
     const h = await harness(path => {
-      if (path === '/api/config') return { connectionConfigured:true, paused:false };
+      if (path === '/api/config') return { connectionConfigured:true };
       if (path === '/api/adapters/installed') return [];
       assert.equal(path, '/api/overview');
       return { counts:{active:2,sessions:1286,pending:3,failed:135,retrying:17,expired:15}, cloudDiagnosticCount:8,
@@ -246,44 +250,11 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
     const metrics = h.node('#metrics');
     assert.deepEqual(metrics.querySelectorAll('.number').map(n => n.textContent), ['2','1,286','3']);
     assert.doesNotMatch(metrics.textContent, /需关注|135/);
-    assert.equal(h.node('#upload-status').textContent,'自动上传中');
     const recent = h.node('#recent-sessions');
     assert.match(recent.textContent, /今日会话.*ChatGPT.*示例项目.*7 轮/);
     assert.doesNotMatch(recent.textContent, /仅关联故障|internal error/);
     assert.equal(recent.querySelectorAll('button').length,1);
     assert.ok(!h.requests.some(path => /diagnostics|upload-reviews/.test(path)));
-  });
-
-  test('overview upload control follows saved pause state and is hidden on other pages', async () => {
-    const changes: boolean[] = [];
-    let paused = false;
-    const h = await harness((path, options) => {
-      if (path === '/api/config') {
-        if (options.method === 'PUT') {
-          const body = JSON.parse(String(options.body));
-          assert.deepEqual(body, {paused:!paused});
-          changes.push(body.paused); paused = body.paused;
-        }
-        return { connectionConfigured:true, paused };
-      }
-      if (path === '/api/overview') return {counts:{active:0,sessions:0,pending:0}, projects:[], sessions:[], recent:[]};
-      return path.includes('/topics?') ? topics : [];
-    });
-    h.window.location.hash = '#overview';
-    await h.start();
-    const control = h.node('#pause-overview');
-    assert.equal(h.node('#recent-sessions').textContent,'暂无会话');
-    assert.equal(control.hidden,false);
-    assert.equal(control.textContent,'暂停上传');
-    await control.click();
-    assert.equal(control.textContent,'恢复上传');
-    assert.equal(h.node('#upload-status').textContent,'已暂停');
-    await control.click();
-    assert.deepEqual(changes,[true,false]);
-    assert.equal(control.textContent,'暂停上传');
-    h.window.location.hash = '#memories';
-    await h.start();
-    assert.equal(control.hidden,true);
   });
 
   const oneSpace = [{space_id:'s',space_name:'one',project_roots:[]}];
@@ -638,6 +609,39 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
     assert.equal(h.node('#memory-updated').textContent,'—');
   });
 
+  test('the Topic drawer renders Markdown and keeps user-supplied HTML inert', async () => {
+    const description = [
+      '**Current approach**', '合并到 `upstream/project-memory`。',
+      '', '**Latest progress**', '- 更新 Viewer', '- [详情](https://example.org)',
+      '', '<img src=x onerror="test">', '', '[脚本](javascript:bad) [本地文件](file:///tmp/example)',
+    ].join('\n');
+    const records = [
+      {id:'first', topic_name:'Markdown 示例', topic_description:description, topic_summary:'列表摘要'},
+      {id:'second', topic_name:'只有摘要', topic_summary:'**摘要回退**'},
+      {id:'third', topic_name:'正文为空'},
+    ];
+    const h = await harness(path => path.includes('/topics?') ? page('topic_detail_list', records) : entry('e'));
+    await h.start();
+    await h.click('#memory-spaces', '研发');
+    assert.match(h.node('#memory-topics').textContent, /列表摘要/);
+    assert.doesNotMatch(h.node('#memory-topics').textContent, /Current approach/);
+    await h.click('#memory-topics', 'Markdown 示例');
+    const summary = h.node('#memory-summary');
+    assert.deepEqual(summary.querySelectorAll('strong').map(node => node.textContent), ['Current approach', 'Latest progress']);
+    assert.equal(summary.querySelector('code')?.textContent, 'upstream/project-memory');
+    assert.equal(summary.querySelector('p')?.querySelector('br')?.tagName, 'br');
+    assert.deepEqual(summary.querySelector('ul')?.querySelectorAll('li').map(node => node.textContent), ['更新 Viewer', '详情']);
+    assert.deepEqual(summary.querySelectorAll('a').map(node => node.getAttribute('href')), ['https://example.org']);
+    assert.match(summary.textContent, /<img src=x onerror="test">/);
+    assert.equal(summary.querySelector('img'), null);
+    h.node('#close-memory').click();
+    await h.click('#memory-topics', '只有摘要');
+    assert.equal(summary.querySelector('strong')?.textContent, '摘要回退');
+    h.node('#close-memory').click();
+    await h.click('#memory-topics', '正文为空');
+    assert.deepEqual(summary.children, []);
+  });
+
   test('Topic title search scans the selected Space, updates on input and paginates the matches', async () => {
     const records = Array.from({length: 66}, (_, i) => ({
       id: String(i), topic_name: i >= 52 ? `Release ${i}` : `Topic ${i}`,
@@ -927,6 +931,7 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
     const context: any = { ...view, document, fetch, Date, window: { location: { hash: '' }, scrollTo() {}, addEventListener() {} } };
     runInNewContext(source + `\nglobalThis.testApp = {
     setState(next) { state = next; }, setPage(next) { window.location.hash = '#' + next; }, pageName, openSession, renderSessions, renderAgents,
+    bindingMode() { return projectSpaceMode; },
     agentReload() { reload = renderAgents; },
     selection() { return {project: selectedProject,session: selectedSession,page: tracePage}; }
   };`, context);
@@ -961,6 +966,15 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
     assert.equal(app.pageName(), 'projects');
     app.setPage('overview');
     assert.equal(app.pageName(), 'overview');
+  });
+
+  test('Projects & Spaces puts existing Space binding first and selects it by default', async () => {
+    const html = await readFile(new URL('../viewer/index.html', import.meta.url), 'utf8');
+    const tabs = [...html.matchAll(/id="space-mode-(bind|create)"[^>]*aria-selected="(true|false)"/g)];
+    assert.deepEqual(tabs.map(([, mode, selected]) => [mode, selected]), [['bind', 'true'], ['create', 'false']]);
+    assert.ok(html.includes('role="tabpanel" aria-labelledby="space-mode-bind"'));
+    const { app } = await harness();
+    assert.equal(app.bindingMode(), 'bind');
   });
 
   test('session groups use update dates and late pages cannot overwrite a newer selection', async () => {

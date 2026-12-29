@@ -12,7 +12,6 @@ export interface Config {
     personalDefaults?: Record<string, unknown>;
     apiKey: string;
     authMode: 'none' | 'token' | 'bearer';
-    paused: boolean;
     uploadMaxTokens: number;
     historyLookback: HistoryLookback;
     historyTurnLimit: number;
@@ -70,7 +69,17 @@ export function connectionError(config: Config): string | undefined {
     if (config.authMode !== 'none' && !config.apiKey.trim()) return 'API key is not configured; configure the cloud connection first';
     return undefined;
 }
-type SavedConfig = Config & { cloudCliImported?: boolean; userIdConfirmed?: true; uploadPauses?: { start: number; end?: number }[]; identityMigration?: { previous: string; next: string } };
+type SavedConfig = Config & { cloudCliImported?: boolean; userIdConfirmed?: true; uploadPauses?: { start: number; end: number }[]; identityMigration?: { previous: string; next: string } };
+type LegacyConfig = Omit<SavedConfig, 'uploadPauses'> & {
+    paused?: boolean;
+    uploadPauses?: { start: number; end?: number }[];
+    personalBaseUrl?: string;
+    apiMode?: unknown;
+    cloudProjectId?: unknown;
+    uploadMaxBytes?: unknown;
+    historyUploadConfirmCount?: unknown;
+    uploadUserId?: unknown;
+};
 function serviceUrl(input: string): string {
     if (typeof input !== 'string') throw new Error('Invalid service URL');
     const url = new URL(input);
@@ -103,7 +112,8 @@ export class Configuration {
         mkdirSync(directory, { recursive: true, mode: 0o700 });
         this.path = join(directory, 'config.json');
         const hasSavedConfig = existsSync(this.path);
-        const saved: SavedConfig & { personalBaseUrl?: string; apiMode?: unknown; cloudProjectId?: unknown; uploadMaxBytes?: unknown; historyUploadConfirmCount?: unknown; uploadUserId?: unknown } = hasSavedConfig ? JSON.parse(readFileSync(this.path, 'utf8')) : { userId: defaultUserId, installationId: randomUUID(), baseUrl: defaultBaseUrl, apiKey: '', paused: false };
+        const { paused, uploadPauses, ...saved }: LegacyConfig = hasSavedConfig ? JSON.parse(readFileSync(this.path, 'utf8'))
+            : { userId: defaultUserId, installationId: randomUUID(), baseUrl: defaultBaseUrl, apiKey: '' };
         const hadSplitAddress = Object.hasOwn(saved, 'personalBaseUrl');
         if (hadSplitAddress) {
             saved.baseUrl = legacySetupBaseUrl;
@@ -115,7 +125,10 @@ export class Configuration {
         delete saved.uploadMaxBytes;
         delete saved.historyUploadConfirmCount;
         delete saved.uploadUserId;
-        this.value = saved;
+        // Retain the local-only upload windows from older versions, closing an active pause at upgrade.
+        const upgradedAt = Date.now();
+        const pauses = uploadPauses ?? (paused ? [{ start: 0 }] : []);
+        this.value = { ...saved, uploadPauses: pauses.map(({ start, end }) => ({ start, end: end ?? upgradedAt })) };
         // Import once. A later explicit key clear must not silently restore an old credential.
         const migrateCloudCli = !this.value.cloudCliImported && !hadSplitAddress;
         const legacy = migrateCloudCli && (options.home !== undefined || directory === defaultDataDir()) ? cloudCliConfiguration(options.home ?? homedir()) : { defaults: {} };
@@ -132,8 +145,6 @@ export class Configuration {
         this.value.uploadMaxTokens ??= defaultUploadMaxTokens;
         if (!validLookback(this.value.historyLookback)) this.value.historyLookback = { count: 7, unit: 'days' };
         if (!validTurnLimit(this.value.historyTurnLimit)) this.value.historyTurnLimit = 1_000;
-        // Older installations stored only the switch. The start of an existing pause is unknown.
-        this.value.uploadPauses ??= this.value.paused ? [{ start: 0 }] : [];
         if (this.value.userIdConfirmed !== true && this.value.userId && this.value.userId !== defaultUserId && !this.value.identityMigration) {
             this.value.identityMigration = { previous: connectionIdentity(this.value, this.value.userId), next: connectionIdentity(this.value) };
         }
@@ -196,13 +207,13 @@ export class Configuration {
         personalDefaults?: Record<string, unknown>;
         apiKey?: string;
         authMode?: Config['authMode'];
-        paused?: boolean;
         userId?: string;
         confirmUserIdChange?: string;
         uploadMaxTokens?: number;
         historyLookback?: HistoryLookback;
         historyTurnLimit?: number;
     }) {
+        if (Object.hasOwn(input, 'paused')) throw new Error('The upload pause setting has been removed. Reload the Viewer and try again.');
         if (Object.hasOwn(input, 'uploadMaxBytes')) throw new Error('Upload capacity now uses token counts; use uploadMaxTokens');
         if (Object.hasOwn(input, 'uploadUserId')) throw new Error('Use the shared user ID setting. Reload the Viewer or CLI and try again.');
         if (Object.hasOwn(input, 'apiMode') || Object.hasOwn(input, 'cloudProjectId')) throw new Error('Algorithm protocol and cloud project ID settings are no longer supported; use the engineering API URL');
@@ -224,13 +235,6 @@ export class Configuration {
         if (input.apiKey !== undefined) {
             if (typeof input.apiKey !== 'string' || /[\r\n]/.test(input.apiKey)) throw new Error('Invalid API key');
             next.apiKey = input.apiKey;
-        }
-        if (input.paused !== undefined && !!input.paused !== next.paused) {
-            next.paused = !!input.paused;
-            const time = Date.now();
-            const pauses = next.uploadPauses ?? [];
-            if (next.paused) next.uploadPauses = [...pauses, { start: time }];
-            else next.uploadPauses = [...pauses.slice(0, -1), { start: pauses.at(-1)?.start ?? 0, end: time }];
         }
         if (input.uploadMaxTokens !== undefined) next.uploadMaxTokens = input.uploadMaxTokens;
         if (input.historyLookback !== undefined) next.historyLookback = { count: input.historyLookback.count, unit: input.historyLookback.unit };
