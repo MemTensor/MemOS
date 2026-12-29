@@ -175,3 +175,15 @@ def test_confirm_then_settle_in_one_batch_keeps_the_original_vote_as_evidence():
     hub.write.assert_called_once()
     assert changes["x"]["join"] == "b" and changes["b"]["target_id"] == "ruling"
     assert changes["ruling"]["status"] == 0
+
+
+@pytest.mark.parametrize("topics", [1, [{}]])
+def test_invalid_ruling_scope_returns_feedback_before_retrying(topics):
+    hub = Mock()
+    hub.write.side_effect = [
+        {"actions": [act("overwrite", "a", target_topic_ids=topics)]},
+        {"actions": [act("overwrite", "a")]},
+    ]
+    changes = judge(family(), [], hub=hub)
+    assert "target_topic_ids" in hub.write.call_args.args[2]["validation_error"]
+    assert all(changes[k]["target_id"] == "x" for k in "abc")

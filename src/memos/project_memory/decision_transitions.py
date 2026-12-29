@@ -181,15 +181,6 @@ def resolve_disputes(
                 del changes[vote]
         if not selected:
             continue
-        for parent in selected:
-            topics = {t["id"] for t in known[parent].get("topics", ())}
-            chosen = set(
-                change.get("target_topic_ids") or [t["id"] for t in known[key].get("topics", ())]
-            )
-            if topics & chosen and topics - chosen:
-                raise ModelError(
-                    "dec.status cannot resolve only some Topics. Use modify for a scoped edit."
-                )
         change["resolved_parents"] = sorted(selected)
         for vote, parent in votes.items():
             if parent in selected:
