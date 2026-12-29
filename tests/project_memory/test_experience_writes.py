@@ -273,13 +273,15 @@ def test_split_authorizes_new_evidence_without_requiring_historical_episode(
             add_commit._bound_episodes(cur, changes, plan)
 
 
-def test_invalid_branch_scope_preserves_draft_without_changing_shared_card(cards, space):
+def test_invalid_branch_scope_cannot_insert_a_copy_or_change_shared_card(cards, space):
     share(cards)
     changes = prepare(cards, space, "local", {**change(why="仅限 A"), "topic_ids": ["C"]})
     assert not write(cards, changes)
-    (key,) = changes["draft_entries"]["local"]["entries"]
-    assert key not in ("X", "Y")
-    assert stored(cards, key)["topic_ids"] == ["A"]
+    assert changes["draft_entries"]["local"]["entries"] == []
+    assert changes["draft_entries"]["local"]["dropped"]
+    with cards.transaction(readonly=True) as cur:
+        cur.execute("SELECT id FROM project_entries ORDER BY id")
+        assert [r["id"] for r in cur.fetchall()] == ["X", "Y"]
     assert stored(cards, "X")["extra"]["item_version"] == 1
     assert under(cards, "B")["id"] == "X"
 
@@ -514,15 +516,13 @@ def test_rewrite_preserves_initial_topic_scope_when_model_only_returns_text(card
     assert under(cards, "B")["extra"]["card"]["apply_steps"] == "检查连接池"
 
 
-def test_invalid_rewrite_persists_draft_under_the_original_version_fence(cards, space):
+def test_invalid_rewrite_leaves_stored_card_and_version_unchanged(cards, space):
+    before = stored(cards)
     first = action("X", "update")
-    fallback = prepare(cards, space, "edit", first, retry=first)
-    assert not write(cards, fallback)
-    row = stored(cards)["extra"]
-    assert row["item_version"] == 2
-    assert row["history"][0]["card"]["apply_steps"] == "检查连接池"
-    assert row["card"]["apply_steps"] == "先查连接池上限"
-    assert row["sources"][-1]["conversation_id"] == "edit"
+    changes = prepare(cards, space, "edit", first, retry=first)
+    assert not write(cards, changes)
+    assert changes["draft_entries"]["edit"]["dropped"]
+    assert stored(cards) == before
 
 
 @pytest.mark.parametrize(

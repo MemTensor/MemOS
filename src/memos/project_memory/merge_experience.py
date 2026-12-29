@@ -296,8 +296,8 @@ def _repair_actions(
 ) -> list[dict]:
     """Keep valid siblings and repair only the outstanding candidate(s).
 
-    A malformed confirmation supplies no evidence. If no operation survives across all
-    batches, the caller stores one independent card from the extracted draft.
+    A skipped batch must remain distinct from an explicit no-match, including
+    when the result is checkpointed or combined with other candidate batches.
     """
     accepted = {}
     rewrites = {}
@@ -317,6 +317,7 @@ def _repair_actions(
         )
 
     for attempt in range(1, attempts + 1):
+        failure = None
         try:
             replies = experience.merge(
                 hub,
@@ -328,17 +329,19 @@ def _repair_actions(
                 context=context,
             )
         except ModelOutputError as exc:
-            report("fallback", exc)
-            break
+            failure = exc
+            replies = []
         except ModelError as exc:
             report("propagate", exc)
             raise
         available = {c.id: c for c in pending}
         previous = rewrites.copy()
         invalid = set()
-        unaddressed = False
-        failure = None
-        for reply in replies if isinstance(replies, list) and replies else [None]:
+        unaddressed = not isinstance(replies, list) or not replies
+        if unaddressed:
+            failure = failure or ModelError("exp.merge requires a non-empty array")
+            replies = []
+        for reply in replies:
             try:
                 if not isinstance(reply, dict):
                     raise ModelError("exp.merge returned an incomplete action")
@@ -394,42 +397,36 @@ def _repair_actions(
             except ModelError as exc:
                 item = reply if isinstance(reply, dict) else {}
                 target = item.get("target_id")
-                if item.get("action") == EXP_CONFIRM:
-                    report("fallback", exc)
-                    continue
                 failure = exc
                 if isinstance(target, str) and target in available:
                     invalid.add(target)
                 else:
                     unaddressed = True
+        if rewrites:
+            # A partial correction may silently omit another pending edit.
+            invalid.update(rewrites)
+            failure = failure or ModelError("exp.merge omitted a requested rewrite")
         if failure is None:
             break
         remaining = [
             c for c in pending if c.id not in accepted and (unaddressed or c.id in invalid)
         ]
         if not remaining or attempt == attempts:
-            report("fallback", failure)
+            report("skip", failure)
             logger.warning(
-                "Invalid experience action fallback index=%d count=%d attempt=%d",
+                "Invalid experience action skipped index=%d count=%d attempt=%d",
                 index,
                 len(pending),
                 attempt,
             )
-            break
+            return [*accepted.values(), {"action": "dropped"}]
         report("retry", failure)
-        feedback = str(failure)
+        feedback = (
+            "Return a non-empty JSON array of Experience actions."
+            if isinstance(failure, ModelOutputError)
+            else str(failure)
+        )
         pending = remaining
-    # Only the initial, scoped operation can authorize an edit. Never take a
-    # destination or text from a failed rewrite, even when it returns a valid ID.
-    for target, edit in rewrites.items():
-        accepted[target] = {
-            "target_id": target,
-            "action": edit["action"],
-            "target_revision_id": edit.get("target_revision_id"),
-            "split_topics": edit["split_topics"],
-            "card": {k: getattr(card, k) for k in MERGE_CARD_FIELDS if getattr(card, k)},
-            "reason": edit["action"],
-        }
     return list(accepted.values())
 
 
@@ -455,6 +452,7 @@ def _merge_batch(
     return memo(
         "exp.merge",
         [
+            2,  # Earlier checkpoints could include edits synthesized from the draft.
             experience.merge_payload(card, batch, quote=quote, context=context),
             [candidate.topic_ids for candidate in batch],
         ],
@@ -655,10 +653,12 @@ def _prepare_experience(
     # A plain add reports a miss in one batch. An evidence veto requires a separate
     # card even if another batch matched. Keep all opposed targets for their sources.
     separate = False
+    dropped = False
     blocked = ""
     for reply in replies:
         action = reply["action"]
-        if action == "dropped":  # Checkpoints written before draft fallback.
+        if action == "dropped":
+            dropped = True
             continue
         if reply.get("target_id") in unavailable and action != EXP_ADD:
             logger.info(
@@ -691,8 +691,9 @@ def _prepare_experience(
             if scope := reply.get("split_topics"):
                 edit["split_topics"] = scope
         operations.append((action, target, merged, reply["reason"] or guard_reason))
-    # A prior successful match still suppresses ordinary adds on a partial retry.
-    missed = not operations and not draft.get("committed_entry_ids")
+    # A plain add is a miss in one batch only. An exhausted batch leaves
+    # matching unresolved, so it cannot authorize inserting the original card.
+    missed = not dropped and not operations and not draft.get("committed_entry_ids")
     if missed or (separate and not any(op[0] == "add_opposed" for op in operations)):
         operations.append((EXP_ADD, None, None, blocked))
     author = draft["authors"][0]
