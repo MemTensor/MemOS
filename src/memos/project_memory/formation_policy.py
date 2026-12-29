@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from memos.project_dbs.evidence import source_records
+from memos.project_memory import config
 
 from .types import as_list
 
@@ -13,8 +14,8 @@ if TYPE_CHECKING:
     from collections.abc import Iterable
 
 
-COLD_TOPICS = 5
-MATURE_TOPICS = 25
+COLD_TOPICS = config.COLD_TOPICS
+MATURE_TOPICS = config.MATURE_TOPICS
 
 
 def participant_topic_counts(episodes: list[dict], topics: Iterable[dict]) -> dict[str, int]:
@@ -44,7 +45,7 @@ def participant_topic_counts(episodes: list[dict], topics: Iterable[dict]) -> di
 
 
 def maturity(count: int | None) -> float:
-    """Transition over twenty additional Topics. Unknown owners keep the original policy."""
+    """Interpolate between cold and mature participation. Unknown owners keep the original policy."""
     if count is None or count >= MATURE_TOPICS:
         return 1.0
     return max(0, count - COLD_TOPICS) / (MATURE_TOPICS - COLD_TOPICS)

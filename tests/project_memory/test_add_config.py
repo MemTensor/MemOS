@@ -27,3 +27,26 @@ def test_episode_limits_are_independent_of_extraction(monkeypatch):
     assert CloseRules.from_env().max_characters == 34
     assert CloseRules().max_characters == 2 * config.EPISODE_MAX_TOKENS
     assert ChunkSettings() == ChunkSettings.from_limits()
+
+
+def test_topic_recall_and_routing_use_shared_thresholds():
+    from memos.project_memory import add_algorithm, add_index, add_merge, entry_routing
+
+    for recall in (add_index.ranked_topics, add_algorithm.recall_candidates):
+        assert signature(recall).parameters["limit"].default == config.TOPIC_RECALL_LIMIT
+    assert f"{config.SHARED_ENTRY_CONFIDENCE:.2f}" in add_merge._ROUTING_RULES
+    assert entry_routing._SHARED_CONFIDENCE == config.SHARED_ENTRY_CONFIDENCE
+
+
+def test_assignment_channel_weights_affect_ranking(monkeypatch):
+    from memos.project_memory.add_algorithm import recall_candidates
+
+    episode = {"space_id": "s", "episode_summary": "exports"}
+    topics = [
+        {"id": "a", "space_id": "s", "topic_name": "exports"},
+        {"id": "b", "space_id": "s", "topic_name": "unrelated"},
+    ]
+    monkeypatch.setitem(config.TOPIC_RECALL_WEIGHTS, "index", 10.0)
+    assert recall_candidates(episode, topics, [(1, topics[1])])[0]["id"] == "b"
+    monkeypatch.setitem(config.TOPIC_RECALL_WEIGHTS, "index", 0.1)
+    assert recall_candidates(episode, topics, [(1, topics[1])])[0]["id"] == "a"

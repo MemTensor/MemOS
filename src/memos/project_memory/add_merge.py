@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 from memos.exceptions import MemOSError
 from memos.project_dbs.evidence import source_records
 from memos.project_dbs.postgres_writer import stable_entry_id
+from memos.project_memory import config
 from memos.project_memory._input_language import INPUT_PATTERNS, INPUT_TERMS
 
 from .add_entry_fields import experience_retired
@@ -86,7 +87,7 @@ def unfiled_topic_snapshot(space_id: str) -> dict:
     }
 
 
-_SECTION_TARGET = 200  # Characters of prose, separate from the storage budget in units.
+_SECTION_TARGET = config.OVERVIEW_SECTION_CHARS
 _DESCRIPTION_PREFIXES = {
     "approach_prefix": "**Current approach**",
     "progress_prefix": "**Latest progress**",
@@ -886,11 +887,11 @@ def _fallback(topic: dict) -> dict[str, str]:
     return {"summary": summary or identity, "description": description or identity}
 
 
-_ROUTING_RULES = """## Assess each draft separately
+_ROUTING_RULES = f"""## Assess each draft separately
 Identify this Topic's deliverable. Use each draft's own content and quote to assess membership.
 Never assign all drafts solely by their Episode. Exclude unrelated material from the overview.
 confidence ranges from 0 to 1. Use 0 for unrelated items, below 0.5 for indirect or uncertain
-links, and 0.90 or higher only when the source explicitly identifies this Topic.
+links, and {config.SHARED_ENTRY_CONFIDENCE:.2f} or higher only when the source explicitly identifies this Topic.
 A shared conversation, file, release, dependency or incidental mention is insufficient.
 Normally assign one Topic and leave joint_object empty. Only if one item explicitly covers
 multiple deliverables, copy the shortest name identifying this Topic verbatim from quote.
@@ -1069,8 +1070,8 @@ def topic_metadata(
     protect_summary = "summary" in room and bool((topic.get("topic_summary") or "").strip())
     request_failures = 0
     inputs = dict(material)
-    for attempt in (1, 2):
-        action = "retry" if attempt == 1 else "fallback"
+    for attempt in range(1, config.OVERVIEW_ATTEMPTS + 1):
+        action = "retry" if attempt < config.OVERVIEW_ATTEMPTS else "fallback"
         try:
             metadata = hub.write("episode.metadata", prompt, {**inputs, "briefing": briefing})
         except ModelError as exc:
@@ -1089,7 +1090,7 @@ def topic_metadata(
             if isinstance(exc, ModelRequestError):
                 request_failures += 1
                 # Keep the provider retry window only if neither request reached the model.
-                if request_failures == 2:
+                if request_failures == config.OVERVIEW_ATTEMPTS:
                     raise
             continue
         if isinstance(metadata, dict):

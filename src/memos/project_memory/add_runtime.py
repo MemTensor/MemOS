@@ -28,6 +28,7 @@ from memos.llms.usage import EMBEDDING, expect_usage
 from memos.log import get_logger
 from memos.project_dbs.exceptions import LeaseLostError
 from memos.project_dbs.pool import is_pool_busy, wait_for_capacity
+from memos.project_memory import config
 
 from .add_acceptance import AddAcceptance
 from .add_algorithm import (
@@ -72,7 +73,7 @@ if TYPE_CHECKING:
     from .judge import ModelHub
 
 logger = get_logger(__name__)
-_PLANNING_RETRIES = 3
+_PLANNING_RETRIES = config.FORMATION_PLANNING_RETRIES
 
 
 def _formation_result(results: list[dict], *, isolated: bool = False) -> dict[str, Any]:
