@@ -297,57 +297,8 @@ def _judge(
         return changes, parts or {}
 
     def finish() -> dict:
-        # The first plan may have identified the parent even if its body or
-        # supporting references failed. A malformed correction cannot lose S2.
-        remaining = {}
-        for key in sorted(pending):
-            parent = rewrites.get(key) or known[key].get("required_target")
-            if (
-                parent
-                and parent in known
-                and parent not in accepted
-                and parent not in remaining
-                and key not in invalid
-            ):
-                row = {
-                    "write_type": "overwrite",
-                    "status": ACTIVE,
-                    "reason": "Use incoming draft after failed revision.",
-                    "target_id": None,
-                    "target_mode": known[key].get("required_mode", "latest"),
-                }
-                previous = next(
-                    (
-                        a
-                        for a in feedback.get("previous_actions", [])
-                        if isinstance(a, dict) and a.get("id") == key
-                    ),
-                    {},
-                )
-                for field in ("target_mode", "target_topic_ids", "topic_change_quote"):
-                    if previous.get(field) is not None:
-                        row[field] = previous[field]
-                if known[key].get("required_mode"):
-                    row["target_mode"] = known[key]["required_mode"]
-                pair = {
-                    key: row,
-                    parent: {
-                        "status": ARCHIVED,
-                        "reason": _ordered_reason(retired=True),
-                        "target_id": key,
-                    },
-                }
-                try:
-                    _validate_writes(pair, known, {key})
-                except ModelError:
-                    pass
-                else:
-                    remaining.update(pair)
-                    if dependencies is not None:
-                        dependencies[key] = [parent]
-                    continue
-            remaining[key] = discard(key)
-        return {**accepted, **remaining}
+        # A failed correction grants no permission to create or replace a rule.
+        return {**accepted, **{key: discard(key) for key in sorted(pending)}}
 
     for attempt in range(retries + 1):
         invalid = set()
@@ -1306,10 +1257,19 @@ def plan_status(
                 split, judged = bind_references(split, judged, by_label.keys() | retained.keys())
                 retained.update(split)
             changes.update(judged)
-    # A rejected operation cannot touch an unrelated target. Persist the
-    # incoming draft independently when there is no usable replacement edge.
     for label, change in list(changes.items()):
-        if "reject" in change:
+        if "failure_code" in change:
+            row = rows.pop(by_label[label])
+            extra.setdefault("rejected", {})[row["draft_id"]] = {
+                "episode_id": row["episode_id"],
+                "kind": "decision",
+                "entries": [],
+                "failure_code": change["failure_code"],
+                "rejection_reason": change["reject"],
+            }
+            del changes[label]
+        elif "reject" in change:
+            # Legacy explicit rejection is distinct from a failed write operation.
             changes[label] = standalone_draft()
     joins = {by_label[k]: by_label[c["join"]] for k, c in changes.items() if "join" in c}
     if joins:

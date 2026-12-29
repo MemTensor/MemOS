@@ -232,7 +232,7 @@ def test_reject_on_attached_topic_preserves_active_decision(add_store, project_d
 
 
 @pytest.mark.parametrize("attached", [False, True])
-def test_exhausted_and_rejected_decisions_are_all_persisted(
+def test_exhausted_actions_are_skipped_across_retries(
     add_store, project_db, space, attached, caplog, monkeypatch
 ):
     from memos.project_memory import add_merge
@@ -283,14 +283,14 @@ def test_exhausted_and_rejected_decisions_are_all_persisted(
     assert episode["stage"] == 5 and not episode.get("error")
     assert [c.args[0] for c in hub.write.call_args_list].count("dec.status") == 2
     assert not receipt.get("rejected_decisions")
-    assert not receipt.get("failed_decisions")
-    assert "DECISION_VALIDATION_FAILED" not in receipt["warnings"]
+    assert list(receipt["failed_decisions"].values()) == ["DECISION_VALIDATION_FAILED"]
+    assert "DECISION_VALIDATION_FAILED" in receipt["warnings"]
     with add_store.transaction(readonly=True) as cur:
         cur.execute(
             "SELECT count(*) AS n FROM project_entries WHERE entry_type='decision' AND content=%s",
             (RULE,),
         )
-        assert cur.fetchone()["n"] == 1
+        assert cur.fetchone()["n"] == 0
     assert "DECISION_VALIDATION_FAILED" in caplog.text
     assert not receipt.get("entries_failed")
     if attached:

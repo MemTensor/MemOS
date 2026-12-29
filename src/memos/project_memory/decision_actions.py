@@ -158,7 +158,7 @@ def normalize_writes(result: dict, pending: set, inputs: dict) -> dict:
 
 
 def discard(key: str, *, join: bool = False, code: str = "DECISION_VALIDATION_FAILED") -> dict:
-    """Reject only the invalid action. The planner can still insert the draft."""
+    """Return a terminal failure for the invalid draft only."""
     kind = "join" if join else "write"
     logger.warning(
         "s4_invalid_action entry_type=decision id=%s action=%s reason=%s invalid_operation=true",
@@ -204,16 +204,13 @@ def independent_actions(
             try:
                 changes, parts = validate({**plan, "actions": base}, remaining)
             except ModelError:
-                accepted.update({key: discard(key, join=True) for key in joins})
                 continue
             for key, join in joins.items():
                 try:
                     checked, _ = validate({**plan, "actions": [*base, join]}, remaining | {key})
                     changes[key] = checked[key]
-                except (JoinPlanError, SelectionPendingError):
-                    continue
                 except ModelError:
-                    changes[key] = discard(key, join=True)
+                    continue
         parts, changes = bind_references(parts, changes, pending | retained.keys())
         accepted.update(changes)
         retained.update(parts)
