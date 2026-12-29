@@ -189,15 +189,26 @@ class SourceVectors:
             ]
             if not turns:
                 return 0
-            summaries = [self._turn_text(rebuild_messages(groups[key])) for key in turns]
-            turn_vectors = self._vectors(summaries, isolate=not foreground)
+            # A continuation invalidates the old vector even if both fragments
+            # are blank. Only the complete Turn can tell whether it needs a vector.
+            summaries = {}
+            for key in turns:
+                text = self._turn_text(rebuild_messages(groups[key]))
+                if text:
+                    summaries[key] = text
+            turn_vectors = self._vectors(list(summaries.values()), isolate=not foreground)
 
             # Do not hold row locks over provider calls. Discard a whole turn if any
             # fragment was replaced, removed or appended while the model was running.
             cur.execute(sql.LOCK_VECTOR_VERSIONS, _columns(turns))
             current = _versions(cur.fetchall())
             valid = {key for key in versions if versions[key] == current.get(key)}
-            by_turn = {key: v for key, v in zip(turns, turn_vectors, strict=True) if key in valid}
+            empty = [key for key in turns if key in valid and key not in summaries]
+            if empty:
+                cur.execute(sql.SKIP_EMPTY_TURN_VECTORS, _columns(empty))
+            by_turn = {
+                key: v for key, v in zip(summaries, turn_vectors, strict=True) if key in valid
+            }
             self.db.set_turn_vectors(cur, by_turn, MAX_ATTEMPTS)
         done = sum(v is not None for v in by_turn.values())
         if done:
@@ -212,12 +223,15 @@ class SourceVectors:
     def _turn_text(self, messages: list[dict]) -> str:
         """The text a Turn's vector is made from: a model summary in `summary` mode, else the
         rule skeleton (the default). A failed summary falls back to the skeleton."""
+        skeleton = turn_skeleton(messages)
+        if not skeleton:
+            return ""
         if embed_mode(self.mode) == "summary" and self.hub is not None:
             try:
                 result = self.hub.write(
                     "turn.summary",
                     _TURN_SUMMARY_PROMPT,
-                    placeholders={"{turn}": turn_skeleton(messages)},
+                    placeholders={"{turn}": skeleton},
                 )
                 text = str(result.get("turn_summary") or result.get("summary") or "").strip()
                 if text:
@@ -226,7 +240,7 @@ class SourceVectors:
                 logger.warning(
                     "Project turn summary failed (%s); using the skeleton", type(exc).__name__
                 )
-        return turn_skeleton(messages)[:EMBED_CHARS]
+        return skeleton[:EMBED_CHARS]
 
     def _vectors(self, texts: list[str], *, isolate: bool) -> list[list[float] | None]:
         """Only split input errors on the timer. Never fan out a service outage."""

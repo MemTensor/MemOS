@@ -2586,6 +2586,11 @@ SELECT {MESSAGE_COLS}, m.xmin::text AS version FROM messages m JOIN ready
 LOCK_VECTOR_VERSIONS = f"""SELECT m.project_id, m.conversation_key, m.turn_seq, m.id,
     m.xmin::text AS version FROM messages m JOIN {_VECTOR_KEYS}
     USING (project_id, conversation_key, turn_seq) {_VECTOR_ORDER} FOR UPDATE OF m"""
+SKIP_EMPTY_TURN_VECTORS = f"""UPDATE messages m
+    SET turn_embedding = NULL, turn_embed_status = 'done', update_time = clock_timestamp()
+    FROM {_VECTOR_KEYS}
+    WHERE m.project_id = k.project_id AND m.conversation_key = k.conversation_key
+      AND m.turn_seq = k.turn_seq AND m.turn_embed_status IN ('pending', 'failed')"""
 VECTOR_TIMEOUTS = """SET LOCAL idle_in_transaction_session_timeout = '30s';
     SET LOCAL lock_timeout = '1s'"""
 
