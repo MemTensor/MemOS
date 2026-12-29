@@ -337,6 +337,7 @@ Return only JSON. Use input IDs. Check that no id has two actions.
   the rule: archive that objection targeting the NEW conflict. Point the new
   conflict to the SAME active parent. Keep the parent unchanged. In selection,
   match the active parent only. Never use this for another member's disagreement.
+  For a shared objection the writer keeps the other members on their original position.
 - Check each continuing condition against the earlier policy and its evidence.
   Keep exclusive lists explicitly exclusive unless revoked. Check each exclusion.
   Include no fields beyond those shown.

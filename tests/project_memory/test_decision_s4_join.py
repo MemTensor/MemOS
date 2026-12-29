@@ -239,3 +239,89 @@ def test_join_objection_keeps_both_members_on_the_vote_through_ruling(setup, set
     assert child["user_ids"] == ["bob", "dan"]
     assert [s["user_ids"] for s in child["extra"]["sources"]] == [["bob"], ["dan"]]
     assert not reader.get(Scope(tenant, (space,)), final["id"]).get("conflicts")
+
+
+@pytest.mark.parametrize("leave_first", [False, True])
+@pytest.mark.parametrize("switch", ["active", "amend"])
+def test_switching_member_leaves_the_other_vote_open(setup, switch, leave_first):
+    store, _, reader, tenant, space, _ = setup
+    seed = prepare(store, member(store, space, "seed", 1, "Limit 60 seconds"))
+    db.commit(store, seed)
+    first = db.stage if leave_first else member
+    second = member if leave_first else db.stage
+    vote = prepare(
+        store,
+        first(store, space, "bob", 2, "Limit 90 seconds"),
+        lambda old, key: [db.change(key, "conflict", old[0]["id"])],
+    )
+    db.commit(store, vote)
+    support = prepare(
+        store,
+        second(store, space, "dan", 3, "I support 90 seconds"),
+        lambda old, key: [join(key, old[1]["id"])],
+    )
+    db.commit(store, support)
+
+    def update(old, key):
+        if switch == "active":
+            return [join(key, old[0]["id"])]
+        return [db.change(old[1]["id"], "archived", key), db.change(key, "conflict", old[0]["id"])]
+
+    text = "I confirm 60 seconds" if switch == "active" else "I now prefer 75 seconds"
+    plan = db.stage(store, space, "switch", 4, text)
+    edit = prepare(store, plan, update)
+    assert not db.commit(store, edit).get("entries_failed")
+    assert not db.commit(store, edit).get("entries_failed")
+    result = reader.get(Scope(tenant, (space,)), root_of(seed))
+    assert result["content"] == "Limit 60 seconds"
+    assert len(result["conflicts"]) == (2 if switch == "amend" else 1)
+    kept = next(c for c in result["conflicts"] if c["content"] == "Limit 90 seconds")
+    assert kept["user_ids"] == (["dan"] if leave_first else ["bob"])
+    assert [s["user_ids"] for s in kept["sources"]] == [kept["user_ids"]]
+    assert kept["sources"][0]["message_id"] == ("dan" if leave_first else "bob")
+    assert "user" in result["history"][0]["user_ids"]
+    if switch == "amend":
+        assert result["conflicts"][-1]["user_ids"] == ["user"]
+    else:
+        assert result["user_ids"] == ["seed", "user"]
+
+
+def test_support_and_withdrawal_in_one_commit_leave_new_supporter(setup, monkeypatch):
+    store, plan = _same_batch_plan(
+        setup, monkeypatch, False, "I support 90 seconds", "I confirm 60 seconds"
+    )
+    space = plan["space_id"]
+    episode = plan["assignments"][0]["episodes"][0]
+    episode["drafts"][0].update(authors=["dan"], origin_task_id="support")
+    episode["drafts"][0]["chat_time"] = db.event("support", 3)["chat_time"]
+    episode["drafts"][1]["chat_time"] = db.event("withdraw", 4)["chat_time"]
+    from memos.project_memory.add_store import json_value
+
+    with store.transaction() as cur:
+        cur.execute("UPDATE messages SET task_id='support' WHERE message_id='both'")
+        cur.execute(
+            """UPDATE add_jobs SET drafts=%s, task_ids='{support,task}',
+            organize_result=jsonb_set(organize_result,'{task_owners,support}',%s)
+                || '{"task_ranges":{"support":[1,1],"task":[2,2]}}'::jsonb
+            WHERE episode_id='both'""",
+            (json_value(episode["drafts"]), json_value({"user_id": "dan"})),
+        )
+    plan["assignments"][0]["episodes"][0] = store.load_episode("both")
+    seed = prepare(store, member(store, space, "seed", 1, "Limit 60 seconds"))
+    db.commit(store, seed)
+    vote = prepare(
+        store,
+        db.stage(store, space, "bob", 2, "Limit 90 seconds"),
+        lambda old, key: [db.change(key, "conflict", old[0]["id"])],
+    )
+    db.commit(store, vote)
+    hub = Mock()
+    hub.write.return_value = {
+        "actions": [join("d2", "d1"), join("d3", "d0")],
+        "partial_replacements": [],
+    }
+    changes = prepare_merge(hub, plan, store=store)
+    assert not db.commit(store, changes).get("entries_failed")
+    with store.transaction(readonly=True) as cur:
+        cur.execute("SELECT user_ids FROM project_entries WHERE status=2")
+        assert [row["user_ids"] for row in cur.fetchall()] == [["dan"]]

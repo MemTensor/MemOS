@@ -220,7 +220,7 @@ def _combine(root: dict, confirmations: list[dict]) -> dict:
 
 
 def apply_joins(
-    cur: Any, space: str, joins: dict, pending: dict, eligible: set, changes: dict
+    cur: Any, space: str, joins: dict, pending: dict, eligible: dict, changes: dict
 ) -> set[str]:
     """Under the Space lock, combine each root once using only verified incoming drafts."""
     from .add_merge import StaleSnapshot
@@ -233,7 +233,7 @@ def apply_joins(
     existing = grouped.keys() - pending.keys()
     # A later validated window may archive the very rule confirmed earlier.
     # Append before the retirement, never transfer the vote to its successor.
-    if existing - eligible or any(
+    if existing - eligible.keys() or any(
         changes[k]["status"] != EntryStatus.ARCHIVED for k in existing.intersection(changes)
     ):
         raise StaleSnapshot("dec.status join target no longer active")
@@ -256,6 +256,10 @@ def apply_joins(
             root.update(combined)
             continue
         combined = _combine(parents[target], confirmations)
+        # A different member may withdraw in this same transaction.
+        if eligible[target]["status"] == EntryStatus.CONFLICT:
+            eligible[target]["user_ids"] = combined["user_ids"]
+            eligible[target]["extra"].update(combined["extra"])
         affected.update(combined["topic_ids"])
         cur.execute(
             sql.APPEND_DECISION_CONFIRMATIONS,
@@ -280,6 +284,51 @@ def confirmed(content: str, witness: str) -> bool:
         return True
     clauses = [s.strip() for s in re.split(r"[。；;！？!?\n]|\.(?=\s|$)", content)]
     return not witness.strip().isnumeric() and clauses.count(witness.strip()) == 1
+
+
+def continue_objection(cur: Any, space: str, vote: dict, leaving: list[str]) -> None:
+    """Archive the original group intact and carry forward only continuing supporters."""
+    from .add_merge import StaleSnapshot
+
+    remaining = [user for user in vote["user_ids"] if user not in leaving]
+    if not remaining:
+        return
+    # The original row owns its delivery IDs and complete confirmation history.
+    # The continuing vote must not claim those IDs again on Formation replay.
+    extra = vote["extra"]
+    sources = []
+    for source in extra.get("sources", []):
+        if source.get("type") == "supporting":
+            continue
+        users = [u for u in source.get("user_ids", []) if u in remaining]
+        if users:
+            sources.append({**source, "user_ids": users})
+    if not sources:
+        raise StaleSnapshot("dec.status continuing objection lost its evidence")
+    primary = sources[0]
+    primary["type"] = "primary"
+    key = stable_entry_id("decision", f"continuing:{space}:{vote['id']}")
+    data = {
+        "sources": sources,
+        "supersedes": [vote["id"]],
+        "episode_id": primary.get("episode_id"),
+        "conversation_id": primary.get("conversation_id"),
+        "user_labels": {u: s.get("author_name") or u for s in sources for u in s["user_ids"]},
+        **({"subject": extra["subject"]} if extra.get("subject") else {}),
+    }
+    cur.execute(
+        sql.CONTINUE_OBJECTION,
+        (
+            key,
+            primary.get("chat_time") or vote["chat_time"],
+            remaining,
+            json_value(data),
+            space,
+            vote["id"],
+        ),
+    )
+    if cur.rowcount != 1:
+        raise StaleSnapshot("dec.status lost shared objection")
 
 
 def apply_existing_joins(
@@ -376,14 +425,25 @@ def apply_existing_joins(
                 vote
                 and vote["status"] == EntryStatus.CONFLICT
                 and vote["parent_decision_id"] == target
-                and vote["user_ids"] == row["user_ids"]
+                and row["user_ids"][0] in vote["user_ids"]
                 and time_key(vote["chat_time"]) < time_key(row["chat_time"])
+                and not any(
+                    row["user_ids"][0] in s.get("user_ids", [])
+                    and s.get("type") == "confirmation"
+                    and time_key(s.get("chat_time")) >= time_key(row["chat_time"])
+                    for s in vote["extra"].get("sources", [])
+                )
             ):
-                updates[item] = {
-                    "status": EntryStatus.ARCHIVED,
-                    "target_id": target,
-                    "reason": "The objecting member subsequently confirmed this rule.",
-                }
+                change = updates.setdefault(
+                    item,
+                    {
+                        "status": EntryStatus.ARCHIVED,
+                        "target_id": target,
+                        "reason": "The objecting member subsequently confirmed this rule.",
+                        "leaving": [],
+                    },
+                )
+                change["leaving"].extend(row["user_ids"])
     part = {
         "rows": {k: batch["rows"][k] for k in existing},
         "snapshot": _snapshot(prior),

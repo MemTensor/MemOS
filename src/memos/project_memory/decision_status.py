@@ -37,6 +37,7 @@ from .decision_join import (
     JoinPlanError,
     apply_joins,
     confirmed,
+    continue_objection,
     joined_replays,
     objection_replays,
     validate_joins,
@@ -1512,10 +1513,10 @@ def apply_status(
             }
     attach_sources(cur, space, pending, changes, witnesses)
     if joins := batch.get("joins"):
-        eligible = active | {
-            r["id"]
+        eligible = {
+            r["id"]: r
             for r in prior
-            if r["status"] == ARCHIVED
+            if r["status"] in (ACTIVE, ARCHIVED)
             or (r["status"] == CONFLICT and r["parent_decision_id"] in active)
         }
         affected.update(apply_joins(cur, space, joins, pending, eligible, changes))
@@ -1593,7 +1594,10 @@ def apply_status(
         metadata = _metadata(c, links.get(key))
         if known[key]["status"] == CONFLICT:
             metadata["objection_to"] = known[key]["parent_decision_id"]
+            if c.get("leaving"):
+                continue_objection(cur, space, known[key], c["leaving"])
             if changes.get(owner, {}).get("status") == CONFLICT:
+                continue_objection(cur, space, known[key], pending[owner]["user_ids"])
                 owner = owner_of(
                     {"status": ARCHIVED, "target_id": metadata["objection_to"]}, changes
                 )
