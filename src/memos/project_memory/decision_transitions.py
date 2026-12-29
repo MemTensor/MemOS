@@ -195,6 +195,8 @@ def resolve_disputes(
                 "dec.status cannot retire an objection alone. Use overwrite on its active parent."
             )
         if direct and change.get("write_type") == "overwrite":
+            # The first objection may arrive after this snapshot.
+            change["close_objections"] = True
             selected.update(parents.intersection(votes.values()))
         if matches is None:
             selected.update(votes[v] for v in retiring if change.get("write_type") == "overwrite")

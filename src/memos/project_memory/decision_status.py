@@ -1280,6 +1280,7 @@ def plan_status(
             **({"write_type": c["write_type"]} if "write_type" in c else {}),
             **({"target_mode": c["target_mode"]} if "target_mode" in c else {}),
             **({"historical_ref": True} if c.get("historical_ref") else {}),
+            **({"close_objections": True} if c.get("close_objections") else {}),
             **(
                 {"resolved_parents": [by_label[k] for k in c["resolved_parents"]]}
                 if c.get("resolved_parents")

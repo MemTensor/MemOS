@@ -43,6 +43,8 @@ def _scoped_heads(cur: Any, space: str, sources: list[dict], topics: list[str]) 
 
 def _overwrite(cur: Any, space: str, part: dict, key: str, prior: dict) -> dict:
     """Flatten live families including roots replaced since the model call."""
+    from .add_merge import StaleSnapshot
+
     action = part["updates"][key]
     row = part["rows"][key]
     previous = row["extra"].get("supersedes", []) or [action.get("target_id")]
@@ -57,9 +59,19 @@ def _overwrite(cur: Any, space: str, part: dict, key: str, prior: dict) -> dict:
             winner = family[root]
     head = winner["id"]
     resolving = set(action.get("resolved_parents", ()))
+    if head == key and action.get("close_objections"):
+        # Only the cited version can be settled. A shared rule narrowed to
+        # some Topics needs a new judgment if it became disputed meanwhile.
+        for vote in family.values():
+            parent = vote["parent_decision_id"]
+            if vote["status"] != EntryStatus.CONFLICT or parent not in previous:
+                continue
+            topics = set(family[parent]["topic_ids"])
+            chosen = set(action.get("target_topic_ids") or row["topic_ids"])
+            if topics & chosen and topics - chosen:
+                raise StaleSnapshot("dec.status disputed scope changed during judgment")
+            resolving.add(parent)
     if resolving and (head != key or not resolving.issubset(roots & family.keys())):
-        from .add_merge import StaleSnapshot
-
         raise StaleSnapshot("dec.status disputed parent changed during judgment")
     archived = sorted(roots - {head})
     updates = {
@@ -75,8 +87,6 @@ def _overwrite(cur: Any, space: str, part: dict, key: str, prior: dict) -> dict:
             judged = part["updates"].get(r["id"], {})
             if r["parent_decision_id"] in resolving:
                 if not at_or_after(row, r):
-                    from .add_merge import StaleSnapshot
-
                     raise StaleSnapshot("dec.status newer objection during judgment")
                 updates[r["id"]] = {"status": 1, "target_id": key, "reason": action["reason"]}
             elif judged.get("status") == 1 and judged.get("target_id") == key:
