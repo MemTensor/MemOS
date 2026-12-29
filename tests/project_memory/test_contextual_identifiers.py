@@ -102,10 +102,7 @@ def test_background_does_not_expand_the_source_quote(kind, value):
     if kind == "timeline":
         assert result["drafts"][0]["quote"] == quote
     else:
-        if kind == "decision":
-            assert not result["drafts"]
-        else:
-            assert result["drafts"][0]["content"] == quote
+        assert not result["drafts"]
         assert value in result["draft_notes"][0]["unwitnessed"]
 
 

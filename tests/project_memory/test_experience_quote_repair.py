@@ -177,3 +177,43 @@ def test_timeline_falls_back_to_the_named_message_even_when_another_matches():
     assert draft["evidence"] == [{"ref": ref, "quote": draft["quote"]}]
     assert len(writer.inputs("episode.extract.timeline")) == 1
     _assert_witnesses(None, {"id": "e", "messages": messages, "drafts": [draft]})
+
+
+def test_regenerate_unsupported_experience_without_repeating_good_siblings():
+    first = _output(content="Skip the 900 archived records.")
+    good = _output(message_id="result", quote=RESULT, content="Verify the export row count.")[
+        "drafts"
+    ][0]
+    first["drafts"].append(good)
+    retry = _output(message_id="explain", content="Inspect archived records after the dry run.")
+    retry["drafts"].append({**good, "content": "Replace the verified sibling."})
+    writer = Writer(first, retry)
+    result = _extract(writer, _rows())
+    calls = writer.inputs("episode.extract.experience")
+    assert len(calls) == 2
+    assert [item["message_id"] for item in calls[1]["validation_errors"]["drafts"]] == ["explain"]
+    assert {d["quote"]: d["content"] for d in result["drafts"]} == {
+        QUOTE: "Inspect archived records after the dry run.",
+        RESULT: good["content"],
+    }
+    assert len(result["drafts"]) == 2 and result["dropped_drafts"] == 0
+    assert len(writer.inputs("episode.review.experience")) == 1
+
+
+@pytest.mark.parametrize(
+    "repair",
+    [
+        _output(content="Skip the 800 archived records."),
+        _output(content=QUOTE),
+        _output(message_id="result", quote=RESULT, content="Use another message instead."),
+        {"drafts": []},
+        {"error": "malformed"},
+    ],
+)
+def test_exhausted_experience_rewrite_never_uses_the_source_as_content(repair):
+    writer = Writer(_output(content="Skip the 900 archived records."), repair)
+    result = _extract(writer, _rows())
+    assert len(writer.inputs("episode.extract.experience")) == 3
+    assert not result["drafts"] and result["dropped_drafts"] == 1
+    assert result["draft_notes"][0]["reason"] == "unsupported_experience_content"
+    assert not writer.inputs("episode.review.experience")

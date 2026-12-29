@@ -61,6 +61,7 @@ from .common import (
     _bounded_input,
     _experience_window,
     _input_rows,
+    _shorten,
     _verify_drafts,
     _windows,
     _witness_validations,
@@ -170,6 +171,72 @@ def _repair_summary(
     return "", carry, error
 
 
+def _regenerate_experiences(
+    hub: ModelHub,
+    prompt: str,
+    inputs: dict,
+    verify: dict,
+    drafts: list[dict],
+    rejected: list[dict],
+    start: int,
+) -> int:
+    """Only a replacement grounded in the same source span can fill a rejected slot."""
+    accepted = {d["draft_id"] for d in drafts}
+    limit = config.EXTRACTION_FEEDBACK_LIMIT
+    recovered = 0
+    for offset in range(0, len(rejected), limit):
+        batch = rejected[offset : offset + limit]
+        for attempt in range(start, _EXTRACTION_ATTEMPTS):
+            feedback = [
+                {
+                    "reason": note["reason"],
+                    "message_id": note["message_id"],
+                    "source_path": note["source_ref"]["source_path"],
+                    "quote": _shorten(note["quote"], LIMITS.quote),
+                    "unwitnessed": note["unwitnessed"][:limit],
+                }
+                for note in batch
+            ]
+            log_model_issue(
+                experience.SCOPE,
+                "validation",
+                action="retry",
+                field="drafts",
+                attempt=attempt,
+                count=len(batch),
+            )
+            try:
+                reply = hub.write(
+                    experience.SCOPE, prompt, {**inputs, "validation_errors": {"drafts": feedback}}
+                )
+            except ModelError as exc:
+                log_model_issue(
+                    experience.SCOPE, "regeneration", action="skip", error=exc, attempt=attempt + 1
+                )
+                continue
+            raw = reply.get("drafts") if isinstance(reply, dict) else None
+            if not isinstance(raw, list):
+                continue
+            replacements, _ = _verify_drafts(raw, kinds=frozenset({experience.KIND}), **verify)
+            for draft in replacements:
+                if (
+                    draft["draft_id"] in accepted
+                    or draft["content"].strip() == draft["quote"].strip()
+                ):
+                    continue
+                for note in batch:
+                    if draft["source_refs"][0] == note["source_ref"]:
+                        drafts.append(draft)
+                        accepted.add(draft["draft_id"])
+                        note["reason"] = "experience_regenerated"
+                        batch.remove(note)
+                        recovered += 1
+                        break
+            if not batch:
+                break
+    return recovered
+
+
 def _kind(
     hub: ModelHub,
     kind: str,
@@ -261,6 +328,19 @@ def _kind(
             if isinstance(item, dict) and item.get("kind") in _KINDS and item["kind"] != kind
         )
         dropped = len(raw) - foreign - len(drafts)
+        if kind == experience.KIND:
+            rejected = [n for n in notes if n["reason"] == "unsupported_experience_content"]
+            if rejected:
+                dropped -= _regenerate_experiences(
+                    hub,
+                    prompt,
+                    model_inputs,
+                    {**verify, "visible_text": visible_text},
+                    drafts,
+                    rejected,
+                    attempt + 1,
+                )
+                break
         # A non-decision is a final outcome, not a malformed extraction to repair.
         finished = (
             bool(drafts)

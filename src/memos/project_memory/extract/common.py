@@ -734,11 +734,10 @@ def _draft(
         if origin == "adopted":
             # An unsupported proposal cannot be replaced with a bare "I agree".
             return drop("unsupported_adopted_content")
-        if is_decision:
-            review_quote = True
-        else:
-            _note(notes, raw, "content_replaced_by_quote", unwitnessed=missing)
-            content = raw["quote"].strip()
+        if kind == "experience":
+            _note(notes, raw, "unsupported_experience_content", unwitnessed=missing, source_ref=ref)
+            return None
+        review_quote = True
         member_sources = []
     origin = "adopted" if origin == "adopted" else "member" if member_statement else "delegated"
     author = member.get("role_id") or member.get("origin_user_id") or member.get("user_id")
