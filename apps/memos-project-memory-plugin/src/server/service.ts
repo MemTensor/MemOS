@@ -1,4 +1,4 @@
-import { codexProjectKey, isCodexProjectKey } from '../adapters/codex-cli/projects.ts';
+import { sidebarAgent, sidebarKey, sidebarProject } from '../adapters/_shared/sidebar-project.ts';
 import { KimiCalls } from './kimi-calls.ts';
 import { captureTurn } from '../storage/turn-capture.ts';
 import { recoverCaptures } from '../adapters/_shared/capture-inbox.ts';
@@ -289,7 +289,7 @@ export class PluginService {
     async captureCodex(forceDiscovery = false, refreshTitles = true) {
         if (this.closed) return;
         this.refreshAgentConfiguration();
-        if (refreshTitles) this.store.syncCodexAssignments();
+        if (refreshTitles) this.store.syncSidebarAssignments();
         await this.codex.flush(forceDiscovery);
         if (!this.closed && refreshTitles) await this.refreshSessionTitles();
     }
@@ -347,6 +347,7 @@ export class PluginService {
     async activation(input: { agentType: string; cwd: string; nativeSessionId?: string; parentNativeSessionId?: string }) {
         if (!input.agentType || !isAbsolute(input.cwd)) return false;
         if (!this.store.memory.captureStart(input.agentType)) return false;
+        if (input.agentType === 'antigravity-app') return !!input.nativeSessionId && !!this.store.antigravityProjects.session(input.nativeSessionId);
         if (input.agentType === 'codex-cli') return this.codex.activation(input);
         return true;
     }
@@ -387,7 +388,8 @@ export class PluginService {
         return this.sessionRead;
     }
     async sessionIndex() {
-        this.store.syncCodexAssignments();
+        if (this.closed) throw new Error('Service is closed');
+        this.store.syncSidebarAssignments();
         const all = await this.readSessions();
         const projects = this.store.rows('SELECT id,name,root FROM projects').map(project => {
             const first = all.find(session => session.projectId === project.id);
@@ -488,8 +490,8 @@ export class PluginService {
     async projects(agentType: string, refresh = false) {
         const agent = profiles.find(profile => profile.agentId === agentType);
         if (!agent || !await adapterInstalled(agent, { home: this.home })) return [];
-        const catalog: Project[] | undefined = agentType === 'codex-cli'
-            ? this.store.codexProjects.list().map(project => ({ name: project.name, root: project.root, hostProjectId: project.id }))
+        const catalog: Project[] | undefined = sidebarAgent(agentType)
+            ? this.store.sidebarCatalog(agentType)!.list().map(project => ({ name: project.name, root: project.root, hostProjectId: project.id }))
             : await discoverProjectCatalog(agentType, { home: this.home });
         if (catalog && agentType === 'doubao-work') {
             this.store.memory.syncDoubaoNames(catalog.filter(project => !project.bindingUnavailable));
@@ -532,10 +534,10 @@ export class PluginService {
         const registered = this.store.rows('SELECT * FROM projects ORDER BY createdAt,rowid');
         for (const candidate of candidates) {
             const root = candidate.root ? resolve(candidate.root) : '';
-            const project = candidate.workspaceFile || candidate.bindingUnavailable ? undefined : candidate.hostProjectId ? registered.find(project => project.id === codexProjectKey(candidate.hostProjectId!))
-                : registered.find(project => !isCodexProjectKey(String(project.id)) && root === project.root);
+            const project = candidate.workspaceFile || candidate.bindingUnavailable ? undefined : candidate.hostProjectId ? registered.find(project => project.id === sidebarKey(agentType, candidate.hostProjectId!))
+                : registered.find(project => !sidebarProject(String(project.id)) && root === project.root);
             const scope = project && scopes.get(String(project.id));
-            const key = !candidate.workspaceFile && !candidate.bindingUnavailable && directoryKey(root, candidate.hostProjectId ? codexProjectKey(candidate.hostProjectId) : undefined);
+            const key = !candidate.workspaceFile && !candidate.bindingUnavailable && directoryKey(root, candidate.hostProjectId ? sidebarKey(agentType, candidate.hostProjectId) : undefined);
             const peer = key && byDirectory.get(key);
             const binding = (scope && this.store.binding(scope.id)) ?? (peer ? this.store.binding(peer) : undefined);
             const foreign = binding?.spaceIds.length && !this.store.matchesConnection(binding.connectionId);
@@ -547,9 +549,9 @@ export class PluginService {
     async bindProject(input: { name?: string; root?: string; spaceId?: string; spaceName?: string; agentType?: string; hostProjectId?: string; workspaceKey?: string; domain?: string }, contextToken?: string) {
         const requestedRoot = typeof input.root === 'string' ? input.root.trim() : '';
         const agentType = typeof input.agentType === 'string' ? input.agentType.trim() : '';
-        const native = agentType === 'codex-cli' && typeof input.hostProjectId === 'string'
-            ? this.store.codexProjects.project(input.hostProjectId) : undefined;
-        if (agentType === 'codex-cli' && !native) throw new Error('Select a ChatGPT project');
+        const native = sidebarAgent(agentType) && typeof input.hostProjectId === 'string'
+            ? this.store.sidebarCatalog(agentType)?.project(input.hostProjectId) : undefined;
+        if (sidebarAgent(agentType) && !native) throw new Error(agentType==='codex-cli' ? 'Select a ChatGPT project' : 'Select an Antigravity project');
         if (agentType === 'grok-build' && requestedRoot.endsWith('.code-workspace'))
             throw new Error('Select a single-folder workspace in Grok Build');
         if (typeof input.workspaceKey === 'string' && ['grok-build', 'doubao-work', 'opencode-v1', 'opencode-v2'].includes(agentType)) {
@@ -560,7 +562,7 @@ export class PluginService {
         }
         const root = native ? native.root : requestedRoot;
         const name = native?.name ?? (typeof input.name === 'string' ? input.name.trim() : '');
-        const projectKey = native ? codexProjectKey(native.id) : undefined;
+        const projectKey = native ? sidebarKey(agentType, native.id) : undefined;
         const creating = Object.hasOwn(input, 'spaceName');
         if (creating && Object.hasOwn(input, 'spaceId'))
             throw new Error('Provide either a Space name or a Space ID');
@@ -603,7 +605,10 @@ export class PluginService {
                 await this.spaceAccess.require(spaceId);
             }
             const current = contextToken ? await this.projectContext(contextToken) : undefined;
-            if (contextToken && (!current || native && this.store.codexProjectForSession(current.nativeSessionId)?.id !== native.id))
+            const verified = native && this.store.sidebarCatalog(agentType)?.project(native.id);
+            if (native && (!verified || verified.root !== native.root || verified.name !== native.name))
+                throw new Error('Sidebar project changed; refresh the project list');
+            if (contextToken && (!current || native && this.store.sidebarForSession(agentType, current.nativeSessionId)?.id !== native.id))
                 throw new Error('The current user turn ended or project identity changed');
             if (this.config.revision !== revision)
                 throw new Error('The cloud connection changed; rebind the project');
@@ -615,7 +620,7 @@ export class PluginService {
             });
             const project = this.automatic.bind(known?.id, target, () => {
                 if (!binding?.spaceIds.length && (alreadyShared || targets.size > 0)) {
-                    const owner = native ? this.store.ensureCodexProject(native) : this.store.projectForDirectory(root)
+                    const owner = native ? this.store.ensureSidebarProject(native, agentType) : this.store.projectForDirectory(root)
                         ?? this.store.createProject(basename(root) || root, root);
                     if (this.store.directoryBindings.inherit(this.store.memory.ensure(owner.id, agentType)) === 'conflict')
                         throw new Error('Existing Space bindings for this directory differ. Review the current project bindings before joining.');
@@ -654,6 +659,11 @@ export class PluginService {
         throwIfExpired(deadlineAt);
         const empty = { createContext: '', mcpContext: '' };
         if (this.closed || input.agentType === 'doubao-work') return empty;
+        if (input.agentType === 'antigravity-app') {
+            const project = this.store.antigravityProjects.session(input.nativeSessionId);
+            if (!project) return empty;
+            input = { ...input, cwd: project.root || input.cwd };
+        }
         if (input.agentType === 'codex-cli') {
             const cwd = typeof input.nativeSessionId === 'string' && await this.codex.sessionDirectory(input.nativeSessionId);
             if (!cwd || this.closed) return empty;
@@ -704,7 +714,7 @@ export class PluginService {
         const context = verified && this.store.creation.get(verified.token);
         if (!context) return fail('CONTEXT_MISSING', 'Valid current-session creation context is missing');
         const { root, name, hostProjectId } = this.dialogProject(context);
-        if (context.agentType === 'codex-cli' && !hostProjectId) return fail('CONTEXT_MISSING', 'This session does not belong to a ChatGPT project');
+        if (sidebarAgent(context.agentType) && !hostProjectId) return fail('CONTEXT_MISSING', 'This session does not belong to a sidebar project');
         const spaceName = (input.name as string | undefined)?.trim() || (hostProjectId ? name : basename(resolve(root)) || root);
         const request = JSON.stringify({ name: spaceName });
         // Earlier receipts also stored domain, which is no longer part of the cloud request.
@@ -840,8 +850,8 @@ export class PluginService {
         if (await this.doubao.verifies(identity)) return this.store.creation.get(token);
     }
     private dialogProject(context: CreationContext): { root: string; name: string; hostProjectId?: string } {
-        if (context.agentType === 'codex-cli') {
-            const project = this.store.codexProjectForSession(context.nativeSessionId);
+        if (sidebarAgent(context.agentType)) {
+            const project = this.store.sidebarForSession(context.agentType, context.nativeSessionId);
             return project ? { root: project.root, name: project.name, hostProjectId: project.id } : { root: context.cwd, name: '' };
         }
         const root = resolve(context.cwd);
@@ -857,16 +867,16 @@ export class PluginService {
         if (!context) return fail('CONTEXT_MISSING', 'Valid current-session binding identity is missing');
         const spaceId = input.spaceId.trim();
         const { root, name, hostProjectId } = this.dialogProject(context);
-        if (context.agentType === 'codex-cli' && !hostProjectId) return fail('CONTEXT_MISSING', 'This session does not belong to a ChatGPT project');
+        if (sidebarAgent(context.agentType) && !hostProjectId) return fail('CONTEXT_MISSING', 'This session does not belong to a sidebar project');
         const scope = this.store.memory.all().find(item => item.agentType === context.agentType &&
-            (hostProjectId ? item.projectId === codexProjectKey(hostProjectId) : item.root === resolve(root)));
+            (hostProjectId ? item.projectId === sidebarKey(context.agentType, hostProjectId) : item.root === resolve(root)));
         const binding = scope && this.store.binding(scope.id);
         if (binding && binding.connectionId !== connectionIdentity(this.config.value) && binding.status !== 'unbound')
             return fail('UNAVAILABLE', 'A binding cannot switch cloud connections');
         if (scope && binding?.spaceIds.includes(spaceId)) {
             try { await this.spaceAccess.require(spaceId); }
             catch (error) { return fail('UNAVAILABLE', this.error(error)); }
-            if (!await this.projectContext(input.context) || hostProjectId && this.store.codexProjectForSession(context.nativeSessionId)?.id !== hostProjectId
+            if (!await this.projectContext(input.context) || hostProjectId && this.store.sidebarForSession(context.agentType, context.nativeSessionId)?.id !== hostProjectId
                 || !this.store.binding(scope.id)?.spaceIds.includes(spaceId))
                 return fail('CONTEXT_MISSING', 'Project binding or session changed');
             const space = this.store.spaces(scope.id).find(item => item.spaceId === spaceId);
@@ -911,12 +921,12 @@ export class PluginService {
     }
     private localProjectSpaces(context: CreationContext) {
         const project = this.dialogProject(context);
-        const projectKey = project.hostProjectId ? codexProjectKey(project.hostProjectId) : undefined;
+        const projectKey = project.hostProjectId ? sidebarKey(context.agentType, project.hostProjectId) : undefined;
         let root = projectKey ? project.root : resolve(project.root);
         if (!projectKey && !this.store.row('SELECT id FROM projects WHERE root=?', root)) {
             try { root = realpathSync(root); } catch { /* Keep the host's absolute path when the directory is unavailable. */ }
         }
-        const members = context.agentType === 'codex-cli' && !projectKey ? [] : this.store.directoryBindings.members(root, projectKey);
+        const members = sidebarAgent(context.agentType) && !projectKey ? [] : this.store.directoryBindings.members(root, projectKey);
         const bindings = this.store.rows(`SELECT objectId AS scopeId,spaceId,name,status FROM bindings
             WHERE objectId IN (SELECT value FROM json_each(?)) AND spaceId IS NOT NULL
             AND (? IS NULL OR connectionId=?) ORDER BY rowid`,
@@ -1055,7 +1065,7 @@ export class PluginService {
             if (!event.records.length && original?.length && event.event!=='turn-start') return;
         }
         const context = captureTurn(this.store,event,live);
-        if (context && event.agentType==='workbuddy' && (event.event==='turn-end' || event.event==='session-end')) {
+        if (context && event.agentType==='workbuddy' && ['turn-start','turn-end','session-end'].includes(event.event)) {
             const raw = object(event.raw), path = raw.transcript_path ?? raw.transcriptPath;
             if (typeof path==='string' && isAbsolute(path)) this.history.queueWorkBuddy(context.sessionId,path);
         }
@@ -1220,7 +1230,7 @@ export class PluginService {
         this.store.db.prepare('UPDATE sessions SET overviewDelivered=0 WHERE agentType=? AND nativeSessionId=?').run(event.agentType, event.nativeSessionId);
         await Promise.all(scope.spaceIds.map(spaceId => this.refreshOverview(scope.id, spaceId, budget)));
         if (this.closed || !this.store.matchesConnection(scope.connectionId) || this.store.memory.get(scope.id)?.enabledAt !== scope.enabledAt
-            || event.agentType === 'codex-cli' && this.store.memory.resolve(event.agentType, event.cwd, true, event.nativeSessionId)?.id !== scope.id) return empty;
+            || sidebarAgent(event.agentType) && this.store.memory.resolve(event.agentType, event.cwd, true, event.nativeSessionId)?.id !== scope.id) return empty;
         const session = known ? this.store.session(String(known.id)) : undefined;
         let result = { ...empty, sessionId: session?.id ?? '', conversationId: session?.currentTurnId ?? null };
         // A resume may retain the current turn's recall, but never starts another search.
@@ -1317,7 +1327,7 @@ export class PluginService {
         const assertSnapshot = bindingSnapshot(this, scope);
         const assertBindings = () => {
             assertSnapshot();
-            if (session.agentType === 'codex-cli' && this.store.memory.forSession(session)?.id !== scope.id)
+            if (sidebarAgent(session.agentType) && this.store.memory.forSession(session)?.id !== scope.id)
                 throw new ReadFailure(failure('NOT_BOUND', 'Project scope changed'));
         };
         try {
@@ -1449,7 +1459,7 @@ export class PluginService {
                 this.deliveries.request(String(delivery.sessionId), String(delivery.spaceId), JSON.parse(String(delivery.messages)), userId),
                 this.deliveryContext(delivery), { beforeSend: async () => {
                     const session = this.store.session(String(delivery.sessionId));
-                    if (session?.agentType === 'codex-cli' && this.store.memory.forSession(session)?.id !== delivery.objectId)
+                    if (session && sidebarAgent(session.agentType) && this.store.memory.forSession(session)?.id !== delivery.objectId)
                         throw Object.assign(new Error('会话所属项目与上传目标不一致，保留原快照'), { projectChanged: true, uncertain: false });
                 } });
             if (data.success !== true || typeof data.task_id !== 'string' || !data.task_id.trim()) throw Object.assign(new Error('上传缺少接收确认或task_id'), { uncertain: true });

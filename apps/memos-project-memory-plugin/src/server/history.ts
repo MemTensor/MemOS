@@ -1,3 +1,4 @@
+import { sidebarAgent } from '../adapters/_shared/sidebar-project.ts';
 import { restoreNativeTurn, isAnswer, orderCaptured, captureGap } from '../storage/turn-capture.ts';
 import { orderTurnTraces } from '../storage/trace-order.ts';
 import { encodeTraceRaw, readTrace } from '../storage/trace-content.ts';
@@ -128,11 +129,11 @@ export class HistoryService {
         } catch (error) { if (object(error).code === 'ENOENT') return false; throw error; }
     }
     private storedTurn(scope: MemoryScope, sessionId: string, id: string): SessionTurn | undefined {
-        if (scope.agentType === 'codex-cli' && this.store.memory.resolve(scope.agentType, scope.root, true, sessionId)?.id !== scope.id) return;
+        if (sidebarAgent(scope.agentType) && this.store.memory.resolve(scope.agentType, scope.root, true, sessionId)?.id !== scope.id) return;
         const row = this.store.row(`SELECT u.nativeKey,u.completedAt,r.captureStatus FROM turns u JOIN sessions s ON s.id=u.sessionId
             LEFT JOIN codex_rounds r ON r.conversationId=u.id LEFT JOIN local_turn_state l ON l.conversationId=u.id
             WHERE l.captureStatus IS NOT 'incomplete' AND l.outcome IS NULL AND (r.executionStatus IS NULL OR r.executionStatus='completed') AND u.id=? AND s.objectId=? AND s.nativeSessionId=?
-            AND (s.agentType='codex-cli' OR s.cwd=? OR s.parentNativeSessionId IS NOT NULL) AND u.completedAt IS NOT NULL`, id, scope.id, sessionId, scope.root);
+            AND (s.agentType IN ('codex-cli','antigravity-app') OR s.cwd=? OR s.parentNativeSessionId IS NOT NULL) AND u.completedAt IS NOT NULL`, id, scope.id, sessionId, scope.root);
         if (!row || row.captureStatus && row.captureStatus !== 'complete') return;
         const records = row.captureStatus
             ? this.store.codex.orderedRoundRecords(id).map(record => ({...record,sourceId:'codex:v2:'+record.sourceId}))
@@ -280,7 +281,7 @@ export class HistoryService {
         if (selected.some(item=>item.sessionId!==sessionId)) throw new Error('历史上传每批只读取同一会话');
         const sources = selected.find(item=>item.sources)?.sources ?? [];
         const owner = this.store.row('SELECT objectId FROM sessions WHERE agentType=? AND nativeSessionId=?',scope.agentType,sessionId);
-        if (scope.agentType === 'codex-cli'
+        if (sidebarAgent(scope.agentType)
             ? this.store.memory.resolve(scope.agentType, scope.root, true, sessionId)?.id !== scope.id
             : owner && owner.objectId !== scopeId) return {records,skipped:selected.length};
         if (sources.length && !sources.some(source=>source.nativeSessionId===sessionId && this.store.memory.resolve(scope.agentType,source.cwd,true,source.nativeSessionId)?.id===scopeId))
@@ -289,7 +290,7 @@ export class HistoryService {
         const native = await (readSources ? readSources() : this.readSelectedSources(scopeId,selected,cutoff));
         assertActive?.();
         this.active(scopeId,scope);
-        if (scope.agentType === 'codex-cli' && this.store.memory.resolve(scope.agentType, scope.root, true, sessionId)?.id !== scope.id)
+        if (sidebarAgent(scope.agentType) && this.store.memory.resolve(scope.agentType, scope.root, true, sessionId)?.id !== scope.id)
             return {records,skipped:selected.length};
         const accepted = new Map<string, {turn:SessionTurn; evidence:ReturnType<HistoryService['evidence']>}>();
         for (const [index,item] of selected.entries()) {
@@ -440,12 +441,12 @@ export class HistoryService {
     }
     private async *sourceGroups(scope: MemoryScope, assertActive?: () => void) {
         const rows = this.store.rows(`SELECT s.id,s.nativeSessionId,t.completedAt AS latestCompletedAt FROM sessions s
-            JOIN turns t ON t.sessionId=s.id WHERE s.objectId=? AND (s.agentType='codex-cli' OR s.cwd=? OR s.parentNativeSessionId IS NOT NULL)
+            JOIN turns t ON t.sessionId=s.id WHERE s.objectId=? AND (s.agentType IN ('codex-cli','antigravity-app') OR s.cwd=? OR s.parentNativeSessionId IS NOT NULL)
             AND t.completedAt IS NOT NULL ORDER BY julianday(t.completedAt) DESC`,scope.id,scope.root);
         const local = new Map<string,typeof rows[number]>();
         for (const row of rows) {
             const id = String(row.nativeSessionId);
-            if (!local.has(id) && (scope.agentType !== 'codex-cli' || this.store.memory.resolve(scope.agentType, scope.root, true, id)?.id === scope.id))
+            if (!local.has(id) && (!sidebarAgent(scope.agentType) || this.store.memory.resolve(scope.agentType, scope.root, true, id)?.id === scope.id))
                 local.set(id, row);
         }
         const localRows=[...local.values()];

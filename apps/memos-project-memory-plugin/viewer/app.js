@@ -1079,7 +1079,7 @@ function openProjectSpaces(project, trigger) {
   header.append(heading, close); dialog.append(header, body);
   let spaces = [], active = true;
   const showNotice = (message, error = false) => { setText(notice, errorText(message)); notice.hidden = false; notice.className = error ? 'notice error' : 'notice'; };
-  heading.append(el('p', project.agentType === 'codex-cli' ? t("解绑只影响当前 ChatGPT 项目。") : t("解绑会同步影响同目录下共享绑定的 Agent。"), 'hint'));
+  heading.append(el('p', project.agentType === 'antigravity-app' ? t("解绑只影响当前 Antigravity 项目。") : project.agentType === 'codex-cli' ? t("解绑只影响当前 ChatGPT 项目。") : t("解绑会同步影响同目录下共享绑定的 Agent。"), 'hint'));
   const copySpace = async spaceId => {
     try { await navigator.clipboard.writeText(spaceId); showNotice(t("Space ID 已复制。")); }
     catch { showNotice(t("复制失败，请手动选择 Space ID 复制。"), true); }
@@ -1123,7 +1123,7 @@ function namedOption(value, name, detail, separator = '') {
 }
 function projectOptionKey(project) { return project.hostProjectId ?? project.workspaceKey ?? project.root; }
 function projectPickerCopy(agentType) {
-  if (agentType === 'codex-cli' || agentType === 'doubao-work')
+  if (['codex-cli','antigravity-app','doubao-work'].includes(agentType))
     return { label: t("项目"), select: t("选择项目"), empty: t("未发现项目") };
   if (['grok-build', 'cursor-cli', 'workbuddy'].includes(agentType))
     return { label: t("工作区"), select: t("选择工作区"), empty: t("未发现工作区") };
@@ -1263,7 +1263,7 @@ function updateProjectSelection() {
   }[project?.bindingUnavailable ?? project?.bindingStatus];
   setText($('#project-space-help'), help);
   $('#project-space-help').hidden = !help;
-  attr(form.elements.spaceName, 'placeholder', form.elements.agentType.value === 'codex-cli'
+  attr(form.elements.spaceName, 'placeholder', ['codex-cli','antigravity-app'].includes(form.elements.agentType.value)
     ? t("留空使用项目名称") : t("留空使用项目文件夹名"));
 }
 function projectSpaceLimitReached(input) {

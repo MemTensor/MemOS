@@ -37,7 +37,7 @@ export function captureTurn(store: Store, event: AgentEvent, live: boolean) {
     const find = (id: string) => store.row('SELECT id FROM sessions WHERE agentType=? AND nativeSessionId=?',agentType,id);
     const known = find(nativeSessionId);
     const prior = known ?? (event.parentNativeSessionId && find(event.parentNativeSessionId));
-    const scope = prior ? store.memory.localSession(store.session(String(prior.id))!) : store.memory.local(agentType,cwd);
+    const scope = prior ? store.memory.localSession(store.session(String(prior.id))!) : store.memory.local(agentType,cwd,true,nativeSessionId);
     if (!scope) return;
     const raw = object(event.raw);
     const receivedAt = isoTime(raw.createdAt) ?? new Date().toISOString();

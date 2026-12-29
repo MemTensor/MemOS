@@ -29,6 +29,7 @@ const jsonTargets: Record<string, { path: string; keys: string[] }> = {
     'factory-droid': { path: '.factory/mcp.json', keys: ['mcpServers', 'memos'] },
     'zcode': { path: '.zcode/cli/config.json', keys: ['mcp', 'servers', 'memos'] },
     'antigravity-cli': { path: '.gemini/config/mcp_config.json', keys: ['mcpServers', 'memos'] },
+    'antigravity-app': { path: '.gemini/config/mcp_config.json', keys: ['mcpServers', 'memos-app'] },
     'devin-cli': { path: '.config/devin/mcp_config.json', keys: ['mcpServers', 'memos'] },
     'deepagents-dcode': { path: '.deepagents/.mcp.json', keys: ['mcpServers', 'memos'] },
     'workbuddy': { path: '.workbuddy/mcp.json', keys: ['mcpServers', 'memos'] },

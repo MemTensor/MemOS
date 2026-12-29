@@ -1,12 +1,13 @@
+import { sidebarProject } from '../adapters/_shared/sidebar-project.ts';
 import { realpathSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
-import { isCodexProjectKey } from '../adapters/codex-cli/projects.ts';
+
 import { connectionError } from '../config/config.ts';
 import type { Store } from './store.ts';
 
 // ChatGPT sidebar projects can share a folder while keeping separate Space bindings.
 export function directoryKey(root: string, projectId?: string) {
-    if (projectId && isCodexProjectKey(projectId)) return projectId;
+    if (projectId && sidebarProject(projectId)) return projectId;
     if (!isAbsolute(root)) return;
     try { return realpathSync(root); } catch { return resolve(root); }
 }
@@ -21,7 +22,7 @@ export class DirectoryBindings {
         const key = directoryKey(root, projectId);
         if (!key) return [];
         return this.store.rows(`SELECT a.id,a.agentType,a.revokedConnection,p.id AS projectId,p.root FROM project_agents a
-            JOIN projects p ON p.id=a.projectId WHERE a.id IS NOT NULL AND (a.agentType<>'codex-cli' OR p.id LIKE 'codex-project:%')
+            JOIN projects p ON p.id=a.projectId WHERE a.id IS NOT NULL AND (a.agentType<>'codex-cli' OR p.id LIKE 'codex-project:%') AND (a.agentType<>'antigravity-app' OR p.id LIKE 'antigravity-project:%')
             AND (p.root=? OR p.id=? OR EXISTS (SELECT 1 FROM bindings b WHERE b.objectId=a.id)) ORDER BY a.rowid`,
             root, projectId ?? null).filter(row => directoryKey(String(row.root), String(row.projectId)) === key);
     }
