@@ -71,3 +71,79 @@ def test_duplicate_roots_and_same_batch_replacements_need_no_archive_instruction
     }
     changes = judge_batch(hub, [], [event("one", 1), event("two", 2)], isolate_actions=True)
     assert changes["one"]["status"] == 1 and changes["two"]["status"] == 0
+
+
+@pytest.mark.parametrize("inline", [True, False])
+def test_overwrite_archives_every_open_position_on_that_parent_only(inline):
+    other = [event("z", 1), dict(event("z1", 2, 2), parent_decision_id="z")]
+    result = judge([*family(), *other], [act("overwrite", "a")], inline=inline)
+    assert set(result) == {"a", "b", "c", "x"}
+    assert result["x"]["status"] == 0
+    assert all(result[k]["status"] == 1 and result[k]["target_id"] == "x" for k in "abc")
+
+
+@pytest.mark.parametrize("omit", [True, False])
+def test_legacy_resolution_completes_missing_retirements(omit):
+    from tests.project_memory.test_decision_status import change
+
+    actions = [change("a", "archived", "x"), dict(change("x", "active"), write_type="overwrite")]
+    if not omit:
+        actions.append(change("b", "archived", "x"))
+    result = judge(
+        family(),
+        actions,
+        selection={"x": "matched", "x:a": "resolve:a.c1"},
+        partial_replacements=[],
+    )
+    assert {k for k, v in result.items() if v["status"] == 1} == {"a", "b", "c"}
+
+
+@pytest.mark.parametrize("bad", ["create", "modify", "vote_only", "join", "conflict"])
+def test_contradictory_resolution_is_retried_then_abandoned(bad):
+    from tests.project_memory.test_decision_status import change
+
+    actions = {
+        "create": [change("a", "archived", "x"), dict(change("x", "active"), write_type="create")],
+        "modify": [change("a", "archived", "x"), dict(change("x", "active"), write_type="modify")],
+        "vote_only": [
+            change("b", "archived", "x"),
+            dict(change("x", "active"), write_type="create"),
+        ],
+        "join": [act("join", "b")],
+        "conflict": [act("conflict", "a")],
+    }[bad]
+    hub = Mock()
+    result = judge(
+        family(),
+        actions,
+        hub=hub,
+        selection={"x": "matched", "x:a": "resolve:a.c1"},
+        partial_replacements=[],
+    )
+    assert hub.write.call_count == 2
+    assert "overwrite" in hub.write.call_args.args[2]["validation_error"]
+    assert "full_rewrites" not in hub.write.call_args.args[2]
+    assert set(result) == {"x"} and "failure_code" in result["x"]
+
+
+def test_legacy_vote_retirement_alone_cannot_create_a_second_active():
+    from tests.project_memory.test_decision_status import change
+
+    result = judge(
+        family(),
+        [change("b", "archived", "x"), dict(change("x", "active"), write_type="create")],
+        inline=False,
+        partial_replacements=[],
+    )
+    assert set(result) == {"x"} and "failure_code" in result["x"]
+
+
+def test_correction_can_switch_from_invalid_resolution_to_simple_overwrite():
+    hub = Mock()
+    hub.write.side_effect = [
+        {"actions": [act("create")], "selection": {"x": "matched", "x:a": "resolve:a.c1"}},
+        {"actions": [act("overwrite", "a")]},
+    ]
+    result = judge(family(), [], hub=hub)
+    assert hub.write.call_count == 2
+    assert all(result[k]["target_id"] == "x" for k in "abc")

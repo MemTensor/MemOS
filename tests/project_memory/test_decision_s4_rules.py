@@ -170,3 +170,24 @@ def test_overlapping_fixed_history_edits_rejudge_only_the_new_revision(setup, mo
         assert not db.commit_changeset(cur, "later", changes, key="later:2").get("entries_failed")
     assert fetch(store)["Old limit: 4"]["parent_decision_id"] == root_of(live)
     assert fetch(store)["New limit: 10"]["status"] == 0
+
+
+def test_ruling_closes_also_a_vote_committed_during_judgment(setup):
+    store, _, _, _, space, _ = setup
+    db.commit(store, prepare(store, db.stage(store, space, "seed", 1, "Limit 60 seconds")))
+
+    def oppose(old, key):
+        return [{"id": key, "action": "conflict", "target_id": old[0]["id"]}]
+
+    db.commit(store, prepare(store, db.stage(store, space, "bob", 2, "Limit 90 seconds"), oppose))
+    ruling = prepare(
+        store,
+        db.stage(store, space, "final", 4, "Agreed on 90 seconds"),
+        lambda old, key: [{"id": key, "action": "overwrite", "target_id": old[0]["id"]}],
+    )
+    db.commit(store, prepare(store, db.stage(store, space, "carol", 3, "Limit 75 seconds"), oppose))
+    assert not db.commit(store, ruling).get("entries_failed")
+    root, bob, carol, final = fetch(store).values()
+    assert final["status"] == 0
+    for item in [root, bob, carol]:
+        assert item["status"] == 1 and item["parent_decision_id"] == final["id"]

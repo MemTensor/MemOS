@@ -111,3 +111,83 @@ def expand_operations(output: dict, inputs: dict) -> tuple[dict, dict | None]:
                 }
             )
     return {"partial_replacements": [], **output, "actions": rows}, matches
+
+
+def resolve_disputes(
+    changes: dict,
+    joins: dict,
+    pending: set,
+    known: dict,
+    matches: dict | None,
+    direct: bool,
+) -> None:
+    """A ruling replaces the disputed parent and every open vote as one unit."""
+    from .judge import ModelError
+
+    votes = {
+        key: row["parent_decision_id"]
+        for key, row in known.items()
+        if key not in pending and row.get("status") == 2
+    }
+    for key in pending:
+        change = changes.get(key, {})
+        selected = {
+            m["id"]
+            for m in (matches or {}).get(key, ())
+            if m.get("relation") == "possible_resolution"
+        }
+        parents = {
+            k
+            for k, c in changes.items()
+            if c["status"] == 1
+            and c.get("target_id") == key
+            and known[k].get("status") == 0
+            and k not in pending
+        }
+        retiring = {vote for vote in votes if changes.get(vote, {}).get("target_id") == key}
+        if key in joins and selected:
+            raise ModelError(
+                "dec.status a ruling requires overwrite of the disputed parent. For personal support use join alone."
+            )
+        if change.get("status") == 2 and not selected:
+            # A member may amend their own conflict. Authorship and parent are checked below.
+            continue
+        if any(votes[v] not in parents for v in retiring):
+            raise ModelError(
+                "dec.status cannot retire an objection alone. Use overwrite on its active parent."
+            )
+        if direct and change.get("write_type") == "overwrite":
+            selected.update(parents.intersection(votes.values()))
+        if matches is None:
+            selected.update(votes[v] for v in retiring if change.get("write_type") == "overwrite")
+        if selected and (
+            change.get("write_type") != "overwrite"
+            or change.get("status") != 0
+            or not selected.issubset(parents)
+        ):
+            raise ModelError(
+                "dec.status a ruling requires overwrite of each disputed active parent. Omit archive actions."
+            )
+        for vote in retiring:
+            if matches is not None and votes[vote] not in selected:
+                # Older writers sometimes attached retirement edges to a non-settling edit.
+                del changes[vote]
+        if not selected:
+            continue
+        for parent in selected:
+            topics = {t["id"] for t in known[parent].get("topics", ())}
+            chosen = set(
+                change.get("target_topic_ids") or [t["id"] for t in known[key].get("topics", ())]
+            )
+            if topics & chosen and topics - chosen:
+                raise ModelError(
+                    "dec.status cannot resolve only some Topics. Use modify for a scoped edit."
+                )
+        change["resolved_parents"] = sorted(selected)
+        for vote, parent in votes.items():
+            if parent in selected:
+                if vote in changes and vote not in retiring:
+                    raise ModelError(
+                        "dec.status conflicting dispositions. Use one overwrite for the parent."
+                    )
+                changes[vote] = {"status": 1, "target_id": key, "reason": change["reason"]}

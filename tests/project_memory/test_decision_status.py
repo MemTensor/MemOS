@@ -153,7 +153,7 @@ def test_staged_conflict_resolution_and_retrieval(setup, monkeypatch, select):
 
     def resolve(old, new):
         assert [x["status"] for x in old] == [0, 2]
-        return [change(new, "active"), *(change(x["id"], "archived", new) for x in old)]
+        return [{"id": new, "action": "overwrite", "target_id": old[0]["id"]}]
 
     for day, answer in enumerate([active, conflict, resolve], 1):
         plan = stage(store, space, str(day), day, f"pool size {day}")

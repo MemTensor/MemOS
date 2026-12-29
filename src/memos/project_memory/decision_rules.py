@@ -56,6 +56,11 @@ def _overwrite(cur: Any, space: str, part: dict, key: str, prior: dict) -> dict:
         if root in family and not at_or_after(winner, family[root]):
             winner = family[root]
     head = winner["id"]
+    resolving = set(action.get("resolved_parents", ()))
+    if resolving and (head != key or not resolving.issubset(roots & family.keys())):
+        from .add_merge import StaleSnapshot
+
+        raise StaleSnapshot("dec.status disputed parent changed during judgment")
     archived = sorted(roots - {head})
     updates = {
         key: {
@@ -68,7 +73,13 @@ def _overwrite(cur: Any, space: str, part: dict, key: str, prior: dict) -> dict:
     for r in family.values():
         if r["status"] == 2:
             judged = part["updates"].get(r["id"], {})
-            if judged.get("status") == 1 and judged.get("target_id") == key:
+            if r["parent_decision_id"] in resolving:
+                if not at_or_after(row, r):
+                    from .add_merge import StaleSnapshot
+
+                    raise StaleSnapshot("dec.status newer objection during judgment")
+                updates[r["id"]] = {"status": 1, "target_id": key, "reason": action["reason"]}
+            elif judged.get("status") == 1 and judged.get("target_id") == key:
                 updates[r["id"]] = judged
     part["updates"] = updates
     extra = dict(row["extra"])

@@ -34,7 +34,6 @@ from .decision_history import (
     visible_history,
 )
 from .decision_join import (
-    JoinPlanError,
     apply_joins,
     confirmed,
     continue_objection,
@@ -56,7 +55,7 @@ from .decision_select import (
     status_matches,
 )
 from .decision_topics import plan_splits, split_topics, validate_scope
-from .decision_transitions import expand_operations
+from .decision_transitions import expand_operations, resolve_disputes
 from .decision_update import attach_sources, validate_updates
 from .entry_recall import _draft_anchor_keys
 from .judge import ModelError, ModelHub, ModelOutputError, log_model_issue
@@ -264,18 +263,8 @@ def _judge(
         # existing Decision and must not become a legal target on retry.
         available = known if keys == pending else known_rows(old, rows)
         changes = _validated_status(
-            plan, old, rows, available, keys, pairs, parts, resolved, rewrites
+            plan, old, rows, available, keys, pairs, parts, resolved, rewrites, direct is not None
         )
-        # Reject contradictions in this response only. A separate selector's
-        # tentative relation is evidence the status judge can override.
-        for key, change in changes.items():
-            if "join" in change and any(
-                m.get("relation") == "possible_resolution" for m in matched.get(key, [])
-            ):
-                raise JoinPlanError(
-                    f"dec.status join for {key} cannot settle a dispute. Use overwrite for a "
-                    "complete ruling or correct the selection for a personal confirmation."
-                )
         parents = {part["old_id"] for part in (parts or {}).values()}
         for key in disputed_splits - parents:
             successor = changes.get(key, {}).get("target_id")
@@ -404,13 +393,24 @@ def _judge(
             if remaining and (targets := rewrite_targets(result, remaining, known)):
                 # An invalid clause need not be cited again. Only a parent already
                 # in the candidate set (or selected upstream) can be bound directly.
-                retry["feedback"]["full_rewrites"] = {
+                bindings = {
                     key: parent
                     for key, parent in targets.items()
-                    if pairs is None
-                    or frozenset((key, parent)) in pairs
-                    or parent in inputs.get("history_candidates", {}).get(key, ())
+                    if not any(
+                        m.get("relation") == "possible_resolution"
+                        for m in (resolved or {}).get(key, ())
+                    )
+                    and not any(
+                        r["status"] == CONFLICT and r["parent_decision_id"] == parent for r in old
+                    )
+                    and (
+                        pairs is None
+                        or frozenset((key, parent)) in pairs
+                        or parent in inputs.get("history_candidates", {}).get(key, ())
+                    )
                 }
+                if bindings:
+                    retry["feedback"]["full_rewrites"] = bindings
             log_model_issue(
                 "dec.status",
                 "invalid_plan",
@@ -534,7 +534,9 @@ def _actions_by_id(result: dict, known: dict, pending: set) -> dict[str, dict]:
             action not in ("join", "reject") and action not in _ACTION_STATUS
         ):
             raise ModelError(
-                f"dec.status choose active, archived, conflict, join or reject for {key}"
+                f"dec.status invalid operation for {key}. Use create without a target, "
+                "overwrite, modify, conflict or join with the exact target_id. "
+                "Use one replacement per target. For modify include updated_content and inherit_from."
             )
         if item.get("target_id") is not None and not isinstance(item["target_id"], str):
             raise ModelError("dec.status invalid target_id")
@@ -633,7 +635,7 @@ def _validate_writes(changes: dict, known: dict, pending: set) -> None:
 
 
 def _validated_status(
-    result, old, new, known, pending, pairs, retained, matches=None, rewrites=None
+    result, old, new, known, pending, pairs, retained, matches=None, rewrites=None, direct=False
 ) -> dict:
     changes = {}
     joins = {}
@@ -694,24 +696,6 @@ def _validated_status(
             change["target_mode"] = known[key]["required_mode"]
         change["status"] = _ACTION_STATUS[change.pop("action")]
         changes[key] = change
-    # Replacing a rule alone cannot close a dispute. In screened mode require
-    # the explicit resolution relation as well as the archive action. A member
-    # revising their own objection is checked separately below.
-    if matches is not None:
-        for key, item in list(changes.items()):
-            target = item.get("target_id")
-            if (
-                known[key].get("status") == CONFLICT
-                and isinstance(target, str)
-                and changes.get(target, {}).get("status") == ACTIVE
-                and not any(
-                    m["id"] == known[key]["parent_decision_id"]
-                    and m.get("relation") == "possible_resolution"
-                    for m in matches.get(target, [])
-                )
-            ):
-                del changes[key]
-                logger.info("dec.status unsettled_objection action=preserve")
     for key, parent in (rewrites or {}).items():
         if key not in pending:
             continue
@@ -730,6 +714,7 @@ def _validated_status(
         ):
             raise ModelError("dec.status full rewrite requires its original target and body")
         item["updated_content"] = text.strip()
+    resolve_disputes(changes, joins, pending, known, matches, direct)
     _validate_writes(changes, known, pending)
     for key in pending:
         required = known[key].get("required_target")
@@ -1288,6 +1273,11 @@ def plan_status(
             **({"write_type": c["write_type"]} if "write_type" in c else {}),
             **({"target_mode": c["target_mode"]} if "target_mode" in c else {}),
             **({"historical_ref": True} if c.get("historical_ref") else {}),
+            **(
+                {"resolved_parents": [by_label[k] for k in c["resolved_parents"]]}
+                if c.get("resolved_parents")
+                else {}
+            ),
             **({"target_topic_ids": c["target_topic_ids"]} if "target_topic_ids" in c else {}),
             "status": c["status"],
             "reason": c["reason"],

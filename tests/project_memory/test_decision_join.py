@@ -316,7 +316,7 @@ def test_unsafe_join_retries_instead_of_losing_the_ruling(invalid):
             **selection,
             "actions": [
                 db.change("root", "archived", "ruling"),
-                db.change("vote", "archived", "ruling"),
+                *([db.change("vote", "archived", "ruling")] if invalid != "objection" else []),
                 dict(db.change("ruling", "active"), write_type="overwrite"),
             ],
         },
@@ -328,7 +328,11 @@ def test_unsafe_join_retries_instead_of_losing_the_ruling(invalid):
     assert "overwrite" in retry["validation_error"]
     assert changes["other"]["status"] == changes["ruling"]["status"] == 0
     assert changes["ruling"]["write_type"] == "overwrite"
-    assert changes["root"]["status"] == changes["vote"]["status"] == 1
+    assert changes["root"]["status"] == 1
+    if invalid == "objection":
+        assert "vote" not in changes
+    else:
+        assert changes["vote"]["status"] == 1
     assert "unrelated" not in changes
 
 
