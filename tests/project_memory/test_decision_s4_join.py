@@ -373,3 +373,34 @@ def test_only_unanimous_switch_can_make_the_objected_value_current(setup, other)
     else:
         assert original["status"] == 0 and supported["status"] == 2
         assert supported["parent_decision_id"] == root_of(seed)
+
+
+@pytest.mark.parametrize("late", ["overwrite", "switch"])
+def test_late_action_cannot_reverse_a_later_consensus_or_confirmation(setup, late):
+    store, _, _, _, space, _ = setup
+    seed = prepare(store, db.stage(store, space, "alice", 1, "Limit 60 seconds"))
+    db.commit(store, seed)
+    vote = prepare(
+        store,
+        member(store, space, "bob", 2, "Limit 90 seconds"),
+        lambda old, key: [db.change(key, "conflict", old[0]["id"])],
+    )
+    db.commit(store, vote)
+
+    def support(n):
+        return lambda old, key: [join(key, old[n]["id"])]
+
+    target = 1 if late == "overwrite" else 0
+    text = "Support 90 seconds" if target else "Keep 60 seconds"
+    db.commit(store, prepare(store, db.stage(store, space, "later", 4, text), support(target)))
+    if late == "overwrite":
+        plan = member(store, space, "earlier", 3, "Limit 75 seconds")
+        edit = prepare(store, plan, overwrite)
+        assert edit["decision_batch"]["updates"][root_of(edit)]["status"] == 1
+    else:
+        edit = prepare(
+            store, db.stage(store, space, "earlier", 3, "Support 90 seconds"), support(1)
+        )
+    assert not db.commit(store, edit).get("entries_failed")
+    active = [r["id"] for r in fetch(store).values() if r["status"] == 0]
+    assert active == [root_of(vote if target else seed)]

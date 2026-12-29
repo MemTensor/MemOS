@@ -13,6 +13,7 @@ from memos.project_dbs.postgres_writer import stable_entry_id
 
 from ._input_language import INPUT_PATTERNS
 from .add_store import json_value
+from .decision_targets import decision_time
 from .judge import ModelError
 from .types import time_key
 
@@ -331,6 +332,18 @@ def continue_objection(cur: Any, space: str, vote: dict, leaving: list[str]) -> 
         raise StaleSnapshot("dec.status lost shared objection")
 
 
+def _last_position(position: dict, user: str) -> float:
+    """A late switch cannot undo the same member's later confirmation."""
+    return max(
+        (
+            time_key(s.get("chat_time"))
+            for s in position.get("extra", {}).get("sources", ())
+            if user in s.get("user_ids", ()) and s.get("type") == "confirmation"
+        ),
+        default=decision_time(position),
+    )
+
+
 def unifying_join(row: dict, target: str, known: dict, witness: str | None) -> str | None:
     """Return the parent only when the sole remaining opponent switches sides."""
     position = known.get(target, {})
@@ -354,7 +367,7 @@ def unifying_join(row: dict, target: str, known: dict, witness: str | None) -> s
         return None
     source = votes[0] if target == parent else root
     if source["user_ids"] != users or time_key(row["chat_time"]) <= max(
-        time_key(item.get("effective_time") or item["chat_time"]) for item in (root, votes[0])
+        decision_time(root), decision_time(votes[0]), _last_position(source, users[0])
     ):
         return None
     return parent
@@ -428,7 +441,7 @@ def apply_existing_joins(
         ):
             objections[parent].append(item)
             candidates.add(item)
-    prior = _read(cur, space, sorted(candidates), lock=True, selected=[])
+    prior = _read(cur, space, sorted(candidates), lock=True, selected=[], with_sources=bool(votes))
     current = {r["id"]: r for r in prior}
     receipts = batch.setdefault("join_results", {})
     joins, updates = {}, {}
@@ -493,13 +506,7 @@ def apply_existing_joins(
                 and vote["status"] == EntryStatus.CONFLICT
                 and vote["parent_decision_id"] == target
                 and row["user_ids"][0] in vote["user_ids"]
-                and time_key(vote["chat_time"]) < time_key(row["chat_time"])
-                and not any(
-                    row["user_ids"][0] in s.get("user_ids", [])
-                    and s.get("type") == "confirmation"
-                    and time_key(s.get("chat_time")) >= time_key(row["chat_time"])
-                    for s in vote["extra"].get("sources", [])
-                )
+                and _last_position(vote, row["user_ids"][0]) < time_key(row["chat_time"])
             ):
                 change = updates.setdefault(
                     item,

@@ -54,6 +54,7 @@ from .decision_select import (
     select_decisions,
     status_matches,
 )
+from .decision_targets import decision_time
 from .decision_topics import plan_splits, split_topics, validate_scope
 from .decision_transitions import expand_operations, resolve_disputes
 from .decision_update import attach_sources, validate_updates
@@ -235,7 +236,7 @@ def _judge(
     # Processing can finish out of order across sessions. Only send the extra
     # history example when a newer active rule might already be stored.
     latest = max(
-        (time_key(r.get("chat_time")) for r in old if r.get("status") == ACTIVE),
+        (decision_time(r) for r in old if r.get("status") == ACTIVE),
         default=float("-inf"),
     )
     prompt = status_prompt(
@@ -619,7 +620,7 @@ def _validate_writes(changes: dict, known: dict, pending: set) -> None:
         parent = parents[0] if len(parents) == 1 else target
         if parent in pending or parent not in known or known[parent].get("status") != ACTIVE:
             continue
-        newer = time_key(known[key]["chat_time"]) >= time_key(known[parent]["chat_time"])
+        newer = decision_time(known[key]) >= decision_time(known[parent])
         if (item["status"] == ACTIVE) == newer:
             continue
         if newer:
@@ -832,12 +833,12 @@ def _validated_status(
             item.get("write_type") == "overwrite"
             or changes.get(target, {}).get("write_type") == "overwrite"
         ):
-            if time_key(prior["chat_time"]) > time_key(known[target]["chat_time"]):
+            if decision_time(prior) > decision_time(known[target]):
                 raise ModelError("dec.status incorrect overwrite order")
             continue
-        if (status == ARCHIVED or key not in pending) and time_key(
-            prior.get("effective_time") or prior["chat_time"]
-        ) > time_key(known[target].get("effective_time") or known[target]["chat_time"]):
+        if (status == ARCHIVED or key not in pending) and decision_time(prior) > decision_time(
+            known[target]
+        ):
             raise ModelError("dec.status an older event cannot retire a newer one")
     validate_updates(changes, known, pending, replacements, matches or {})
     if retained is not None:
@@ -855,7 +856,13 @@ def _scoped(content: str, quote: str | None) -> str:
 
 
 def _read(
-    cur: Any, space: str, ids: list[str], *, lock: bool = False, selected: list[str] | None = None
+    cur: Any,
+    space: str,
+    ids: list[str],
+    *,
+    lock: bool = False,
+    selected: list[str] | None = None,
+    with_sources: bool = False,
 ) -> list[dict]:
     # Include same-id archived rows only for idempotent replay, never in the prompt.
     cur.execute(
@@ -867,7 +874,7 @@ def _read(
     # stored subject when Formation refreshes vectors using another model.
     # Physical version also changes for membership, confirmations and ranking.
     # Only the logical revision is a concurrency token for an S4 content edit.
-    history = {r["id"]: r for r in rows if r["status"] == CONFLICT or not lock}
+    history = {r["id"]: r for r in rows if r["status"] == CONFLICT or not lock or with_sources}
     if history:
         cur.execute(sql.RETAINED_DECISION_PARENTS, (space, list(history)))
         for parent in cur.fetchall():
