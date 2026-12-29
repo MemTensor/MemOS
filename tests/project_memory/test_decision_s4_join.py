@@ -129,7 +129,7 @@ def test_legacy_revision_requires_a_single_verified_replacement_edge(setup):
     assert "bob" not in rows["Settled dispute"]["user_ids"]
 
 
-def test_join_without_a_surviving_target_preserves_the_incoming_draft(setup):
+def test_missing_join_target_requires_replanning_without_new_active(setup):
     store, _, _, _, space, _ = setup
     seed = prepare(store, member(store, space, "seed", 1, RULE))
     db.commit(store, seed)
@@ -139,11 +139,9 @@ def test_join_without_a_surviving_target_preserves_the_incoming_draft(setup):
     )
     with store.transaction() as cur:
         cur.execute("DELETE FROM project_entries WHERE id=%s", (root_of(seed),))
-    assert not db.commit(store, later).get("entries_failed")
-    rows = fetch(store)
-    assert list(rows) == [content]
-    assert rows[content]["embedding"] is not None
-    assert later["draft_entries"]["bob"]["entries"] == [rows[content]["id"]]
+    with pytest.raises(db.StaleSnapshot, match="join target"):
+        db.commit(store, later)
+    assert not fetch(store)
 
 
 @pytest.mark.parametrize("other_member", [True, False])
@@ -325,3 +323,53 @@ def test_support_and_withdrawal_in_one_commit_leave_new_supporter(setup, monkeyp
     with store.transaction(readonly=True) as cur:
         cur.execute("SELECT user_ids FROM project_entries WHERE status=2")
         assert [row["user_ids"] for row in cur.fetchall()] == [["dan"]]
+
+
+@pytest.mark.parametrize("other", ["none", "third_vote", "coauthor", "late_vote", "outsider"])
+def test_only_unanimous_switch_can_make_the_objected_value_current(setup, other):
+    store, _, reader, tenant, space, _ = setup
+    seed = prepare(store, db.stage(store, space, "alice", 1, "Limit 60 seconds"))
+    db.commit(store, seed)
+
+    def oppose(old, key):
+        return [{"id": key, "action": "conflict", "target_id": old[0]["id"]}]
+
+    vote = prepare(store, member(store, space, "bob", 2, "Limit 90 seconds"), oppose)
+    db.commit(store, vote)
+    if other == "coauthor":
+        db.commit(
+            store,
+            prepare(
+                store,
+                member(store, space, "co", 3, "Keep 60 seconds"),
+                lambda old, key: [join(key, old[0]["id"])],
+            ),
+        )
+
+    def third():
+        db.commit(
+            store, prepare(store, member(store, space, "carol", 3, "Limit 75 seconds"), oppose)
+        )
+
+    if other == "third_vote":
+        third()
+    switch = member if other == "outsider" else db.stage
+    plan = switch(store, space, "switch", 4, "Support 90 seconds")
+    changes = prepare(store, plan, lambda old, key: [join(key, old[1]["id"])])
+    if other == "late_vote":
+        third()
+    assert not db.commit(store, changes).get("entries_failed")
+    assert not db.commit(store, changes).get("entries_failed")
+    rows = fetch(store)
+    original = rows["Limit 60 seconds"]
+    supported = rows["Limit 90 seconds"]
+    assert supported["user_ids"] == ["bob", "switch" if other == "outsider" else "user"]
+    if other == "none":
+        assert original["status"] == 1 and original["parent_decision_id"] == root_of(vote)
+        assert supported["status"] == 0 and supported["parent_decision_id"] is None
+        detail = reader.get(Scope(tenant, (space,)), supported["id"])
+        assert not detail.get("conflicts")
+        assert [s["content"] for s in detail["history"]] == ["Limit 60 seconds"]
+    else:
+        assert original["status"] == 0 and supported["status"] == 2
+        assert supported["parent_decision_id"] == root_of(seed)

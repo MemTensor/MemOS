@@ -331,12 +331,60 @@ def continue_objection(cur: Any, space: str, vote: dict, leaving: list[str]) -> 
         raise StaleSnapshot("dec.status lost shared objection")
 
 
+def unifying_join(row: dict, target: str, known: dict, witness: str | None) -> str | None:
+    """Return the parent only when the sole remaining opponent switches sides."""
+    position = known.get(target, {})
+    parent = position.get("parent_decision_id") or target
+    root = known.get(parent, {})
+    users = row.get("user_ids", [])
+    if (
+        root.get("status") != EntryStatus.ACTIVE
+        or position.get("status") not in (EntryStatus.ACTIVE, EntryStatus.CONFLICT)
+        or len(users) != 1
+        or users[0] in position["user_ids"]
+        or (witness is not None and witness != position["content"])
+    ):
+        return None
+    votes = [
+        v
+        for v in known.values()
+        if v.get("status") == EntryStatus.CONFLICT and v.get("parent_decision_id") == parent
+    ]
+    if len(votes) != 1:
+        return None
+    source = votes[0] if target == parent else root
+    if source["user_ids"] != users or time_key(row["chat_time"]) <= max(
+        time_key(item.get("effective_time") or item["chat_time"]) for item in (root, votes[0])
+    ):
+        return None
+    return parent
+
+
+def _promote_vote(cur: Any, space: str, root: dict, vote: str, when: str) -> None:
+    """Keep the supported position's ID, wording and evidence when consensus flips."""
+    from .add_merge import StaleSnapshot
+
+    metadata = {
+        "supersedes": [root["id"]],
+        "effective_time": when,
+        "status_updated_by": None,
+        "status_reason": "All members now support this position.",
+    }
+    cur.execute(
+        sql.UPDATE_DECISION_STATUS, (EntryStatus.ACTIVE, None, json_value(metadata), space, vote)
+    )
+    if cur.rowcount != 1:
+        raise StaleSnapshot("dec.status lost winning objection")
+    if topics := root["topic_ids"]:
+        cur.execute(sql.BIND_DECISION_TOPICS, (space, vote, topics, topics))
+
+
 def apply_existing_joins(
     cur: Any, space: str, batch: dict, ids: dict, scoped: dict
 ) -> tuple[dict, set]:
     """Independent confirmations never join the dependency graph of a queued edit."""
     from .add_merge import StaleSnapshot
-    from .decision_status import _read, _snapshot, apply_status, standalone_draft
+    from .decision_status import _read, _snapshot, apply_status
     from .decision_targets import follow_target, lineage
 
     existing = {k: t for k, t in batch.get("joins", {}).items() if t in batch["snapshot"]}
@@ -362,6 +410,12 @@ def apply_existing_joins(
         )
         resolved[key] = target
     candidates = set(resolved.values()) | parents | set(votes.values())
+    if votes:
+        # Another vote may have arrived or split since judgment. Count every
+        # live alternative before deciding whether the last opponent left.
+        roots = sorted(set(votes.values()))
+        cur.execute(sql.DECISION_FAMILIES, (space, roots, roots))
+        candidates.update(r["id"] for r in cur.fetchall())
     # These objections already belong to the publication dependency set.
     # Never withdraw an objection first seen after judgment.
     objections = defaultdict(list)
@@ -403,12 +457,25 @@ def apply_existing_joins(
             receipts[row["draft_id"]] = [candidate]
             break
         else:
-            if existing[key] in votes:
-                raise StaleSnapshot("dec.status lost confirmed objection")
-            updates[key] = standalone_draft()
-            receipts[row["draft_id"]] = [key]
+            raise StaleSnapshot("dec.status lost join target")
     for key, target in joins.items():
         row, root = batch["rows"][key], current[target]
+        if root["status"] == EntryStatus.CONFLICT:
+            parent = unifying_join(row, target, current, row["extra"]["confirmed_content"])
+            if (
+                parent
+                and parent not in batch["updates"]
+                and target not in batch["updates"]
+                and parent not in joins.values()
+                and not any(c.get("target_id") == parent for c in batch["updates"].values())
+            ):
+                updates[parent] = {
+                    "status": EntryStatus.ARCHIVED,
+                    "target_id": target,
+                    "reason": "The last opponent adopted the other position.",
+                    "promote_at": row["chat_time"],
+                }
+            continue
         # Only switching to the entire live rule withdraws a personal vote.
         # Reconfirmations and historical or clause-only evidence leave it open.
         if (
@@ -450,6 +517,9 @@ def apply_existing_joins(
         "joins": joins,
         "updates": updates,
     }
+    for parent, change in updates.items():
+        if when := change.get("promote_at"):
+            _promote_vote(cur, space, current[parent], change["target_id"], when)
     affected.update(apply_status(cur, space, part, ids, scoped, validated=prior))
     return {
         **batch,

@@ -147,3 +147,31 @@ def test_correction_can_switch_from_invalid_resolution_to_simple_overwrite():
     result = judge(family(), [], hub=hub)
     assert hub.write.call_count == 2
     assert all(result[k]["target_id"] == "x" for k in "abc")
+
+
+@pytest.mark.parametrize(("speaker", "target"), [("Alice", "b"), ("Bob", "a")])
+def test_legacy_resolution_join_is_valid_only_for_the_last_opposing_member(speaker, target):
+    old = family()[:2]
+    old[0]["content"] = old[1]["content"] = "pool"
+
+    # Avoid matching votes by text: use the unique holder on the opposite side.
+    def check():
+        return judge(
+            old,
+            [act("join", target)],
+            members=[speaker],
+            selection={"x": "matched", "x:a": "resolve:a.c1"},
+        )
+
+    assert check()["x"]["join"] == target
+    old[0 if target == "b" else 1]["user_ids"].append("Other")
+    assert "failure_code" in check()["x"]
+
+
+def test_confirm_then_settle_in_one_batch_keeps_the_original_vote_as_evidence():
+    hub = Mock()
+    hub.write.return_value = {"actions": [act("join", "b"), act("overwrite", "a", key="ruling")]}
+    changes = judge_batch(hub, family(), [event("x", 4), event("ruling", 5)], isolate_actions=True)
+    hub.write.assert_called_once()
+    assert changes["x"]["join"] == "b" and changes["b"]["target_id"] == "ruling"
+    assert changes["ruling"]["status"] == 0

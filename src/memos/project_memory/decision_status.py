@@ -714,7 +714,7 @@ def _validated_status(
         ):
             raise ModelError("dec.status full rewrite requires its original target and body")
         item["updated_content"] = text.strip()
-    resolve_disputes(changes, joins, pending, known, matches, direct)
+    resolve_disputes(changes, joins, pending, known, matches, direct, confirmations)
     _validate_writes(changes, known, pending)
     for key in pending:
         required = known[key].get("required_target")

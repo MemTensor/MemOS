@@ -120,8 +120,10 @@ def resolve_disputes(
     known: dict,
     matches: dict | None,
     direct: bool,
+    confirmations: dict,
 ) -> None:
     """A ruling replaces the disputed parent and every open vote as one unit."""
+    from .decision_join import unifying_join
     from .judge import ModelError
 
     votes = {
@@ -146,6 +148,11 @@ def resolve_disputes(
         }
         retiring = {vote for vote in votes if changes.get(vote, {}).get("target_id") == key}
         if key in joins and selected:
+            owner = unifying_join(
+                known[key], joins[key], known, confirmations[key].get("confirmed_content")
+            )
+            if owner and selected == {owner} and owner not in changes:
+                continue
             raise ModelError(
                 "dec.status a ruling requires overwrite of the disputed parent. For personal support use join alone."
             )
