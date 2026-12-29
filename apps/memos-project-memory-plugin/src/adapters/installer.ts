@@ -20,6 +20,8 @@ import { qwenworkSkills } from './qwenwork-cn/paths.ts';
 import type { AdapterProfile } from './types.ts';
 import { type DshConfig } from './deepseek-harness/config.ts';
 import { removeCodexMcp, type CodexMcpConfig } from './codex-cli/config.ts';
+import { codexHost, type CodexHostSource } from './codex-cli/host.ts';
+import { codexHookMessages } from './codex-cli/profile.ts';
 import { commitInstallPlans, digest, installPath, readText, recordedPaths, skillRoot, unsharedFiles, type InstallPlan } from './_shared/install-files.ts';
 export { adapterConfigured };
 const run=promisify(execFile);
@@ -64,7 +66,8 @@ async function handlers(profile:AdapterProfile):Promise<Record<string,unknown>>{
  return Object.fromEntries((hookEvents[profile.id] ?? []).map(event=>{
   const command=`${quote(executable)} ${quote(entry)} ${quote(event)}`;
   // All callbacks share the same work deadline and reserve time for stdout delivery.
-  const handler={type:'command',command,timeout:submitHookTimeoutSeconds};
+  const handler={type:'command',command,timeout:submitHookTimeoutSeconds,
+   ...(profile.id==='codex-cli'?{statusMessage:codexHookMessages[event]}:{})};
   if((profile.id==='codex-cli'||profile.id==='workbuddy')&&event==='PreToolUse')return [event,{matcher:'Bash',hooks:[handler]}];
   if(profile.id==='cursor-cli')return [event,{command}];
   if(profile.id==='copilot-cli')return [event,{type:'command',exec:executable,args:[entry,event],timeoutSec:handler.timeout}];
@@ -250,7 +253,7 @@ export async function deployAdapters(options:Options={}){
    let previous:Record<string,unknown>={};
    try{
     const profile=getProfile(id);
-    const host=await detectAgent(profile,hosts);
+    const host=await detectAgent(profile,hosts,home);
     if(!host.detected){
      results.push({id,status:'skipped',instructions:[id==='cursor-cli'&&hosts.unknownCursor
       ?'Cursor version could not be verified. Existing integration was left unchanged.'
@@ -406,7 +409,12 @@ async function detectCursorHosts(){
  const canRetireCursor=!!unified&&!legacy&&!unknownCursor;
  return {legacy,unified,grok:grok??unified,cursorUnified,grokCommand,unknownCursor,canRetireCursor};
 }
-async function detectAgent(profile:AdapterProfile,hosts?:Awaited<ReturnType<typeof detectCursorHosts>> | ReturnType<typeof detectCursorHosts>):Promise<{detected:boolean;version:string|null}>{
+interface HostDetection { detected:boolean; version:string|null; codexHost?:CodexHostSource }
+async function detectAgent(profile:AdapterProfile,hosts?:Awaited<ReturnType<typeof detectCursorHosts>> | ReturnType<typeof detectCursorHosts>,home?:string):Promise<HostDetection>{
+  if(profile.id==='codex-cli'){
+   const host=await codexHost.resolve(home);
+   return host?{detected:true,version:host.version,codexHost:host.source}:{detected:false,version:null};
+  }
   if(profile.id==='cursor-cli'||profile.id==='grok-build'){
    const {legacy,grok}=await (hosts??detectCursorHosts());
    const version=(profile.id==='cursor-cli'?legacy:grok)??null;
@@ -421,14 +429,15 @@ async function detectAgent(profile:AdapterProfile,hosts?:Awaited<ReturnType<type
   if(!detected&&failure)throw failure;
   return {detected,version};
 }
-export async function listAgents(options:Options & {defaultsOnly?:boolean}={}):Promise<Array<AdapterProfile&{route:string;detected:boolean;version:string|null;installed:boolean;support:string;versionBefore?:string}>>{
+export async function listAgents(options:Options & {defaultsOnly?:boolean}={}):Promise<Array<AdapterProfile&HostDetection&{route:string;installed:boolean;support:string;versionBefore?:string}>>{
  const hosts=detectCursorHosts();
  const available=profiles.filter(profile=>!options.defaultsOnly||defaultAdapterIds.includes(profile.id));
  // OpenCode profiles share a command, but have separate manifests and version ranges.
  let openCode:ReturnType<typeof detectAgent>|undefined;
  const rows=await Promise.all(available.map(async profile=>{
-  const probe=profile.command==='opencode'?(openCode??=detectAgent(profile,hosts)):detectAgent(profile,hosts);
-  const {detected,version}=await probe.catch(()=>({detected:false,version:null}));
+  const probe=profile.command==='opencode'?(openCode??=detectAgent(profile,hosts)):detectAgent(profile,hosts,options.home);
+  const host=await probe.catch(()=>({detected:false,version:null}));
+  const {detected,version}=host;
   const installed=await adapterInstalled(profile,options);
   if(profile.id==='cursor-cli'){
    const {legacy,cursorUnified}=await hosts;
@@ -440,7 +449,7 @@ export async function listAgents(options:Options & {defaultsOnly?:boolean}={}):P
   if(profile.minimumVersion)return {...profile,route:profile.kind,detected,version,installed,
     support:!detected?'not-detected':meetsMinimumVersion(version,profile.minimumVersion)?'range-matched':'incompatible'};
   const matched=version!==null&&profile.versions.some(candidate=>version!.split(/\s+/).includes(candidate)||version!.split(/\s+/).includes(`v${candidate}`));
-  return {...profile,route:profile.kind,detected,version,installed,support:!detected?'not-detected':matched?'version-matched':'unverified'};
+  return {...profile,route:profile.kind,...host,installed,support:!detected?'not-detected':matched?'version-matched':'unverified'};
  }));
  return rows.filter(row=>row!==undefined);
 }
