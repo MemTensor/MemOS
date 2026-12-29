@@ -297,7 +297,7 @@ def test_retry_keeps_successful_kinds_and_summary_in_job(add_store, project_db, 
 
 
 @pytest.mark.parametrize("failure", ["invalid", "parse", "unavailable"])
-def test_summary_recovery_is_embedded_and_observable_without_redrafting(
+def test_exhausted_summary_skips_embedding_and_keeps_verified_drafts(
     add_store, project_db, space, failure, caplog
 ):
     from collections import Counter
@@ -315,19 +315,17 @@ def test_summary_recovery_is_embedded_and_observable_without_redrafting(
         return write(scope, prompt, inputs)
 
     hub.write.side_effect = respond
-    embed = Mock(
-        side_effect=[ConnectionError(), [[1, 0, 0]]] if failure == "invalid" else None,
-        return_value=[[1, 0, 0]],
-    )
+    embed = Mock(return_value=[[1, 0, 0]])
     eid = _accept(add_store, project_db, {"role": "user", "message_id": "q", "content": text})
     drain(project_db, _steps(project_db, add_store, hub, embed))
     episode = add_store.load_episode(eid)
     assert episode["stage"] == 3
-    assert episode["episode_summary"] == text
+    assert episode["episode_summary"] is None
+    assert [draft["quote"] for draft in episode["drafts"]] == [text]
     counts = Counter(c.args[0] for c in hub.write.call_args_list)
     assert counts["episode.extract.decision"] == 1
     assert counts["episode.summary"] == 3
-    assert all(c.args == ([text],) for c in embed.call_args_list)
+    embed.assert_not_called()
     with add_store.transaction(readonly=True) as cur:
         cur.execute(
             "SELECT organize_result->'extract' AS extraction FROM add_jobs WHERE episode_id=%s",
@@ -335,15 +333,15 @@ def test_summary_recovery_is_embedded_and_observable_without_redrafting(
         )
         extract = cur.fetchone()["extraction"]
         cur.execute("SELECT embedding IS NOT NULL AS embedded FROM episodes WHERE id=%s", (eid,))
-        assert cur.fetchone()["embedded"]
+        assert not cur.fetchone()["embedded"]
     reason = {
         "invalid": "summary_unwitnessed_tokens",
         "parse": "summary_invalid_json",
         "unavailable": "summary_request_failed",
     }[failure]
-    assert extract["embedding"]["status"] == "ready"
+    assert extract["embedding"] == {"status": "skipped", "key": None}
     assert extract["draft_notes"][-1]["reason"] == reason
-    assert extract["draft_notes"][-1]["fallback"] == "quote"
+    assert extract["draft_notes"][-1]["fallback"] == "missing"
     assert "DRAFT_" + reason.upper() in episode["warnings"]
-    assert "fallback=quote" in caplog.text and reason in caplog.text and eid in caplog.text
+    assert "fallback=missing" in caplog.text and reason in caplog.text and eid in caplog.text
     assert "private-response" not in caplog.text and text not in caplog.text
