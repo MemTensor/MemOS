@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { PluginService } from '../helpers/configured-service.ts';
+import { configureAgent, PluginService } from '../helpers/configured-service.ts';
 import type { Worker } from 'node:worker_threads';
 
 const main = fileURLToPath(new URL('../../src/runtime/main.ts', import.meta.url));
@@ -29,17 +29,22 @@ async function fixture(t: test.TestContext) {
     return { home, start };
 }
 
-test('Codex requests share listeners and shutdown waits for the reader exit', async t => {
+test('Codex requests share listeners per worker and shutdown waits for both readers', async t => {
     const { home } = await fixture(t);
     const service = new PluginService(home, { codexRoots: [join(home, 'sessions')] });
     t.after(() => service.stop());
+    configureAgent(service.store.home!, 'codex-cli');
     const calls = Array.from({ length: 16 }, () => service.codex.titles());
-    const reader = (service.codex as unknown as { reader: Worker }).reader;
-    const counts = ['message', 'error', 'exit'].map(name => reader.listenerCount(name));
+    const scan = service.codex.flush(true);
+    const { readersByTask } = service.codex as unknown as { readersByTask: Map<string, Worker> };
+    const readers = [...readersByTask.values()];
+    assert.equal(readers.length, 2);
+    const counts = readers.flatMap(reader => ['message', 'error', 'exit'].map(name => reader.listenerCount(name)));
     const replies = await Promise.all(calls);
     assert.ok(replies.every(reply => reply instanceof Map));
     await service.stop(Promise.resolve(), true);
-    assert.equal(reader.threadId, -1, 'stop resolved before Worker exit');
+    await scan;
+    for (const reader of readers) assert.equal(reader.threadId, -1, 'stop resolved before Worker exit');
     assert.ok(counts.every(count => count <= 2), 'each in-flight request attached listeners');
 });
 
@@ -55,13 +60,14 @@ test('a busy native reader cannot outlive the shutdown deadline or lose ownershi
         PluginService.prototype.start = function () {
             const db = new DatabaseSync('busy.sqlite');
             db.exec('CREATE TABLE t(id); BEGIN EXCLUSIVE');
-            this.codex.reader = new Worker(\`
+            const reader = new Worker(\`
                 const db = new (require('node:sqlite').DatabaseSync)('busy.sqlite');
                 db.exec('PRAGMA busy_timeout=10000');
                 require('node:worker_threads').parentPort.postMessage('started');
                 db.prepare('SELECT * FROM t').all();
             \`, { eval: true, execArgv: [] });
-            this.codex.reader.once('message', () => timer(() => {
+            this.codex.readersByTask.set('history', reader);
+            reader.once('message', () => timer(() => {
                 globalThis.setTimeout = (fn, ms, ...args) => timer(fn, [30000, 5000, 35000].includes(ms) ? ms / 25 : ms, ...args);
                 process.stdout.write('busy-ready\\n');
             }, 100));
