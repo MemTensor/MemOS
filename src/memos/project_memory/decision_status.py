@@ -56,6 +56,7 @@ from .decision_select import (
     status_matches,
 )
 from .decision_topics import plan_splits, split_topics, validate_scope
+from .decision_transitions import expand_operations
 from .decision_update import attach_sources, validate_updates
 from .entry_recall import _draft_anchor_keys
 from .judge import ModelError, ModelHub, ModelOutputError, log_model_issue
@@ -348,7 +349,9 @@ def _judge(
                 }
                 continue
             return finish()
-        result = normalize_writes(output, pending, inputs) if isolate_actions else output
+        result, direct = expand_operations(output, inputs)
+        if isolate_actions and direct is None:
+            result = normalize_writes(output, pending, inputs)
         if rewrites:
             result = bind_rewrites(result, feedback)
         selection_valid = "history_candidates" not in inputs
@@ -363,7 +366,9 @@ def _judge(
                     raise ModelError("dec.status requires an object")
                 result = dict(result)
                 selection = result.pop("selection", None)
-                if isolate_actions:
+                if direct is not None and "selection" not in output:
+                    matched = direct
+                elif isolate_actions:
                     matched, invalid = status_matches(inputs, selection, result.get("actions"))
                 else:
                     matched = inline_matches(inputs, selection)
