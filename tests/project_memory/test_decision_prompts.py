@@ -312,3 +312,64 @@ def test_selection_and_late_instructions_follow_the_shared_write_rules(partial):
     assert "scope_quote" in base
     assert "the usual case" not in base and "modify: rare" not in base
     assert 'write_type "overwrite", updated_content' not in decision_prompts.REWRITE_RETRY
+
+
+def test_inline_ruling_example_closes_all_positions_including_the_winning_objection():
+    from memos.project_memory.decision_select import inline_instructions
+    from tests.project_memory.test_decision_status import event
+
+    example = next(item for item in _status_examples(inline_instructions()) if "selection" in item)
+    old = [
+        dict(event("d0", 1), content="Limit 5"),
+        dict(event("d1", 2, 2), parent_decision_id="d0", content="Limit 8"),
+        dict(event("d2", 3, 2), parent_decision_id="d0", content="Limit 7"),
+    ]
+    hub = Mock()
+    hub.write.return_value = example
+    result = decision_status.judge_batch(
+        hub,
+        old,
+        [dict(event("d3", 4), content="The team agreed on 8")],
+        history_matches={"d3": [{"id": "d0", "pending": True}]},
+        isolate_actions=True,
+    )
+    assert result["d3"]["write_type"] == "overwrite"
+    assert result["d3"]["status"] == decision_status.ACTIVE
+    for row in old:
+        change = result[row["id"]]
+        assert change["status"] == decision_status.ARCHIVED
+        assert change["target_id"] == "d3"
+    hub.write.assert_called_once()
+
+
+def test_inline_support_example_joins_vote_and_selects_parent():
+    from memos.project_memory.decision_select import inline_instructions
+    from tests.project_memory.test_decision_status import event
+
+    prompt = inline_instructions()
+    example = next(x for x in _status_examples(prompt) if x["actions"][0]["action"] == "join")
+    assert example["selection"] == {"d3": "matched", "d3:d0": "join:d0.c1"}
+    hub = Mock()
+    hub.write.return_value = example
+    result = decision_status.judge_batch(
+        hub,
+        [event("d0", 1), dict(event("d1", 2, 2), parent_decision_id="d0")],
+        [event("d3", 3)],
+        history_matches={"d3": [{"id": "d0", "pending": True}]},
+        isolate_actions=True,
+    )
+    assert result == {"d3": {"join": "d1"}}
+    hub.write.assert_called_once()
+    assert "Never join an objection" not in hub.write.call_args.args[1]
+
+
+def test_personal_withdrawal_example_joins_parent_without_retiring_shared_vote():
+    from memos.project_memory.decision_select import inline_instructions
+
+    examples = _status_examples(inline_instructions())
+    assert {
+        "actions": [{"id": "d3", "action": "join", "target_id": "d0"}],
+        "selection": {"d3": "matched", "d3:d0": "join:d0.c1"},
+        "partial_replacements": [],
+    } in examples
+    assert "personal withdrawal" in decision_prompts.RESOLUTION_RETRY

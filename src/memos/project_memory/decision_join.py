@@ -1,6 +1,8 @@
-"""Resolve Decision replays and attach affirmative evidence to an active Decision."""
+"""Resolve Decision replays and attach affirmative evidence to a Decision or objection."""
 
 from __future__ import annotations
+
+import re
 
 from collections import defaultdict
 from typing import Any
@@ -9,31 +11,73 @@ from memos.project_dbs import sql
 from memos.project_dbs.item import EntryStatus
 from memos.project_dbs.postgres_writer import stable_entry_id
 
+from ._input_language import INPUT_PATTERNS
 from .add_store import json_value
 from .judge import ModelError
 from .types import time_key
 
 
+class JoinPlanError(ModelError):
+    """The proposed confirmation needs a different action from the judge."""
+
+
+def _surviving_root(target: str, changes: dict, known: dict, pending: set) -> bool:
+    """Project this family only. A join consumes its draft and cannot be a successor."""
+    row = changes.get(target, {}) if target in pending else known[target]
+    if row.get("status") == EntryStatus.CONFLICT:
+        # A vote remains a vote. Only its own live parent can anchor the join.
+        owner = row.get("target_id") if target in pending else row.get("parent_decision_id")
+        if target not in pending and target in changes:
+            return False
+        if owner in pending:
+            return changes.get(owner, {}).get("status") == EntryStatus.ACTIVE
+        return owner not in changes and known.get(owner, {}).get("status") == EntryStatus.ACTIVE
+    if target in pending:
+        return row.get("status") == EntryStatus.ACTIVE
+    # A fixed confirmation can cite history, and a simultaneous edit can
+    # retire the confirmed revision. Its owner must still have a live head.
+    owner = row.get("parent_decision_id") if row["status"] == EntryStatus.ARCHIVED else target
+    if known.get(owner, {}).get("status") != EntryStatus.ACTIVE or owner in pending:
+        return False
+    if owner not in changes:
+        return True
+    successor = changes[owner].get("target_id")
+    return successor in pending and changes.get(successor, {}).get("status") == EntryStatus.ACTIVE
+
+
+def _single_duration(row: dict) -> str | None:
+    """Leave mixed values, dates and references to the judge."""
+    values = re.findall(INPUT_PATTERNS["literal"], row.get("content") or "")
+    if len(values) == 1 and re.fullmatch(INPUT_PATTERNS["duration"], values[0]):
+        return values[0]
+    return None
+
+
 def validate_joins(
     joins: dict[str, str], changes: dict, known: dict, pending: set, pairs: set | None
 ) -> None:
-    """Only an incoming statement can join an unchanged or newly active root."""
+    """Confirm an existing position only if its family retains an active decision."""
     for key, target in joins.items():
-        if (
-            key not in pending
-            or not isinstance(target, str)
-            or target not in known
-            or target == key
-        ):
+        if key not in pending or not isinstance(target, str) or target not in known:
             raise ModelError(f"dec.status invalid join for {key}")
-        if target in pending:
-            active = changes.get(target, {}).get("status") == EntryStatus.ACTIVE
-        else:
-            if pairs is not None and frozenset((key, target)) not in pairs:
-                raise ModelError("dec.status unselected join")
-            active = known[target]["status"] in (EntryStatus.ACTIVE, EntryStatus.ARCHIVED)
-        if not active:
-            raise ModelError("dec.status join requires a final active decision")
+        if not _surviving_root(target, changes, known, pending):
+            raise JoinPlanError(
+                f"dec.status join for {key} requires a final active decision. "
+                "Use overwrite for a complete ruling. Join an open objection only "
+                "if its parent stays active. For a new rule, create one active decision."
+            )
+        if target not in pending and pairs is not None and frozenset((key, target)) not in pairs:
+            raise ModelError("dec.status unselected join")
+        if (incoming := _single_duration(known[key])) and (
+            prior := _single_duration(known[target])
+        ):
+            from .extract.soft import unsupported_values
+
+            if unsupported_values(incoming, prior, space_decision=True):
+                raise JoinPlanError(
+                    f"dec.status join for {key} would confirm a different duration. "
+                    "Use overwrite for a complete ruling or conflict for an unresolved difference."
+                )
         # Concurrent sessions can persist the later confirmation first. Only a
         # scope change or the choice of a new root within this batch needs ordering.
         root = known[target]
@@ -112,6 +156,8 @@ def _source_key(source: dict) -> tuple:
 def _combine(root: dict, confirmations: list[dict]) -> dict:
     extra = root["extra"]
     sources = list(extra.get("sources") or [])
+    if not sources and extra.get("source"):
+        sources.append(extra["source"])
     seen = {_source_key(s) for s in sources if s.get("type") != "supporting"}
     labels = dict(extra.get("user_labels") or {})
     joined = list(extra.get("joined_drafts") or [])
@@ -174,7 +220,7 @@ def _combine(root: dict, confirmations: list[dict]) -> dict:
 
 
 def apply_joins(
-    cur: Any, space: str, joins: dict, pending: dict, active: set, changes: dict
+    cur: Any, space: str, joins: dict, pending: dict, eligible: dict, changes: dict
 ) -> set[str]:
     """Under the Space lock, combine each root once using only verified incoming drafts."""
     from .add_merge import StaleSnapshot
@@ -187,7 +233,7 @@ def apply_joins(
     existing = grouped.keys() - pending.keys()
     # A later validated window may archive the very rule confirmed earlier.
     # Append before the retirement, never transfer the vote to its successor.
-    if existing - active or any(
+    if existing - eligible.keys() or any(
         changes[k]["status"] != EntryStatus.ARCHIVED for k in existing.intersection(changes)
     ):
         raise StaleSnapshot("dec.status join target no longer active")
@@ -198,7 +244,11 @@ def apply_joins(
     affected = set()
     for target, confirmations in grouped.items():
         if target in pending:
-            if changes[target]["status"] not in (EntryStatus.ACTIVE, EntryStatus.ARCHIVED):
+            if changes[target]["status"] not in (
+                EntryStatus.ACTIVE,
+                EntryStatus.ARCHIVED,
+                EntryStatus.CONFLICT,
+            ):
                 raise StaleSnapshot("dec.status joined an inactive draft")
             root = pending[target]
             combined = _combine(root, confirmations)
@@ -206,6 +256,10 @@ def apply_joins(
             root.update(combined)
             continue
         combined = _combine(parents[target], confirmations)
+        # A different member may withdraw in this same transaction.
+        if eligible[target]["status"] == EntryStatus.CONFLICT:
+            eligible[target]["user_ids"] = combined["user_ids"]
+            eligible[target]["extra"].update(combined["extra"])
         affected.update(combined["topic_ids"])
         cur.execute(
             sql.APPEND_DECISION_CONFIRMATIONS,
@@ -224,8 +278,6 @@ def apply_joins(
 
 def confirmed(content: str, witness: str) -> bool:
     """Compare a full rule, or one exact and unique complete clause."""
-    import re
-
     if not isinstance(witness, str) or not witness.strip():
         return False
     if content == witness:
@@ -234,10 +286,56 @@ def confirmed(content: str, witness: str) -> bool:
     return not witness.strip().isnumeric() and clauses.count(witness.strip()) == 1
 
 
+def continue_objection(cur: Any, space: str, vote: dict, leaving: list[str]) -> None:
+    """Archive the original group intact and carry forward only continuing supporters."""
+    from .add_merge import StaleSnapshot
+
+    remaining = [user for user in vote["user_ids"] if user not in leaving]
+    if not remaining:
+        return
+    # The original row owns its delivery IDs and complete confirmation history.
+    # The continuing vote must not claim those IDs again on Formation replay.
+    extra = vote["extra"]
+    sources = []
+    for source in extra.get("sources", []):
+        if source.get("type") == "supporting":
+            continue
+        users = [u for u in source.get("user_ids", []) if u in remaining]
+        if users:
+            sources.append({**source, "user_ids": users})
+    if not sources:
+        raise StaleSnapshot("dec.status continuing objection lost its evidence")
+    primary = sources[0]
+    primary["type"] = "primary"
+    key = stable_entry_id("decision", f"continuing:{space}:{vote['id']}")
+    data = {
+        "sources": sources,
+        "supersedes": [vote["id"]],
+        "episode_id": primary.get("episode_id"),
+        "conversation_id": primary.get("conversation_id"),
+        "user_labels": {u: s.get("author_name") or u for s in sources for u in s["user_ids"]},
+        **({"subject": extra["subject"]} if extra.get("subject") else {}),
+    }
+    cur.execute(
+        sql.CONTINUE_OBJECTION,
+        (
+            key,
+            primary.get("chat_time") or vote["chat_time"],
+            remaining,
+            json_value(data),
+            space,
+            vote["id"],
+        ),
+    )
+    if cur.rowcount != 1:
+        raise StaleSnapshot("dec.status lost shared objection")
+
+
 def apply_existing_joins(
     cur: Any, space: str, batch: dict, ids: dict, scoped: dict
 ) -> tuple[dict, set]:
     """Independent confirmations never join the dependency graph of a queued edit."""
+    from .add_merge import StaleSnapshot
     from .decision_status import _read, _snapshot, apply_status, standalone_draft
     from .decision_targets import follow_target, lineage
 
@@ -245,16 +343,37 @@ def apply_existing_joins(
     if not existing:
         return batch, set()
     affected = set()
-    chain = lineage(cur, space, list(set(existing.values())))
+    parents = set(existing.values())
+    # A conflict points to the rule it disputes, never to an equivalent successor.
+    votes = {
+        item: batch["snapshot"][item][1]
+        for item in parents
+        if batch["snapshot"][item][0] == EntryStatus.CONFLICT
+    }
+    chain = lineage(cur, space, list(parents))
     resolved = {}
     for key, source in existing.items():
         row = batch["rows"][key]
         operation = batch.get("confirmations", {}).get(key, {})
         target = (
-            source if operation.get("target_mode") == "fixed" else follow_target(chain, source, row)
+            source
+            if source in votes or operation.get("target_mode") == "fixed"
+            else follow_target(chain, source, row)
         )
         resolved[key] = target
-    candidates = set(resolved.values()) | set(existing.values())
+    candidates = set(resolved.values()) | parents | set(votes.values())
+    # These objections already belong to the publication dependency set.
+    # Never withdraw an objection first seen after judgment.
+    objections = defaultdict(list)
+    for item, (status, parent, _) in batch["snapshot"].items():
+        if (
+            status == EntryStatus.CONFLICT
+            and parent in parents
+            and item not in batch["updates"]
+            and parent not in batch["updates"]
+        ):
+            objections[parent].append(item)
+            candidates.add(item)
     prior = _read(cur, space, sorted(candidates), lock=True, selected=[])
     current = {r["id"]: r for r in prior}
     receipts = batch.setdefault("join_results", {})
@@ -267,14 +386,64 @@ def apply_existing_joins(
         # Preserve it on the revision actually seen, never on changed terms.
         for candidate in (target, existing[key]):
             old = current.get(candidate)
-            if old and old["status"] in (0, 1) and confirmed(old["content"], witness):
-                row["extra"]["confirmed_content"] = witness
-                joins[key] = candidate
-                receipts[row["draft_id"]] = [candidate]
-                break
+            if not old or not confirmed(old["content"], witness):
+                continue
+            if candidate in votes:
+                parent = votes[candidate]
+                if old["status"] != EntryStatus.ARCHIVED and not (
+                    old["status"] == EntryStatus.CONFLICT
+                    and old["parent_decision_id"] == parent
+                    and current.get(parent, {}).get("status") == EntryStatus.ACTIVE
+                ):
+                    raise StaleSnapshot("dec.status objection lost its active parent")
+            elif old["status"] not in (EntryStatus.ACTIVE, EntryStatus.ARCHIVED):
+                continue
+            row["extra"]["confirmed_content"] = witness
+            joins[key] = candidate
+            receipts[row["draft_id"]] = [candidate]
+            break
         else:
+            if existing[key] in votes:
+                raise StaleSnapshot("dec.status lost confirmed objection")
             updates[key] = standalone_draft()
             receipts[row["draft_id"]] = [key]
+    for key, target in joins.items():
+        row, root = batch["rows"][key], current[target]
+        # Only switching to the entire live rule withdraws a personal vote.
+        # Reconfirmations and historical or clause-only evidence leave it open.
+        if (
+            target != existing[key]
+            or root["status"] != EntryStatus.ACTIVE
+            or row["extra"]["confirmed_content"] != root["content"]
+            or len(row["user_ids"]) != 1
+            or row["user_ids"][0] in root["user_ids"]
+        ):
+            continue
+        for item in objections[target]:
+            vote = current.get(item)
+            if (
+                vote
+                and vote["status"] == EntryStatus.CONFLICT
+                and vote["parent_decision_id"] == target
+                and row["user_ids"][0] in vote["user_ids"]
+                and time_key(vote["chat_time"]) < time_key(row["chat_time"])
+                and not any(
+                    row["user_ids"][0] in s.get("user_ids", [])
+                    and s.get("type") == "confirmation"
+                    and time_key(s.get("chat_time")) >= time_key(row["chat_time"])
+                    for s in vote["extra"].get("sources", [])
+                )
+            ):
+                change = updates.setdefault(
+                    item,
+                    {
+                        "status": EntryStatus.ARCHIVED,
+                        "target_id": target,
+                        "reason": "The objecting member subsequently confirmed this rule.",
+                        "leaving": [],
+                    },
+                )
+                change["leaving"].extend(row["user_ids"])
     part = {
         "rows": {k: batch["rows"][k] for k in existing},
         "snapshot": _snapshot(prior),

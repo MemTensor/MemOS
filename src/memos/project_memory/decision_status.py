@@ -33,13 +33,22 @@ from .decision_history import (
     require_specific_history,
     visible_history,
 )
-from .decision_join import apply_joins, confirmed, joined_replays, objection_replays, validate_joins
+from .decision_join import (
+    JoinPlanError,
+    apply_joins,
+    confirmed,
+    continue_objection,
+    joined_replays,
+    objection_replays,
+    validate_joins,
+)
 from .decision_plan import bind_references
 from .decision_prompts import RESOLUTION_RETRY, REWRITE_RETRY, SPLIT_RETRY, status_prompt
 from .decision_rebase import recover_edits, retry_sources
 from .decision_recall import prepare_vectors, retrieve, retrieve_candidates, status_guard
 from .decision_retained import materialize_retained, validate_partials
 from .decision_select import (
+    SelectionPendingError,
     inline_inputs,
     inline_instructions,
     inline_matches,
@@ -244,7 +253,7 @@ def _judge(
 
     def validate(plan, keys):
         if invalid & keys:
-            raise ModelError(
+            raise SelectionPendingError(
                 f"dec.select incomplete or invalid choices for {sorted(invalid & keys)}. "
                 "Use history_candidates for these IDs and clauses from history_clauses."
             )
@@ -256,6 +265,16 @@ def _judge(
         changes = _validated_status(
             plan, old, rows, available, keys, pairs, parts, resolved, rewrites
         )
+        # Reject contradictions in this response only. A separate selector's
+        # tentative relation is evidence the status judge can override.
+        for key, change in changes.items():
+            if "join" in change and any(
+                m.get("relation") == "possible_resolution" for m in matched.get(key, [])
+            ):
+                raise JoinPlanError(
+                    f"dec.status join for {key} cannot settle a dispute. Use overwrite for a "
+                    "complete ruling or correct the selection for a personal confirmation."
+                )
         parents = {part["old_id"] for part in (parts or {}).values()}
         for key in disputed_splits - parents:
             successor = changes.get(key, {}).get("target_id")
@@ -1494,7 +1513,12 @@ def apply_status(
             }
     attach_sources(cur, space, pending, changes, witnesses)
     if joins := batch.get("joins"):
-        eligible = active | {r["id"] for r in prior if r["status"] == ARCHIVED}
+        eligible = {
+            r["id"]: r
+            for r in prior
+            if r["status"] in (ACTIVE, ARCHIVED)
+            or (r["status"] == CONFLICT and r["parent_decision_id"] in active)
+        }
         affected.update(apply_joins(cur, space, joins, pending, eligible, changes))
     versions_by_key = {
         k: [
@@ -1570,7 +1594,10 @@ def apply_status(
         metadata = _metadata(c, links.get(key))
         if known[key]["status"] == CONFLICT:
             metadata["objection_to"] = known[key]["parent_decision_id"]
+            if c.get("leaving"):
+                continue_objection(cur, space, known[key], c["leaving"])
             if changes.get(owner, {}).get("status") == CONFLICT:
+                continue_objection(cur, space, known[key], pending[owner]["user_ids"])
                 owner = owner_of(
                     {"status": ARCHIVED, "target_id": metadata["objection_to"]}, changes
                 )
@@ -1591,10 +1618,11 @@ def apply_status(
     # update_decision clears disputes using the parent's update_time as its fence.
     # Invalidate older edits once per surviving parent, even for child-only changes.
     parents = {change["target_id"] for change in changes.values() if change["status"] == CONFLICT}
+    changed = changes.keys() | set((joins or {}).values())
     parents.update(
         row["parent_decision_id"]
         for row in prior
-        if row["status"] == CONFLICT and row["id"] in changes
+        if row["status"] == CONFLICT and row["id"] in changed
     )
     surviving = (parents & active) - changes.keys()
     if surviving:
