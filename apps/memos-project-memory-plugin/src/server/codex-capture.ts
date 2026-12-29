@@ -61,7 +61,8 @@ const now = () => new Date().toISOString();
 
 /** A matching session ID alone does not prove that an archive retained its history. */
 function coversSource(replacement: CodexSnapshot, prior: CodexSnapshot): boolean {
-    if (replacement.sourcePath === prior.sourcePath || replacement.gaps.length || replacement.turns.some(turn => turn.gaps.some(gap => gap !== 'expired_user'))) return false;
+    if (replacement.nativeSessionId !== prior.nativeSessionId || replacement.sourcePath === prior.sourcePath
+        || replacement.gaps.length || replacement.turns.some(turn => turn.gaps.some(gap => gap !== 'expired_user'))) return false;
     // Persisted reader states omit undefined optional properties; compare the
     // fresh reader through the same representation on the first recovery pass.
     replacement = JSON.parse(JSON.stringify(replacement)) as CodexSnapshot;
@@ -211,9 +212,10 @@ export class CodexCapture {
     private headers = new Map<string, Header>();
     private pendingSources = new Map<string, CodexReaderState>();
     private closed = false;
-    private reader?: Worker;
-    private stopping?: Promise<number>;
-    private requests = new Map<string, { resolve: (value: unknown) => void; reject: (error: Error) => void }>();
+    // Keep live identity lookups off the history planner's message queue.
+    private readersByTask = new Map<'history' | 'lookup', Worker>();
+    private stopping?: Promise<void>;
+    private requests = new Map<string, { worker: Worker; resolve: (value: unknown) => void; reject: (error: Error) => void }>();
     private directories = new Map<string, {signature: string; paths: string[]; children: string[]}>();
     private headerStats = new Map<string, string>();
     private toolReaders = new Map<string, {state: CodexReaderState; snapshot: CodexSnapshot}>();
@@ -232,7 +234,7 @@ export class CodexCapture {
     close() {
         this.closed = true; this.pendingSources.clear(); this.readers.clear(); this.toolReaders.clear();
         this.directories.clear(); this.headerStats.clear();
-        return this.stopping ??= this.reader?.terminate();
+        return this.stopping ??= Promise.all([...this.readersByTask.values()].map(worker => worker.terminate())).then(() => {});
     }
     private read(forceDiscovery: boolean): Promise<CapturePlan | undefined> {
         return this.request<CapturePlan>({capture: true, forceDiscovery});
@@ -240,15 +242,16 @@ export class CodexCapture {
     private request<T>(operation: {capture: true; forceDiscovery: boolean} | SourceLookup): Promise<T | undefined> {
         if (this.closed) return Promise.resolve(undefined);
         if (!this.store.db.location()) return ('capture' in operation ? this.plan(operation.forceDiscovery) : this.lookup(operation)) as Promise<T | undefined>;
-        const worker = this.reader ??= this.startReader();
+        const task = 'capture' in operation ? 'history' : 'lookup';
+        const worker = this.readersByTask.get(task) ?? this.startReader(task);
         const id = randomUUID();
         return new Promise((resolve, reject) => {
-            this.requests.set(id, { resolve: value => resolve(value as T | undefined), reject });
+            this.requests.set(id, { worker, resolve: value => resolve(value as T | undefined), reject });
             try { worker.postMessage({...operation, id, config: this.store.config?.value} satisfies CodexReadRequest); }
             catch (error) { this.requests.delete(id); reject(error); }
         });
     }
-    private startReader() {
+    private startReader(task: 'history' | 'lookup') {
         const worker = new Worker(new URL('./history-reader.ts', import.meta.url), {
             workerData: {path: this.store.db.location(), options: {codexRoots: this.roots, home: this.store.home}},
         });
@@ -264,13 +267,15 @@ export class CodexCapture {
         let failure: Error | undefined;
         worker.once('error', error => { failure = error instanceof Error ? error : new Error(String(error)); });
         worker.once('exit', () => {
-            this.reader = undefined;
-            for (const request of this.requests.values()) {
+            this.readersByTask.delete(task);
+            for (const [id, request] of this.requests) {
+                if (request.worker !== worker) continue;
+                this.requests.delete(id);
                 if (this.closed) request.resolve(undefined);
                 else request.reject(failure ?? new Error('Codex 读取线程已停止'));
             }
-            this.requests.clear();
         });
+        this.readersByTask.set(task, worker);
         return worker;
     }
     get sourceHeaders() { return [...this.headers.values()]; }
@@ -791,7 +796,9 @@ export class CodexCapture {
         if (!await this.activation(event) || this.closed) return undefined;
         this.enqueue(event);
         if (expired()) return undefined;
-        await this.flush();
+        // The background poll consumes the receipt. A prompt only needs the verified
+        // session header and turn ID, even when the rollout body has not landed yet.
+        if (event.event !== 'turn-start') await this.flush();
         if (this.closed || expired()) return undefined;
         // A submission can precede its rollout record. Without the host's turn
         // identity, the latest readable turn may still belong to the preceding
@@ -802,8 +809,11 @@ export class CodexCapture {
             || this.store.session(known.sessionId)?.currentTurnId === known.conversationId ? known : undefined;
         if (event.event === 'turn-start' && event.nativeTurnId) {
             const raw = object(event.raw), attribution = object(raw.turn_attribution);
-            const source = [...this.pendingSources.values()].find(state => state.parser.snapshot.nativeSessionId === event.nativeSessionId)?.parser.snapshot;
-            return this.store.reserveCodexContext(event.nativeSessionId, event.nativeTurnId, textField(raw, 'root_turn_id') ?? textField(attribution, 'root_turn_id'), source);
+            const header = [...this.headers.values()].find(item => item.id === event.nativeSessionId);
+            if (header?.sourceKind !== 'user') return undefined;
+            return this.store.reserveCodexContext(event.nativeSessionId, event.nativeTurnId,
+                textField(raw, 'root_turn_id') ?? textField(attribution, 'root_turn_id'),
+                { nativeSessionId: header.id, cwd: header.cwd, sourceKind: header.sourceKind });
         }
         return undefined;
     }
