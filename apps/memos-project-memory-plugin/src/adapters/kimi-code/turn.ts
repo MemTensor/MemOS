@@ -16,10 +16,40 @@ function turnNumber(value: unknown) {
   return typeof n === 'number' && Number.isSafeInteger(n) && n >= 0 ? n : undefined;
 }
 
-/** Shared wire reader for hooks, tool ownership, history and startup recovery. */
-export class KimiTranscript {
+// Older Kimi hosts omit the turn number at submit. Only project the wire clock;
+// tool arguments, messages and turn history belong to the independent reader.
+export class KimiTurnClock {
   private next = 0;
   private cancelled = new Set<number>();
+  get nextTurnId() { return String(this.next); }
+
+  // Cancelled queued prompts can reserve a future ID.
+  private advance(next: number) {
+    this.next = next;
+    while (this.cancelled.delete(this.next)) this.next++;
+  }
+
+  observe(raw: Record<string, unknown>) {
+    const nested = raw.type === 'context.append_loop_event';
+    const event = nested ? object(raw.event) : raw;
+    const id = turnNumber(event.turnId);
+    const key = String(id ?? this.next);
+    if (raw.agentId === undefined || raw.agentId === 'main') {
+      if (raw.type === 'turn.prompt') this.advance(Number(key) + 1);
+      else if (id !== undefined && id >= this.next) {
+        if (raw.type === 'turn.cancel' && raw.target !== undefined) {
+          this.cancelled.add(id);
+          this.advance(this.next);
+        } else if (raw.type === 'turn.ended' || nested && event.type !== 'tool.result') this.advance(id + 1);
+      }
+    }
+    return { event, nested, id, key };
+  }
+}
+
+/** Shared wire reader for hooks, tool ownership, history and startup recovery. */
+export class KimiTranscript {
+  private readonly clock = new KimiTurnClock();
   private journal = new Map<string, KimiTurn>();
   private current?: KimiTurn;
   private promptId?: string;
@@ -27,7 +57,7 @@ export class KimiTranscript {
   private seenCalls = new Set<string>();
   private wire = false;
 
-  get nextTurnId() { return String(this.next); }
+  get nextTurnId() { return this.clock.nextTurnId; }
   get activeKey() {
     return this.promptId && this.current?.records[0]?.message?.role === 'user' && !this.current.outcome
       ? this.current.key : undefined;
@@ -39,11 +69,6 @@ export class KimiTranscript {
     for (const turn of this.journal.values()) if (turn.records.length) yield turn;
   }
 
-  // Mirror Kimi's turn clock. Cancelled queued prompts can reserve a future ID.
-  private advance(next: number) {
-    this.next = next;
-    while (this.cancelled.delete(this.next)) this.next++;
-  }
   private begin(key: string, promptId?: string) {
     this.calls.clear();
     this.seenCalls.clear();
@@ -55,13 +80,9 @@ export class KimiTranscript {
   add(input: TraceInput) {
     const raw = object(input.raw);
     if (raw.agentId !== undefined && raw.agentId !== 'main') return;
-    const nested = raw.type === 'context.append_loop_event';
-    const event = nested ? object(raw.event) : raw;
-    const id = turnNumber(event.turnId);
+    const { event, nested, id, key } = this.clock.observe(raw);
     if (raw.type === 'turn.prompt') {
       this.wire = true;
-      const key = String(id ?? this.next);
-      this.advance(Number(key) + 1);
       this.current = undefined;
       const promptId = textField(raw, 'promptId');
       if (id !== undefined && promptId && object(raw.origin).kind === 'user' && !this.journal.has(key))
@@ -69,12 +90,10 @@ export class KimiTranscript {
       return;
     }
     if (raw.type === 'turn.cancel' && raw.target !== undefined && id !== undefined) {
-      if (id >= this.next) { this.cancelled.add(id); this.advance(this.next); }
       if (this.current?.key === String(id)) this.current.outcome = 'cancelled';
       return;
     }
     if ((raw.type === 'turn.ended' || nested && event.type !== 'tool.result') && id !== undefined) {
-      if (id >= this.next) this.advance(id + 1);
       // A missing prompt boundary must never leave the previous tools authorized.
       if (this.current && id > Number(this.current.key)) this.current = undefined;
     }
