@@ -154,7 +154,6 @@ def test_same_batch_confirmation_is_not_inserted_or_embedded_twice(setup, monkey
         [join("n", "n")],
         [join("n", "missing")],
         [join("n", "a"), join("n", "a")],
-        [join("n", "c")],
         [db.change("a", "archived", "n"), join("n", "a")],
         [db.change("n", "active"), join("a", "n")],
         [join("n", "unselected")],
@@ -298,6 +297,8 @@ def test_unsafe_join_retries_instead_of_losing_the_ruling(invalid):
     ]
     new = [db.event("ruling", 3), db.event("other", 4)]
     target = {"objection": "vote", "orphan": "past"}.get(invalid, "root")
+    if invalid == "objection":
+        old[1]["parent_decision_id"] = "missing"
     if invalid == "orphan":
         old.append(dict(db.event("past", 1, 1), parent_decision_id="missing"))
     actions = [join("ruling", target), dict(db.change("other", "active"), write_type="create")]
@@ -340,8 +341,8 @@ def test_join_on_objection_with_bad_selection_can_retry_as_support():
             "actions": [join("n", "vote")],
         },
         {
-            "selection": {"n": "matched", "n:root": "conflict:root.c1"},
-            "actions": [db.change("n", "conflict", "root")],
+            "selection": {"n": "matched", "n:root": "join:root.c1"},
+            "actions": [join("n", "vote")],
         },
     ]
     changes = judge_batch(
@@ -352,8 +353,18 @@ def test_join_on_objection_with_bad_selection_can_retry_as_support():
         history_matches={"n": [{"id": "root", "pending": True}]},
     )
     assert hub.write.call_count == 2
-    assert changes["n"]["status"] == 2
-    assert changes["n"]["target_id"] == "root"
+    assert changes["n"]["join"] == "vote"
+
+
+def test_join_new_objection_in_same_batch_requires_live_parent():
+    hub = Mock()
+    hub.write.return_value = {
+        "actions": [join("support", "vote"), db.change("vote", "conflict", "root")]
+    }
+    new = [db.event("vote", 2), db.event("support", 3)]
+    result = judge_batch(hub, [db.event("root", 1)], new)
+    assert result["support"]["join"] == "vote"
+    assert result["vote"]["status"] == 2
 
 
 @pytest.mark.parametrize("targets", [("a",), ("b", "a")])

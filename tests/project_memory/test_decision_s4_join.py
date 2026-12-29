@@ -183,3 +183,52 @@ def test_join_retires_only_the_switching_members_earlier_objection(
     if confirmation == "whole":
         assert rows["No access"]["extra"]["objection_to"] == root_of(seed)
         assert [item["content"] for item in result["history"]] == ["No access"]
+
+
+@pytest.mark.parametrize("settle_first", [False, True])
+def test_join_objection_keeps_both_members_on_the_vote_through_ruling(setup, settle_first):
+    store, _, reader, tenant, space, _ = setup
+    seed = prepare(store, member(store, space, "alice", 1, "Limit 60 seconds"))
+    db.commit(store, seed)
+
+    def oppose(old, key):
+        return [db.change(key, "conflict", old[0]["id"])]
+
+    vote = prepare(store, member(store, space, "bob", 2, "Limit 90 seconds"), oppose)
+    db.commit(store, vote)
+    parent = fetch(store)["Limit 60 seconds"]
+
+    def support(old, key):
+        assert old[1]["status"] == 2
+        return [join(key, old[1]["id"])]
+
+    plan = member(store, space, "dan", 3, "I support 90 seconds")
+    confirmation = prepare(store, plan, support)
+
+    def settle(old, key):
+        return [*overwrite(old, key), db.change(old[1]["id"], "archived", key)]
+
+    def rule():
+        ruling = prepare(store, member(store, space, "alice2", 4, "Final 90 seconds"), settle)
+        assert not db.commit(store, ruling).get("entries_failed")
+
+    if settle_first:
+        rule()
+    assert not db.commit(store, confirmation).get("entries_failed")
+    assert confirmation["draft_entries"]["dan"]["entries"] == [root_of(vote)]
+    hub = Mock()
+    replay = prepare_merge(hub, plan, store=store)
+    hub.write.assert_not_called()
+    assert replay["draft_entries"]["dan"]["entries"] == [root_of(vote)]
+    if not settle_first:
+        root, child = fetch(store).values()
+        assert root["status"] == 0 and root["user_ids"] == ["alice"]
+        assert root["update_time"] > parent["update_time"]
+        assert child["status"] == 2 and child["parent_decision_id"] == root["id"]
+        rule()
+    root, child, final = fetch(store).values()
+    assert [root["status"], child["status"], final["status"]] == [1, 1, 0]
+    assert child["parent_decision_id"] == final["id"]
+    assert child["user_ids"] == ["bob", "dan"]
+    assert [s["user_ids"] for s in child["extra"]["sources"]] == [["bob"], ["dan"]]
+    assert not reader.get(Scope(tenant, (space,)), final["id"]).get("conflicts")

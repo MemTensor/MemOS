@@ -1337,7 +1337,7 @@ WHERE space_id=%s AND id=%s AND entry_type='decision' AND status=0"""
 APPEND_DECISION_CONFIRMATIONS = """UPDATE project_entries SET user_ids=%s, topic_ids=%s,
 extra=extra || %s::jsonb, version=version+1,
 update_time=GREATEST(clock_timestamp(), update_time + interval '1 microsecond')
-WHERE space_id=%s AND id=%s AND entry_type='decision' AND status IN (0,1)"""
+WHERE space_id=%s AND id=%s AND entry_type='decision' AND status IN (0,1,2)"""
 
 REFERENCED_DECISION_HISTORY = """SELECT ref.draft,h.*
 FROM jsonb_to_recordset(%s::jsonb) AS ref(

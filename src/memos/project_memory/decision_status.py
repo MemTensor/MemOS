@@ -1512,7 +1512,12 @@ def apply_status(
             }
     attach_sources(cur, space, pending, changes, witnesses)
     if joins := batch.get("joins"):
-        eligible = active | {r["id"] for r in prior if r["status"] == ARCHIVED}
+        eligible = active | {
+            r["id"]
+            for r in prior
+            if r["status"] == ARCHIVED
+            or (r["status"] == CONFLICT and r["parent_decision_id"] in active)
+        }
         affected.update(apply_joins(cur, space, joins, pending, eligible, changes))
     versions_by_key = {
         k: [
@@ -1609,10 +1614,11 @@ def apply_status(
     # update_decision clears disputes using the parent's update_time as its fence.
     # Invalidate older edits once per surviving parent, even for child-only changes.
     parents = {change["target_id"] for change in changes.values() if change["status"] == CONFLICT}
+    changed = changes.keys() | set((joins or {}).values())
     parents.update(
         row["parent_decision_id"]
         for row in prior
-        if row["status"] == CONFLICT and row["id"] in changes
+        if row["status"] == CONFLICT and row["id"] in changed
     )
     surviving = (parents & active) - changes.keys()
     if surviving:
