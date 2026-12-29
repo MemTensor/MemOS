@@ -60,14 +60,25 @@ def _reply(scope, inputs, *, with_experience=False, attach_topic=None):
         return review_reply(inputs)
     if scope == "episode.summary" or scope.startswith("episode.extract."):
         message = inputs["episode"][0]
-        drafts = [
-            {
-                "kind": "decision",
+        if scope == "episode.extract.decision":
+            clause = {
+                "id": 1,
                 "message_id": message["id"],
                 "quote": message["content"],
+                "object": "Connection pool size",
+                "intent": "decision",
+            }
+            rule = {
+                "clause_id": clause["id"],
+                "subject": clause["object"],
+                "quote": clause["quote"],
                 "content": message["content"],
             }
-        ]
+            return {
+                "clauses": [clause],
+                "drafts": [{"kind": "decision", "message_id": message["id"], "rules": [rule]}],
+            }
+        drafts = []
         if with_experience:
             drafts.append(
                 {

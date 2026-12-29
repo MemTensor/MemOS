@@ -5,6 +5,7 @@ import { serviceRequest } from '../_shared/client.ts';
 import { object } from '../_shared/transcript.ts';
 import type { CliResult, Request } from '../../cli/run.ts';
 import type { HookAuthorization } from './authorization.ts';
+import { codexHookGuidance } from './profile.ts';
 
 const correlationKey = 'MEMOS_PM_CODEX_CALL_ID';
 const safeCallId = /^[A-Za-z0-9_-]{1,256}$/;
@@ -52,9 +53,9 @@ async function missingShellContext(request: Request): Promise<CliResult> {
     // attribute this failure to their authorization or guess from pending alone.
     const issue = authorization.status === 'pending' && authorization.issues?.find(issue => issue.eventName === 'PreToolUse');
     if (issue && issue.reason === 'untrusted') return shellContextFailure('CODEX_HOOK_APPROVAL_REQUIRED',
-      'The MemOS Codex PreToolUse hook is not trusted or its definition has changed. Review and trust MemOS in ChatGPT Settings > Hooks / Review hooks (CLI: /hooks), then reload the session.');
+      'The MemOS CLI PreToolUse hook needs review. ' + codexHookGuidance);
     if (issue && issue.reason === 'disabled') return shellContextFailure('CODEX_HOOK_DISABLED',
-      'The MemOS Codex PreToolUse hook is disabled. Enable it in ChatGPT Settings > Hooks (CLI: /hooks), then reload the session.');
+      'The MemOS CLI PreToolUse hook is disabled. ' + codexHookGuidance);
     if (issue && issue.reason === 'missing') return shellContextFailure('CODEX_HOOK_MISSING',
       'The MemOS Codex PreToolUse hook is missing or differs from the installed definition. Update the MemOS integration for ChatGPT, review its hooks, then reload the session.');
   } catch { /* An unavailable inventory is not evidence of an authorization problem. */ }

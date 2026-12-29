@@ -113,23 +113,25 @@ def current_schema(cursor: Any) -> str:
 
 
 # ---------- read: models -> Add dicts ----------
+def _decision_child(card: DecisionCard | ConflictCard, seq: int) -> dict:
+    return {
+        "id": card.id,
+        "seq": seq,
+        "content": card.content,
+        **({"subject": card.subject} if card.subject else {}),
+        "time": _iso(card.chat_time),
+        "user_ids": list(card.user_ids),
+        "source": _card_source(card.source),
+        **(
+            {"sources": [_card_source(s) for s in card.member_sources]}
+            if card.confirmations
+            else {}
+        ),
+    }
+
+
 def _conflict_items(cards: list[ConflictCard]) -> list[dict]:
-    return [
-        {
-            "id": card.id,
-            "seq": seq,
-            "content": card.content,
-            "time": _iso(card.chat_time),
-            "user_ids": list(card.user_ids),
-            "source": _card_source(card.source),
-            **(
-                {"sources": [_card_source(s) for s in card.member_sources]}
-                if card.confirmations
-                else {}
-            ),
-        }
-        for seq, card in enumerate(cards, 1)
-    ]
+    return [_decision_child(card, seq) for seq, card in enumerate(cards, 1)]
 
 
 def _decision_item(entry: Decision) -> dict:
@@ -150,13 +152,8 @@ def _decision_item(entry: Decision) -> dict:
         "row_version": entry.version,
         "history": [
             {
-                "id": card.id,
-                "seq": seq,
-                "content": card.content,
-                "time": _iso(card.chat_time),
-                "user_ids": list(card.user_ids),
+                **_decision_child(card, seq),
                 "reason": card.reason or "",
-                "source": _card_source(card.source),
                 **(
                     {"sources": [_card_source(s) for s in card.member_sources]}
                     if card.confirmations

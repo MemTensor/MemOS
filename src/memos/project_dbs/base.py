@@ -264,13 +264,16 @@ class BaseProjectDB(ABC):
         filters: list[TopicFilter] | None = None,
         top_k: int | None = None,
         per_topic: int = 6,
+        per_unfiled_space: int | None = None,
         topic_ids: list[str] | None = None,
         entry_types: list[str] | None = None,
         conversation_id: str | None = None,
     ) -> list[EntryHit]:
         """Entry stage of retrieval: the nearest entries, at most per_topic per topic.
 
-        Decision child rows count for their decision; retired experiences are skipped.
+        Unfiled entries share one bucket per space. Its limit defaults to per_topic
+        unless per_unfiled_space is set. Decision child rows count for their decision;
+        retired experiences are skipped.
 
         Args:
             cur: Cursor of transaction(), or None for a transaction of its own.
@@ -293,6 +296,7 @@ class BaseProjectDB(ABC):
         filters: list[TopicFilter] | None = None,
         top_k: int | None = None,
         per_topic: int = 6,
+        per_unfiled_space: int | None = None,
         topic_ids: list[str] | None = None,
         entry_types: list[str] | None = None,
         conversation_id: str | None = None,

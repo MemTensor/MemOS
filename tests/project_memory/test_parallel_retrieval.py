@@ -12,7 +12,7 @@ import pytest
 
 from memos.api.product_models import ProjectExperienceHit
 from memos.project_dbs.base import BaseProjectDB
-from memos.project_dbs.exceptions import QueryAbortedError
+from memos.project_dbs.exceptions import PoolCapacityError, QueryAbortedError
 from memos.project_dbs.item import EntryHit, Experience, Topic
 from memos.project_dbs.postgres_writer import _entry_values
 from memos.project_memory.add_index import index_changeset, topic_item_content
@@ -223,14 +223,16 @@ def test_partial_reads_are_reported_even_when_no_rows_match(db):
     assert set(data["degraded"]) == {"project", "episodes"}
 
 
-def test_three_parallel_channels_each_use_one_serial_transaction(db, monkeypatch):
+def test_project_splits_text_and_vector_but_evidence_and_episodes_stay_serial(db, monkeypatch):
     monkeypatch.setenv("MEMOS_PROJECT_RETRIEVAL_TIME_SCALE", "20")
-    first_reads = Barrier(3, timeout=2)
+    first_reads = Barrier(4, timeout=2)
     filters = [object()]
     channels = [
         (
             "topics_by_fulltext",
             "entries_by_fulltext",
+        ),
+        (
             "topics_by_embedding",
             "entries_by_embedding",
         ),
@@ -257,7 +259,7 @@ def test_three_parallel_channels_each_use_one_serial_transaction(db, monkeypatch
     assert "degraded" not in data
     provider.assert_called_once_with("sample")
     assert not first_reads.broken
-    assert db.transaction.call_count == 3
+    assert db.transaction.call_count == 4
     assert {tuple(names) for names in order.values()} == set(channels)
     for channel in channels:
         for name in channel:
@@ -267,6 +269,26 @@ def test_three_parallel_channels_each_use_one_serial_transaction(db, monkeypatch
             assert spaces == ["s"]
             assert value == ("sample" if name.endswith("fulltext") else VECTOR.values)
             assert method.call_args.kwargs["filters"] == filters
+
+
+def test_no_vector_uses_only_three_transactions(db):
+    data = search_data(db, None)
+    assert "degraded" not in data
+    assert db.transaction.call_count == 3
+    db.search_entries_by_embedding.assert_not_called()
+
+
+def test_project_no_spare_connection_runs_both_groups_on_main_cursor(db):
+    db.transaction.side_effect = [nullcontext("main"), PoolCapacityError("busy")]
+    with closing(RetrievalStore(db)) as store:
+        hits, partial = store.recall(SCOPE, "sample", VECTOR, None, 3)
+    assert (hits, partial) == ([], False)
+    assert db.transaction.call_count == 2
+    for kind in ("topics", "entries"):
+        for lane in ("fulltext", "embedding"):
+            method = getattr(db, f"search_{kind}_by_{lane}")
+            method.assert_called_once()
+            assert method.call_args.args[0] == "main"
 
 
 def test_waiting_for_embedding_does_not_borrow_connections(db, monkeypatch):
@@ -296,19 +318,48 @@ def test_waiting_for_embedding_does_not_borrow_connections(db, monkeypatch):
                 release.set()
                 result = await task
             assert "degraded" not in result
-            assert db.transaction.call_count == 3
+            assert db.transaction.call_count == 4
 
     asyncio.run(run())
 
 
+@pytest.mark.parametrize(
+    ("setting", "capacity"), [(None, 12), ("8", 8), ("16", 16), ("bad", 12), ("0", 12), ("17", 12)]
+)
+def test_provider_pool_and_admission_share_one_limit(db, monkeypatch, setting, capacity):
+    if setting is None:
+        monkeypatch.delenv("MEMOS_PROJECT_SEARCH_PROVIDER_WORKERS", raising=False)
+    else:
+        monkeypatch.setenv("MEMOS_PROJECT_SEARCH_PROVIDER_WORKERS", setting)
+
+    started = Barrier(capacity + 1, timeout=3)
+    release = Event()
+
+    def hold():
+        started.wait()
+        release.wait(3)
+
+    with closing(ProjectRetrieval(RetrievalStore(db))) as service:
+        try:
+            jobs = [service._submit_provider(hold) for _ in range(capacity)]
+            started.wait()
+            with pytest.raises(TimeoutError):
+                service._submit_provider(lambda: None)
+        finally:
+            release.set()
+        for job in jobs:
+            job.result(timeout=1)
+
+
 def test_busy_provider_can_recover_without_falling_back_to_text(db, monkeypatch):
+    monkeypatch.delenv("MEMOS_PROJECT_SEARCH_PROVIDER_WORKERS", raising=False)
     monkeypatch.setenv("MEMOS_PROJECT_RETRIEVAL_TIME_SCALE", "5")
     provider = Mock(return_value=VECTOR)
 
     async def run():
         with closing(ProjectRetrieval(RetrievalStore(db), provider)) as service:
-            # Simulate eight earlier calls still running at the start of this search.
-            for _ in range(8):
+            # Simulate a full provider pool at the start of this search.
+            for _ in range(12):
                 assert service.provider_slots.acquire(blocking=False)
             task = asyncio.create_task(service.search(SCOPE, "sample", None, ["project"], 3))
             try:
@@ -316,7 +367,7 @@ def test_busy_provider_can_recover_without_falling_back_to_text(db, monkeypatch)
                 db.transaction.assert_not_called()
                 provider.assert_not_called()
             finally:
-                for _ in range(8):
+                for _ in range(12):
                     service.provider_slots.release()
                 data = await task
             assert "degraded" not in data
@@ -327,10 +378,11 @@ def test_busy_provider_can_recover_without_falling_back_to_text(db, monkeypatch)
 
 
 def test_saturated_provider_times_out_to_text_without_calling_embed(db, monkeypatch):
+    monkeypatch.delenv("MEMOS_PROJECT_SEARCH_PROVIDER_WORKERS", raising=False)
     monkeypatch.setenv("MEMOS_PROJECT_RETRIEVAL_TIME_SCALE", "1")
     provider = Mock(return_value=VECTOR)
     with closing(ProjectRetrieval(RetrievalStore(db), provider)) as service:
-        for _ in range(8):
+        for _ in range(12):
             assert service.provider_slots.acquire(blocking=False)
         result = asyncio.run(service.search(SCOPE, "sample", None, ["project"], 3))
         assert result["degraded"] == ["vector"]
@@ -484,3 +536,186 @@ def test_text_channels_can_finish_while_event_loop_is_blocked(db, monkeypatch):
                 release.set()
 
     asyncio.run(run())
+
+
+def test_parallel_worker_setup_failure_falls_back_to_primary(db):
+    from memos.project_dbs.exceptions import ProjectDBError
+
+    db.transaction.side_effect = [nullcontext("main"), ProjectDBError("cannot connect")]
+    with closing(RetrievalStore(db)) as store:
+        assert store.recall(SCOPE, "sample", VECTOR, None, 3) == ([], False)
+    db.search_topics_by_embedding.assert_called_once()
+    db.search_entries_by_embedding.assert_called_once()
+
+
+def test_project_wait_for_vector_group_is_bounded(db):
+    from time import monotonic
+
+    from memos.project_memory.store import ChannelRead
+
+    finished = Event()
+
+    def stalled(*args, **kwargs):
+        finished.wait(3)
+        return []
+
+    db.search_topics_by_embedding.side_effect = stalled
+    start = monotonic()
+    try:
+        with closing(RetrievalStore(db)) as store:
+            state = ChannelRead(start + 0.15, VECTOR)
+            assert store.recall(SCOPE, "sample", state, None, 3) == ([], True)
+            assert monotonic() - start < 1
+            db.search_entries_by_embedding.assert_not_called()
+    finally:
+        finished.set()
+
+
+@pytest.mark.parametrize("scale", [1, 3])
+def test_search_deadlines_use_validation_slack_without_extending_the_hard_limit(monkeypatch, scale):
+    from memos.project_memory.retrieval import _SearchBudget
+
+    monkeypatch.setenv("MEMOS_PROJECT_RETRIEVAL_TIME_SCALE", str(scale))
+    start = 10
+    fast = _SearchBudget(start, start + 0.01 * scale)
+    assert fast.vector_deadline == pytest.approx(start + 0.26 * scale)
+    assert fast.project_deadline(start + 0.06 * scale) == pytest.approx(start + 0.36 * scale)
+    assert fast.project_deadline(start + 0.21 * scale) == pytest.approx(start + 0.46 * scale)
+    # A delayed worker must not turn its own queue time into an unlimited extension.
+    assert fast.project_deadline(start + 0.8 * scale) == pytest.approx(start + 0.50 * scale)
+    slow = _SearchBudget(start, start + 0.25 * scale)
+    assert slow.vector_deadline == pytest.approx(start + 0.43 * scale)
+    assert slow.project_deadline(slow.vector_deadline) == pytest.approx(start + 0.50 * scale)
+
+
+def test_slow_embedding_leaves_a_shared_sql_window_for_all_three_channels(db, monkeypatch):
+    from time import monotonic
+
+    from memos.project_dbs.pool import remaining_seconds
+
+    monkeypatch.setenv("MEMOS_PROJECT_RETRIEVAL_TIME_SCALE", "1")
+    # Simulate the embedding time without sleeping or depending on CI load.
+    start = monotonic()
+    now = [start]
+    for module in ("project_memory.store", "project_memory.retrieval", "project_dbs.pool"):
+        monkeypatch.setattr(f"memos.{module}.monotonic", lambda: now[0])
+    observed = []
+
+    def embed(_):
+        now[0] += 0.2
+        return VECTOR
+
+    def checkout(*_):
+        observed.append(remaining_seconds())
+        return nullcontext(object())
+
+    db.transaction.side_effect = checkout
+    assert "degraded" not in search_data(db, embed)
+    # Parent channels get 230 ms for reads and 20 ms for finishing.
+    assert sorted(observed) == pytest.approx([0.23, 0.25, 0.25, 0.25])
+
+
+@pytest.mark.parametrize(
+    ("operation", "window_ms", "expected"),
+    [
+        ("messages", 200, [110, 150, 140]),
+        ("focused", 200, [65, 45, 150, 140]),
+        ("messages", 60, [20, 30, 60]),
+        ("episodes", 200, [120, 120]),
+        ("episodes", 60, [30, 60]),
+        ("project_serial", 200, [65, 110, 140, 140]),
+        ("project_serial", 80, [20, 80 / 3, 40, 80]),
+        ("project_text", 200, [155, 200]),
+        ("messages_text", 200, [200]),
+    ],
+)
+def test_serial_reads_reserve_time_and_reuse_unused_shares(
+    db, monkeypatch, operation, window_ms, expected
+):
+    from memos.project_memory.store import ChannelRead
+
+    monkeypatch.setenv("MEMOS_PROJECT_RETRIEVAL_TIME_SCALE", "1")
+    monkeypatch.setattr("memos.project_memory.store.monotonic", lambda: 10)
+    state = ChannelRead(10 + window_ms / 1000, None if operation.endswith("_text") else VECTOR)
+    with closing(RetrievalStore(db)) as store:
+        if operation.startswith("project"):
+            monkeypatch.setattr(store, "_start_vectors", lambda *_: None)
+            store.recall(SCOPE, "sample", state, None, 3)
+        elif operation == "episodes":
+            store.search_episodes(SCOPE, "sample", state, 3, 0.45)
+        else:
+            query = "current policy on exports" if operation == "focused" else "sample"
+            store.search_messages(SCOPE, query, state, 3, 0.45)
+    assert [call.args[1] for call in db.savepoint.call_args_list] == pytest.approx(expected)
+    assert not state.partial
+
+
+def test_queued_embedding_recovers_only_actual_queue_time(monkeypatch):
+    from memos.project_memory.retrieval import _SearchBudget
+
+    monkeypatch.setenv("MEMOS_PROJECT_RETRIEVAL_TIME_SCALE", "1")
+    window = _SearchBudget(0, 0)
+    assert window.queued_vector_deadline(0) == pytest.approx(0.250)
+    assert window.queued_vector_deadline(0.025) == pytest.approx(0.275)
+    assert window.queued_vector_deadline(0.120) == pytest.approx(0.320)
+    assert window.project_deadline(0.320) - window.finish_margin - 0.320 == pytest.approx(0.160)
+    # Late validation already used the available slack.
+    slow = _SearchBudget(0, 0.25)
+    assert slow.queued_vector_deadline(0.36) == slow.vector_deadline
+
+
+def test_vector_slot_wait_does_not_discard_an_on_time_embedding(db, monkeypatch):
+    from time import monotonic
+
+    monkeypatch.setenv("MEMOS_PROJECT_RETRIEVAL_TIME_SCALE", "1")
+    now = [monotonic()]
+    for module in ("project_memory.store", "project_memory.retrieval", "project_dbs.pool"):
+        monkeypatch.setattr(f"memos.{module}.monotonic", lambda: now[0])
+
+    def embed(_):
+        now[0] += 0.15
+        return VECTOR
+
+    with closing(ProjectRetrieval(RetrievalStore(db), embed)) as service:
+        original = service._submit_provider
+
+        def saturated(*args, wait=0):
+            if wait == 0:
+                raise TimeoutError
+            now[0] += 0.15
+            return original(*args)
+
+        monkeypatch.setattr(service, "_submit_provider", saturated)
+        result = asyncio.run(service.search(SCOPE, "sample", None, ["project"], 3))
+        assert "degraded" not in result
+        db.search_turns_by_embedding.assert_called_once()
+
+
+def test_project_reserves_vector_time_if_parallel_checkout_fails_during_text(db, monkeypatch):
+    from concurrent.futures import Future
+
+    from memos.project_memory.store import ChannelRead
+
+    monkeypatch.setenv("MEMOS_PROJECT_RETRIEVAL_TIME_SCALE", "1")
+    monkeypatch.setattr("memos.project_memory.store.monotonic", lambda: 10)
+    sibling = Future()
+
+    def complete_setup(*args, **kwargs):
+        sibling.set_result(None)  # The optional checkout lost a race for capacity.
+        return []
+
+    db.search_topics_by_fulltext.side_effect = complete_setup
+    with closing(RetrievalStore(db)) as store:
+        monkeypatch.setattr(store, "_start_vectors", lambda *_: sibling)
+        assert store.recall(SCOPE, "sample", ChannelRead(10.20, VECTOR), None, 3) == ([], False)
+    assert [call.args[1] for call in db.savepoint.call_args_list] == pytest.approx(
+        [155, 110, 140, 140]
+    )
+
+
+def test_direct_reads_share_the_same_scaled_search_window(db, monkeypatch):
+    from memos.project_memory.store import _SerialReads
+
+    monkeypatch.setenv("MEMOS_PROJECT_RETRIEVAL_TIME_SCALE", "2")
+    monkeypatch.setattr("memos.project_memory.store.monotonic", lambda: 10)
+    assert _SerialReads(db, object(), VECTOR).state.read_deadline == pytest.approx(10.70)

@@ -24,7 +24,7 @@ from .add_commit import (
 )
 from .add_index import index_changeset
 from .add_merge import attach_metadata, prepare_merge
-from .add_store import json_value, load_episode_header
+from .add_store import json_value, load_episode_header, lock_batch_jobs
 from .config import enabled_entry_types, s4_settings
 from .entry_budget import remaining
 from .entry_conflicts import emit, lock_space, observe, retryable, start_s4
@@ -32,6 +32,7 @@ from .entry_groups import refresh_candidates
 from .entry_hot import carry_deferred, registration, routes, targets
 from .entry_progress import _failed_drafts, _mark_committed
 from .entry_routing import record_scores, routed_assignments
+from .publication_locks import publish_with_fallback
 from .types import time_key
 
 
@@ -53,11 +54,28 @@ def _claim_overviews(
     space = plan["space_id"]
     owner = run.owner if run else job.episode_id
     token = run.token if run else job.lease_token
+    pending = {
+        a["topic"]["id"]
+        for a in plan["assignments"]
+        if not a.get("overview_done")
+        and any(field not in a.get("overview_fields", ()) for field in OVERVIEW_FIELDS)
+    }
     with ctx.store.transaction() as cur:
-        lock_space(cur, space, owner, "overview_claim")
+        if not lock_space(cur, space, owner, "overview_claim", shared=True):
+            raise LeaseLostError("Missing coordination Space")
+        cur.execute(sql.lock_add_job(), (owner,))
+        if not cur.fetchone():
+            raise LeaseLostError("Lost S4 overview owner")
+        # S3 and Formation register tickets under the same ordered Topic locks.
+        # Elect from a fresh snapshot once any earlier registration has committed.
+        cur.execute(sql.BOUND_TOPICS, (space, sorted(pending)))
+        if {row["id"] for row in cur.fetchall()} != pending:
+            raise EpisodeFenceError("Missing assigned Topic")
         cur.execute(sql.OVERVIEW_HEADS, (space, owner, owner))
         ready = {}
         for row in cur.fetchall():
+            if row["tid"] not in pending:
+                raise EpisodeFenceError("Overview no longer belongs to this assignment")
             ready.setdefault(row["tid"], []).append(row["field"])
         if ready:
             holder = {"s4_overview_holder": {"token": token, "fields": ready}}
@@ -181,14 +199,23 @@ def _hot_progress(previous: dict, changes: dict, failures: list[dict], now: floa
 
 
 @contextmanager
-def _progress(ctx: StepContext, changes: dict, job: AddJob | None, run: FormationRun | None):
+def _progress(
+    ctx: StepContext,
+    changes: dict,
+    job: AddJob | None,
+    run: FormationRun | None,
+    exclusive: bool = False,
+):
     """Couple each publication or routing decision to its fenced replay boundary."""
     remaining()
     space = changes["space_id"]
     owner = run.owner if run else job.episode_id
     field = "formation_plan" if run else "topic_plan"
     with ctx.store.transaction() as cur:
-        scope = lock_space(cur, space, owner, "formation_publish" if run else "publish")
+        scope = lock_space(
+            cur, space, owner, "formation_publish" if run else "publish", shared=not exclusive
+        )
+        lock_batch_jobs(cur, space, owner, changes)
         row = load_episode_header(cur, owner, lock=True)
         if not row or row["space_id"] != space:
             raise EpisodeFenceError("S4 owner no longer belongs to this Space")
@@ -247,9 +274,15 @@ def _publish(
     job: AddJob | None,
     run: FormationRun | None,
 ) -> list:
+    return publish_with_fallback(
+        changes, lambda exclusive: _publish_once(ctx, changes, job, run, exclusive)
+    )
+
+
+def _publish_once(ctx, changes, job, run, exclusive):
     events = []
     deferred = changes.pop("deferred_groups", None)
-    with _progress(ctx, changes, job, run) as (
+    with _progress(ctx, changes, job, run, exclusive) as (
         cur,
         plan,
         assignment,

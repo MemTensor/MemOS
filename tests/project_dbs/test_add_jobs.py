@@ -763,3 +763,14 @@ def _assert_fenced_after_wait(pg_db, eid, job, action):
     assert next_job.lease_token != job.lease_token
     if job.stage in (AddStage.EXTRACT, AddStage.ORGANIZE_ENTRIES):
         assert getattr(next_job.organize_result, f"s{int(job.stage)}_expirations") == 1
+
+
+@pytest.mark.parametrize("stage", [AddStage.ORGANIZE_TOPICS, AddStage.ORGANIZE_ENTRIES])
+def test_advance_can_overlap_an_unrelated_space_writer(pg_db, space, stage):
+    add_job(pg_db, space, stage)
+    job = claim(pg_db, stage)
+    with pg_db.transaction(snapshot=False) as other:
+        other.execute("SELECT id FROM project_memory.spaces WHERE id = %s FOR KEY SHARE", (space,))
+        with pg_db.transaction(snapshot=False) as writer:
+            writer.execute("SET LOCAL lock_timeout = '300ms'")
+            pg_db.advance_job(writer, job, AddStage(stage + 1))

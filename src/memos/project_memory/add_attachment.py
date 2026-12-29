@@ -25,7 +25,7 @@ from .add_commit import (
 from .add_extraction import jsonable
 from .add_layout import current_schema, load_space_topics, mark_topics, topic_create
 from .add_merge import StaleSnapshot
-from .add_store import PostgresAddStore, json_value, load_episode, read_space
+from .add_store import PostgresAddStore, json_value, load_episode, lock_batch_jobs, read_space
 from .config import enabled_entry_types, experience_topic_mode
 from .entry_checkpoint import digest
 from .entry_recall import recall_entries
@@ -50,9 +50,11 @@ def _retain_bound_assignments(cur: Any, plan: dict) -> list[dict]:
     return surviving
 
 
-def reconcile_formation_plans(cur: Any, space_id: str) -> list[dict]:
-    """Retire invalid work under the caller's Space lock, preserving other jobs and receipts."""
-    cur.execute(sql.FORMATION_PLANS, (space_id,))
+def reconcile_formation_plans(
+    cur: Any, space_id: str, owners: list[str] | None = None
+) -> list[dict]:
+    """Retire invalid work. During deletion only revisit owners locked before the Topics."""
+    cur.execute(sql.FORMATION_PLANS, (space_id, owners, owners))
     pending = []
     for row in cur.fetchall():
         plan = row["plan"]
@@ -279,7 +281,7 @@ def _attach_topics(cur: Any, plan: dict, episodes: dict) -> tuple[dict, list[str
     # Only the target's presence is checked, not topics.version: other Episodes' S4 commits
     # (entries, sources, a rewritten summary) do not invalidate an assignment.
     if ids:
-        cur.execute(sql.SELECTED_TOPIC_IDS, (space, list(ids)))
+        cur.execute(sql.BOUND_TOPICS, (space, list(ids)))
         if {row["id"] for row in cur.fetchall()} != set(ids):
             raise StaleSnapshot("Attachment target no longer in scope")
     if creates:
@@ -350,7 +352,9 @@ def _plan_view(plan: dict) -> None:
     plan["topic_updates"] = updates
 
 
-def attach_plan(cur: Any, plan: dict, *, carrier_id: str | None = None) -> dict:
+def attach_plan(
+    cur: Any, plan: dict, *, carrier_id: str | None = None, planning: tuple[str, str] | None = None
+) -> dict:
     """Persist ownership and all unresolved candidates in the caller's transaction.
 
     With `carrier_id` the plan is that Episode's own (S3): the caller holds its job's lease.
@@ -363,7 +367,9 @@ def attach_plan(cur: Any, plan: dict, *, carrier_id: str | None = None) -> dict:
     space = plan["space_id"]
     formation = plan["formation"]
     owner = carrier_id or plan["assignments"][0]["episodes"][0]["id"]
-    scope = read_space(cur, space, lock=True)
+    scope = read_space(cur, space, lock=True, shared=True)
+    if not carrier_id:
+        lock_batch_jobs(cur, space, planning[0] if planning else owner, plan)
     current = load_episode(cur, owner, lock=True)
     if current is None or current["space_id"] != space:
         raise EpisodeFenceError("Attachment owner no longer exists in the Space")
@@ -380,22 +386,24 @@ def attach_plan(cur: Any, plan: dict, *, carrier_id: str | None = None) -> dict:
         existing = current["organize_result"].get("formation_plan")
         if existing and existing["attachment"]["key"] == key:
             return existing
-    # Sample after acquiring the Space gate. The locking SELECT may have
-    # evaluated its timestamp before it started waiting for a competing S3.
-    cur.execute(sql.CURRENT_TIME)
-    out["s4_started_at"] = cur.fetchone()["current_time"].timestamp()
     episodes = _staged_episodes(cur, out, current if carrier_id else None)
     for ep in episodes.values():
         _fence(scope, ep["accept_time"])
         _assert_witnesses(cur, ep)
-    if staged := out.get("staging_episode"):
+    staged = out.get("staging_episode")
+    if not staged:
+        ids, created = _attach_topics(cur, out, episodes)
+    # Register under the same Topic locks as the overview claim. Sample after any
+    # wait so a late attachment cannot jump ahead of a previously committed head.
+    cur.execute(sql.CURRENT_TIME)
+    out["s4_started_at"] = cur.fetchone()["current_time"].timestamp()
+    if staged:
         if out["assignments"] or staged["id"] != carrier_id or staged["space_id"] != space:
             raise EpisodeFenceError("Invalid unfiled Episode plan")
         if current["drafts"] != staged["drafts"] or current["topic_ids"]:
             raise StaleSnapshot("Episode drafts or Topic assignment changed")
         cur.execute(sql.MERGE_ORGANIZE_RESULT, (json_value({"topic_plan": out}), owner))
         return out
-    ids, created = _attach_topics(cur, out, episodes)
     # Do not let the legacy fallback choose a destination before S4 has scores.
     candidates = entry_candidates(out["assignments"], enabled_entry_types())
     unresolved = (
@@ -413,6 +421,12 @@ def attach_plan(cur: Any, plan: dict, *, carrier_id: str | None = None) -> dict:
     out["attachment"] = {"key": key, "owner": owner, "created_topic_ids": created}
     _plan_view(out)
     if formation:
+        # A wait for another Job or Topic may outlive the planning lease.
+        # Check immediately before replacing the staged state (including its token).
+        if planning:
+            cur.execute(sql.PLANNING_HELD, (planning[0], space, planning[1]))
+            if not cur.fetchone():
+                raise StaleSnapshot("Formation planning lost ownership")
         _write_staged_updates(
             cur, out, episodes, {v: v for v in ids.values()}, now, skip=carrier_id
         )

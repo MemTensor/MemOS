@@ -134,6 +134,39 @@ test('closing while a rollout read is in flight leaves the incomplete batch unco
     } finally { reopened.close(); }
 });
 
+test('Codex response accounting never enters messages or blocks a complete turn', async t => {
+    const { service, sources, project } = await fixture(t);
+    const usage = (n: number) => row('event_msg', { type: 'raw_response_completed',
+        response_id: 'accounting-only', token_usage: { total_tokens: 123 }, usage_metadata: {} }, n);
+    await writeFile(join(sources,'rollout-accounting.jsonl'),jsonl([
+        meta('session',project),start('turn'),message('u','user','question',2),usage(3),
+        message('a','assistant','answer',4),usage(5),end('turn',6),
+        start('other',7),message('u2','user','second',8),row('event_msg',{type:'unknown_payload'},9),
+        message('a2','assistant','second answer',10),end('other',11),
+    ]));
+    await service.codex.flush(true);
+    assert.equal(service.store.row("SELECT captureStatus FROM codex_rounds WHERE rootTurnId='turn'")?.captureStatus,'complete');
+    assert.match(String(service.store.row("SELECT gaps FROM codex_rounds WHERE rootTurnId='other'")?.gaps),/unknown_event:event_msg:unknown_payload/);
+    const batches = service.store.batches();
+    assert.deepEqual(batches.map(batch => batch.messages.map(m => m.content)),[['question','answer']]);
+    assert.doesNotMatch(JSON.stringify(batches),/raw_response_completed|accounting-only|token_usage|usage_metadata/);
+});
+
+test('unrecognized accounting metadata is nonblocking but unknown task content stays local', async t => {
+    const { service, sources, project } = await fixture(t);
+    await writeFile(join(sources,'rollout-events.jsonl'),jsonl([
+        meta('session',project),start('valid'),message('u','user','question',2),
+        row('event_msg',{type:'new_usage_event',metrics:{token_count:123},duration_ms:5},3),
+        message('a','assistant','answer',4),end('valid',5),
+        start('uncertain',6),message('u2','user','second',7),
+        row('event_msg',{type:'new_usage_event',metrics:{token_count:2},content:'unknown task payload'},8),
+        message('a2','assistant','second answer',9),end('uncertain',10),
+    ]));
+    await service.codex.flush(true);
+    assert.deepEqual(service.store.batches().map(b=>b.messages.map(m=>m.content)),[['question','answer']]);
+    assert.match(String(service.store.row("SELECT gaps FROM codex_rounds WHERE rootTurnId='uncertain'")?.gaps),/unknown_event/);
+});
+
 test('Codex task completion without a root answer remains local until the source is complete', async t=>{
     const {service,project,sources} = await fixture(t);
     const path = join(sources,'rollout-missing-answer.jsonl');

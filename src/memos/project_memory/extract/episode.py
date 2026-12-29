@@ -42,6 +42,7 @@ from memos.project_memory.types import time_key
 
 from . import (
     decision,
+    decision_review,
     experience,
     experience_review,
     gates,
@@ -259,14 +260,17 @@ def _kind(
             if isinstance(item, dict) and item.get("kind") in _KINDS and item["kind"] != kind
         )
         dropped = len(raw) - foreign - len(drafts)
-        # Retrying an Agent-only attribution invites a fabricated member quote.
+        # A non-decision is a final outcome, not a malformed extraction to repair.
         finished = (
             bool(drafts)
             or (not failed and not raw)
             or (
                 kind == decision.KIND
                 and bool(notes)
-                and all(note["reason"] == "decision_not_from_member" for note in notes)
+                and all(
+                    note["reason"] in {"decision_not_from_member", "not_a_decision_statement"}
+                    for note in notes
+                )
             )
         )
         if dropped > 0:
@@ -501,6 +505,7 @@ def extract_episode(
                 kinds,
                 LIMITS,
                 extraction_prompt(kinds),
+                decision_review.QUOTE_REVIEW if decision.KIND in enabled else None,
                 summary.BATCH_BRIEFING,
                 summary.WINDOW_BRIEFING,
                 (experience_review.prompt(), sample) if experience.KIND in enabled else None,
@@ -871,6 +876,9 @@ def extract_episode(
                 request = member_samples.get(str(member["message_id"]), "")
                 if request != sample:
                     draft["user_language_sample"] = request
+    before_review = len(drafts)
+    drafts = decision_review.review_quotes(hub, drafts, notes, input_budget)
+    dropped += before_review - len(drafts)
     # Only reviewed drafts can supply an excerpt. A preceding Episode is a different
     # retrieval record and must never be projected as this Episode's summary.
     if drafts:

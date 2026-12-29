@@ -52,11 +52,13 @@ def conflict_expired(started: float, now: float, retries: int, settings: S4Setti
     )
 
 
-def lock_space(cursor: Any, space: str, owner: str | None, phase: str) -> dict | None:
+def lock_space(
+    cursor: Any, space: str, owner: str | None, phase: str, *, shared: bool = False
+) -> dict | None:
     """Measure the locking SELECT, independently of merge queue or model wait."""
     start = perf_counter()
     try:
-        return read_space(cursor, space, lock=True)
+        return read_space(cursor, space, lock=True, shared=shared)
     finally:
         logger.info(
             "s4_space_lock space_id=%s episode_id=%s phase=%s elapsed_ms=%s",

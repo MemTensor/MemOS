@@ -16,6 +16,7 @@ settings inherit core defaults. Generation shares one LLM. Jev can vary by group
 | PROJECT_MEMORY_JEV_URL | Unset | Default Jev endpoint. Groups without an endpoint use the fallback path. |
 | PROJECT_MEMORY_JEV_API_KEY | Unset | Default Jev bearer token |
 | PROJECT_MEMORY_JEV_MODEL | Unset | Default model name for Jev |
+| MEMOS_PROJECT_SEARCH_PROVIDER_WORKERS | 12 | Concurrent query embeddings and personal recalls per search service. Values outside 1-16 use the default. |
 | PROJECT_MEMORY_GET_TIMEOUT_MS | 1500 | Total lookup time by ID in ms, including queue and query time, scaled by MEMOS_PROJECT_RETRIEVAL_TIME_SCALE |
 | PROJECT_MEMORY_JEV_TIMEOUT | 30 | Default Jev request timeout in seconds |
 | PROJECT_MEMORY_JEV_<GROUP>_* | Group defaults | URL, API_KEY, MODEL and TIMEOUT each inherit the default when absent. A group needs a URL. Groups include segment, chatter, topic, merge_decision and merge_experience. |

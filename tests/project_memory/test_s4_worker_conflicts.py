@@ -184,3 +184,33 @@ def test_retargeting_drops_old_queue_and_preserves_unrelated_order_and_ownership
     assert last["entered"] == 60 and last["keys"] == ["decision:Z"]
     assert not last.get("held") and not last.get("holder")
     assert not _hot_progress(last, single, [], 90)["keys"]
+
+
+def test_deadlock_retries_stage_transaction_without_repeating_preparation(
+    store, project_db, monkeypatch
+):
+    runtime = queue._runtime(store, project_db, queue._staging_hub())
+    queue._add(runtime, "alice", "Use 8 connections.", run=False)
+    runtime.acceptance.close_open("test")
+    queue.drain(project_db, runtime.steps[:3])
+    step = next(step for step in runtime.steps if step.stage == AddStage.ORGANIZE_ENTRIES)
+    prepare = Mock(wraps=step.run)
+    monkeypatch.setattr(step, "run", prepare)
+    write = add_commit._write_topics
+    attempts = []
+
+    def before_commit(cur, changes, *args):
+        attempts.append(changes["episode_id"])
+        result = write(cur, changes, *args)
+        if len(attempts) == 1:
+            changes.clear()
+            cur.execute("DO $$BEGIN RAISE SQLSTATE '40P01'; END$$")
+        return result
+
+    monkeypatch.setattr(add_commit, "_write_topics", before_commit)
+    lease = timedelta(minutes=5)
+    job = project_db.claim_job(step.stage, lease)
+    Worker(project_db, step, 1, lease).run_job(job)
+    assert store.load_episode(job.episode_id)["stage"] == 5
+    assert attempts == [job.episode_id] * 2
+    prepare.assert_called_once()

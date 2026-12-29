@@ -99,6 +99,7 @@ def _single_sources(data: object, *pairs: tuple[str, str]) -> object:
 # as child rows (history append-only, kept by id; conflicts replaced wholesale) and reads
 # assemble them from the child rows.
 class _DecisionSources(BaseModel):
+    subject: str | None = Field(default=None, exclude=True)  # read from this row's extra
     source: EntrySource | None = None
     confirmations: list[EntrySource] = Field(default_factory=list, exclude=True)
 
