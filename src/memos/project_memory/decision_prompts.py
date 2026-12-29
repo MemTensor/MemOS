@@ -312,6 +312,8 @@ The member says "Also allow auditors." The restriction continues. Return:
 ]{empty_partials}}
 
 If a member confirms an existing active decision without changing it, use join alone.
+When a member personally withdraws their objection and confirms the active rule,
+join that rule alone. Omit the old objection. The writer handles the withdrawal.
 Declining an unadopted alternative alone does not confirm the current decision.
 Compare with the current decision, even when the speaker repeats earlier change wording.
 For example, if d0 already requires B and d1 confirms B again, return
@@ -347,6 +349,8 @@ Return only JSON. Use input IDs. Check that no id has two actions.
 
 
 RESOLUTION_RETRY = (
+    "For personal withdrawal in favor of the active rule, join the active ID alone, "
+    "select join and remove all archive actions for that withdrawal. "
     "When supporting an open objection, join the objection ID in actions. "
     "In selection use join with the active parent and its clause from history_clauses. "
     "Only a new confirmation can join. When a final decision settles an objection, "

@@ -75,6 +75,10 @@ the original speaker reports the team's final limit of 8 (d3). Return:
 If d3 merely supports d1, join d1 in actions and select its active parent d0:
 {{"actions":[{{"id":"d3","action":"join","target_id":"d1"}}],
  "selection":{{"d3":"matched","d3:d0":"join:d0.c1"}},"partial_replacements":[]}}
+If a supporter of d1 says "I withdraw 8 and personally support 5 now", use only:
+{{"actions":[{{"id":"d3","action":"join","target_id":"d0"}}],
+ "selection":{{"d3":"matched","d3:d0":"join:d0.c1"}},"partial_replacements":[]}}
+The writer removes that member from d1. Omit d1 even if nobody else supports it.
 """
 
 

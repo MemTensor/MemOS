@@ -361,3 +361,15 @@ def test_inline_support_example_joins_vote_and_selects_parent():
     assert result == {"d3": {"join": "d1"}}
     hub.write.assert_called_once()
     assert "Never join an objection" not in hub.write.call_args.args[1]
+
+
+def test_personal_withdrawal_example_joins_parent_without_retiring_shared_vote():
+    from memos.project_memory.decision_select import inline_instructions
+
+    examples = _status_examples(inline_instructions())
+    assert {
+        "actions": [{"id": "d3", "action": "join", "target_id": "d0"}],
+        "selection": {"d3": "matched", "d3:d0": "join:d0.c1"},
+        "partial_replacements": [],
+    } in examples
+    assert "personal withdrawal" in decision_prompts.RESOLUTION_RETRY
