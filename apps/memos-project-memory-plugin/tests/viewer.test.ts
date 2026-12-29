@@ -234,9 +234,11 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
   test('overview keeps three metrics and only recent sessions, with no review or diagnostic UI', async () => {
     const html = await readFile(new URL('../viewer/index.html', import.meta.url), 'utf8');
     assert.doesNotMatch(html, /diagnostic-|upload-reviews|attention-list|需关注批次|需处理事项/);
+    assert.equal(html.includes('id="upload-status"'), false);
+    assert.equal(html.includes('id="pause-overview"'), false);
     const session = { id:'one', agentType:'codex-cli', projectId:'p1', title:'今日会话', turnCount:7, updatedAt:'2026-12-24T00:00:00Z' };
     const h = await harness(path => {
-      if (path === '/api/config') return { connectionConfigured:true, paused:false };
+      if (path === '/api/config') return { connectionConfigured:true };
       if (path === '/api/adapters/installed') return [];
       assert.equal(path, '/api/overview');
       return { counts:{active:2,sessions:1286,pending:3,failed:135,retrying:17,expired:15}, cloudDiagnosticCount:8,
@@ -248,44 +250,11 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
     const metrics = h.node('#metrics');
     assert.deepEqual(metrics.querySelectorAll('.number').map(n => n.textContent), ['2','1,286','3']);
     assert.doesNotMatch(metrics.textContent, /需关注|135/);
-    assert.equal(h.node('#upload-status').textContent,'自动上传中');
     const recent = h.node('#recent-sessions');
     assert.match(recent.textContent, /今日会话.*ChatGPT.*示例项目.*7 轮/);
     assert.doesNotMatch(recent.textContent, /仅关联故障|internal error/);
     assert.equal(recent.querySelectorAll('button').length,1);
     assert.ok(!h.requests.some(path => /diagnostics|upload-reviews/.test(path)));
-  });
-
-  test('overview upload control follows saved pause state and is hidden on other pages', async () => {
-    const changes: boolean[] = [];
-    let paused = false;
-    const h = await harness((path, options) => {
-      if (path === '/api/config') {
-        if (options.method === 'PUT') {
-          const body = JSON.parse(String(options.body));
-          assert.deepEqual(body, {paused:!paused});
-          changes.push(body.paused); paused = body.paused;
-        }
-        return { connectionConfigured:true, paused };
-      }
-      if (path === '/api/overview') return {counts:{active:0,sessions:0,pending:0}, projects:[], sessions:[], recent:[]};
-      return path.includes('/topics?') ? topics : [];
-    });
-    h.window.location.hash = '#overview';
-    await h.start();
-    const control = h.node('#pause-overview');
-    assert.equal(h.node('#recent-sessions').textContent,'暂无会话');
-    assert.equal(control.hidden,false);
-    assert.equal(control.textContent,'暂停上传');
-    await control.click();
-    assert.equal(control.textContent,'恢复上传');
-    assert.equal(h.node('#upload-status').textContent,'已暂停');
-    await control.click();
-    assert.deepEqual(changes,[true,false]);
-    assert.equal(control.textContent,'暂停上传');
-    h.window.location.hash = '#memories';
-    await h.start();
-    assert.equal(control.hidden,true);
   });
 
   const oneSpace = [{space_id:'s',space_name:'one',project_roots:[]}];
@@ -962,6 +931,7 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
     const context: any = { ...view, document, fetch, Date, window: { location: { hash: '' }, scrollTo() {}, addEventListener() {} } };
     runInNewContext(source + `\nglobalThis.testApp = {
     setState(next) { state = next; }, setPage(next) { window.location.hash = '#' + next; }, pageName, openSession, renderSessions, renderAgents,
+    bindingMode() { return projectSpaceMode; },
     agentReload() { reload = renderAgents; },
     selection() { return {project: selectedProject,session: selectedSession,page: tracePage}; }
   };`, context);
@@ -996,6 +966,15 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
     assert.equal(app.pageName(), 'projects');
     app.setPage('overview');
     assert.equal(app.pageName(), 'overview');
+  });
+
+  test('Projects & Spaces puts existing Space binding first and selects it by default', async () => {
+    const html = await readFile(new URL('../viewer/index.html', import.meta.url), 'utf8');
+    const tabs = [...html.matchAll(/id="space-mode-(bind|create)"[^>]*aria-selected="(true|false)"/g)];
+    assert.deepEqual(tabs.map(([, mode, selected]) => [mode, selected]), [['bind', 'true'], ['create', 'false']]);
+    assert.ok(html.includes('role="tabpanel" aria-labelledby="space-mode-bind"'));
+    const { app } = await harness();
+    assert.equal(app.bindingMode(), 'bind');
   });
 
   test('session groups use update dates and late pages cannot overwrite a newer selection', async () => {

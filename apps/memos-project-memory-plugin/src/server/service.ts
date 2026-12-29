@@ -1406,7 +1406,7 @@ export class PluginService {
         }
     }
     private historyReady() {
-        return !this.closed && !this.preparing && !this.spaceAccess.inFlight && !this.config.value.paused && !connectionError(this.config.value)
+        return !this.closed && !this.preparing && !this.spaceAccess.inFlight && !connectionError(this.config.value)
             && !!this.automatic.next(this.sendingTo);
     }
     private prepareHistory(): Promise<void> {
@@ -1426,13 +1426,13 @@ export class PluginService {
         this.refreshAgentConfiguration();
         this.deliveries.settleAccepted();
         this.deliveries.expire();
-        if (this.config.value.paused || connectionError(this.config.value)) return;
+        if (connectionError(this.config.value)) return;
         this.liveQueued = true;
         // Claim only the next batch. After each receipt recheck access and prefer
         // newly queued live turns to unsent history, including during a rebind.
         for (let sent = 0; sent < 20; sent++) {
             if (this.spaceAccess.inFlight && !await this.spaceAccess.settle()) break;
-            if (this.closed || this.config.value.paused || connectionError(this.config.value)) break;
+            if (this.closed || connectionError(this.config.value)) break;
             if (this.liveQueued) {
                 this.liveQueued = false;
                 this.deliveries.queueLive();

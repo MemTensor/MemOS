@@ -48,11 +48,11 @@ export class AutomaticSpace {
     async ensure(identity: CreationIdentity, budget: RequestBudget = {}): Promise<void> {
         throwIfExpired(budget.deadlineAt);
         const config = this.store.config!;
-        if (this.closed || config.value.paused || connectionError(config.value)
+        if (this.closed || connectionError(config.value)
             || !['session-start', 'turn-start'].includes(identity.event) || !isAbsolute(identity.cwd)) return;
         const profile = profiles.find(item => item.agentId === identity.agentType);
         if (!profile || !await adapterInstalled(profile, { home: this.home }) || this.closed) return;
-        if (config.value.paused || connectionError(config.value)) return;
+        if (connectionError(config.value)) return;
         const host = this.store.row('SELECT cwd FROM create_hosts WHERE agentType=? AND nativeSessionId=?', identity.agentType, identity.nativeSessionId);
         const native = this.store.sidebarForSession(identity.agentType,identity.nativeSessionId, identity.parentNativeSessionId);
         if (sidebarAgent(identity.agentType) && !native) return;
@@ -77,7 +77,7 @@ export class AutomaticSpace {
             }
             await pending.work;
             // The winning adapter may have registered a different native project.
-            if (!this.closed && connectionIdentity(config.value) === connection && !config.value.paused
+            if (!this.closed && connectionIdentity(config.value) === connection
                 && !this.store.revokedSession(identity.agentType, identity.nativeSessionId)
                 && (!native || this.sameProject(identity, native))) {
                 this.join(identity, root, native, start);
@@ -163,10 +163,10 @@ export class AutomaticSpace {
                 store.db.prepare('UPDATE bindings SET pendingSpaceId=?,name=? WHERE objectId=? AND spaceId IS NULL AND connectionId=?')
                     .run(spaceId, (typeof receipt.space_name === 'string' && receipt.space_name.trim()) || name, scopeId, connection);
             }
-            if (this.closed || config.value.paused || connectionIdentity(config.value) !== connection) return;
+            if (this.closed || connectionIdentity(config.value) !== connection) return;
             const profile = profiles.find(item => item.agentId === agentType)!;
             if (!await adapterInstalled(profile, { home: this.home }) || this.closed
-                || config.value.paused || connectionIdentity(config.value) !== connection) return;
+                || connectionIdentity(config.value) !== connection) return;
             const target = spaceId;
             if (native && !this.sameProject(identity, native)) return;
             const replacement = store.revokedProject(agentType, root, nativeSessionId);

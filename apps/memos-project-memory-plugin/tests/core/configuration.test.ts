@@ -133,9 +133,27 @@ import { once } from 'node:events';
       assert.equal(config.value.baseUrl, 'https://memos.example.invalid/api/openmem/v1');
       assert.equal(Object.hasOwn(config.value, 'apiMode'), false);
       assert.equal(config.value.apiKey, 'retained-key');
-      assert.equal(config.value.paused, true);
+      assert.equal(Object.hasOwn(config.public(), 'paused'), false);
+      assert.equal(config.value.uploadPauses?.[0]?.start, 0);
+      assert.ok(Number.isFinite(config.value.uploadPauses?.[0]?.end));
       assert.equal(Object.hasOwn(config.public(), 'personalBaseUrl'), false);
       assert.equal(Object.hasOwn(JSON.parse(readFileSync(config.path, 'utf8')), 'personalBaseUrl'), false);
+  });
+
+  test('old upload pauses are closed at upgrade and remain closed after another restart', t => {
+      const directory = mkdtempSync(join(tmpdir(), 'pm-upload-pause-upgrade-'));
+      t.after(() => rmSync(directory, { recursive: true, force: true }));
+      const options = { home: directory, env: {} };
+      const original = new Configuration(directory, options);
+      writeFileSync(original.path, JSON.stringify({ ...original.value, paused: true,
+          uploadPauses: [{ start: 10, end: 20 }, { start: 30 }] }));
+      t.mock.timers.enable({ apis: ['Date'], now: 100 });
+      const upgraded = new Configuration(directory, options);
+      assert.deepEqual(upgraded.value.uploadPauses, [{ start: 10, end: 20 }, { start: 30, end: 100 }]);
+      assert.equal(Object.hasOwn(upgraded.public(), 'paused'), false);
+      assert.equal(Object.hasOwn(JSON.parse(readFileSync(upgraded.path, 'utf8')), 'paused'), false);
+      t.mock.timers.tick(100);
+      assert.deepEqual(new Configuration(directory, options).value.uploadPauses, upgraded.value.uploadPauses);
   });
 
   test('project search, personal search and cloud Space listing use exactly the same environment endpoint and Key', async t => {

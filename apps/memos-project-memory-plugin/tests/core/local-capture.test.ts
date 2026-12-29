@@ -254,13 +254,12 @@ for (const early of [true,false]) test('mixed offline prompt and unkeyed online 
     assert.deepEqual(groups[0]!.traces.map(r=>(r.message as {role:string}).role),['user','assistant']);
 });
 
-test('delayed receipts without chat_time respect a closed pause at original ingress',async t=>{
+test('delayed receipts without chat_time respect a legacy pause at original ingress',async t=>{
     const {service,identity}=fixture(t);
     const {uploads,call}=captureUploads();service.cloud.call=call;
     service.store.bindProject('A',identity.cwd,'created',service.config.value.baseUrl,identity.agentType);
-    service.configure({paused:true});
-    const createdAt=new Date().toISOString();
-    await new Promise(r=>setTimeout(r,10));service.configure({paused:false});
+    const start=Date.now(), createdAt=new Date(start).toISOString();
+    service.config.value.uploadPauses = [{ start, end: start + 1 }];
     for(const role of ['user','assistant']){
         const input=record(role);
         await service.recoverTrace({...identity,event:role==='user'?'turn-start':'turn-end',raw:{createdAt},

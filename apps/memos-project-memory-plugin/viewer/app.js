@@ -22,7 +22,7 @@ let projectAgent = '';
 let bindingQuery = '';
 const bindingPageSize = 10;
 let bindingPage = 1;
-let projectSpaceMode = 'create', projectSaving = false, pendingProjectBinding;
+let projectSpaceMode = 'bind', projectSaving = false, pendingProjectBinding;
 let selectedProject, sessionRequest = 0, sessionInfoOpen = true;
 const traceProjectMemory = new Map();
 let traceTime = 'all', traceDates = { from: '', to: '' };
@@ -40,7 +40,6 @@ function queueReconnect() {
 function connectionError(error) {
   setText($('#local-status'), serviceError ? t("后台服务需更新") : t("本地服务连接失败"));
   $('#local-status').className = 'warning';
-  $('#pause-overview').hidden = true;
   if (pageName() !== 'overview') notify(errorText(error.message), true);
   if (!serviceError) queueReconnect();
 }
@@ -200,7 +199,7 @@ async function action(button, callback) {
 function clear(selector) { const target = $(selector); setText(target, ''); target.replaceChildren(); return target; }
 function empty(target, message) { target.append(el('div', message, 'empty')); }
 function badge(status, override) {
-  const tone = ['failed', 'blocked', 'processing-failed', 'UNAVAILABLE', 'unavailable'].includes(status) ? ' error' : ['pending', 'deferred', 'expired', 'waiting_space', 'uncertain', 'unverified', 'paused'].includes(status) ? ' warning' : '';
+  const tone = ['failed', 'blocked', 'processing-failed', 'UNAVAILABLE', 'unavailable'].includes(status) ? ' error' : ['pending', 'deferred', 'expired', 'waiting_space', 'uncertain', 'unverified'].includes(status) ? ' warning' : '';
   return el('span', override ?? statusLabel(status), `badge${tone}`);
 }
 function button(text, callback, className = 'secondary') {
@@ -246,7 +245,6 @@ async function reload() {
   document.querySelectorAll('.page').forEach(node => { node.hidden = node.id !== name; });
   document.querySelectorAll('.nav').forEach(node => { node.classList.toggle('active', node.dataset.page === name); attr(node, 'aria-current', node.dataset.page === name ? 'page' : 'false'); });
   setText($('#page-title'), pageInfo[name]);
-  if (name !== 'overview') $('#pause-overview').hidden = true;
   try {
     const health = await api('/api/health');
     if (request !== reloadRequest || name !== pageName()) return;
@@ -998,12 +996,6 @@ function renderOverview() {
   $('#local-status').className = stopped ? 'warning' : '';
   setText($('#connection'), config.connectionConfigured ? t("已配置") : t("待配置"));
   $('#connection').className = config.connectionConfigured ? '' : 'warning';
-  setText($('#upload-status'), config.paused ? t("已暂停") : t("自动上传中"));
-  $('#upload-status').className = config.paused ? 'paused' : '';
-  const control = $('#pause-overview');
-  control.hidden = false;
-  control.className = config.paused ? 'secondary resume' : 'secondary';
-  setText(control, config.paused ? t("恢复上传") : t("暂停上传"));
 
   const recent = clear('#recent-sessions'), rows = new Map();
   for (const group of projectSessionGroups(state)) {
@@ -1722,11 +1714,6 @@ function openSettings(trigger = $('#open-settings')) {
     }
   });
 }
-async function toggleUpload() {
-  const report = pageNotifier();
-  await api('/api/config', { paused: !config.paused }, 'PUT'); await reload();
-  report(config.paused ? t("上传已暂停。采集继续保留在本地。") : t("已恢复自动上传。暂停期间的轮次继续保留在本地。"));
-}
 
 window.addEventListener('hashchange', () => {
   clearNotices(); const report = pageNotifier();
@@ -1863,7 +1850,6 @@ $('#all-sessions').addEventListener('click', () => {
   clearSelectedSession();
   showPage('sessions');
 });
-$('#pause-overview').addEventListener('click', (event) => action(event.currentTarget, toggleUpload));
 $('#binding-agent').addEventListener('change', () => renderBindings(1));
 const bindingSearch = $('#binding-directory-name');
 function updateBindingSearch(event) {
@@ -1884,12 +1870,12 @@ $('#project-form select[name="root"]').addEventListener('change', () => {
   if (projectSpaceMode === 'bind') renderBindingSpaces();
   else updateProjectSelection();
 });
-for (const [id, mode] of [['#space-mode-create', 'create'], ['#space-mode-bind', 'bind']]) {
+for (const [id, mode] of [['#space-mode-bind', 'bind'], ['#space-mode-create', 'create']]) {
   $(id).addEventListener('click', () => setProjectSpaceMode(mode));
   $(id).addEventListener('keydown', event => {
     if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key) || projectSaving) return;
     event.preventDefault();
-    const next = event.key === 'Home' ? 'create' : event.key === 'End' ? 'bind' : mode === 'create' ? 'bind' : 'create';
+    const next = event.key === 'Home' ? 'bind' : event.key === 'End' ? 'create' : mode === 'create' ? 'bind' : 'create';
     setProjectSpaceMode(next); $(next === 'create' ? '#space-mode-create' : '#space-mode-bind').focus();
   });
 }

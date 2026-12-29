@@ -74,7 +74,7 @@ test('old confirmation settings are removed from disk and public config without 
     assert.equal(Object.hasOwn(reloaded.value, 'historyUploadConfirmCount'), false);
     assert.equal(Object.hasOwn(reloaded.public(), 'historyUploadConfirmCount'), false);
     assert.equal(Object.hasOwn(JSON.parse(await readFile(config.path, 'utf8')), 'historyUploadConfirmCount'), false);
-    reloaded.update({ paused: true });
+    reloaded.update({ historyTurnLimit: 2400 });
     assert.equal(Object.hasOwn(JSON.parse(await readFile(config.path, 'utf8')), 'historyUploadConfirmCount'), false);
     assert.deepEqual(reloaded.value.historyLookback, { count: 2, unit: 'months' });
     assert.equal(reloaded.value.historyTurnLimit, 2400);

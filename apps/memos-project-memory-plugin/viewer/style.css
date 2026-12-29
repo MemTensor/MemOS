@@ -1025,17 +1025,15 @@ main:has(#sessions:not([hidden])) .topbar { margin-bottom:0; }
 
 /* Viewer navigation and overview */
 .settings-entry { margin: auto 8px 15px; display:flex; gap:10px; align-items:center; text-align:left; background:transparent; border:0; color:#687d98; padding:12px; }
-#pause-overview.resume { background:var(--accent-soft); border-color:transparent; color:#5048da; }
-#pause-overview.resume:hover { background:#e4e1ff; filter:none; }
 #overview { container-type:inline-size; }
-.overview-strip { display:grid; grid-template-columns:minmax(0,46fr) minmax(0,54fr); gap:16px; margin-bottom:22px; }
-.runtime-status { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); align-items:center; padding:18px 0; margin:0; }
+.overview-strip { display:grid; grid-template-columns:minmax(0,2fr) minmax(0,3fr); gap:16px; margin-bottom:22px; }
+.runtime-status { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); align-items:center; padding:18px 0; margin:0; }
 .runtime-status-item { padding:0 clamp(12px,1.5vw,24px); overflow-wrap:anywhere; }
 .runtime-status-item + .runtime-status-item { border-left:1px solid var(--line); }
 .runtime-status-item small { display:block; }
 .runtime-status-item strong { display:flex; align-items:center; gap:7px; min-height:32px; font-size:14px; font-weight:550; }
 .runtime-status-item strong::before { content:''; width:7px; height:7px; flex:none; border-radius:50%; background:#6c63ff; }
-.runtime-status-item strong.warning::before,.runtime-status-item strong.paused::before { background:#cb8a39; }
+.runtime-status-item strong.warning::before { background:#cb8a39; }
 #overview .card-heading { align-items:center; padding-bottom:12px; }
 #overview .card-heading h2 { margin:0; }
 .recent-card { padding-bottom:10px; }
@@ -1160,15 +1158,8 @@ html[lang="en"] .binding-table th { white-space:normal; }
 @media(max-width:760px) {
   .topbar { flex-wrap:wrap; }
   .top-actions { margin-left:auto; }
-  .top-actions:has(#pause-overview:not([hidden])) { gap:6px; }
-  .top-actions:has(#pause-overview:not([hidden])) > button { font-size:13px; padding:8px 10px; }
 
   html[lang="en"] .nav { font-size:11px; }
-}
-
-@media(max-width:380px) {
-  .top-actions:has(#pause-overview:not([hidden])) .language-switch button { min-width:28px; padding-inline:4px; font-size:12px; }
-  .top-actions:has(#pause-overview:not([hidden])) > button { padding-inline:5px; font-size:12px; }
 }
 
 /* Browse Spaces and Topics as cards. Category records open in the Topic drawer. */

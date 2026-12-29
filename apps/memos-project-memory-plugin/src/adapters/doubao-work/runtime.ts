@@ -137,7 +137,7 @@ export class DoubaoRuntime {
       await host.refresh();
       if (host !== this.host) continue;
       const completed = host.completed();
-      if (this.initialize && !this.store.config?.value.paused && (!this.store.config || !connectionError(this.store.config.value))) {
+      if (this.initialize && (!this.store.config || !connectionError(this.store.config.value))) {
         const candidates = [...host.activeTurns(), ...completed.filter(turn => turn.endedAt >= this.observingSince)];
         const visible = new Set(candidates.map(turn => JSON.stringify([turn.sessionId, turn.questionId, turn.root])));
         for (const key of this.observed) if (!visible.has(key)) this.observed.delete(key);
