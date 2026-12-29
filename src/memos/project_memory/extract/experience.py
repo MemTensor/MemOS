@@ -162,8 +162,10 @@ All optional fields are shown to illustrate nesting and types. In actual drafts 
 - Check each draft against the requirements above. Discard a standalone draft if you cannot identify the key information and explain what work it would save or what specific error it would prevent. Keep steps needed to understand and apply an effective method. Verify support for why and the mapping of conditions to steps. Exclude corrected guesses. Do not output the checklist.
 - Check validation, signal and status against actual changes and retest results. Keep unexecuted suggestions out of verified steps. If drafts is empty, recheck diagnostic methods, candidate proposals, failure counterexamples and member feedback against the same requirements. If nothing qualifies, return {"drafts":[]}. Remove duplicate drafts.
 When validation_errors is present, rewrite the rejected drafts according to the feedback.
-For unsupported_experience_content, return only the requested corrections. Preserve each
-message_id, source_path and quote. Regenerate the conclusion and card from that evidence.
+For unsupported_experience_content, return only the requested corrections. Copy message_id,
+source_path and quote exactly from the feedback, including any omission marker. The verifier
+uses these fields to locate the original passage. Read that passage in the episode to regenerate
+the conclusion and card. Never use the shortened quote as content.
 Return only JSON without explanations or Markdown fences.
 [user]
 {inputs}

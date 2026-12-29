@@ -217,7 +217,34 @@ def _regenerate_experiences(
             raw = reply.get("drafts") if isinstance(reply, dict) else None
             if not isinstance(raw, list):
                 continue
-            replacements, _ = _verify_drafts(raw, kinds=frozenset({experience.KIND}), **verify)
+            # Only the feedback may have been shortened. Restore an exact, unique
+            # echo before the usual source lookup and content checks. The input
+            # window itself may still be complete, so never mark it as clipped.
+            restored = []
+            for item in raw:
+                if not isinstance(item, dict):
+                    continue
+                originals = {
+                    note["quote"]
+                    for note, sent in zip(batch, feedback, strict=True)
+                    if sent["quote"]
+                    and item.get("message_id") == sent["message_id"]
+                    and item.get("source_path", "/content") == sent["source_path"]
+                    and item.get("quote") == sent["quote"]
+                }
+                if len(originals) > 1:
+                    continue
+                if originals:
+                    original = originals.pop()
+                    content = item.get("content")
+                    if isinstance(content, str) and content.strip() in (
+                        item["quote"].strip(),
+                        original.strip(),
+                    ):
+                        continue
+                    item = {**item, "quote": original}
+                restored.append(item)
+            replacements, _ = _verify_drafts(restored, kinds=frozenset({experience.KIND}), **verify)
             for draft in replacements:
                 if (
                     draft["draft_id"] in accepted
