@@ -38,6 +38,10 @@ class Writer:
         self.prompts.append(prompt)
         if scope == "episode.review.experience":
             return review_reply(inputs)
+        if scope == "episode.review.decision":
+            return {
+                "reviews": [{"id": item["id"], "standalone": True} for item in inputs["candidates"]]
+            }
         index = self.served.get(scope, 0)
         self.served[scope] = index + 1
         return self._answer(scope, index)
