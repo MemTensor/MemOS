@@ -329,11 +329,11 @@ def test_failed_corrections_discard_invalid_answers_without_blocking_publication
 
 
 def test_invalid_description_cannot_replace_existing_progress():
-    from memos.project_memory.judge import OverviewTextError
+    from memos.project_memory.judge import ModelOutputError
 
     topic = dict(_topic(), topic_description=_status("等待联调。"))
     result, warning = topic_metadata(
-        Writer({"description": _status("重试 99 次。")}, OverviewTextError("raw reply")),
+        Writer({"description": _status("重试 99 次。")}, ModelOutputError("raw reply")),
         topic,
         _episodes(),
         field="topic_description",
@@ -1051,9 +1051,9 @@ def test_invalid_json_overview_is_never_published_logged_or_used_for_routing(cap
 
 
 def test_plain_text_retry_requests_json_without_echoing_the_invalid_reply():
-    from memos.project_memory.judge import OverviewTextError
+    from memos.project_memory.judge import ModelOutputError
 
-    writer = Writer(OverviewTextError("private text"), {"summary": "优化导出"})
+    writer = Writer(ModelOutputError("private text"), {"summary": "优化导出"})
     result, warning = topic_metadata(writer, _topic(), _episodes(), field="topic_summary")
     assert result == {"topic_summary": "优化导出"} and warning is None
     assert "JSON" in writer.inputs[1]["validation_error"]
@@ -1085,9 +1085,9 @@ def test_invalid_compression_cannot_introduce_unsupported_numbers():
 
 
 def test_raw_compression_reply_preserves_the_validated_text_within_budget():
-    from memos.project_memory.judge import OverviewTextError
+    from memos.project_memory.judge import ModelOutputError
 
-    writer = Writer({"description": _status("灰度已通过。", "甲" * 65)}, OverviewTextError("raw"))
+    writer = Writer({"description": _status("灰度已通过。", "甲" * 65)}, ModelOutputError("raw"))
     result, warning = topic_metadata(
         writer, _topic(), _episodes(), LIMITS, field="topic_description"
     )
@@ -1098,14 +1098,14 @@ def test_raw_compression_reply_preserves_the_validated_text_within_budget():
 
 
 def test_invalid_refresh_cannot_overwrite_an_existing_topic_summary():
-    from memos.project_memory.judge import OverviewTextError
+    from memos.project_memory.judge import ModelOutputError
 
     topic = dict(_topic(), topic_summary="改进导出，避免中断。")
     for bad in [
         {"summary": "1. 重试\n2. 上线"},
         {"summary": "导出 9999 份"},
         {"summary": "已完成开发"},
-        OverviewTextError("invalid raw output"),
+        ModelOutputError("invalid raw output"),
     ]:
         result, warning = topic_metadata(
             Writer(bad, bad), topic, _episodes(), field="topic_summary"
@@ -1130,3 +1130,18 @@ def test_scope_change_is_in_the_single_field_prompt_and_good_retry_replaces_hist
         assert "previous_summary" in prompt and "assessment" in prompt
         assert "Do not copy" in prompt
         assert inputs["previous_summary"] == old
+
+
+@pytest.mark.parametrize("reply", ["", "private-overview"])
+def test_overview_parse_failure_leaves_one_correction_budget_and_no_raw_payload(reply):
+    from unittest.mock import Mock
+
+    from memos.project_memory.judge import ModelHub, ModelOutputError
+
+    llm = Mock()
+    llm.generate.return_value = reply
+    with pytest.raises(ModelOutputError) as failure:
+        ModelHub(llm, jev={}).write("episode.metadata", "[user]\n{inputs}", {})
+    assert llm.generate.call_count == 1
+    assert "private-overview" not in str(failure.value)
+    assert "private-overview" not in repr(vars(failure.value))

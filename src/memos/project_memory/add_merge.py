@@ -33,8 +33,8 @@ from .entry_routing import (
 )
 from .judge import (
     ModelError,
+    ModelOutputError,
     ModelRequestError,
-    OverviewTextError,
     fill,
     log_model_issue,
     model_failure_category,
@@ -1079,7 +1079,7 @@ def topic_metadata(
                 attempt=attempt,
                 error=exc,
             )
-            if isinstance(exc, OverviewTextError):
+            if isinstance(exc, ModelOutputError):
                 inputs = _retry_inputs(
                     material, room, None, None, _metadata_error(None, material, room)
                 )
