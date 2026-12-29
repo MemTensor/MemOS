@@ -99,12 +99,28 @@ def test_doc_unknown_path():
     assert_equal(result, expected, "Unknown path should be treated as file_data")
 
 
+def test_doc_relative_path():
+    path = "nonexistent/path/file.docx"
+    result = coerce_scene_data([path], "doc")
+
+    expected = [[{"type": "file", "file": {"filename": "file.docx", "file_data": path}}]]
+    assert_equal(result, expected, "Unknown relative path should be treated as file_data")
+
+
 def test_doc_plain_text():
     text = "this is plain text"
     result = coerce_scene_data([text], "doc")
 
     expected = [[{"type": "text", "text": "this is plain text"}]]
     assert_equal(result, expected, "Plain text should produce text content")
+
+
+def test_doc_plain_text_with_slash():
+    text = "Use the A/B test plan."
+    result = coerce_scene_data([text], "doc")
+
+    expected = [[{"type": "text", "text": text}]]
+    assert_equal(result, expected, "Plain text containing a slash should stay text")
 
 
 def test_doc_mixed():
@@ -160,7 +176,9 @@ def main():
     test_doc_local_file()
     test_doc_remote_url()
     test_doc_unknown_path()
+    test_doc_relative_path()
     test_doc_plain_text()
+    test_doc_plain_text_with_slash()
     test_doc_mixed()
     test_fallback()
 
