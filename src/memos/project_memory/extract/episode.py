@@ -162,7 +162,7 @@ def _repair_summary(
     log_model_issue(
         summary.SCOPE,
         "validation",
-        action="fallback",
+        action="skip",
         field="episode_summary",
         attempt=_EXTRACTION_ATTEMPTS,
     )
@@ -883,12 +883,12 @@ def extract_episode(
     before_review = len(drafts)
     drafts = decision_review.review_quotes(hub, drafts, notes, input_budget)
     dropped += before_review - len(drafts)
-    # Only reviewed drafts can supply an excerpt. A preceding Episode is a different
-    # retrieval record and must never be projected as this Episode's summary.
+    # A verified draft and its source quotes remain usable without a summary.
+    # Only a successful window or a summary already stored for this Episode can supply it.
     if drafts:
         source = "later_window"
         if not summary_text:
-            summary_text, source = summary.recover(episode, drafts, messages)
+            summary_text, source = summary.recover(episode)
         for note in notes:
             if note["reason"].startswith("summary_"):
                 note.setdefault("fallback", source)
