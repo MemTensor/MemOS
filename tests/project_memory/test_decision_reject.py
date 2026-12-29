@@ -1,4 +1,4 @@
-"""Legacy S4 rejection cannot discard a draft already accepted by S2."""
+"""S4 rejects non-decisions without changing history or losing valid siblings."""
 
 from unittest.mock import Mock
 
@@ -48,6 +48,10 @@ def test_rejected_drafts_do_not_become_history_or_repeat_on_resume():
         [reject("old"), change("x", "active")],
         [dict(reject("x"), target_id="old")],
         [dict(reject("x"), reason=" ")],
+        [{"id": "x", "action": "reject"}],
+        [dict(reject("x"), target_ids=["old"])],
+        [dict(reject("x"), target_topic_ids=["t"])],
+        [dict(reject("x"), target_mode="fixed")],
         [dict(reject("x"), write_type="create")],
         [dict(reject("x"), scope_from="old", scope_quote="pool")],
         [dict(reject("x"), updated_content="new")],
@@ -61,6 +65,46 @@ def test_invalid_rejection_cannot_change_history(actions):
     hub.write.return_value = {"actions": actions}
     with pytest.raises(ModelError):
         judge_batch(hub, [event("old", 1)], [event("x", 2)])
+
+
+@pytest.mark.parametrize("pinned", [False, True])
+def test_rejection_cannot_replace_a_required_edit_or_a_write_correction(pinned, monkeypatch):
+    monkeypatch.setenv("PROJECT_MEMORY_ADD_S4_INVALID_ACTION_RETRIES", "1")
+    previous = dict(event("old", 1), content=RULE, quote=RULE)
+    revised = "夜班排班表改为每周三发布。"
+    edit = dict(event("edit", 2), content=revised, quote=revised)
+    if pinned:
+        edit.update(required_target="old", required_mode="latest")
+    first = (
+        reject("edit")
+        if pinned
+        else {"id": "edit", "action": "modify", "target_id": "old"}  # Missing body and evidence.
+    )
+    question = dict(event("q", 3), content=QUESTION, quote=QUESTION)
+    hub = Mock()
+    hub.write.side_effect = [
+        {"actions": [first, reject("q")]},
+        {"actions": [reject("edit")]},
+    ]
+    changes = judge_batch(hub, [previous], [edit, question], retained={}, isolate_actions=True)
+    assert hub.write.call_count == 2
+    assert hub.write.call_args.args[2]["new_decisions"] == [edit]
+    assert changes["q"] == {"reject": "Only a question."}
+    assert changes["edit"]["failure_code"] == "DECISION_VALIDATION_FAILED"
+    assert "old" not in changes
+
+
+def test_failed_write_cannot_be_reclassified_after_another_invalid_response(monkeypatch):
+    monkeypatch.setenv("PROJECT_MEMORY_ADD_S4_INVALID_ACTION_RETRIES", "2")
+    hub = Mock()
+    hub.write.side_effect = [
+        {"actions": [{"id": "x", "action": "overwrite", "target_id": "missing"}]},
+        {"actions": []},
+        {"actions": [reject("x")]},
+    ]
+    changes = judge_batch(hub, [event("old", 1)], [event("x", 2)], isolate_actions=True)
+    assert hub.write.call_count == 3
+    assert changes["x"]["failure_code"] == "DECISION_VALIDATION_FAILED"
 
 
 def test_rejected_question_cannot_be_a_confirmation_target():
@@ -81,6 +125,47 @@ def test_inline_selection_rejects_question_and_keeps_confirmation_in_one_call():
     new = [dict(event("q", 2), content=QUESTION, quote=QUESTION), event("yes", 2)]
     changes = judge_batch(hub, [event("old", 1)], new, history_matches=matches, retained={})
     assert changes == {"q": {"reject": "Only a question."}, "yes": {"join": "old"}}
+    hub.write.assert_called_once()
+
+
+@pytest.mark.parametrize("inline", [True, False])
+def test_execution_rejection_and_project_choice_share_one_status_call(inline):
+    hub = Mock()
+    steps = [
+        ("push", "把修复提交评审，然后关联工单。", "需提交改动并关联工作项。"),
+        ("port", "补丁已经合并，再给维护分支提个 PR。", "向维护分支提 PR。"),
+    ]
+    new = [dict(event(k, 2), quote=q, content=c, subject="代码交付策略") for k, q, c in steps]
+    new.append(dict(event("rule", 2), quote=RULE, content=RULE))
+    hub.write.return_value = {
+        "actions": [
+            *[{"id": k, "action": "reject", "reason": "一次性执行步骤"} for k, _, _ in steps],
+            {"id": "rule", "action": "create"},
+        ]
+    }
+    matches = {r["id"]: [{"id": "old", "pending": True}] for r in new} if inline else None
+    result = judge_batch(
+        hub, [event("old", 1)], new, history_matches=matches, retained={}, isolate_actions=True
+    )
+    for k, _, _ in steps:
+        assert result[k] == {"reject": "一次性执行步骤"}
+    assert result["rule"]["write_type"] == "create"
+    hub.write.assert_called_once()
+
+
+def test_history_hint_cannot_promote_a_question_to_a_ruling():
+    hub = Mock()
+    hub.write.return_value = {"actions": [{"id": "q", "action": "reject", "reason": "提问"}]}
+    old = [event("old", 1), dict(event("vote", 2, 2), parent_decision_id="old")]
+    question = dict(event("q", 3), quote="最后选哪个", content="用户问最终方案。")
+    result = judge_batch(
+        hub,
+        old,
+        [question],
+        history_matches={"q": [{"id": "old", "relation": "possible_resolution"}]},
+        isolate_actions=True,
+    )
+    assert result == {"q": {"reject": "提问"}}
     hub.write.assert_called_once()
 
 
@@ -131,7 +216,7 @@ def _question_hub(*, mixed=False, assign=None, progress=False):
 
 @pytest.mark.parametrize("mixed", [False, True])
 @pytest.mark.parametrize("screened", [False, True])
-def test_unfiled_drafts_survive_legacy_rejection_and_formation(
+def test_unfiled_rejections_never_return_in_formation(
     add_store, project_db, space, mixed, screened, monkeypatch
 ):
     monkeypatch.setenv("PROJECT_MEMORY_DECISION_SELECT", str(screened))
@@ -142,22 +227,23 @@ def test_unfiled_drafts_survive_legacy_rejection_and_formation(
     eid = _add(runtime.acceptance, "q", (RULE if mixed else "") + QUESTION)
     drain(project_db, runtime.steps)
     episode = add_store.load_episode(eid)
-    assert episode["outcome"] == "staged"
-    expected = {QUESTION, "用户询问跨组排班的理想状态。"} | ({RULE} if mixed else set())
-    assert not episode["result"].get("rejected_decisions")
+    assert episode["outcome"] == ("staged" if mixed else "skipped")
+    expected = {RULE} if mixed else set()
+    assert list(episode["result"]["rejected_decisions"].values()) == ["Only a question."] * 2
     assert {d["content"] for d in episode["drafts"]} == expected
     assert not episode["result"].get("failed_decisions")
     assert "DECISION_VALIDATION_FAILED" not in episode["result"]["warnings"]
-    assert add_store.staged_count(space) == 1
-    assert runtime.form_space(space)["ran"]
-    (topic,) = add_store.read_topics(space)
-    assert {d["content"] for d in topic["decisions"]} == expected
+    assert add_store.staged_count(space) == int(mixed)
+    if mixed:
+        assert runtime.form_space(space)["ran"]
+        (topic,) = add_store.read_topics(space)
+        assert [d["content"] for d in topic["decisions"]] == [RULE]
     with add_store.transaction(readonly=True) as cur:
         cur.execute("SELECT content FROM project_entries WHERE entry_type='decision'")
         assert {r["content"] for r in cur.fetchall()} == expected
         cur.execute("SELECT stage_events FROM add_jobs WHERE episode_id=%s", (eid,))
         events = cur.fetchone()["stage_events"]
-        assert events[-1]["detail"]["outcome"] == "staged"
+        assert events[-1]["detail"]["outcome"] == episode["outcome"]
     calls = [c.args[0] for c in hub.write.call_args_list]
     assert calls.count("episode.extract.decision") == calls.count("dec.status") == 1
     assert all(c.args[0] != "episode.gate.decision" for c in hub.judge.call_args_list)
@@ -193,15 +279,11 @@ def test_staged_rejection_survives_another_entry_retry(add_store, project_db, sp
     assert attempts == 2
     episode = add_store.load_episode(eid)
     assert episode["outcome"] == "staged"
-    assert sorted(d["kind"] for d in episode["drafts"]) == ["decision"] * 3 + ["experience"]
-    assert not episode["result"].get("rejected_decisions")
+    assert sorted(d["kind"] for d in episode["drafts"]) == ["decision", "experience"]
+    assert list(episode["result"]["rejected_decisions"].values()) == ["Only a question."] * 2
     assert runtime.form_space(space)["ran"]
     (topic,) = add_store.read_topics(space)
-    assert {d["content"] for d in topic["decisions"]} == {
-        QUESTION,
-        "用户询问跨组排班的理想状态。",
-        RULE,
-    }
+    assert [d["content"] for d in topic["decisions"]] == [RULE]
     assert len(topic["experiences"]) == 1
     assert [c.args[0] for c in hub.write.call_args_list].count("dec.status") == 1
 
@@ -220,13 +302,9 @@ def test_reject_on_attached_topic_preserves_active_decision(add_store, project_d
     episode = add_store.load_episode(eid)
     assert episode["topic_ids"] == [topic["id"]]
     assert episode["outcome"] == "committed"
-    assert not episode["result"].get("rejected_decisions")
+    assert list(episode["result"]["rejected_decisions"].values()) == ["Only a question."] * 2
     (after,) = add_store.read_topics(space)
-    assert {d["content"] for d in after["decisions"]} == {
-        QUESTION,
-        "用户询问跨组排班的理想状态。",
-        RULE,
-    }
+    assert after["decisions"] == topic["decisions"]
     assert [item["content"] for item in after["timeline"]] == ([PROGRESS] if progress else [])
     assert [c.args[0] for c in hub.write.call_args_list].count("dec.status") == 1
 
@@ -282,7 +360,8 @@ def test_exhausted_actions_are_skipped_across_retries(
     receipt = episode["result"]
     assert episode["stage"] == 5 and not episode.get("error")
     assert [c.args[0] for c in hub.write.call_args_list].count("dec.status") == 2
-    assert not receipt.get("rejected_decisions")
+    assert len(receipt["rejected_decisions"]) == 2
+    assert receipt["rejected_decisions"].keys().isdisjoint(receipt["failed_decisions"])
     assert list(receipt["failed_decisions"].values()) == ["DECISION_VALIDATION_FAILED"]
     assert "DECISION_VALIDATION_FAILED" in receipt["warnings"]
     with add_store.transaction(readonly=True) as cur:
@@ -300,5 +379,5 @@ def test_exhausted_actions_are_skipped_across_retries(
         assert [e["content"] for e in topic["timeline"]] == [PROGRESS]
         assert len(topic["experiences"]) == 1
     else:
-        assert episode["outcome"] == "staged" and episode["drafts"]
-        assert add_store.staged_count(space) == 1
+        assert episode["outcome"] == "skipped" and not episode["drafts"]
+        assert add_store.staged_count(space) == 0

@@ -36,15 +36,14 @@ def expand_operations(output: dict, inputs: dict) -> tuple[dict, dict | None]:
         not isinstance(actions, list)
         or not actions
         or any(
-            isinstance(a, dict)
-            and (a.get("action") in ("active", "archived", "reject") or "write_type" in a)
+            isinstance(a, dict) and (a.get("action") in ("active", "archived") or "write_type" in a)
             for a in actions
         )
     ):
         return output, None
     if not any(
         isinstance(a, dict)
-        and a.get("action") in ("create", "overwrite", "modify", "join", "conflict")
+        and a.get("action") in ("create", "overwrite", "modify", "join", "conflict", "reject")
         for a in actions
     ):
         return output, None
@@ -81,7 +80,7 @@ def expand_operations(output: dict, inputs: dict) -> tuple[dict, dict | None]:
             or len(set(targets)) != len(targets)
             or len(targets) > MAX_TARGETS
             or ("target_ids" in raw and (op != "overwrite" or target is not None))
-            or (op == "create") != (not targets)
+            or (op in ("create", "reject")) != (not targets)
         ):
             rows.append({"id": key, "action": "invalid_target"})
             continue
@@ -104,7 +103,7 @@ def expand_operations(output: dict, inputs: dict) -> tuple[dict, dict | None]:
             # A named objection is a personal amendment, never a new parent.
             row["target_id"] = owners[target]
             edges.setdefault(target, []).append(key)
-        if op != "join":
+        if op not in ("join", "reject"):
             row.setdefault("reason", "Member statement.")
         rows.append(row)
         incoming[key] = row

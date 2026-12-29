@@ -311,7 +311,9 @@ def test_status_contract_and_scope_label():
     assert "write_type" not in system
     assert "adopted_proposals" in system and "explicit acceptance" in system
     assert "for a particular milestone counts" not in system
-    assert "use reject" not in system
+    assert '"action":"reject"' in system
+    assert "one-off execution" in system and "pure questions" in system
+    assert "single deliverable" in system
     assert '"actions"' in system and '"action":"join"' in system
     assert '"updates"' not in system and '"joins"' not in system
     assert "language of the corresponding decision" in system
@@ -377,6 +379,7 @@ def test_action_examples_share_one_contract(partial, screened):
         "modify",
         "join",
         "conflict",
+        "reject",
     }
     for example in examples:
         assert "selection" not in example
@@ -384,7 +387,12 @@ def test_action_examples_share_one_contract(partial, screened):
         actions = example["actions"]
         assert len({item["id"] for item in actions}) == len(actions)
         assert all("write_type" not in item for item in actions)
-        if "partial_replacements" not in example:
+        if any(item["action"] == "reject" for item in actions):
+            choice, rejected = actions
+            assert choice["action"] == "create"
+            assert rejected["action"] == "reject" and rejected["reason"]
+            assert set(rejected) == {"id", "action", "reason"}
+        elif "partial_replacements" not in example:
             assert len(actions) == 1
     assert any(
         item["actions"] == [{"id": "d1", "action": "join", "target_id": "d0"}] for item in examples
