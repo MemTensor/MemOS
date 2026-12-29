@@ -312,3 +312,31 @@ def test_selection_and_late_instructions_follow_the_shared_write_rules(partial):
     assert "scope_quote" in base
     assert "the usual case" not in base and "modify: rare" not in base
     assert 'write_type "overwrite", updated_content' not in decision_prompts.REWRITE_RETRY
+
+
+def test_inline_ruling_example_closes_all_positions_including_the_winning_objection():
+    from memos.project_memory.decision_select import inline_instructions
+    from tests.project_memory.test_decision_status import event
+
+    example = next(item for item in _status_examples(inline_instructions()) if "selection" in item)
+    old = [
+        dict(event("d0", 1), content="Limit 5"),
+        dict(event("d1", 2, 2), parent_decision_id="d0", content="Limit 8"),
+        dict(event("d2", 3, 2), parent_decision_id="d0", content="Limit 7"),
+    ]
+    hub = Mock()
+    hub.write.return_value = example
+    result = decision_status.judge_batch(
+        hub,
+        old,
+        [dict(event("d3", 4), content="The team agreed on 8")],
+        history_matches={"d3": [{"id": "d0", "pending": True}]},
+        isolate_actions=True,
+    )
+    assert result["d3"]["write_type"] == "overwrite"
+    assert result["d3"]["status"] == decision_status.ACTIVE
+    for row in old:
+        change = result[row["id"]]
+        assert change["status"] == decision_status.ARCHIVED
+        assert change["target_id"] == "d3"
+    hub.write.assert_called_once()

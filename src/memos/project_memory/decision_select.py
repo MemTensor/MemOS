@@ -58,6 +58,21 @@ Compare the authors of existing and new decisions. Different members stating inc
 values in the same scope means conflict unless the quote revises or settles the requirement.
 "The limit is set to 8" after another member set 5 is conflict. "Raise the limit to 8" is
 update. A final agreement on a disputed limit is resolve.
+For each settled objection, read parent_decision_id. Select resolve on THAT parent
+even if another active candidate already states the winning value. Use replace for
+other displaced parents without objections. Before returning, check every existing
+ID in scope, including duplicates. For a complete ruling, each displaced active
+(status 0) and settled objection (status 2) needs its OWN archived action.
+Selection alone never archives a row. Never omit an ID because its value won.
+Example: d0 sets 5, d1 and d2 object with 8 and 7. After reviewing all positions,
+the original speaker reports the team's final limit of 8 (d3). Return:
+{{"actions":[
+  {{"id":"d3","action":"active","target_id":null,"write_type":"overwrite","reason":"Final ruling."}},
+  {{"id":"d0","action":"archived","target_id":"d3","reason":"Replaced."}},
+  {{"id":"d1","action":"archived","target_id":"d3","reason":"Adopted."}},
+  {{"id":"d2","action":"archived","target_id":"d3","reason":"Resolved."}}],
+ "selection":{{"d3":"matched","d3:d0":"resolve:d0.c1"}},"partial_replacements":[]}}
+If d3 merely supports d1, use conflict targeting d0 and select conflict:d0.c1.
 """
 
 

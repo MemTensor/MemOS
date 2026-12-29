@@ -398,6 +398,12 @@ on 5 and retired 8". Return:
   {"id":"d0","action":"archived","target_id":"d2","reason":"Replaced by the ruling."},
   {"id":"d1","action":"archived","target_id":"d2","reason":"Objection settled."}]{empty_partials}}
 A personal endorsement ("I still support 5") only joins d0 and leaves d1 open.
+"I support 8" backs an open objection. Use conflict targeting the active parent d0.
+Never join an objection. A team ruling after reviewing all positions settles the
+dispute even if a member previously supported another side. If the ruling gives
+the complete rule, use overwrite. Archive every displaced active rule in that
+scope and every settled objection, including all endorsements of the winning value.
+Once settled, a repeat confirmation with no remaining dispute may join the winner.
 "Change 5 to 7" replaces d0, but does not settle d1. Omit d1 in that case.
 Only archive an objection if the member explicitly settles that dispute.
 Changing a rule from 3 to 7, even officially or with immediate effect, does
