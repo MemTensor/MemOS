@@ -409,6 +409,10 @@ def extract_episode(
     # Use the same filtered attachments and tool names that extraction actually receives.
     agent_notes = experience_notes(messages) if "experience" in enabled else []
     current = _input_rows(messages, anchors, agent_notes)
+    if not agent_notes and not any(
+        row["content"].strip() or row.get("tools") or row.get("attachments") for row in current
+    ):
+        return index_map.restore(result)
     if all(_GREETING.fullmatch(row["content"]) for row in current) and not _has_extra_evidence(
         current, has_context=bool(previous_messages or episode.get("previous"))
     ):

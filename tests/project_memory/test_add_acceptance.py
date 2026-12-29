@@ -373,7 +373,7 @@ def test_preserves_assistant_tool_link_and_full_original_output(add_store):
     )
     episode = add_store.load_episode(accept.accept(request).closed_episode_ids[0])
     _, call, output = episode["messages"]
-    assert call["content"] == "调用工具"
+    assert call["content"] == request.messages[1]["content"]
     assert output["message_id"] == "output-message"
     assert output["tool_calls"] is None
     assert call["tool_calls"] == [
@@ -419,8 +419,7 @@ def test_accepts_nul_in_tool_output_and_stores_each_field_as_rows(add_store):
 
 
 def test_accepts_a_tool_reply_without_output(add_store):
-    """exec_command can succeed without printing anything; the reply is accepted and, having
-    no text, stores no row while the call's arguments row stays available."""
+    """An empty tool reply still belongs to its task and references its call."""
     _spaces(add_store, "space-a")
     accept = AddAcceptance(add_store)
     request = _request("task-a", "message-a", conversation_id=None)
@@ -455,12 +454,14 @@ def test_accepts_a_tool_reply_without_output(add_store):
     assert [message["message_id"] for message in episode["messages"]] == [
         "message-a",
         "call-message",
+        "output-message",
     ]
     with add_store.transaction(readonly=True) as cursor:
         cursor.execute("SELECT role, source_path, tool_name FROM messages ORDER BY chunk_seq")
         assert [tuple(row.values()) for row in cursor.fetchall()] == [
             ("user", "/content", None),
             ("assistant", "/tool_calls/0/function/arguments", "exec_command"),
+            ("tool", "/content", "exec_command"),
         ]
 
 
@@ -729,7 +730,10 @@ def test_memory_tool_result_can_arrive_in_a_later_add_in_the_same_conversation(a
         {"role": "tool", "message_id": "retrieved", "tool_call_id": "mem", "content": "old result"},
         {"role": "tool", "message_id": "kept", "tool_call_id": "cmd", "content": "tests passed"},
     ]
-    assert [m.message_id for m in accept.accept(second).rows] == ["kept"]
+    assert [(m.tool_name, m.content) for m in accept.accept(second).rows] == [
+        ("memos_search", "old result"),
+        ("exec_command", "tests passed"),
+    ]
     other = _request("other", "u3", conversation_id="different")
     other.messages = second.messages
     assert [m.message_id for m in accept.accept(other).rows] == ["retrieved", "kept"]

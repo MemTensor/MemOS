@@ -423,3 +423,24 @@ def test_backfill_bounds_row_claims_even_within_one_turn(store, project_db, monk
     assert runtime.vectors.backfill() == 4
     assert [len(batch) for batch in backend.calls] == [2, 1, 1]
     assert all(r["turn_embedded"] for r in _rows(store))
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        {"role": "tool", "tool_call_id": "empty", "content": ""},
+        {"role": "user", "content": "   "},
+    ],
+)
+def test_empty_turn_is_traceable_without_model_input(store, project_db, message):
+    from memos.project_memory.add_extraction import extract_episode
+
+    embedder = Embedder()
+    runtime = _runtime(store, project_db, embedder)
+    result = runtime.accept(_request(message, session=None))
+    assert result["task_id"]
+    assert not embedder.calls
+    assert runtime.vectors.backlog()["waiting"] == 0
+    hub = Mock()
+    assert extract_episode(hub, {}, [{**message, "message_id": "m"}])["extract_status"] == "skipped"
+    assert not hub.mock_calls

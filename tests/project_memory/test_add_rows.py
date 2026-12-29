@@ -171,7 +171,10 @@ def test_attachments_get_a_placeholder_until_parsed():
 
 def test_messages_without_rows():
     assert not produces_rows(msg(1, "system", "rules"))
-    assert not produces_rows(msg(1, "user", "  \n "))
+    for message in (msg(1, "user", "  \n "), msg(1, "tool", "", call_id="c")):
+        assert produces_rows(message)
+        (row,) = message_rows(message)
+        assert (row.content, row.embed_status) == (message["content"], "skipped")
     assert produces_rows(msg(1, "assistant", "", tool_calls=[call("c", "noop")]))
     assert produces_rows(msg(1, "user", "", attachments=[{"type": "image", "status": "pending"}]))
     assert message_rows(msg(1, "system", "rules")) == []

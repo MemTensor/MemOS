@@ -472,16 +472,6 @@ CONVERSATION_SEQUENCES = """SELECT COALESCE(MAX(message_seq), 0) AS last_seq,
 FROM messages WHERE project_id = %s AND conversation_key = %s"""
 
 
-# A tool reply may arrive in a later Add. Resolve only its own conversation's
-# most recent call, without reading or returning any earlier message bodies.
-PRIOR_TOOL_NAMES = """SELECT DISTINCT ON (tool_call_id) tool_call_id, tool_name
-FROM messages
-WHERE project_id = %s AND conversation_key = %s AND agent_id IS NOT DISTINCT FROM %s
-  AND role = 'assistant' AND tool_call_id = ANY(%s::text[])
-  AND source_path LIKE '/tool_calls/%%/function/arguments'
-ORDER BY tool_call_id, message_seq DESC, chunk_seq DESC"""
-
-
 LOCK_OPEN_EPISODES = f"""SELECT j.episode_id AS id, j.space_id, j.accept_time, j.close_due_time,
        e.message_seq_start, e.message_seq_end, j.organize_result->'pending_turn' AS pending_turn
 FROM add_jobs j JOIN episodes e ON e.id = j.episode_id

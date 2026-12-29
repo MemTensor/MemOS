@@ -16,8 +16,8 @@ chunk rules of add_chunks; a row never spans two messages:
 
 The rows of a field cover all of it ([0, len) in code points; the blank text between two
 windows goes to the earlier row), so joining them without their overlaps gives the field back
-(`memos.project_dbs.message_rows`). A blank field has no row, and a message without any row (a
-system message, or nothing left once injected blocks were removed) takes no turn.
+(`memos.project_dbs.message_rows`). Only system messages take no turn. A message
+with no other fields retains a blank content row so its task can be tracked.
 """
 
 from __future__ import annotations
@@ -73,12 +73,10 @@ def new_row_id() -> str:
 
 
 def produces_rows(message: Mapping[str, Any]) -> bool:
-    """Whether a message is stored: not a system message, and some text, call or attachment
-    is left once injected blocks were removed."""
-    if message.get("role") == "system":
-        return False
-    return bool(
-        (message.get("content") or "").strip()
+    """Every valid non-system message has a row, including a silent tool reply."""
+    return message.get("role") != "system" and bool(
+        message.get("role") == "tool"
+        or message.get("content")
         or message.get("tool_calls")
         or message.get("attachments")
     )
@@ -357,6 +355,9 @@ def message_rows(
     else:
         prefix = " | ".join(part for part in (rows.time, message["role"]) if part)
         windows = _dialog_windows(text, settings, count, prefix)
+    if not windows and not own and not message.get("attachments"):
+        kind = "tool" if message["role"] == "tool" else "dialog"
+        windows = [(0, len(text), kind, (), "skipped")]
     rows.add("/content", text, windows, **extra)
     for index, call in enumerate(message.get("tool_calls") or []):
         function = call.get("function") or {}

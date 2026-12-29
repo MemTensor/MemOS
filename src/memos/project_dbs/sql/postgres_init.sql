@@ -127,7 +127,7 @@ CREATE TABLE IF NOT EXISTS project_memory.messages (
     source_path         TEXT NOT NULL,                          -- /content, /tool_calls/<i>/function/arguments, /attachments/<i>/text
     source_start        INT NOT NULL,                           -- Inclusive start offset in source code points
     source_end          INT NOT NULL,                           -- Exclusive end offset in source code points
-    content             TEXT NOT NULL,                          -- Source slice after removing injected blocks at acceptance
+    content             TEXT NOT NULL,                          -- Source slice at acceptance
     token_count         INT NOT NULL,
     attachment          JSONB,                                  -- Attachment metadata and parsing status for attachment rows only
     embedding           vector({embedding_dimension}),          -- Row vector

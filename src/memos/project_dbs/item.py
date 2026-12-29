@@ -431,7 +431,7 @@ class Message(BaseModel):  # one messages row: one fragment of one field of a me
     source_path: str  # /content, /tool_calls/<i>/function/arguments or /attachments/<i>/text
     source_start: int  # code-point half-open range [source_start, source_end) of the field
     source_end: int
-    content: str  # the field's slice; closed injected blocks were removed on acceptance
+    content: str  # the accepted field slice
     token_count: int
     attachment: MessageAttachment | None = None  # attachment rows only
     embed_status: Literal["pending", "done", "failed", "skipped"] = "pending"  # skipped: full text

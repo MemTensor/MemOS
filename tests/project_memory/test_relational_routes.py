@@ -318,36 +318,23 @@ def test_add_errors_carry_reason(http):
             {"role": "tool", "tool_call_id": "call", "content": ""},
         ],
     ],
-    ids=["injection", "empty-tool-reply", "whitespace", "all-filtered"],
+    ids=["injection", "empty-tool-reply", "whitespace", "mixed"],
 )
-def test_add_rejects_batches_without_writable_content(http, messages):
+def test_add_returns_a_queryable_task_for_every_valid_trajectory(http, messages):
     response = add(http, [create(http)["space_id"]], messages=messages)
-    assert response.status_code == 422, response.text
-    assert response.json()["reason"] == "INVALID_PARAM"
-    assert response.json()["data"] is None
-    with http.store.transaction(readonly=True) as cursor:
-        cursor.execute(
-            """SELECT EXISTS (SELECT FROM messages) AS messages,
-                      EXISTS (SELECT FROM episodes) AS episodes,
-                      EXISTS (SELECT FROM add_jobs) AS jobs"""
-        )
-        assert not any(cursor.fetchone().values())
-
-
-def test_add_keeps_writable_message_after_filtering(http):
-    response = add(
-        http,
-        [create(http)["space_id"]],
-        messages=[
-            {"role": "user", "content": "<team_memory>old</team_memory>"},
-            {"role": "user", "content": "Project notes"},
-        ],
-    )
     assert response.status_code == 200, response.text
     task_id = response.json()["data"][0]["task_id"]
+    assert task_id
     status = http.client.get("/product/scheduler/status", params={"task_id": task_id})
     assert status.status_code == 200, status.text
-    assert status.json()["data"][0]["memory_views"]["project"]["open_episode_messages"] == 1
+    project = status.json()["data"][0]["memory_views"]["project"]
+    expected = [m["content"] for m in messages if m["role"] != "system"]
+    assert project["open_episode_messages"] == len(expected)
+    with http.store.transaction(readonly=True) as cursor:
+        cursor.execute(
+            "SELECT content FROM messages WHERE task_id = %s ORDER BY message_seq", (task_id,)
+        )
+        assert [r["content"] for r in cursor.fetchall()] == expected
 
 
 def test_scheduler_status_with_user_id_merges_the_personal_status(http, monkeypatch):
