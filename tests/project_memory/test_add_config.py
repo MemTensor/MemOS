@@ -50,3 +50,29 @@ def test_assignment_channel_weights_affect_ranking(monkeypatch):
     assert recall_candidates(episode, topics, [(1, topics[1])])[0]["id"] == "b"
     monkeypatch.setitem(config.TOPIC_RECALL_WEIGHTS, "index", 0.1)
     assert recall_candidates(episode, topics, [(1, topics[1])])[0]["id"] == "a"
+
+
+def test_review_and_write_input_limits_follow_add_config(monkeypatch):
+    from unittest.mock import Mock
+
+    from memos.project_memory import entry_recall, merge_experience
+    from memos.project_memory.extract import decision_review, timeline_checks
+
+    monkeypatch.setattr(config, "USER_LANGUAGE_SAMPLE_CHARS", 4)
+    assert (
+        timeline_checks.latest_user_sample([{"role": "user", "content": "Please export"}]) == "Plea"
+    )
+    monkeypatch.setattr(config, "DECISION_REVIEW_CONTEXT_CHARS", 2)
+    candidate = decision_review._candidate(
+        {"source_refs": [{"start": 4, "end": 8}], "message_text": "abcdruleefgh", "quote": "rule"},
+        1,
+    )
+    assert (candidate["before"], candidate["after"]) == ("cd", "ef")
+    assert entry_recall.DEFAULT_LIMIT == config.S4_ENTRY_RECALL_LIMIT
+    monkeypatch.delenv("PROJECT_MEMORY_ADD_S4_EXPERIENCE_CONTEXT_CHARS", raising=False)
+    monkeypatch.setattr(config, "S4_EXPERIENCE_CONTEXT_CHARS", 3)
+    card = Mock()
+    card.card.return_value = {"why": "Inspect results"}
+    assert merge_experience._card_view(card)["why"] == "Ins"
+    monkeypatch.setenv("PROJECT_MEMORY_ADD_S4_EXPERIENCE_CONTEXT_CHARS", "5")
+    assert merge_experience._card_view(card)["why"] == "Inspe"

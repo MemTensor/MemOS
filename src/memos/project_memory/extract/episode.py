@@ -552,7 +552,9 @@ def extract_episode(
         ]
         sample = user_sample(eligible)
         if not sample and len(eligible) == len(previous_messages):
-            sample = (previous.get("user_language_sample") or "")[:120]
+            sample = (previous.get("user_language_sample") or "")[
+                : config.USER_LANGUAGE_SAMPLE_CHARS
+            ]
     windows = _windows(current, messages, input_budget)
     choices, aliases = (
         _anchor_choices(anchors) if enabled & {"decision", "experience"} else ([], {})

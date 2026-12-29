@@ -25,11 +25,12 @@ def _candidate(draft: dict, number: int) -> dict:
     # Never supply the unsupported inference, another speaker's reply or tool output.
     ref = draft["source_refs"][0]
     text = draft["message_text"]
+    width = config.DECISION_REVIEW_CONTEXT_CHARS
     return {
         "id": number,
         "quote": draft["quote"],
-        "before": text[max(0, ref["start"] - 120) : ref["start"]],
-        "after": text[ref["end"] : ref["end"] + 120],
+        "before": text[max(0, ref["start"] - width) : ref["start"]],
+        "after": text[ref["end"] : ref["end"] + width],
     }
 
 

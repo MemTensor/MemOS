@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 from memos.log import get_logger
 from memos.project_dbs.postgres_writer import stable_entry_id
 
-from . import experience, experience_history
+from . import config, experience, experience_history
 from .add_entry_fields import (
     experience_conversation_id,
     experience_retired,
@@ -176,7 +176,7 @@ unrelated experiences. Leave the choice of merge action to the next stage."""
 
 def _card_view(card: ExperienceCard) -> dict:
     """A card as the judge reads it: the stored fields, long text shortened."""
-    width = _number("EXPERIENCE_CONTEXT_CHARS", 400)
+    width = _number("EXPERIENCE_CONTEXT_CHARS", config.S4_EXPERIENCE_CONTEXT_CHARS)
     return {
         key: value[:width] if isinstance(value, str) else value
         for key, value in card.card().items()
@@ -209,8 +209,8 @@ def _relevant_cards(
     return [candidate for candidate in candidates if f"same:{candidate.id}" not in rejected]
 
 
-_BATCH_SIZE = 10
-_MAX_WORKERS = 4
+_BATCH_SIZE = config.S4_EXPERIENCE_BATCH_SIZE
+_MAX_WORKERS = config.S4_EXPERIENCE_WORKERS
 
 
 def _validate_action(reply: dict) -> None:
@@ -562,7 +562,7 @@ def _prepare_experience(
     source_quote = draft.get("quote") or ""
     redacted = experience.redact(source_quote)
     context = {}
-    width = _number("EXPERIENCE_CONTEXT_CHARS", 400)
+    width = _number("EXPERIENCE_CONTEXT_CHARS", config.S4_EXPERIENCE_CONTEXT_CHARS)
     context[card.id] = {
         "topics": topic_cards(topics, topic_ids),
         "episode_summary": experience.redact(episode.get("episode_summary") or "")[:width],
@@ -644,7 +644,9 @@ def _prepare_experience(
         pending = _relevant_cards(hub, card, pending, context)
     # Language is only a writing instruction. Keep it out of the relevance judgment.
     if sample := draft.get("user_language_sample", episode.get("user_language_sample")):
-        context[card.id]["user_language_sample"] = experience.redact(sample)[:120]
+        context[card.id]["user_language_sample"] = experience.redact(sample)[
+            : config.USER_LANGUAGE_SAMPLE_CHARS
+        ]
     retries = dict.fromkeys(draft.get("experience_actions", {}), draft["draft_id"])
     if pending or not replies:
         replies += _merge_replies(hub, card, pending, quote=quote, context=context, retries=retries)
