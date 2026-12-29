@@ -1,6 +1,6 @@
 ---
 name: memos-space
-description: Manage MemOS Space associations for the current Agent and project. Use for finding Spaces, checking local bindings, creating or joining a Space, switching a project to a different Space, or unbinding. For requests like 换绑 or 换一个 Space, preview the switch before changing bindings.
+description: Manage MemOS Space associations for the current project directory. Use for finding Spaces, checking local bindings, creating or joining a Space, switching a project to a different Space, or unbinding. For requests to replace an existing binding, preview the switch before changing bindings.
 ---
 
 # MemOS project Spaces
@@ -8,6 +8,8 @@ description: Manage MemOS Space associations for the current Agent and project. 
 ## Space operations in this plugin
 
 When an integrated Agent starts or resumes a session, the plugin checks bindings using the trusted project directory. If unbound, it automatically creates and binds a Space named after the project folder; existing bindings remain. This does not depend on reading a Skill or executing a command. Success uses existing history-backfill rules, and the ordinary business turn that triggered initialization still uploads normally. While creation is in progress, wait for its result. If automatic creation fails or the response is lost, the project remains unbound. The next new session retries automatically. A user can also request creation or bind an existing Space immediately. A lost response may mean the Space already exists. After the last Space is unbound, later conversation triggers initialization again. Paused uploads do not automatically initialize.
+
+Use the host-provided folder, workspace, or project to identify the current directory. Hosts with no verified folder retain their own project identity; never guess a directory from session names. Each ChatGPT sidebar project has its own Space bindings even when projects use the same directory. Other Agents using the same verified directory and cloud connection share their Space bindings. For ChatGPT, binding, switching and unbinding affect only the selected sidebar project. Separate roots, including nested directories, have independent bindings. Report the affected project or shared directory before a switch. Keep session identities, permission checks and receipts specific to the originating host.
 
 Use `memos space` to inspect account Spaces or explicitly inspect/change project associations. `scope=account` queries cloud Spaces for the current key. `scope=project` reads local bindings for the current directory, combining Agents and deduplicating Space IDs. The host associates the project and the server resolves it; do not pass paths, Agent IDs, or context.
 
@@ -54,6 +56,6 @@ Read the returned overview after creation where available. Binding an existing S
 
 After `memos space bind` returns `BOUND`, report success and run `memos space list --scope project`. Show the project and a numbered list of all bound Spaces with names and full IDs. Mark the entry matching the bind receipt's `data.spaceId` as “Newly bound” in the user's language. Only if the verified list contains at least two distinct IDs, ask once whether to unbind one or more older Spaces or skip. Keep all bindings unless the user explicitly selects older Spaces. See [binding.md](references/binding.md#after-a-new-binding).
 
-For unbinding, use explicit full IDs or verified local bindings. Without a target, query project scope: stop if empty, use a sole binding directly, or ask among multiple results. Execute multiple targets individually. Preserve original number-to-ID mappings across turns and recheck project root and targets with the current route. Unbinding removes that directory's association to the Space across Agents, preserving other directories, cloud Spaces, and memory. Report actual identity or service errors.
+For unbinding, explain the project or shared directory scope and use explicit full IDs or verified local bindings. Without a target, query project scope: stop if empty, use a sole binding directly, or ask among multiple results. Execute multiple targets individually. Preserve original number-to-ID mappings across turns and recheck project root and targets with the current route. Unbinding removes that directory's association to the Space across Agents, preserving other directories, cloud Spaces, and memory. Report actual identity or service errors.
 
 See [discovery.md](references/discovery.md) for scope and previews, and [binding.md](references/binding.md) for selection, continuation, and receipts. Memory content belongs to `memos-memory`; installation and configuration belong to `memos-admin`.

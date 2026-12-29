@@ -1079,6 +1079,7 @@ function openProjectSpaces(project, trigger) {
   header.append(heading, close); dialog.append(header, body);
   let spaces = [], active = true;
   const showNotice = (message, error = false) => { setText(notice, errorText(message)); notice.hidden = false; notice.className = error ? 'notice error' : 'notice'; };
+  heading.append(el('p', project.agentType === 'codex-cli' ? t("解绑只影响当前 ChatGPT 项目。") : t("解绑会同步影响同目录下共享绑定的 Agent。"), 'hint'));
   const copySpace = async spaceId => {
     try { await navigator.clipboard.writeText(spaceId); showNotice(t("Space ID 已复制。")); }
     catch { showNotice(t("复制失败，请手动选择 Space ID 复制。"), true); }

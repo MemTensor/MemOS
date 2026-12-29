@@ -1,3 +1,4 @@
+import { directoryKey } from '../storage/directory-bindings.ts';
 import { codexProjectKey, type CodexProject } from '../adapters/codex-cli/projects.ts';
 import type { SpaceAccess } from './space-access.ts';
 import { basename, isAbsolute, resolve } from 'node:path';
@@ -24,12 +25,12 @@ export class AutomaticSpace {
     private running = new Map<string, Pending>();
     private manual = new Set<string>();
 
-    isManualCreation(agentType: string, root: string) {
-        return this.manual.has(JSON.stringify([agentType, resolve(root)]));
+    isManualCreation(root: string) {
+        return this.manual.has(directoryKey(root) ?? root);
     }
 
-    startManualCreation(agentType: string, root: string) {
-        const key = JSON.stringify([agentType, resolve(root)]);
+    startManualCreation(root: string) {
+        const key = directoryKey(root) ?? root;
         this.manual.add(key);
         return () => this.manual.delete(key);
     }
@@ -55,22 +56,32 @@ export class AutomaticSpace {
         const native = identity.agentType === 'codex-cli' ? this.store.codexProjectForSession(identity.nativeSessionId, identity.parentNativeSessionId) : undefined;
         if (identity.agentType === 'codex-cli' && !native) return;
         const root = native?.root ?? resolve(String(host?.cwd ?? identity.cwd));
-        const projectKey = native ? codexProjectKey(native.id) : root;
-        if (this.isManualCreation(identity.agentType, projectKey) ||
+        const projectKey = directoryKey(root, native && codexProjectKey(native.id));
+        if (!projectKey) return;
+        if (this.isManualCreation(projectKey) ||
             this.store.revokedSession(identity.agentType, identity.nativeSessionId)) return;
         const project = native ?? this.store.projectForDirectory(root);
-        const connection = connectionIdentity(config.value), key = JSON.stringify([identity.agentType, projectKey, connection]);
+        const connection = connectionIdentity(config.value), key = JSON.stringify([projectKey, connection]);
         const start = isoTime(identity.createdAt) ?? new Date().toISOString();
         const pending = this.running.get(key);
         if (pending) {
             if (start < pending.start) pending.start = start;
-            if (pending.scopeId) {
+            const owner = pending.scopeId && this.store.memory.get(pending.scopeId);
+            if (pending.scopeId && owner && owner.agentType === identity.agentType
+                && (!native || owner.projectId === codexProjectKey(native.id))) {
                 this.claimAttempt(pending.scopeId, connection, identity.nativeSessionId);
                 if (identity.event === 'turn-start') this.store.db.prepare(`UPDATE bindings SET triggerTurn=?
                     WHERE objectId=? AND spaceId IS NULL AND connectionId=? AND triggerSession=? AND triggerTurn IS NULL`)
                     .run(identity.nativeTurnId ?? identity.turnKey ?? null,pending.scopeId,connection,identity.nativeSessionId);
             }
-            return pending.work;
+            await pending.work;
+            // The winning adapter may have registered a different native project.
+            if (!this.closed && connectionIdentity(config.value) === connection && !config.value.paused
+                && !this.store.revokedSession(identity.agentType, identity.nativeSessionId)
+                && (!native || this.sameProject(identity.nativeSessionId, native))) {
+                this.join(identity, root, native, start);
+            }
+            return;
         }
         const job: Pending = { start, work: Promise.resolve() };
         job.work = this.initialize(identity, root, String(project?.name ?? (basename(root) || root)), connection, job, budget, native)
@@ -78,6 +89,18 @@ export class AutomaticSpace {
             .finally(() => { this.running.delete(key); });
         this.running.set(key, job);
         return job.work;
+    }
+
+    private sameProject(session: string, original: CodexProject) {
+        const current = this.store.codexProjectForSession(session);
+        return current?.id === original.id && current.root === original.root;
+    }
+
+    private join(identity: CreationIdentity, root: string, native: CodexProject | undefined, start: string) {
+        const store = this.store;
+        const project = native ? store.ensureCodexProject(native) : store.projectForDirectory(root) ?? store.createProject(basename(root) || root, root);
+        const id = store.memory.ensure(project.id, identity.agentType);
+        store.directoryBindings.inherit(id, { start, session: identity.nativeSessionId, turn: identity.nativeTurnId ?? identity.turnKey });
     }
 
     // Session-start and turn-start can both fire, including after a service restart.
@@ -94,6 +117,17 @@ export class AutomaticSpace {
         try {
             const project = native ? store.ensureCodexProject(native) : store.projectForDirectory(root) ?? store.createProject(name, root);
             scopeId = store.memory.ensure(project.id, agentType);
+            // A pending cloud receipt must be resolved on its original scope.
+            if (!store.binding(scopeId)?.spaceIds.length && store.directoryBindings.peers(scopeId).some(id => store.row(
+                'SELECT 1 FROM bindings WHERE objectId=? AND spaceId IS NULL AND pendingSpaceId IS NOT NULL', id))) {
+                store.db.exec('COMMIT'); return;
+            }
+            if (store.directoryBindings.inherit(scopeId, { start: job.start, session: nativeSessionId,
+                turn: identity.nativeTurnId ?? identity.turnKey }) === 'conflict') {
+                store.db.exec('COMMIT');
+                store.diagnostic('Existing Space bindings differ for this directory. Choose which Spaces to keep before joining.');
+                return;
+            }
             const binding = store.binding(scopeId);
             if (binding?.spaceIds.length) {
                 if (!native && store.row('SELECT 1 FROM sessions WHERE agentType=? AND cwd=? AND parentNativeSessionId IS NULL AND objectId<>? LIMIT 1', agentType, root, scopeId))
@@ -133,7 +167,7 @@ export class AutomaticSpace {
             if (!await adapterInstalled(profile, { home: this.home }) || this.closed
                 || config.value.paused || connectionIdentity(config.value) !== connection) return;
             const target = spaceId;
-            if (native && store.codexProjectForSession(nativeSessionId)?.id !== native.id) return;
+            if (native && !this.sameProject(nativeSessionId, native)) return;
             const replacement = store.revokedProject(agentType, root, nativeSessionId);
             this.history.bind(scopeId, target, () => {
                 const claim = store.row('SELECT name,pendingSpaceId,triggerSession,triggerTurn,triggerAt FROM bindings WHERE objectId=? AND spaceId IS NULL AND connectionId=?', scopeId, connection);
@@ -144,6 +178,7 @@ export class AutomaticSpace {
                 store.memory.activate(scopeId, from);
                 const project = store.bindProject(name, root, target, config.value.baseUrl, agentType, String(claim.name), false, native);
                 store.db.prepare('UPDATE bindings SET captureStartsAt=? WHERE objectId=? AND spaceId=?').run(from, scopeId, target);
+                store.directoryBindings.attach(scopeId, target, String(claim.name));
                 if (claim.triggerSession && claim.triggerTurn)
                     store.creation.grantCreation(scopeId,target,String(claim.triggerSession),String(claim.triggerTurn));
                 return project;

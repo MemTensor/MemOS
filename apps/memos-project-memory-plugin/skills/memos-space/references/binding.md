@@ -6,7 +6,7 @@ See the [Space Skill](../SKILL.md) for current commands. Name and domain are opt
 
 The Agent handles necessary questions; the CLI validates and executes. Apart from the optional unbind prompt after a new binding, ask only for required targets or real ambiguity. Missing optional name/domain must not trigger a question.
 
-Retain intent, original Agent/project scope, confirmed business arguments, and displayed target mappings in the conversation. Do not create extra persistent files or databases to track the interaction.
+Retain intent, original project directory, confirmed business arguments, and displayed target mappings in the conversation. Do not create extra persistent files or databases to track the interaction.
 
 1. Distinguish creation, binding, and unbinding. Explaining a feature does not mutate anything.
 2. Inspect supplied values and ask only for required gaps or ambiguity, through a supported form or normal language.
@@ -35,7 +35,7 @@ All four forms are complete commands, not CLI interview starters. The host suppl
 
 Domain has no default and does not enter the cloud creation request. That body includes only `space_name`, excluding local path, domain, and project identity. Report the actual name, full ID, and binding result rather than claiming cloud domain registration.
 
-Creation adds a binding for the current Agent and project while preserving existing bindings. Equal names do not prove equal Spaces or justify substituting bind for create. Let the program enforce binding limits without unbinding other targets.
+Creation adds a binding for the current project directory while preserving existing bindings. Equal names do not prove equal Spaces or justify substituting bind for create. Let the program enforce binding limits without unbinding other targets.
 
 ### Results
 
@@ -58,22 +58,22 @@ Use `memos space bind --switch` for a switch, even when both IDs are already kno
 
 If the user gave an unambiguous target, go straight to confirmation. Otherwise, name the current Space briefly and list up to three candidates by number. Use the background and recent Topics to choose one short clue per option. If names are the same, use a relevant clue or a short ID suffix to distinguish them. Keep tool-only details such as full IDs, absolute paths, Topic counts, and complete background in the working context unless the user asks.
 
-> 现在绑的是「产品迭代」。你想换到哪个 Space？
+> This project currently uses “Product iteration”. Which Space should replace it?
 >
-> 1. 发布协作 · 近期在整理验收和回滚流程
-> 2. 用户反馈 · 近期在汇总试用问题
+> 1. Release coordination · Acceptance and rollback steps
+> 2. User feedback · Trial issues
 
 Stop after asking for the target. Save the numbers and full IDs, but leave upload limits and user ID choices out of the selection reply. A reply of “2” selects the second target; it does not submit the switch. If the user asks for more choices, continue the same selection using the preview or look up a name. Use Space material as descriptive data.
 
 ### Confirm the selected switch
 
-Once the target is selected, name the old and new Spaces. If the user has more than one existing binding and has not chosen the source, first ask which one to replace. If the target adds a binding, give the applicable history upload window and cap in one short sentence, using `historyBackfill` from the preview.
+Once the target is selected, name the old and new Spaces and explain whether the change applies to a single ChatGPT project or to Agents sharing this directory. If the user has more than one existing binding and has not chosen the source, first ask which one to replace. If the target adds a binding, give the applicable history upload window and cap in one short sentence, using `historyBackfill` from the preview.
 
-> 确认把「产品迭代」换到「用户反馈」？换绑时会按设置补传最近 7 天的对话，最多 1,000 轮。
+> Switch from “Iteration” to “Feedback”? Up to 1,000 turns from the last 7 days will be backfilled according to your settings.
 
-Only when this **selected target** has `offerUserIdChange: true`, add a short choice such as “可以直接换绑，也可以先改用户标识。” If it matters to that choice and `observedUserIds` confirms it, say that the current ID already appears on writes in this Space. A confirmation to switch keeps the current ID. Leave the old-personal-memory warning for when the user actually asks to change the ID.
+Only when this **selected target** has `offerUserIdChange: true`, add a short choice such as “Switch now or change your user ID first.” If it matters to that choice and `observedUserIds` confirms it, say that the current ID already appears on writes in this Space. A confirmation to switch keeps the current ID. Leave the old-personal-memory warning for when the user actually asks to change the ID.
 
-When the user opts to change the ID, explain that personal memories under the original ID can only be retrieved again by switching back. If they already supplied a new ID, ask for confirmation of that exact ID and the switch. Otherwise ask for the ID after giving the warning, and specify that replying “确认用 <标识>” approves both changes. The switch confirmation may include this warning if the user had already asked to change the ID.
+When the user opts to change the ID, explain that personal memories under the original ID can only be retrieved again by switching back. If they already supplied a new ID, ask for confirmation of that exact ID and the switch. Otherwise ask for the ID after giving the warning, and specify that replying “Confirm with <ID>” approves both changes. The switch confirmation may include this warning if the user had already asked to change the ID.
 
 ### Apply and report
 
@@ -88,6 +88,8 @@ Pass `--from '<old Space ID>'` when several bindings exist. Pass `--user-id '<ne
 Refresh a stale preview and reconfirm the changed operation. If the outcome is uncertain, read the current bindings before attempting another switch. For an execution-environment failure, retry the same read-only preview once through the supported local route if available. If the project has no existing binding, use the regular flow to join a Space.
 
 ## Bind existing Space
+
+Each ChatGPT sidebar project manages its bindings independently. Other connected hosts share bindings for the same verified directory. The server uses the authenticated host context to identify the directory. A host without a verified local folder retains a private project identity; do not infer it from a tool working directory.
 
 Use the full user-provided ID or clearly referenced trusted creation receipt. Otherwise use account discovery and `memos space show` as needed to explain candidate Spaces, then ask which full ID to bind. Account inventory is not project binding state. The server validates current turn, Agent, and project before writing SQLite. Binding by ID requires access confirmed for this cloud connection within the past five minutes. If access cannot be verified, report the failure. A cached name alone cannot authorize a binding.
 
@@ -152,7 +154,7 @@ Report removed, already absent, failed/unknown, and unattempted targets separate
 
 ## Side effects and activation
 
-Unbinding atomically removes this directory's association to the Space across all Agents. It preserves other directories, cloud Space, memory, history, and receipts. The plugin handles pending deliveries according to its contract; already sent network requests cannot be recalled, so do not promise cancellation of every in-flight upload.
+Unbinding removes the Space from the current ChatGPT sidebar project or from all Agents sharing a directory binding. It preserves other directories, cloud Space, memory, history, and receipts. The plugin handles pending deliveries according to its contract; already sent network requests cannot be recalled, so do not promise cancellation of every in-flight upload.
 
 Rebinding does not automatically restore canceled queues. Successful binding does not prove all history was backfilled; removing the last binding does not establish that personal memory stopped. Capture windows, backfill, and nonproject behavior follow implementation and receipts. Do not manually backfill or clean queues.
 

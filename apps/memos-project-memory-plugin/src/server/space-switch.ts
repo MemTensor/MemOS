@@ -26,7 +26,10 @@ export class SpaceSwitch {
     constructor(service: PluginService) { this.service = service; }
 
     private bindingVersion(scopeId: string) {
-        return JSON.stringify(this.service.store.rows('SELECT spaceId,boundAt FROM bindings WHERE objectId=? ORDER BY spaceId', scopeId));
+        const store = this.service.store;
+        const ids = [scopeId, ...store.directoryBindings.peers(scopeId)];
+        return JSON.stringify(store.rows(`SELECT objectId,spaceId,boundAt FROM bindings
+            WHERE objectId IN (SELECT value FROM json_each(?)) AND spaceId IS NOT NULL ORDER BY objectId,spaceId`, JSON.stringify(ids)));
     }
 
     async run(input: Record<string, unknown>, hostContext: unknown): Promise<PersonalResult> {
@@ -40,7 +43,7 @@ export class SpaceSwitch {
             if (!context) return failure('CONTEXT_MISSING', 'The originating project session is unavailable');
             const scope = contextScope(this.service, context);
             if (!scope?.spaceIds.length || !this.service.store.matchesConnection(scope.connectionId))
-                return failure('NOT_BOUND', 'The current Agent project has no Space binding to replace');
+                return failure('NOT_BOUND', 'The current directory has no Space binding to replace');
             return applying
                 ? await this.apply(input as { confirmationToken: string; to: string; from?: string; userId?: string }, context, scope)
                 : await this.preview((input.target as string | undefined)?.trim(), context, scope);

@@ -1,5 +1,7 @@
 // Viewer-owned copy only. Project names, transcripts and raw responses stay literal.
 const english = {
+  "解绑只影响当前 ChatGPT 项目。": "Unbinding only affects this ChatGPT project.",
+  "解绑会同步影响同目录下共享绑定的 Agent。": "Unbinding also affects other agents that share bindings by directory.",
   "Grok 未加载预期的 MemOS 服务。请核对 GROK_HOME 和 grok mcp list --json，确认 memos 已启用且使用 --agent grok-build，然后更新接入并重启。请保留独立旧版 Cursor 的配置。": "Grok did not load the expected MemOS server. Check GROK_HOME and grok mcp list --json. Confirm memos is enabled with --agent grok-build, then update the integration and restart. Keep the settings for a separate legacy Cursor CLI.",
   "Grok 配置已写入，尚未核实启动身份。请在相同环境运行 grok mcp list --json，确认 memos 使用 --agent grok-build。": "Grok settings were saved but the active server could not be verified. Run grok mcp list --json in the same environment and confirm memos uses --agent grok-build.",
   "MemOS Hook 已获信任并启用。请新建会话体验。": "MemOS hooks are trusted and enabled. Start a new session to try them.",
@@ -380,7 +382,7 @@ const english = {
   "绑定项目与 Space": "Bind Project to Space",
   "Space 绑定说明": "About Space binding",
   "Agent 接入并配置云连接后，系统会为尚未绑定的工作目录自动创建并绑定 Space": "After you connect an agent and configure the cloud connection, MemOS automatically creates and binds a Space for each unbound working directory",
-  "如果希望不同 Agent 的工作目录在同一个 Space 中沉淀记忆、开展协作，可以选择「绑定已有 Space」": "To share memories and collaborate across working directories in one Space, choose Bind Existing Space",
+  "ChatGPT 按侧边栏项目独立绑定。其他 Agent 按工作目录共享绑定，父子目录分别管理。": "Each ChatGPT sidebar project has its own bindings. Other agents share bindings by working directory. Parent and child directories are managed separately.",
   "本地项目": "Local Project",
   "多个工作目录": "Multiple working folders",
   "无本地路径": "No local path",

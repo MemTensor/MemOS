@@ -1,3 +1,4 @@
+import { DirectoryBindings } from './directory-bindings.ts';
 import { codexProjectKey, codexProjects, type CodexProject } from '../adapters/codex-cli/projects.ts';
 import { workBuddyGap } from '../adapters/workbuddy/turn.ts';
 import { captureGap, isAnswer, orderCaptured } from './turn-capture.ts';
@@ -74,6 +75,7 @@ const historyRetentionMonths = 3;
 const traceRetentionDays = 7;
 const visibleTraceSql = "COALESCE(json_extract(raw,'$.type'),'') NOT IN ('memos-bind-operation','memos-skill-read')";
 export class Store {
+    readonly directoryBindings = new DirectoryBindings(this);
     db: DatabaseSync;
     private ids: InternalIds;
     onUploadQueued?: () => void;
@@ -619,7 +621,7 @@ INSERT OR IGNORE INTO project_agents(projectId,agentType) SELECT t.projectId,s.a
     }
     applyCodexSnapshots(snapshots: CodexSnapshot[], options: { prepareUploads?: boolean; requireBinding?: boolean } = {}) { return this.codex.apply(snapshots, options); }
     prepareCodexUploads(requireBinding = false, rootIds?: string[]) { this.codex.prepareUploads(requireBinding, rootIds); this.onUploadQueued?.(); }
-    reserveCodexContext(nativeSessionId: string, nativeTurnId: string, rootTurnId?: string, source?: CodexSnapshot) { return this.codex.reserveContext(nativeSessionId, nativeTurnId, rootTurnId, source); }
+    reserveCodexContext(nativeSessionId: string, nativeTurnId: string, rootTurnId?: string, source?: Pick<CodexSnapshot, 'nativeSessionId' | 'cwd' | 'sourceKind'>) { return this.codex.reserveContext(nativeSessionId, nativeTurnId, rootTurnId, source); }
     contextForCodex(nativeSessionId: string, nativeTurnId?: string) { return this.codex.context(nativeSessionId, nativeTurnId); }
     spaceDomains(baseUrl: string, spaceId: string, connectionId = this.connectionId(baseUrl)): string[] | undefined {
         const row = this.row('SELECT domains FROM space_domains WHERE connectionId=? AND spaceId=?', connectionId, spaceId);

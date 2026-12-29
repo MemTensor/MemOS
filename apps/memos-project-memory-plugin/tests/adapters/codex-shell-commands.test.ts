@@ -61,12 +61,12 @@ test('every documented command and legacy alias carries the originating Codex to
     [['init','--agent','codex-cli'],admin], [['uninstall','--agent','codex-cli'],admin],
     [['config','show'],admin], [['config','get','defaults.app_id'],admin], [['config','set','defaults.app_id','fixture'],admin],
     [['space','list','--scope','project'],'/api/spaces/list'], [['space','create','--name','test'],'/api/create'],
-    [['space','bind','--space-id','S'],'/api/bind-project'], [['space','unbind','--space-id','S'],'/api/unbind-project'],
+    [['space','show','S'],'/api/spaces/show'], [['space','bind','--space-id','S'],'/api/bind-project'], [['space','unbind','--space-id','S'],'/api/unbind-project'],
   ];
   const documented = help().split('\n').filter(s => s.startsWith('memos ')).map(s => commandName(s.split(' ').slice(1)));
-  assert.equal(documented.length,27);
+  assert.equal(documented.length,28);
   assert.deepEqual(rows.map(([args]) => commandName(args)).sort(), documented.sort());
-  const aliases: [string[],string][] = [[['get'],personal],[['origin','M'],personal],[['message','--conversation-id','source-id'],personal]];
+  const aliases: [string[],string][] = [[['space','bind','--switch'],'/api/spaces/switch'],[['get'],personal],[['origin','M'],personal],[['message','--conversation-id','source-id'],personal]];
   const host = fixture(); host.active.set('A','one');
   for (const [i,[args,path]] of [...rows,...aliases].entries()) {
     await t.test(args.slice(0, ['kb','config','space'].includes(args[0]!) ? 2 : 1).join(' '), async () => {

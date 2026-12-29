@@ -136,7 +136,7 @@ import { createServer, type Server } from 'node:http';
     assert.equal(f.service.store.rows('SELECT * FROM auto_history_jobs').length, 1);
   });
 
-  test('Viewer can recover a creation interrupted before a receipt even without another Agent session', async t => {
+  test('Viewer recovers an interrupted creation and retains the existing directory binding', async t => {
     const f = await fixture(t);
     const agentType = 'cursor-cli', root = f.root;
     const other = f.service.store.bindProject('project', root, 'other-space', f.service.config.value.baseUrl, 'grok-build');
@@ -146,8 +146,8 @@ import { createServer, type Server } from 'node:http';
     assert.equal(f.service.store.binding(scope)?.status, 'unbound');
     const bound = await f.service.bindProject({ agentType, root, spaceId: 'existing' });
     assert.equal(bound.scopeId, scope);
-    assert.deepEqual(f.service.store.binding(scope)?.spaceIds, ['existing']);
-    assert.deepEqual(f.service.store.binding(other.scopeId)?.spaceIds, ['other-space']);
+    assert.deepEqual(f.service.store.binding(scope)?.spaceIds, ['other-space', 'existing']);
+    assert.deepEqual(f.service.store.binding(other.scopeId)?.spaceIds, ['other-space', 'existing']);
     assert.equal(f.creations, 0);
   });
 
