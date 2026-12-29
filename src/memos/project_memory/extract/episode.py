@@ -18,6 +18,7 @@ from copy import deepcopy
 from typing import TYPE_CHECKING, Any
 
 from memos.log import get_logger
+from memos.project_memory import config
 from memos.project_memory._experience_language import user_sample
 from memos.project_memory._input_language import INPUT_PATTERNS
 from memos.project_memory.add_evidence import (
@@ -84,7 +85,7 @@ KINDS = {
 _KIND_ORDER = ("decision", "experience", "timeline")
 _KIND_POSITION = {kind: index for index, kind in enumerate(_KIND_ORDER)}
 # The summary and the enabled kinds of one window go out together: at most four model calls.
-_MAX_WORKERS = 4
+_MAX_WORKERS = config.EXTRACTION_WORKERS
 _LIMITS = {
     "summary_limit": str(LIMITS.episode_summary),
     "decision_limit": str(LIMITS.decision),
@@ -134,7 +135,7 @@ def _summary_once(
             carry,
             {
                 "reason": "summary_unwitnessed_tokens",
-                "unwitnessed": sorted(missing)[:8],
+                "unwitnessed": sorted(missing)[: config.EXTRACTION_FEEDBACK_LIMIT],
             },
         )
     if candidate:
@@ -224,7 +225,7 @@ def _kind(
             {"reason": note["reason"], "message_id": note.get("message_id")}
             for note in notes
             if note["reason"] != "kind_mismatch"
-        ][:8]
+        ][: config.EXTRACTION_FEEDBACK_LIMIT]
         errors: dict[str, Any] = {"drafts": feedback} if feedback else {}
         if schema_error:
             errors["schema"] = {
@@ -361,8 +362,8 @@ def extract_episode(
     messages: list[dict],
     previous_messages: list[dict] | None = None,
     *,
-    input_budget: int = 12000,
-    experience_extra_budget: int = 2_048,
+    input_budget: int = config.RuntimeSettings.input_budget,
+    experience_extra_budget: int = config.RuntimeSettings.experience_extra_budget,
     entry_types: Iterable[str] | None = None,
     checkpoint: dict[str, Any] | None = None,
     on_window: Callable[[dict[str, Any]], None] | None = None,

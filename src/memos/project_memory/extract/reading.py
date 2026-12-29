@@ -7,6 +7,7 @@ import re
 from dataclasses import dataclass
 from itertools import chain, groupby
 
+from memos.project_memory import config
 from memos.project_memory._input_language import INPUT_PATTERNS
 
 from .common import (
@@ -231,7 +232,7 @@ def plan(kind: str, messages: list[dict], previous: list[dict], budget: int) -> 
     """Pack backward for adoptions, forward for progress. Render both in source order."""
     if kind not in ("decision", "timeline"):
         raise ValueError(kind)
-    limit = max(256, 2 * budget)
+    limit = config.extraction_chars(budget)
     empty = _json_size([[], []])
     groups = []
     group = []

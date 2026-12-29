@@ -15,6 +15,7 @@ from memos.log import get_logger
 from memos.project_dbs import sql
 from memos.project_dbs.item import Message
 from memos.project_dbs.message_rows import rebuild_messages
+from memos.project_memory import config
 
 from .add_turns import EMBED_CHARS, embed_mode, turn_skeleton
 from .prompts import OUTPUT_LANGUAGE
@@ -30,9 +31,9 @@ if TYPE_CHECKING:
 
 
 logger = get_logger(__name__)
-MAX_ATTEMPTS = 3
+MAX_ATTEMPTS = config.VECTOR_ATTEMPTS
 # Each row holds one transaction-scoped advisory lock, even in a very long Turn.
-ROW_BATCH_SIZE = 256
+ROW_BATCH_SIZE = config.VECTOR_ROW_BATCH_SIZE
 TurnKey = tuple[str, str, int]
 _TURN_SUMMARY_PROMPT = (
     """[system]
@@ -95,7 +96,7 @@ class SourceVectors:
             cur.execute(sql.VECTOR_BACKLOG, {"max": MAX_ATTEMPTS})
             return dict(cur.fetchone())
 
-    def backfill(self, limit: int = 100) -> int:
+    def backfill(self, limit: int = config.VECTOR_BACKFILL_TURNS) -> int:
         """Retry up to limit turns, including their pending individual rows."""
         if self.embedder is None:
             return 0
@@ -135,7 +136,11 @@ class SourceVectors:
             self._slots.release()
             raise
         try:
-            return future.result(timeout=0.25 if foreground else 30)
+            return future.result(
+                timeout=config.VECTOR_FOREGROUND_SECONDS
+                if foreground
+                else config.VECTOR_BACKGROUND_SECONDS
+            )
         except TimeoutError:
             # The owner can still finish. The timer skips it until commit or expiry.
             return 0

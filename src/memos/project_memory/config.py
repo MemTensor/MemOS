@@ -56,6 +56,77 @@ ENTRY_TYPE_NAMES = ("decision", "experience", "timeline")
 ENTRY_TYPES_ENV = "PROJECT_MEMORY_ENTRY_TYPES"
 
 
+# Project Add defaults. Lengths in units and chunk sizes are defined in
+# configs/project_memory_limits.yaml. Worker settings live in add_queue/settings.py.
+# The Episode close threshold and the S2 reading budget are independent token limits.
+TURN_IDLE_SECONDS = 60
+EPISODE_IDLE_SECONDS = 15 * 60
+EPISODE_WAIT_SECONDS = 30 * 60
+EPISODE_MAX_TURNS = 8
+EPISODE_MAX_TOKENS = 12_000
+CHARS_PER_TOKEN = 2
+SEGMENT_MEMBER_CHARS = 1200
+SEGMENT_AGENT_CHARS = 400
+
+# Input projections and attachments
+ROW_EMBED_CHARS = 8000
+ROW_ARGUMENT_CHARS = 160
+ROW_TOOL_PART_CHARS = 512
+ROW_ERROR_CONTEXT_CHARS = 64
+TURN_EMBED_CHARS = 6000
+TURN_ARGUMENT_CHARS = 80
+TURN_RESULT_END_CHARS = 40
+VECTOR_ATTEMPTS = 3
+VECTOR_ROW_BATCH_SIZE = 256
+VECTOR_BACKFILL_TURNS = 100
+VECTOR_FOREGROUND_SECONDS = 0.25
+VECTOR_BACKGROUND_SECONDS = 30
+ATTACHMENT_ATTEMPTS = 3
+ATTACHMENT_CLAIM_SECONDS = 120
+ATTACHMENT_CONTEXT_CHARS = 2000
+ATTACHMENT_POLL_SECONDS = 0.5
+ATTACHMENT_THREADS = 2
+
+# S2. Attempts include the initial model output and its corrections.
+EXTRACTION_ATTEMPTS = 3
+EXTRACTION_WORKERS = 4
+EXTRACTION_MIN_CHARS = 256
+EXTRACTION_TOOL_LIMIT = 24
+EXTRACTION_CITATIONS = 40
+EXTRACTION_FEEDBACK_LIMIT = 8
+EXPERIENCE_TOOL_CHARS = 512
+CHATTER_CHARS = 800
+
+
+def extraction_chars(budget: int) -> int:
+    """Convert a reading budget in tokens to the shared window size in characters."""
+    return max(EXTRACTION_MIN_CHARS, CHARS_PER_TOKEN * budget)
+
+
+@dataclass(frozen=True)
+class RuntimeSettings:
+    """PROJECT_MEMORY_<NAME> environment variables; the queue's are QueueSettings."""
+
+    scan_seconds: int = 60
+    formation_count: int = 5
+    formation_interval: int = 1800
+    input_budget: int = 12_000
+    experience_extra_budget: int = 2_048
+
+    @classmethod
+    def from_env(cls) -> RuntimeSettings:
+        return cls(
+            **{
+                name: type(default)(os.getenv(f"PROJECT_MEMORY_{name.upper()}", str(default)))
+                for name, default in vars(cls()).items()
+            }
+        )
+
+    def __post_init__(self) -> None:
+        if min(vars(self).values()) <= 0:
+            raise ValueError("Project memory runtime limits must be positive")
+
+
 def _env(name: str, *fallbacks: str, default: str | None = None) -> str | None:
     for key in (name, *fallbacks):
         val = os.getenv(key)

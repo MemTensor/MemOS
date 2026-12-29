@@ -20,13 +20,15 @@ import os
 
 from typing import Any
 
+from memos.project_memory import config
+
 
 logger = logging.getLogger(__name__)
 
 # Text sent to the embedder; episodes.content keeps the whole skeleton.
-EMBED_CHARS = 6000
-_CLIP = 80  # characters of a call's arguments or of either end of its result
-_END = 40
+EMBED_CHARS = config.TURN_EMBED_CHARS
+_CLIP = config.TURN_ARGUMENT_CHARS
+_END = config.TURN_RESULT_END_CHARS
 
 
 def group_turns(messages: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:

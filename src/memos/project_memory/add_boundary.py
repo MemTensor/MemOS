@@ -24,6 +24,8 @@ from dataclasses import dataclass
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
+from memos.project_memory import config
+
 from .add_extraction import _shorten
 from .judge import NO, YES, ModelError, log_model_issue, model_failure_category
 
@@ -54,18 +56,15 @@ _CONTINUES = """Under `rule`, does the first `turn` continue the work in `previo
 Answer yes for continuation, no for a clear switch, unsure if unclear.
 Rely on previous.summary and use `topic_name` only to identify the object."""
 
-_MEMBER_CHARS = 1200
-_AGENT_CHARS = 400
-
 
 @dataclass(frozen=True)
 class CloseRules:
     """When an Episode closes. M01 stores messages; M02 owns every threshold."""
 
-    idle_seconds: int = 15 * 60
-    wait_seconds: int = 30 * 60
-    max_turns: int = 8
-    max_characters: int = 12_000 * 2
+    idle_seconds: int = config.EPISODE_IDLE_SECONDS
+    wait_seconds: int = config.EPISODE_WAIT_SECONDS
+    max_turns: int = config.EPISODE_MAX_TURNS
+    max_characters: int = config.EPISODE_MAX_TOKENS * config.CHARS_PER_TOKEN
 
     def __post_init__(self) -> None:
         if min(self.idle_seconds, self.wait_seconds, self.max_turns, self.max_characters) <= 0:
@@ -74,10 +73,15 @@ class CloseRules:
     @classmethod
     def from_env(cls) -> CloseRules:
         return cls(
-            idle_seconds=int(os.getenv("PROJECT_MEMORY_EPISODE_IDLE_SECONDS", str(15 * 60))),
-            wait_seconds=int(os.getenv("PROJECT_MEMORY_EPISODE_WAIT_SECONDS", str(30 * 60))),
-            max_turns=int(os.getenv("PROJECT_MEMORY_EPISODE_MAX_TURNS", "8")),
-            max_characters=2 * int(os.getenv("PROJECT_MEMORY_EPISODE_MAX_TOKENS", "12000")),
+            idle_seconds=int(
+                os.getenv("PROJECT_MEMORY_EPISODE_IDLE_SECONDS", str(cls.idle_seconds))
+            ),
+            wait_seconds=int(
+                os.getenv("PROJECT_MEMORY_EPISODE_WAIT_SECONDS", str(cls.wait_seconds))
+            ),
+            max_turns=int(os.getenv("PROJECT_MEMORY_EPISODE_MAX_TURNS", str(cls.max_turns))),
+            max_characters=config.CHARS_PER_TOKEN
+            * int(os.getenv("PROJECT_MEMORY_EPISODE_MAX_TOKENS", str(config.EPISODE_MAX_TOKENS))),
         )
 
     def close_due(self, accept_time: datetime, now: datetime) -> datetime:
@@ -128,8 +132,8 @@ class Switch:
 def turn_text(turn: dict[str, Any]) -> dict[str, str]:
     """A Turn's member words and Agent reply, shortened for the judge."""
     return {
-        "member": _shorten(str(turn.get("member") or ""), _MEMBER_CHARS),
-        "agent": _shorten(str(turn.get("agent") or ""), _AGENT_CHARS),
+        "member": _shorten(str(turn.get("member") or ""), config.SEGMENT_MEMBER_CHARS),
+        "agent": _shorten(str(turn.get("agent") or ""), config.SEGMENT_AGENT_CHARS),
     }
 
 

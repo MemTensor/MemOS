@@ -32,6 +32,7 @@ from memos.api.project_fields import PROJECT_MAX_SPACES, normalize_str_list
 from memos.project_dbs import sql
 from memos.project_dbs.item import AddStage, Message
 from memos.project_dbs.postgres import insert_message_rows, lock_add_key
+from memos.project_memory import config
 from memos.utils import timed_stage
 
 from ._input_language import INPUT_TERMS
@@ -57,7 +58,7 @@ if TYPE_CHECKING:
 
 OPEN = int(AddStage.EPISODE_OPEN)
 SEGMENT = int(AddStage.SEGMENT)
-TURN_IDLE = timedelta(minutes=1)
+TURN_IDLE = timedelta(seconds=config.TURN_IDLE_SECONDS)
 
 
 @dataclass(frozen=True)

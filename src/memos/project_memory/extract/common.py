@@ -15,6 +15,7 @@ from itertools import groupby
 from typing import Any
 
 from memos.log import get_logger
+from memos.project_memory import config
 from memos.project_memory._input_language import INPUT_PATTERNS
 from memos.project_memory.add_evidence import (
     OMISSION,
@@ -44,15 +45,15 @@ _GREETING = re.compile(INPUT_PATTERNS["greeting"], re.I)
 _KINDS = {"decision", "experience", "timeline"}
 _CITING = frozenset({"decision", "experience"})  # the entry types that carry citations
 DISABLED_NOTE = "kind_disabled"
-_CITATION_CHOICES = 40  # anchors offered to the model, one per anchor key
+_CITATION_CHOICES = config.EXTRACTION_CITATIONS  # anchors offered to the model, one per anchor key
 AGENT_NOTE = "agent_note"
 # The Agent's own recorded experience inside an assistant reply; several per reply are allowed.
 _EXPERIENCE_NOTE = re.compile(r"<experience_note>(.*?)</experience_note>", re.I | re.S)
 _ROLE_MEMBER = {"user", "member"}
 _ROLE_AGENT = {"assistant", "agent"}
 _OMITTED = f" {OMISSION} "
-_EXPERIENCE_TOOL_CHARS = 512
-_EXTRACTION_ATTEMPTS = 3
+_EXPERIENCE_TOOL_CHARS = config.EXPERIENCE_TOOL_CHARS
+_EXTRACTION_ATTEMPTS = config.EXTRACTION_ATTEMPTS
 # A member's machine home in an extracted value; the quote keeps the original absolute path.
 _HOME_PATH = re.compile(r"(?<![\w:/])/(?:Users|home)/[^/\s]+/")
 logger = get_logger(__name__)
@@ -182,8 +183,8 @@ def _input_rows(
             (call.get("function") or {}).get("name", "") for call in row.get("tool_calls") or []
         ]
         if names:
-            out["tools"] = list(dict.fromkeys(names))[:24]
-            out["paths"] = list(dict.fromkeys(paths.get(mid, [])))[:24]
+            out["tools"] = list(dict.fromkeys(names))[: config.EXTRACTION_TOOL_LIMIT]
+            out["paths"] = list(dict.fromkeys(paths.get(mid, [])))[: config.EXTRACTION_TOOL_LIMIT]
         if attached := _attachment_inputs(row):
             out["attachments"] = attached
         result.append(out)
@@ -346,7 +347,7 @@ def _bounded_input(
     clipped: dict[str, dict[str, str]] | None = None,
 ) -> list[str]:
     """Clip input copies. Keep member rows even if their text floors and metadata exceed the budget."""
-    limit = max(256, budget * 2)
+    limit = config.extraction_chars(budget)
     excess = _json_size([prior, current]) - limit
     if excess <= 0:
         return []
@@ -1102,7 +1103,7 @@ def _windows(rows: list[dict], messages: list[dict], budget: int) -> list[list[d
         )
     ]
     turns.sort(key=lambda turn: _turn_order([message for message, _ in turn]))
-    limit = max(256, budget * 2)
+    limit = config.extraction_chars(budget)
     windows: list[list[dict]] = []
     window: list[dict] = []
     # Measure the same [prior, current] envelope as _bounded_input. The inner list's

@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from memos.project_dbs.item import Message, MessageAttachment
+from memos.project_memory import config
 
 from .add_chunks import (
     _DIFF_FILE,
@@ -163,7 +164,11 @@ def _tool_windows(
         embed = start == 0 or end == len(text)
         while error and error.start() < end:
             # Keep a marker and the start of its diagnostic together on very long lines.
-            if start < error.start() and end < len(text) and error.end() + 64 > end:
+            if (
+                start < error.start()
+                and end < len(text)
+                and error.end() + config.ROW_ERROR_CONTEXT_CHARS > end
+            ):
                 cut = error.start()
                 if "\n" not in text[cut:end] and count(text[start:cut]) <= settings.tool_tokens:
                     end = cut
@@ -347,7 +352,7 @@ def message_rows(
         call = (calls or {}).get(call_id) or own.get(call_id) or {}
         extra = {"tool_name": (call.get("function") or {}).get("name"), "tool_call_id": call_id}
         # Bound even a pathological tool name, reserving space for the diagnostic.
-        parts = tuple(part[:512] for part in _tool_parts(dict(call)))
+        parts = tuple(part[: config.ROW_TOOL_PART_CHARS] for part in _tool_parts(dict(call)))
         prefix = " | ".join((rows.time, "tool", *parts))
         windows = _tool_windows(text, settings, count, parts, prefix)
     elif _has_code(text):

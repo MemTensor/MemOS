@@ -37,6 +37,7 @@ from memos.log import get_logger
 from memos.project_dbs import sql
 from memos.project_dbs.item import Message
 from memos.project_dbs.postgres import lock_add_key
+from memos.project_memory import config
 
 from .add_rows import attachment_text_rows
 from .add_store import json_value
@@ -56,10 +57,10 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
-MAX_ATTEMPTS = 3
-CLAIM_SECONDS = 120  # an attempt older than this is taken over
-CONTEXT_CHARS = 2000  # surrounding text handed to the vision model
-_WAIT_STEP = 0.5
+MAX_ATTEMPTS = config.ATTACHMENT_ATTEMPTS
+CLAIM_SECONDS = config.ATTACHMENT_CLAIM_SECONDS  # an attempt older than this is taken over
+CONTEXT_CHARS = config.ATTACHMENT_CONTEXT_CHARS  # surrounding text handed to the vision model
+_WAIT_STEP = config.ATTACHMENT_POLL_SECONDS
 _IMAGE_ERROR_BACKGROUND = "Image processing encountered an error."
 
 
@@ -173,7 +174,7 @@ class AttachmentParser:
         *,
         image: ImageParse | None,
         file: FileParse | None,
-        threads: int = 2,
+        threads: int = config.ATTACHMENT_THREADS,
         claim_seconds: int = CLAIM_SECONDS,
         clock: Callable[[], datetime] | None = None,
         on_parsed: Callable[[Sequence[Message]], None] | None = None,
