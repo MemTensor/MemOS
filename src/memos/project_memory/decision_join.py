@@ -14,26 +14,43 @@ from .judge import ModelError
 from .types import time_key
 
 
+class JoinPlanError(ModelError):
+    """The proposed confirmation needs a different action from the judge."""
+
+
+def _surviving_root(target: str, changes: dict, known: dict, pending: set) -> bool:
+    """Project this family only. A join consumes its draft and cannot be a successor."""
+    if target in pending:
+        return changes.get(target, {}).get("status") == EntryStatus.ACTIVE
+    row = known[target]
+    if row["status"] == EntryStatus.CONFLICT:
+        return False
+    # A fixed confirmation can cite history, and a simultaneous edit can
+    # retire the confirmed revision. Its owner must still have a live head.
+    owner = row.get("parent_decision_id") if row["status"] == EntryStatus.ARCHIVED else target
+    if known.get(owner, {}).get("status") != EntryStatus.ACTIVE or owner in pending:
+        return False
+    if owner not in changes:
+        return True
+    successor = changes[owner].get("target_id")
+    return successor in pending and changes.get(successor, {}).get("status") == EntryStatus.ACTIVE
+
+
 def validate_joins(
     joins: dict[str, str], changes: dict, known: dict, pending: set, pairs: set | None
 ) -> None:
     """Only an incoming statement can join an unchanged or newly active root."""
     for key, target in joins.items():
-        if (
-            key not in pending
-            or not isinstance(target, str)
-            or target not in known
-            or target == key
-        ):
+        if key not in pending or not isinstance(target, str) or target not in known:
             raise ModelError(f"dec.status invalid join for {key}")
-        if target in pending:
-            active = changes.get(target, {}).get("status") == EntryStatus.ACTIVE
-        else:
-            if pairs is not None and frozenset((key, target)) not in pairs:
-                raise ModelError("dec.status unselected join")
-            active = known[target]["status"] in (EntryStatus.ACTIVE, EntryStatus.ARCHIVED)
-        if not active:
-            raise ModelError("dec.status join requires a final active decision")
+        if not _surviving_root(target, changes, known, pending):
+            raise JoinPlanError(
+                f"dec.status join for {key} requires a final active decision. "
+                "Use overwrite for a complete ruling or conflict on the active parent "
+                "when supporting an objection. For a new rule, create one active decision."
+            )
+        if target not in pending and pairs is not None and frozenset((key, target)) not in pairs:
+            raise ModelError("dec.status unselected join")
         # Concurrent sessions can persist the later confirmation first. Only a
         # scope change or the choice of a new root within this batch needs ordering.
         root = known[target]

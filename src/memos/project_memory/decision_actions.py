@@ -8,7 +8,9 @@ from typing import TYPE_CHECKING
 from memos.log import get_logger
 
 from .decision_evidence import decision_subject
+from .decision_join import JoinPlanError
 from .decision_plan import bind_references, independent_plans
+from .decision_select import SelectionPendingError
 from .judge import ModelError
 from .types import time_key
 
@@ -175,6 +177,9 @@ def independent_actions(
     for plan, keys in independent_plans(result, pending, old):
         try:
             changes, parts = validate(plan, keys)
+        except (JoinPlanError, SelectionPendingError):
+            # Leave this component pending for the existing correction round.
+            continue
         except ModelError:
             # A join never has a successor. Isolate it only if its ID is
             # unambiguous. Duplicate actions still need a corrected plan.
@@ -205,6 +210,8 @@ def independent_actions(
                 try:
                     checked, _ = validate({**plan, "actions": [*base, join]}, remaining | {key})
                     changes[key] = checked[key]
+                except (JoinPlanError, SelectionPendingError):
+                    continue
                 except ModelError:
                     changes[key] = discard(key, join=True)
         parts, changes = bind_references(parts, changes, pending | retained.keys())
