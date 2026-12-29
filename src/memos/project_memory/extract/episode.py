@@ -328,6 +328,12 @@ def _kind(
             if isinstance(item, dict) and item.get("kind") in _KINDS and item["kind"] != kind
         )
         dropped = len(raw) - foreign - len(drafts)
+        # Decision reviews run after all windows finish, possibly from a checkpoint.
+        # Carry forward the number of attempts already spent in this window.
+        if kind == decision.KIND and attempt:
+            for note in notes:
+                if note["reason"] == "decision_quote_pending":
+                    note["extraction_attempts"] = attempt + 1
         if kind == experience.KIND:
             rejected = [n for n in notes if n["reason"] == "unsupported_experience_content"]
             if rejected:

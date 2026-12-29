@@ -272,3 +272,21 @@ def test_regeneration_retries_only_unresolved_rules_and_keeps_their_sources():
         ("导出范围为最近 7 天。", second),
     ]
     assert result["dropped_drafts"] == 0
+
+
+@pytest.mark.parametrize("invalid", [1, 2])
+def test_extraction_and_rewrite_share_attempts_across_checkpoints(invalid):
+    missing = candidate("m", "unknown quote", "报表超时为 80 秒。")
+    unsupported = candidate("m", RULE, "报表超时为 80 秒。")
+    hub = Reviewer([missing], [])
+    hub.answers = hub.answers * invalid + ({"drafts": [unsupported]},)
+    snapshots = []
+    message = row("m", "user", RULE)
+    result = run(hub, message, on_window=snapshots.append)
+    assert not result["drafts"]
+    assert len(hub.inputs(EXTRACT)) == invalid + 1
+    assert len(hub.inputs(REVIEW)) == 2 - invalid
+    resumed = Reviewer([], [])
+    assert not run(resumed, message, checkpoint=snapshots[-1])["drafts"]
+    assert not resumed.inputs(EXTRACT)
+    assert len(resumed.inputs(REVIEW)) == 2 - invalid

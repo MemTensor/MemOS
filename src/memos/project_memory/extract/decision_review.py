@@ -33,11 +33,19 @@ def _candidate(draft: dict, number: int) -> dict:
     }
 
 
-def _review(hub: ModelHub, batch: list[dict], rejected: dict[int, str]) -> dict[int, str | None]:
+def _review(
+    hub: ModelHub, batch: list[dict], rejected: dict[int, str], remaining: dict[int, int]
+) -> dict[int, str | None]:
     """A negative verdict is final. Missing or unsupported rewrites get another try."""
-    pending = {item["id"]: item for item in batch}
     resolved: dict[int, str | None] = {}
     for attempt in range(1, config.EXTRACTION_ATTEMPTS):
+        pending = {
+            item["id"]: item
+            for item in batch
+            if item["id"] not in resolved and remaining[item["id"]] >= attempt
+        }
+        if not pending:
+            break
         prompt = (
             QUOTE_REVIEW
             if attempt == 1
@@ -49,7 +57,8 @@ def _review(hub: ModelHub, batch: list[dict], rejected: dict[int, str]) -> dict[
             log_model_issue(
                 SCOPE,
                 "review_failed",
-                action="retry" if attempt + 1 < config.EXTRACTION_ATTEMPTS else "skip",
+                action="retry" if any(remaining[key] > attempt for key in pending) else "skip",
+                attempt=attempt,
                 error=exc,
                 count=len(pending),
             )
@@ -83,19 +92,21 @@ def _review(hub: ModelHub, batch: list[dict], rejected: dict[int, str]) -> dict[
                 and not soft.unsupported_values(text, quote, space_decision=True)
             ):
                 resolved[key] = relative_paths(text)
-        pending = {k: v for k, v in pending.items() if k not in resolved}
-        if not pending:
-            break
     return resolved
 
 
 def review_quotes(hub: ModelHub, drafts: list[dict], notes: list[dict], budget: int) -> list[dict]:
     """Batch pending quotes across completed windows, including restored checkpoints."""
-    pending = {n["draft_id"] for n in notes if n["reason"] == "decision_quote_pending"}
+    pending = {
+        n["draft_id"]: config.EXTRACTION_ATTEMPTS - n.get("extraction_attempts", 1)
+        for n in notes
+        if n["reason"] == "decision_quote_pending"
+    }
     if not pending:
         return drafts
     candidates = {d["draft_id"]: d for d in drafts if d["draft_id"] in pending}
     rejected = {i: draft["content"] for i, draft in enumerate(candidates.values(), 1)}
+    remaining = {i: pending[key] for i, key in enumerate(candidates, 1)}
     verdicts = {}
     batch = []
     size = 0
@@ -108,13 +119,13 @@ def review_quotes(hub: ModelHub, drafts: list[dict], notes: list[dict], budget: 
             log_model_issue(SCOPE, "input_budget", action="skip", count=1)
             continue
         if batch and size + length > budget:
-            verdicts.update(_review(hub, batch, rejected))
+            verdicts.update(_review(hub, batch, rejected, remaining))
             batch = []
             size = 0
         batch.append(item)
         size += length
     if batch:
-        verdicts.update(_review(hub, batch, rejected))
+        verdicts.update(_review(hub, batch, rejected, remaining))
 
     reasons = {}
     regenerated = {}
