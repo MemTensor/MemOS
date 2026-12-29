@@ -153,5 +153,6 @@ def test_settlement_invalidates_planned_redelivery(store, project_db):
     assert list(changes["decision_batch"]["joined_replays"].values()) == [original.id]
     project_db.update_decision(parent.id, parent.update_time, "Use 12 connections.")
     result = commit(store, changes)
-    assert result["entries_failed"][0]["reason"] == "version_conflict"
+    assert not result.get("entries_failed")
+    assert not next(iter(changes["draft_entries"].values()))["entries"]
     assert not project_db.get_entry(parent.id).conflicts

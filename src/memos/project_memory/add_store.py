@@ -27,7 +27,8 @@ transient hand-off of the current stage (e.g. the Formation plan of a quiet Spac
                 is derived from them (item.add_outcome), not stored;
 - lanes         {"decision" | "experience" | "timeline": "committed" | "skipped"}: S4's entry
                 lanes; a type switched off by PROJECT_MEMORY_ENTRY_TYPES is skipped;
-- staged        {"status", "reason", "at", "attempts", "moved_to"}: Default Topic
+- staged        {"status", "reason", "at", "attempts", "moved_to", "participant_topic_count",
+                "awaiting_formation", "last_attempt_at"}: Default Topic
                 state; status active (staged), moved (committed: episodes.topic_ids set and
                 add_jobs.topic_ids once its entries are committed), archived /
                 long_unassigned (skipped: its drafts are dropped);
@@ -44,14 +45,17 @@ from threading import BoundedSemaphore
 from typing import TYPE_CHECKING, Any
 
 from memos.project_dbs import sql
+from memos.project_dbs.exceptions import PoolCapacityError
 from memos.project_dbs.item import AddStage, add_outcome
 from memos.project_dbs.message_rows import rebuild_messages
+from memos.project_dbs.pool import checkout
 from memos.project_dbs.postgres import json_value as json_value
 from memos.project_dbs.sql import _INIT_LOCK_KEY as INIT_LOCK_KEY
 from memos.project_memory.types import as_list
 
 from .add_evidence import anchor_keys
 from .add_layout import aware_time, load_space_topics
+from .config import s4_settings
 from .entry_budget import remaining
 
 
@@ -111,8 +115,8 @@ def episode_view(row: dict[str, Any]) -> dict[str, Any]:
     anchors = kept.get("anchors") or []
     receipt = kept.get("receipt") or {}
     staged = kept.get("staged") or {}
-    rejected = receipt.get("rejected_decisions", {})
-    if row["stage"] == AddStage.DONE and (receipt.get("merged_draft_ids") or rejected):
+    skipped = set(receipt.get("rejected_decisions", ())) | set(receipt.get("failed_decisions", ()))
+    if row["stage"] == AddStage.DONE and (receipt.get("merged_draft_ids") or skipped):
         # Formation still sees the evidence, but a cross-Topic update already landed in S4.
         done = set(receipt.get("merged_draft_ids", ()))
         row = {
@@ -120,7 +124,7 @@ def episode_view(row: dict[str, Any]) -> dict[str, Any]:
             "drafts": [
                 {**draft, "committed": True} if draft["draft_id"] in done else draft
                 for draft in row["drafts"]
-                if draft["draft_id"] not in rejected
+                if draft["draft_id"] not in skipped
             ],
         }
     if row["stage"] == AddStage.EPISODE_OPEN:
@@ -161,7 +165,9 @@ def episode_view(row: dict[str, Any]) -> dict[str, Any]:
         "staged_reason": staged.get("reason"),
         "staged_at": _parsed(staged.get("at")),
         "staged_attempts": int(staged.get("attempts") or 0),
+        "last_attempt_at": _parsed(staged.get("last_attempt_at")),
         "awaiting_formation": bool(staged.get("awaiting_formation")),
+        "participant_topic_count": staged.get("participant_topic_count"),
         "moved_to_topic_id": staged.get("moved_to"),
     }
 
@@ -245,11 +251,15 @@ def record_event(
     )
 
 
-def read_space(cursor: Any, space_id: str, *, lock: bool = False) -> dict[str, Any] | None:
+def read_space(
+    cursor: Any, space_id: str, *, lock: bool = False, shared: bool = False
+) -> dict[str, Any] | None:
     """A Space row with Add's Formation state under its historical names, and the database
-    clock. `staged_since_last_formation` counts the Episodes staged after the last Formation
-    (Formation stamps its own changes and spaces.last_formation_time with one clock)."""
-    cursor.execute(sql.read_space(lock), (space_id,))
+    clock. Unlocked reads also count Episodes staged after the last Formation
+    (Formation stamps its own changes and spaces.last_formation_time with one clock).
+    For locked reads, shared=True fences clear/delete without blocking ordinary writers.
+    """
+    cursor.execute(sql.read_space(lock, shared=shared), (space_id,))
     return cursor.fetchone()
 
 
@@ -278,8 +288,8 @@ class PostgresAddStore:
         self._search_path = sql.search_path(self.schema_name)
         self._cursor_factory = RealDictCursor
         self.pool = pool
-        # psycopg2 raises instead of waiting at maxconn. Leave a slot for a
-        # reader or lease renewal when all S4 results become ready together.
+        # Limit concurrent S4 publishers so readers and lease renewals
+        # can still borrow a connection when all results become ready.
         self._entry_slots = BoundedSemaphore(max(1, pool.maxconn - 1))
         with self.transaction() as cursor:
             # Same lock as memos.project_dbs, so the two installers never race.
@@ -324,8 +334,10 @@ class PostgresAddStore:
         if not active():
             yield
             return
-        if not self._entry_slots.acquire(timeout=remaining()):
-            raise TimeoutError("S4 deadline waiting for a database connection")
+        left = remaining()
+        wait = s4_settings().pool_wait_seconds
+        if not self._entry_slots.acquire(timeout=min(wait, left) if left is not None else wait):
+            raise PoolCapacityError("Waiting for an S4 database slot")
         try:
             remaining()
             yield
@@ -336,8 +348,10 @@ class PostgresAddStore:
     def transaction(self, *, readonly: bool = False) -> Iterator[Any]:
         """Yield a dictionary cursor and commit all writes as one unit."""
         with self._entry_slot():
-            connection = self.pool.getconn()
+            connection = checkout(self.pool)
             try:
+                # Cancellation or deadline expiry can race a long pool wait.
+                remaining()
                 with connection, connection.cursor(cursor_factory=self._cursor_factory) as cursor:
                     if readonly:
                         cursor.execute(sql.READ_ONLY)
@@ -381,16 +395,17 @@ class PostgresAddStore:
 
     def read_candidate_snapshot(
         self, episodes: list[dict], rank: Callable
-    ) -> tuple[dict[str, list[dict]], set[str]]:
-        """Return ranked candidates and all visible titles from the same Space snapshot.
+    ) -> tuple[dict[str, list[dict]], set[str], dict[str, int]]:
+        """Return candidates, visible titles and participation counts from the same Space snapshot.
 
         The ranker is purely local. Both indexed recall and model calls run outside
         this transaction.
         """
         from .add_algorithm import RecallIndex
+        from .formation_policy import participant_topic_counts
 
         if not episodes:
-            return {}, set()
+            return {}, set(), {}
         space = episodes[0]["space_id"]
         if any(ep["space_id"] != space for ep in episodes):
             raise ValueError("A recall batch must belong to one Space")
@@ -403,15 +418,20 @@ class PostgresAddStore:
                 topic["recent_progress"] = list(reversed(topic.pop("latest") or []))
             index = RecallIndex(space, topics)
             titles = {t["topic_name"] for t in index.by_id.values()}
+            counts = participant_topic_counts(episodes, index.by_id.values())
             selected = {ep["id"]: rank(ep, index) for ep in episodes}
             ids = sorted({row["id"] for rows in selected.values() for row in rows})
             if not ids:
-                return selected, titles
+                return selected, titles, counts
             full = {t["id"]: t for t in load_space_topics(cur, space, ids)}
-        return {
-            eid: [{**full[row["id"]], "recall": row["recall"]} for row in rows]
-            for eid, rows in selected.items()
-        }, titles
+        return (
+            {
+                eid: [{**full[row["id"]], "recall": row["recall"]} for row in rows]
+                for eid, rows in selected.items()
+            },
+            titles,
+            counts,
+        )
 
     # ---------- Default Topic ----------
     def staged_space_ids(self) -> list[str]:
@@ -439,7 +459,7 @@ class PostgresAddStore:
             return [row["episode_id"] for row in cursor.fetchall()]
 
     def staged_episode_ids(self, space_id: str) -> list[str]:
-        """Snapshot only IDs in read_staged order, without retaining drafts or raw content."""
+        """Snapshot flush order, respecting any batches moved to the tail."""
         with self.transaction(readonly=True) as cursor:
             cursor.execute(sql.STAGED_EPISODE_IDS, (space_id,))
             return [row["id"] for row in cursor.fetchall()]
@@ -451,11 +471,12 @@ class PostgresAddStore:
         *,
         episode_ids: list[str] | None = None,
         background: bool = False,
+        prioritize_fresh: bool = False,
     ) -> list[dict[str, Any]]:
         """Rotate background work by wait time. Keep flush pages in conversation order."""
         with self.transaction(readonly=True) as cursor:
             cursor.execute(
-                sql.READ_FORMATION_BATCH if background else sql.READ_STAGED,
+                sql.read_formation_batch(prioritize_fresh) if background else sql.READ_STAGED,
                 (space_id, episode_ids, episode_ids, limit),
             )
             rows = cursor.fetchall()
@@ -480,14 +501,37 @@ class PostgresAddStore:
         return staged
 
 
+def lock_batch_jobs(cur: Any, space: str, owner: str, batch: dict) -> None:
+    """Prelock a multi-Episode batch in ID order before loading its owner or any Topic.
+
+    The planning owner, the first assignment and the final receipt owner can differ.
+    A single owner already has a locking read (or a guarded stage update).
+    """
+    ids = {owner}
+    ids.update(u["episode_id"] for u in batch.get("staged_updates", ()))
+    ids.update(
+        ep["id"] for a in batch.get("assignments", ()) for ep in a.get("episodes", ()) if "id" in ep
+    )
+    ids.update(eid for edit in batch.get("topics", ()) for eid in edit["episode_ids"])
+    if len(ids) > 1:
+        cur.execute(sql.LOCK_BATCH_JOBS, (space, sorted(ids)))
+
+
+def load_episode_header(
+    cursor: Any, episode_id: str, *, lock: bool = False
+) -> dict[str, Any] | None:
+    """Read the Episode and its job without fetching or reconstructing source messages."""
+    cursor.execute(sql.load_episode(lock), (episode_id,))
+    row = cursor.fetchone()
+    return episode_view(row) if row is not None else None
+
+
 def load_episode(cursor: Any, episode_id: str, *, lock: bool = False) -> dict[str, Any] | None:
     """One Episode view with its messages (annotated, message_seq order, each with its
     `attachments` and their parse state) and Turns; `lock` takes the add_jobs row FOR UPDATE."""
-    cursor.execute(sql.load_episode(lock), (episode_id,))
-    row = cursor.fetchone()
-    if row is None:
+    episode = load_episode_header(cursor, episode_id, lock=lock)
+    if episode is None:
         return None
-    episode = episode_view(row)
     cursor.execute(
         sql.EPISODE_MESSAGES,
         (

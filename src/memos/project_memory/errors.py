@@ -1,8 +1,7 @@
-"""项目记忆报错的稳定原因标识（`reason`）。
+"""Stable project memory error codes.
 
-算法报错原来只有一句中文 `message`，工程层只能按开头文字匹配。这里把每类报错对应到一个
-不随措辞变化的标识，放进报错体的 `reason` 字段（插件给自己的异常类注册了处理函数，核心的
-异常处理不动）。报错文字改了措辞时只要开头不变，标识不变；单测逐条核对。
+The plugin maps service message prefixes to a reason in its own HTTP error handler.
+Keep the prefixes in sync with the service so clients can rely on the reason code.
 """
 
 from __future__ import annotations
@@ -10,11 +9,11 @@ from __future__ import annotations
 from typing import Any
 
 
-# （message 开头, HTTP 状态, reason）；按顺序匹配，先写更具体的
+# Match (message prefix, HTTP status, reason) in order, most specific first.
 REASONS: list[tuple[str, int, str]] = [
-    ("Space 不存在", 404, "SPACE_NOT_FOUND"),
-    ("project_id 不能为空", 400, "FIELD_EMPTY"),
-    ("space_name 不能为空", 400, "FIELD_EMPTY"),
+    ("Space not found", 404, "SPACE_NOT_FOUND"),
+    ("project_id must not be empty", 400, "FIELD_EMPTY"),
+    ("space_name must not be empty", 400, "FIELD_EMPTY"),
     ("user_id and space_ids are required", 422, "SCOPE_REQUIRED"),
     ("space_ids accepts at most", 422, "TOO_MANY_SPACES"),
     ("space_ids", 422, "INVALID_PARAM"),
@@ -30,12 +29,12 @@ def reason_of(message: Any) -> str | None:
 
 
 def http_error(status: int, message: Any) -> Exception:
-    """带 `reason` 的 HTTP 报错（插件注册了它的处理函数；没注册时按核心的 HTTPException 处理）。"""
+    """Build an HTTP exception with a reason for the plugin handler or the core fallback."""
     from memos.api.handlers.project_view import ProjectHTTPError
 
     return ProjectHTTPError(status, str(message), reason_of(message))
 
 
 def from_service(e: Exception) -> Exception:
-    """服务层的 LookupError / ValueError 转成带 reason 的 HTTP 报错。"""
+    """Convert a service lookup or validation error to an HTTP error with a reason."""
     return http_error(404 if isinstance(e, LookupError) else 400, e)

@@ -7,6 +7,8 @@ import re
 from dataclasses import dataclass
 from itertools import chain, groupby
 
+from memos.project_memory._input_language import INPUT_PATTERNS
+
 from .common import (
     _EXPERIENCE_NOTE,
     _OMITTED,
@@ -59,22 +61,11 @@ class ReadingWindow:
     clipped: list[str]
 
 
-_RULE = re.compile(
-    r"采用|改为|统一|决定|必须|不得|方案|例外|不变|仅限|撤回|按.{0,16}(来|做|执行)|"
-    r"\b(?:adopt|instead|must|except|option|default|unchanged|agreed)\b",
-    re.I,
-)
-_RESULT = re.compile(
-    r"已(?:经|完成|提交|上线|合并|发布|修复|恢复|暂停|撤回|交付|部署|通过)|阻塞|失败|尚未|未通过|"
-    r"\b(?:completed|submitted|merged|deployed|published|failed|blocked|paused|resumed|reverted|fixed)\b",
-    re.I,
-)
-_QUALIFIER = re.compile(
-    r"仅在|仅限|尚未|仍用|除外|不变|不包括|未发布|\b(?:only|unless|except|unchanged|not yet)\b",
-    re.I,
-)
+_RULE = re.compile(INPUT_PATTERNS["rule"], re.I)
+_RESULT = re.compile(INPUT_PATTERNS["result"], re.I)
+_QUALIFIER = re.compile(INPUT_PATTERNS["qualifier"], re.I)
 _SENTENCE = re.compile(r"(?<=[。！？!?])|(?<=\.)(?=\s)")
-_REFERENCE = re.compile(r"附件|下面|以下|如下|配置为|\b(?:attached|below|following)\b", re.I)
+_REFERENCE = re.compile(INPUT_PATTERNS["reference"], re.I)
 _ARTIFACT = re.compile(
     r'^\s*(?:[|{}\[]|"[^"]+"\s*:|diff --git|@@|[+-]{1,3}\s|'
     r'\d{4}-\d\d-\d\d[T ]|(?:INFO|DEBUG|ERROR|WARN|TRACE)\b|Traceback|File ")'

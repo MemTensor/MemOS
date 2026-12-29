@@ -266,10 +266,11 @@ def test_experience_confidence_follows_confirm_and_update():
     assert first.version == 2 and first.apply_steps == "1. 读之前入队"
     assert set(first.author_ids) == {"user_b", "user_d", "user_e"}
     assert first.time == "2026-11-03T10:00:00+08:00"
-    assert len(first.sources) == 3 and len(first.history) == 1
-    (archived,) = [c for c in store.cards.values() if c.node_status == "archived"]
-    assert archived.merged_into == first.id and archived.apply_steps == "1. 串行执行"
-    assert first.history[0]["archived_memory_id"] == archived.id
+    assert len(first.sources) == 3 and len(first.history) == 2
+    snapshots = [store.cards[v["archived_memory_id"]] for v in first.history]
+    assert [s.confidence for s in snapshots] == [0.5, 0.55]
+    assert all(s.node_status == "archived" and s.merged_into == first.id for s in snapshots)
+    assert all(s.apply_steps == "1. 串行执行" for s in snapshots)
 
 
 def test_empty_topic_routes_all_new_decisions_through_one_status_call():
@@ -352,7 +353,7 @@ def test_an_agent_report_of_other_progress_stays_in_the_timeline():
     assert contents == ["README 已更新"]
 
 
-def test_an_earlier_agent_restatement_is_not_progress():
+def test_timeline_insert_is_independent_of_a_later_decision():
     plan = plan_for({"kind": "decision", "content": "Export CSV."})
     episode = plan["assignments"][0]["episodes"][0]
     decision = episode["drafts"][0]
@@ -373,7 +374,25 @@ def test_an_earlier_agent_restatement_is_not_progress():
 
     change = plan_new_entries(plan)
 
-    assert change["topics"][0]["topic"]["timeline"] == []
+    (event,) = change["topics"][0]["topic"]["timeline"]
+    assert event["content"] == "Export CSV."
+    assert change["draft_entries"]["report"]["entries"] == [event["id"]]
+
+
+def test_timeline_distinct_drafts_can_share_a_quote_and_replay_without_edits():
+    plan = plan_for({"kind": "timeline", "content": "Export deployed."})
+    assignment = plan["assignments"][0]
+    drafts = assignment["episodes"][0]["drafts"]
+    drafts[0]["quote"] = "Export deployed, search restored."
+    drafts.append(dict(drafts[0], draft_id="other", content="Search restored."))
+
+    first = prepare_merge(Writer(), plan)
+    stored = first["topics"][0]["topic"]["timeline"]
+    assert {r["content"] for r in stored} == {"Export deployed.", "Search restored."}
+    assignment["topic"]["timeline"] = deepcopy(stored)
+    again = prepare_merge(Writer(), plan)
+    assert again["topics"][0]["topic"]["timeline"] == stored
+    assert again["topics"][0]["append"]["timeline"] == []
 
 
 def test_experience_rows_in_the_previous_shape_are_still_read():
@@ -692,3 +711,12 @@ def test_one_lesson_confirms_every_card_it_supports():
     # Confirming without a verified signal appends the evidence but does not raise confidence.
     assert all(card["sources"] for card in cards.values())
     assert writer.calls.count("exp.merge") == 1
+
+
+def test_formation_timeline_append_uses_the_same_changeset_as_s4():
+    plan = plan_for({"kind": "timeline", "content": "池大小设为 16"})
+    ordinary = prepare_merge(Writer(), plan)
+    detached = prepare_merge(Writer(), {**plan, "episode_id": None, "formation": {"consumed": 1}})
+    assert detached["kind"] == ordinary["kind"] == "append"
+    assert detached["topics"] == ordinary["topics"]
+    assert detached["draft_entries"] == ordinary["draft_entries"]

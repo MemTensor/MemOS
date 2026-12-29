@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -56,7 +56,9 @@ def test_formation_episodes_commit_their_entries_and_receipts(add_store, project
     runtime.embedding_model_id = "m"
     assert runtime.form_space("s")["ran"]
     # The reserved Topic's end time comes from this batch, not a previous overview.
-    (overview,) = [inputs for scope, inputs in hub.calls if scope == "episode.metadata"]
+    fields = [inputs for scope, inputs in hub.calls if scope == "episode.metadata"]
+    assert sorted(item["field"] for item in fields) == ["topic_description", "topic_summary"]
+    overview = next(item for item in fields if item["field"] == "topic_description")
     assert overview["episode_summaries"] == [
         "connection pool sizing Pool size is 8 connections.",
         "[latest] connection pool sizing Keep the pool at 8 per worker.",
@@ -103,7 +105,7 @@ def _lane_hub():
     a timeline record and an experience."""
     hub = model_hub()
 
-    def write(scope, _prompt, inputs):
+    def write(scope, _prompt, inputs, *_):
         if scope == "episode.review.experience":
             return review_reply(inputs)
         if scope == "episode.summary" or scope.startswith("episode.extract."):
@@ -143,7 +145,7 @@ def _lane_hub():
         if scope == "episode.metadata":
             return {
                 "summary": "Connection pool",
-                "description": "当前做法：Use a shared pool.\n\n当前进展：Connection pool sizing",
+                "description": "**Current approach**\nUse a shared pool.\n\n**Latest progress**\n- Connection pool sizing",
             }
         raise AssertionError(f"Unexpected model operation {scope}")
 
@@ -227,6 +229,36 @@ def _two_attached(add_store, project_db, hub, first, second):
     return ctx, ids, topic
 
 
+def test_formation_and_attached_jobs_share_s4_finalization(
+    add_store, project_db, space, monkeypatch
+):
+    from memos.project_memory import entry_publish
+
+    finish = entry_publish._finish
+    finalized = []
+
+    def record(ctx, plan):
+        if plan.get("attachment"):
+            (assignment,) = plan["assignments"]
+            assert assignment["overview_done"]
+            assert all(d["committed"] for ep in assignment["episodes"] for d in ep["drafts"])
+            finalized.append((bool(plan.get("formation")), assignment["topic"]["id"]))
+        return finish(ctx, plan)
+
+    monkeypatch.setattr(entry_publish, "_finish", record)
+    ctx, ids, topic = _two_attached(
+        add_store,
+        project_db,
+        _lane_hub(),
+        "Pool size stays at 8.",
+        "Raised the pool after timeouts.",
+    )
+    drain(project_db, [EntryStep(project_db, ctx)])
+    assert finalized == [(True, topic["id"]), (False, topic["id"]), (False, topic["id"])]
+    for eid in ids:
+        assert add_store.load_episode(eid)["topic_ids"] == [topic["id"]]
+
+
 def _race(monkeypatch, project_db, ctx):
     """The first S4 run reads its Topic, then the other Episode's S4 commits before it writes."""
     from memos.project_memory import entry_publish
@@ -267,6 +299,8 @@ def _race(monkeypatch, project_db, ctx):
     Worker(project_db, step, 1, lease).run_job(
         project_db.claim_job(AddStage.ORGANIZE_ENTRIES, lease)
     )
+    # A trailing overview becomes runnable only after its predecessor publishes.
+    drain(project_db, [step])
     return runs
 
 
@@ -294,23 +328,16 @@ def test_entry_commits_on_one_topic_do_not_conflict(add_store, project_db, space
     assert {row["conversation_id"] for row in topic["sources"]} >= {"a", "b"}  # merged
 
 
-def test_a_changed_entry_row_is_merged_again(add_store, project_db, space, monkeypatch):
+def test_a_confirmation_accepts_concurrent_evidence_without_replay(
+    add_store, project_db, space, monkeypatch
+):
     statement = "Pool size is 8 connections."
     ctx, ids, before = _two_attached(add_store, project_db, _lane_hub(), statement, statement)
     (decision,) = before["decisions"]
     runs = _race(monkeypatch, project_db, ctx)
-    late = runs[0][0]  # read first, wrote last: the decision row it reaffirmed had moved on
-    # Only the changed entry returns to the S4 merge.
-    episode = add_store.load_episode(late)
-    assert (episode["stage"], episode["outcome"], episode["attempt"]) == (4, "pending", 0)
-    retry = episode["organize_result"]["retry"]
-    assert retry["round"] == 1
-    assert [(row["kind"], row["reason"]) for row in retry["drafts"]] == [
-        ("decision", "version_conflict")
-    ]
-    # The repair round fixes that draft and S4 merges it again.
-    drain(project_db, [SegmentStep(project_db, ctx), ExtractStep(project_db, ctx),
-                       TopicStep(project_db, ctx), EntryStep(project_db, ctx)])  # fmt: skip
+    assert len(runs) == 2
+    for eid in ids:
+        assert "retry" not in add_store.load_episode(eid)["organize_result"]
     for eid in ids:
         episode = add_store.load_episode(eid)
         assert (episode["stage"], episode["outcome"], episode["attempt"]) == (5, "committed", 0)
@@ -440,7 +467,7 @@ def test_experience_recall_filters_each_pool_before_top_12(add_store, space):
             assert len(rows) == 12 and all(row["id"].startswith(prefix) for row in rows)
 
 
-def test_staged_decision_recalls_other_topics_and_retries_only_the_conflict(
+def test_staged_decision_recalls_other_topics_and_appends_evidence_without_retry(
     add_store, project_db, space, monkeypatch
 ):
     hub = _lane_hub()
@@ -457,9 +484,9 @@ def test_staged_decision_recalls_other_topics_and_retries_only_the_conflict(
     assert all(add_store.load_episode(eid)["topic_plan"]["staging_episode"] for eid in ids)
     runs = _race(monkeypatch, project_db, ctx)
     late = add_store.load_episode(runs[0][0])
-    assert late["stage"] == 4
-    assert late["organize_result"]["retry"]["drafts"][0]["kind"] == "decision"
-    drain(project_db, _all_steps(project_db, add_store, hub))
+    assert late["stage"] == 5
+    assert "retry" not in late["organize_result"]
+    assert drain(project_db, _all_steps(project_db, add_store, hub)) == 0
     assert all(add_store.load_episode(eid)["outcome"] == "staged" for eid in ids)
     assert len([c for c in hub.write.call_args_list if c.args[0] == "draft.repair"]) == 0
     (topic,) = add_store.read_topics(space)
@@ -488,28 +515,17 @@ def test_partial_staging_repair_preserves_completed_drafts():
     assert partial["retry_entry_ids"] == ["b"]
 
 
-def test_concurrent_same_experience_refreshes_only_new_candidate(
+def test_concurrent_same_experience_adds_do_not_invalidate_one_another(
     add_store, project_db, space, monkeypatch
 ):
     text = "Raised the pool after timeouts."
     ctx, _, _ = _two_attached(add_store, project_db, _lane_hub(), text, text)
     runs = _race(monkeypatch, project_db, ctx)
-    late = add_store.load_episode(runs[0][0])
-    assert late["stage"] == 4
-    assert [item["kind"] for item in late["organize_result"]["retry"]["drafts"]] == ["experience"]
-    plan = late["topic_plan"]
-    drafts = plan["assignments"][0]["episodes"][0]["drafts"]
-    exp = next(d for d in drafts if d["kind"] == "experience")
-    assert not exp["committed"] and "retry_entry_ids" not in exp
-    assert all(d["committed"] for d in drafts if d["kind"] == "timeline")
-    assert len(add_store.read_topics(space)[0]["experiences"]) == 1
-    from tests.project_memory.test_experience_batches import Hub, action
-
-    hub = Hub(lambda ids: [action(ids[0])])
-    drain(project_db, [EntryStep(project_db, StepContext(add_store, hub))])
-    assert add_store.load_episode(runs[0][0])["stage"] == 5
-    (card,) = add_store.read_topics(space)[0]["experiences"]
-    assert len(card["sources"]) == 2 and hub.batches == [[card["id"]]]
+    assert len(runs) == 2
+    assert all(add_store.load_episode(eid)["stage"] == 5 for eid, _ in runs)
+    cards = add_store.read_topics(space)[0]["experiences"]
+    assert len(cards) == 2
+    assert all(len(card["sources"]) == 1 for card in cards)
 
 
 @pytest.mark.parametrize(
@@ -564,7 +580,7 @@ def test_s4_publishes_ready_entries_before_slow_kind(
             if scope == "episode.metadata":
                 return {
                     "summary": "Updated pool",
-                    "description": "当前做法：Use a shared pool.\n\n当前进展：Updated pool sizing",
+                    "description": "**Current approach**\nUse a shared pool.\n\n**Latest progress**\n- Updated pool sizing",
                 }
             return write(scope, prompt, inputs)
 
@@ -609,7 +625,7 @@ def test_s4_publishes_ready_entries_before_slow_kind(
             assert topic["topic_summary"] == summary
             assert (
                 topic["topic_description"]
-                == f"当前做法：Use a shared pool.\n\n当前进展：{summary} sizing"
+                == f"**Current approach**\nUse a shared pool.\n\n**Latest progress**\n- {summary} sizing"
             )
             assert reader.get(scope, topic["id"])
             hits, _ = reader.recall(scope, "pool", None, None, 10, 0)
@@ -705,7 +721,7 @@ def test_s4_model_failure_retries_only_unpublished_kind(add_store, project_db, s
         if scope == "episode.metadata":
             return {
                 "summary": "Updated pool",
-                "description": "当前做法：Use a shared pool.\n\n当前进展：Updated pool sizing",
+                "description": "**Current approach**\nUse a shared pool.\n\n**Latest progress**\n- Updated pool sizing",
             }
         return write(scope, prompt, inputs)
 
@@ -735,8 +751,10 @@ def _restart_after_publications(add_store, project_db, hub):
 
     job = project_db.claim_job(AddStage.ORGANIZE_ENTRIES, timedelta(minutes=5))
     step = _all_steps(project_db, add_store, hub)[-1]
-    step._prepare = Mock(side_effect=TimeoutError)
-    with pytest.raises(TimeoutError):
+    with (
+        patch("memos.project_memory.entry_publish._finish", side_effect=TimeoutError),
+        pytest.raises(TimeoutError),
+    ):
         step.work(job)
     stored = add_store.load_episode(job.episode_id)
     assert not stored["receipt_topic_ids"]

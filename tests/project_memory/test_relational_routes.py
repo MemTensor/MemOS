@@ -210,7 +210,7 @@ def test_create_space_rejects_invalid_input(http, field):
 @pytest.mark.parametrize(
     ("path", "body", "status", "expected"),
     [
-        ("get_space", {}, 404, "Space 不存在：nope"),
+        ("get_space", {}, 404, "Space not found: nope"),
         ("update_space", {"space_name": "x"}, 200, None),
         ("delete_space", {}, 200, None),
     ],
@@ -228,7 +228,7 @@ def test_missing_space(http, path, body, status, expected):
 def test_invalid_update_input_is_reported_without_checking_the_space(http):
     response = post(http, "update_space", space_id="nope", space_name=" ")
     assert response.status_code == 400, response.text
-    assert response.json()["message"] == "space_name 不能为空"
+    assert response.json()["message"] == "space_name must not be empty"
 
 
 @pytest.mark.parametrize(
@@ -661,9 +661,9 @@ def test_delete_memory_routes_by_space_id_or_topic_ids(http, monkeypatch):
 
 def test_every_service_message_has_a_reason():
     messages = [
-        "Space 不存在：x",
-        "project_id 不能为空",
-        "space_name 不能为空",
+        "Space not found: x",
+        "project_id must not be empty",
+        "space_name must not be empty",
         "user_id and space_ids are required when using project memory",
         "space_ids accepts at most 20 spaces",
         "space_ids must not contain null or empty values",

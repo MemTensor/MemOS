@@ -5,7 +5,7 @@ from unittest.mock import Mock
 import pytest
 
 from memos.project_memory.add_index import index_changeset
-from memos.project_memory.add_merge import StaleSnapshot, prepare_merge
+from memos.project_memory.add_merge import prepare_merge
 from memos.project_memory.add_store import json_value
 from memos.project_memory.decision_status import judge_batch
 from memos.project_memory.judge import Answer, ModelError
@@ -77,9 +77,7 @@ def test_confirmations_preserve_one_id_across_sessions_retries_and_replacement(
         )
     stale = prepare(c)
     db.commit(store, first)
-    with pytest.raises(StaleSnapshot):
-        db.commit(store, stale)
-    db.commit(store, prepare(c))
+    assert not db.commit(store, stale).get("entries_failed")
     with store.transaction(readonly=True) as cur:
         cur.execute("SELECT * FROM project_entries WHERE space_id=%s", (space,))
         (row,) = cur.fetchall()
@@ -127,7 +125,9 @@ def test_confirmations_preserve_one_id_across_sessions_retries_and_replacement(
 def test_same_batch_confirmation_is_not_inserted_or_embedded_twice(setup, monkeypatch):
     store, plan = _same_batch_plan(setup, monkeypatch, True, RULE, "Confirmed. " + RULE)
     hub = Mock()
-    hub.write.return_value = {"actions": [db.change("d0", "active"), join("d1", "d0")]}
+    hub.write.return_value = {
+        "actions": [dict(db.change("d0", "active"), write_type="create"), join("d1", "d0")]
+    }
     from memos.project_memory.entry_checkpoint import checkpoints
     from memos.project_memory.entry_groups import refresh_candidates
 
@@ -260,9 +260,8 @@ def test_reject_ambiguous_legacy_and_mixed_responses():
         assert hub.write.call_count == 2
 
 
-def test_concurrent_join_conflict_names_only_the_persisted_target(setup, monkeypatch):
+def test_concurrent_join_appends_both_confirmations(setup, monkeypatch):
     from memos.project_memory.entry_groups import refresh_candidates
-    from memos.project_memory.entry_progress import _failed_drafts
 
     monkeypatch.setenv("PROJECT_MEMORY_DECISION_SELECT", "false")
     monkeypatch.setenv("PROJECT_MEMORY_DECISION_STATUS_TOP_K", "0")
@@ -281,8 +280,9 @@ def test_concurrent_join_conflict_names_only_the_persisted_target(setup, monkeyp
 
     first, second = prepare("first"), prepare("second")
     db.commit(store, first)
-    failures = db.commit(store, second)["entries_failed"]
-    assert failures[0]["entry_ids"] == target
-    assert _failed_drafts(second, failures) == [
-        {"draft_id": "second", "kind": "decision", "reason": "version_conflict"}
-    ]
+    assert not db.commit(store, second).get("entries_failed")
+    with store.transaction(readonly=True) as cur:
+        cur.execute("SELECT user_ids, extra FROM project_entries WHERE id=%s", (target[0],))
+        row = cur.fetchone()
+    assert row["user_ids"][-2:] == ["first", "second"]
+    assert row["extra"]["item_version"] == 1

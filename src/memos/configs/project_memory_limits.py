@@ -1,4 +1,4 @@
-"""Length limits for project memory, measured in 字 (source chunk sizes in tokens), from a
+"""Length limits for project memory, measured in units (source chunk sizes in tokens), from a
 config file and the environment.
 
 Defaults live in ``project_memory_limits.yaml`` next to this module. A deployment overrides
@@ -6,7 +6,7 @@ them with a YAML or JSON file named by ``PROJECT_MEMORY_LIMITS_FILE`` and then w
 ``PROJECT_MEMORY_LIMIT_<KEY>`` environment variable per key. Requests never set them: a Topic
 is shared by a whole project, so its size is the server's decision.
 
-One 字 is one CJK character or one Latin word (letters and digits joined by ``' . _ / -``);
+One unit is one CJK character or one Latin word (letters and digits joined by ``' . _ / -``);
 spaces and punctuation are free, so English text gets about the room Chinese text gets.
 """
 
@@ -27,16 +27,18 @@ DEFAULTS_FILE = Path(__file__).with_name("project_memory_limits.yaml")
 FILE_ENV = "PROJECT_MEMORY_LIMITS_FILE"
 KEY_ENV = "PROJECT_MEMORY_LIMIT_{}"
 
-_UNIT = re.compile(r"[㐀-䶿一-鿿豈-﫿぀-ヿ가-힯]|[A-Za-z0-9]+(?:['._/-][A-Za-z0-9]+)*")
+_UNIT = re.compile(
+    r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]|[A-Za-z0-9]+(?:['._/-][A-Za-z0-9]+)*"
+)
 _SENTENCE_END = re.compile(r"[。！？；!?;]|\.(?=\s|$)|\n")
 _ELLIPSIS = "…"
-# A Latin word is one 字, so text without spaces (a hash, a minified blob) is also bounded in
-# characters: at most this many per allowed 字.
+# A Latin word is one unit, so text without spaces (a hash, a minified blob) is also bounded in
+# characters: at most this many per allowed unit.
 _MAX_CHARS_PER_UNIT = 12
 
 
 def count_units(text: str) -> int:
-    """Length in 字: CJK characters and Latin words, punctuation and spaces excluded."""
+    """Length in units: CJK characters and Latin words, punctuation and spaces excluded."""
     return sum(1 for _ in _UNIT.finditer(text or ""))
 
 
@@ -51,7 +53,7 @@ def _prefix_end(text: str, limit: int) -> int:
 
 
 def cut_at_sentence(text: str, limit: int) -> tuple[str, bool]:
-    """Fit `text` into `limit` 字, ending at a sentence boundary when one exists.
+    """Fit `text` into `limit` units, ending at a sentence boundary when one exists.
 
     Returns the text and whether anything was cut. Without a sentence end inside the allowed
     prefix the cut stops after the last whole unit and is marked with an ellipsis.
@@ -72,7 +74,7 @@ def cut_at_sentence(text: str, limit: int) -> tuple[str, bool]:
 
 @dataclass(frozen=True)
 class LengthSettings:
-    """Topic, entry and model-input sizes in 字; see project_memory_limits.yaml."""
+    """Topic, entry and model-input sizes in units; see project_memory_limits.yaml."""
 
     topic_name: int = 20
     topic_summary: int = 160

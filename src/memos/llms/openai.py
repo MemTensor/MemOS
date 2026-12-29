@@ -31,6 +31,15 @@ def _merge_enable_thinking(extra_body: Any, enable_thinking: bool | None) -> Any
     return {**(extra_body or {}), "enable_thinking": enable_thinking}
 
 
+def _timer_fields(messages: MessageList) -> dict[str, Any]:
+    """Project prompts can include entire conversations, rejected plans and evidence."""
+    context = get_model_log_fields()
+    if "scope" not in context:
+        return {**context, "messages": messages}
+    labels = ("scope", "scene", "episode_id", "task_id", "attempt")
+    return {name: context[name] for name in labels if name in context}
+
+
 class OpenAILLM(BaseLLM):
     """OpenAI LLM class via openai.chat.completions.create."""
 
@@ -93,15 +102,16 @@ class OpenAILLM(BaseLLM):
         log_prefix="OpenAI LLM",
         log_extra_args=lambda self, messages, **kwargs: {
             "model_name_or_path": kwargs.get("model_name_or_path", self.config.model_name_or_path),
-            **get_model_log_fields(),
-            "messages": messages,
+            **_timer_fields(messages),
         },
     )
     def generate(self, messages: MessageList, **kwargs) -> str:
         """Generate a response from OpenAI LLM, optionally overriding generation params."""
         request_body = self._build_request_body(messages, **kwargs)
         start_time = time.perf_counter()
-        logger.info(f"OpenAI LLM Request body: {request_body}")
+        scoped = "scope" in get_model_log_fields()
+        if not scoped:
+            logger.info("OpenAI LLM Request body: %s", request_body)
 
         response = None
         try:
@@ -110,10 +120,13 @@ class OpenAILLM(BaseLLM):
             )
             record_usage(CHAT, request_body["model"], getattr(response, "usage", None))
             cost_time = time.perf_counter() - start_time
-            logger.info(
-                f"Request body: {request_body}, Response from OpenAI: "
-                f"{response.model_dump_json()}, Cost time: {cost_time}"
-            )
+            if not scoped:
+                logger.info(
+                    "Request body: %s, Response from OpenAI: %s, Cost time: %s",
+                    request_body,
+                    response.model_dump_json(),
+                    cost_time,
+                )
             return self._parse_response(response)
         except (LLMRateLimitError, ConfigurationError):
             raise
@@ -123,8 +136,9 @@ class OpenAILLM(BaseLLM):
             if not self.use_backup_client:
                 raise
             logger.warning(
-                f"Primary LLM request failed with {type(e).__name__}: {e}, "
-                f"falling back to backup client"
+                "Primary LLM request failed with %s: %s, falling back to backup client",
+                type(e).__name__,
+                "redacted" if scoped else e,
             )
             backup_body = {
                 **request_body,
@@ -141,10 +155,12 @@ class OpenAILLM(BaseLLM):
                 raise
             record_usage(CHAT, backup_body["model"], getattr(backup_response, "usage", None))
             cost_time = time.perf_counter() - start_time
-            logger.info(
-                f"Backup LLM request succeeded, Response: "
-                f"{backup_response.model_dump_json()}, Cost time: {cost_time}"
-            )
+            if not scoped:
+                logger.info(
+                    "Backup LLM request succeeded, Response: %s, Cost time: %s",
+                    backup_response.model_dump_json(),
+                    cost_time,
+                )
             return self._parse_response(backup_response)
 
     @timed_with_status(

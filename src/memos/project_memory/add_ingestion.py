@@ -12,6 +12,7 @@ from uuid import NAMESPACE_URL, uuid5
 from zoneinfo import ZoneInfoNotFoundError
 
 from memos.exceptions import MemOSError
+from memos.project_memory._input_language import INPUT_TERMS
 
 from .add_injection import is_memory_tool, strip_injection
 from .views import default_timezone
@@ -114,7 +115,7 @@ def parse_chat_time(value: Any, now: datetime) -> datetime:
     """chat_time as a UTC datetime: an RFC 3339 date-time to seconds, with an optional
     fraction (milliseconds or finer; beyond microseconds is truncated), naive ones in
     PROJECT_MEMORY_NAIVE_TZ; missing means the acceptance time. Anything else (a date, a
-    relative phrase such as "昨天", a number) is 422 INVALID_PARAM."""
+    relative phrase such as "yesterday", a number) is 422 INVALID_PARAM."""
     if value is None or value == "":
         return now
     try:
@@ -239,7 +240,7 @@ def normalize_turns(
     *,
     prior_tools: Callable[[list[str]], dict[str, str]] | None = None,
 ) -> list[list[dict[str, Any]]]:
-    """Normalize one request into one Turn while retaining the original message boundaries.
+    """Normalize a batch for acceptance, which assigns Turns across request boundaries.
 
     Sort fully timed requests by chat_time with input order as the tie-breaker.
     Preserve whole turns when only some messages have timestamps. Tool calls stay
@@ -296,7 +297,9 @@ def normalize_turns(
             # succeed without printing anything, and an empty output is still a valid reply.
             raise AddRequestError("INVALID_PARAM", "message content cannot be empty")
         message["tool_calls"] = _tool_calls(message["tool_calls"], position)
-        output = role == "tool" or (role == "assistant" and text.startswith("[输出]"))
+        output = role == "tool" or (
+            role == "assistant" and text.startswith(INPUT_TERMS["output_marker"])
+        )
         if len(texts) > 1 and "team_memory" in text.lower() and "</team_memory" not in text.lower():
             # An unclosed injection in one text part cannot consume its siblings.
             message["content"] = "\n".join(strip_injection(t, output=output) for t in texts)

@@ -1,17 +1,17 @@
-"""项目记忆（Project Memory）：MemOS 新增的一种记忆 view（`project`）。
+"""Project Memory implements the MemOS `project` memory view.
 
-存储是 PostgreSQL 的关系表（memos.project_dbs 与 Add 流水线共用一套 schema）。
+The Add pipeline and memos.project_dbs share a PostgreSQL schema.
 
-模块：
-- `plugin`      插件入口：Add 运行时、Space 与领域接口、删除
-- `service`     Space 与领域的 8 个接口、清空与删除主题
-- `add_*`       Add 流水线：受理 → Episode → 抽取 → 归主题 → 合并 → 提交
-- `decision` / `experience`  决策与经验的合并规则（Add 的 merge 阶段用）
-- `retrieval` / `store` / `views`  检索服务（search 和 get_memory 的项目部分）
-- `judge`       判定与生成的统一接口 judge() / write()
-- `types`       数据结构（决策、经验、主题、动作）
+- plugin connects the Add runtime, Space and domain interfaces, and deletion hooks.
+- service manages Spaces, domains and Topic removal.
+- add_* accepts messages, segments Episodes, extracts drafts, assigns Topics,
+  merges entries and commits changes.
+- decision and experience modules define the merge rules.
+- retrieval, store and views implement project search and get_memory.
+- judge exposes judge() and write() for classification and generation.
+- types defines decisions, experiences, Topics and actions.
 
-延迟导入插件，是为了让算法与存储这几层能脱离完整 MemOS 依赖单独跑。
+Load the plugin lazily so the algorithms and storage can run without the full MemOS stack.
 """
 
 from typing import Any

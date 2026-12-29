@@ -118,7 +118,7 @@ def test_quiet_formation_attachment_survives_worker_loss(store):
     # The Episode keeps its Drafts, and stays in the staged list, until the Formation's own
     # S4 writes its entries and its receipt.
     assert [row["id"] for row in store.read_staged("space")] == ["staged"]
-    assert store.read_space("space")["formation_version"] == 1
+    assert store.read_space("space")["formation_version"] == 0
     assert store.load_episode("staged")["topic_ids"] == [
         attached["attachment"]["created_topic_ids"][0]
     ]
@@ -137,12 +137,18 @@ def test_stale_overview_reloads_before_commit_and_replays_once(store, standalone
 
     plan = make_plan(store, "one", standalone=standalone)
     writer = Writer(
-        {"summary": "优化连接池", "description": "当前做法：按模块开发。\n\n当前进展：开发中。"},
         {
             "summary": "优化连接池",
-            "description": "当前做法：按模块开发。\n\n当前进展：已经通过联调。",
+            "description": "**Current approach**\n按模块开发。\n\n**Latest progress**\n- 开发中。",
+        },
+        {
+            "summary": "优化连接池",
+            "description": "**Current approach**\n按模块开发。\n\n**Latest progress**\n- 已经通过联调。",
         },
     )
+    if standalone:
+        # Detached S4 asks for each field independently after the legacy joint proposal.
+        writer.answers.append(writer.answers[-1].copy())
     plan = attach_metadata(writer, plan)
     attached = attach_formation(store, plan) if standalone else attach(store, plan, "one")
     assert attached["assignments"][0]["metadata"] == plan["assignments"][0]["metadata"]
@@ -188,14 +194,16 @@ def test_stale_overview_reloads_before_commit_and_replays_once(store, standalone
         job = SimpleNamespace(episode_id="one")
         edit = EntryStep(None, runtime.context).work(job).data["changeset"]
         receipt = finish()
-    assert len(writer.inputs) == 2
-    assert writer.inputs[-1]["previous_description"] == "联调通过。"
+    assert len(writer.inputs) == (3 if standalone else 2)
+    if standalone:
+        assert {i["field"] for i in writer.inputs[1:]} == {"topic_summary", "topic_description"}
+    assert all(i["previous_description"] == "联调通过。" for i in writer.inputs[1:])
     assert finish() == receipt
     assert receipt["created_topic_ids"] == [old["id"]]
     (topic,) = store.read_topics("space")
     assert (topic["topic_summary"], topic["topic_description"], topic["embedding"]) == (
         "优化连接池",
-        "当前做法：按模块开发。\n\n当前进展：已经通过联调。",
+        "**Current approach**\n按模块开发。\n\n**Latest progress**\n- 已经通过联调。",
         "[0,1,0]",
     )
     assert [row["content"] for row in topic["timeline"]] == ["池大小设为 16"]
@@ -435,7 +443,7 @@ def test_only_ambiguous_drafts_wait_for_their_candidate_scores(store):
             assert unrelated.wait(15)
         return {
             "summary": "Pool sizing",
-            "description": "当前做法：Use a shared pool.\n\n当前进展：Pool limit confirmed",
+            "description": "**Current approach**\nUse a shared pool.\n\n**Latest progress**\n- Pool limit confirmed",
             "timeline_matches": [match(1, 0.98 if name == "Alternate" else 0.1)],
         }
 
@@ -450,12 +458,8 @@ def test_only_ambiguous_drafts_wait_for_their_candidate_scores(store):
             sleep(0.02)
         pytest.fail("Unrelated S4 work stalled")
 
-    from memos.project_memory.add_merge import prepare_merge
-
     with ThreadPoolExecutor(1) as pool:
-        future = pool.submit(
-            prepare_entries, StepContext(store, hub), plan, lambda p: prepare_merge(hub, p), run=run
-        )
+        future = pool.submit(prepare_entries, StepContext(store, hub), plan, run=run)
         try:
             topics = wait_for(
                 lambda ts: ts["Connection pool"]["timeline"] and ts["Unrelated"]["timeline"]
@@ -473,3 +477,71 @@ def test_only_ambiguous_drafts_wait_for_their_candidate_scores(store):
             score.set()
             unrelated.set()
         future.result(timeout=10)
+
+
+@pytest.mark.parametrize("standalone", [False, True])
+def test_s4_loads_each_locked_episode_once_and_still_checks_every_topic(
+    store, standalone, monkeypatch
+):
+    from copy import deepcopy
+
+    from memos.project_memory import add_commit
+    from memos.project_memory.add_merge import prepare_merge
+
+    plan = make_plan(store, "one", standalone=standalone)
+    if standalone:
+        second = make_plan(store, "two", standalone=True)
+        plan["assignments"][0]["episodes"].extend(second["assignments"][0]["episodes"])
+        plan["staged_updates"].extend(second["staged_updates"])
+    other = deepcopy(plan["assignments"][0])
+    other["topic"].update(id="second", topic_name="Second pool")
+    plan["assignments"].append(other)
+    attached = attach_formation(store, plan) if standalone else attach(store, plan, "one")
+    changes = prepare_merge(None, attached)
+    first, second = [a["topic"]["id"] for a in attached["assignments"]]
+
+    def publish():
+        if standalone:
+            return add_commit.commit_formation(store, changes)
+        return commit(store, "one", changes)
+
+    # Lose only the second binding. Reusing the first read must not authorize both.
+    with store.transaction() as cur:
+        cur.execute("UPDATE episodes SET topic_ids=%s WHERE id='one'", ([first],))
+    with pytest.raises(EpisodeFenceError, match="assigned Topic"):
+        publish()
+    assert all(not t["committed_at"] for t in store.read_topics("space"))
+
+    with store.transaction() as cur:
+        cur.execute("UPDATE episodes SET topic_ids=%s WHERE id='one'", ([first, second],))
+    original = add_commit.load_episode
+    reads = []
+
+    def counted(cur, eid, *, lock=False):
+        reads.append((eid, lock))
+        return original(cur, eid, lock=lock)
+
+    monkeypatch.setattr(add_commit, "load_episode", counted)
+    publish()
+    assert reads == ([("one", True), ("two", True)] if standalone else [("one", True)])
+    assert all(t["committed_at"] for t in store.read_topics("space"))
+
+
+def test_s4_rereads_message_evidence_after_waiting_for_topic_locks(store, monkeypatch):
+    from memos.project_memory import add_commit
+    from memos.project_memory.add_merge import prepare_merge
+
+    attached = attach(store, make_plan(store, "one"), "one")
+    changes = prepare_merge(None, attached)
+    original = add_commit._bound_episodes
+
+    def remove_evidence(*args, **kwargs):
+        # The owner SELECT locks add_jobs only. Messages can change before Topic locking.
+        with store.transaction() as other:
+            other.execute("DELETE FROM messages WHERE message_id='one'")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(add_commit, "_bound_episodes", remove_evidence)
+    with pytest.raises(add_commit.DraftWitnessError):
+        commit(store, "one", changes)
+    assert not store.read_topics("space")[0]["committed_at"]

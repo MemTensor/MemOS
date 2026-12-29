@@ -79,6 +79,7 @@ class StepContext:
     projection_cache: ProjectionCache = field(
         default_factory=ProjectionCache, compare=False, repr=False
     )
+    on_cold_staged: Callable[[str], None] | None = None
 
     @property
     def dim(self) -> int:
@@ -94,6 +95,7 @@ class AddResult(StepResult):
     retry: RetryLater | None = None
     run_ms: int = 0
     usage: list[dict[str, Any]] = field(default_factory=list)
+    after_commit: Callable[[], None] | None = None
 
 
 def organize_result(job: AddJob) -> dict[str, Any]:
@@ -203,7 +205,7 @@ class AddStep(BaseStep):
         reason = _terminal_reason(error)
         logger.warning("Project Add job %s ends failed in stage %s (%s)", job.episode_id,
                        int(job.stage), reason)  # fmt: skip
-        return AddResult(target=AddStage.DONE, error=stage_error(job, reason, str(error)))
+        return AddResult(target=AddStage.DONE, error=stage_error(job, reason, type(error).__name__))
 
     def _events(
         self,
@@ -217,6 +219,7 @@ class AddStep(BaseStep):
         error: str | None = None,
         reason: str | None = None,
         finished: bool = False,
+        failure_fields: dict[str, Any] | None = None,
     ) -> None:
         stage = stage_name(job.stage)
         token = job.lease_token
@@ -237,6 +240,7 @@ class AddStep(BaseStep):
                 "error": error,
                 "applied": True,
                 "usage": usage,
+                **(failure_fields or {}),
             },
         )
         if finished:
@@ -263,6 +267,8 @@ class AddStep(BaseStep):
         }
         if reason:
             result.log_fields["reason"] = reason
+        failure_fields = result.data.get("failure_fields", {})
+        result.log_fields.update(failure_fields)
         self._events(
             cur,
             job,
@@ -272,4 +278,5 @@ class AddStep(BaseStep):
             usage=result.usage,
             reason=reason,
             finished=done,
+            failure_fields=failure_fields,
         )

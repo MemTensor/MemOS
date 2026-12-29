@@ -545,6 +545,16 @@ def test_search_conflict_id_reads_its_own_detail(client, service):
     assert client.get("/product/get_memory/decision-1", params=created).status_code == 404
     assert service.store.get(Scope("tenant", ("B",)), conflict["id"]) is None
 
+    # After replacement, the same ID leads to the current decision and its disputed history.
+    with sql(service.store) as cur:
+        cur.execute("""
+            UPDATE project_entries SET parent_decision_id='old' WHERE id='decision_objection';
+        """)
+    historical = get(client, conflict["id"]).json()["data"]
+    assert historical == get(client, "decision-1").json()["data"]
+    assert historical["id"] == "decision-1" and "conflicts" not in historical
+    assert historical["history"][0]["conflicts"] == current["conflicts"]
+
 
 def test_unfiled_conflict_cannot_expose_a_pending_parent(service):
     with sql(service.store) as cur:
@@ -851,6 +861,7 @@ def test_read_and_list_contract(client, service):
         "space_id",
         "content",
         "create_time",
+        "chat_time",
         "user_ids",
         "sources",
         "relativity",
@@ -921,38 +932,52 @@ def test_lifespan_reuses_the_shared_database(service):
         assert app.state.project_retrieval.store.db is service.store.db
 
 
-def test_parallel_episode_reads_share_a_snapshot(service, monkeypatch):
+def test_serial_episode_reads_share_a_snapshot(service, monkeypatch):
     """A commit between text and vector SQL must not change the second read's view."""
-    from threading import Barrier, Event
-
     monkeypatch.setenv("MEMOS_PROJECT_RETRIEVAL_TIME_SCALE", "20")
     store = service.store
     text = store.db.search_episodes_by_fulltext
     vector = store.db.search_episodes_by_embedding
-    started = Barrier(2, timeout=2)
-    committed = Event()
-    backends = set()
+    backends = []
 
     def lexical(cur, *args, **kwargs):
-        backends.add(cur.connection.get_backend_pid())
-        started.wait()
+        backends.append(("text", cur.connection.get_backend_pid()))
         hits = text(cur, *args, **kwargs)
         with sql(store) as writer:
             writer.execute("UPDATE episodes SET episode_summary='changed' WHERE id='ep'")
-        committed.set()
         return hits
 
     def semantic(cur, *args, **kwargs):
-        backends.add(cur.connection.get_backend_pid())
-        started.wait()
-        assert committed.wait(2)
+        backends.append(("vector", cur.connection.get_backend_pid()))
         return vector(cur, *args, **kwargs)
 
     monkeypatch.setattr(store.db, "search_episodes_by_fulltext", lexical)
     monkeypatch.setattr(store.db, "search_episodes_by_embedding", semantic)
     (hit,) = store.search_episodes(Scope("tenant", ("A",)), "release", VECTOR, 5, 0)
-    assert len(backends) == 2
+    assert [name for name, _ in backends] == ["text", "vector"]
+    assert backends[0][1] == backends[1][1]
     assert hit["relativity"] == 1.0
+    assert hit["content"] == "release summary"
+
+
+def test_statement_timeout_preserves_other_reads_on_the_same_connection(service, monkeypatch):
+    monkeypatch.setenv("MEMOS_PROJECT_RETRIEVAL_TIME_SCALE", "1")
+    store = service.store
+    vector = store.db.search_episodes_by_embedding
+    connections = []
+
+    def stalled(cur, *args, **kwargs):
+        connections.append(cur.connection)
+        cur.execute("SELECT pg_sleep(1)")
+
+    def semantic(cur, *args, **kwargs):
+        connections.append(cur.connection)
+        return vector(cur, *args, **kwargs)
+
+    monkeypatch.setattr(store.db, "search_episodes_by_fulltext", stalled)
+    monkeypatch.setattr(store.db, "search_episodes_by_embedding", semantic)
+    (hit,) = store.search_episodes(Scope("tenant", ("A",)), "release", VECTOR, 5, 0)
+    assert len(connections) == 2 and connections[0] is connections[1]
     assert hit["content"] == "release summary"
 
 
@@ -1344,7 +1369,7 @@ def test_timeline_hides_synthetic_and_repeated_facts_before_ranking(client, serv
         assert cur.fetchone()[0] == 4
 
 
-def test_timeline_search_projects_source_time_without_changing_entry_shape(client, service):
+def test_timeline_search_separates_creation_and_message_times(client, service):
     with sql(service.store) as cur:
         cur.execute("""
             UPDATE project_entries SET create_time='2026-12-12T12:00:00Z',
@@ -1354,14 +1379,41 @@ def test_timeline_search_projects_source_time_without_changing_entry_shape(clien
     project = search(client).json()["data"]["project_mem"]
     (event,) = project["timelines"]
     assert event["content"] == "release complete"
-    assert "chat_time" not in event
     assert datetime.fromisoformat(event["create_time"]) == datetime.fromisoformat(
+        "2026-12-12T12:00:00Z"
+    )
+    assert datetime.fromisoformat(event["chat_time"]) == datetime.fromisoformat(
         "2026-12-01T00:00:00Z"
     )
     assert datetime.fromisoformat(project["decisions"][0]["create_time"]) == datetime.fromisoformat(
         "2026-12-12T12:00:00Z"
     )
-    assert get(client, "event-1").json()["data"]["time"] == event["create_time"]
+    assert get(client, "event-1").json()["data"]["time"] == event["chat_time"]
+
+
+@pytest.mark.parametrize("filed", [True, False])
+def test_timeline_search_filters_on_returned_create_time(client, service, filed):
+    created = "2026-12-17T13:20:51.949192+08:00"
+    reported = "2026-12-17T06:19:50+08:00"
+    with sql(service.store) as cur:
+        cur.execute(
+            """UPDATE project_entries SET create_time=%s, chat_time=%s, topic_ids=%s
+               WHERE id='event-1'""",
+            (created, reported, ["topic_db"] if filed else []),
+        )
+
+    def timelines(**bounds):
+        response = search(client, filter={"project": {"and": [{"created_at": bounds}]}})
+        assert response.status_code == 200, response.text
+        return response.json()["data"]["project_mem"]["timelines"]
+
+    (event,) = timelines(gt="2026-12-17T05:20:51Z", lt="2026-12-17T05:20:52Z")
+    assert datetime.fromisoformat(event["create_time"]) == datetime.fromisoformat(created)
+    assert datetime.fromisoformat(event["chat_time"]) == datetime.fromisoformat(reported)
+    assert timelines(gte=created, lte=created) == [event]
+    assert timelines(eq=created) == [event]
+    assert not timelines(lt=created)
+    assert not timelines(gt=created)
 
 
 @pytest.mark.parametrize("filed", [True, False])
@@ -1484,3 +1536,217 @@ def test_empty_project_skips_embedding_but_validates_every_space(client, service
           VALUES ('solo','{}','empty','decision','release now',now(),'{}')""")
     assert search(client, space_ids=["empty"]).json()["data"]["project_mem"]["decisions"]
     assert embed.call_count == 2
+
+
+def test_project_groups_overlap_and_use_one_snapshot(service, monkeypatch):
+    from threading import Event
+
+    monkeypatch.setenv("MEMOS_PROJECT_RETRIEVAL_TIME_SCALE", "20")
+    store = service.store
+    text = store.db.search_topics_by_fulltext
+    vector = store.db.search_topics_by_embedding
+    changed, reading = Event(), Event()
+    backends = {}
+
+    def lexical(cur, *args, **kwargs):
+        backends["text"] = cur.connection.get_backend_pid()
+        rows = text(cur, *args, **kwargs)
+        with sql(store) as writer:
+            writer.execute("UPDATE topics SET topic_name='changed' WHERE id='topic_db'")
+        changed.set()
+        assert reading.wait(2)
+        return rows
+
+    def semantic(cur, *args, **kwargs):
+        backends["vector"] = cur.connection.get_backend_pid()
+        assert changed.wait(2)
+        rows = vector(cur, *args, **kwargs)
+        reading.set()
+        assert rows[0].topic.topic_name == "release"
+        return rows
+
+    monkeypatch.setattr(store.db, "search_topics_by_fulltext", lexical)
+    monkeypatch.setattr(store.db, "search_topics_by_embedding", semantic)
+    hits, partial = store.recall(Scope("tenant", ("A",)), "release", VECTOR, None, 5)
+    assert hits and not partial
+    assert backends["text"] != backends["vector"]
+
+
+def test_snapshot_import_failure_uses_original_transaction(service, monkeypatch):
+    from memos.project_memory import store as module
+
+    monkeypatch.setenv("MEMOS_PROJECT_RETRIEVAL_TIME_SCALE", "20")
+    recall = service.store.recall
+    args = (Scope("tenant", ("A",)), "release", VECTOR, None, 5)
+    expected = recall(*args)
+    execute = module.execute_search
+    attempted = []
+
+    def fail_import(cur, operation, statement, params=None):
+        if operation == "import_snapshot":
+            attempted.append(operation)
+            params = ("missing-snapshot",)
+        return execute(cur, operation, statement, params)
+
+    monkeypatch.setattr(module, "execute_search", fail_import)
+    assert recall(*args) == expected
+    assert attempted == ["import_snapshot"]
+
+
+@pytest.mark.parametrize("count", [5, 20])
+def test_multi_space_inventory_query_with_saturated_document_topics(client, service, count):
+    """Same five rules per space, only the query changes. The embedder is a fixed fixture."""
+    spaces = [f"shop-{n}" for n in range(count)]
+    with sql(service.store) as cur:
+        cur.execute(
+            """
+            INSERT INTO spaces(id, project_id, space_name)
+            SELECT id, 'tenant', id FROM unnest(%s::text[]) id;
+            INSERT INTO topics(id, space_id, topic_name, topic_summary, topic_description, embedding)
+            SELECT id || '-' || n, id,
+                   CASE WHEN id = 'shop-0' AND n = 1 THEN 'inventory hold'
+                        ELSE repeat('retain ', 16) || 'documents' END, '', '',
+                   ARRAY[1.0, CASE WHEN id = 'shop-0' AND n = 1 THEN 0.5 ELSE 1.6 END, 0.0]::real[]::vector
+            FROM unnest(%s::text[]) id CROSS JOIN generate_series(1, 5) n;
+            INSERT INTO project_entries(id, topic_ids, space_id, entry_type, content, chat_time, embedding)
+            SELECT 'rule-' || id, ARRAY[id], space_id, 'decision', topic_name, now(), embedding
+            FROM topics WHERE space_id = ANY(%s)
+        """,
+            (spaces, spaces, spaces),
+        )
+    for query in ("inventory hold", "retain goods"):
+        response = search(client, query, space_ids=spaces, memory_limit_number=9)
+        assert response.status_code == 200
+        assert "degraded" not in response.json()
+        project = response.json()["data"]["project_mem"]
+        assert len(project["topics"]) == 9
+        assert project["topics"][0]["id"] == "shop-0-1"
+        assert "rule-shop-0-1" in {row["id"] for row in project["decisions"]}
+
+
+def test_turn_and_episode_vectors_can_use_spare_time_on_the_same_snapshot(service, monkeypatch):
+    import asyncio
+
+    monkeypatch.setenv("MEMOS_PROJECT_RETRIEVAL_TIME_SCALE", "1")
+
+    def slower(query):
+        def run(cur, *args, **kwargs):
+            cur.execute("SELECT pg_sleep(0.060)")
+            return query(cur, *args, **kwargs)
+
+        return run
+
+    db = service.store.db
+    scope = Scope("tenant", ("A",))
+    expected = asyncio.run(service.search(scope, "release", None, ["project"], 5))
+    assert "degraded" not in expected
+    for name in ("search_turns_by_embedding", "search_episodes_by_embedding"):
+        monkeypatch.setattr(db, name, slower(getattr(db, name)))
+    assert asyncio.run(service.search(scope, "release", None, ["project"], 5)) == expected
+
+
+def test_entry_lanes_share_details_and_decision_children(service, monkeypatch):
+    from memos.project_dbs import postgres_rows
+
+    store = service.store
+    with sql(store) as cur:
+        cur.execute("UPDATE project_entries SET embedding='[1,0,0]'")
+    search = Mock(wraps=postgres_rows.execute_search)
+    lookup = Mock(wraps=postgres_rows.execute_lookup)
+    monkeypatch.setattr(postgres_rows, "execute_search", search)
+    monkeypatch.setattr(postgres_rows, "execute_lookup", lookup)
+    hits, partial = store.recall(Scope("tenant", ("A",)), "release", VECTOR, None, 5, 0)
+    assert not partial
+    entries = {hit.data["id"]: hit for root in hits for hit in root.entries}
+    assert set(entries) == {"decision-1", "exp-1", "event-1"}
+    assert len(entries["decision-1"].decision.history) == 1
+    details = [c.args[3][0] for c in search.call_args_list if c.args[1] == "entry_details"]
+    assert len(details) == 1
+    assert sorted(details[0]) == sorted(entries)
+    for name in ("decision_children", "history_conflicts"):
+        assert sum(c.args[3] == name for c in lookup.call_args_list) == 1
+
+
+def test_build_search_entries_after_returning_connection(service, monkeypatch):
+    from memos.project_memory import store as module
+
+    store = service.store
+    transaction = store.db.transaction
+    active = set()
+    render = module._search_entry
+
+    @contextmanager
+    def track(*args, **kwargs):
+        with transaction(*args, **kwargs) as cur:
+            active.add(cur)
+            yield cur
+        active.remove(cur)
+
+    def checked(*args):
+        assert not active
+        return render(*args)
+
+    monkeypatch.setattr(store.db, "transaction", track)
+    monkeypatch.setattr(module, "_search_entry", checked)
+    hits, partial = store.recall(Scope("tenant", ("A",)), "release", VECTOR, None, 5, 0)
+    assert not partial and hits[0].entries
+
+
+def test_entry_similarity_excludes_noncompeting_pairs(service, monkeypatch):
+    from memos.project_memory import store as module
+
+    store = service.store
+    with sql(store) as cur:
+        cur.execute("UPDATE project_entries SET embedding='[1,0,0]'")
+    a, b, c = "decision-1", "event-1", "exp-1"
+    groups = [([(1.0, 0, {"id": key}) for key in ids], 1) for ids in ((a, b), (b, c), (a, b))]
+    choose = Mock(side_effect=lambda rows, limit, scores: rows)
+    monkeypatch.setattr(module, "_diverse_entries", choose)
+    with store.db.transaction() as cur:
+        store._diversify(cur, groups, ["A"])
+    assert choose.call_count == len(groups)
+    assert set(choose.call_args.args[2]) == {tuple(sorted((a, b))), tuple(sorted((b, c)))}
+
+
+def test_serial_episode_reads_combine_savepoint_commands(service, monkeypatch):
+    from memos.project_dbs import postgres
+
+    execute = Mock(wraps=postgres.execute_search)
+    monkeypatch.setattr(postgres, "execute_search", execute)
+    episodes = service.store.search_episodes(Scope("tenant", ("A",)), "release", VECTOR, 5, 0)
+    assert episodes
+    controls = [c.args[1] for c in execute.call_args_list if c.args[1] in {"savepoint", "release"}]
+    assert controls == ["savepoint", "savepoint"]
+
+
+def test_invalid_vector_only_entry_does_not_drop_fulltext_decisions(service):
+    store = service.store
+    with sql(store) as cur:
+        # An invalid Experience only in the vector branch must not invalidate text matches.
+        cur.execute(
+            "UPDATE project_entries SET embedding='[1,0,0]', extra='{}' WHERE entry_type='experience'"
+        )
+    hits, partial = store.recall(Scope("tenant", ("A",)), "release", VECTOR, None, 5, 0)
+    assert partial
+    assert {hit.data["id"] for root in hits for hit in root.entries} == {"decision-1", "event-1"}
+
+
+def test_stalled_sibling_leaves_time_to_load_completed_text_matches(service, monkeypatch):
+    from concurrent.futures import Future
+
+    from memos.project_memory import store as module
+
+    clock = time.monotonic()
+
+    class Stalled(Future):
+        def result(self, timeout=None):
+            nonlocal clock
+            clock += timeout
+            raise TimeoutError
+
+    store = service.store
+    monkeypatch.setattr(module, "monotonic", lambda: clock)
+    monkeypatch.setattr(store, "_start_vectors", lambda *_: Stalled())
+    hits, partial = store.recall(Scope("tenant", ("A",)), "release", VECTOR, None, 5, 0)
+    assert partial
+    assert {hit.data["id"] for root in hits for hit in root.entries} == {"decision-1", "event-1"}

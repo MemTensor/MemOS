@@ -11,7 +11,7 @@ import pytest
 from memos.project_dbs.postgres_writer import stable_entry_id
 from memos.project_memory.add_merge import prepare_merge
 from memos.project_memory.extract import experience
-from memos.project_memory.judge import LLMBackend, ModelError
+from memos.project_memory.judge import LLMBackend, ModelError, ModelOutputError, ModelRequestError
 from tests.project_memory.test_add_merge import _card_row, _experience_plan
 
 
@@ -55,9 +55,9 @@ def plan_with(*ids):
 
 def test_revised_experience_prompt():
     prompt = experience.prompt({"experience_limit": "123"})
-    assert "content 最多 123 字" in prompt
-    assert "同一问题的重试、纠正和复验合写一条" in prompt
-    assert prompt.count("## 输出\n") == 1 and "{inputs}" in prompt
+    assert "Limit content to 123 units" in prompt
+    assert "Combine retries, corrections and retests of the same problem" in prompt
+    assert prompt.count("## Output\n") == 1 and "{inputs}" in prompt
 
 
 def test_only_experience_merge_parses_arrays():
@@ -123,10 +123,13 @@ def test_prefilter_questions_cover_improvements_and_counterexamples(monkeypatch)
         spec = questions[f"same:{cid}"]
         assert spec["type"] == "noul"
         question = spec["question"]
-        assert f"`{cid}`" in question and "潜在的经验更新关系" in question
-        assert "补充、细化、改进或纠正" in question and "推翻旧经验" in question
-        assert "答 yes" in question and "答 no" in question
-        assert "unsure" not in question and "无法确定" not in question
+        assert f"`{cid}`" in question and "potential update" in question
+        assert (
+            "extends, refines, improves or corrects" in question
+            and "refute the existing practice" in question
+        )
+        assert "answer yes" in question and "answer no" in question
+        assert "unsure" not in question
 
 
 @pytest.mark.parametrize("setting", ["false", "0"])
@@ -159,26 +162,91 @@ def test_invalid_experience_prefilter_setting(monkeypatch):
         prepare_merge(Hub(lambda ids: [action("X")]), plan_with("X"))
 
 
-def test_bad_batch_only_retries_itself():
+def test_bad_batch_only_retries_itself(caplog):
+    caplog.set_level("INFO")
+
     def respond(ids):
         if len(ids) == 1:
             if hub.batches.count(ids) == 1:
-                return [action("out-of-batch")]
+                return [action("out-of-batch", "update")]
             return [action(ids[0])]
         return [action(None, "add")]
 
     hub = Hub(respond)
     change = prepare_merge(hub, plan_with(*map(str, range(11))))
     assert sorted(map(len, hub.batches)) == [1, 1, 10]
+    (issue,) = [r.message for r in caplog.records if "event=model_issue" in r.message]
+    assert "scope=exp.merge" in issue and "action=retry" in issue and "category=validation" in issue
+    assert "index=1" in issue and "count=1" in issue and "out-of-batch" not in caplog.text
     assert change["draft_entries"]["draft"]["entries"] == ["10"]
 
 
-@pytest.mark.parametrize(
-    "bad", [[], {}, [{"action": "update"}], [action("X", "update")], [action("X"), action("X")]]
-)
-def test_invalid_batch_fails_closed(bad):
-    with pytest.raises(ModelError):
-        prepare_merge(Hub(lambda _: bad), plan_with("X"))
+def assert_draft_inserted(result):
+    new_id = stable_entry_id("experience", "draft")
+    assert result["draft_entries"]["draft"]["entries"] == [new_id]
+    (row,) = [r for t in result["topics"] for r in t["append"]["experiences"]]
+    assert row["id"] == new_id and row["card"]["apply_steps"] == "先查连接池上限"
+
+
+@pytest.mark.parametrize("bad", [[], {}, [{"action": "update"}]])
+def test_invalid_batch_preserves_the_unmatched_draft(bad):
+    hub = Hub(lambda _: bad)
+    result = prepare_merge(hub, plan_with("X"))
+    assert hub.batches == [["X"], ["X"]]
+    assert_draft_inserted(result)
+
+
+def test_unparseable_experience_output_keeps_one_stable_draft_across_batches():
+    def invalid(_):
+        raise ModelOutputError("unparseable")
+
+    result = prepare_merge(Hub(invalid), plan_with(*map(str, range(11))))
+    assert_draft_inserted(result)
+
+
+def test_failed_request_propagates_with_batch_context_only(caplog):
+    def unavailable(_):
+        raise ModelRequestError("private-response")
+
+    hub = Hub(unavailable)
+    with caplog.at_level("INFO"), pytest.raises(ModelRequestError):
+        prepare_merge(hub, plan_with("private-card"))
+    assert len(hub.batches) == 1
+    (issue,) = [r.message for r in caplog.records if "event=model_issue" in r.message]
+    assert "scope=exp.merge" in issue and "category=request" in issue
+    assert "action=propagate" in issue and "index=0" in issue and "count=1" in issue
+    assert "private-" not in caplog.text
+
+
+@pytest.mark.parametrize(("op", "attempts"), [("confirm", 1), ("update", 2)])
+def test_rejected_actions_report_actual_attempts_without_card_ids(op, attempts, caplog):
+    hub = Hub(lambda _: [action("private-wrong", op)])
+    with caplog.at_level("INFO"):
+        change = prepare_merge(hub, plan_with("private-card"))
+    assert_draft_inserted(change)
+    issues = [r.message for r in caplog.records if "event=model_issue" in r.message]
+    assert len(issues) == len(hub.batches) == attempts
+    assert "action=fallback" in issues[-1] and f"call_attempt={attempts}" in issues[-1]
+    if attempts == 2:
+        assert "action=retry" in issues[0] and "call_attempt=1" in issues[0]
+        assert "Invalid experience action fallback" in caplog.text
+    assert "private-" not in caplog.text
+
+
+def test_duplicate_confirmation_is_applied_once():
+    hub = Hub(lambda _: [action("X"), action("X")])
+    result = prepare_merge(hub, plan_with("X"))
+    assert hub.batches == [["X"]]
+    assert len(result["topics"][0]["topic"]["experiences"][0]["sources"]) == 1
+
+
+def test_confirmation_keeps_manual_experience_text():
+    plan = plan_with("X")
+    for assignment in plan["assignments"]:
+        assignment["topic"]["experiences"][0]["manual_content"] = "Edited summary"
+    result = prepare_merge(Hub(lambda _: [action("X")]), plan)
+    saved = result["topics"][0]["topic"]["experiences"][0]
+    assert saved["sources"] and saved["manual_content"] == "Edited summary"
 
 
 def test_multiple_oppositions_keep_both_records_and_only_one_new_card():
@@ -243,7 +311,10 @@ def test_each_draft_sees_previous_changes_in_time_order():
     (row,) = result["topics"][0]["topic"]["experiences"]
     assert hub.seen == [[stable_entry_id("experience", "draft")]]
     assert len(row["sources"]) == 2
-    assert result["draft_entries"]["draft"] == result["draft_entries"]["later"]
+    assert (
+        result["draft_entries"]["draft"]["entries"] == result["draft_entries"]["later"]["entries"]
+    )
+    assert result["draft_entries"]["later"]["modifications"] == {}
 
 
 def test_recalled_old_card_keeps_original_membership_and_citation():
@@ -389,11 +460,12 @@ def test_guarded_update_and_match_in_one_batch_still_create_one_pending_card():
     assert new["exp_status"] == "candidate"
 
 
-def test_missing_target_after_batch_retry_falls_back_to_one_add():
+def test_missing_confirm_target_saves_the_draft_without_retry():
     hub = Hub(lambda ids: [action("unknown")])
     changes = prepare_merge(hub, plan_with("X"))
-    assert hub.batches == [["X"], ["X"]]
-    assert changes["draft_entries"]["draft"]["entries"] == [stable_entry_id("experience", "draft")]
+    assert hub.batches == [["X"]]
+    assert_draft_inserted(changes)
+    assert not changes["topics"][0]["topic"]["experiences"][0]["sources"]
 
 
 def test_update_keeps_null_fields_and_archives_previous_why():
@@ -423,7 +495,7 @@ def test_update_keeps_null_fields_and_archives_previous_why():
 
 @pytest.mark.parametrize("field", ["anchors", "status", "signal", "confidence"])
 def test_s4_rejects_model_written_system_fields(field):
-    from memos.project_memory.merge_experience import _validate_batch
+    from memos.project_memory.merge_experience import _validate_action
 
     proposal = action("X", "update")
     proposal["card"] = {
@@ -435,10 +507,10 @@ def test_s4_rejects_model_written_system_fields(field):
         "why": None,
         "validation": None,
     }
-    assert _validate_batch([proposal], {"X"}) == [proposal]
+    _validate_action(proposal)
     proposal["card"][field] = []
     with pytest.raises(ModelError):
-        _validate_batch([proposal], {"X"})
+        _validate_action(proposal)
 
 
 def test_weak_update_can_add_a_boundary_but_cannot_replace_verified_evidence():

@@ -15,7 +15,36 @@ const digest = (value: string | Buffer) => createHash('sha256').update(value).di
 const backgroundKinds = new Set(['codex-auto-review', 'next_user_message', 'next-user-message', 'suggest_next_user_message', 'composer_prediction', 'composer-prediction', 'title_generation', 'title-generation', 'prompt_suggestion', 'prompt-suggestion']);
 const controlItems = new Set(['configuration_update', 'additional_tools', 'compaction', 'compaction_summary', 'ContextCompaction']);
 const controlRows = new Set(['world_state', 'token_usage_record', 'inter_agent_communication_metadata', 'compacted']);
-const controlEvents = new Set(['token_count', 'thread_settings_applied', 'agent_reasoning', 'agent_reasoning_raw_content', 'agent_message_delta', 'agent_reasoning_delta', 'agent_reasoning_raw_content_delta', 'item_started']);
+const controlEvents = new Set(['token_count', 'raw_response_completed', 'thread_settings_applied', 'agent_reasoning', 'agent_reasoning_raw_content', 'agent_message_delta', 'agent_reasoning_delta', 'agent_reasoning_raw_content_delta', 'item_started']);
+
+// Recognize new accounting events by their entire shape. Never infer that an
+// unknown event with message, tool, or execution fields is safe to discard.
+const metricFields = new Set(['metrics', 'usage', 'token_usage', 'duration_ms', 'elapsed_ms']);
+const metricIds = new Set(['type', 'id', 'turn_id', 'response_id', 'request_id']);
+function accountingOnly(payload: Record<string, unknown>) {
+    let metric = false;
+    for (const [key, value] of Object.entries(payload)) {
+        if (metricIds.has(key) && typeof value === 'string') continue;
+        if (!metricFields.has(key)) return false;
+        if (typeof value === 'number') metric = true;
+        else {
+            const values = Object.values(object(value));
+            if (!values.length || !values.every(n => typeof n === 'number')) return false;
+            metric = true;
+        }
+    }
+    return metric;
+}
+
+// Older readers persisted gaps for control events they did not recognize. Reparse
+// only affected files on restore so other gaps still require source evidence.
+function hasObsoleteControlGap(snapshot: CodexSnapshot) {
+    const obsolete = (gap: string) => {
+        const match = /^unknown_event:event_msg:([^:]+):\d+$/.exec(gap);
+        return !!match && controlEvents.has(match[1]!);
+    };
+    return snapshot.gaps.some(obsolete) || snapshot.turns.some(turn => turn.gaps.some(obsolete));
+}
 
 function initialState(sourcePath = ''): CodexParserState {
     return { snapshot: { nativeSessionId: '', cwd: '', sourceKind: 'unknown', sourcePath, turns: [], gaps: [] }, pending: [], lineNumber: 0 };
@@ -307,6 +336,10 @@ function consume(state: CodexParserState, value: unknown, ordinal: number): void
         // The event_msg text is a legacy mirror; response_item provides canonical assistant content.
         item = { ...payload, type: 'message', role: 'assistant', content: payload.message };
     } else if (raw.type !== 'response_item') {
+        if (raw.type === 'event_msg' && accountingOnly(payload)) {
+            state.ignoredMetricEvents = (state.ignoredMetricEvents ?? 0) + 1;
+            return;
+        }
         addGap(state, `unknown_event:${String(raw.type)}:${String(payload.type ?? '')}:${ordinal}`, findTurn(state, explicitTurn ?? state.activeTurnId));
         return;
     }
@@ -405,6 +438,7 @@ export async function readCodexRollout(path: string, previous?: CodexReaderState
         if (!stat.isFile()) throw new Error('Expected a regular Codex rollout file');
         const fileIdentity = `${stat.dev}:${stat.ino}`;
         let reusable = previous?.version === codexReaderVersion && previous.fileIdentity === fileIdentity && previous.byteOffset <= stat.size && !(stat.size === previous.observedSize && stat.mtimeMs !== previous.modifiedAt);
+        if (reusable && previous && !unchangedSnapshot && hasObsoleteControlGap(previous.parser.snapshot)) reusable = false;
         if (reusable && previous) {
             const prefix = await bytes(handle, 0, previous.prefixLength);
             const tail = await bytes(handle, previous.byteOffset - previous.tailLength, previous.tailLength);

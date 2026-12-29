@@ -33,7 +33,7 @@ from memos.project_dbs.exceptions import (
 from memos.project_dbs.exceptions import VersionConflictError as StorageVersionConflict
 from memos.project_dbs.item import AddOutcome, TopicChangeSet, TopicUpdate
 from memos.project_dbs.postgres_writer import (
-    experience_content,
+    entry_content,
     refresh_topic_ranks,
     write_change_set,
     write_unfiled_entries,
@@ -41,7 +41,7 @@ from memos.project_dbs.postgres_writer import (
 
 from .add_evidence import message_witnesses, text_at
 from .add_identity import MessageIndex
-from .add_index import embedding_text, projection_key, topic_item_content
+from .add_index import embedding_text, projection_key
 from .add_layout import (
     ENTRY_FIELDS,
     aware_time,
@@ -58,7 +58,8 @@ from .add_store import (
     PERSISTENT_KEYS,
     json_value,
     load_episode,
-    read_space,
+    load_episode_header,
+    lock_batch_jobs,
 )
 from .config import s4_settings
 from .decision_evidence import (
@@ -69,7 +70,11 @@ from .decision_evidence import (
     member_support,
 )
 from .decision_status import apply_status
+from .entry_conflicts import lock_space, snapshot_progress
 from .entry_groups import fence_lanes
+from .entry_progress import _failed_drafts
+from .entry_quota import formation_errors
+from .publication_locks import lock_publication, publish_with_fallback
 from .types import time_key
 
 
@@ -172,12 +177,13 @@ def _assert_witnesses(cursor: Any, episode: dict) -> None:
         primary = []
         for ref in refs:
             # Timeline also stored the sequence on the draft before refs carried it.
+            lookup_ref = ref
             seq = draft.get("message_seq")
             if seq is not None:
                 if ref.get("message_seq", seq) != seq:
                     raise DraftWitnessError("Draft and source disagree on message sequence")
-                ref = {**ref, "message_seq": seq}
-            row = _witness(rows, ref, draft["quote"], episode["id"])
+                lookup_ref = {**ref, "message_seq": seq}
+            row = _witness(rows, lookup_ref, draft["quote"], episode["id"])
             if row is None or row["role"] == "system":
                 raise DraftWitnessError("Draft source must be a non-system message in its Episode")
             primary.append(row)
@@ -237,6 +243,24 @@ def _check_scope(edit: dict, space: str) -> None:
         raise EpisodeFenceError("ChangeSet Topic is outside the Episode Space")
 
 
+def _failed_episodes(changes: dict, failures: list[dict]) -> set[str]:
+    """Two Episodes may address the same row and have different outcomes."""
+    return {
+        eid
+        for draft in _failed_drafts(changes, failures)
+        if (eid := changes["draft_entries"][draft["draft_id"]].get("episode_id"))
+    }
+
+
+class OverviewProjectionChangedError(StaleSnapshot):
+    """Only the sibling field of a combined Topic vector changed."""
+
+    def __init__(self, field: str, value: str):
+        super().__init__("Rebuild the Topic vector with its latest sibling field")
+        self.field = field
+        self.value = value
+
+
 def _write_topics(
     cursor: Any, changeset: dict, scoped: dict[str, dict], accept_time: Any, key: str
 ) -> tuple[dict[str, str], list[str], list[dict]]:
@@ -283,6 +307,17 @@ def _write_topics(
             stale = "metadata_basis" in edit and (
                 renamed or edit["metadata_basis"] != metadata_basis(base)
             )
+            field = changeset.get("overview_field")
+            if field and stale and not renamed:
+                # Each generator owns one column. Never restore its input copy of the
+                # sibling. A vector, however, belongs to the exact pair of texts.
+                current = metadata_basis(base)
+                stale = edit["metadata_basis"][field] != current[field]
+                if not stale:
+                    sibling = "topic_description" if field == "topic_summary" else "topic_summary"
+                    if edit.get("embedding") is not None:
+                        raise OverviewProjectionChangedError(sibling, current[sibling])
+                    edit["topic"][sibling] = old[sibling] = current[sibling]
             if (
                 base.get("extra", {}).get("topic_embedding_model_id")
                 or base.get("embedding_model_id")
@@ -343,7 +378,8 @@ def _write_topics(
         failures.extend(fence_lanes(cursor, changeset, updates, change_set.updates, committed))
     for edit, create in zip(creates, change_set.creates, strict=True):
         _stamp_entries(create.entries, edit.get("embedding_model_id"))
-    failed = {eid for failure in failures for eid in failure["entry_ids"]}
+    skip_repairs = {eid for failure in failures for eid in failure["entry_ids"]}
+    skip_repairs.update(e.id for u in change_set.updates for e in u.upsert_entries)
     for edit, update in zip(updates, change_set.updates, strict=True):
         if update.delete_entry_ids:
             # The storage delete removes the whole row. Unlink shared entries only
@@ -358,7 +394,7 @@ def _write_topics(
             ]
         _stamp_entries(update.upsert_entries, edit.get("embedding_model_id"))
         _retain_vectors(cursor, update, edit.get("basis") or committed[update.topic_id])
-        _repair_vectors(cursor, edit, update, committed[update.topic_id], failed)
+        _repair_vectors(cursor, edit, committed[update.topic_id], skip_repairs, lanes=lanes)
     try:
         results = write_change_set(
             cursor,
@@ -394,6 +430,8 @@ def _write_topics(
             from .entry_groups import apply_groups
 
             affected = apply_groups(cursor, space, batch, ids, scoped, failures)
+            for draft_id, targets in batch.get("join_results", {}).items():
+                changeset["draft_entries"][draft_id]["entries"] = targets
         else:
             affected = apply_status(cursor, space, batch, ids, scoped)
         if affected:
@@ -402,11 +440,7 @@ def _write_topics(
     if "publishing" in changeset:
         blocked.update(set(ids) - set(changeset["publishing"]))
     failed_ids = {key for f in failures for key in f["entry_ids"]}
-    failed_episodes = {
-        item.get("episode_id")
-        for item in changeset.get("draft_entries", {}).values()
-        if failed_ids.intersection(item["entries"])
-    }
+    failed_episodes = _failed_episodes(changeset, failures)
     for edit in edits:
         tid = edit["topic"]["id"]
         base = committed.get(tid, {})
@@ -451,6 +485,18 @@ def _write_topics(
         changeset["published_before_overview"] = [
             tid for tid in pending if committed.get(tid, {}).get("committed_at")
         ]
+    # Formation has no final carrier receipt for the other member Episodes.
+    # Record a skipped draft under its locked owner when publishing its lane.
+    for eid in {
+        item["episode_id"]
+        for item in changeset.get("draft_entries", {}).values()
+        if "rejection_reason" in item and item.get("episode_id") in scoped
+    } - {changeset.get("episode_id")}:
+        episode = scoped[eid]
+        receipt = dict(episode["result"])
+        _decision_skips(receipt, changeset, episode)
+        if receipt != episode["result"]:
+            cursor.execute(sql.MERGE_ORGANIZE_RESULT, (json_value({"receipt": receipt}), eid))
     created = (changeset.get("attachment") or {}).get("created_topic_ids")
     return (
         ids,
@@ -464,39 +510,42 @@ def _stamp_entries(entries: list, model: str | None) -> None:
     for entry in entries:
         if not entry.embedding or not model:
             continue
-        if entry.entry_type == "experience":
-            text = experience_content(entry.extra.card)
-        elif entry.entry_type == "decision":
+        if entry.entry_type == "decision":
             text = decision_text(
                 {"subject": getattr(entry.extra, "subject", None), "content": entry.content}
             )
         else:
-            text = entry.content
+            text = entry_content(entry)
         key = projection_key(text, model, len(entry.embedding))
         entry.extra = entry.extra.model_copy(update={"_projection_key": key})
 
 
-def _repair_vectors(cursor: Any, edit: dict, update: TopicUpdate, base: dict, failed: set) -> None:
-    """Backfill unchanged rows omitted from the writer, fenced by the original version."""
+def _repair_vectors(cursor: Any, edit: dict, base: dict, skip: set, *, lanes: bool) -> None:
+    """Backfill unchanged rows fenced by the version and content read before embedding."""
     vectors = edit.get("item_embeddings")
     model = edit.get("embedding_model_id")
     if not vectors or not model:
         return
     basis = edit.get("basis") or base
-    skip = failed.union(e.id for e in update.upsert_entries)
+    # A same-model backfill is optional for rows outside this operation.
+    # Drop a superseded repair before SQL, retaining the final row guard.
+    versions = _entry_versions(base) if lanes and model == base.get("embedding_model_id") else None
     repairs = []
     for kind, field in ENTRY_FIELDS:
         for item in basis.get(field) or []:
             eid = item["id"]
             if eid in skip or eid not in vectors:
                 continue
-            text = embedding_text(kind, item)
+            if versions is not None and versions.get(eid) != item["row_version"]:
+                continue
+            text = embedding_text(kind, item, repair=True)
             vector = vectors[eid]
             repairs.append(
                 {
                     "id": eid,
                     "version": item["row_version"],
-                    "content": topic_item_content(kind, item),
+                    "expected_content": item.get("content"),
+                    "new_content": text if kind == "experience" else None,
                     "key": projection_key(text, model, len(vector_values(vector))),
                     "vector": vector,
                 }
@@ -505,6 +554,8 @@ def _repair_vectors(cursor: Any, edit: dict, update: TopicUpdate, base: dict, fa
         cursor.execute(sql.SET_ENTRY_VECTORS, (json_value(repairs), base["space_id"], base["id"]))
         if cursor.rowcount != len(repairs):
             raise StaleSnapshot("Entry changed before vector repair")
+        # Shared entries appear in multiple Topics. Don't compare against our own write.
+        skip.update(row["id"] for row in repairs)
 
 
 def _entry_vector_model(cursor: Any, edit: dict, base: dict) -> str | None:
@@ -526,12 +577,7 @@ def _retain_vectors(cursor: Any, update: TopicUpdate, basis: dict) -> None:
     targets = {}
     for entry in update.upsert_entries:
         if entry.id and entry.embedding is None and entry.status == 0:
-            content = (
-                experience_content(entry.extra.card)
-                if entry.entry_type == "experience"
-                else entry.content
-            )
-            targets[entry.id] = entry, content
+            targets[entry.id] = entry, entry_content(entry)
         if entry.entry_type == "decision":
             targets.update(
                 {c.id: (c, c.content) for c in entry.conflicts if c.id and c.embedding is None}
@@ -582,6 +628,10 @@ def _check_projection_basis(edit: dict, basis: dict, base: dict, *, lanes: bool)
     # an incremental batch under a different model or silently mix two rebuilds.
     if base.get("embedding_model_id") != basis.get("embedding_model_id"):
         raise ProjectionConflictError("Entry vector model changed before commit")
+    if lanes and model == base.get("embedding_model_id"):
+        # Upserts are fenced per entry and _retain_vectors reads the current
+        # matching vector. No vector from an unrelated row is being reinstalled.
+        return
     if model != base.get("embedding_model_id") and _entry_versions(base) != _entry_versions(basis):
         raise StaleSnapshot("Entry set changed during model switch")
     current = base.get("projection_keys") or {}
@@ -599,7 +649,7 @@ def _update(cursor: Any, committed: dict, edit: dict, *, lanes: bool = False) ->
         raise StaleSnapshot("A target Topic changed while preparing this Episode")
     if basis := edit.get("basis"):
         _check_projection_basis(edit, basis, base, lanes=lanes)
-    # Both Add paths hold the Space lock. A changed overview must be regenerated
+    # Both Add paths hold the target Topic. A changed overview must be regenerated
     # outside the transaction; unrelated entry writes do not invalidate this proposal.
     if not lanes and "metadata_basis" in edit and edit["metadata_basis"] != metadata_basis(base):
         raise StaleSnapshot("Topic overview changed before commit")
@@ -622,7 +672,7 @@ def _update(cursor: Any, committed: dict, edit: dict, *, lanes: bool = False) ->
 
 
 def _bound_episodes(cursor: Any, changes: dict, plan: dict | None) -> dict:
-    """Check that Stage 4 writes exactly the already assigned Episodes and Topics."""
+    """Verify each S4 binding, reusing only rows locked in this publication transaction."""
     if not plan or plan["attachment"] != changes["attachment"]:
         raise StaleSnapshot("Entry work does not own these Stage 3 assignments")
     targets = {
@@ -637,12 +687,30 @@ def _bound_episodes(cursor: Any, changes: dict, plan: dict | None) -> dict:
     recalled = set(changes.get("recalled_topic_ids") or [])
     for tid, edit in edits.items():
         # A shared insert is written by one Topic on behalf of the whole Episode.
-        prior = {row["id"] for row in (edit.get("basis") or {}).get("experiences", [])}
+        prior = {row["id"]: row for row in (edit.get("basis") or {}).get("experiences", [])}
         for row in edit["topic"].get("experiences", []):
             if row["id"] in prior or not row.get("topic_ids"):
                 continue
-            eid = (row.get("sources") or [{}])[0].get("segment_id")
             members = row["topic_ids"]
+            if parent := prior.get(row.get("split_from")):
+                # A scoped copy inherits older sources. Only the new operation
+                # needs an Episode in this commit, and cannot expand the parent's scope.
+                witnesses = row["sources"][len(parent.get("sources") or []) :]
+                # A pinned historical edit appends its own witness without
+                # changing the live card. Inherited history cannot authorize it.
+                revisions = (row.get("history") or [])[len(parent.get("history") or []) :]
+                witnesses.extend(r.get("source") for r in revisions if r.get("parent_revision_id"))
+                if (
+                    tid in members
+                    and set(members) < set(parent.get("topic_ids") or [])
+                    and witnesses
+                    and all(
+                        isinstance(s, dict) and s.get("segment_id") in scoped_ids for s in witnesses
+                    )
+                ):
+                    continue
+                raise EpisodeFenceError("Experience split exceeds its source scope")
+            eid = (row.get("sources") or [{}])[0].get("segment_id")
             if tid not in members or any(eid not in targets.get(t, ()) for t in members):
                 raise EpisodeFenceError("Shared experience exceeds its Episode assignments")
         if tid in targets:
@@ -654,8 +722,7 @@ def _bound_episodes(cursor: Any, changes: dict, plan: dict | None) -> dict:
         ):
             raise EpisodeFenceError("Entry work touches a Topic it was not assigned")
 
-    cursor.execute(sql.BOUND_TOPICS, (changes["space_id"], list(targets)))
-    present = {row["id"] for row in cursor.fetchall()}
+    present = lock_publication(cursor, changes, set(targets))
     moved = {
         update["episode_id"]
         for update in changes.get("staged_updates") or []
@@ -666,7 +733,8 @@ def _bound_episodes(cursor: Any, changes: dict, plan: dict | None) -> dict:
         if tid not in present:
             raise EpisodeFenceError("An attached Topic no longer exists in this Space")
         for eid in eids:
-            ep = load_episode(cursor, eid, lock=True)
+            # Load witnesses after locking the Topics. Each binding still needs its own check.
+            ep = scoped.get(eid) or load_episode(cursor, eid, lock=True)
             if ep is None or ep["space_id"] != changes["space_id"]:
                 raise EpisodeFenceError("Episode no longer belongs to its assigned Topic")
             # A Formation moved a staged Episode: its Topic is bound here, with its entries
@@ -766,6 +834,8 @@ def _write_staged_updates(
             "attempts": update["attempts"],
             "moved_to": target,
         }
+        if update.get("deferred"):
+            staged["deferred"] = True
         # Detached plans and their retry budget live on just one batch member.
         # Let the others find it by primary key while their receipts are pending.
         attachment = changes.get("attachment")
@@ -780,6 +850,26 @@ def _write_staged_updates(
         # the receipt; only then does its Topic become part of the Episode.
         end = AddOutcome.STAGED if update["status"] in ("active", "moved") else AddOutcome.SKIPPED
         _set_staged(cursor, update["episode_id"], staged, end, None, now)
+
+
+def _decision_skips(receipt: dict, changes: dict, episode: dict) -> set[str]:
+    """Persist terminal decisions by draft, outside the retryable entries_failed list."""
+    prior = episode["result"]
+    rejected = dict(prior.get("rejected_decisions", {}))
+    failed = dict(prior.get("failed_decisions", {}))
+    for did, item in changes.get("draft_entries", {}).items():
+        if item.get("episode_id") != episode["id"] or "rejection_reason" not in item:
+            continue
+        if code := item.get("failure_code"):
+            failed[did] = code
+        else:
+            rejected[did] = item["rejection_reason"]
+    if rejected:
+        receipt["rejected_decisions"] = rejected
+    if failed:
+        receipt["failed_decisions"] = failed
+        receipt["warnings"] = list(dict.fromkeys([*receipt.get("warnings", []), *failed.values()]))
+    return rejected.keys() | failed.keys()
 
 
 def _finalize_episode(
@@ -799,15 +889,7 @@ def _finalize_episode(
         merged.update(changes.get("merged_draft_ids", []))
         if merged:
             receipt["merged_draft_ids"] = sorted(merged)
-    # A sibling entry may need a retry after this draft has already been judged.
-    rejected = dict(episode["result"].get("rejected_decisions", {}))
-    rejected.update(
-        (did, item["rejection_reason"])
-        for did, item in changes.get("draft_entries", {}).items()
-        if item.get("episode_id") == episode["id"] and "rejection_reason" in item
-    )
-    if rejected:
-        receipt["rejected_decisions"] = rejected
+    skipped = _decision_skips(receipt, changes, episode)
     persist: dict[str, Any] = {"receipt": receipt}
     if changes.get("lanes"):
         # Which entry types were committed and which are switched off (PROJECT_MEMORY_ENTRY_TYPES).
@@ -817,8 +899,8 @@ def _finalize_episode(
     if (
         stage
         and not linked
-        and rejected
-        and all(d["draft_id"] in rejected for d in episode["drafts"])
+        and skipped
+        and all(d["draft_id"] in skipped for d in episode["drafts"])
     ):
         receipt["outcome"] = "skipped"
     elif stage and not linked:
@@ -832,6 +914,8 @@ def _finalize_episode(
             "awaiting_formation": not update,
             "moved_to": None,
         }
+        if not update and "participant_topic_count" in stage:
+            persist["staged"]["participant_topic_count"] = stage["participant_topic_count"]
         if persist["staged"]["status"] in ("archived", "long_unassigned"):
             receipt["outcome"] = "skipped"
     # The stage itself is the queue's (advance_job); this is the receipt. The outcome is
@@ -861,12 +945,7 @@ def _receipt_moved(
     failures: list[dict] | None = None,
 ) -> None:
     """Publish all assigned Topics together, keeping failed Episodes' stand-ins for retry."""
-    failed = {key for f in failures or () for key in f.get("entry_ids", ())}
-    pending = {
-        item.get("episode_id")
-        for item in changes.get("draft_entries", {}).values()
-        if failed.intersection(item["entries"])
-    }
+    pending = _failed_episodes(changes, failures or [])
     recalled = set(changes.get("recalled_topic_ids", ()))
     destinations: dict[str, list[str]] = {}
     for edit in changes["topics"]:
@@ -885,8 +964,8 @@ def _receipt_moved(
 
 
 def _advance_formation(cursor: Any, space: str, now: Any) -> None:
-    """Advance the Formation version and the interval clock for this Space."""
-    cursor.execute(sql.ADVANCE_FORMATION, (now, space))
+    """Record the last Formation time for this Space."""
+    cursor.execute(sql.ADVANCE_FORMATION, (now, space, now))
 
 
 def _settled(changes: dict) -> dict:
@@ -921,10 +1000,12 @@ def commit_changeset(cursor: Any, episode_id: str, changeset: dict, *, key: str)
     if changeset["episode_id"] != episode_id:
         raise EpisodeFenceError("ChangeSet belongs to a different Episode")
     # Lock in the same order as Space clear.
-    scope = read_space(cursor, space, lock=True)
+    scope = lock_space(cursor, space, episode_id, "commit", shared=True)
     if scope is None:
         raise EpisodeFenceError("Space no longer exists")
-    current = load_episode(cursor, episode_id, lock=True)
+    attached = bool(changeset.get("attachment"))
+    load = load_episode_header if attached else load_episode
+    current = load(cursor, episode_id, lock=True)
     if current is None or current["space_id"] != space:
         raise EpisodeFenceError("Episode no longer exists in this Space")
     if current["commit_key"] == key:
@@ -936,15 +1017,17 @@ def commit_changeset(cursor: Any, episode_id: str, changeset: dict, *, key: str)
         return _finalize_episode(cursor, _settled(changeset), current, key, {}, [], now)
     _fence(scope, current["accept_time"])
     formation = changeset["formation"]
-    attached = bool(changeset.get("attachment"))
-    if formation and not attached and scope["formation_version"] != formation["version"]:
-        raise StaleSnapshot("Default Topic Formation changed during preparation")
-
     if attached:
         scoped = _bound_episodes(cursor, changeset, current["topic_plan"])
-        scoped.setdefault(current["id"], current)
+        if episode_id not in scoped:
+            # A legacy carrier can own a plan without being assigned to one of its Topics.
+            carrier = load_episode(cursor, episode_id, lock=True)
+            if not carrier or carrier["space_id"] != space:
+                raise EpisodeFenceError("Episode no longer exists in this Space")
+            scoped[episode_id] = carrier
     else:
         scoped = _staged_episodes(cursor, changeset, current)
+        lock_publication(cursor, changeset, set())
     # Formation merges several Episodes: the change set is as old as the earliest.
     accepted = min((row["accept_time"] for row in scoped.values()), key=time_key)
     if scope["clear_time"] is not None and scope["clear_time"] >= accepted:
@@ -957,7 +1040,7 @@ def commit_changeset(cursor: Any, episode_id: str, changeset: dict, *, key: str)
     ids, created, failures = _write_topics(cursor, changeset, scoped, accepted, key)
     if attached and (failures or changeset.get("pending_overviews")):
         return _partial(
-            cursor, current["topic_plan"], changeset, failures, episode_id, "topic_plan"
+            cursor, current["topic_plan"], changeset, failures, episode_id, "topic_plan", now
         )
     if attached:
         _receipt_moved(cursor, changeset, ids, now, skip=current["id"], failures=failures)
@@ -966,11 +1049,9 @@ def commit_changeset(cursor: Any, episode_id: str, changeset: dict, *, key: str)
         if formation:
             _advance_formation(cursor, space, now)
     if failures and changeset.get("merged_draft_ids"):
-        failed_ids = {eid for failure in failures for eid in failure.get("entry_ids", [])}
+        failed_drafts = {d["draft_id"] for d in _failed_drafts(changeset, failures)}
         changeset["merged_draft_ids"] = [
-            did
-            for did in changeset["merged_draft_ids"]
-            if failed_ids.isdisjoint(changeset["draft_entries"][did]["entries"])
+            did for did in changeset["merged_draft_ids"] if did not in failed_drafts
         ]
     receipt = _finalize_episode(cursor, changeset, current, key, ids, created, now)
     if failures:
@@ -982,42 +1063,62 @@ def commit_changeset(cursor: Any, episode_id: str, changeset: dict, *, key: str)
     return receipt
 
 
-def _partial(cursor, plan, changes, failures, owner, field, now=None):
+def _partial(cursor, plan, changes, failures, owner, field, now, *, previous_hot=None):
     from .entry_hot import registration
     from .entry_progress import advance_plan
 
     remaining = advance_plan(plan, changes, failures)
+    snapshots = snapshot_progress(remaining, changes, now.timestamp())
     payload = {field: remaining}
     if field == "formation_plan":
         payload["s4_hot"] = registration(
             changes,
             failures,
             changes.get("hot_until") or now.timestamp() + s4_settings().hot_seconds,
+            previous=previous_hot,
+            now=now.timestamp(),
         )
     cursor.execute(sql.MERGE_ORGANIZE_RESULT, (json_value(payload), owner))
     return {
         "topic_ids": [],
         "entries_failed": failures,
         "remaining_plan": remaining,
+        **snapshots,
         "pending_overviews": changes.get("pending_overviews", []),
+        "waiting_overviews": changes.get("waiting_overviews", []),
         "metadata_failed": changes.get("metadata_failed")
         or any(e.get("metadata_failed") for e in changes["topics"]),
     }
 
 
 def commit_formation(store: PostgresAddStore, changeset: dict) -> dict:
-    """Write a Space-level Formation that no new Episode carries, under the Space gate."""
+    """Write a detached Formation and its receipts in one transaction."""
+    return publish_with_fallback(
+        changeset, lambda exclusive: _commit_formation(store, changeset, exclusive)
+    )
+
+
+def _commit_formation(store: PostgresAddStore, changeset: dict, exclusive: bool) -> dict:
+    from .formation_run import check_formation_session
+
     space = changeset["space_id"]
     formation = changeset.get("formation")
     if changeset.get("episode_id") is not None or not formation:
         raise EpisodeFenceError("Space Formation needs a ChangeSet without a carrier Episode")
     with store.transaction() as cursor:
-        scope = read_space(cursor, space, lock=True)
+        scope = lock_space(
+            cursor,
+            space,
+            (changeset.get("attachment") or {}).get("owner"),
+            "formation",
+            shared=not exclusive,
+        )
         if scope is None:
             raise EpisodeFenceError("Space no longer exists")
         attachment = changeset.get("attachment")
         if attachment:
-            owner = load_episode(cursor, attachment["owner"], lock=True)
+            lock_batch_jobs(cursor, space, attachment["owner"], changeset)
+            owner = load_episode_header(cursor, attachment["owner"], lock=True)
             if owner is None or owner["space_id"] != space:
                 raise EpisodeFenceError("Detached Formation owner no longer exists")
             _fence(scope, owner["accept_time"])
@@ -1025,6 +1126,32 @@ def commit_formation(store: PostgresAddStore, changeset: dict) -> dict:
             completed = data.get("formation_entry_receipt") or {}
             if completed.get("key") == attachment["key"]:
                 return completed["result"]
+            scoped = _bound_episodes(cursor, changeset, data.get("formation_plan"))
+        else:
+            scoped = _staged_episodes(cursor, changeset)
+            if planning_owner := changeset.get("planning_owner"):
+                # Waiting for a staged row may have outlived the planning lease.
+                cursor.execute(
+                    sql.PLANNING_HELD, (planning_owner, space, changeset["planning_token"])
+                )
+                if not cursor.fetchone():
+                    raise StaleSnapshot("Formation planning lost ownership")
+        check_formation_session(space, cur=cursor)
+        now = scope["commit_clock"]
+        for row in scoped.values():
+            _fence(scope, row["accept_time"])
+            _assert_witnesses(cursor, row)
+        ids, created, failures = {}, [], []
+        if changeset["topics"]:
+            accepted = min((row["accept_time"] for row in scoped.values()), key=time_key)
+            if not attachment:
+                raise EpisodeFenceError("Formation must attach its Topics before publication")
+            ids, created, failures = _write_topics(
+                cursor, changeset, scoped, accepted, attachment["key"]
+            )
+        if attachment:
+            # Recheck after the Topic and Entry waits, before replacing the
+            # owner's token with a partial or final receipt.
             if data.get("formation_run"):
                 token = changeset.get("formation_token")
                 cursor.execute(
@@ -1032,21 +1159,13 @@ def commit_formation(store: PostgresAddStore, changeset: dict) -> dict:
                 )
                 if not cursor.fetchone():
                     raise StaleSnapshot("Formation lost ownership")
-            scoped = _bound_episodes(cursor, changeset, data.get("formation_plan"))
-        else:
-            if scope["formation_version"] != formation["version"]:
-                raise StaleSnapshot("Default Topic Formation changed during preparation")
-            scoped = _staged_episodes(cursor, changeset)
-        now = scope["commit_clock"]
-        for row in scoped.values():
-            _fence(scope, row["accept_time"])
-            _assert_witnesses(cursor, row)
-        key = f"formation:{space}:{formation['version']}"
-        ids, created, failures = {}, [], []
-        if changeset["topics"]:
-            accepted = min((row["accept_time"] for row in scoped.values()), key=time_key)
-            ids, created, failures = _write_topics(cursor, changeset, scoped, accepted, key)
-        if attachment:
+            # Record only the affected member. A sibling can have its own
+            # successful Topic even while this batch still has pending writes.
+            errors = formation_errors(data["formation_plan"])
+            for eid in scoped.keys() & errors.keys():
+                cursor.execute(
+                    sql.MERGE_ORGANIZE_RESULT, (json_value({"formation_error": errors[eid]}), eid)
+                )
             # Detached Formation has no repair job. Its existing retry loop must re-read
             # stale rows before any temporary cards or receipts are removed.
             if failures or changeset.get("pending_overviews"):
@@ -1078,6 +1197,7 @@ def commit_formation(store: PostgresAddStore, changeset: dict) -> dict:
                     attachment["owner"],
                     "formation_plan",
                     now,
+                    previous_hot=data.get("s4_hot"),
                 )
             _receipt_moved(cursor, changeset, ids, now, skip=None)
             for eid, row in scoped.items():
@@ -1090,7 +1210,6 @@ def commit_formation(store: PostgresAddStore, changeset: dict) -> dict:
             _write_staged_updates(cursor, changeset, scoped, ids, now)
             _advance_formation(cursor, space, now)
         result = {
-            "formation_version": formation["version"] + 1,
             "topic_ids": sorted(set(ids.values())),
             "created_topic_ids": sorted(created),
             "moved": {
@@ -1102,6 +1221,8 @@ def commit_formation(store: PostgresAddStore, changeset: dict) -> dict:
         if failures:
             result["entries_failed"] = failures
         if attachment:
+            if errors:
+                result.update(reason="VERSION_CONFLICT_RETRY_EXHAUSTED", exhausted=True)
             cursor.execute(
                 sql.FORMATION_RECEIPT,
                 (

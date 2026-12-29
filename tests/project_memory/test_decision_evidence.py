@@ -29,7 +29,15 @@ def _status_input(draft: dict) -> dict:
     statement = _statement(candidate)
     hub = Mock()
     hub.write.return_value = {
-        "actions": [{"id": "d0", "action": "active", "target_id": None, "reason": "Agreed."}]
+        "actions": [
+            {
+                "id": "d0",
+                "action": "active",
+                "write_type": "create",
+                "target_id": None,
+                "reason": "Agreed.",
+            }
+        ]
     }
     judge_batch(hub, [], [dict(statement, id="d0")])
     hub.write.assert_called_once()
@@ -559,7 +567,7 @@ def staged(setup, *, tamper=False):
         cur.execute("UPDATE add_jobs SET drafts=%s WHERE episode_id='m1'", (json_value(drafts),))
     plan["staging_episode"] = store.load_episode("m1")
     hub = Mock()
-    hub.write.return_value = {"actions": [db.change("d0", "active")]}
+    hub.write.return_value = {"actions": [dict(db.change("d0", "active"), write_type="create")]}
     changes = prepare_merge(hub, plan, store=store)
     return changes, hub.write.call_args.args[2]["new_decisions"][0]
 

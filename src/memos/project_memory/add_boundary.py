@@ -6,7 +6,7 @@ Two decisions live here:
   closes comes from M02: idle or maximum wait, Turn count, input volume and a Turn that does not
   continue the range.
 - **A work switch** (`judge_segment`). S1 (segment) asks one yes/no question per Turn of a closed
-  Episode (one Add request is one Turn), comparing it with the Turn before it. A switch splits
+  Episode, comparing it with the Turn before it. A switch splits
   the Episode before that Turn, so an Episode never holds two pieces of work.
 
 S1 asks one further question, `continues`: does the Episode's first Turn continue the previous
@@ -18,7 +18,6 @@ default applies and no model is called.
 
 from __future__ import annotations
 
-import logging
 import os
 
 from dataclasses import dataclass
@@ -26,7 +25,7 @@ from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
 from .add_extraction import _shorten
-from .judge import NO, YES, ModelError
+from .judge import NO, YES, ModelError, log_model_issue, model_failure_category
 
 
 if TYPE_CHECKING:
@@ -34,8 +33,6 @@ if TYPE_CHECKING:
 
     from .judge import ModelHub
 
-
-logger = logging.getLogger(__name__)
 
 # Stated once in the material; each question only names the Turn it asks about.
 _RULE = """A work item is a feature, API, setting, rule, document or analysis deliverable.
@@ -122,7 +119,7 @@ class Boundary:
 
 @dataclass(frozen=True)
 class Switch:
-    """New Turns of one Add that start another piece of work (indexes into the request)."""
+    """Indexes of Turns that start another piece of work in the judged sequence."""
 
     starts: tuple[int, ...] = ()
     judged: bool = False
@@ -200,7 +197,7 @@ def judge_switch(
         answers = hub.judge("episode.switch", switch_input(turns, previous_turn), questions)
         return parse_switch(answers, turns, previous_turn)
     except ModelError as exc:
-        logger.warning("Project Episode switch judgment failed (%s); keeping one Episode", exc)
+        log_model_issue("episode.switch", model_failure_category(exc), action="fallback", error=exc)
         return Switch()
 
 
@@ -279,7 +276,8 @@ def judge_segment(
         answers = hub.judge(scope, state, questions)
         switch = parse_switch(answers, fresh, before)
         boundary = parse_continuation(answers, previous)
-    except ModelError:
+    except ModelError as exc:
+        log_model_issue(scope, model_failure_category(exc), action="fallback", error=exc)
         return Switch(), unjudged(previous)
     if previous and getattr(answers.get("continues"), "reason", "") == "jev_unavailable":
         boundary = unjudged(previous)

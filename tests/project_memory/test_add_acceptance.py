@@ -8,6 +8,7 @@ import pytest
 
 from memos.project_dbs.item import AddStage
 from memos.project_memory.add_acceptance import AddAcceptance, AddRequestError, CloseRules
+from memos.project_memory.add_commit import _advance_formation
 from tests.project_memory import test_add_store
 from tests.project_memory.helpers import task_status
 
@@ -44,6 +45,61 @@ def _request(task_id, message_id, *, spaces=None, conversation_id="chat", text="
         session_id=conversation_id,
         messages=[{"role": "user", "message_id": message_id, "content": text}],
     )
+
+
+def test_acceptance_can_commit_during_formation_clock_update(add_store):
+    _spaces(add_store, "space-a")
+    now = datetime.now(timezone.utc)
+    accept = AddAcceptance(add_store)
+    with ThreadPoolExecutor(1) as pool, add_store.transaction() as cur:
+        _advance_formation(cur, "space-a", now)
+        # The new task must be durable before Formation releases its row lock.
+        submitted = pool.submit(accept.accept, _request("task-a", "message-a"))
+        assert submitted.result(timeout=3).task_id == "task-a"
+        cur.execute("SELECT count(*) AS n FROM add_jobs WHERE space_id = 'space-a'")
+        assert cur.fetchone()["n"] == 1
+    assert add_store.read_space("space-a")["last_formation_time"] == now
+
+
+def test_formation_clock_can_advance_during_acceptance(add_store):
+    _spaces(add_store, "space-a")
+    now = datetime.now(timezone.utc)
+
+    def clock():
+        # Add holds its Space lock here. Use another connection to update that Space.
+        with add_store.transaction() as cur:
+            cur.execute("SET LOCAL lock_timeout = '1s'")
+            _advance_formation(cur, "space-a", now)
+        return now
+
+    AddAcceptance(add_store, clock=clock).accept(_request("task-a", "message-a"))
+    assert add_store.read_space("space-a")["last_formation_time"] == now
+
+
+@pytest.mark.parametrize("operation", ["clear_space", "delete_space"])
+def test_space_removal_still_waits_for_acceptance(add_store, project_db, monkeypatch, operation):
+    from psycopg2.errors import LockNotAvailable
+
+    _spaces(add_store, "space-a")
+    remove = getattr(project_db, operation)
+    lock = project_db._lock_space
+
+    def bounded_lock(cur, space_id, *, exclusive):
+        cur.execute("SET LOCAL lock_timeout = '150ms'")
+        return lock(cur, space_id, exclusive=exclusive)
+
+    monkeypatch.setattr(project_db, "_lock_space", bounded_lock)
+
+    def clock():
+        # No Episode has been inserted yet, so only the acceptance lock protects the Space.
+        with pytest.raises(LockNotAvailable):
+            remove("space-a")
+        return datetime.now(timezone.utc)
+
+    AddAcceptance(add_store, clock=clock).accept(_request("task-a", "message-a"))
+    assert len(_jobs(add_store)) == 1
+    remove("space-a")
+    assert not _jobs(add_store)
 
 
 def test_multispace_acceptance_dedup_status_and_reopen(add_store, project_db):
@@ -160,7 +216,9 @@ def test_acceptance_writes_the_queue_layout_without_a_model(add_store, project_d
     assert (job["stage"], job["previous_episode_id"]) == (0, None)
     assert job["job_previous"] is None
     assert job["close_due_time"] is not None
-    (closed,) = accept.accept(_request("t2", "m2", spaces=["bare"])).closed_episode_ids
+    second = _request("t2", "m2", spaces=["bare"])
+    second.messages.append({"role": "assistant", "content": "Done."})
+    (closed,) = accept.accept(second).closed_episode_ids
     (job,) = _jobs(add_store)
     assert (job["episode_id"], job["stage"], job["close_due_time"]) == (closed, 1, None)
     assert add_store.load_episode(closed)["close_reason"] == "turn_count"
@@ -172,9 +230,9 @@ def test_acceptance_writes_the_queue_layout_without_a_model(add_store, project_d
     assert [row["stage"] for row in _jobs(add_store)] == [1, 1]
     with add_store.transaction(readonly=True) as cursor:
         cursor.execute("SELECT COUNT(*) AS count FROM messages")
-        assert cursor.fetchone()["count"] == 3
+        assert cursor.fetchone()["count"] == 4
         cursor.execute("SELECT turn_seq FROM messages ORDER BY message_seq")
-        assert [row["turn_seq"] for row in cursor.fetchall()] == [1, 2, 3]
+        assert [row["turn_seq"] for row in cursor.fetchall()] == [1, 2, 2, 3]
 
 
 def test_a_request_without_a_conversation_id_closes_once_at_its_last_message(add_store, project_db):
@@ -253,19 +311,20 @@ def test_closed_at_turn_count_and_a_mixed_task_redelivery_stores_again(add_store
     accept = AddAcceptance(add_store, CloseRules(max_turns=2))
     first = _request("task-a", "message-a")
     second = _request("task-b", "message-b", text="Agree with that decision")
+    second.messages.append({"role": "assistant", "content": "Done."})
     assert accept.accept(first).closed_episode_ids == []
     closed = accept.accept(second).closed_episode_ids
     episode = add_store.load_episode(closed[0])
     assert episode["close_reason"] == "turn_count"
     assert [turn["task_id"] for turn in episode["turns"]] == ["task-a", "task-b"]
-    assert episode["task_ranges"] == {"task-a": [1, 1], "task-b": [2, 2]}
+    assert episode["task_ranges"] == {"task-a": [1, 1], "task-b": [2, 3]}
     assert episode["task_ids"] == ["task-a", "task-b"]
     replay = _request("task-c", "unused")
     replay.messages = first.messages + second.messages
-    assert accept.accept(replay).task_id == "task-c"  # both messages are stored again
+    assert accept.accept(replay).task_id == "task-c"  # all messages are stored again
     with add_store.transaction(readonly=True) as cursor:
         cursor.execute("SELECT COUNT(*) AS count FROM messages")
-        assert cursor.fetchone()["count"] == 4
+        assert cursor.fetchone()["count"] == 6
 
 
 def test_same_source_text_can_be_a_new_message_and_a_redelivery_stores_again(add_store):
@@ -481,10 +540,11 @@ def test_closes_on_budgets_not_on_phrases_or_domains(add_store):
     assert accept.accept(_request("t2", "m2", text="换个任务，看看发布")).closed_episode_ids == []
     request = _request("t3", "m3")
     request.domains = ["operations"]
+    request.messages.append({"role": "assistant", "message_id": "a3", "content": "Done."})
     (closed,) = accept.accept(request).closed_episode_ids
     episode = add_store.load_episode(closed)
     assert episode["close_reason"] == "turn_count"
-    assert [m["message_id"] for m in episode["messages"]] == ["m1", "m2", "m3"]
+    assert [m["message_id"] for m in episode["messages"]] == ["m1", "m2", "m3", "a3"]
 
 
 def test_a_rowless_message_does_not_split_the_open_episode(add_store):

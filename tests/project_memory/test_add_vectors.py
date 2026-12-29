@@ -125,13 +125,15 @@ def test_no_per_turn_reads_or_outage_fanout(store, project_db, count, monkeypatc
             ]
         )
     )
-    assert [len(batch) for batch in backend.calls] == [count, count]
+    # Only the final user-led Turn can still receive more messages.
+    assert [len(batch) for batch in backend.calls] == ([count, count - 1] if count > 1 else [1])
+    failed_batches = list(backend.calls)
     assert not read.called
-    assert runtime.vectors.backlog()["waiting"] == 2 * count
+    assert runtime.vectors.backlog()["waiting"] == 2 * count - 1
     backend.down = False
-    assert runtime.vectors.backfill() == 2 * count
+    assert runtime.vectors.backfill() == 2 * count - 1
     assert runtime.vectors.backlog()["waiting"] == 0
-    assert backend.calls[:2] == backend.calls[2:]
+    assert backend.calls == failed_batches * 2
 
 
 def test_slow_fast_path_returns_and_timer_does_not_duplicate_work(store, project_db):
@@ -145,7 +147,7 @@ def test_slow_fast_path_returns_and_timer_does_not_duplicate_work(store, project
 
     runtime = _runtime(store, project_db, embed)
     with ThreadPoolExecutor() as pool:
-        request = pool.submit(runtime.accept, _request(*TURN[:1]))
+        request = pool.submit(runtime.accept, _request(TURN[0], session=None))
         try:
             assert started.wait(2)
             assert request.result(timeout=1)["success"]
@@ -170,7 +172,7 @@ def test_changed_turn_discards_stale_results(store, project_db):
         return backend(texts)
 
     runtime = _runtime(store, project_db, embed)
-    runtime.accept(_request(*TURN[:1]))
+    runtime.accept(_request(TURN[0], session=None))
     assert not _rows(store)[0]["embedded"] and not _rows(store)[0]["turn_embedded"]
     assert runtime.vectors.backfill() == 2
     assert all("changed" in batch[0] for batch in backend.calls[-2:])
@@ -222,11 +224,14 @@ def test_attachment_text_becomes_rows_when_parsed(store, project_db):
     ]
     assert rows[1]["prefix"].endswith("| user | pool.md | Pool")
     assert rows[2]["content"] == "A chart of pool waits by hour"
-    # The parse text is not part of the turn vector: the rows copy the turn's existing one.
-    assert all(r["turn_embedded"] for r in rows)
+    # The text of parsed attachments is eligible immediately, the Turn is still open.
+    assert all(r["embedded"] and not r["turn_embedded"] for r in rows)
+    assert runtime.vectors.backfill() == 0
     # Parsed once: another completion of the same message adds nothing.
     runtime.attachments.close(wait=True)
     assert len(_rows(store)) == 3
+    runtime.accept(_request(TURN[2]))
+    assert all(r["turn_embedded"] for r in _rows(store))
 
 
 def test_turn_summary_uses_english_labels_without_changing_the_fallback():
@@ -263,16 +268,21 @@ def test_backfill_does_not_split_service_errors(store, project_db, failure):
     assert runtime.vectors.backfill() == 4
 
 
-def test_failed_owner_releases_the_turn_and_rebuilds_long_tools(store, project_db, monkeypatch):
+def test_failed_turn_write_preserves_row_vectors_and_rebuilds_long_tools(
+    store, project_db, monkeypatch
+):
     backend = Embedder()
     runtime = _runtime(store, project_db, backend)
     tool = dict(TURN[1], content="start" + "an output line\n" * 2400 + "end")
     with monkeypatch.context() as patch:
         patch.setattr(project_db, "set_turn_vectors", Mock(side_effect=ConnectionError()))
         runtime.accept(_request(TURN[0], tool, TURN[2]))
-    assert not any(r["embedded"] for r in _rows(store))
-    assert runtime.vectors.backfill() > 1
-    assert backend.calls[:2] == backend.calls[2:]
+    rows = _rows(store)
+    assert all(r["embedded"] for r in rows if r["embed_status"] != "skipped")
+    assert not any(r["turn_embedded"] for r in rows)
+    assert runtime.vectors.backfill() == 1
+    assert len(backend.calls) == 3
+    assert backend.calls[1] == backend.calls[2]
     key = project_db.list_pending_turns()
     assert not key
     with store.transaction(readonly=True) as cur:
@@ -280,3 +290,136 @@ def test_failed_owner_releases_the_turn_and_rebuilds_long_tools(store, project_d
         turn = cur.fetchone()
     original = project_db.list_turn_messages(**turn)
     assert backend.calls[1] == [runtime.vectors._turn_text([m.model_dump() for m in original])]
+
+
+def test_slow_turn_vector_does_not_delay_row_search(store, project_db):
+    started, release = Event(), Event()
+    backend = Embedder()
+
+    def embed(texts):
+        if texts[0].startswith("Member:"):
+            started.set()
+            release.wait(5)
+        return backend(texts)
+
+    runtime = _runtime(store, project_db, embed)
+    try:
+        assert runtime.accept(_request(*TURN))["success"]
+        assert started.wait(2)
+        hits = project_db.search_message_rows_by_embedding(None, ["test"], [1, 1, 1])
+        assert {hit.row.message_id for hit in hits} == {"q", "t", "a"}
+        assert not project_db.search_turns_by_embedding(None, ["test"], [1, 1, 1])
+    finally:
+        release.set()
+    for _ in range(100):
+        if all(row["turn_embedded"] for row in _rows(store)):
+            break
+        time.sleep(0.01)
+    assert all(row["turn_embedded"] for row in _rows(store))
+
+
+def test_slow_first_fragment_does_not_block_or_lose_later_row_vectors(store, project_db):
+    started, release = Event(), Event()
+    backend = Embedder()
+
+    def embed(texts):
+        if not started.is_set():
+            started.set()
+            release.wait(5)
+        return backend(texts)
+
+    runtime = _runtime(store, project_db, embed)
+    try:
+        assert runtime.accept(_request(TURN[0]))["success"]
+        assert started.wait(2)
+        runtime.accept(_request(TURN[1]))
+        hits = project_db.search_message_rows_by_embedding(None, ["test"], [1, 1, 1])
+        assert [hit.row.content for hit in hits] == ["FAILED test_pool"]
+    finally:
+        release.set()
+    for _ in range(100):
+        if _rows(store)[0]["embedded"]:
+            break
+        time.sleep(0.01)
+    assert [row["embed_attempt"] for row in _rows(store)] == [1, 1, 0]
+
+
+def test_unfinished_turn_is_searchable_without_running_summary_or_turn_embedding(store, project_db):
+    backend = Embedder()
+    runtime = _runtime(store, project_db, backend)
+    runtime.vectors.mode = "summary"
+    runtime.hub.write.return_value = {"turn_summary": "Complete pool fix"}
+    call = {"role": "assistant", "content": "", "tool_calls": CALL}
+    result = {k: v for k, v in TURN[1].items() if k != "tool_calls"}
+    for message in (TURN[0], call, result):
+        runtime.accept(_request(message))
+        assert not runtime.hub.write.called
+        assert not any(r["turn_embedded"] for r in _rows(store))
+        assert runtime.vectors.backfill() == 0
+        assert not project_db.list_pending_turns()
+        assert not runtime.vectors.backlog()["waiting"]
+    assert [len(batch) for batch in backend.calls] == [1, 1]
+    assert "Why does the pool time out?" in backend.calls[0][0]
+    assert "FAILED test_pool" in backend.calls[1][0]
+    assert not project_db.search_turns_by_embedding(None, ["test"], [1, 1, 1])
+    assert project_db.search_message_rows_by_fulltext(None, ["test"], "pool")
+    hits = project_db.search_message_rows_by_embedding(None, ["test"], [1, 1, 1])
+    assert {hit.row.message_id for hit in hits} == {"q", "t"}
+    runtime.accept(_request(TURN[2]))
+    runtime.hub.write.assert_called_once()
+    text = runtime.hub.write.call_args.kwargs["placeholders"]["{turn}"]
+    assert all(m["content"] in text for m in TURN)
+    assert backend.calls[-1] == ["Complete pool fix"]
+    assert len(backend.calls) == 4
+    assert all(r["turn_embedded"] for r in _rows(store))
+    assert len(project_db.search_turns_by_embedding(None, ["test"], [1, 1, 1])) == 1
+
+
+def test_next_user_and_flush_fill_only_the_turns_they_seal(store, project_db):
+    backend = Embedder()
+    runtime = _runtime(store, project_db, backend)
+    runtime.accept(_request(TURN[0]))
+    runtime.accept(_request(TURN[0], session="other"))
+    runtime.accept(_request({"role": "user", "content": "Second question"}))
+    hits = project_db.search_turns_by_embedding(None, ["test"], [1, 1, 1])
+    assert [(h.row.conversation_key, h.row.turn_seq) for h in hits] == [("chat", 1)]
+    runtime.flush("test", "chat")
+    hits = project_db.search_turns_by_embedding(None, ["test"], [1, 1, 1])
+    assert {(h.row.conversation_key, h.row.turn_seq) for h in hits} == {("chat", 1), ("chat", 2)}
+    assert len(backend.calls) == 5
+
+
+def test_open_turn_does_not_starve_other_backfill_work(store, project_db):
+    backend = Embedder()
+    runtime = _runtime(store, project_db, backend)
+    runtime.accept(_request(TURN[0]))
+    backend.down = True
+    runtime.accept(_request(*TURN, session="other"))
+    backend.down = False
+    assert runtime.vectors.backfill(limit=1) == 4
+    assert runtime.vectors.backlog()["waiting"] == 0
+    hits = project_db.search_turns_by_embedding(None, ["test"], [1, 1, 1])
+    assert [hit.row.conversation_key for hit in hits] == ["other"]
+
+
+def test_new_turn_does_not_reload_completed_history(store, project_db, monkeypatch):
+    from memos.project_memory import add_vectors
+
+    runtime = _runtime(store, project_db, Embedder())
+    runtime.accept(_request(*TURN))
+    spy = Mock(wraps=add_vectors._versions)
+    monkeypatch.setattr(add_vectors, "_versions", spy)
+    runtime.accept(_request(TURN[0]))
+    assert not any(call.args[0] for call in spy.call_args_list)
+
+
+def test_backfill_bounds_row_claims_even_within_one_turn(store, project_db, monkeypatch):
+    from memos.project_memory import add_vectors
+
+    backend = Embedder()
+    runtime = _runtime(store, project_db, backend)
+    runtime.acceptance.accept(_request(*TURN))
+    monkeypatch.setattr(add_vectors, "ROW_BATCH_SIZE", 2, raising=False)
+    assert runtime.vectors.backfill() == 4
+    assert [len(batch) for batch in backend.calls] == [2, 1, 1]
+    assert all(r["turn_embedded"] for r in _rows(store))

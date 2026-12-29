@@ -25,10 +25,12 @@ from .add_commit import (
 from .add_extraction import jsonable
 from .add_layout import current_schema, load_space_topics, mark_topics, topic_create
 from .add_merge import StaleSnapshot
-from .add_store import PostgresAddStore, json_value, load_episode, read_space
+from .add_store import PostgresAddStore, json_value, load_episode, lock_batch_jobs, read_space
 from .config import enabled_entry_types, experience_topic_mode
+from .entry_checkpoint import digest
 from .entry_recall import recall_entries
-from .entry_routing import entry_candidates, routed_assignments
+from .entry_routing import entry_candidates, retain_pending_routes, routed_assignments
+from .experience_scope import retry_candidates
 
 
 def _retain_bound_assignments(cur: Any, plan: dict) -> list[dict]:
@@ -48,22 +50,29 @@ def _retain_bound_assignments(cur: Any, plan: dict) -> list[dict]:
     return surviving
 
 
-def reconcile_formation_plans(cur: Any, space_id: str) -> list[dict]:
-    """Retire invalid work under the caller's Space lock, preserving other jobs and receipts."""
-    cur.execute(sql.FORMATION_PLANS, (space_id,))
+def reconcile_formation_plans(
+    cur: Any, space_id: str, owners: list[str] | None = None
+) -> list[dict]:
+    """Retire invalid work. During deletion only revisit owners locked before the Topics."""
+    cur.execute(sql.FORMATION_PLANS, (space_id, owners, owners))
     pending = []
     for row in cur.fetchall():
         plan = row["plan"]
         kept = _retain_bound_assignments(cur, plan)
         if kept != plan["assignments"]:
             targets = {a["topic"]["id"] for a in kept}
-            episodes = {ep["id"] for a in kept for ep in a["episodes"]}
+            destinations = {}
+            for assignment in kept:
+                for ep in assignment["episodes"]:
+                    destinations.setdefault(ep["id"], assignment["topic"]["id"])
             plan["assignments"] = kept
             plan["staged_updates"] = [
-                u
+                {**u, "topic_id": destinations[u["episode_id"]]} if u.get("topic_id") else u
                 for u in plan["staged_updates"]
-                if not u.get("topic_id") or u["episode_id"] in episodes
+                if not u.get("topic_id") or u["episode_id"] in destinations
             ]
+            retain_pending_routes(plan)
+            _plan_view(plan)
             batch = plan["attachment"]
             batch["created_topic_ids"] = [
                 tid for tid in batch["created_topic_ids"] if tid in targets
@@ -182,11 +191,11 @@ def _attach_recall(
                 if draft.get("committed") or did in processed:
                     continue
                 processed.add(did)
-                if retry_ids := draft.get("retry_entry_ids"):
+                if draft.get("retry_entry_ids"):
                     # A changed rank must not orphan a failed cross-Topic update.
                     cur.execute(
                         sql.retry_experiences(schema),
-                        (space, retry_ids),
+                        (space, retry_candidates(draft)),
                     )
                     rows = cur.fetchall()
                 else:
@@ -215,6 +224,22 @@ def _attach_recall(
             assignment["recall"] = recalled
     others = sorted(homes - set(fresh))
     plan["recall_topics"] = _snapshots(cur, space, others) if others else {}
+    # Shared cards can also belong to a Topic outside the recalled set. Only load
+    # their headers for model context. This must never grant another write owner.
+    plan.pop("topic_context", None)
+    if assigned:
+        from .topic_context import topic_headers
+
+        snapshots = {**fresh, **plan["recall_topics"]}
+        missing = {
+            tid
+            for topic in snapshots.values()
+            for item in topic.get("experiences", ())
+            for tid in item.get("topic_ids") or ()
+            if tid not in snapshots
+        }
+        if missing:
+            plan["topic_context"] = topic_headers(cur, space, missing)
 
 
 def _attach_topics(cur: Any, plan: dict, episodes: dict) -> tuple[dict, list[str]]:
@@ -256,7 +281,7 @@ def _attach_topics(cur: Any, plan: dict, episodes: dict) -> tuple[dict, list[str
     # Only the target's presence is checked, not topics.version: other Episodes' S4 commits
     # (entries, sources, a rewritten summary) do not invalidate an assignment.
     if ids:
-        cur.execute(sql.SELECTED_TOPIC_IDS, (space, list(ids)))
+        cur.execute(sql.BOUND_TOPICS, (space, list(ids)))
         if {row["id"] for row in cur.fetchall()} != set(ids):
             raise StaleSnapshot("Attachment target no longer in scope")
     if creates:
@@ -327,7 +352,9 @@ def _plan_view(plan: dict) -> None:
     plan["topic_updates"] = updates
 
 
-def attach_plan(cur: Any, plan: dict, *, carrier_id: str | None = None) -> dict:
+def attach_plan(
+    cur: Any, plan: dict, *, carrier_id: str | None = None, planning: tuple[str, str] | None = None
+) -> dict:
     """Persist ownership and all unresolved candidates in the caller's transaction.
 
     With `carrier_id` the plan is that Episode's own (S3): the caller holds its job's lease.
@@ -340,7 +367,9 @@ def attach_plan(cur: Any, plan: dict, *, carrier_id: str | None = None) -> dict:
     space = plan["space_id"]
     formation = plan["formation"]
     owner = carrier_id or plan["assignments"][0]["episodes"][0]["id"]
-    scope = read_space(cur, space, lock=True)
+    scope = read_space(cur, space, lock=True, shared=True)
+    if not carrier_id:
+        lock_batch_jobs(cur, space, planning[0] if planning else owner, plan)
     current = load_episode(cur, owner, lock=True)
     if current is None or current["space_id"] != space:
         raise EpisodeFenceError("Attachment owner no longer exists in the Space")
@@ -351,31 +380,30 @@ def attach_plan(cur: Any, plan: dict, *, carrier_id: str | None = None) -> dict:
             return existing
         key = f"episode:{owner}"
     else:
-        key = f"formation:{space}:{formation['version']}"
+        # Identify the exact staged work for idempotent retries. Each row includes
+        # its expected timestamp, so a later attempt has a distinct receipt.
+        key = f"formation:{space}:{digest(plan['staged_updates'])}"
         existing = current["organize_result"].get("formation_plan")
         if existing and existing["attachment"]["key"] == key:
             return existing
-    if formation and scope["formation_version"] != formation["version"]:
-        raise StaleSnapshot("Default Topic Formation changed before assignment")
-    snapshot = out.get("snapshot") or {}
-    if (
-        snapshot.get("formation_version") is not None
-        and scope["formation_version"] != snapshot["formation_version"]
-    ):
-        # Formation moved the Space on while S3 read and classified the Episode.
-        raise StaleSnapshot("A Formation changed after this plan read the Space")
     episodes = _staged_episodes(cur, out, current if carrier_id else None)
     for ep in episodes.values():
         _fence(scope, ep["accept_time"])
         _assert_witnesses(cur, ep)
-    if staged := out.get("staging_episode"):
+    staged = out.get("staging_episode")
+    if not staged:
+        ids, created = _attach_topics(cur, out, episodes)
+    # Register under the same Topic locks as the overview claim. Sample after any
+    # wait so a late attachment cannot jump ahead of a previously committed head.
+    cur.execute(sql.CURRENT_TIME)
+    out["s4_started_at"] = cur.fetchone()["current_time"].timestamp()
+    if staged:
         if out["assignments"] or staged["id"] != carrier_id or staged["space_id"] != space:
             raise EpisodeFenceError("Invalid unfiled Episode plan")
         if current["drafts"] != staged["drafts"] or current["topic_ids"]:
             raise StaleSnapshot("Episode drafts or Topic assignment changed")
         cur.execute(sql.MERGE_ORGANIZE_RESULT, (json_value({"topic_plan": out}), owner))
         return out
-    ids, created = _attach_topics(cur, out, episodes)
     # Do not let the legacy fallback choose a destination before S4 has scores.
     candidates = entry_candidates(out["assignments"], enabled_entry_types())
     unresolved = (
@@ -393,6 +421,12 @@ def attach_plan(cur: Any, plan: dict, *, carrier_id: str | None = None) -> dict:
     out["attachment"] = {"key": key, "owner": owner, "created_topic_ids": created}
     _plan_view(out)
     if formation:
+        # A wait for another Job or Topic may outlive the planning lease.
+        # Check immediately before replacing the staged state (including its token).
+        if planning:
+            cur.execute(sql.PLANNING_HELD, (planning[0], space, planning[1]))
+            if not cur.fetchone():
+                raise StaleSnapshot("Formation planning lost ownership")
         _write_staged_updates(
             cur, out, episodes, {v: v for v in ids.values()}, now, skip=carrier_id
         )

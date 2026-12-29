@@ -27,7 +27,7 @@ def test_implementation_and_later_acceptance_keep_separate_evidence():
     assert [d["content"] for d in result["drafts"]] == [text for _, text in reports]
 
 
-def test_conditional_script_completion_does_not_establish_delivery():
+def test_report_preserves_its_exact_span_even_inside_a_conditional():
     quote = "重试脚本已写好"
     candidate = {"kind": "timeline", "message_id": "m", "quote": quote, "content": quote}
     result = extract_episode(
@@ -36,4 +36,7 @@ def test_conditional_script_completion_does_not_establish_delivery():
         [row("m", "user", f"如果{quote}，请交给值班同事。")],
         entry_types={"timeline"},
     )
-    assert not result["drafts"]
+    (event,) = result["drafts"]
+    (ref,) = event["source_refs"]
+    assert event["quote"] == quote
+    assert (ref["start"], ref["end"]) == (2, 2 + len(quote))

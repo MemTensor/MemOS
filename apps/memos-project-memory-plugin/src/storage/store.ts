@@ -15,6 +15,7 @@ import { basename, isAbsolute, resolve } from 'node:path';
 import { chmodSync, existsSync } from 'node:fs';
 import type { AgentEvent, TraceInput, Message } from '../adapters/types.ts';
 import { normalizeTaskTrace } from '../adapters/_shared/task-trace.ts';
+import { taskRecord } from '../adapters/_shared/task-records.ts';
 import { captureCapacity, CaptureCapacityError } from './capture-capacity.ts';
 import { sanitizeStoredContent } from './sanitize-content.ts';
 import { stripImages } from '../adapters/_shared/image-content.ts';
@@ -795,8 +796,8 @@ AND EXISTS(SELECT 1 FROM bindings WHERE objectId=? AND connectionId=? AND spaceI
         const start = scopeId ? this.memory.captureStart(agentType) : undefined;
         if (scopeId && (!start || this.row('SELECT agentType FROM project_agents WHERE id=?',scopeId)?.agentType !== agentType)) return [];
         return records.flatMap(input => {
-            const record = isTraceControl(input) ? input : normalizeTaskTrace(agentType, input);
-            if (!record?.message) return [];
+            const record = taskRecord(agentType, input);
+            if (!record) return [];
             const time = isoTime(object(input.raw).createdAt) ?? isoTime(record.message.chat_time);
             return !start || !time || time >= start ? [record] : [];
         });

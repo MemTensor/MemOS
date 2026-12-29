@@ -128,6 +128,40 @@ def test_reviewed_out_experience_does_not_survive_the_s2_checkpoint(add_store, p
     assert note["reason"] == "experience_review_has_reuse_value"
 
 
+def test_language_sample_survives_queryless_episodes_without_requiring_drafts(
+    add_store, project_db, space
+):
+    hub = model_hub()
+    hub.write.return_value = {"episode_summary": "", "drafts": []}
+    acceptance = AddAcceptance(add_store, db=project_db)
+    query = "请检查导出。"
+    for i, (role, text) in enumerate(
+        [
+            ("user", query),
+            ("assistant", "Checking the export."),
+            ("assistant", "The export succeeded."),
+        ]
+    ):
+        acceptance.accept(
+            SimpleNamespace(
+                task_id=f"t{i}",
+                user_id="member",
+                space_ids=[space],
+                session_id="same-conversation",
+                messages=[{"role": role, "message_id": f"m{i}", "content": text}],
+            )
+        )
+        (episode_id,) = acceptance.close_open(space)
+        drain(project_db, _steps(project_db, add_store, hub))
+        assert add_store.load_episode(episode_id)["user_language_sample"] == query
+    calls = [
+        call.args[2]
+        for call in hub.write.call_args_list
+        if call.args[0] == "episode.extract.experience"
+    ]
+    assert [item["user_language_sample"] for item in calls] == [query] * 3
+
+
 def test_nothing_drafted_ends_skipped_with_stage_usage(add_store, project_db, space):
     from memos.llms.usage import CHAT, record_usage
 
@@ -260,3 +294,56 @@ def test_retry_keeps_successful_kinds_and_summary_in_job(add_store, project_db, 
         "episode.extract.timeline": 2,
     }
     assert [d["quote"] for d in add_store.load_episode(episode_id)["drafts"]] == ["use CSV"]
+
+
+@pytest.mark.parametrize("failure", ["invalid", "parse", "unavailable"])
+def test_summary_recovery_is_embedded_and_observable_without_redrafting(
+    add_store, project_db, space, failure, caplog
+):
+    from collections import Counter
+
+    from memos.project_memory.judge import ModelOutputError, ModelRequestError
+
+    text = "Use CSV for exports."
+    hub = _draft_writer("Export 888 files.", "q", text)
+    write = hub.write.side_effect
+
+    def respond(scope, prompt, inputs):
+        if scope == "episode.summary" and failure != "invalid":
+            error = ModelOutputError if failure == "parse" else ModelRequestError
+            raise error("private-response")
+        return write(scope, prompt, inputs)
+
+    hub.write.side_effect = respond
+    embed = Mock(
+        side_effect=[ConnectionError(), [[1, 0, 0]]] if failure == "invalid" else None,
+        return_value=[[1, 0, 0]],
+    )
+    eid = _accept(add_store, project_db, {"role": "user", "message_id": "q", "content": text})
+    drain(project_db, _steps(project_db, add_store, hub, embed))
+    episode = add_store.load_episode(eid)
+    assert episode["stage"] == 3
+    assert episode["episode_summary"] == text
+    counts = Counter(c.args[0] for c in hub.write.call_args_list)
+    assert counts["episode.extract.decision"] == 1
+    assert counts["episode.summary"] == 3
+    assert all(c.args == ([text],) for c in embed.call_args_list)
+    with add_store.transaction(readonly=True) as cur:
+        cur.execute(
+            "SELECT organize_result->'extract' AS extraction FROM add_jobs WHERE episode_id=%s",
+            (eid,),
+        )
+        extract = cur.fetchone()["extraction"]
+        cur.execute("SELECT embedding IS NOT NULL AS embedded FROM episodes WHERE id=%s", (eid,))
+        assert cur.fetchone()["embedded"]
+    reason = {
+        "invalid": "summary_unwitnessed_tokens",
+        "parse": "summary_invalid_json",
+        "unavailable": "summary_request_failed",
+    }[failure]
+    assert extract["embedding"]["status"] == "ready"
+    assert extract["draft_notes"][-1]["reason"] == reason
+    assert extract["draft_notes"][-1]["fallback"] == "quote"
+    assert "DRAFT_" + reason.upper() in episode["warnings"]
+    assert "fallback=quote" in caplog.text and reason in caplog.text and eid in caplog.text
+    assert "private-response" not in caplog.text and text not in caplog.text

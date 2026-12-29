@@ -4,6 +4,8 @@ import { encodeTraceRaw, readTrace } from '../storage/trace-content.ts';
 import { createHash } from 'node:crypto';
 import { filterBindRecords, isTraceControl } from '../adapters/_shared/bind-records.ts';
 import { hasTaskContent } from '../adapters/_shared/message-content.ts';
+import { taskRecord } from '../adapters/_shared/task-records.ts';
+import { codexTaskTurns } from '../adapters/codex-cli/task-turns.ts';
 import { open, readFile, readdir, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve, sep, isAbsolute } from 'node:path';
@@ -406,8 +408,8 @@ export class HistoryService {
             const turn = knownTurn ?? this.store.startTurn(session.id, item.key, false);
             for (const [index, input] of records.entries()) {
                 if (!isTraceControl(input) && !allowed.has(JSON.stringify({ nativeSessionId: source.nativeSessionId, sourceId: input.sourceId }))) continue;
-                const record = isTraceControl(input) ? input : stripImages(normalizeTaskTrace(scope.agentType, input));
-                if (!record?.message || !isTraceControl(record) && !hasTaskContent(record.message)) continue;
+                const record = taskRecord(scope.agentType, input);
+                if (!record) continue;
                 if (Array.isArray(object(input.raw).bindCallIds)) record.raw = { ...object(record.raw), bindCallIds: object(input.raw).bindCallIds };
                 if (existing[index] && this.store.restoreTrace(Number(existing[index]!.id), record)) continue;
                 if (scope.agentType === 'workbuddy' && this.store.mergeWorkBuddyTrace(session, record)) {
@@ -690,8 +692,7 @@ export class HistoryService {
             const { snapshot } = await readCodexRollout(source.path);
             source.startedAt = snapshot.startedAt ?? snapshot.turns.map(turn => turn.startedAt).filter((time): time is string => typeof time === 'string').sort()[0];
             if (snapshot.parentNativeSessionId !== source.parentNativeSessionId || snapshot.nativeSessionId !== source.nativeSessionId || snapshot.cwd !== source.cwd) throw new Error('历史会话源身份已变化，历史读取已停止');
-            for (const turn of snapshot.turns) turn.records = filterBindRecords(turn.records);
-            snapshots.push(snapshot);
+            snapshots.push({...snapshot,turns:codexTaskTurns(snapshot)});
         }
         const byId = new Map(snapshots.map(snapshot => [snapshot.nativeSessionId, snapshot]));
         const owner = (snapshot: CodexSnapshot) => {

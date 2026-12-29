@@ -85,6 +85,150 @@ def test_decision_templates_preserve_source_and_time(monkeypatch, partial):
     assert all(set(rule) == {"subject", "quote", "content"} for rule in (first, second))
 
 
+@pytest.mark.parametrize("partial", ["true", "false"])
+def test_decision_separates_project_outcomes_from_execution(monkeypatch, partial):
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_PARTIAL", partial)
+    system, _ = split_prompt(decision.prompt({}))
+    text = " ".join(system.split())
+    assert "resolve what was accepted" in text
+    assert "Evaluate any following execution steps independently" in text
+    assert "a single deliverable" in text and "a single owner" in text
+    assert "the current executor" in text and "personal workspace" in text
+    assert "even if mandatory" in text and "persistent artifacts" in text
+    assert "explicitly makes the method a project requirement" in text
+    assert "Never promote an execution step" in text
+    assert 'agent proposal in prior, cite it in context and use origin "adopted"' in text
+
+
+@pytest.mark.parametrize("partial", ["true", "false"])
+def test_decision_clause_contract(monkeypatch, partial):
+    monkeypatch.setenv("PROJECT_MEMORY_DECISION_PARTIAL", partial)
+    system, user = split_prompt(decision.prompt({}))
+    assert user == "{inputs}"
+    assert 'with "clauses" FIRST' in system
+    assert "Even a short response gets its own clause" in " ".join(system.split())
+    example = json.JSONDecoder().raw_decode(system[system.index('{"clauses":[') :])[0]
+    assert [c["intent"] for c in example["clauses"]] == ["decision", "execution"]
+    rule = example["drafts"][0]["rules"][0]
+    assert rule["clause_id"] == example["clauses"][0]["id"]
+    assert rule["origin"] == "adopted" and rule["context"][0]["message_id"] == "p7"
+
+
+def test_decision_clause_filter():
+    import copy
+
+    def clause(i, t, mid="m"):
+        return {"id": i, "message_id": mid, "intent": t, "quote": f"q{i}"}
+
+    def rule(i, mid="m"):
+        return {"message_id": mid, "clause_id": i, "quote": f"q{i}", "kind": "decision"}
+
+    cs = [clause(1, "decision"), clause(2, "execution"), clause(3, "other")]
+    orig = copy.deepcopy(cs)
+    good = rule(1)
+    tests = [
+        (cs, [good, rule(2), rule(3)], [good], ["execution", "other"]),
+        (cs, [good], [good], []),
+        (cs, [rule(2)], [], ["execution"]),
+        (cs, [rule(3)], [], ["other"]),
+        (cs, [rule(1, "b")], [], ["other_message"]),
+        (cs, [{"message_id": "m"}], [], ["bad_id"]),
+        (cs, [rule(99)], [], ["unlinked"]),
+        (cs + cs[:1], [good], [], ["duplicate"]),
+        ([*cs, clause(1, "decision", "b")], [good, rule(1, "b")], [good, rule(1, "b")], []),
+        ([*cs, clause(1, "execution", "b")], [good, rule(1, "b")], [good], ["execution"]),
+        (cs + cs[:1], [rule(1, "b")], [], ["other_message"]),
+        (cs + [clause(1, "decision", "b")] * 2, [good, rule(1, "b")], [good], ["duplicate"]),
+        ([], [good], [], ["unlinked"]),
+        (None, [good], [], ["unlinked"]),
+        (cs, [rule(True)], [], ["bad_id"]),
+        ([clause(1, "x")], [good], [], ["unknown_intent"]),
+        (cs, [], [], []),
+        (cs, [rule("1")], [rule("1")], []),
+        (cs, [dict(good, quote="different")], [dict(good, quote="different")], []),
+    ]
+    for i, (clauses, raw, valid, reasons) in enumerate(tests):
+        kept, drops = decision.filter_rules(clauses, raw)
+        assert kept == valid and [d["reason"] for d in drops] == reasons, (i, kept, drops)
+    assert cs == orig
+
+
+def test_decision_hub_reports_clause_rejections_without_retry_or_member_text(caplog):
+    from memos.project_memory.judge import ModelHub
+
+    llm = Mock()
+    hub = ModelHub(llm, jev={})
+    llm.generate.return_value = json.dumps(
+        {
+            "clauses": [
+                {"id": 1, "message_id": "m", "intent": "execution"},
+                {"id": 2, "message_id": "m", "intent": "other"},
+            ],
+            "drafts": [
+                {
+                    "kind": "decision",
+                    "message_id": "m",
+                    "rules": [
+                        {"quote": "private-text"},
+                        {},
+                        {"clause_id": 1},
+                        {"clause_id": 2},
+                        {"clause_id": 3},
+                    ],
+                }
+            ],
+        }
+    )
+    with caplog.at_level("INFO"):
+        assert hub.write(decision.SCOPE, decision.prompt({}), {}) == {"drafts": []}
+    assert llm.generate.call_count == 1
+    assert "private-text" not in caplog.text
+    issues = [r.message for r in caplog.records if "event=model_issue" in r.message]
+    assert len(issues) == 2
+    assert all("field=clauses" in line and "action=filter" in line for line in issues)
+    assert any("category=bad_id" in line and "count=2" in line for line in issues)
+    assert any("category=unlinked" in line and "count=1" in line for line in issues)
+    for reason in ("execution", "other"):
+        assert f"reason={reason} count=1" in caplog.text
+
+
+def test_decision_hub_filters_execution_before_source_validation():
+    from memos.project_memory.judge import ModelHub
+
+    llm = Mock()
+    hub = ModelHub(llm, jev={})
+    group = {
+        "kind": "decision",
+        "message_id": "m",
+        "rules": [
+            {
+                "clause_id": 1,
+                "quote": "Agreed.",
+                "content": "Require sign-off.",
+                "origin": "adopted",
+                "context": [{"message_id": "p", "quote": "Require sign-off."}],
+            },
+            {"clause_id": 2, "quote": "Open my copy.", "content": "Open my copy."},
+        ],
+    }
+    answer = {
+        "clauses": [
+            {"id": 1, "message_id": "m", "intent": "decision"},
+            {"id": 2, "message_id": "m", "intent": "execution"},
+        ],
+        "drafts": [group],
+    }
+    llm.generate.return_value = json.dumps(answer)
+    result = hub.write(decision.SCOPE, decision.prompt({}), {})
+    assert result == {"drafts": decision.expand_rules([group])[:1]}
+    assert hub.write("episode.extract.experience", "{inputs}", {}) == answer
+    llm.generate.return_value = json.dumps({"drafts": [group]})
+    assert hub.write(decision.SCOPE, decision.prompt({}), {}) == {"drafts": []}
+    # Leave a malformed drafts envelope for the existing S2 schema retry.
+    llm.generate.return_value = '{"drafts":null}'
+    assert hub.write(decision.SCOPE, decision.prompt({}), {}) == {"drafts": None}
+
+
 def test_message_time_survives_extraction_and_reaches_status_judge():
     from memos.project_memory.extract.episode import extract_episode
     from tests.project_memory.test_add_extraction import Writer, row
@@ -162,10 +306,10 @@ def test_status_contract_and_scope_label():
     ):
         assert field in system
     assert "unchanged" in system.lower()
-    assert "turns an open question into a commitment" in system
+    assert "Preserve every incoming draft" in system
     assert "adopted_proposals" in system and "explicit acceptance" in system
     assert "for a particular milestone counts" not in system
-    assert "one-off tasks" in system and "pause a task" in system
+    assert "use reject" not in system
     assert '"actions"' in system and '"action":"join"' in system
     assert '"updates"' not in system and '"joins"' not in system
     assert "language of the corresponding decision" in system
@@ -225,17 +369,26 @@ def test_action_examples_share_one_contract(partial, screened):
     prompt = decision_prompts.status_prompt(partial=partial, screened=screened)
     examples = _status_examples(prompt)
     assert len(examples) == (6 if partial else 5)
-    mixed = next(item for item in examples if item["actions"][0]["action"] == "reject")
-    assert [row["action"] for row in mixed["actions"]] == ["reject", "reject", "active"]
-    assert all(row["target_id"] is None and row["reason"] for row in mixed["actions"])
+    ruling = next(
+        item for item in examples if sum(a["action"] == "archived" for a in item["actions"]) == 2
+    )
+    (winner,) = [a for a in ruling["actions"] if a["action"] == "active"]
+    assert winner["write_type"] == "overwrite"
+    assert all(a["target_id"] == winner["id"] for a in ruling["actions"] if a != winner)
+    replacement = next(
+        item
+        for item in examples
+        if any(a.get("write_type") == "overwrite" for a in item["actions"])
+    )
+    old_action, new_action = replacement["actions"]
+    assert old_action["action"] == "archived" and old_action["target_id"] == new_action["id"]
+    assert new_action["action"] == "active" and new_action["write_type"] == "overwrite"
+
     for example in examples:
         assert ("partial_replacements" in example) == partial
         actions = example["actions"]
         assert len({item["id"] for item in actions}) == len(actions)
-        assert all(
-            item["action"] in {"active", "archived", "conflict", "join", "reject"}
-            for item in actions
-        )
+        assert all(item["action"] in {"active", "archived", "conflict", "join"} for item in actions)
     assert any(
         item["actions"] == [{"id": "d1", "action": "join", "target_id": "d0"}] for item in examples
     )
@@ -291,3 +444,15 @@ def test_group_context_cannot_override_or_spread_to_multiple_rules():
     assert decision.expand_rules([{**group, "rules": [first]}])[0]["context"] == []
     rules = decision.expand_rules([{**group, "rules": [first, {"quote": "second"}]}])
     assert "context" not in rules[1]
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_selection_and_late_instructions_follow_the_shared_write_rules(partial):
+    base = decision_prompts.status_prompt(screened=False, partial=partial)
+    extended = decision_prompts.status_prompt(
+        screened=True, partial=partial, late=True, inline=True
+    )
+    assert split_prompt(extended)[0].startswith(split_prompt(base)[0])
+    assert "scope_quote" in base
+    assert "the usual case" not in base and "modify: rare" not in base
+    assert 'write_type "overwrite", updated_content' not in decision_prompts.REWRITE_RETRY

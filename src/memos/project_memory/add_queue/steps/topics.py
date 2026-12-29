@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-from functools import partial
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from memos.project_dbs import sql
 from memos.project_dbs.item import AddJob, AddStage
@@ -12,13 +11,53 @@ from memos.project_memory.add_attachment import attach_plan
 from memos.project_memory.add_commit import EpisodeFenceError
 from memos.project_memory.add_index import ranked_topics, summary_key
 from memos.project_memory.add_store import json_value
+from memos.project_memory.formation_policy import COLD_TOPICS
 
 from .common import AddResult, AddStep
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from memos.project_memory.add_algorithm import RecallIndex
+
+    from .common import StepContext
 
 
 def commit_key(job: AddJob) -> str:
     """The receipt key of a commit made under this claim."""
     return f"{job.episode_id}:{job.lease_token}"
+
+
+def _recall_input(episode: dict) -> dict:
+    boundary = episode.get("boundary") or {}
+    if boundary and not boundary.get("continues_previous"):
+        # A change of work removes both the guaranteed slot and the previous-Episode basis.
+        return {**episode, "previous": None}
+    return episode
+
+
+def recall_topic_snapshot(
+    ctx: StepContext,
+    episodes: list[dict],
+    *,
+    on_computed: Callable[[str], None] | None = None,
+) -> tuple[dict[str, list[dict]], set[str], dict[str, int]]:
+    """Rank S3 and Formation candidates against one shared Space snapshot."""
+    scoped = [_recall_input(ep) for ep in episodes]
+    # Index queries and any embedding calls must finish before the snapshot transaction.
+    rankings = {
+        ep["id"]: ranked_topics(
+            ctx.store, ep, ctx.embedder, model_id=ctx.embedding_model_id, on_computed=on_computed
+        )
+        for ep in scoped
+    }
+
+    def rank(episode: dict, index: RecallIndex) -> list[dict]:
+        ranked, degraded = rankings[episode["id"]]
+        return recall_candidates(episode, index, ranked=ranked, degraded=degraded)
+
+    return ctx.store.read_candidate_snapshot(scoped, rank)
 
 
 class TopicStep(AddStep):
@@ -36,21 +75,9 @@ class TopicStep(AddStep):
         space = self.store.read_space(job.space_id)
         if space is None:
             raise EpisodeFenceError("The Space was removed")
-        boundary = episode.get("boundary") or {}
-        if boundary and not boundary.get("continues_previous"):
-            # The member moved to other work: the previous Topic is no must-consider candidate
-            # and no previous-Episode basis for attaching.
-            episode = {**episode, "previous": None}
         computed: list[str] = []
-        ranked, degraded = ranked_topics(
-            self.store,
-            episode,
-            self.ctx.embedder,
-            model_id=self.ctx.embedding_model_id,
-            on_computed=computed.append,
-        )
-        candidates = self.store.read_candidates(
-            [episode], partial(recall_candidates, ranked=ranked, degraded=degraded)
+        candidates, _, counts = recall_topic_snapshot(
+            self.ctx, [episode], on_computed=computed.append
         )
         plan = organize_episode(
             self.ctx.hub,
@@ -58,6 +85,9 @@ class TopicStep(AddStep):
             candidates[episode["id"]],
             space,
         )
+        if plan["staging"] and episode["id"] in counts:
+            count = counts[episode["id"]]
+            plan["staging"].update(participant_topic_count=count, cold_start=count < COLD_TOPICS)
         current_space = self.store.read_space(job.space_id)
         if current_space is None:
             raise EpisodeFenceError("The Space was removed")

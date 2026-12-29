@@ -1,6 +1,6 @@
-"""Unit tests for API request-model OpenAPI schemas.
+"""Unit tests for API request and response OpenAPI schemas.
 
-These tests lock the OpenAPI schema behaviour of request models so the
+These tests lock the OpenAPI schema behaviour of API models so the
 interactive docs (``/docs``) stay consistent with the documented contract.
 
 Regression guard for issue #1505: the ``/product/add`` example must render
@@ -10,7 +10,13 @@ UI would otherwise pick the leading ``str`` branch of the ``anyOf`` and show
 ``"messages": "string"``, which misleads users into sending plain text.
 """
 
-from memos.api.product_models import APIADDRequest
+from memos.api.product_models import APIADDRequest, ProjectMem
+
+
+def test_project_search_timeline_requires_both_timestamps():
+    schema = ProjectMem.model_json_schema()
+    timeline = schema["properties"]["timelines"]["items"]["$ref"].split("/")[-1]
+    assert {"create_time", "chat_time"} <= set(schema["$defs"][timeline]["required"])
 
 
 def test_add_request_exposes_model_level_example():

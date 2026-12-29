@@ -142,7 +142,8 @@ class BaseProjectDB(ABC):
     def get_entry(self, entry_id: str, *, cur: Any | None = None) -> AnyEntry | None:
         """Read an active entry or an unresolved conflict by its own ID.
 
-        Archived decision IDs resolve to the current decision. Pass cur to reuse a read snapshot.
+        Archived decisions and their objections resolve to the current decision.
+        Pass cur to reuse a read snapshot.
 
         Returns:
             The entry with its topic_id and space_id, or None if it is missing or retired.
