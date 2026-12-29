@@ -70,7 +70,7 @@ def test_member_project_names_agent_result_without_copying_the_background():
 def test_unseen_partial_or_ambiguous_identifier_cannot_supply_scope(background):
     quote = "本项目已上线。"
     messages = [row("result", "user", background + quote)]
-    assert extract(messages, quote, "HX731 已上线。", "decision")["drafts"][0]["content"] == quote
+    assert not extract(messages, quote, "HX731 已上线。", "decision")["drafts"]
 
 
 @pytest.mark.parametrize("case", ["agent", "tool", "other_session", "future", "late", "suffix"])
@@ -90,7 +90,7 @@ def test_only_earlier_member_context_may_supply_an_uncited_identifier(case):
     else:
         event["content"] += intro["content"]
         messages = [event]
-    assert extract(messages, quote, "HX731 已上线。", "decision")["drafts"][0]["content"] == quote
+    assert not extract(messages, quote, "HX731 已上线。", "decision")["drafts"]
 
 
 @pytest.mark.parametrize("kind", ["timeline", "decision", "experience"])
@@ -102,7 +102,10 @@ def test_background_does_not_expand_the_source_quote(kind, value):
     if kind == "timeline":
         assert result["drafts"][0]["quote"] == quote
     else:
-        assert result["drafts"][0]["content"] == quote
+        if kind == "decision":
+            assert not result["drafts"]
+        else:
+            assert result["drafts"][0]["content"] == quote
         assert value in result["draft_notes"][0]["unwitnessed"]
 
 
@@ -118,7 +121,7 @@ def test_background_version_cannot_become_the_selected_value():
     quote = "决定继续使用当前数据库。"
     messages = [row("result", "user", "曾评估过 PG17。" + quote)]
     result = extract(messages, quote, "决定使用 PG17。", "decision")
-    assert result["drafts"][0]["content"] == quote
+    assert not result["drafts"]
 
 
 def test_timeline_prompt_separates_project_name_from_old_setting():

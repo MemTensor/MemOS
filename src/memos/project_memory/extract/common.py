@@ -577,6 +577,12 @@ def _has_context_identifier(
     return found
 
 
+def draft_id(episode_id: str, kind: str, ref: dict, content: str, subject: str | None) -> str:
+    if subject:
+        return stable_uuid(f"decision:{episode_id}:{ref}:{json.dumps([subject, content])}")
+    return stable_uuid(f"draft:{episode_id}:{kind}:{ref}:{content}")
+
+
 def _draft(
     episode: dict,
     raw: dict,
@@ -679,7 +685,6 @@ def _draft(
             )
         ):
             review_quote = content != source_quote
-            content = source_quote
     if origin == "adopted" and not (member_statement and (proposals or agent_citations)):
         return drop("adoption_without_proposal")
     if is_decision:
@@ -731,7 +736,6 @@ def _draft(
             return drop("unsupported_adopted_content")
         if is_decision:
             review_quote = True
-            content = source_quote
         else:
             _note(notes, raw, "content_replaced_by_quote", unwitnessed=missing)
             content = raw["quote"].strip()
@@ -778,12 +782,10 @@ def _draft(
     if subject and count_units(subject) > LIMITS.decision:
         subject = None
     # Preserve legacy IDs while keeping identical rules for distinct objects separate.
-    identity = f"draft:{episode['id']}:{kind}:{ref}:{content}"
     if subject:
         subject = relative_paths(subject)
-        identity = f"decision:{episode['id']}:{ref}:{json.dumps([subject, content])}"
     draft = {
-        "draft_id": stable_uuid(identity),
+        "draft_id": draft_id(episode["id"], kind, ref, content, subject),
         **({"subject": subject} if subject else {}),
         "episode_id": episode["id"],
         "origin_task_id": owner,
@@ -1181,8 +1183,8 @@ COMMON_RULE = """## Verification
 Each draft is checked before storage.
 - An unknown message_id, missing quote or unauthorized decision invalidates the entire draft.
 - Values in content must occur in quote, context or an Agent reply from the same Turn.
-  Decisions may also use explicitly cited Agent excerpts. Unsupported values cause content
-  to revert to quote. Never fill gaps from general knowledge.
+  Decisions may also use explicitly cited Agent excerpts. Correct unsupported values using
+  verified evidence or omit the draft. Never fill gaps from general knowledge.
 - Only members can authorize decisions. Agent claims can support timeline and experience.
 - When quoting an image description or parsed attachment, use its /attachments/<i>/text
   source_path and copy quote directly from that text.

@@ -13,7 +13,8 @@ class Writer:
     a kind call takes the drafts of that kind. `retries` answer later calls of any scope, in
     order, so a summary repair does not consume the drafts' answers."""
 
-    def __init__(self, output, *retries):
+    def __init__(self, output, *retries, decision_rewrite=None):
+        self.decision_rewrite = decision_rewrite
         self.answers = (output, *retries)
         self.calls = []
         self.prompts = []
@@ -40,7 +41,10 @@ class Writer:
             return review_reply(inputs)
         if scope == "episode.review.decision":
             return {
-                "reviews": [{"id": item["id"], "standalone": True} for item in inputs["candidates"]]
+                "reviews": [
+                    {"id": item["id"], "standalone": True, "content": self.decision_rewrite}
+                    for item in inputs["candidates"]
+                ]
             }
         index = self.served.get(scope, 0)
         self.served[scope] = index + 1
@@ -262,7 +266,7 @@ def test_a_reworded_quote_requires_extraction_repair_not_rejudgment():
 
 
 @pytest.mark.parametrize("duration", ["500ms", "600ms"])
-def test_only_a_missing_value_uses_the_original_quote(duration):
+def test_only_a_missing_value_requires_regeneration(duration):
     message = row("one", "user", "超时时间设成 500 毫秒。", role_id="alice")
     output = {
         "episode_summary": "超时时间",
@@ -277,12 +281,11 @@ def test_only_a_missing_value_uses_the_original_quote(duration):
 
     result = extract_episode(judge, {"id": "e"}, [message])
 
-    (draft,) = result["drafts"]
     if duration == "500ms":
-        assert draft["content"] == "超时时间设为 500ms"
+        assert result["drafts"][0]["content"] == "超时时间设为 500ms"
     else:
-        assert draft["content"] == draft["quote"]
-        assert any(note["reason"] == "content_replaced_by_quote" for note in result["draft_notes"])
+        assert not result["drafts"]
+        assert result["draft_notes"][0]["reason"] == "decision_review_failed"
     assert not any("witnessed" in scope for scope, *_ in judge.asked)
 
 
@@ -545,9 +548,8 @@ def test_draft_never_stores_a_path_token_absent_from_the_witness():
         }
     )
     result = extract_episode(writer, {"id": "episode"}, [row("one", "user", "改用 src/store.py")])
-    (draft,) = result["drafts"]
-    assert draft["content"] == "改用 src/store.py"
-    assert "src/cache.py" not in json.dumps(result["drafts"], ensure_ascii=False)
+    assert not result["drafts"]
+    assert "src/cache.py" in result["draft_notes"][0]["unwitnessed"]
 
 
 @pytest.mark.parametrize(
@@ -661,7 +663,11 @@ def test_same_turn_agent_reply_witnesses_a_normalized_value(context, kept):
     member = row("ask", "user", "月报的月初月末按东八区算，别用 UTC。", role_id="lin")
     reply = row("reply", "assistant", "report.ts 切月份时按 UTC+8 算月初月末，不再用 UTC。")
     drafts = extract_episode(
-        writer := Writer(_timezone_decision(context)), {"id": "e"}, [member, reply]
+        writer := Writer(
+            _timezone_decision(context), decision_rewrite="东八区为月报的月份边界时区，不使用 UTC。"
+        ),
+        {"id": "e"},
+        [member, reply],
     )["drafts"]
     assert bool(drafts) is kept
     if kept:
@@ -733,9 +739,12 @@ def test_example_value_from_the_same_turn_reply_keeps_the_decision():
             }
         ],
     }
-    (draft,) = extract_episode(Writer(output), {"id": "e"}, [member, reply])["drafts"]
-    # A later example is not part of the member's original naming requirement.
-    assert draft["content"] == member["content"]
+    rewritten = "月报按月份命名并保存至 reports 目录。"
+    (draft,) = extract_episode(
+        Writer(output, decision_rewrite=rewritten), {"id": "e"}, [member, reply]
+    )["drafts"]
+    assert draft["content"] == rewritten
+    assert draft["quote"] == member["content"]
     assert not draft["agent_citations"]
     assert draft["source_refs"][0]["message_id"] == "ask"
 
@@ -1445,7 +1454,7 @@ def test_space_decision_still_checks_identifiers(identifier):
     }
     writer = Writer({"episode_summary": quote, "drafts": [item]})
     result = extract_episode(writer, {"id": "e"}, [row("m", "user", quote)])
-    assert result["drafts"][0]["content"] == quote
+    assert not result["drafts"]
     assert result["draft_notes"][0]["unwitnessed"] == [identifier]
 
 

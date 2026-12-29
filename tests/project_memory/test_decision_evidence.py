@@ -18,6 +18,7 @@ from tests.project_memory.test_add_extraction import GateJudge, Writer, row
 
 setup = db.setup
 DEFAULT = "所有 API 超时时间统一为 30 秒。"
+REWRITTEN = "全部 API 的超时统一设置为 30 秒。"
 PAYMENT = "支付 API 超时时间改为 60 秒。"
 MERGED = "Payment APIs time out after 60 seconds. Other APIs time out after 30 seconds."
 CONTEXT = {"message_id": "m1", "quote": DEFAULT}
@@ -84,7 +85,9 @@ def test_direct_rule_cannot_copy_an_extra_clause_from_the_agent(already_required
     rule = "周报每周五发布。" + (extra if already_required else "")
     content = "周报定于周五发布。" + extra
     draft = {"kind": "decision", "message_id": "ask", "quote": rule, "content": content}
-    writer = Writer({"episode_summary": "报告要求", "drafts": [draft]})
+    writer = Writer(
+        {"episode_summary": "报告要求", "drafts": [draft]}, decision_rewrite="周报固定在周五发布。"
+    )
     (kept,) = extract_episode(
         writer,
         {"id": "e"},
@@ -94,7 +97,7 @@ def test_direct_rule_cannot_copy_an_extra_clause_from_the_agent(already_required
         ],
         entry_types=["decision"],
     )["drafts"]
-    assert kept["content"] == (content if already_required else rule)
+    assert kept["content"] == (content if already_required else "周报固定在周五发布。")
     assert len(writer.inputs("episode.extract.decision")) == 1
 
 
@@ -107,7 +110,10 @@ def test_follow_up_question_does_not_discard_an_independent_member_rule():
         "quote": rule,
         "content": "低于底线 300 元的优惠券一律排除。",
     }
-    writer = Writer({"episode_summary": "优惠券条件", "drafts": [draft]})
+    writer = Writer(
+        {"episode_summary": "优惠券条件", "drafts": [draft]},
+        decision_rewrite="排除低于底线的优惠券。",
+    )
     result = extract_episode(
         writer,
         {"id": "e"},
@@ -115,7 +121,8 @@ def test_follow_up_question_does_not_discard_an_independent_member_rule():
         entry_types=["decision"],
     )
     (kept,) = result["drafts"]
-    assert kept["quote"] == kept["content"] == rule
+    assert kept["quote"] == rule
+    assert kept["content"] == "排除低于底线的优惠券。"
     assert _status_input(kept)["source_message"] == message
     assert len(writer.inputs("episode.extract.decision")) == 1
 
@@ -175,11 +182,10 @@ def test_each_rule_uses_only_its_own_supporting_spans():
     result = extract_episode(
         Writer(reply), {"id": "e"}, [first, second, final], entry_types=["decision"]
     )
-    merged, unsupported = result["drafts"]
+    (merged,) = result["drafts"]
     assert merged["content"] == content
     assert [s["message_id"] for s in merged["supporting_sources"]] == ["m1", "upload"]
-    assert unsupported["content"] == PAYMENT
-    assert not unsupported.get("supporting_sources")
+    assert result["dropped_drafts"] == 1
 
 
 @pytest.mark.parametrize(
@@ -214,9 +220,8 @@ def test_statement_sees_only_verified_member_citations(case):
 
     hub = GateJudge(reply, reject)
     result = extract_episode(hub, {"id": "e"}, messages, entry_types=["decision"])
-    (draft,) = result["drafts"]
-    assert draft["content"] == draft["quote"] == PAYMENT
-    assert not draft.get("supporting_sources")
+    assert not result["drafts"]
+    assert result["draft_notes"][0]["reason"] == "decision_review_failed"
     assert all(scope == "episode.chatter" for scope, *_ in hub.asked)
 
 
@@ -243,7 +248,7 @@ def test_statement_sees_only_verified_member_citations(case):
         ("prefix /30", "prefix /90"),
     ],
 )
-def test_changed_compound_values_fall_back_to_member_quote(original, changed):
+def test_changed_compound_values_are_omitted_after_failed_regeneration(original, changed):
     quote = f"Use {original}."
     reply = output(f"Use {changed}.", context=[])
     reply["drafts"][0]["rules"][0]["quote"] = quote
@@ -254,9 +259,9 @@ def test_changed_compound_values_fall_back_to_member_quote(original, changed):
 
     hub = GateJudge(reply, reject)
     result = extract_episode(hub, {"id": "e"}, [row("m2", "user", quote)], entry_types=["decision"])
-    (draft,) = result["drafts"]
-    assert draft["content"] == draft["quote"] == quote
-    assert result["draft_notes"][0]["reason"] == "content_replaced_by_quote"
+    assert not result["drafts"]
+    assert result["draft_notes"][0]["reason"] == "decision_review_failed"
+    assert len(hub.inputs("episode.review.decision")) == 2
 
 
 @pytest.mark.parametrize(
@@ -346,11 +351,11 @@ def test_direct_rule_cannot_inherit_an_unaccepted_agent_suggestion(field):
         "content": proposal,
         field: [{"message_id": "a1", "quote": proposal}],
     }
-    writer = Writer({"episode_summary": "Timeout", "drafts": [rule]})
+    writer = Writer({"episode_summary": "Timeout", "drafts": [rule]}, decision_rewrite=REWRITTEN)
     (draft,) = extract_episode(writer, {"id": "e"}, messages, entry_types=["decision"])["drafts"]
     (request,) = writer.inputs("episode.extract.decision")
     assert [m["id"] for m in request["episode"]] == [m["message_id"] for m in messages]
-    assert draft["content"] == DEFAULT
+    assert draft["content"] == REWRITTEN
     assert not draft["agent_citations"] and not draft["context_refs"]
     assert draft["authorizing_evidence_refs"] == draft["source_refs"]
     statement = _status_input(draft)
@@ -392,7 +397,7 @@ def test_agent_citations_cannot_authorize_future_proposals(case):
         "agent_citations": citations,
     }
     result = extract_episode(
-        Writer({"episode_summary": "Timeout", "drafts": [rule]}),
+        Writer({"episode_summary": "Timeout", "drafts": [rule]}, decision_rewrite=REWRITTEN),
         {"id": "e"},
         messages,
         entry_types=["decision"],
@@ -403,7 +408,7 @@ def test_agent_citations_cannot_authorize_future_proposals(case):
         assert [c["ref"]["message_id"] for c in draft["agent_citations"]] == ["a"]
     elif case == "member":
         (draft,) = result["drafts"]
-        assert draft["content"] == DEFAULT and not draft["agent_citations"]
+        assert draft["content"] == REWRITTEN and not draft["agent_citations"]
     else:
         assert not result["drafts"]
 
@@ -446,8 +451,8 @@ def test_late_citation_cannot_supply_a_value_missing_from_member_sources():
     ]
 
     result = extract_episode(Writer(extracted), {"id": "e"}, messages, entry_types=["decision"])
-    assert result["drafts"][0]["content"] == PAYMENT
-    assert not result["drafts"][0].get("agent_citations")
+    assert not result["drafts"]
+    assert "90 seconds" in result["draft_notes"][0]["unwitnessed"]
 
 
 @pytest.mark.parametrize("prior_episode", [False, True])
@@ -531,12 +536,12 @@ def test_later_reply_cannot_reassign_the_members_value_to_a_new_scope():
         "agent_citations": [{"message_id": "a", "quote": proposal}],
     }
     (draft,) = extract_episode(
-        Writer({"episode_summary": "Timeout", "drafts": [rule]}),
+        Writer({"episode_summary": "Timeout", "drafts": [rule]}, decision_rewrite=REWRITTEN),
         {"id": "e"},
         [row("m", "user", DEFAULT), row("a", "assistant", proposal)],
         entry_types=["decision"],
     )["drafts"]
-    assert draft["content"] == DEFAULT and not draft["agent_citations"]
+    assert draft["content"] == REWRITTEN and not draft["agent_citations"]
 
 
 def test_shared_quote_keeps_distinct_decisions_and_deduplicates_replays():

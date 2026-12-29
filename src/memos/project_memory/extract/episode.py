@@ -495,7 +495,8 @@ def extract_episode(
             models["judge"] = getattr(hub.jev_backend, "model", None)
         version = digest(
             [
-                1,
+                2,  # Older checkpoints may contain quotes substituted for generated text.
+                config.EXTRACTION_ATTEMPTS,
                 episode.get("id"),
                 episode.get("previous_episode_id"),
                 episode.get("space_id"),
