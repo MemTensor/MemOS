@@ -30,8 +30,9 @@
     "test:package": "node scripts/smoke-package.mjs"
   },
   "devDependencies": {
-    "typescript": "^6.0.3",
-    "@types/node": "^25.9.1"
+    "@types/node": "^25.9.1",
+    "markdown-it": "15.0.1",
+    "typescript": "^6.0.3"
   },
   "license": "Apache-2.0",
   "dependencies": {

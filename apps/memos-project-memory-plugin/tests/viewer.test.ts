@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { runInNewContext } from 'node:vm';
+import MarkdownIt from 'markdown-it';
 import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
 
 // viewer
@@ -187,6 +188,7 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
       return nodes.get(selector)!;
     };
     const document = {querySelector: node, querySelectorAll: () => [], createElement: (tag: string) => new Element(tag),
+      createTextNode: (text: string) => Object.assign(new Element('#text'), {textContent: text}),
       createElementNS: (_ns: string, tag: string) => new Element(tag), addEventListener() {}, body: new Element('body')};
     (globalThis as any).document = document;
     // @ts-expect-error viewer intentionally uses plain browser JavaScript
@@ -195,7 +197,7 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
       .replace(/^import .*?;\n/gm, '').replace(/\nreload\(\)\.catch\([\s\S]*$/, '');
     // @ts-expect-error Browser pager is plain JavaScript.
     const { TopicPager } = await import('../viewer/topic-pager.js');
-    const context: any = {...view, TopicPager, document, Date, URLSearchParams, AbortController, AbortSignal,
+    const context: any = {...view, MarkdownIt, TopicPager, document, Date, URLSearchParams, AbortController, AbortSignal,
       setTimeout(callback: () => void) { return timers.push(callback); }, window:{location:{hash:'#memories'},
         addEventListener(name: string, fn: () => Promise<void>) { windowListeners[name] = fn; }},
       fetch: async (path: string, options: RequestInit) => {
@@ -636,6 +638,39 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
     assert.equal(h.node('#memory-topic-id').textContent,'a1');
     assert.match(h.node('#memory-created').textContent,/2026/);
     assert.equal(h.node('#memory-updated').textContent,'—');
+  });
+
+  test('the Topic drawer renders Markdown and keeps user-supplied HTML inert', async () => {
+    const description = [
+      '**Current approach**', '合并到 `upstream/project-memory`。',
+      '', '**Latest progress**', '- 更新 Viewer', '- [详情](https://example.org)',
+      '', '<img src=x onerror="test">', '', '[脚本](javascript:bad) [本地文件](file:///tmp/example)',
+    ].join('\n');
+    const records = [
+      {id:'first', topic_name:'Markdown 示例', topic_description:description, topic_summary:'列表摘要'},
+      {id:'second', topic_name:'只有摘要', topic_summary:'**摘要回退**'},
+      {id:'third', topic_name:'正文为空'},
+    ];
+    const h = await harness(path => path.includes('/topics?') ? page('topic_detail_list', records) : entry('e'));
+    await h.start();
+    await h.click('#memory-spaces', '研发');
+    assert.match(h.node('#memory-topics').textContent, /列表摘要/);
+    assert.doesNotMatch(h.node('#memory-topics').textContent, /Current approach/);
+    await h.click('#memory-topics', 'Markdown 示例');
+    const summary = h.node('#memory-summary');
+    assert.deepEqual(summary.querySelectorAll('strong').map(node => node.textContent), ['Current approach', 'Latest progress']);
+    assert.equal(summary.querySelector('code')?.textContent, 'upstream/project-memory');
+    assert.equal(summary.querySelector('p')?.querySelector('br')?.tagName, 'br');
+    assert.deepEqual(summary.querySelector('ul')?.querySelectorAll('li').map(node => node.textContent), ['更新 Viewer', '详情']);
+    assert.deepEqual(summary.querySelectorAll('a').map(node => node.getAttribute('href')), ['https://example.org']);
+    assert.match(summary.textContent, /<img src=x onerror="test">/);
+    assert.equal(summary.querySelector('img'), null);
+    h.node('#close-memory').click();
+    await h.click('#memory-topics', '只有摘要');
+    assert.equal(summary.querySelector('strong')?.textContent, '摘要回退');
+    h.node('#close-memory').click();
+    await h.click('#memory-topics', '正文为空');
+    assert.deepEqual(summary.children, []);
   });
 
   test('Topic title search scans the selected Space, updates on input and paginates the matches', async () => {

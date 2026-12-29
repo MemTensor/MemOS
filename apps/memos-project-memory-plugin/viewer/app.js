@@ -1,5 +1,6 @@
+import MarkdownIt from './markdown-it.js';
 import { TopicPager } from './topic-pager.js';
-import { el, statusLabel, sessionTitle, projectBindingTable, workingDirectoryName, spaceBindingItem, projectSessionGroups, sessionStartedAt, sessionUpdatedAt, traceChatTime, taskTurnInline, traceScopeGroups, traceScopeSessions, t, setText, attr, joinText, dateText, errorText, initTranslations, enhanceSelect, setSelectValue, focusSelect, agentDisplayName } from './view.js';
+import { el, renderTopicMarkdown, statusLabel, sessionTitle, projectBindingTable, workingDirectoryName, spaceBindingItem, projectSessionGroups, sessionStartedAt, sessionUpdatedAt, traceChatTime, taskTurnInline, traceScopeGroups, traceScopeSessions, t, setText, attr, joinText, dateText, errorText, initTranslations, enhanceSelect, setSelectValue, focusSelect, agentDisplayName } from './view.js';
 
 const $ = (selector) => document.querySelector(selector);
 initTranslations();
@@ -647,7 +648,8 @@ function openMemoryTopic(topic, trigger) {
   for (const [selector, value] of [['#memory-created',topic.create_time], ['#memory-updated',topic.update_time]]) {
     setText($(selector), value && Number.isFinite(Date.parse(value)) ? formatDate(value) : '—');
   }
-  setText($('#memory-summary'), topic.topic_description || topic.topic_summary || '');
+  const description = topic.topic_description || topic.topic_summary || '';
+  renderTopicMarkdown($('#memory-summary'), new MarkdownIt({ html: false }).parse(String(description), {}));
   $('#memory-dialog').showModal(); $('#memory-entry-title').focus();
   return loadMemoryEntries();
 }
