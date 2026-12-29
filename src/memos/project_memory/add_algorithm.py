@@ -1039,7 +1039,7 @@ def _formation_topics(
         "episodes": [
             {
                 "id": ep["id"],
-                "summary": ep.get("episode_summary"),
+                "summary": ep.get("episode_summary") or "",
                 "user_language_sample": ep.get("user_language_sample") or "",
                 "evidence": _evidence(ep),
                 "work_evidence_sufficient": _has_evidence([ep]),
