@@ -36,7 +36,7 @@ def test_write_type_contract(kind):
         action.update(updated_content="pool", inherit_from=["a"])
     hub.write.return_value = {"actions": actions}
     assert judge_batch(hub, [before], [new])["b"]["write_type"] == kind
-    assert "write_type" in hub.write.call_args.args[1]
+    assert f"- {kind} " in hub.write.call_args.args[1]
     action["write_type"] = "invalid"
     with pytest.raises(ModelError):
         judge_batch(hub, [before], [new])

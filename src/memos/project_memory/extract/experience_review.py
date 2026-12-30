@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from memos.project_memory import config
 from memos.project_memory.add_limits import LIMITS
 from memos.project_memory.experience import MAX_STEPS, steps
 from memos.project_memory.judge import ModelError, log_model_issue
@@ -21,7 +22,7 @@ if TYPE_CHECKING:
 SCOPE = "episode.review.experience"
 _CHECKS = ("has_reuse_value", "facts_supported", "independently_executable", "scope_consistent")
 # Bound the number of step verdicts independently of the input size.
-_MAX_BATCH_STEPS = 3 * MAX_STEPS
+_MAX_BATCH_STEPS = config.EXPERIENCE_REVIEW_BATCH_CARDS * MAX_STEPS
 
 _REVIEW = """[system]
 Audit each original draft independently. Do not rewrite, complete or rank drafts.

@@ -15,12 +15,11 @@ across processes under a session advisory lock.
 
 from __future__ import annotations
 
-import os
 import threading
 import time
 
 from collections import OrderedDict
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
@@ -29,6 +28,7 @@ from memos.llms.usage import EMBEDDING, expect_usage
 from memos.log import get_logger
 from memos.project_dbs.exceptions import LeaseLostError
 from memos.project_dbs.pool import is_pool_busy, wait_for_capacity
+from memos.project_memory import config
 
 from .add_acceptance import AddAcceptance
 from .add_algorithm import (
@@ -46,7 +46,7 @@ from .add_queue.recovery import AddRecovery
 from .add_queue.steps import EntryStep, ExtractStep, SegmentStep, StepContext, TopicStep
 from .add_queue.steps.topics import recall_topic_snapshot
 from .add_vectors import SourceVectors
-from .config import s4_settings
+from .config import RuntimeSettings, s4_settings
 from .entry_budget import guarded
 from .entry_checkpoint import checkpoints
 from .entry_conflicts import conflict_expired, emit, retry_reason, wait_events
@@ -73,7 +73,7 @@ if TYPE_CHECKING:
     from .judge import ModelHub
 
 logger = get_logger(__name__)
-_PLANNING_RETRIES = 3
+_PLANNING_RETRIES = config.FORMATION_PLANNING_RETRIES
 
 
 def _formation_result(results: list[dict], *, isolated: bool = False) -> dict[str, Any]:
@@ -98,30 +98,6 @@ def _formation_result(results: list[dict], *, isolated: bool = False) -> dict[st
         "moved": {eid: tid for r in completed for eid, tid in r["moved"].items()},
         "rejected": [item for r in completed for item in r["rejected"]],
     }
-
-
-@dataclass(frozen=True)
-class RuntimeSettings:
-    """PROJECT_MEMORY_<NAME> environment variables; the queue's are QueueSettings."""
-
-    scan_seconds: int = 60
-    formation_count: int = 5
-    formation_interval: int = 1800
-    input_budget: int = 12_000
-    experience_extra_budget: int = 2_048
-
-    @classmethod
-    def from_env(cls) -> RuntimeSettings:
-        return cls(
-            **{
-                name: type(default)(os.getenv(f"PROJECT_MEMORY_{name.upper()}", str(default)))
-                for name, default in vars(cls()).items()
-            }
-        )
-
-    def __post_init__(self) -> None:
-        if min(vars(self).values()) <= 0:
-            raise ValueError("Project memory runtime limits must be positive")
 
 
 class EpisodeAddRuntime:

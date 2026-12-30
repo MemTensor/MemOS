@@ -477,16 +477,6 @@ CONVERSATION_SEQUENCES = """SELECT COALESCE(MAX(message_seq), 0) AS last_seq,
 FROM messages WHERE project_id = %s AND conversation_key = %s"""
 
 
-# A tool reply may arrive in a later Add. Resolve only its own conversation's
-# most recent call, without reading or returning any earlier message bodies.
-PRIOR_TOOL_NAMES = """SELECT DISTINCT ON (tool_call_id) tool_call_id, tool_name
-FROM messages
-WHERE project_id = %s AND conversation_key = %s AND agent_id IS NOT DISTINCT FROM %s
-  AND role = 'assistant' AND tool_call_id = ANY(%s::text[])
-  AND source_path LIKE '/tool_calls/%%/function/arguments'
-ORDER BY tool_call_id, message_seq DESC, chunk_seq DESC"""
-
-
 LOCK_OPEN_EPISODES = f"""SELECT j.episode_id AS id, j.space_id, j.accept_time, j.close_due_time,
        e.message_seq_start, e.message_seq_end, j.organize_result->'pending_turn' AS pending_turn
 FROM add_jobs j JOIN episodes e ON e.id = j.episode_id
@@ -1380,10 +1370,16 @@ update_time=clock_timestamp(), extra=jsonb_set(extra,'{topic_successors}',
   COALESCE(extra->'topic_successors','{}'::jsonb) || %s::jsonb)
 WHERE space_id=%s AND id=%s AND entry_type='decision' AND status=0"""
 
+# Keep the disputed text, scope and embedding when only some members withdraw.
+CONTINUE_OBJECTION = """INSERT INTO project_entries
+(id,space_id,topic_ids,entry_type,status,parent_decision_id,content,chat_time,user_ids,extra,embedding)
+SELECT %s,space_id,topic_ids,entry_type,status,parent_decision_id,content,%s,%s,%s,embedding
+FROM project_entries WHERE space_id=%s AND id=%s AND entry_type='decision' AND status=2"""
+
 APPEND_DECISION_CONFIRMATIONS = """UPDATE project_entries SET user_ids=%s, topic_ids=%s,
 extra=extra || %s::jsonb, version=version+1,
 update_time=GREATEST(clock_timestamp(), update_time + interval '1 microsecond')
-WHERE space_id=%s AND id=%s AND entry_type='decision' AND status IN (0,1)"""
+WHERE space_id=%s AND id=%s AND entry_type='decision' AND status IN (0,1,2)"""
 
 REFERENCED_DECISION_HISTORY = """SELECT ref.draft,h.*
 FROM jsonb_to_recordset(%s::jsonb) AS ref(
@@ -2625,6 +2621,11 @@ SELECT {MESSAGE_COLS}, m.xmin::text AS version FROM messages m JOIN ready
 LOCK_VECTOR_VERSIONS = f"""SELECT m.project_id, m.conversation_key, m.turn_seq, m.id,
     m.xmin::text AS version FROM messages m JOIN {_VECTOR_KEYS}
     USING (project_id, conversation_key, turn_seq) {_VECTOR_ORDER} FOR UPDATE OF m"""
+SKIP_EMPTY_TURN_VECTORS = f"""UPDATE messages m
+    SET turn_embedding = NULL, turn_embed_status = 'done', update_time = clock_timestamp()
+    FROM {_VECTOR_KEYS}
+    WHERE m.project_id = k.project_id AND m.conversation_key = k.conversation_key
+      AND m.turn_seq = k.turn_seq AND m.turn_embed_status IN ('pending', 'failed')"""
 VECTOR_TIMEOUTS = """SET LOCAL idle_in_transaction_session_timeout = '30s';
     SET LOCAL lock_timeout = '1s'"""
 

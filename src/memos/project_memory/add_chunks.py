@@ -32,6 +32,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
 from memos.configs.project_memory_limits import LIMITS
+from memos.project_memory import config
 
 
 if TYPE_CHECKING:
@@ -56,7 +57,7 @@ _ERROR = re.compile(
 )
 _PATH_KEYS = ("path", "file_path", "filepath", "file", "filename", "target_file", "directory")
 _COMMAND_KEYS = ("command", "cmd", "script")
-_ARGUMENT_CHARS = 160
+_ARGUMENT_CHARS = config.ROW_ARGUMENT_CHARS
 
 
 def _count_tokens(text: str) -> int:
@@ -69,13 +70,13 @@ def _count_tokens(text: str) -> int:
 class ChunkSettings:
     """Chunk sizes; see project_memory_limits.yaml (chunk_*)."""
 
-    dialog_tokens: int = 1024
-    split_tokens: int = 2048
-    overlap_percent: int = 12
-    tool_tokens: int = 2048
-    code_chars: int = 2000
-    section_min_tokens: int = 512
-    section_max_tokens: int = 1024
+    dialog_tokens: int = LIMITS.chunk_dialog_tokens
+    split_tokens: int = LIMITS.chunk_split_tokens
+    overlap_percent: int = LIMITS.chunk_overlap_percent
+    tool_tokens: int = LIMITS.chunk_tool_tokens
+    code_chars: int = LIMITS.chunk_code_chars
+    section_min_tokens: int = LIMITS.chunk_section_min_tokens
+    section_max_tokens: int = LIMITS.chunk_section_max_tokens
 
     @classmethod
     def from_limits(cls, limits: LengthSettings | None = None) -> ChunkSettings:
@@ -417,4 +418,5 @@ def _attachment_name(item: dict[str, Any]) -> str:
     return item.get("type") or ""
 
 
-EMBED_CHARS = 8000  # prefix and content sent to the embedder; the stored row stays whole
+# Prefix and content sent to the embedder. The stored row stays whole.
+EMBED_CHARS = config.ROW_EMBED_CHARS

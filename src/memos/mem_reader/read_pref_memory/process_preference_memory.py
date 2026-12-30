@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import uuid
 
 from concurrent.futures import as_completed
@@ -248,6 +249,18 @@ def _process_single_chunk_implicit(
     return memories
 
 
+def _single_user_turn(sources: list[SourceMessage] | None) -> bool:
+    """A single chat source can itself contain a multi-turn transcript."""
+    if not sources or len(sources) != 1:
+        return False
+    source = sources[0]
+    if source.type != "chat" or source.role != "user":
+        return False
+    return not re.search(
+        r"\n\s*(?:user|用户)(?:\([^)\n]*\))?\s*[:：]", source.content or "", re.IGNORECASE
+    )
+
+
 def process_preference_fine(
     fast_memory_items: list[TextualMemoryItem],
     info: dict[str, Any],
@@ -279,6 +292,7 @@ def process_preference_fine(
         # Convert fast_memory_items to source-filtered messages format
         source_filter = MemorySourceFilter()
         chunks = []
+        seen_windows = set()
         for fast_item in fast_memory_items:
             raw_sources = getattr(fast_item.metadata, "sources", None)
             if raw_sources:
@@ -289,6 +303,24 @@ def process_preference_fine(
                 mem_str = fast_item.memory or ""
             if not mem_str.strip():
                 continue
+            if filtered_sources:
+                # Split windows can carry the same complete sources. Keep different
+                # turns and partial overlaps even when some message IDs match.
+                provenance = tuple(
+                    (
+                        src.message_id,
+                        src.chat_time,
+                        src.role,
+                        getattr(src, "role_id", None),
+                        getattr(src, "role_name", None),
+                        src.type,
+                        src.content,
+                    )
+                    for src in filtered_sources
+                )
+                if provenance in seen_windows:
+                    continue
+                seen_windows.add(provenance)
             chunks.append((mem_str, fast_item, filtered_sources))
 
         if not chunks:
@@ -313,8 +345,10 @@ def process_preference_fine(
                 )
                 futures[future] = ("explicit_preference", chunk)
 
-            # Submit implicit extraction tasks
+            # Only the default implicit strategy requires separate user turns.
             for chunk, fast_item, filtered_sources in chunks:
+                if _single_user_turn(filtered_sources):
+                    continue
                 future = executor.submit(
                     _process_single_chunk_implicit,
                     chunk,

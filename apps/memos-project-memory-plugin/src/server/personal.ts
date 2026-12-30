@@ -10,6 +10,7 @@ import { object } from '../adapters/_shared/transcript.ts';
 import { profiles } from '../adapters/registry.ts';
 import type { CreationContext } from '../storage/create-contexts.ts';
 import { personalSearchContent } from '../recall/format.ts';
+import { UserIdConfirmationRequired } from '../config/config.ts';
 export { personalSearchContent } from '../recall/format.ts';
 
 export function personalFailure(status: string, message: string): PersonalResult {
@@ -122,7 +123,7 @@ export async function personalMemory(service: PluginService, body: Record<string
 function publicCloudConfig(service: PluginService) {
     const value = service.config.value;
     return { platform: { base_url: value.baseUrl, api_key: value.apiKey ? '[REDACTED]' : '' },
-        defaults: { ...value.personalDefaults, user_id: 'memos-cli' } };
+        defaults: { ...value.personalDefaults, user_id: value.userId } };
 }
 
 export async function adminCommand(service: PluginService, body: Record<string, unknown>, hostContext?: unknown): Promise<PersonalResult> {
@@ -150,7 +151,9 @@ export async function adminCommand(service: PluginService, body: Record<string, 
             if (Object.keys(input).length) return personalFailure('INVALID_INPUT', 'config show does not accept arguments');
             return success(configuration);
         }
-        if (typeof input.key !== 'string' || Object.keys(input).some(key => !['key', 'value'].includes(key)))
+        const changingUserId = body.command === 'config set' && input.key === 'defaults.user_id';
+        if (typeof input.key !== 'string' || Object.keys(input).some(key => !['key', 'value'].includes(key)
+            && !(changingUserId && key === 'confirmUserIdChange' && typeof input[key] === 'string')))
             return personalFailure('INVALID_INPUT', 'Provide a configuration key');
         const [section, key, extra] = input.key.split('.');
         const defaults = ['user_id', 'conversation_id', 'framework', 'agent_id', 'app_id', 'run_id', 'multi_view_enabled'];
@@ -161,7 +164,8 @@ export async function adminCommand(service: PluginService, body: Record<string, 
         if (body.command !== 'config set' || !Object.hasOwn(input, 'value')) return personalFailure('INVALID_INPUT', 'Provide a configuration value');
         if (section === 'defaults') {
             if (key === 'user_id') {
-                if (input.value !== 'memos-cli') return personalFailure('INVALID_INPUT', 'user_id is fixed to memos-cli');
+                if (typeof input.value !== 'string') return personalFailure('INVALID_INPUT', 'The user ID must be a string');
+                service.configure({ userId: input.value, confirmUserIdChange: input.confirmUserIdChange as string | undefined });
             } else {
                 let value: unknown = input.value;
                 if (key === 'multi_view_enabled') {
@@ -175,5 +179,9 @@ export async function adminCommand(service: PluginService, body: Record<string, 
             service.configure(key === 'api_key' ? { apiKey: input.value } : { baseUrl: input.value });
         }
         return success({ key: input.key, value: object(object(publicCloudConfig(service))[section!])[key!] ?? null });
-    } catch (error) { return personalFailure('UNAVAILABLE', service.error(error)); }
+    } catch (error) {
+        if (error instanceof UserIdConfirmationRequired)
+            return { ok: false, status: 'CONFIRMATION_REQUIRED', data: error.change, error: { message: error.message } };
+        return personalFailure('UNAVAILABLE', service.error(error));
+    }
 }

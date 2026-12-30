@@ -18,6 +18,7 @@ from copy import deepcopy
 from typing import TYPE_CHECKING, Any
 
 from memos.log import get_logger
+from memos.project_memory import config
 from memos.project_memory._experience_language import user_sample
 from memos.project_memory._input_language import INPUT_PATTERNS
 from memos.project_memory.add_evidence import (
@@ -42,6 +43,7 @@ from memos.project_memory.types import time_key
 
 from . import (
     decision,
+    decision_review,
     experience,
     experience_review,
     gates,
@@ -59,9 +61,11 @@ from .common import (
     _bounded_input,
     _experience_window,
     _input_rows,
+    _shorten,
     _verify_drafts,
     _windows,
     _witness_validations,
+    copies_quote,
     experience_notes,
     jsonable,
 )
@@ -83,7 +87,7 @@ KINDS = {
 _KIND_ORDER = ("decision", "experience", "timeline")
 _KIND_POSITION = {kind: index for index, kind in enumerate(_KIND_ORDER)}
 # The summary and the enabled kinds of one window go out together: at most four model calls.
-_MAX_WORKERS = 4
+_MAX_WORKERS = config.EXTRACTION_WORKERS
 _LIMITS = {
     "summary_limit": str(LIMITS.episode_summary),
     "decision_limit": str(LIMITS.decision),
@@ -133,7 +137,7 @@ def _summary_once(
             carry,
             {
                 "reason": "summary_unwitnessed_tokens",
-                "unwitnessed": sorted(missing)[:8],
+                "unwitnessed": sorted(missing)[: config.EXTRACTION_FEEDBACK_LIMIT],
             },
         )
     if candidate:
@@ -161,11 +165,98 @@ def _repair_summary(
     log_model_issue(
         summary.SCOPE,
         "validation",
-        action="fallback",
+        action="skip",
         field="episode_summary",
         attempt=_EXTRACTION_ATTEMPTS,
     )
     return "", carry, error
+
+
+def _regenerate_experiences(
+    hub: ModelHub,
+    prompt: str,
+    inputs: dict,
+    verify: dict,
+    drafts: list[dict],
+    rejected: list[dict],
+    start: int,
+) -> int:
+    """Only a replacement grounded in the same source span can fill a rejected slot."""
+    accepted = {d["draft_id"] for d in drafts}
+    limit = config.EXTRACTION_FEEDBACK_LIMIT
+    recovered = 0
+    for offset in range(0, len(rejected), limit):
+        batch = rejected[offset : offset + limit]
+        for attempt in range(start, _EXTRACTION_ATTEMPTS):
+            feedback = [
+                {
+                    "reason": note["reason"],
+                    "message_id": note["message_id"],
+                    "source_path": note["source_ref"]["source_path"],
+                    "quote": _shorten(note["quote"], LIMITS.quote),
+                    "unwitnessed": note["unwitnessed"][:limit],
+                }
+                for note in batch
+            ]
+            log_model_issue(
+                experience.SCOPE,
+                "validation",
+                action="retry",
+                field="drafts",
+                attempt=attempt,
+                count=len(batch),
+            )
+            try:
+                reply = hub.write(
+                    experience.SCOPE, prompt, {**inputs, "validation_errors": {"drafts": feedback}}
+                )
+            except ModelError as exc:
+                log_model_issue(
+                    experience.SCOPE, "regeneration", action="skip", error=exc, attempt=attempt + 1
+                )
+                continue
+            raw = reply.get("drafts") if isinstance(reply, dict) else None
+            if not isinstance(raw, list):
+                continue
+            # Only the feedback may have been shortened. Restore an exact, unique
+            # echo before the usual source lookup and content checks. The input
+            # window itself may still be complete, so never mark it as clipped.
+            restored = []
+            for item in raw:
+                if not isinstance(item, dict):
+                    continue
+                originals = {
+                    note["quote"]
+                    for note, sent in zip(batch, feedback, strict=True)
+                    if sent["quote"]
+                    and item.get("message_id") == sent["message_id"]
+                    and item.get("source_path", "/content") == sent["source_path"]
+                    and item.get("quote") == sent["quote"]
+                }
+                if len(originals) > 1:
+                    continue
+                if originals:
+                    original = originals.pop()
+                    content = item.get("content")
+                    if isinstance(content, str) and copies_quote(content, item["quote"]):
+                        continue
+                    item = {**item, "quote": original}
+                restored.append(item)
+            replacements, _ = _verify_drafts(restored, kinds=frozenset({experience.KIND}), **verify)
+            for draft in replacements:
+                if draft["draft_id"] in accepted or copies_quote(draft["content"], draft["quote"]):
+                    continue
+                for note in batch:
+                    if draft["source_refs"][0] == note["source_ref"]:
+                        drafts.append(draft)
+                        accepted.add(draft["draft_id"])
+                        note["reason"] = "experience_regenerated"
+                        batch.remove(note)
+                        recovered += 1
+                        break
+            if not batch:
+                break
+    return recovered
 
 
 def _kind(
@@ -223,7 +314,7 @@ def _kind(
             {"reason": note["reason"], "message_id": note.get("message_id")}
             for note in notes
             if note["reason"] != "kind_mismatch"
-        ][:8]
+        ][: config.EXTRACTION_FEEDBACK_LIMIT]
         errors: dict[str, Any] = {"drafts": feedback} if feedback else {}
         if schema_error:
             errors["schema"] = {
@@ -259,14 +350,36 @@ def _kind(
             if isinstance(item, dict) and item.get("kind") in _KINDS and item["kind"] != kind
         )
         dropped = len(raw) - foreign - len(drafts)
-        # Retrying an Agent-only attribution invites a fabricated member quote.
+        # Decision reviews run after all windows finish, possibly from a checkpoint.
+        # Carry forward the number of attempts already spent in this window.
+        if kind == decision.KIND and attempt:
+            for note in notes:
+                if note["reason"] == "decision_quote_pending":
+                    note["extraction_attempts"] = attempt + 1
+        if kind == experience.KIND:
+            rejected = [n for n in notes if n["reason"] == "unsupported_experience_content"]
+            if rejected:
+                dropped -= _regenerate_experiences(
+                    hub,
+                    prompt,
+                    model_inputs,
+                    {**verify, "visible_text": visible_text},
+                    drafts,
+                    rejected,
+                    attempt + 1,
+                )
+                break
+        # A non-decision is a final outcome, not a malformed extraction to repair.
         finished = (
             bool(drafts)
             or (not failed and not raw)
             or (
                 kind == decision.KIND
                 and bool(notes)
-                and all(note["reason"] == "decision_not_from_member" for note in notes)
+                and all(
+                    note["reason"] in {"decision_not_from_member", "not_a_decision_statement"}
+                    for note in notes
+                )
             )
         )
         if dropped > 0:
@@ -357,8 +470,8 @@ def extract_episode(
     messages: list[dict],
     previous_messages: list[dict] | None = None,
     *,
-    input_budget: int = 12000,
-    experience_extra_budget: int = 2_048,
+    input_budget: int = config.RuntimeSettings.input_budget,
+    experience_extra_budget: int = config.RuntimeSettings.experience_extra_budget,
     entry_types: Iterable[str] | None = None,
     checkpoint: dict[str, Any] | None = None,
     on_window: Callable[[dict[str, Any]], None] | None = None,
@@ -405,6 +518,10 @@ def extract_episode(
     # Use the same filtered attachments and tool names that extraction actually receives.
     agent_notes = experience_notes(messages) if "experience" in enabled else []
     current = _input_rows(messages, anchors, agent_notes)
+    if not agent_notes and not any(
+        row["content"].strip() or row.get("tools") or row.get("attachments") for row in current
+    ):
+        return index_map.restore(result)
     if all(_GREETING.fullmatch(row["content"]) for row in current) and not _has_extra_evidence(
         current, has_context=bool(previous_messages or episode.get("previous"))
     ):
@@ -435,7 +552,9 @@ def extract_episode(
         ]
         sample = user_sample(eligible)
         if not sample and len(eligible) == len(previous_messages):
-            sample = (previous.get("user_language_sample") or "")[:120]
+            sample = (previous.get("user_language_sample") or "")[
+                : config.USER_LANGUAGE_SAMPLE_CHARS
+            ]
     windows = _windows(current, messages, input_budget)
     choices, aliases = (
         _anchor_choices(anchors) if enabled & {"decision", "experience"} else ([], {})
@@ -486,7 +605,8 @@ def extract_episode(
             models["judge"] = getattr(hub.jev_backend, "model", None)
         version = digest(
             [
-                1,
+                2,  # Older checkpoints may contain quotes substituted for generated text.
+                config.EXTRACTION_ATTEMPTS,
                 episode.get("id"),
                 episode.get("previous_episode_id"),
                 episode.get("space_id"),
@@ -501,6 +621,7 @@ def extract_episode(
                 kinds,
                 LIMITS,
                 extraction_prompt(kinds),
+                decision_review.QUOTE_REVIEW if decision.KIND in enabled else None,
                 summary.BATCH_BRIEFING,
                 summary.WINDOW_BRIEFING,
                 (experience_review.prompt(), sample) if experience.KIND in enabled else None,
@@ -871,12 +992,15 @@ def extract_episode(
                 request = member_samples.get(str(member["message_id"]), "")
                 if request != sample:
                     draft["user_language_sample"] = request
-    # Only reviewed drafts can supply an excerpt. A preceding Episode is a different
-    # retrieval record and must never be projected as this Episode's summary.
+    before_review = len(drafts)
+    drafts = decision_review.review_quotes(hub, drafts, notes, input_budget)
+    dropped += before_review - len(drafts)
+    # A verified draft and its source quotes remain usable without a summary.
+    # Only a successful window or a summary already stored for this Episode can supply it.
     if drafts:
         source = "later_window"
         if not summary_text:
-            summary_text, source = summary.recover(episode, drafts, messages)
+            summary_text, source = summary.recover(episode)
         for note in notes:
             if note["reason"].startswith("summary_"):
                 note.setdefault("fallback", source)

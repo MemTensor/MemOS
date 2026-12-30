@@ -153,6 +153,7 @@ def test_repair_keeps_the_identity_fields_the_model_tries_to_change():
 
 
 @pytest.mark.parametrize("reason", ["version_conflict", "quote_not_found"])
+@pytest.mark.usefixtures("mock_add_json")
 def test_entry_write_keeps_the_job_in_s4_with_the_failed_drafts(monkeypatch, reason):
     changeset = {
         "draft_entries": {"d1": {"kind": "decision", "entries": ["decision_a"]}},
@@ -195,6 +196,7 @@ def test_entry_write_keeps_the_job_in_s4_with_the_failed_drafts(monkeypatch, rea
     ]
 
 
+@pytest.mark.usefixtures("mock_add_json")
 def test_old_mixed_round_is_not_proof_of_a_version_timeout(monkeypatch):
     changeset = {"draft_entries": {"d1": {"kind": "decision", "entries": ["decision_a"]}}}
     monkeypatch.setattr(

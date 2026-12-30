@@ -144,7 +144,7 @@ export async function* transcriptLines(path: string): AsyncGenerator<string> {
 }
 
 /** Preserve the existing IDs and duplicate handling while consuming JSONL progressively. */
-export async function* transcriptRows(lines: AsyncIterable<string>, sourceNamespace: string): AsyncGenerator<TraceInput> {
+export async function* transcriptRows(lines: AsyncIterable<string> | Iterable<string>, sourceNamespace: string): AsyncGenerator<TraceInput> {
   const duplicates = new Map<string, number>();
   const parse = (line: string, last: boolean): TraceInput | undefined => {
     if (!line.trim()) return;

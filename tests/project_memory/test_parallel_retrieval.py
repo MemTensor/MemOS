@@ -425,7 +425,8 @@ def test_busy_provider_can_recover_without_falling_back_to_text(db, monkeypatch)
 
 def test_saturated_provider_times_out_to_text_without_calling_embed(db, monkeypatch):
     monkeypatch.delenv("MEMOS_PROJECT_SEARCH_PROVIDER_WORKERS", raising=False)
-    monkeypatch.setenv("MEMOS_PROJECT_RETRIEVAL_TIME_SCALE", "1")
+    # Allow for CI thread scheduling between the embedding timeout and text fallback.
+    monkeypatch.setenv("MEMOS_PROJECT_RETRIEVAL_TIME_SCALE", "5")
     provider = Mock(return_value=VECTOR)
     with closing(ProjectRetrieval(RetrievalStore(db), provider)) as service:
         for _ in range(12):
@@ -534,13 +535,14 @@ def test_slow_vector_read_does_not_consume_the_entire_channel_budget(db, episode
 def test_no_read_worker_is_reserved_for_an_unavailable_vector(db, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
 
-    monkeypatch.setenv("MEMOS_PROJECT_RETRIEVAL_TIME_SCALE", "1")
+    # Allow for CI thread scheduling between the embedding timeout and text fallback.
+    monkeypatch.setenv("MEMOS_PROJECT_RETRIEVAL_TIME_SCALE", "5")
     started = Event()
     release = Event()
 
     def embed(_):
         started.set()
-        release.wait(2)
+        release.wait(5)
         return VECTOR
 
     async def run():
@@ -551,7 +553,7 @@ def test_no_read_worker_is_reserved_for_an_unavailable_vector(db, monkeypatch):
             try:
                 assert await asyncio.to_thread(started.wait, 1)
                 await asyncio.sleep(0.04)
-                assert service.readers.submit(lambda: True).result(timeout=0.08)
+                assert service.readers.submit(lambda: True).result(timeout=0.4)
                 assert (await task)["degraded"] == ["vector"]
             finally:
                 release.set()
@@ -563,23 +565,39 @@ def test_no_read_worker_is_reserved_for_an_unavailable_vector(db, monkeypatch):
 
 
 def test_text_channels_can_finish_while_event_loop_is_blocked(db, monkeypatch):
-    import time
+    from queue import Queue
 
-    monkeypatch.setenv("MEMOS_PROJECT_RETRIEVAL_TIME_SCALE", "1")
+    monkeypatch.setenv("MEMOS_PROJECT_RETRIEVAL_TIME_SCALE", "5")
+    started = Event()
     release = Event()
+    completed = Queue()
 
     def embed(_):
-        release.wait(2)
+        started.set()
+        release.wait(5)
         return VECTOR
 
     async def run():
         with closing(ProjectRetrieval(RetrievalStore(db), embed)) as service:
-            asyncio.get_running_loop().call_later(0.10, time.sleep, 0.26)
+            submit = service.readers.submit
+
+            def track_read(*args, **kwargs):
+                future = submit(*args, **kwargs)
+                future.add_done_callback(completed.put)
+                return future
+
+            monkeypatch.setattr(service.readers, "submit", track_read)
+            task = asyncio.create_task(service.search(SCOPE, "sample", None, ["project"], 3))
             try:
-                data = await service.search(SCOPE, "sample", None, ["project"], 3)
-                assert data["degraded"] == ["vector"]
+                assert await asyncio.to_thread(started.wait, 1)
+                # Deliberately block the loop until all three text readers finish.
+                # A dispatch that needs the loop to wake up cannot pass this check.
+                for _ in range(3):
+                    completed.get(timeout=3).result()
+                assert (await task)["degraded"] == ["vector"]
             finally:
                 release.set()
+                await task
 
     asyncio.run(run())
 

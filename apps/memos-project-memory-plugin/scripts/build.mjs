@@ -62,6 +62,11 @@ async function removeStale(relativePath='') {
 try {
  await build('src');
  for(const directory of ['viewer','skills'])if(await lstat(directory).catch(()=>null))await cp(directory,join(staging,directory),{recursive:true});
+ if(await lstat(join(staging,'viewer')).catch(()=>null)){
+  const markdownIt=new URL(import.meta.resolve('markdown-it/browser'));
+  await cp(markdownIt,join(staging,'viewer','markdown-it.js'));
+  await cp(new URL('../../LICENSE',markdownIt),join(staging,'viewer','markdown-it.LICENSE'));
+ }
  const metadata=JSON.parse(await readFile('package.json','utf8').catch(()=>'{"type":"module"}'));
  await writeFile(join(staging,'package.json'),JSON.stringify({type:'module',version:metadata.version}));
  // Dependencies and storage compatibility are part of the release, alongside code and assets.

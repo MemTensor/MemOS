@@ -1,4 +1,4 @@
-import { codexProjectKey, isCodexProjectKey } from '../adapters/codex-cli/projects.ts';
+import { sidebarAgent, sidebarKey } from '../adapters/_shared/sidebar-project.ts';
 import { adapterConfigured } from '../adapters/installer.ts';
 import { isoTime } from '../adapters/_shared/transcript.ts';
 import { randomUUID } from 'node:crypto';
@@ -19,7 +19,7 @@ export interface MemoryScope {
     enabledAt: string | null;
 }
 
-/** A project is discoverable independently; only its Agent binding admits memory work. */
+/** A project is discoverable independently; the directory shares destinations while each host retains its capture identity. */
 export class MemoryScopes {
     private store: Store;
     private writable: boolean;
@@ -94,14 +94,14 @@ ON CONFLICT(projectId,agentType) DO UPDATE SET id=excluded.id`).run(projectId, a
 
     get(id: string): MemoryScope | undefined {
         const scope = this.store.row('SELECT a.id,a.projectId,a.agentType,COALESCE(a.localName,p.name) AS name,p.root FROM project_agents a JOIN projects p ON p.id=a.projectId WHERE a.id=?', id);
-        if (!scope || scope.agentType === 'codex-cli' && !isCodexProjectKey(String(scope.projectId))) return undefined;
+        if (!scope || sidebarAgent(scope.agentType) && !String(scope.projectId).startsWith(sidebarKey(String(scope.agentType), ''))) return undefined;
         const binding = this.store.binding(id);
         const open = this.store.row('SELECT startedAt FROM capture_windows WHERE scopeId=? AND endedAt IS NULL', id);
         return { ...scope, baseUrl: binding?.baseUrl ?? '', connectionId: binding?.connectionId ?? '', spaceIds: binding?.spaceIds ?? [], enabledAt: open && this.configured(String(scope.agentType)) ? String(open.startedAt) : null } as MemoryScope;
     }
 
     all(includeLocal = false): MemoryScope[] {
-        return this.store.rows(`SELECT id FROM project_agents WHERE id IS NOT NULL AND (agentType<>'codex-cli' OR projectId LIKE 'codex-project:%') AND (EXISTS(SELECT 1 FROM bindings WHERE objectId=project_agents.id) OR (? AND EXISTS(SELECT 1 FROM sessions WHERE objectId=project_agents.id))) ORDER BY projectId,agentType`,Number(includeLocal))
+        return this.store.rows(`SELECT id FROM project_agents WHERE id IS NOT NULL AND (agentType<>'codex-cli' OR projectId LIKE 'codex-project:%') AND (agentType<>'antigravity-app' OR projectId LIKE 'antigravity-project:%') AND (EXISTS(SELECT 1 FROM bindings WHERE objectId=project_agents.id) OR (? AND EXISTS(SELECT 1 FROM sessions WHERE objectId=project_agents.id))) ORDER BY projectId,agentType`,Number(includeLocal))
             .flatMap(row => { const scope = this.get(String(row.id)); return scope ? [scope] : []; });
     }
 
@@ -126,16 +126,19 @@ ON CONFLICT(projectId,agentType) DO UPDATE SET id=excluded.id`).run(projectId, a
         if (!isAbsolute(cwd)) return;
         const enabledAt = this.captureStart(agentType);
         if (!enabledAt) return;
-        const native = agentType === 'codex-cli' && nativeSessionId ? this.store.codexProjectForSession(nativeSessionId, parent) : undefined;
+        const native = this.store.projectIdentity(agentType, nativeSessionId, parent);
         const root = native?.root ?? resolve(cwd), name = native?.name ?? (basename(root) || root);
-        const project = agentType === 'codex-cli' ? native && (create && this.writable ? this.store.ensureCodexProject(native) : { id: codexProjectKey(native.id) })
+        const project = native !== undefined ? native && (create && this.writable ? this.store.ensureSidebarProject(native, agentType) : { id: sidebarKey(agentType, native.id) })
             : this.store.projectForDirectory(root) ?? (create && this.writable ? this.store.createProject(name,root) : undefined);
         const id = !project ? '' : create && this.writable ? this.ensure(project.id,agentType)
             : String(this.store.row('SELECT id FROM project_agents WHERE projectId=? AND agentType=?',project.id,agentType)?.id ?? '');
+        if (id && create && this.writable && this.store.config && !this.store.binding(id))
+            this.store.directoryBindings.inherit(id);
         return { id, agentType, projectId: project?.id ?? '', root, name, enabledAt, spaceIds: [], connectionId: '', baseUrl: '' };
     }
     localSession(session: Pick<Session, 'objectId' | 'agentType' | 'cwd' | 'parentNativeSessionId' | 'nativeSessionId'>) {
-        if (session.agentType === 'codex-cli') return this.local(session.agentType, session.cwd, false, session.nativeSessionId, session.parentNativeSessionId ?? undefined);
+        if (sidebarAgent(session.agentType) || session.agentType === 'workbuddy')
+            return this.local(session.agentType, session.cwd, false, session.nativeSessionId, session.parentNativeSessionId ?? undefined);
         const scope = this.get(session.objectId);
         if (!scope || scope.agentType !== session.agentType || (!session.parentNativeSessionId && resolve(session.cwd) !== scope.root)) return;
         return this.local(scope.agentType,scope.root);
@@ -147,9 +150,10 @@ ON CONFLICT(projectId,agentType) DO UPDATE SET id=excluded.id`).run(projectId, a
         return !!start && (!time || time >= start);
     }
 
-    resolve(agentType: string, cwd: string, requireCurrentConnection = true, nativeSessionId?: string): MemoryScope | undefined {
-        const native = agentType === 'codex-cli' && nativeSessionId ? this.store.codexProjectForSession(nativeSessionId) : undefined;
-        const projectId = agentType === 'codex-cli' ? native && codexProjectKey(native.id) : this.store.projectForDirectory(cwd)?.id;
+    resolve(agentType: string, cwd: string, requireCurrentConnection = true, nativeSessionId?: string, parentNativeSessionId?: string): MemoryScope | undefined {
+        const native = this.store.projectIdentity(agentType, nativeSessionId, parentNativeSessionId);
+        const projectId = native !== undefined ? native && sidebarKey(agentType, native.id)
+            : isAbsolute(cwd) ? this.store.projectForDirectory(cwd)?.id : undefined;
         if (!projectId) return undefined;
         const row = this.store.row('SELECT id FROM project_agents WHERE projectId=? AND agentType=?', projectId, agentType);
         const scope = row?.id ? this.get(String(row.id)) : undefined;
@@ -159,8 +163,9 @@ ON CONFLICT(projectId,agentType) DO UPDATE SET id=excluded.id`).run(projectId, a
     forSession(session: Pick<Session, 'objectId' | 'agentType' | 'cwd'> & Partial<Pick<Session, 'parentNativeSessionId' | 'nativeSessionId'>>): MemoryScope | undefined {
         if (session.nativeSessionId && this.store.revokedSession(session.agentType, session.nativeSessionId)) return;
         const scope = this.get(session.objectId);
-        if (session.agentType === 'codex-cli') {
-            const current = this.resolve(session.agentType, session.cwd, true, session.nativeSessionId);
+        if (sidebarAgent(session.agentType) || session.agentType === 'workbuddy') {
+            const cwd = session.agentType === 'workbuddy' && session.parentNativeSessionId ? scope?.root ?? session.cwd : session.cwd;
+            const current = this.resolve(session.agentType, cwd, true, session.nativeSessionId, session.parentNativeSessionId ?? undefined);
             return current?.id === scope?.id ? current : undefined;
         }
         return scope?.agentType === session.agentType && (resolve(session.cwd) === scope.root || !!session.parentNativeSessionId)

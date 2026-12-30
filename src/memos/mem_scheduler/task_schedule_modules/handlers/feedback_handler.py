@@ -67,6 +67,7 @@ class FeedbackMessageHandler(BaseSchedulerHandler):
             feedback_time=feedback_data.get("feedback_time"),
             task_id=task_id,
             info=feedback_data.get("info", None),
+            project_id=message.user_context.project_id if message.user_context else None,
         )
 
         logger.info(

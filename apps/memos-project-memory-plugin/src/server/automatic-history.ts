@@ -135,7 +135,7 @@ export class AutomaticHistory {
     private valid(job: Job) {
         if (this.closed || this.store.suspendedSpaces.has(job.spaceId)) return false;
         const scope = this.store.memory.get(job.scopeId);
-        return !!scope && this.store.memory.configured(scope.agentType) && !this.store.config?.value.paused && !!this.store.row(`SELECT 1 FROM auto_history_jobs j JOIN bindings b
+        return !!scope && this.store.memory.configured(scope.agentType) && !!this.store.row(`SELECT 1 FROM auto_history_jobs j JOIN bindings b
             ON b.objectId=j.scopeId AND b.spaceId=j.spaceId AND b.boundAt=j.cutoff
             WHERE j.id=? AND b.connectionId=?`,job.id,this.store.connectionId());
     }

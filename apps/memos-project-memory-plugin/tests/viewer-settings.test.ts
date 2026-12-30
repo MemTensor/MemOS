@@ -6,20 +6,26 @@ import { runInNewContext } from 'node:vm';
 // viewer-cloud-config
 {
   class Element {
-    max = ''; placeholder = ''; value = ''; type = 'password'; textContent = ''; hidden = false; disabled = false; required = false; checked = false; className = ''; name = '';
+    max = ''; placeholder = ''; defaultValue = ''; value = ''; type = 'password'; textContent = ''; hidden = false; disabled = false; required = false; checked = false; className = ''; name = ''; open = false; returnValue = '';
     children: Element[] = []; elements: Record<string, Element> = {}; listeners: Record<string, (event?: any) => any> = {}; dataset = {};
     append(...nodes: Element[]) { this.children.push(...nodes); }
     replaceChildren(...nodes: Element[]) { this.children = nodes; }
     addEventListener(type: string, callback: (event?: any) => any) { this.listeners[type] = callback; }
     focus() {}
-    setAttribute() {} querySelector() { return this.elements.submit; }
+    showModal() { this.open = true; }
+    close(value = this.returnValue) {
+      this.open = false;
+      this.returnValue = value;
+      this.listeners.close?.();
+    }
+    setAttribute() {} removeAttribute() {} querySelector() { return this.elements.submit; }
     get text(): string { return this.textContent + this.children.map(node => node.text).join(''); }
   }
-  async function harness(uploadUserId = 'memos-cli') {
+  async function harness(userId = 'memos-cli') {
     const nodes = new Map<string, Element>();
     const node = (id: string) => { if (!nodes.has(id)) nodes.set(id, new Element()); return nodes.get(id)!; };
     const form = node('#config-form');
-    for (const name of ['baseUrl', 'apiKey', 'uploadUserId', 'historyLookbackCount', 'historyLookbackUnit', 'historyTurnLimit', 'submit']) {
+    for (const name of ['baseUrl', 'apiKey', 'userId', 'historyLookbackCount', 'historyLookbackUnit', 'historyTurnLimit', 'submit']) {
       const field = new Element(); field.name = name; form.elements[name] = field;
     }
     const document = { querySelector: node, querySelectorAll: () => [], createElement: () => new Element(), addEventListener() {} };
@@ -27,7 +33,7 @@ import { runInNewContext } from 'node:vm';
     // @ts-expect-error Viewer is plain browser JavaScript.
     const view = await import('../viewer/view.js');
     let savedKey = 'abcdefghijkl';
-    const settings = { authMode: 'token', baseUrl: 'https://memos.example.invalid/api/openmem/v1', userId: 'user', uploadUserId, uploadMaxTokens: 39000, historyLookback: { count: 7, unit: 'days' }, historyTurnLimit: 1000, historyLimits: { days: 92, months: 3, turns: 50000 }, connectionConfigured: true, keyConfigured: true, apiKeyLength: 12 };
+    const settings = { authMode: 'token', baseUrl: 'https://memos.example.invalid/api/openmem/v1', userId, uploadMaxTokens: 39000, historyLookback: { count: 7, unit: 'days' }, historyTurnLimit: 1000, historyLimits: { days: 92, months: 3, turns: 50000 }, connectionConfigured: true, keyConfigured: true, apiKeyLength: 12 };
     let revealKey = async () => ({ apiKey: savedKey });
     const requests: { path: string; options: any }[] = [];
     const source = (await readFile(new URL('../viewer/app.js', import.meta.url), 'utf8')).replace(/^import .*?;\n/gm, '').replace(/\nreload\(\)\.catch\([\s\S]*$/, '');
@@ -35,6 +41,8 @@ import { runInNewContext } from 'node:vm';
       requests.push({ path, options });
       if (path === '/api/config/reveal-key') return { ok: true, json: revealKey };
       const body = JSON.parse(options.body);
+      if (body.userId && body.userId !== settings.userId && body.confirmUserIdChange !== 'confirmed-token')
+        return { ok: false, status: 409, json: async () => ({ userIdChange: { currentUserId: settings.userId, userId: body.userId, confirmationToken: 'confirmed-token' } }) };
       if (body.apiKey !== undefined) savedKey = body.apiKey;
       if (body.baseUrl && new URL(body.baseUrl).pathname === '/') body.baseUrl = body.baseUrl.replace(/\/+$/, '') + '/api/openmem/v1';
       Object.assign(settings, body, { apiKey: undefined, apiKeyLength: savedKey.length, keyConfigured: !!savedKey });
@@ -42,7 +50,8 @@ import { runInNewContext } from 'node:vm';
     } };
     runInNewContext(source + `\nreload = async () => {}; globalThis.app = { setConfig(next) { config = next; }, renderSettings };`, context);
     context.app.setConfig({ ...settings });
-    return { app: context.app, form, requests, clear: node('#clear-api-key'), toggle: node('#toggle-api-key'),
+    return { app: context.app, form, requests, userIdDialog: node('#user-id-dialog'), currentUserId: node('#user-id-current'), nextUserId: node('#user-id-next'),
+      clear: node('#clear-api-key'), toggle: node('#toggle-api-key'),
       dialog: node('#settings-dialog'), notice: node('#config-notice'), setReveal(fn: typeof revealKey) { revealKey = fn; } };
   }
 
@@ -84,24 +93,46 @@ import { runInNewContext } from 'node:vm';
     assert.equal(key.value, '');
     assert.equal(h.requests.at(-1)!.options.method, 'PUT');
     assert.deepEqual(JSON.parse(h.requests.at(-1)!.options.body), {
-      uploadUserId: 'memos-cli', historyLookback: { count: 7, unit: 'days' }, historyTurnLimit: 1000,
+      historyLookback: { count: 7, unit: 'days' }, historyTurnLimit: 1000,
     });
   });
 
-  test('settings load and save the project upload username', async () => {
+  test('settings show both user IDs and save only after confirmation', async t => {
     const h = await harness('Alice-01'); h.app.renderSettings();
-    const field = h.form.elements.uploadUserId!;
+    const field = h.form.elements.userId!;
     assert.equal(field.value, 'Alice-01');
     field.value = 'Bob_02';
-    await h.form.listeners.submit!({ preventDefault() {}, currentTarget: h.form });
-    assert.equal(JSON.parse(h.requests[0]!.options.body).uploadUserId, 'Bob_02');
+    const saving = h.form.listeners.submit!({ preventDefault() {}, currentTarget: h.form });
+    await t.waitFor(() => assert.equal(h.userIdDialog.open, true));
+    assert.equal(h.requests.length, 1);
+    assert.equal(h.currentUserId.text, 'Alice-01');
+    assert.equal(h.nextUserId.text, 'Bob_02');
+    assert.equal(JSON.parse(h.requests[0]!.options.body).userId, 'Bob_02');
+    h.userIdDialog.close('confirm');
+    await saving;
+    assert.equal(JSON.parse(h.requests[1]!.options.body).confirmUserIdChange, 'confirmed-token');
     assert.equal(field.value, 'Bob_02');
     assert.match(h.notice.text, /设置已保存/);
   });
 
-  test('the upload username field enforces the allowed characters and length', async () => {
+  test('closing the dialog without confirmation leaves the user ID unchanged', async t => {
+    const h = await harness('Alice-01'); h.app.renderSettings();
+    h.userIdDialog.returnValue = 'confirm';
+    h.form.elements.userId!.value = 'Bob_02';
+    const saving = h.form.listeners.submit!({ preventDefault() {}, currentTarget: h.form });
+    await t.waitFor(() => assert.equal(h.userIdDialog.open, true));
+    let settingsCancelPrevented = false;
+    h.dialog.listeners.cancel!({ preventDefault() { settingsCancelPrevented = true; } });
+    assert.equal(settingsCancelPrevented, true);
+    h.userIdDialog.close();
+    await saving;
+    assert.equal(h.requests.length, 1);
+    assert.equal(h.form.elements.userId!.defaultValue, 'Alice-01');
+  });
+
+  test('the user ID field enforces the allowed characters and length', async () => {
     const html = await readFile(new URL('../viewer/index.html', import.meta.url), 'utf8');
-    const field = html.match(/<input[^>]*name="uploadUserId"[^>]*>/)?.[0];
+    const field = html.match(/<input[^>]*name="userId"[^>]*>/)?.[0];
     assert.ok(field && /\brequired\b/.test(field));
     const pattern = field.match(/pattern="([^"]+)"/)?.[1];
     assert.ok(pattern);
@@ -140,7 +171,7 @@ import { runInNewContext } from 'node:vm';
     fields.historyTurnLimit!.value = '2400';
     await h.form.listeners.submit!({ preventDefault() {}, currentTarget: h.form });
     assert.deepEqual(JSON.parse(h.requests.at(-1)!.options.body), {
-      uploadUserId: 'memos-cli', historyLookback: { count: 2, unit: 'months' }, historyTurnLimit: 2400,
+      historyLookback: { count: 2, unit: 'months' }, historyTurnLimit: 2400,
     });
   });
 }
@@ -148,19 +179,19 @@ import { runInNewContext } from 'node:vm';
 test('Viewer retires history controls, confirmation settings and dedicated binding polling', async () => {
   const html = await readFile(new URL('../viewer/index.html', import.meta.url), 'utf8');
   const app = await readFile(new URL('../viewer/app.js', import.meta.url), 'utf8');
-  assert.doesNotMatch(html, /name="userId"|用户标识|automatic-history-settings-hint|updated-at/);
-  assert.doesNotMatch(app, /elements\.userId|automatic-history-settings-hint|updated-at|新绑定的 Space 会自动上传/);
-  assert.match(html, /name="apiKey"[\s\S]*name="uploadUserId"[\s\S]*<h3>自动历史上传/);
+  assert.doesNotMatch(html, /automatic-history-settings-hint|updated-at/);
+  assert.doesNotMatch(app, /automatic-history-settings-hint|updated-at|新绑定的 Space 会自动上传/);
+  assert.match(html, /name="apiKey"[\s\S]*name="userId"[\s\S]*<h3>自动历史上传/);
   assert.equal(/history-upload-dialog|historyUploadConfirmCount/.test(html), false);
   assert.equal(/changeHistory|confirmHistoryUpload|pollProjects|projectPoll|historyUploadConfirmCount/.test(app), false);
 });
 
-test('the upload username and history settings switch between Chinese and English', async () => {
+test('the user ID and history settings switch between Chinese and English', async () => {
   const html = await readFile(new URL('../viewer/index.html', import.meta.url), 'utf8');
   const title = html.match(/<h3>([^<]+)<\/h3>\s*<div class="inline-form">\s*<label[^>]*>时间范围/)?.[1];
   assert.ok(title, 'automatic history settings heading exists');
-  const label = html.match(/<label for="settings-upload-user-id">([^<]+)/)?.[1]?.trim();
-  const help = html.match(/<small id="upload-user-id-help">([^<]+)/)?.[1];
+  const label = html.match(/<label for="settings-user-id">([^<]+)/)?.[1]?.trim();
+  const help = html.match(/<small id="user-id-help">([^<]+)/)?.[1];
   assert.ok(label && help);
   const nodes = [title, label, help].map(data => ({ nodeType: 3, data }));
   const root = { tagName: 'DIV', childNodes: nodes, getAttribute: () => null, querySelectorAll: () => [] };
@@ -172,10 +203,10 @@ test('the upload username and history settings switch between Chinese and Englis
     initTranslations(root);
     setLanguage('en', root);
     assert.equal(nodes[0]!.data, 'Automatic History Upload');
-    assert.equal(nodes[1]!.data, 'Upload username');
-    assert.match(nodes[2]!.data, /project memory uploads only/i);
+    assert.equal(nodes[1]!.data, 'User ID');
+    assert.match(nodes[2]!.data, /read and write MemOS memories/i);
     setLanguage('zh', root);
-    assert.deepEqual(nodes.map(node => node.data), ['自动历史上传', '上传用户名', help]);
+    assert.deepEqual(nodes.map(node => node.data), ['自动历史上传', '用户标识', help]);
   } finally { setLanguage(previous, root); }
 });
 
@@ -224,20 +255,20 @@ test('the upload username and history settings switch between Chinese and Englis
     assert.match(node('#agent-list').text, /1 个.*Hook/);
     assert.match(node('#agent-list').text, /\/hooks/);
     assert.doesNotMatch(node('#agent-list').text, /未检测到宿主|版本匹配|全部信任/);
-    assert.doesNotMatch(node('#agent-list').text, /接入已生效/);
+    assert.doesNotMatch(node('#agent-list').text, /已接入/);
     status = 'active';
     const recheck = all(node('#agent-list')).find(item => item.textContent === '重新检查授权');
     assert.ok(recheck);
     await recheck.listeners.click!({ currentTarget: recheck });
-    assert.match(node('#agent-list').text, /接入已生效/);
-    assert.match(node('#agent-notice').text, /接入已生效/);
+    assert.match(node('#agent-list').text, /已接入/);
+    assert.match(node('#agent-notice').text, /已接入/);
     assert.doesNotMatch(node('#agent-list').text, /逐项点击|个 MemOS Hook 待/);
     status = 'pending';
     host = undefined;
     issues = [{ eventName: 'PostCompact', reason: 'disabled' }];
     await context.app.changeAdapter({ id: 'codex-cli', name: 'Codex', installed: true }, 'repair', new Element());
     assert.match(node('#agent-notice').text, /待授权/);
-    assert.doesNotMatch(node('#agent-notice').text, /接入已生效/);
+    assert.doesNotMatch(node('#agent-notice').text, /已接入/);
     assert.match(node('#agent-list').text, /启用/);
     assert.doesNotMatch(node('#agent-list').text, /未检测到宿主/);
     issues = [{ eventName: 'Stop', reason: 'missing' }];
@@ -245,8 +276,8 @@ test('the upload username and history settings switch between Chinese and Englis
     assert.match(node('#agent-list').text, /缺失.*更新接入配置/);
     unavailable = true;
     await context.app.renderAgents();
-    assert.match(node('#agent-list').text, /授权待核验/);
-    assert.doesNotMatch(node('#agent-list').text, /接入已生效/);
+    assert.match(node('#agent-list').text, /待授权/);
+    assert.doesNotMatch(node('#agent-list').text, /已接入/);
     assert.ok(requests.filter(path => path.endsWith('/authorization')).length >= 3);
   });
 }

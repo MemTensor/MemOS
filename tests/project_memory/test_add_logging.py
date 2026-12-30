@@ -232,6 +232,7 @@ class FencedStep(AddStep):
         raise EpisodeFenceError("private-text")
 
 
+@pytest.mark.usefixtures("mock_add_json")
 def test_terminal_error_leaves_the_failed_fields_and_warns(job, caplog):
     step = FencedStep(Mock(), SimpleNamespace(store=Mock(schema_name="test")))
     result = step.run(job)
@@ -253,6 +254,7 @@ def test_terminal_error_leaves_the_failed_fields_and_warns(job, caplog):
 
 
 @pytest.mark.parametrize("method", ["close_open", "close_due"])
+@pytest.mark.usefixtures("mock_add_json")
 def test_episode_closure(method, events):
     cursor, store, db = Mock(), Mock(), Mock()
     store.transaction.return_value = nullcontext(cursor)
@@ -328,6 +330,7 @@ def test_runtime_model_scenes():
     assert not get_model_log_fields()
 
 
+@pytest.mark.usefixtures("mock_add_json")
 def test_close_on_accept_keeps_closed_episode_ids(events):
     store = Mock(schema_name="test")
     cursor = Mock(rowcount=1)
@@ -347,6 +350,7 @@ def test_close_on_accept_keeps_closed_episode_ids(events):
     assert events[0]["close_reason"] == "no_conversation"
 
 
+@pytest.mark.usefixtures("mock_add_json")
 def test_close_matching_no_open_job_logs_no_closure(events):
     store = Mock(schema_name="test")
     cursor = Mock(rowcount=0)  # another request closed it first: nothing to report here

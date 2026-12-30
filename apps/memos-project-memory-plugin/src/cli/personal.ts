@@ -30,11 +30,12 @@ const usages: Record<string, string> = {
     uninstall: 'memos uninstall --agent <host name>',
     'config show': 'memos config show',
     'config get': 'memos config get <key>',
-    'config set': 'memos config set <key> <value>',
+    'config set': 'memos config set <key> <value> [--confirm-user-id-change <token>]',
     correct: 'memos correct --memory-id <Memory ID> --input <JSON file or -> [--space-id <bound Space ID>] (append a correction message)',
     'space list': 'memos space list [--scope account|project] (default: account; project reads current-directory bindings)',
+    'space show': 'memos space show <Space ID or exact name>',
     'space create': 'memos space create [--name <name>] [--domain <domain>]',
-    'space bind': 'memos space bind --space-id <ID>',
+    'space bind': 'memos space bind --space-id <ID> | memos space bind --switch [<Space ID or exact name>] | memos space bind --switch --confirm <token> --to <Space ID> [--from <Space ID>] [--user-id <ID>]',
     'space unbind': 'memos space unbind --space-id <ID>',
 };
 
@@ -119,6 +120,19 @@ export function readSearchArgs(args: string[]): Record<string, unknown> {
     const filter = parsed.input.filter;
     if (filter !== undefined && (!filter || typeof filter !== 'object' || Array.isArray(filter))) throw new Error('--filter requires a JSON object');
     return parsed.input;
+}
+
+export function readSpaceSwitchArgs(args: string[]): Record<string, unknown> {
+    const { input, positionals } = parse(args, {
+        '--confirm': option('confirmationToken'), '--to': option('to'), '--from': option('from'), '--user-id': option('userId'),
+    });
+    if (input.confirmationToken) {
+        exact(positionals, 0);
+        requireText(input, 'to');
+        return input;
+    }
+    if (Object.keys(input).length || positionals.length > 1) throw new Error('Preview with a Space name or ID before confirming a switch');
+    return positionals.length ? { target: positionals[0]!.trim() } : {};
 }
 
 async function stdinText(): Promise<string> {
@@ -236,8 +250,12 @@ export async function runPersonal(args: string[], request: Request, env: NodeJS.
         } else if (command === 'init' || command === 'uninstall') {
             const parsed = parse(rest, { '--agent': option('agent') }); exact(parsed.positionals, 0); input = parsed.input; requireText(input, 'agent'); admin = true;
         } else if (['config show', 'config get', 'config set'].includes(command)) {
-            const parsed = parse(rest); const count = command === 'config show' ? 0 : command === 'config get' ? 1 : 2; exact(parsed.positionals, count);
+            const parsed = parse(rest, command === 'config set' ? { '--confirm-user-id-change': option('confirmUserIdChange') } : {});
+            const count = command === 'config show' ? 0 : command === 'config get' ? 1 : 2; exact(parsed.positionals, count);
+            if (parsed.input.confirmUserIdChange && parsed.positionals[0] !== 'defaults.user_id')
+                throw new Error('--confirm-user-id-change requires defaults.user_id');
             input = count === 0 ? {} : count === 1 ? { key: parsed.positionals[0] } : { key: parsed.positionals[0], value: parsed.positionals[1] }; admin = true;
+            Object.assign(input, parsed.input);
         } else throw new Error('Unknown command; use memos --help for supported operations');
     } catch (error) { if (error instanceof PayloadTooLarge) throw error; return fail(error instanceof Error ? error.message : 'Invalid arguments'); }
     try {

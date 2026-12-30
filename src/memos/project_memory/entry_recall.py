@@ -17,6 +17,7 @@ from collections import defaultdict
 from typing import TYPE_CHECKING, Any, Literal
 
 from memos.project_dbs import sql
+from memos.project_memory import config
 from memos.project_memory.add_evidence import anchor_keys as anchor_keys_of
 from memos.project_memory.index import fuse_rankings
 
@@ -25,8 +26,8 @@ if TYPE_CHECKING:
     from collections.abc import Iterable
 
 
-DEFAULT_LIMIT = 12
-_ANCHOR_WEIGHT = {"anchor:": 3.0}
+DEFAULT_LIMIT = config.S4_ENTRY_RECALL_LIMIT
+_ANCHOR_WEIGHT = {"anchor:": float(config.VERIFIED_ANCHOR_WEIGHT)}
 
 
 def _query_text(draft: dict) -> str:
@@ -108,7 +109,7 @@ def _anchors(
     for row in rows:
         for key in row["keys"] or []:
             counts[key] += 1
-    common = max(3, len(rows) // 3)
+    common = max(config.ANCHOR_FREQUENCY_FLOOR, len(rows) // config.ANCHOR_FREQUENCY_DIVISOR)
     scored = []
     for row in rows:
         # The SQL overlap filter returns all of the entry's keys, including unrelated ones.

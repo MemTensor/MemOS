@@ -5,7 +5,7 @@ import { type Message } from '../../src/adapters/types.ts';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { PluginService, Store, reply, seedLegacyBatch } from '../helpers/configured-service.ts';
+import { PluginService, Store, changeUserId, reply, seedLegacyBatch } from '../helpers/configured-service.ts';
 import { messageRequest, uploadBudget } from '../../src/cloud/upload.ts';
 import { defaultUploadMaxTokens, Configuration } from '../../src/config/config.ts';
 import { Deliveries } from '../../src/storage/deliveries.ts';
@@ -286,7 +286,7 @@ const wireBudget = (limit: number) => uploadBudget(limit, 'user', { id: 'session
 
   for (const decision of ['received','retry'] as const) test('review an uncertain upload once with decision ' + decision, async t => {
       const f=fixture(t);
-      f.service.configure({uploadUserId:'Alice'});
+      changeUserId(f.service, 'Alice');
       const text='preserved '.repeat(400);
       f.capture([{role:'assistant',content:text}]);
       let uploadedAs;
@@ -299,7 +299,7 @@ const wireBudget = (limit: number) => uploadBudget(limit, 'user', { id: 'session
       assert.equal(uploadedAs,'Alice');
       const originalTokens=f.service.deliveries.reviews().items[0]!.tokens;
       const newName='Bob-0123456789012345';
-      f.service.configure({uploadUserId:newName});
+      changeUserId(f.service, newName);
       const {deliveries,store}=f.service;
       const [review]=deliveries.reviews().items;
       assert.ok(review);
@@ -311,9 +311,7 @@ const wireBudget = (limit: number) => uploadBudget(limit, 'user', { id: 'session
       assert.throws(()=>deliveries.resolveReview({...review,spaceId:'other',decision}));
       assert.throws(()=>deliveries.resolveReview({...review,decision:'invalid'}));
       t.mock.timers.enable({apis:['Date'],now:Date.now()+3000});
-      f.service.configure({uploadMaxTokens:180,paused:true});
-      if(decision==='retry') assert.throws(()=>deliveries.resolveReview({...review,decision}));
-      f.service.configure({paused:false});
+      f.service.configure({uploadMaxTokens:180});
       if(decision==='retry') {
           const full=t.mock.method(deliveries,'canQueue',()=>false);
           assert.throws(()=>deliveries.resolveReview({...review,decision}));

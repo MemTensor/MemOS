@@ -49,7 +49,8 @@ export class ClaudeCapture {
       parentNativeSessionId: event.nativeSessionId, event: raw.hook_event_name === 'SubagentStop' ? 'session-end' : 'trace-available',
       raw: { hook_event_name: raw.hook_event_name, transcript_path: childPath, last_assistant_message: raw.last_assistant_message, createdAt: this.store.memory.recordTime(raw) },
     });
-    await this.flush();
+    // The durable receipt is drained by the service poll, even if no later hook fires.
+    if (event.event !== 'turn-start') await this.flush();
     const session = this.session(event.nativeSessionId);
     return session ? { sessionId: session.id, conversationId: session.currentTurnId } : undefined;
   }

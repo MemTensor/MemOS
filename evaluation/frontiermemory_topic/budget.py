@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import fcntl
 import json
 import logging
 import math
@@ -102,9 +101,23 @@ class UsageLedger:
     def _locked(self) -> Iterator[TextIO]:
         fd = os.open(self.path, os.O_CREAT | os.O_RDWR | os.O_APPEND, 0o600)
         with os.fdopen(fd, "a+", encoding="utf-8") as ledger:
-            fcntl.flock(ledger.fileno(), fcntl.LOCK_EX)
-            ledger.seek(0)
-            yield ledger
+            if os.name == "nt":
+                import msvcrt
+
+                # Always lock byte zero, even on an empty or growing append-only ledger.
+                ledger.seek(0)
+                msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+                try:
+                    yield ledger
+                finally:
+                    ledger.seek(0)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                ledger.seek(0)
+                yield ledger
 
     @staticmethod
     def _write(ledger: TextIO, **event: Any) -> None:

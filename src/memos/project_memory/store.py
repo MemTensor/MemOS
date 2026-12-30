@@ -744,7 +744,8 @@ def _search_conflicts(cards) -> list[dict]:
             **_search_statement(card, card.source),
             "id": card.id,
             "chat_time": card.chat_time.isoformat(),
-            "sources": [_search_source(card.source)] if card.source else [],
+            **({"speaker": ", ".join(card.user_ids)} if card.confirmations else {}),
+            "sources": [_search_source(s) for s in card.member_sources],
         }
         for card in cards
     ]
@@ -1176,12 +1177,12 @@ class RetrievalStore:
             sources = list(entry.extra.sources)
             if isinstance(entry, Decision):
                 for child in (*entry.history, *entry.conflicts):
-                    if child.source:
-                        sources.append(child.source)
+                    sources.extend(child.member_sources)
                 for child in entry.history:
                     if child.change_source:
                         sources.append(child.change_source)
-                    sources.extend(c.source for c in child.conflicts if c.source)
+                    for conflict in child.conflicts:
+                        sources.extend(conflict.member_sources)
             missing.extend(
                 (entry.space_id, source)
                 for source in sources

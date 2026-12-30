@@ -1,3 +1,4 @@
+import { supportsSidebarProject } from '../adapters/_shared/sidebar-project.ts';
 import { readTrace } from './trace-content.ts';
 import { projectUploadCalls, sourceMessageId } from './upload-filter.ts';
 import { internalId } from './internal-ids.ts';
@@ -93,7 +94,7 @@ function receiptLayout(row: Row, receipts: Message[]): Row[] {
 /** One immutable batch body, with independent receipts for each destination. */
 export class Deliveries {
     private store: Store;
-    private budget(sessionId: string, spaceId: string, userId = this.store.config?.value.uploadUserId ?? '') {
+    private budget(sessionId: string, spaceId: string, userId = this.store.config?.value.userId ?? '') {
         return uploadBudget(this.store.uploadMaxTokens, userId, this.store.session(sessionId)!, spaceId);
     }
     private projectCalls<T extends Row>(rows: T[], budget: UploadBudget) {
@@ -349,7 +350,7 @@ ORDER BY COALESCE(CASE WHEN m.traceId IS NOT NULL THEN json_extract(t.message,'$
         if (held && missing.length) throw new Error('此 Space 已有上传结果待核对的轨迹；已停止自动重试并保留原快照');
         return missing;
     }
-    request(sessionId: string, spaceId: string, messages: Message[], userId = this.store.config?.value.uploadUserId ?? '') {
+    request(sessionId: string, spaceId: string, messages: Message[], userId = this.store.config?.value.userId ?? '') {
         return messageRequest(userId, this.store.session(sessionId)!, spaceId, messages);
     }
     private time(row: Row): string {
@@ -365,7 +366,7 @@ ORDER BY COALESCE(CASE WHEN m.traceId IS NOT NULL THEN json_extract(t.message,'$
         const pauses = this.store.config?.value.uploadPauses;
         if (!pauses?.length) return false;
         const overlaps = (first: number, last: number) =>
-            pauses.some(({ start, end }) => last >= start && (end === undefined || first < end));
+            pauses.some(({ start, end }) => last >= start && first < end);
         const turns = new Set(rows.map(row => row.conversationId).filter(Boolean));
         if (batch.conversationId) turns.add(batch.conversationId);
         for (const id of turns) {
@@ -436,7 +437,7 @@ ORDER BY COALESCE(CASE WHEN m.traceId IS NOT NULL THEN json_extract(t.message,'$
                 "SELECT 1 FROM local_turn_state WHERE conversationId=? AND (captureStatus='incomplete' OR outcome IS NOT NULL)",batch.conversationId)) continue;
             const scope = session && this.store.memory.forSession(session);
             if (this.store.row("SELECT 1 FROM batch_deliveries WHERE batchId=? AND kind='history'", batch.id)) continue;
-            if (!scope || batch.connectionId !== scope.connectionId || session?.agentType === 'codex-cli' && batch.objectId !== scope.id) {
+            if (!scope || batch.connectionId !== scope.connectionId || session && supportsSidebarProject(session.agentType) && batch.objectId !== scope.id) {
                 if (!this.store.row('SELECT 1 FROM batch_deliveries WHERE batchId=?', batch.id))
                     this.store.updateBatch(batch.id, { status: 'local_only' });
                 continue;
@@ -746,7 +747,7 @@ ORDER BY COALESCE(CASE WHEN m.traceId IS NOT NULL THEN json_extract(t.message,'$
             } else {
                 const session = this.store.session(String(current.sessionId))!;
                 const scope = this.store.memory.forSession(session);
-                if (!config || config.paused || connectionError(config) || !scope || scope.id !== current.objectId
+                if (!config || connectionError(config) || !scope || scope.id !== current.objectId
                     || scope.connectionId !== connectionId || !this.store.memory.configured(session.agentType))
                     throw new Error('当前连接、Agent 或项目状态不允许重传');
                 const batch = this.store.batch(batchId)!;
@@ -794,7 +795,7 @@ ORDER BY COALESCE(CASE WHEN m.traceId IS NOT NULL THEN json_extract(t.message,'$
         const expiry = this.store.row("SELECT MIN(enqueuedAt) AS time FROM batch_deliveries WHERE status IN ('pending','sending','blocked','failed') AND NOT (status='blocked' AND acceptanceUnknown=1)")?.time;
         let next = expiry === null || expiry === undefined ? undefined : Number(expiry) + retentionMs;
         const config = this.store.config?.value;
-        if (!statuses.length || config && (config.paused || connectionError(config))) return next;
+        if (!statuses.length || config && connectionError(config)) return next;
         const due = this.store.row(`SELECT MIN(d.nextRunAt) AS time FROM batch_deliveries d JOIN batches b ON b.id=d.batchId
 JOIN bindings binding ON binding.objectId=b.objectId AND binding.connectionId=d.connectionId AND binding.spaceId=d.spaceId
 WHERE d.status IN (${statuses.map(() => '?').join(',')}) AND b.connectionId=d.connectionId AND (? IS NULL OR d.connectionId=?)
@@ -806,7 +807,7 @@ AND (d.status='accepted' OR d.enqueuedAt>?)`, ...statuses, config ? this.store.c
     }
     private due(status: 'pending' | 'accepted', limit = 20): Row[] {
         const config = this.store.config?.value;
-        if (config && (config.paused || connectionError(config))) return [];
+        if (config && connectionError(config)) return [];
         return this.store.rows(`SELECT d.*,b.sessionId,b.objectId,b.messages FROM batch_deliveries d JOIN batches b ON b.id=d.batchId
 JOIN bindings binding ON binding.objectId=b.objectId AND binding.connectionId=d.connectionId AND binding.spaceId=d.spaceId
 WHERE d.status=? AND d.nextRunAt<=? AND b.connectionId=d.connectionId AND (? IS NULL OR d.connectionId=?)
@@ -831,7 +832,7 @@ WHERE d.batchId=? AND d.connectionId=? AND d.spaceId=? AND d.status='pending'`, 
         const config = this.store.config?.value;
         const scope = this.store.memory.get(String(current.objectId));
         const session = this.store.session(String(current.sessionId));
-        if (session?.agentType === 'codex-cli' && this.store.memory.forSession(session)?.id !== current.objectId) {
+        if (session && supportsSidebarProject(session.agentType) && this.store.memory.forSession(session)?.id !== current.objectId) {
             this.update(current, { status: 'cancelled', error: '会话所属项目与上传目标不一致，保留原快照' });
             return;
         }
@@ -839,7 +840,7 @@ WHERE d.batchId=? AND d.connectionId=? AND d.spaceId=? AND d.status='pending'`, 
             this.update(current, { status: 'cancelled', error: 'Agent 接入已断开' });
             return undefined;
         }
-        if (Number(current.nextRunAt) > Date.now() || config && (config.paused || connectionError(config))
+        if (Number(current.nextRunAt) > Date.now() || config && connectionError(config)
             || !this.store.matchesConnection(String(current.connectionId)) || !scope || scope.connectionId !== current.connectionId || !scope.spaceIds.includes(String(current.spaceId))) return undefined;
         if (!session || this.store.memory.forSession(session)?.id !== scope.id) {
             this.update(current, { status: 'cancelled', error: '会话所属项目与上传目标不一致，保留原快照' });

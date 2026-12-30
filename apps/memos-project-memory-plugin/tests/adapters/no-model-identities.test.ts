@@ -43,7 +43,7 @@ for (const agent of Object.keys(hookEvents)) test(`${agent}: memory hooks respec
         turn_id: 'user', timestamp: 1796875200000, prompt: 'business question', transcript_path: transcript };
     const start = agent === 'cursor-cli' || agent === 'copilot-cli' ? 'sessionStart' : 'SessionStart';
     const submit = agent === 'cursor-cli' ? 'beforeSubmitPrompt' : agent === 'copilot-cli' ? 'userPromptTransformed'
-        : agent === 'antigravity-cli' ? 'PreInvocation' : 'UserPromptSubmit';
+        : agent!.startsWith('antigravity-') ? 'PreInvocation' : 'UserPromptSubmit';
     for (const hook_event_name of [start, submit, 'PostToolUse']) {
         const output = await processHook(agent, { ...input, hook_event_name }, { request: send, env: { HOME: home } });
         visible(output);

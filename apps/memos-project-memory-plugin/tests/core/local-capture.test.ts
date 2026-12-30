@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { profiles } from '../../src/adapters/registry.ts';
 import type { AgentEvent, TraceInput } from '../../src/adapters/types.ts';
 import { stageCapture, recoverCaptures } from '../../src/adapters/_shared/capture-inbox.ts';
-import { codexProject, configureAgent, PluginService, Store, accountSpaces } from '../helpers/configured-service.ts';
+import { sidebarFixture, configureAgent, PluginService, Store, accountSpaces } from '../helpers/configured-service.ts';
 import { captureUploads } from '../helpers/capture-uploads.ts';
 
 function record(role: string, time?: string, key = 'first'): TraceInput {
@@ -27,7 +27,7 @@ for (const {agentId} of profiles) test(agentId+' local capture contract', async 
         const path = join(home,scenario+'.sqlite');
         let store = new Store(path,undefined,home);
         const identity = {agentType:agentId,nativeSessionId:'native',cwd:home};
-        const nativeProject = agentId === 'codex-cli' ? codexProject(store, home, [identity.nativeSessionId], 'project') : undefined;
+        const nativeProject = sidebarFixture(store, agentId, home, [identity.nativeSessionId], 'project');
         const bind = () => store.bindProject('project',home,'space','https://fixture.invalid',agentId, '', false, nativeProject);
         try {
             if (integrityScenarios.includes(scenario)) {
@@ -254,13 +254,12 @@ for (const early of [true,false]) test('mixed offline prompt and unkeyed online 
     assert.deepEqual(groups[0]!.traces.map(r=>(r.message as {role:string}).role),['user','assistant']);
 });
 
-test('delayed receipts without chat_time respect a closed pause at original ingress',async t=>{
+test('delayed receipts without chat_time respect a legacy pause at original ingress',async t=>{
     const {service,identity}=fixture(t);
     const {uploads,call}=captureUploads();service.cloud.call=call;
     service.store.bindProject('A',identity.cwd,'created',service.config.value.baseUrl,identity.agentType);
-    service.configure({paused:true});
-    const createdAt=new Date().toISOString();
-    await new Promise(r=>setTimeout(r,10));service.configure({paused:false});
+    const start=Date.now(), createdAt=new Date(start).toISOString();
+    service.config.value.uploadPauses = [{ start, end: start + 1 }];
     for(const role of ['user','assistant']){
         const input=record(role);
         await service.recoverTrace({...identity,event:role==='user'?'turn-start':'turn-end',raw:{createdAt},

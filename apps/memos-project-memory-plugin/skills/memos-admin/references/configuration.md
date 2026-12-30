@@ -1,6 +1,6 @@
 # Configuration: config show / get / set
 
-The local server retains dotted keys from the older cloud CLI. Personal and project operations share one URL and API key; `user_id` is fixed to `memos-cli`. The plugin supports `--format json|text`. Older behavior below is migration context; the current plugin contract takes precedence.
+The local server uses dotted configuration keys. Personal and project operations share one URL, API key, and user ID. The plugin supports `--format json|text`.
 
 | Need | Command | Required input |
 |---|---|---|
@@ -33,7 +33,7 @@ memos config get defaults.user_id
 |---|---|
 | `platform.api_key` | Cloud API key, string |
 | `platform.base_url` | Shared cloud URL, string |
-| `defaults.user_id` | Fixed to `memos-cli`; other values rejected |
+| `defaults.user_id` | Shared MemOS user ID, defaults to `memos-cli`; 1–20 ASCII letters, digits, hyphens, or underscores |
 | `defaults.conversation_id` | Default conversation ID, possibly empty string |
 | `defaults.framework` | Default framework attribution, possibly empty string |
 | `defaults.agent_id` | Default Agent ID, possibly empty string |
@@ -46,18 +46,20 @@ Preserve key names and existing constraints. Identity defaults are legacy config
 ## set
 
 ```sh
-memos config set defaults.user_id memos-cli
+memos config set defaults.user_id '<requested user ID>'
 memos config set platform.base_url '<requested service URL>'
 memos config set defaults.multi_view_enabled true
 ```
 
-The fixed user cannot be changed. Key and value are positional arguments handled by the CLI model. Do not invent unset/reset, bulk JSON, empty-value syntax, or new keys. Correct actual type errors without assuming every setting accepts arbitrary text.
+For a user ID change, first run the command without a confirmation token. On `CONFIRMATION_REQUIRED`, explain that personal memories under `data.currentUserId` cannot be retrieved with `data.userId`. The old memories remain available by switching back, and existing Space bindings and project memory remain available. Wait for the user's explicit confirmation.
+
+After confirmation, run `memos config set defaults.user_id '<returned user ID>' --confirm-user-id-change '<returned confirmation token>'` using the value and token from `data`. If the proposal expires or the server returns a new confirmation, present the latest warning before proceeding.
 
 On first upgrade, `~/.memos/config.yaml` contributes only credentials and identity defaults. Thereafter the server stores plugin configuration in its data directory's `config.json`. Do not bypass the CLI to rewrite files. Sensitive values remain masked.
 
 ## Environment and reloads
 
-Server environment overrides files. Replace the non-routable example domain with your service address before using cloud features. `MEMOS_BASE_URL` defaults to `https://memos.example.invalid/api`; `MEMOS_API_PREFIX` defaults to `/openmem/v1`. Their combined URL serves all capabilities, using `MEMOS_API_KEY`. Supported defaults also include `MEMOS_CONVERSATION_ID`, `MEMOS_FRAMEWORK`, `MEMOS_AGENT_ID`, `MEMOS_APP_ID`, `MEMOS_RUN_ID`, and `MEMOS_MULTI_VIEW_ENABLED`. `MEMOS_USER_ID` no longer changes the fixed user. Overrides are not persisted; a running server needs a restart to read new environment values.
+Server environment overrides files. Replace the non-routable example domain with your service address before using cloud features. `MEMOS_BASE_URL` and `MEMOS_API_PREFIX` set the URL for all capabilities, using `MEMOS_API_KEY`. Supported defaults also include `MEMOS_CONVERSATION_ID`, `MEMOS_FRAMEWORK`, `MEMOS_AGENT_ID`, `MEMOS_APP_ID`, `MEMOS_RUN_ID`, and `MEMOS_MULTI_VIEW_ENABLED`. Set the user ID through the confirmed configuration flow. Overrides are not persisted; a running server needs a restart to read new environment values.
 
 A saved value may therefore differ from a subsequent effective get/show value. Explain this possibility and inspect within the requested troubleshooting scope; do not repeatedly set it or remove environment settings unasked. Framework may also come from runtime detection.
 

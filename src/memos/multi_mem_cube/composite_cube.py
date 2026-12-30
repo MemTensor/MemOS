@@ -82,12 +82,14 @@ class CompositeCubeView(MemCubeView):
 
         return merged_results
 
-    def feedback_memories(self, feedback_req: APIFeedbackRequest) -> list[dict[str, Any]]:
+    def feedback_memories(
+        self, feedback_req: APIFeedbackRequest, *, project_id: str | None = None
+    ) -> list[dict[str, Any]]:
         all_results: list[dict[str, Any]] = []
 
         for view in self.cube_views:
             self.logger.info(f"[CompositeCubeView] fan-out add to cube={view.cube_id}")
-            results = view.feedback_memories(feedback_req)
+            results = view.feedback_memories(feedback_req, project_id=project_id)
             all_results.extend(results)
 
         return all_results

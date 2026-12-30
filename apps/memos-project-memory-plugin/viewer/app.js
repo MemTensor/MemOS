@@ -1,5 +1,6 @@
+import MarkdownIt from './markdown-it.js';
 import { TopicPager } from './topic-pager.js';
-import { el, statusLabel, sessionTitle, projectBindingTable, workingDirectoryName, spaceBindingItem, projectSessionGroups, sessionStartedAt, sessionUpdatedAt, traceChatTime, taskTurnInline, traceScopeGroups, traceScopeSessions, t, setText, attr, joinText, dateText, errorText, initTranslations, enhanceSelect, setSelectValue, focusSelect, agentDisplayName } from './view.js';
+import { el, renderTopicMarkdown, statusLabel, sessionTitle, projectBindingTable, workingDirectoryName, spaceBindingItem, projectSessionGroups, sessionStartedAt, sessionUpdatedAt, traceChatTime, taskTurnInline, traceScopeGroups, traceScopeSessions, t, setText, attr, joinText, dateText, errorText, initTranslations, enhanceSelect, setSelectValue, focusSelect, agentDisplayName } from './view.js';
 
 const $ = (selector) => document.querySelector(selector);
 initTranslations();
@@ -21,7 +22,7 @@ let projectAgent = '';
 let bindingQuery = '';
 const bindingPageSize = 10;
 let bindingPage = 1;
-let projectSpaceMode = 'create', projectSaving = false, pendingProjectBinding;
+let projectSpaceMode = 'bind', projectSaving = false, pendingProjectBinding;
 let selectedProject, sessionRequest = 0, sessionInfoOpen = true;
 const traceProjectMemory = new Map();
 let traceTime = 'all', traceDates = { from: '', to: '' };
@@ -39,7 +40,6 @@ function queueReconnect() {
 function connectionError(error) {
   setText($('#local-status'), serviceError ? t("后台服务需更新") : t("本地服务连接失败"));
   $('#local-status').className = 'warning';
-  $('#pause-overview').hidden = true;
   if (pageName() !== 'overview') notify(errorText(error.message), true);
   if (!serviceError) queueReconnect();
 }
@@ -129,6 +129,7 @@ async function monitorConnection() {
   setTimeout(monitorConnection, 10000);
 }
 let settingsTrigger;
+let confirmingUserId = false;
 const defaultPage = 'projects';
 const pageInfo = {
   projects: t("项目与空间"),
@@ -174,6 +175,7 @@ async function request(path, options = {}) {
     const error = new Error(result.error?.message ?? result.error ?? result.message ?? `请求失败：${response.status}`);
     error.status = response.status;
     if (typeof result.spaceId === 'string') error.spaceId = result.spaceId;
+    if (response.status === 409 && result.userIdChange?.confirmationToken) error.userIdChange = result.userIdChange;
     throw error;
   }
   return response;
@@ -197,7 +199,7 @@ async function action(button, callback) {
 function clear(selector) { const target = $(selector); setText(target, ''); target.replaceChildren(); return target; }
 function empty(target, message) { target.append(el('div', message, 'empty')); }
 function badge(status, override) {
-  const tone = ['failed', 'blocked', 'processing-failed', 'UNAVAILABLE', 'unavailable'].includes(status) ? ' error' : ['pending', 'deferred', 'expired', 'waiting_space', 'uncertain', 'unverified', 'paused'].includes(status) ? ' warning' : '';
+  const tone = ['failed', 'blocked', 'processing-failed', 'UNAVAILABLE', 'unavailable'].includes(status) ? ' error' : ['pending', 'deferred', 'expired', 'waiting_space', 'uncertain', 'unverified'].includes(status) ? ' warning' : '';
   return el('span', override ?? statusLabel(status), `badge${tone}`);
 }
 function button(text, callback, className = 'secondary') {
@@ -243,7 +245,6 @@ async function reload() {
   document.querySelectorAll('.page').forEach(node => { node.hidden = node.id !== name; });
   document.querySelectorAll('.nav').forEach(node => { node.classList.toggle('active', node.dataset.page === name); attr(node, 'aria-current', node.dataset.page === name ? 'page' : 'false'); });
   setText($('#page-title'), pageInfo[name]);
-  if (name !== 'overview') $('#pause-overview').hidden = true;
   try {
     const health = await api('/api/health');
     if (request !== reloadRequest || name !== pageName()) return;
@@ -296,10 +297,13 @@ function renderMemoryFilters() {
   const available = projects.filter(project => !memoryFilters.agent || project.agent_types.includes(memoryFilters.agent));
   for (const prefix of ['#memory-', '#all-memory-']) {
     setFilterOptions($(prefix + 'agent'), t("全部 Agent"), agents.map(id =>
-      [id, agentDisplayName(id, memoryFilters.options.agent_names?.[id] ?? agentName(id))]), memoryFilters.agent);
+      [id, memoryAgentName(id)]), memoryFilters.agent);
     setFilterOptions($(prefix + 'project'), t("全部项目"), available.map(project =>
       [project.id, project.name, project.root ?? '']), memoryFilters.project);
   }
+}
+function memoryAgentName(id) {
+  return agentDisplayName(id, memoryFilters.options.agent_names?.[id] ?? agentName(id));
 }
 function memoryBindingQuery() {
   const { agent, project } = memoryFilters;
@@ -645,7 +649,8 @@ function openMemoryTopic(topic, trigger) {
   for (const [selector, value] of [['#memory-created',topic.create_time], ['#memory-updated',topic.update_time]]) {
     setText($(selector), value && Number.isFinite(Date.parse(value)) ? formatDate(value) : '—');
   }
-  setText($('#memory-summary'), topic.topic_description || topic.topic_summary || '');
+  const description = topic.topic_description || topic.topic_summary || '';
+  renderTopicMarkdown($('#memory-summary'), new MarkdownIt({ html: false }).parse(String(description), {}));
   $('#memory-dialog').showModal(); $('#memory-entry-title').focus();
   return loadMemoryEntries();
 }
@@ -682,16 +687,51 @@ function renderMemoryBrowser(placeholder) {
   $('#memory-topic-view').hidden = !browsing;
   $('#memory-single-view').hidden = memory.all;
   $('#memory-all-view').hidden = !memory.all;
+  const bindings = clear('#memory-space-binding-control');
   if (memory.all) {
     setText($('#memory-space-title'), t("全部话题"));
     renderMemoryTable(placeholder);
   } else if (memory.space) {
     setText($('#memory-space-title'), memory.space.space_name || memory.space.space_id);
+    renderMemorySpaceBindings(bindings, memory.space.space_id);
     renderMemoryTopics(placeholder);
   } else {
     clear('#memory-topics');
     renderMemorySpaces(placeholder);
   }
+}
+
+function renderMemorySpaceBindings(container, spaceId) {
+  const { projects, space_bindings = [] } = memoryFilters.options;
+  const bindings = space_bindings.filter(binding => binding.space_id === spaceId);
+  if (!bindings.length) {
+    container.append(el('p', t("本机暂无绑定"), 'hint'));
+    return;
+  }
+  const trigger = el('button', '', 'text-button memory-binding-toggle');
+  trigger.type = 'button';
+  attr(trigger, 'popovertarget', 'memory-space-bindings');
+  const panel = el('section', '', 'dropdown-surface memory-space-bindings');
+  panel.id = 'memory-space-bindings';
+  attr(panel, 'popover', 'auto');
+  attr(panel, 'aria-labelledby', 'memory-space-bindings-title');
+  const heading = el('h3', t("本机绑定")), list = el('ul');
+  heading.id = 'memory-space-bindings-title';
+  const projectsById = new Map(projects.map(project => [project.id, project]));
+  const names = new Set();
+  for (const { agent_type, project_id } of bindings) {
+    const project = projectsById.get(project_id), row = el('li');
+    const name = memoryAgentName(agent_type);
+    names.add(name);
+    row.append(el('strong', name));
+    if (project?.name && project.name !== workingDirectoryName(project.root)) row.append(el('span', project.name));
+    row.append(project?.root ? el('code', project.root, 'memory-binding-path')
+      : el('span', t("未记录工作目录"), 'memory-binding-path'));
+    list.append(row);
+  }
+  trigger.append(el('span', t("本机绑定")), el('span', [...names].join(' · '), 'memory-binding-agents'));
+  panel.append(heading, list);
+  container.append(trigger, panel);
 }
 
 function renderMemoryTable(placeholder = t("暂无云端 Topic")) {
@@ -712,7 +752,7 @@ function renderMemoryTable(placeholder = t("暂无云端 Topic")) {
     for (const item of group) {
       const row = el('tr'), title = el('td');
       if (item === first) row.append(space);
-      const opener = el('button', item.topic_name || topicId(item), 'text-button memory-topic-link');
+      const opener = el('button', item.topic_name || topicId(item), 'memory-topic-link');
       opener.type = 'button'; attr(opener, 'aria-haspopup', 'dialog');
       attr(opener, 'data-memory-key', 'topic-' + item.space_id + '/' + topicId(item));
       opener.addEventListener('click', () => openMemoryTopic(item, opener));
@@ -994,12 +1034,6 @@ function renderOverview() {
   $('#local-status').className = stopped ? 'warning' : '';
   setText($('#connection'), config.connectionConfigured ? t("已配置") : t("待配置"));
   $('#connection').className = config.connectionConfigured ? '' : 'warning';
-  setText($('#upload-status'), config.paused ? t("已暂停") : t("自动上传中"));
-  $('#upload-status').className = config.paused ? 'paused' : '';
-  const control = $('#pause-overview');
-  control.hidden = false;
-  control.className = config.paused ? 'secondary resume' : 'secondary';
-  setText(control, config.paused ? t("恢复上传") : t("暂停上传"));
 
   const recent = clear('#recent-sessions'), rows = new Map();
   for (const group of projectSessionGroups(state)) {
@@ -1077,6 +1111,11 @@ function openProjectSpaces(project, trigger) {
   header.append(heading, close); dialog.append(header, body);
   let spaces = [], active = true;
   const showNotice = (message, error = false) => { setText(notice, errorText(message)); notice.hidden = false; notice.className = error ? 'notice error' : 'notice'; };
+  const unbindHint = project.agentType === 'workbuddy' && project.projectId?.startsWith('workbuddy-scope:')
+    ? t("解绑只影响当前 WorkBuddy 项目或分组。")
+    : project.agentType === 'antigravity-app' ? t("解绑只影响当前 Antigravity 项目。")
+      : project.agentType === 'codex-cli' ? t("解绑只影响当前 ChatGPT 项目。") : t("解绑会同步影响同目录下共享绑定的 Agent。");
+  heading.append(el('p', unbindHint, 'hint'));
   const copySpace = async spaceId => {
     try { await navigator.clipboard.writeText(spaceId); showNotice(t("Space ID 已复制。")); }
     catch { showNotice(t("复制失败，请手动选择 Space ID 复制。"), true); }
@@ -1120,9 +1159,11 @@ function namedOption(value, name, detail, separator = '') {
 }
 function projectOptionKey(project) { return project.hostProjectId ?? project.workspaceKey ?? project.root; }
 function projectPickerCopy(agentType) {
-  if (agentType === 'codex-cli' || agentType === 'doubao-work')
+  if (['codex-cli','antigravity-app','doubao-work'].includes(agentType))
     return { label: t("项目"), select: t("选择项目"), empty: t("未发现项目") };
-  if (['grok-build', 'cursor-cli', 'workbuddy'].includes(agentType))
+  if (agentType === 'workbuddy')
+    return { label: t("项目、分组或工作目录"), select: t("选择工作区"), empty: t("未发现工作区") };
+  if (['grok-build', 'cursor-cli'].includes(agentType))
     return { label: t("工作区"), select: t("选择工作区"), empty: t("未发现工作区") };
   return { label: t("工作目录"), select: t("选择工作目录"), empty: t("未发现工作目录") };
 }
@@ -1130,7 +1171,8 @@ function displayProjectOptions(agentType, projects) {
   const form = $('#project-form'), selected = projectSelections.get(agentType);
   const bindings = (state.bindings ?? []).filter(scope => scope.agentType === agentType);
   projectOptions = projects.map(project => {
-    const binding = bindings.find(scope => project.hostProjectId ? scope.projectId === project.id : scope.root === project.root);
+    const binding = bindings.find(scope => project.hostProjectId ? scope.projectId === project.id
+      : scope.root === project.root && !scope.projectId?.startsWith('workbuddy-scope:'));
     if (!binding || project.workspaceFile || project.bindingUnavailable) return project;
     const bindingStatus = binding.spaceIds.length ? 'bound' : binding.bindingStatus ?? project.bindingStatus ?? 'unbound';
     return { ...project, spaceIds: binding.spaceIds, bindingStatus };
@@ -1140,7 +1182,9 @@ function displayProjectOptions(agentType, projects) {
   const options = [el('option', !agentType ? t("先选择 Agent") : projects.length ? copy.select : projectCache.has(agentType) ? copy.empty : t("正在读取项目…"))];
   options[0].value = '';
   for (const project of projectOptions) {
-    const location = project.root || t(project.bindingUnavailable === 'multiple-directories' ? "多个工作目录" : "无本地路径");
+    const location = agentType === 'workbuddy' && project.hostProjectId
+      ? t(project.hostProjectId.startsWith('group:') ? "分组" : "项目")
+      : project.root || t(project.bindingUnavailable === 'multiple-directories' ? "多个工作目录" : "无本地路径");
     const detail = t(' · {0}{1}', location, project.spaceIds?.length ? t('（已绑定）') : '');
     options.push(namedOption(projectOptionKey(project), project.name, detail));
   }
@@ -1260,13 +1304,14 @@ function updateProjectSelection() {
   }[project?.bindingUnavailable ?? project?.bindingStatus];
   setText($('#project-space-help'), help);
   $('#project-space-help').hidden = !help;
-  attr(form.elements.spaceName, 'placeholder', form.elements.agentType.value === 'codex-cli'
+  attr(form.elements.spaceName, 'placeholder', project?.hostProjectId || ['codex-cli','antigravity-app'].includes(form.elements.agentType.value)
     ? t("留空使用项目名称") : t("留空使用项目文件夹名"));
 }
 function projectSpaceLimitReached(input) {
   const project = projectOptions.find(project => projectOptionKey(project) === (input.hostProjectId ?? input.workspaceKey ?? input.root));
   const binding = state.bindings.find(scope => scope.agentType === input.agentType &&
-    (input.hostProjectId ? scope.projectId === project?.id : scope.root === input.root));
+    (input.hostProjectId ? scope.projectId === project?.id
+      : scope.root === input.root && !scope.projectId?.startsWith('workbuddy-scope:')));
   if (binding?.spaceIds.length >= 20 && !binding.spaceIds.includes(input.spaceId)) {
     window.alert(String(t("单个项目绑定空间不能超过20个")));
     return true;
@@ -1491,17 +1536,17 @@ function renderSessionDetail(detail) {
 }
 
 function codexHookStatus(authorization) {
-  if (authorization?.status === 'active') return { label: t("接入已生效"), tone: 'installed',
+  if (authorization?.status === 'active') return { label: t("已接入"), tone: 'installed',
     message: t("MemOS Hook 已获信任并启用。请新建会话体验。") };
-  if (authorization?.status !== 'pending') return { label: t("授权待核验"), tone: 'unverified',
+  if (authorization?.status !== 'pending') return { label: t("待授权"), tone: 'pending',
     message: t("配置已写入。暂时无法读取钩子列表，请启动 ChatGPT 或 Codex 后重新检查授权。") };
   const issues = authorization.issues ?? [];
-  if (issues.some(issue => issue.reason === 'missing')) return { label: t("配置待修复"), tone: 'pending',
+  if (issues.some(issue => issue.reason === 'missing')) return { label: t("待授权"), tone: 'pending',
     message: t("部分 MemOS Hook 缺失或命令已变化。请点击「更新接入配置」，然后重新审核。") };
   const disabled = issues.length && issues.every(issue => issue.reason === 'disabled');
   const message = disabled ? t("{0} 个 MemOS Hook 待启用", issues.length)
     : issues.length ? t("{0} 个 MemOS Hook 待审核", issues.length) : t("请审核 MemOS Hook");
-  return { label: t("已安装 · 待授权"), tone: 'pending', message, steps: [
+  return { label: t("待授权"), tone: 'pending', message, steps: [
     t("打开 ChatGPT「设置 → 钩子」中的「用户配置」（所有项目），或在 Codex 终端输入 /hooks。"),
     disabled ? t("找到以「MemOS CLI ·」开头的钩子，核对命令后启用。")
       : t("展开以「MemOS CLI ·」开头的钩子，核对命令后逐项点击「信任」并启用。"),
@@ -1527,29 +1572,31 @@ function agentActionMessage(agent, operation) {
     ? t("重启 {0} 或执行 /reload 后生效", name) : t("重启 {0} 后生效", name);
   return t("{0}，{1}", status, next);
 }
-function agentUsageNotes(agent) {
-  const notes = {
-    'codex-cli': [t("ChatGPT 桌面端和 Codex 命令行共用同一份用户配置时，只需接入一次。"),
-      t("也可从输入框附近的「审核钩子」（Review hooks）进入。旧版只显示「钩子 1」等编号时，请先更新接入配置。")],
-    'cursor-cli': [t("需开启 transcripts；首条请求可能没有记忆概览。")],
-    'copilot-cli': [t("无法自动注入时，可通过 Skill 检索记忆。")],
-    'grok-build': [t("首条请求无记忆概览，可通过 Skill 检索。")],
-    'workbuddy': [
-      t("当前接入适用于 WorkBuddy macOS 桌面版。"),
-      t("原生 memos 命令依赖宿主的 Mods 运行环境。无界面会话还需启用进程执行权限并设置 CBC_ENABLE_FUNCTION_HOOKS=true。"),
-    ],
-    'kimi-code': [t("Kimi Code 与本地服务须在同一台电脑上运行。")],
-    'trae': [t("仅支持国内桌面版；会话记录可能不完整。")],
-    'antigravity-cli': [t("空间管理需要宿主提供可验证的当前轮身份。")],
-    'devin-cli': [t("会话记录可能不包含完整回复。")],
-    'codebuddy-cli': [t("Windows 需安装 Git Bash。")],
-    'opencode-v1': [t("需匹配宿主主版本；v1、v2 不能同时启用。")],
-    'opencode-v2': [t("需匹配宿主主版本；v1、v2 不能同时启用。")],
-    'cline-cli': [t("仅支持单会话 CLI，不支持多会话 Hub。")],
-    'prime-agent': [t("原生终端通过 Skill 按需检索记忆。")],
-  };
-  return agent.limitations?.length ? notes[agent.id] ?? agent.limitations.map(errorText) : [];
-}
+const agentUsageNotes = {
+  'codex-cli': [t("ChatGPT 桌面端和 Codex 命令行共用同一份用户配置时，只需接入一次。"),
+    t("也可从输入框附近的「审核钩子」（Review hooks）进入。旧版只显示「钩子 1」等编号时，请先更新接入配置。")],
+  'cursor-cli': [t("需开启 transcripts；首条请求可能没有记忆概览。")],
+  'copilot-cli': [t("无法自动注入时，可通过 Skill 检索记忆。")],
+  'grok-build': [t("首条请求无记忆概览，可通过 Skill 检索。")],
+  workbuddy: [
+    t("当前接入适用于 WorkBuddy macOS 桌面版。"),
+    t("原生 memos 命令依赖宿主的 Mods 运行环境。无界面会话还需启用进程执行权限并设置 CBC_ENABLE_FUNCTION_HOOKS=true。"),
+  ],
+  'kimi-code': [t("Kimi Code 与本地服务须在同一台电脑上运行。")],
+  zcode: [t("请使用 ZCode 桌面版接入。")],
+  trae: [t("仅支持国内桌面版；会话记录可能不完整。")],
+  'antigravity-cli': [t("空间管理需要宿主提供可验证的当前轮身份。")],
+  'antigravity-app': [t("每个侧边栏项目独立绑定 Space。项目记忆仅用于这些项目中的会话。")],
+  'devin-cli': [t("会话记录可能不包含完整回复。")],
+  'codebuddy-cli': [t("Windows 需安装 Git Bash。")],
+  'opencode-v1': [t("需匹配宿主主版本；v1、v2 不能同时启用。")],
+  'opencode-v2': [t("需匹配宿主主版本；v1、v2 不能同时启用。")],
+  'cline-cli': [t("仅支持单会话 CLI，不支持多会话 Hub。")],
+  pi: [t("请启用 Pi 的原生 Bash spawnHook。")],
+  'prime-agent': [t("原生终端通过 Skill 按需检索记忆。")],
+  'doubao-work': [t("请使用 macOS 的本机电脑模式。")],
+  'qwenwork-cn': [t("接入适用于 macOS 本机模式，接入后开始采集新会话。")],
+};
 async function changeAdapter(agent, operation, notice, skillDirectory) {
   const generation = noticeGeneration;
   const current = () => pageName() === 'agents' && generation === noticeGeneration;
@@ -1576,10 +1623,10 @@ async function renderAgents({ backgroundAuthorization = false } = {}) {
   let checkAuthorization;
   for (const agent of adapters) {
     const authorization = agent.id === 'codex-cli' && agent.installed;
+    const showInstall = agent.detected && !agent.installed;
     const incompatible = agent.support === 'incompatible';
     const card = el('section', '', 'card'), heading = el('div', '', 'agent-title');
-    const status = incompatible ? badge('blocked', agent.installed ? t("已安装") : t("不兼容"))
-      : authorization ? badge('unverified', t("正在检查授权…"))
+    const status = authorization ? badge('unverified', t("正在检查授权…"))
       : badge(agent.installed ? 'installed' : 'unverified', agent.installed ? t("已接入") : t("未接入"));
     const name = el('h2', agentDisplayName(agent.id, agent.name));
     heading.append(name, status); card.append(heading);
@@ -1620,22 +1667,24 @@ async function renderAgents({ backgroundAuthorization = false } = {}) {
     if (agent.id === 'cursor-cli' && incompatible) card.append(el('p', t("此版本请通过 Grok Build 接入。"), 'muted'));
     if (agent.id === 'kimi-code' && incompatible && agent.minimumVersion) card.append(el('p', t("请将 Kimi Code 升级到 {0} 或更高版本。", agent.minimumVersion), 'muted'));
     if (agent.id === 'workbuddy' && incompatible && agent.minimumVersion) card.append(el('p', t("请确认 WorkBuddy 桌面版已升级到 {0} 或更高版本。", agent.minimumVersion), 'muted'));
-    const usageNotes = agentUsageNotes(agent);
+    const usageNotes = agentUsageNotes[agent.id] ?? [];
     if (usageNotes.length) {
       const notes = el('details', '', 'detail'), items = el('ul', '', 'agent-notes');
       for (const text of usageNotes) items.append(el('li', text));
       notes.append(el('summary', t("使用提示")), items); card.append(notes);
     }
     let skillDirectory;
-    if (agent.id === 'qwenwork-cn' && !agent.installed) {
+    if (agent.id === 'qwenwork-cn' && showInstall) {
       const advanced = el('details', '', 'detail');
-      advanced.append(el('summary', t("手动指定 Skill 目录（可选）")));
-      const label = el('label', t("千问办公个人 Skill 目录"));
+      const field = el('div', '', 'agent-skill-field'), label = el('label');
       skillDirectory = el('input'); skillDirectory.type = 'text'; skillDirectory.name = 'skillDirectory';
-      attr(skillDirectory, 'aria-label', t("千问办公个人 Skill 目录"));
-      attr(skillDirectory, 'placeholder', t("填写千问办公当前账号的目录绝对路径"));
-      label.append(skillDirectory);
-      advanced.append(label, el('p', t("默认自动识别。仅在无法识别隔离账号时填写，后续更新沿用安装目录。"), 'muted'));
+      const hint = el('p', t("默认自动识别。仅在无法识别隔离账号时填写，后续更新沿用安装目录。"), 'hint');
+      hint.id = 'qwenwork-skill-directory-hint';
+      attr(skillDirectory, 'placeholder', t("输入绝对路径"));
+      attr(skillDirectory, 'aria-describedby', hint.id);
+      label.append(el('span', t("千问办公个人 Skill 目录")), skillDirectory);
+      field.append(label, hint);
+      advanced.append(el('summary', t("手动指定 Skill 目录（可选）")), field);
       card.append(advanced);
     }
     const controls = el('div', '', 'actions'), notice = el('div', '', 'notice');
@@ -1646,7 +1695,9 @@ async function renderAgents({ backgroundAuthorization = false } = {}) {
       if (latest && pageName() === 'agents' && generation === noticeGeneration) notifyAgent(agentActionMessage(latest, 'repair'));
     });
     if (recheck) controls.append(recheck);
-    for (const [label, operation] of agent.installed ? [[t("更新接入配置"), 'repair'], [t("停止接入"), 'uninstall']] : [[t("接入 MemOS"), 'install']]) {
+    const actions = agent.installed ? [[t("更新接入配置"), 'repair'], [t("停止接入"), 'uninstall']]
+      : showInstall ? [[t("接入 MemOS"), 'install']] : [];
+    for (const [label, operation] of actions) {
       const blocked = operation !== 'uninstall' && (incompatible || ((agent.versionBefore || agent.minimumVersion) && !agent.detected));
       if (blocked) {
         const control = el('button', label, 'unavailable');
@@ -1657,7 +1708,8 @@ async function renderAgents({ backgroundAuthorization = false } = {}) {
         controls.append(button(label, () => changeAdapter(agent, operation, notice, skillDirectory?.value?.trim() || undefined), operation === 'install' ? '' : 'secondary'));
       }
     }
-    card.append(controls, notice); list.append(card);
+    if (controls.children.length) card.append(controls, notice);
+    list.append(card);
   }
   if (!adapters.length) empty(list, t("未加载 Agent 配置"));
   const pending = checkAuthorization?.();
@@ -1675,7 +1727,8 @@ function updateApiKeyVisibility(visible = false) {
 function renderSettings() {
   const form = $('#config-form');
   form.elements.baseUrl.value = config.baseUrl ?? '';
-  form.elements.uploadUserId.value = config.uploadUserId;
+  form.elements.userId.defaultValue = config.userId;
+  form.elements.userId.value = config.userId;
   setSelectValue(form.elements.historyLookbackUnit, config.historyLookback.unit);
   form.elements.historyLookbackCount.value = config.historyLookback.count;
   form.elements.historyLookbackCount.max = config.historyLimits[config.historyLookback.unit];
@@ -1688,6 +1741,23 @@ function renderSettings() {
   updateApiKeyVisibility();
   $('#clear-api-key').disabled = !config.keyConfigured;
 }
+function confirmUserIdChange({ currentUserId, userId }) {
+  const dialog = $('#user-id-dialog');
+  const settings = $('#settings-dialog');
+  setText($('#user-id-current'), currentUserId);
+  setText($('#user-id-next'), userId);
+  dialog.returnValue = '';
+  dialog.showModal();
+  confirmingUserId = true;
+  settings.setAttribute('closedby', 'none');
+  return new Promise(resolve => {
+    dialog.addEventListener('close', () => {
+      confirmingUserId = false;
+      settings.removeAttribute('closedby');
+      resolve(dialog.returnValue === 'confirm');
+    }, { once: true });
+  });
+}
 function openSettings(trigger = $('#open-settings')) {
   return action(trigger, async () => {
     if (!config.historyLimits) config = await api('/api/config');
@@ -1699,11 +1769,6 @@ function openSettings(trigger = $('#open-settings')) {
       $('#settings-title').focus();
     }
   });
-}
-async function toggleUpload() {
-  const report = pageNotifier();
-  await api('/api/config', { paused: !config.paused }, 'PUT'); await reload();
-  report(config.paused ? t("上传已暂停。采集继续保留在本地。") : t("已恢复自动上传。暂停期间的轮次继续保留在本地。"));
 }
 
 window.addEventListener('hashchange', () => {
@@ -1841,7 +1906,6 @@ $('#all-sessions').addEventListener('click', () => {
   clearSelectedSession();
   showPage('sessions');
 });
-$('#pause-overview').addEventListener('click', (event) => action(event.currentTarget, toggleUpload));
 $('#binding-agent').addEventListener('change', () => renderBindings(1));
 const bindingSearch = $('#binding-directory-name');
 function updateBindingSearch(event) {
@@ -1862,12 +1926,12 @@ $('#project-form select[name="root"]').addEventListener('change', () => {
   if (projectSpaceMode === 'bind') renderBindingSpaces();
   else updateProjectSelection();
 });
-for (const [id, mode] of [['#space-mode-create', 'create'], ['#space-mode-bind', 'bind']]) {
+for (const [id, mode] of [['#space-mode-bind', 'bind'], ['#space-mode-create', 'create']]) {
   $(id).addEventListener('click', () => setProjectSpaceMode(mode));
   $(id).addEventListener('keydown', event => {
     if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key) || projectSaving) return;
     event.preventDefault();
-    const next = event.key === 'Home' ? 'create' : event.key === 'End' ? 'bind' : mode === 'create' ? 'bind' : 'create';
+    const next = event.key === 'Home' ? 'bind' : event.key === 'End' ? 'create' : mode === 'create' ? 'bind' : 'create';
     setProjectSpaceMode(next); $(next === 'create' ? '#space-mode-create' : '#space-mode-bind').focus();
   });
 }
@@ -1928,17 +1992,26 @@ $('#config-form').addEventListener('submit', (event) => {
   return action(form.querySelector('button[type="submit"]'), async () => {
     try {
       const body = {
-        uploadUserId: form.elements.uploadUserId.value,
         historyLookback: { count: Number(form.elements.historyLookbackCount.value), unit: form.elements.historyLookbackUnit.value },
         historyTurnLimit: Number(form.elements.historyTurnLimit.value),
       };
       const baseUrl = form.elements.baseUrl.value.trim();
+      if (form.elements.userId.value !== form.elements.userId.defaultValue) body.userId = form.elements.userId.value;
       if (baseUrl !== (config.baseUrl ?? '')) body.baseUrl = baseUrl;
       if (form.elements.apiKey.value && form.elements.apiKey.value !== revealedSavedKey || clearSavedKey) {
         body.apiKey = form.elements.apiKey.value;
         body.authMode = 'token';
       }
-      config = await api('/api/config', body, 'PUT');
+      try {
+        config = await api('/api/config', body, 'PUT');
+      } catch (error) {
+        if (!error.userIdChange) throw error;
+        if (!await confirmUserIdChange(error.userIdChange)) {
+          form.elements.userId.focus();
+          return;
+        }
+        config = await api('/api/config', { ...body, confirmUserIdChange: error.userIdChange.confirmationToken }, 'PUT');
+      }
       if (Object.hasOwn(body, 'apiKey') || Object.hasOwn(body, 'baseUrl')) {
         clearSpaceViews();
       }
@@ -1990,6 +2063,9 @@ $('#config-form').addEventListener('input', event => {
 });
 $('#open-settings').addEventListener('click', event => openSettings(event.currentTarget));
 $('#close-settings').addEventListener('click', () => $('#settings-dialog').close());
+$('#settings-dialog').addEventListener('cancel', event => {
+  if (confirmingUserId) event.preventDefault();
+});
 $('#settings-dialog').addEventListener('close', () => {
   $('#settings-api-key-help').hidePopover?.();
   keyVisibilityRequest++; revealedSavedKey = null;

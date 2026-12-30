@@ -1,6 +1,6 @@
 """A decision's object is separate from its rule and participates in vector recall."""
 
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from unittest.mock import MagicMock, Mock
 
 import pytest
@@ -79,18 +79,20 @@ def test_subject_can_use_context_outside_the_rule_quote(subject):
     assert draft["content"] == content
     assert draft["quote"] == quote
     assert decision_text(draft) == f"{subject}\n{content}"
-    assert not any(n["reason"] == "content_replaced_by_quote" for n in result["draft_notes"])
+    assert not result["draft_notes"]
 
 
 def test_subject_cannot_authorize_an_unsupported_value_in_content():
     rule = {"subject": "Edition 42", "content": "Use 42 blue headings in print.", "quote": QUOTE}
     group = {"kind": "decision", "message_id": "m", "rules": [rule]}
-    writer = Writer({"episode_summary": "Brochure style", "drafts": [group]})
+    writer = Writer(
+        {"episode_summary": "Brochure style", "drafts": [group]}, decision_rewrite=CONTENT
+    )
     result = extract_episode(
         writer, {"id": "e"}, [row("m", "user", QUOTE)], entry_types=["decision"]
     )
     (draft,) = result["drafts"]
-    assert draft["content"] == QUOTE
+    assert draft["content"] == CONTENT and draft["quote"] == QUOTE
     assert draft["subject"] == rule["subject"]
     assert result["draft_notes"][0]["unwitnessed"] == ["42"]
 
@@ -127,7 +129,7 @@ def test_partial_replacement_preserves_the_original_object():
 
 def test_projection_stamp_matches_vector_input():
     item = {"id": "d", "subject": "spring brochure", "content": CONTENT, "user_ids": ["u"]}
-    entry = entry_model("decision", item, datetime.now(UTC), {"d": [1, 0, 0]}, new=True)
+    entry = entry_model("decision", item, datetime.now(timezone.utc), {"d": [1, 0, 0]}, new=True)
     _stamp_entries([entry], "model")
     assert entry.extra._projection_key == projection_key(f"spring brochure\n{CONTENT}", "model", 3)
     assert entry.content == CONTENT
@@ -135,7 +137,7 @@ def test_projection_stamp_matches_vector_input():
 
 def test_changed_subject_cannot_reuse_same_body_vector_after_embedder_failure():
     item = {"id": "d", "subject": "spring brochure", "content": CONTENT, "user_ids": ["u"]}
-    entry = entry_model("decision", item, datetime.now(UTC))
+    entry = entry_model("decision", item, datetime.now(timezone.utc))
     update = Mock(topic_id="t", upsert_entries=[entry])
     cursor = Mock()
     cursor.fetchall.return_value = [

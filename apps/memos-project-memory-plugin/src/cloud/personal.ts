@@ -15,7 +15,6 @@ export interface PersonalResult {
 }
 type Input = Record<string, unknown>;
 type Operation = { path: string; method?: 'GET' | 'POST'; body?: Input; mutation?: boolean };
-const userId = 'memos-cli';
 const identity = ['conversation_id', 'agent_id', 'app_id'];
 const searchFields = ['query', ...identity, 'memory_limit_number', 'include_preference', 'filter', 'knowledgebase_ids', 'preference_limit_number', 'include_tool_memory', 'tool_memory_limit_number', 'include_skill', 'skill_limit_number', 'relativity'];
 const allowed: Record<string, string[]> = {
@@ -175,7 +174,7 @@ function encodedId(value: string): string {
     try { return encodeURIComponent(decodeURIComponent(value)); }
     catch { return encodeURIComponent(value); }
 }
-function operation(command: string, input: Input): Operation {
+function operation(command: string, input: Input, userId: string): Operation {
     const fields = Object.hasOwn(allowed, command) ? allowed[command] : undefined;
     if (!fields || !record(input)) throw new Error('Unsupported personal-memory command or input');
     if (command === 'add' && Array.isArray(input.messages) && input.messages.every(record))
@@ -329,7 +328,8 @@ export class PersonalCloud {
 
     async execute(command: string, input: Input, budget: CloudBudget = {}): Promise<PersonalResult> {
         let op: Operation;
-        try { op = operation(command,input); }
+        const userId = this.config.value.userId;
+        try { op = operation(command, input, userId); }
         catch (error) { return failure(redactCloudText(error instanceof Error ? error.message : 'Invalid input',this.config.value.apiKey), 'INVALID_INPUT'); }
         const secret = this.config.value.apiKey;
         try {
@@ -341,6 +341,8 @@ export class PersonalCloud {
             const data = command === 'search' ? await searchWithRetry(this.pools.searches, budget, this.lifetime.signal, send)
                 : command === 'add' || command === 'feedback' ? await writeOnce(this.pools.writes, budget, this.lifetime.signal, send)
                 : await this.send(op);
+            if (userId !== this.config.value.userId && ['search', 'list', 'messages', 'chat'].includes(command))
+                return failure('The user ID changed during the request. Run the search again.');
             const envelope = record(data) ? data : {};
             const payload = record(envelope.data) ? envelope.data : {};
             if (command === 'messages' && !sourceMessages(record(envelope.data) ? envelope.data : envelope,
@@ -360,7 +362,7 @@ export class PersonalCloud {
         let last = failure('Cloud connection verification failed');
         for (const op of [
             {path:'/v1/ping/',method:'GET'}, {path:'/ping',method:'GET'},
-            {path:'/search/memory',body:{query:'ping',user_id:userId,memory_limit_number:1}},
+            {path:'/search/memory',body:{query:'ping',user_id:this.config.value.userId,memory_limit_number:1}},
         ] satisfies Operation[]) {
             try {
                 const signal = AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(5000)]);

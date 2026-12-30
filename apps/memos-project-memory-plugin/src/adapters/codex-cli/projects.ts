@@ -31,8 +31,11 @@ export function codexProjects(home?: string) {
                 if (!id || !Object.hasOwn(records, id)) continue;
                 const project = object(records[id]);
                 if (project.id !== undefined && project.id !== id || typeof project.name !== 'string' || !project.name.trim()) continue;
-                const root = Array.isArray(project.rootPaths) && project.rootPaths.find(path => typeof path === 'string' && isAbsolute(path));
-                projects.set(id, { id, name: project.name.trim(), root: root ? resolve(root) : '' });
+                // A multi-root workspace cannot authorize sharing with just its first folder.
+                const roots = new Set(Array.isArray(project.rootPaths) ? project.rootPaths.flatMap(path =>
+                    typeof path === 'string' && isAbsolute(path) ? [resolve(path)] : []) : []);
+                const root = roots.size === 1 ? [...roots][0] : undefined;
+                projects.set(id, { id, name: project.name.trim(), root: root ?? '' });
             }
             const assignments = new Map<string, string>();
             for (const [session, entry] of Object.entries(object(values.get('thread-project-assignments')))) {

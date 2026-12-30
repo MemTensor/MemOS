@@ -186,7 +186,9 @@ def test_rewrite_publishes_only_labeled_status_and_excludes_plans(
     assert _ids(runtime) == [topic["id"]]
 
 
-def test_invalid_nonempty_overviews_publish_on_the_first_formation(add_store, project_db, space):
+def test_invalid_overviews_keep_the_topic_identity_and_verified_entries(
+    add_store, project_db, space
+):
     from collections import Counter
 
     runtime, eid = _staged(add_store, project_db)
@@ -206,7 +208,8 @@ def test_invalid_nonempty_overviews_publish_on_the_first_formation(add_store, pr
     (topic,) = add_store.read_topics(space)
     assert attempts == {"topic_summary": 2, "topic_description": 2}
     assert topic["committed_at"]
-    assert topic["topic_summary"] == topic["topic_description"] == "Pool settings.\nPass 2."
+    assert topic["topic_summary"] == topic["topic_description"] == "connection pool sizing"
+    assert len(topic["decisions"]) == 1
     assert _ids(runtime) == [topic["id"]]
     assert add_store.load_episode(eid)["outcome"] == "committed"
     assert not pending_formation_plans(add_store, space)

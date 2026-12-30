@@ -65,7 +65,12 @@ def refresh_candidates(store: Any, changes: dict) -> None:
 def apply_groups(
     cur: Any, space: str, batch: dict, ids: dict, scoped: dict, failures: list[dict]
 ) -> set[str]:
-    from .decision_join import apply_existing_joins, joined_replays, objection_replays
+    from .decision_join import (
+        apply_existing_joins,
+        defer_new_objection_joins,
+        joined_replays,
+        objection_replays,
+    )
     from .decision_rules import apply_rules
     from .decision_status import _read, _snapshot, apply_status
     from .decision_targets import modify_failure
@@ -118,9 +123,13 @@ def apply_groups(
                 receipts[rows[key]["draft_id"]] = [actual[key]]
         locked = {r["id"]: r for r in prior if r["id"] in group}
         locked = apply_rules(cur, space, part, locked)
+        deferred = defer_new_objection_joins(part, batch)
         affected.update(
             apply_status(cur, space, part, ids, scoped, validated=list(locked.values()))
         )
+        if deferred:
+            _, joined = apply_existing_joins(cur, space, deferred, ids, scoped)
+            affected.update(joined)
     return affected
 
 

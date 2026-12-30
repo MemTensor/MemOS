@@ -27,6 +27,7 @@ from memos.llms.usage import meter_usage
 from memos.log import get_logger
 from memos.project_dbs import sql
 from memos.project_dbs.item import AddOutcome, AddStage, JsonPart, add_outcome
+from memos.project_memory import config
 from memos.project_memory.add_commit import DraftWitnessError, EpisodeFenceError
 from memos.project_memory.add_index import ProjectionCache
 from memos.project_memory.add_queue.base_step import BaseStep, StepResult
@@ -71,11 +72,11 @@ class StepContext:
     hub: ModelHub | None
     embedder: Callable[[list[str]], list[list[float]]] | None = None
     embedding_model_id: str | None = None
-    input_budget: int = 12_000
+    input_budget: int = config.RuntimeSettings.input_budget
     clock: Callable[[], datetime] = _utcnow
     # Parses attachments still pending when S2 starts (add_attachments.ensure_attachments).
     attachments: AttachmentParser | None = None
-    experience_extra_budget: int = 2_048
+    experience_extra_budget: int = config.RuntimeSettings.experience_extra_budget
     projection_cache: ProjectionCache = field(
         default_factory=ProjectionCache, compare=False, repr=False
     )

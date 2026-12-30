@@ -23,7 +23,7 @@ import { isNativeInstalled, prepareNative } from '../../src/adapters/_shared/nat
   }
 
   test('all registered adapters have unique identities, entry points and their required submission callback', async () => {
-    assert.equal(profiles.length, 24);
+    assert.equal(profiles.length, 25);
     assert.equal(new Set(profiles.map(profile => profile.id)).size, profiles.length);
     assert.equal(new Set(profiles.map(profile => profile.agentId)).size, profiles.length);
     for (const profile of profiles) {
@@ -32,7 +32,7 @@ import { isNativeInstalled, prepareNative } from '../../src/adapters/_shared/nat
       if (profile.kind === 'hook') {
         const submit = profile.id === 'cursor-cli' ? 'beforeSubmitPrompt'
           : profile.id === 'copilot-cli' ? 'userPromptTransformed'
-          : profile.id === 'antigravity-cli' ? 'PreInvocation' : 'UserPromptSubmit';
+          : profile.id.startsWith('antigravity-') ? 'PreInvocation' : 'UserPromptSubmit';
         assert.ok(hookEvents[profile.id]?.includes(submit), profile.id);
         assert.ok(profile.configPath, profile.id);
         await readFile(new URL(`../../src/adapters/${profile.id}/index.ts`, import.meta.url));
@@ -153,7 +153,7 @@ import { isNativeInstalled, prepareNative } from '../../src/adapters/_shared/nat
   });
 
   test('default deployment detects only the configured targets and installs complete Skills and MCP on the first run', async t => {
-    assert.deepEqual(defaultAdapterIds, ['codex-cli', 'deepseek-harness', 'claude-code', 'cursor-cli', 'copilot-cli', 'grok-build', 'workbuddy', 'opencode-v1', 'opencode-v2', 'pi', 'prime-agent', 'doubao-work', 'qwenwork-cn', 'kimi-code']);
+    assert.deepEqual(defaultAdapterIds, ['codex-cli', 'antigravity-app', 'deepseek-harness', 'claude-code', 'cursor-cli', 'copilot-cli', 'grok-build', 'workbuddy', 'opencode-v1', 'opencode-v2', 'pi', 'prime-agent', 'doubao-work', 'qwenwork-cn', 'kimi-code']);
     assert.equal(new Set(defaultAdapterIds).size, defaultAdapterIds.length);
     for (const commands of [[], ['codex'], ['dsh'], ['codex', 'dsh'], ['kimi']]) await t.test(commands.join('+') || 'neither host', async t => {
       const options = await fixture(t, commands);

@@ -180,6 +180,7 @@ def test_published_retry_waits_in_the_database_then_recovers(
     assert store.load_episode(recovered.episode_id)["stage"] == 5
 
 
+@pytest.mark.usefixtures("mock_add_json")
 def test_model_backoff_never_delays_an_unrelated_queued_retry(monkeypatch):
     from memos.project_dbs.item import JsonPart
     from memos.project_memory.add_queue.steps import entries

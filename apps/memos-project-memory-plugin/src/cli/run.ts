@@ -2,7 +2,7 @@ import type { ErrorDetail } from '../cloud/errors.ts';
 import { PayloadTooLarge, maxBodyBytes, serviceRequest } from '../adapters/_shared/client.ts';
 import { contextFailure, projectContext, searchCurrentTurn } from './context.ts';
 import { type AddOptions, readAddArgs, readCorrectArgs } from './add-input.ts';
-import { runPersonal, hasHostIdentity, outputOptions, help, readSearchArgs } from './personal.ts';
+import { runPersonal, hasHostIdentity, outputOptions, help, readSearchArgs, readSpaceSwitchArgs } from './personal.ts';
 import type { PersonalResult } from '../cloud/personal.ts';
 import type { AddResult, BindResult, UnbindResult, SpacesResult, SearchResult } from '../server/service.ts';
 export interface CreateResult {
@@ -29,7 +29,8 @@ async function dispatch(args: string[], request: Request, env: NodeJS.ProcessEnv
         const options = args.slice(2);
         switch (args[1]) {
             case 'list': return listSpaces(options, request, env);
-            case 'bind': return bind(options, request, env);
+            case 'show': return showSpace(options, request, env);
+            case 'bind': return options[0] === '--switch' ? switchSpace(options.slice(1), request, env) : bind(options, request, env);
             case 'unbind': return unbind(options, request, env);
             case 'create': return create(options, request, env);
         }
@@ -54,6 +55,42 @@ async function listSpaces(args: string[], request: Request, env: NodeJS.ProcessE
         }
         return await request<PersonalResult>('/api/spaces/list', { scope }, headers);
     } catch (error) { if (error instanceof PayloadTooLarge) throw error; return fail('UNAVAILABLE', 'Space listing is unavailable'); }
+}
+
+async function showSpace(args: string[], request: Request, env: NodeJS.ProcessEnv): Promise<PersonalResult> {
+    const target = args[0]?.trim();
+    if (args.length !== 1 || !target || target.startsWith('--'))
+        return { ok: false, status: 'INVALID_INPUT', data: null, error: { message: 'Usage: memos space show <Space ID or exact name>' } };
+    try {
+        let headers: Record<string, string> | undefined;
+        if (hasHostIdentity(env)) {
+            const identity = await projectContext(request, env);
+            if ('error' in identity) return contextFailure(identity);
+            headers = { 'x-memos-context': identity.context };
+        }
+        return await request<PersonalResult>('/api/spaces/show', { target }, headers);
+    } catch (error) {
+        if (error instanceof PayloadTooLarge) throw error;
+        return { ok: false, status: 'UNAVAILABLE', data: null, error: { message: 'Space overview is unavailable' } };
+    }
+}
+
+async function switchSpace(args: string[], request: Request, env: NodeJS.ProcessEnv): Promise<PersonalResult> {
+    let input: Record<string, unknown>;
+    try { input = readSpaceSwitchArgs(args); }
+    catch (error) {
+        return { ok: false, status: 'INVALID_INPUT', data: null, error: { message: error instanceof Error ? error.message : 'Invalid switch arguments' } };
+    }
+    try {
+        const identity = await projectContext(request, env);
+        if ('error' in identity) return contextFailure(identity);
+        return await request<PersonalResult>('/api/spaces/switch', input, { 'x-memos-context': identity.context });
+    } catch (error) {
+        if (error instanceof PayloadTooLarge) throw error;
+        return { ok: false, status: 'UNAVAILABLE', data: null, error: { message: input.confirmationToken
+            ? 'Switch outcome is unconfirmed. Check the current project bindings before retrying.'
+            : 'The Space switch preview is unavailable.' } };
+    }
 }
 
 async function search(args: string[], request: Request, env: NodeJS.ProcessEnv): Promise<SearchResult> {

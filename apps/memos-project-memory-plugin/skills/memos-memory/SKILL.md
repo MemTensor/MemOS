@@ -42,7 +42,7 @@ Save concise conclusions, applicable conditions, and necessary evidence. Disting
 
 Only attach images or documents the user asks to retain. Verify the target Spaces and files before sending. For CLI or native `memos`, put optional text before `--attach` followed by paths or HTTP(S) URLs. Use absolute local paths with the native tool. For CLI `--input`, put paths or URLs in `messages[].attachments` and keep `content` textual. The plugin creates the cloud image or file blocks. See [attachment examples](references/writing.md#attachments).
 
-Without `--space-id`, the server submits to every Space bound to the current Agent and project, or personal memory for an ordinary unbound project. When a session loses its last Space through revocation, stop memory operations in that session. Never redirect them to personal memory or another Space, including after a key change or rebind. With it, the server verifies the binding and submits only to that Space; unbound targets are rejected. The plugin determines the write scope.
+Without `--space-id`, the server submits to every Space bound to the current project directory, or personal memory for an ordinary unbound project. When a session loses its last Space through revocation, stop memory operations in that session. Never redirect them to personal memory or another Space, including after a key change or rebind. With it, the server verifies the binding and submits only to that Space; unbound targets are rejected. The plugin determines the write scope.
 
 Never change bindings to select a write target. Check each project receipt in `data.deliveries`, including on `PARTIAL`. Report accepted, failed, and unknown destinations per Space. Keep each accepted `taskId` for `memos status`. Do not resend an entire batch after partial success or timeout. See [writing.md](references/writing.md) for files, standard input, and receipts.
 
@@ -87,7 +87,7 @@ Read the reference needed for the operation. Do not reread it if fully loaded in
 
 - The plugin and trusted host determine identity, project, session routing, and bindings. Do not supply or guess `user_id`, `agent_id`, or current-turn identifiers; do not reuse earlier turns' execution context.
 - Report context or permission validation errors without switching scope.
-- `memos add` optionally accepts a bound Space ID. Omit it to write to all Spaces bound to the current Agent and project; supply it to target only that bound Space.
+- `memos add` optionally accepts a bound Space ID. Omit it to write to all Spaces bound to the current project directory; supply it to target only that bound Space.
 - Pass Topic, Memory, and source conversation IDs exactly as returned. An ID locates a business object; it does not grant access. The program still validates permissions.
 - The plugin manages credentials. Do not read or print keys to construct cloud requests. Use supported files or standard input for complex text to prevent shell expansion.
 

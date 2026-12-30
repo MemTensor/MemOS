@@ -64,3 +64,52 @@ def test_dispatcher_keeps_deferred_delivery_claimable(handler_fails: bool) -> No
         "1-0",
         "2-0",
     ]
+
+
+def test_partial_failure_only_finalizes_non_deferred_messages() -> None:
+    from memos.mem_scheduler.task_schedule_modules.base_handler import SchedulerBatchError
+
+    queue = Mock(spec=SchedulerRedisQueue)
+    tracker = Mock()
+    dispatcher = SchedulerDispatcher(
+        memos_message_queue=queue,
+        enable_parallel_dispatch=False,
+        metrics=Mock(),
+        status_tracker=tracker,
+    )
+    dispatcher._maybe_emit_task_completion = Mock()
+    messages = [
+        ScheduleMessageItem(
+            item_id=key,
+            user_id="member",
+            mem_cube_id="space",
+            label="test_stage",
+            content="{}",
+            info={},
+            redis_message_id=f"{i}-0",
+        )
+        for i, key in enumerate(("success", "failed", "pending", "retry"), 1)
+    ]
+    error = SchedulerBatchError({"failed", "retry"})
+
+    def handler(batch: list[ScheduleMessageItem]) -> None:
+        batch[2].info[SCHEDULER_DEFERRED_INFO_KEY] = True
+        batch[3].info.update({SCHEDULER_DEFERRED_INFO_KEY: True, SCHEDULER_SKIP_ACK_INFO_KEY: True})
+        raise error
+
+    task = RunningTaskItem(
+        user_id="member", mem_cube_id="space", task_info="test", task_name="test_stage"
+    )
+    with pytest.raises(SchedulerBatchError):
+        dispatcher._create_task_wrapper(handler, task)(messages)
+
+    tracker.task_completed.assert_called_once_with(task_id="success", user_id="member")
+    tracker.task_failed.assert_called_once_with(
+        task_id="failed", user_id="member", error_message=str(error)
+    )
+    dispatcher._maybe_emit_task_completion.assert_called_once_with(messages[:2], error=error)
+    assert [call.kwargs["redis_message_id"] for call in queue.ack_message.call_args_list] == [
+        "1-0",
+        "2-0",
+        "3-0",
+    ]

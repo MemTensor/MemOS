@@ -14,11 +14,11 @@ import { claudeNotification, claudeToolEvents, exportClaudeSession } from '../cl
 import { engineTurn } from '../qwenwork-cn/engine.ts';
 import { normalizeWorkBuddyRecord } from '../workbuddy/normalize.ts';
 import { WorkBuddyTranscript } from '../workbuddy/turn.ts';
-import { cursorSource, cursorTranscript } from '../cursor-cli/source.ts';
+import { emptyCursorSource, cursorTranscript } from '../cursor-cli/source.ts';
 import { copilotEvent, copilotNotification } from '../copilot-cli/capture.ts';
 import { retrievalNotice, withMemoryGuidance } from './memory-guidance.ts';
 import { createIdentity, requestCreateContext, type CreateContextRequest } from './create-context.ts';
-import { userIdentity, readUserIdentity } from './user-identity.ts';
+import { userIdentity, readUserIdentity, readSubmission } from './user-identity.ts';
 
 const standardEvents = ['SessionStart','UserPromptSubmit','PostToolUse','Stop','SessionEnd','PreCompact'];
 export const hookEvents: Record<string,string[]> = {
@@ -29,6 +29,7 @@ export const hookEvents: Record<string,string[]> = {
  'kimi-code':[...standardEvents,'PreToolUse','PostToolUseFailure','Interrupt','StopFailure'], 'factory-droid':[...standardEvents,'SubagentStop','Notification'],
  'zcode':['SessionStart','UserPromptSubmit','PostToolUse','PostToolUseFailure','Stop'],
  'trae':['SessionStart','UserPromptSubmit','PostToolUse','Stop','Notification'],
+ 'antigravity-app':['SessionStart','PreInvocation','Stop'],
  'antigravity-cli':['SessionStart','PreInvocation','PostInvocation','PreToolUse','PostToolUse','Stop'],
  'devin-cli':[...standardEvents.filter(x=>x!=='PreCompact'),'PostCompaction'], 'deepagents-dcode':[...standardEvents,'SubagentStop'],
  'qwenwork-cn':['SessionStart','UserPromptSubmit','PreToolUse','PostToolUse','PostToolUseFailure','Stop','SessionEnd'],
@@ -85,7 +86,7 @@ function hookRequestId(agentType:string,raw:Record<string,unknown>,name:string) 
  return textField(raw,'prompt_id','promptId','generation_id','turn_id','turnId');
 }
 
-async function normalizeCapturedHook(agentType:string,raw:Record<string,any>,options:{event?:string;env?:NodeJS.ProcessEnv}):Promise<AgentEvent> {
+async function normalizeCapturedHook(agentType:string,raw:Record<string,any>,options:{event?:string;env?:NodeJS.ProcessEnv}, mode: 'capture' | 'interactive' = 'capture'):Promise<AgentEvent> {
  const env=options.env ?? process.env; const name=eventName(raw,options.event);
  const {nativeSessionId,cwd}=hookIdentity(agentType,raw,env,name);
  const compact=['precompact','postcompact','postcompaction'].includes(normalizedName(name)) || isStart(name) && raw.source==='compact';
@@ -115,25 +116,36 @@ async function normalizeCapturedHook(agentType:string,raw:Record<string,any>,opt
  if (agentType==='kimi-code') return kimiHook(event,name,env);
  if (agentType==='claude-code') return claudeNotification(event,name,env);
  const transcriptPath=textField(raw,'transcript_path','transcriptPath') ?? (agentType==='cursor-cli'?env.CURSOR_TRANSCRIPT_PATH:undefined);
- const records:TraceInput[]=[];
- const needsTranscript = event.event!=='session-start' && agentType!=='cursor-cli'
-   && !(agentType==='qwenwork-cn' && engineTurn(raw) && isPrompt(name));
- if (transcriptPath && needsTranscript) {
+ let records:TraceInput[]=[];
+ // Full normalization is for history and later trace callbacks. A live submit only
+ // needs the host prompt, or the verified current user when the host omits it.
+ const submit = mode === 'interactive' && isPrompt(name);
+ if (agentType==='antigravity-app' && name==='PreInvocation') {
+   if (!nativeTurnId || !textField(raw,'prompt')) return {...event,records:[]};
+   event.event='turn-start';
+ }
+ const invocation = agentType==='antigravity-cli' && name==='PreInvocation';
+ const engineSubmit = agentType==='qwenwork-cn' && engineTurn(raw) && isPrompt(name);
+ if (transcriptPath && event.event!=='session-start' && agentType!=='cursor-cli' && !submit && !engineSubmit) {
    const path=transcriptPath.startsWith('~/')?join(env.HOME ?? homedir(),transcriptPath.slice(2)):transcriptPath;
    try {
-     const transcript=await readTranscript(path,`${agentType}:${nativeSessionId}`);
-     records.push(...transcript);
+     if (invocation && mode==='interactive') {
+       const current=await readSubmission(path,nativeSessionId,agentType);
+       if (current) records.push(current);
+     } else {
+       records=await readTranscript(path,`${agentType}:${nativeSessionId}`);
+     }
    } catch(error) { if (object(error).code!=='ENOENT') throw error; }
  }
  // Antigravity invokes this hook for each model request. Only an actual source user record establishes a turn.
- if (agentType==='antigravity-cli'&&name==='PreInvocation') {
+ if (invocation) {
    const user=records.findLast(record=>normalizeTaskTrace(agentType,record)?.message?.role==='user');
    if (user) { event.event='turn-start';event.turnKey=userIdentity(user.raw)?.nativeTurnId??user.sourceId; }
  }
  if(agentType==='qwenwork-cn') {
    if(records.some(record=>object(record.raw).sessionId!==nativeSessionId))throw new Error('QwenWork transcript session mismatch');
    if(engineTurn(raw)){event.records=isPrompt(name)?[]:records;return event;}
-   if(isPrompt(name)) {
+   if(isPrompt(name) && !submit) {
      const user=records.findLast(record=>normalizeTaskTrace(agentType,record)?.message?.role==='user');
      const identity=user&&userIdentity(user.raw,agentType);
      if(!identity||nativeTurnId&&nativeTurnId!==identity.nativeTurnId)throw new Error('QwenWork current submission identity unavailable');
@@ -150,7 +162,7 @@ async function normalizeCapturedHook(agentType:string,raw:Record<string,any>,opt
    if(turns.some(turn=>turn.invalid))raw.workBuddyConflict=true;
    return {...event,records:turns.flatMap(turn=>turn.records)};
  }
- attributeTranscriptTurns(records, event, agentType==='antigravity-cli'&&name==='PreInvocation');
+ attributeTranscriptTurns(records, event, invocation);
  if(compact)return {...event,records};
  const prompt=textField(raw,'submitted_prompt','prompt');
  const callId=textField(raw,'tool_use_id','toolUseId','tool_call_id') ?? (raw.stepIdx!==undefined?String(raw.stepIdx):undefined);
@@ -164,7 +176,7 @@ async function normalizeCapturedHook(agentType:string,raw:Record<string,any>,opt
    records.push({sourceId:`hook:${nativeSessionId}:tool-call:${sourceKey}`,raw,nativeTurnId,message:{role:'assistant',content:'',tool_calls:[{...(callId?{id:callId}:{}),type:'function',function:{name:toolName,arguments:typeof toolInput==='string'?toolInput:JSON.stringify(toolInput)}}]}});
  }
  let message:Message|undefined;
- if (isPrompt(name)&&prompt!==undefined) message={role:'user',content:prompt};
+ if ((isPrompt(name)||agentType==='antigravity-app'&&name==='PreInvocation')&&prompt!==undefined) message={role:'user',content:prompt};
  else if (toolEvent.startsWith('posttooluse')) {
    const failed=toolEvent==='posttoolusefailure', body=output ?? textField(raw,'error_message','errorMessage') ?? raw.error ?? '';
    message={role:'tool',content:typeof body==='string'?body:JSON.stringify(body),tool_call_id:callId,...(toolName?{name:toolName}:{}),...(toolInput!==undefined?{tool_input:toolInput}:{}),...(failed?{isError:true}:{})};
@@ -228,7 +240,7 @@ export function hookOutput(agentType:string,name:string,result:EventResult,input
    if(name==='userPromptTransformed')return {modifiedTransformedPrompt:`${textField(object(input),'transformedPrompt','prompt') ?? ''}\n\n${result.context}`};
    return '';
  }
- if (agentType==='antigravity-cli') {
+ if (agentType==='antigravity-cli' || agentType==='antigravity-app') {
    if(name==='SessionStart')return {injectSteps:[{systemMessage:{systemMessage:result.context}}]};
    if(name==='PreInvocation')return {injectSteps:[{ephemeralMessage:result.context}]};
    return '';
@@ -255,6 +267,7 @@ function hookUserInput(event: AgentEvent, name: string): string {
   const message = user && normalizeTaskTrace(event.agentType, user)?.message;
   return message ? userInputText(message.content) : '';
  }
+ if (event.agentType==='antigravity-app' && name==='PreInvocation') return event.event==='turn-start'?textField(raw,'prompt')??'':'';
  if (!isPrompt(name)) return '';
  const value = ['copilot-cli','cursor-cli'].includes(event.agentType) ? raw.prompt
   : typeof raw.submitted_prompt === 'string' ? raw.submitted_prompt : raw.prompt;
@@ -280,12 +293,16 @@ async function processHookWork(agentType:string,input:unknown,options:HookOption
  if(isPrompt(name)&&isInternalTranscriptRecord(agentType,object(input)))return '';
  const identity=hookIdentity(agentType,input,env,name);
  const createRequest=options.request?options.request.createContext:requestCreateContext;
+ let submission:TraceInput|undefined;
  if(agentType==='qwenwork-cn'&&engineTurn(input)){
    if(isPrompt(name)&&!textField(object(input),'submitted_prompt'))return '';
  }else if(agentType==='qwenwork-cn'&&!isStart(name)&&normalizedName(name)!=='sessionend') {
    const raw=object(input);
    const path=textField(raw,'transcript_path','transcriptPath');
-   const user=path?await readUserIdentity(path.startsWith('~/')?join(env.HOME??homedir(),path.slice(2)):path,identity.nativeSessionId,agentType).catch(()=>undefined):undefined;
+   const file=path?.startsWith('~/')?join(env.HOME??homedir(),path.slice(2)):path;
+   if(file&&isPrompt(name))submission=await readSubmission(file,identity.nativeSessionId,agentType).catch(()=>undefined);
+   const user=isPrompt(name) ? userIdentity(submission?.raw,agentType)
+     : file ? await readUserIdentity(file,identity.nativeSessionId,agentType).catch(()=>undefined) : undefined;
    if(!user) {
      // A failed new submission must not leave the preceding launcher's authorization current.
      if(isPrompt(name))await createRequest?.({agentType,...identity,event:'turn-end'}).catch(()=>undefined);
@@ -314,26 +331,30 @@ async function processHookWork(agentType:string,input:unknown,options:HookOption
  if(boundaryPath&&(isPrompt(name)||normalizedName(name)==='subagentstart')) {
    try{sourceStat=statSync(boundaryPath);}catch(error){if(object(error).code!=='ENOENT')sourceError=error instanceof Error?error.message:String(error);}
  }
- const event=preparedCopilot??await normalizeCapturedHook(agentType,receipt,options);
+ const event=preparedCopilot??await normalizeCapturedHook(agentType,receipt,options,'interactive');
+ if(submission)event.records=[submission];
  throwIfExpired(options.deadlineAt);
  event.deadlineAt=options.deadlineAt;
  if(submissionKey&&!event.nativeTurnId&&!preparedCopilot)event.turnKey=submissionKey;
- if(agentType==='kimi-code')metadata=createIdentity({...event,createdAt:metadata.createdAt});
+ // Desktop PreInvocation runs on every model request. Only the verified user
+ // submission becomes turn-start; use that same boundary for Space creation.
+ if(agentType==='kimi-code'||agentType==='antigravity-app')
+   metadata=createIdentity({...event,createdAt:metadata.createdAt});
  const userInput=agentType==='grok-build'?'':hookUserInput(event,name);
  if(userInput)event.userInput=userInput;
  if(agentType==='cursor-cli') {
    event.raw={...object(event.raw),hook_event_name:name,transcript_path:cursorPath};
    if(boundaryPath&&(isPrompt(name)||normalizedName(name)==='subagentstart')) {
+     // Preserve the submission boundary. The receipt reader hashes exactly this prefix later.
      if(sourceStat)object(event.raw).cursor_source_stat={dev:sourceStat.dev,ino:sourceStat.ino,size:sourceStat.size};
-     try { if(sourceError)throw new Error(sourceError); object(event.raw).cursor_source=await cursorSource(boundaryPath,sourceStat); }
-     catch(error){object(event.raw).cursor_source_error=error instanceof Error?error.message:String(error);}
+     else if(!sourceError)object(event.raw).cursor_source=emptyCursorSource();
    }
    if(sourceError)object(event.raw).cursor_source_error=sourceError;
  }
  const acknowledge=options.request?undefined:await stageCapture(event);
  const childId=textField(rawInput,'agent_id','agentId');
  let child:AgentEvent|undefined;
- if(childFile&&childId&&!['codex-cli','claude-code'].includes(agentType)){
+ if(childFile&&childId&&!isPrompt(name)&&!['codex-cli','claude-code'].includes(agentType)){
   const kind=normalizedName(name);
   if(agentType==='cursor-cli'&&['subagentstart','subagentstop'].includes(kind))
    child={...event,nativeSessionId:childId,parentNativeSessionId:event.nativeSessionId,nativeTurnId:childId,
@@ -351,8 +372,7 @@ async function processHookWork(agentType:string,input:unknown,options:HookOption
    if(agentType==='antigravity-cli'&&name==='PreInvocation') {
     if(nativeTurnId)metadata={...metadata,event:'turn-start'};
     else {
-     const path=textField(rawInput,'transcript_path','transcriptPath');
-     const user=path?await readUserIdentity(path.startsWith('~/')?join(env.HOME??homedir(),path.slice(2)):path,identity.nativeSessionId).catch(()=>undefined):undefined;
+     const user=userIdentity(event.records?.[0]?.raw);
      if(user)metadata={...metadata,event:'turn-start',nativeTurnId:user.nativeTurnId};
      else metadata={...metadata,event:'turn-end'};
     }
@@ -417,7 +437,18 @@ export async function runHook(agentType:string, toolHook?: ToolHook):Promise<voi
 async function dispatchHook(agentType: string, toolHook?: ToolHook): Promise<void> {
  try {
    const chunks:Buffer[]=[];for await(const chunk of process.stdin)chunks.push(Buffer.from(chunk));
-   const input=JSON.parse(Buffer.concat(chunks).toString('utf8'));
+   let input=JSON.parse(Buffer.concat(chunks).toString('utf8'));
+   if(agentType==='antigravity-cli'||agentType==='antigravity-app'){
+     const {antigravityProjects}=await import('../antigravity-app/projects.ts');
+     const session=textField(object(input),'conversationId','conversation_id','cascadeId','sessionId','session_id');
+     const desktop=session ? antigravityProjects().lookup(session) : undefined;
+     if (agentType==='antigravity-app') {
+       if (!desktop?.project) return;
+       const {desktopInput}=await import('../antigravity-app/conversation.ts');
+       input=desktopInput(input,eventName(object(input),process.argv[2]));
+       if (!input) return;
+     } else if (desktop || /[\\\/]\.gemini[\\\/]antigravity[\\\/]/.test(String(object(input).transcriptPath ?? ''))) return;
+   }
    if(foreignHook(agentType,input,process.env))return;
    const name=eventName(object(input),process.argv[2]);
    if(toolHook && normalizedName(name)==='posttoolbatch'){

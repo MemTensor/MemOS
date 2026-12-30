@@ -15,6 +15,7 @@ from memos.log import get_logger
 from memos.project_dbs import sql
 from memos.project_dbs.exceptions import LeaseLostError
 from memos.project_dbs.postgres_writer import experience_content
+from memos.project_memory import config
 
 from .add_entry_fields import experience_retired
 from .add_layout import child_key, experience_card, vector_values
@@ -128,13 +129,13 @@ def ranked_topics(
     episode: dict,
     embedder: Callable[[list[str]], list[list[float]]] | None = None,
     *,
-    limit: int = 20,
+    limit: int = config.TOPIC_RECALL_LIMIT,
     model_id: str | None = None,
     on_computed: Callable[[str], None] | None = None,
 ) -> tuple[list[tuple[float, dict]], bool]:
     """Rank the Space's Topic overviews using PostgreSQL text and vector indexes."""
     summary = str(episode.get("episode_summary") or "")
-    terms = list(dict.fromkeys(re.findall(r"\w+", summary)))[:20]
+    terms = list(dict.fromkeys(re.findall(r"\w+", summary)))[: config.TOPIC_QUERY_TERMS]
     if not terms:
         return [], embedder is None
     query = " OR ".join(terms)
@@ -152,9 +153,9 @@ def ranked_topics(
                 on_computed(vector)
     space = episode["space_id"]  # the whole Space: Add does not narrow by domain
     # The shared topics.search_tsv is generated with the schema's text search configuration.
-    config = getattr(store, "text_search_config", "simple")
+    text_config = getattr(store, "text_search_config", "simple")
     with store.transaction(readonly=True) as cursor:
-        cursor.execute(sql.RANK_TOPICS_TEXT, (space, config, query, config, query, limit))
+        cursor.execute(sql.RANK_TOPICS_TEXT, (space, text_config, query, text_config, query, limit))
         lexical = cursor.fetchall()
         semantic = []
         if vector is not None:
@@ -175,7 +176,7 @@ def projection_key(text: str, model_id: str | None, dimension: int) -> str | Non
     return digest([PROJECTION_VERSION, model_id, dimension, text])
 
 
-PROJECTION_BATCH_SIZE = 128
+PROJECTION_BATCH_SIZE = config.PROJECTION_BATCH_SIZE
 
 
 class ProjectionCache:
@@ -197,10 +198,13 @@ class ProjectionCache:
         with self._lock:
             if previous := self._rows.pop(key, None):
                 self._size -= len(previous[1])
-            self._rows[key] = (monotonic() + 1200, vector)
+            self._rows[key] = (monotonic() + config.PROJECTION_CACHE_SECONDS, vector)
             self._size += len(vector)
             # Vector literals are ASCII. Bound both payload bytes and key overhead.
-            while self._size > 32 * 1024 * 1024 or len(self._rows) > 2048:
+            while (
+                self._size > config.PROJECTION_CACHE_BYTES
+                or len(self._rows) > config.PROJECTION_CACHE_ITEMS
+            ):
                 self._size -= len(self._rows.popitem(last=False)[1][1])
 
 

@@ -1,10 +1,14 @@
 import json
 
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+
 import httpx
 import pytest
 
 from evaluation.frontiermemory_topic.budget import (
     BudgetStopError,
+    UsageLedger,
     budget_scope,
     build_budgeted_llm,
 )
@@ -143,3 +147,22 @@ def test_rejects_wrong_config_and_unsupported_wire_options_without_cost(profile)
     profile.write_text(profile.read_text().replace(MODEL, "not-deepseek"))
     with pytest.raises(ValueError, match="model"):
         make_llm(profile, unexpected)
+
+
+def test_concurrent_ledgers_cannot_reserve_the_same_budget(tmp_path):
+    path = tmp_path / "usage.jsonl"
+    ready = Barrier(2)
+
+    def reserve():
+        ledger = UsageLedger(path, cap_usd=0.001)
+        ready.wait(timeout=5)
+        try:
+            ledger.reserve(2000, 0)
+        except BudgetStopError:
+            return False
+        return True
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        attempts = [pool.submit(reserve) for _ in range(2)]
+        assert sorted(attempt.result() for attempt in attempts) == [False, True]
+    assert UsageLedger(path, cap_usd=0.001).summary()["requests"] == 1

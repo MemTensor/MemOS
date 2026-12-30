@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 from memos.log import get_logger
 from memos.project_dbs.evidence import source_records
+from memos.project_memory import config
 from memos.project_memory._input_language import INPUT_PATTERNS, INPUT_TERMS
 
 from .add_evidence import strong_anchor_keys, unwitnessed_tokens
@@ -36,7 +37,7 @@ logger = get_logger(__name__)
 
 # Leave room for every Episode to produce its own named cluster and
 # deliverable, including UUIDs, within a 4k output budget.
-FORMATION_BATCH_SIZE = 12
+FORMATION_BATCH_SIZE = config.FORMATION_BATCH_SIZE
 
 
 _TOPIC_SYSTEM = "[system]\n" + WORK_RULES + TOPIC_LANGUAGE
@@ -89,7 +90,7 @@ Include one item per supported match. If none qualify, return {"attachments":[]}
 {inputs}"""
 )
 
-_FORMATION_TOPIC_LIMIT = 24
+_FORMATION_TOPIC_LIMIT = config.FORMATION_TOPIC_LIMIT
 
 _FORMATION = (
     _TOPIC_SYSTEM
@@ -170,7 +171,7 @@ anchors, evidence or quotes from them. Keep the output format and language rules
 # judgement would crowd out candidates and evidence, so above this prompt budget the section
 # keeps the opening background plus the blocks that share terms with the Episode being judged.
 # This is a prompt budget, not a limit on what a member may write.
-_INSTRUCTION_BUDGET = 3000
+_INSTRUCTION_BUDGET = config.INSTRUCTION_BUDGET
 _HEADING = re.compile(r"^\s*#{1,6}\s")
 _OMITTED_RULES = "... ({units} units of unrelated conventions omitted) ..."
 
@@ -330,8 +331,8 @@ def _topic_ref(episode: dict, topic: dict) -> bool:
 
 # Rollback switches. Both changes are behaviour, not weights: set either to its old value and
 # the previous ranking returns without touching the six channels.
-_GATE_PREDECESSOR = True
-_STAGE_NO_EVIDENCE = "single"  # "off" | "single" | "all"
+_GATE_PREDECESSOR = config.GATE_PREDECESSOR
+_STAGE_NO_EVIDENCE = config.STAGE_NO_EVIDENCE
 
 # Deliverable-level evidence: an operated resource (a strong anchor key), a symbol or api, an
 # explicit reference, or a deliverable the Topic already declares. Conversation order and word
@@ -421,7 +422,7 @@ def recall_candidates(
     topics: list[dict] | RecallIndex,
     ranked: list[tuple[float, dict]] | None = None,
     *,
-    limit: int = 20,
+    limit: int = config.TOPIC_RECALL_LIMIT,
     degraded: bool | None = None,
 ) -> list[dict]:
     """Fuse indexed and scoped local signals using weighted reciprocal ranks over the Space's
@@ -455,7 +456,8 @@ def recall_candidates(
         tid: sorted(
             key
             for key in ep_keys.intersection(t.get("anchor_keys") or [])
-            if anchor_frequency[key] <= max(3, len(by_id) // 3)
+            if anchor_frequency[key]
+            <= max(config.ANCHOR_FREQUENCY_FLOOR, len(by_id) // config.ANCHOR_FREQUENCY_DIVISOR)
         )
         for tid, t in by_id.items()
     }
@@ -479,33 +481,26 @@ def recall_candidates(
         | {tid for tid, keys in shared.items() if any(k.startswith("anchor:") for k in keys)}
     )
     channels = {
-        "topic_overview": (
-            1.0,
-            _rank({tid: len(words & terms) for tid, terms in signals.overviews.items()}),
+        "topic_overview": _rank(
+            {tid: len(words & terms) for tid, terms in signals.overviews.items()}
         ),
-        "recent_updates": (
-            0.8,
-            _rank({tid: len(words & terms) for tid, terms in signals.recent.items()}),
+        "recent_updates": _rank({tid: len(words & terms) for tid, terms in signals.recent.items()}),
+        "index": [row["id"] for _, row in ranked or [] if row["id"] in by_id],
+        "anchors": _rank(
+            {
+                tid: sum(
+                    config.VERIFIED_ANCHOR_WEIGHT if k.startswith("anchor:") else 1 for k in keys
+                )
+                for tid, keys in shared.items()
+            }
         ),
-        "index": (1.0, [row["id"] for _, row in ranked or [] if row["id"] in by_id]),
-        "anchors": (
-            2.0,
-            _rank(
-                {
-                    tid: sum(3 if k.startswith("anchor:") else 1 for k in keys)
-                    for tid, keys in shared.items()
-                }
-            ),
-        ),
-        "conversation": (
-            1.5,
-            sorted(inherited) + sorted(same_conversation - inherited),
-        ),
-        "explicit_reference": (2.0, sorted(explicit_references)),
+        "conversation": sorted(inherited) + sorted(same_conversation - inherited),
+        "explicit_reference": sorted(explicit_references),
     }
     scores: Counter[str] = Counter()
     matches: dict[str, list[str]] = {}
-    for channel, (weight, order) in channels.items():
+    for channel, order in channels.items():
+        weight = config.TOPIC_RECALL_WEIGHTS[channel]
         for index, tid in enumerate(dict.fromkeys(order), start=1):
             scores[tid] += reciprocal_rank(index, weight)
             matches.setdefault(tid, []).append(channel)
@@ -532,8 +527,8 @@ def recall_candidates(
     ]
 
 
-_EVIDENCE_LIMIT = 4
-_QUOTED_CANDIDATES = 5
+_EVIDENCE_LIMIT = config.ASSIGNMENT_QUOTES
+_QUOTED_CANDIDATES = config.QUOTED_CANDIDATES
 
 
 def _clip(text: str) -> str:
@@ -542,7 +537,9 @@ def _clip(text: str) -> str:
 
 def _decision_quotes(topic: dict) -> list[dict]:
     """Source quotes of a Topic's latest decisions."""
-    rows = sorted(topic.get("decisions") or [], key=lambda row: time_key(row.get("time")))[-3:]
+    rows = sorted(topic.get("decisions") or [], key=lambda row: time_key(row.get("time")))[
+        -config.RECENT_DECISION_QUOTES :
+    ]
     quotes = []
     for row in rows:
         quote = next((q for s in source_records(row) if (q := (s.get("quote") or "").strip())), "")
@@ -619,7 +616,7 @@ def _assignment_input(episode: dict, candidates: list[dict]) -> dict:
                 "key": anchor.get("anchor_id") or anchor.get("path"),
                 "action": anchor.get("change_kind"),
             }
-            for anchor in (episode.get("anchors") or [])[:80]
+            for anchor in (episode.get("anchors") or [])[: config.EPISODE_ANCHORS]
         ],
         "evidence": _evidence(episode),
         "candidates": [
@@ -831,7 +828,7 @@ def _formation_links(episodes: list[dict]) -> list[dict]:
     summaries = [_terms(str(ep.get("episode_summary") or "")) for ep in episodes]
     strong = [strong_anchor_keys(ep.get("anchors") or []) for ep in episodes]
     common: set[str] = set()
-    if len(episodes) >= 4:
+    if len(episodes) >= config.FORMATION_COMMON_TERM_MIN_BATCH:
         # Words shared by most summaries in the batch (templated phrasing) carry no topic signal.
         frequency = Counter(term for terms in summaries for term in terms)
         common = {term for term, count in frequency.items() if count * 2 > len(episodes)}
@@ -849,7 +846,10 @@ def _formation_links(episodes: list[dict]) -> list[dict]:
                 signals.append("shared_anchor")
             elif set(left.get("anchor_keys") or []).intersection(right.get("anchor_keys") or []):
                 signals.append("shared_mention")
-            if len((summaries[index] & summaries[offset]) - common) >= 2:
+            if (
+                len((summaries[index] & summaries[offset]) - common)
+                >= config.FORMATION_SHARED_TERMS
+            ):
                 signals.append("similar_summary")
             if signals:
                 links.append({"episode_ids": [left["id"], right["id"]], "signals": signals})
@@ -1039,7 +1039,7 @@ def _formation_topics(
         "episodes": [
             {
                 "id": ep["id"],
-                "summary": ep.get("episode_summary"),
+                "summary": ep.get("episode_summary") or "",
                 "user_language_sample": ep.get("user_language_sample") or "",
                 "evidence": _evidence(ep),
                 "work_evidence_sufficient": _has_evidence([ep]),
@@ -1195,12 +1195,13 @@ def formation_threshold(space: dict, base: int, recent: int) -> int:
     """First arrival is special. Later scans use recent intake alone."""
     if not space.get("last_formation_at"):
         return 1
-    if base < 3:  # Explicit small-batch overrides used by deployments and replays.
+    if (
+        base < config.FORMATION_MIN_COUNT
+    ):  # Explicit small-batch overrides used by deployments and replays.
         return base
-    # Keep a one-Episode tolerance around the baseline. Only sustained volume
-    # above that band adds one slot for every two additional Episodes.
-    target = base - 2 if recent <= base - 2 else base + max(0, recent - base) // 2
-    return max(3, min(10, target))
+    step = config.FORMATION_VOLUME_STEP
+    target = base - step if recent <= base - step else base + max(0, recent - base) // step
+    return max(config.FORMATION_MIN_COUNT, min(config.FORMATION_MAX_COUNT, target))
 
 
 def formation_due(
@@ -1376,11 +1377,14 @@ def _form(
         target = destinations.get(ep["id"])
         # A forced run (flush) settles the Space; it must not age Episodes toward archiving.
         attempts = int(ep.get("staged_attempts") or 0) + (1 if count_attempt else 0)
-        aged = ep.get("staged_at") and now.timestamp() - time_key(ep["staged_at"]) >= 7 * 86400
+        aged = (
+            ep.get("staged_at")
+            and now.timestamp() - time_key(ep["staged_at"]) >= config.STAGED_MAX_DAYS * 86400
+        )
         status = "active"
         if target:
             status = "moved"
-        elif count_attempt and (attempts >= 3 or aged):
+        elif count_attempt and (attempts >= config.STAGED_MAX_ATTEMPTS or aged):
             kept = enabled_entry_types() & {"decision", "experience"}
             has_entry = any(d["kind"] in kept for d in ep["drafts"])
             status = "long_unassigned" if has_entry else "archived"

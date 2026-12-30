@@ -51,6 +51,7 @@ from memos.project_dbs.message_rows import rebuild_messages
 from memos.project_dbs.pool import checkout
 from memos.project_dbs.postgres import json_value as json_value
 from memos.project_dbs.sql import _INIT_LOCK_KEY as INIT_LOCK_KEY
+from memos.project_memory import config
 from memos.project_memory.types import as_list
 
 from .add_evidence import anchor_keys
@@ -441,9 +442,12 @@ class PostgresAddStore:
             return [row["space_id"] for row in cursor.fetchall()]
 
     def recent_episode_count(self, space_id: str, now: datetime) -> int:
-        """Space usage over the trailing 30 minutes, including already filed Episodes."""
+        """Space usage over the trailing intake window, including already filed Episodes."""
         with self.transaction(readonly=True) as cursor:
-            cursor.execute(sql.RECENT_EPISODE_COUNT, (space_id, now - timedelta(minutes=30), now))
+            cursor.execute(
+                sql.RECENT_EPISODE_COUNT,
+                (space_id, now - timedelta(minutes=config.FORMATION_INTAKE_MINUTES), now),
+            )
             return cursor.fetchone()["n"]
 
     def staged_count(self, space_id: str) -> int:

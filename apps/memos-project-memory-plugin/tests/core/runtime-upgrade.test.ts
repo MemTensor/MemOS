@@ -82,7 +82,7 @@ test('real managed upgrades drain upload receipts, restore Viewer on the same po
     if (browser) await until(() => browser.evaluate("document.querySelector('#connection')?.textContent === '连接已配置'"), 'Viewer did not load in Chrome');
     const pageIdentity = await browser?.evaluate('performance.timeOrigin');
     assert.equal(endpoint().pid, a.pid);
-    for (const path of ['/', '/app.js', '/view.js', '/i18n.js', '/style.css']) assert.equal((await fetch(a.url + path)).status, 200);
+    for (const path of ['/', '/app.js', '/view.js', '/i18n.js', '/style.css', '/markdown-it.js']) assert.equal((await fetch(a.url + path)).status, 200);
     const post = async (body: unknown) => {
         const response = await fetch(a.url + '/api/events', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
         assert.equal(response.status, 200, await response.text());

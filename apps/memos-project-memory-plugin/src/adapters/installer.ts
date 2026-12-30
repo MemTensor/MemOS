@@ -26,6 +26,7 @@ import { commitInstallPlans, digest, installPath, readText, recordedPaths, skill
 export { adapterConfigured };
 const run=promisify(execFile);
 const marker='memos-project-memory';
+const antigravityGroup=(id:string)=>id==='antigravity-app'?marker+'-app':marker;
 interface Options { home?:string; cwd?:string; dshHome?:string; skillDirectory?:string; codexShellOnly?:boolean }
 interface Manifest { configPath?:string; entries?:Record<string,unknown>; skillFile:string; skillHash:string; skillFiles?:Array<{path:string;hash:string}>; previousEnabled?:unknown; installedAt:string; codexShellOnly?:boolean; codexConfig?:CodexMcpConfig }
 export interface InstallResult { installed:boolean; files:string[]; instructions:string[]; mcp?:unknown }
@@ -44,7 +45,11 @@ function targetPath(profile:AdapterProfile,relative:string,options:Options):stri
 }
 function eventMap(config:Record<string,unknown>,id:string,create:boolean):Record<string,unknown>{
  if(id==='factory-droid')return config;
- if(id==='antigravity-cli'){if(create)config[marker]??={};return object(config[marker]);}
+ if(id==='antigravity-cli'||id==='antigravity-app'){
+  const key=id==='antigravity-app' ? marker+'-app' : marker;
+  if(create)config[key]??={};
+  return object(config[key]);
+ }
  if(create)config.hooks??={};
  const hooks=object(config.hooks);
  if(id==='zcode'){if(create)hooks.events??={};return object(hooks.events);}
@@ -72,7 +77,7 @@ async function handlers(profile:AdapterProfile):Promise<Record<string,unknown>>{
   if(profile.id==='cursor-cli')return [event,{command}];
   if(profile.id==='copilot-cli')return [event,{type:'command',exec:executable,args:[entry,event],timeoutSec:handler.timeout}];
   if(profile.id==='zcode')return [event,{hooks:[{type:'process',command:executable,args:[entry,event],timeoutMs:handler.timeout*1000}]}];
-  if(profile.id==='antigravity-cli'&&!event.includes('ToolUse'))return [event,handler];
+  if(profile.id.startsWith('antigravity-')&&!event.includes('ToolUse'))return [event,handler];
   return [event,{hooks:[handler]}];
  }));
 }
@@ -119,7 +124,7 @@ async function prepareAdapterBase(id:string,options:Options):Promise<InstallPlan
   }else{
    const config=before?.trim()?JSON.parse(before):{};
    if(config===null||typeof config!=='object'||Array.isArray(config))throw new Error(`Invalid configuration object in ${path}`);
-   for(const value of id==='factory-droid'?[]:id==='antigravity-cli'?[config[marker]]:id==='zcode'?[config.hooks,object(config.hooks).events]:[config.hooks]){
+   for(const value of id==='factory-droid'?[]:id.startsWith('antigravity-')?[config[antigravityGroup(id)]]:id==='zcode'?[config.hooks,object(config.hooks).events]:[config.hooks]){
     if(value!==undefined&&(value===null||typeof value!=='object'||Array.isArray(value)))throw new Error(`Invalid hook configuration object in ${path}`);
    }
    if(id==='qwenwork-cn'&&(config.disableAllHooks===true||object(config.hooksConfig).enabled===false||object(config.hooksConfig).headlessFastMode===true))throw new Error('QwenWork user hooks are disabled; enable them in the host configuration before installing');
@@ -338,7 +343,7 @@ async function removeAdapter(id:string,options:Options):Promise<InstallResult>{
    for(const[event,entry]of Object.entries(object(manifest.entries))){
     if(Array.isArray(map[event])){map[event]=(map[event] as unknown[]).filter(value=>JSON.stringify(value)!==JSON.stringify(entry));if(!(map[event] as unknown[]).length)delete map[event];}
    }
-   if(id==='antigravity-cli'&&!Object.keys(map).length)delete config[marker];
+   if(id.startsWith('antigravity-')&&!Object.keys(map).length)delete config[antigravityGroup(id)];
    if(id==='zcode'&&object(config.hooks).enabled===true){if(Object.hasOwn(manifest,'previousEnabled'))object(config.hooks).enabled=manifest.previousEnabled;else delete object(config.hooks).enabled;}
    configs.push({path:configPath,text:JSON.stringify(config,null,2)+'\n',before});
   }
@@ -411,6 +416,13 @@ async function detectCursorHosts(){
 }
 interface HostDetection { detected:boolean; version:string|null; codexHost?:CodexHostSource }
 async function detectAgent(profile:AdapterProfile,hosts?:Awaited<ReturnType<typeof detectCursorHosts>> | ReturnType<typeof detectCursorHosts>,home?:string):Promise<HostDetection>{
+  if(profile.id==='antigravity-app'){
+   const {antigravityProjects}=await import('./antigravity-app/projects.ts');
+   const detected=antigravityProjects(home).available() || !home && await exists('/Applications/Antigravity.app');
+   const version=!home && detected && process.platform==='darwin'
+    ? await run('plutil',['-extract','CFBundleShortVersionString','raw','/Applications/Antigravity.app/Contents/Info.plist']).then(r=>r.stdout.trim(),()=>null) : null;
+   return {detected,version};
+  }
   if(profile.id==='codex-cli'){
    const host=await codexHost.resolve(home);
    return host?{detected:true,version:host.version,codexHost:host.source}:{detected:false,version:null};

@@ -6,7 +6,6 @@ terms:
   affirmative: 是
   negative: 否
   output_marker: '[输出]'
-  exit_marker: '[退出码]'
   omission: …[省略]…
   stance_words:
   - 暂缓
@@ -36,8 +35,6 @@ terms:
 # Use single quotes so regex backslashes reach the Python regex engine unchanged.
 patterns:
   date_in_topic_name: '\b20\d{2}(?:[-./]\d{1,2})?|\d+月\d+日'
-  transcript_boundary: '(?P<clip>(?:\r?\n)?…（后略 \d+ 字符）)|\r?\n(?:\[退出码\]|\r?\n)'
-  rollout_output: '(?:\[输出\]\n)?\S+\.jsonl:\d+:\s*\{[^\n]*?\"text\":\s*\"$'
   overview_list: '(?im)^\s*(?:[-*•]\s+|\d+[.、)]\s*|(?:决策|经验|轨迹|进展|decision|experience|timeline)\s*[:：])'
   overview_progress: '已(?:经)?(?:完成|上线|发布|部署|暂停|通过|合并|回滚)|正在(?:开发|联调|排查)|目前处于|下一步'
   overview_detail: '(?:错误码|每批|重试上限|阈值)\s*[:：为]?\s*\d|(?:^|\s)/[\w.-]+/'
