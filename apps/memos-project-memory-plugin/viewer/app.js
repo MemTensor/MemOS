@@ -752,7 +752,7 @@ function renderMemoryTable(placeholder = t("暂无云端 Topic")) {
     for (const item of group) {
       const row = el('tr'), title = el('td');
       if (item === first) row.append(space);
-      const opener = el('button', item.topic_name || topicId(item), 'text-button memory-topic-link');
+      const opener = el('button', item.topic_name || topicId(item), 'memory-topic-link');
       opener.type = 'button'; attr(opener, 'aria-haspopup', 'dialog');
       attr(opener, 'data-memory-key', 'topic-' + item.space_id + '/' + topicId(item));
       opener.addEventListener('click', () => openMemoryTopic(item, opener));
@@ -1572,29 +1572,31 @@ function agentActionMessage(agent, operation) {
     ? t("重启 {0} 或执行 /reload 后生效", name) : t("重启 {0} 后生效", name);
   return t("{0}，{1}", status, next);
 }
-function agentUsageNotes(agent) {
-  const notes = {
-    'codex-cli': [t("ChatGPT 桌面端和 Codex 命令行共用同一份用户配置时，只需接入一次。"),
-      t("也可从输入框附近的「审核钩子」（Review hooks）进入。旧版只显示「钩子 1」等编号时，请先更新接入配置。")],
-    'cursor-cli': [t("需开启 transcripts；首条请求可能没有记忆概览。")],
-    'copilot-cli': [t("无法自动注入时，可通过 Skill 检索记忆。")],
-    'grok-build': [t("首条请求无记忆概览，可通过 Skill 检索。")],
-    'workbuddy': [
-      t("当前接入适用于 WorkBuddy macOS 桌面版。"),
-      t("原生 memos 命令依赖宿主的 Mods 运行环境。无界面会话还需启用进程执行权限并设置 CBC_ENABLE_FUNCTION_HOOKS=true。"),
-    ],
-    'kimi-code': [t("Kimi Code 与本地服务须在同一台电脑上运行。")],
-    'trae': [t("仅支持国内桌面版；会话记录可能不完整。")],
-    'antigravity-cli': [t("空间管理需要宿主提供可验证的当前轮身份。")],
-    'devin-cli': [t("会话记录可能不包含完整回复。")],
-    'codebuddy-cli': [t("Windows 需安装 Git Bash。")],
-    'opencode-v1': [t("需匹配宿主主版本；v1、v2 不能同时启用。")],
-    'opencode-v2': [t("需匹配宿主主版本；v1、v2 不能同时启用。")],
-    'cline-cli': [t("仅支持单会话 CLI，不支持多会话 Hub。")],
-    'prime-agent': [t("原生终端通过 Skill 按需检索记忆。")],
-  };
-  return agent.limitations?.length ? notes[agent.id] ?? agent.limitations.map(errorText) : [];
-}
+const agentUsageNotes = {
+  'codex-cli': [t("ChatGPT 桌面端和 Codex 命令行共用同一份用户配置时，只需接入一次。"),
+    t("也可从输入框附近的「审核钩子」（Review hooks）进入。旧版只显示「钩子 1」等编号时，请先更新接入配置。")],
+  'cursor-cli': [t("需开启 transcripts；首条请求可能没有记忆概览。")],
+  'copilot-cli': [t("无法自动注入时，可通过 Skill 检索记忆。")],
+  'grok-build': [t("首条请求无记忆概览，可通过 Skill 检索。")],
+  workbuddy: [
+    t("当前接入适用于 WorkBuddy macOS 桌面版。"),
+    t("原生 memos 命令依赖宿主的 Mods 运行环境。无界面会话还需启用进程执行权限并设置 CBC_ENABLE_FUNCTION_HOOKS=true。"),
+  ],
+  'kimi-code': [t("Kimi Code 与本地服务须在同一台电脑上运行。")],
+  zcode: [t("请使用 ZCode 桌面版接入。")],
+  trae: [t("仅支持国内桌面版；会话记录可能不完整。")],
+  'antigravity-cli': [t("空间管理需要宿主提供可验证的当前轮身份。")],
+  'antigravity-app': [t("每个侧边栏项目独立绑定 Space。项目记忆仅用于这些项目中的会话。")],
+  'devin-cli': [t("会话记录可能不包含完整回复。")],
+  'codebuddy-cli': [t("Windows 需安装 Git Bash。")],
+  'opencode-v1': [t("需匹配宿主主版本；v1、v2 不能同时启用。")],
+  'opencode-v2': [t("需匹配宿主主版本；v1、v2 不能同时启用。")],
+  'cline-cli': [t("仅支持单会话 CLI，不支持多会话 Hub。")],
+  pi: [t("请启用 Pi 的原生 Bash spawnHook。")],
+  'prime-agent': [t("原生终端通过 Skill 按需检索记忆。")],
+  'doubao-work': [t("请使用 macOS 的本机电脑模式。")],
+  'qwenwork-cn': [t("接入适用于 macOS 本机模式，接入后开始采集新会话。")],
+};
 async function changeAdapter(agent, operation, notice, skillDirectory) {
   const generation = noticeGeneration;
   const current = () => pageName() === 'agents' && generation === noticeGeneration;
@@ -1621,6 +1623,7 @@ async function renderAgents({ backgroundAuthorization = false } = {}) {
   let checkAuthorization;
   for (const agent of adapters) {
     const authorization = agent.id === 'codex-cli' && agent.installed;
+    const showInstall = agent.detected && !agent.installed;
     const incompatible = agent.support === 'incompatible';
     const card = el('section', '', 'card'), heading = el('div', '', 'agent-title');
     const status = authorization ? badge('unverified', t("正在检查授权…"))
@@ -1664,22 +1667,24 @@ async function renderAgents({ backgroundAuthorization = false } = {}) {
     if (agent.id === 'cursor-cli' && incompatible) card.append(el('p', t("此版本请通过 Grok Build 接入。"), 'muted'));
     if (agent.id === 'kimi-code' && incompatible && agent.minimumVersion) card.append(el('p', t("请将 Kimi Code 升级到 {0} 或更高版本。", agent.minimumVersion), 'muted'));
     if (agent.id === 'workbuddy' && incompatible && agent.minimumVersion) card.append(el('p', t("请确认 WorkBuddy 桌面版已升级到 {0} 或更高版本。", agent.minimumVersion), 'muted'));
-    const usageNotes = agentUsageNotes(agent);
+    const usageNotes = agentUsageNotes[agent.id] ?? [];
     if (usageNotes.length) {
       const notes = el('details', '', 'detail'), items = el('ul', '', 'agent-notes');
       for (const text of usageNotes) items.append(el('li', text));
       notes.append(el('summary', t("使用提示")), items); card.append(notes);
     }
     let skillDirectory;
-    if (agent.id === 'qwenwork-cn' && !agent.installed) {
+    if (agent.id === 'qwenwork-cn' && showInstall) {
       const advanced = el('details', '', 'detail');
-      advanced.append(el('summary', t("手动指定 Skill 目录（可选）")));
-      const label = el('label', t("千问办公个人 Skill 目录"));
+      const field = el('div', '', 'agent-skill-field'), label = el('label');
       skillDirectory = el('input'); skillDirectory.type = 'text'; skillDirectory.name = 'skillDirectory';
-      attr(skillDirectory, 'aria-label', t("千问办公个人 Skill 目录"));
-      attr(skillDirectory, 'placeholder', t("填写千问办公当前账号的目录绝对路径"));
-      label.append(skillDirectory);
-      advanced.append(label, el('p', t("默认自动识别。仅在无法识别隔离账号时填写，后续更新沿用安装目录。"), 'muted'));
+      const hint = el('p', t("默认自动识别。仅在无法识别隔离账号时填写，后续更新沿用安装目录。"), 'hint');
+      hint.id = 'qwenwork-skill-directory-hint';
+      attr(skillDirectory, 'placeholder', t("输入绝对路径"));
+      attr(skillDirectory, 'aria-describedby', hint.id);
+      label.append(el('span', t("千问办公个人 Skill 目录")), skillDirectory);
+      field.append(label, hint);
+      advanced.append(el('summary', t("手动指定 Skill 目录（可选）")), field);
       card.append(advanced);
     }
     const controls = el('div', '', 'actions'), notice = el('div', '', 'notice');
@@ -1690,7 +1695,9 @@ async function renderAgents({ backgroundAuthorization = false } = {}) {
       if (latest && pageName() === 'agents' && generation === noticeGeneration) notifyAgent(agentActionMessage(latest, 'repair'));
     });
     if (recheck) controls.append(recheck);
-    for (const [label, operation] of agent.installed ? [[t("更新接入配置"), 'repair'], [t("停止接入"), 'uninstall']] : [[t("接入 MemOS"), 'install']]) {
+    const actions = agent.installed ? [[t("更新接入配置"), 'repair'], [t("停止接入"), 'uninstall']]
+      : showInstall ? [[t("接入 MemOS"), 'install']] : [];
+    for (const [label, operation] of actions) {
       const blocked = operation !== 'uninstall' && (incompatible || ((agent.versionBefore || agent.minimumVersion) && !agent.detected));
       if (blocked) {
         const control = el('button', label, 'unavailable');
@@ -1701,7 +1708,8 @@ async function renderAgents({ backgroundAuthorization = false } = {}) {
         controls.append(button(label, () => changeAdapter(agent, operation, notice, skillDirectory?.value?.trim() || undefined), operation === 'install' ? '' : 'secondary'));
       }
     }
-    card.append(controls, notice); list.append(card);
+    if (controls.children.length) card.append(controls, notice);
+    list.append(card);
   }
   if (!adapters.length) empty(list, t("未加载 Agent 配置"));
   const pending = checkAuthorization?.();
