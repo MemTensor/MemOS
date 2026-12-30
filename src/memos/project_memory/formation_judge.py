@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from memos.project_memory import config
+
 from .formation_policy import maturity
 from .judge import (
     TOPIC_JEV_CONFIDENCE,
@@ -21,7 +23,7 @@ _CHOICES = {
 }
 
 
-_COLD_CONFIDENCE = 0.55
+_COLD_CONFIDENCE = config.COLD_TOPIC_CONFIDENCE
 
 
 def creation_choices(

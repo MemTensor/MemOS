@@ -32,6 +32,7 @@ from memos.api.project_fields import PROJECT_MAX_SPACES, normalize_str_list
 from memos.project_dbs import sql
 from memos.project_dbs.item import AddStage, Message
 from memos.project_dbs.postgres import insert_message_rows, lock_add_key
+from memos.project_memory import config
 from memos.utils import timed_stage
 
 from ._input_language import INPUT_TERMS
@@ -57,7 +58,7 @@ if TYPE_CHECKING:
 
 OPEN = int(AddStage.EPISODE_OPEN)
 SEGMENT = int(AddStage.SEGMENT)
-TURN_IDLE = timedelta(minutes=1)
+TURN_IDLE = timedelta(seconds=config.TURN_IDLE_SECONDS)
 
 
 @dataclass(frozen=True)
@@ -223,15 +224,7 @@ class AddAcceptance:
                 space_ids,
             )
 
-            def prior_tools(ids: list[str]) -> dict[str, str]:
-                cursor.execute(
-                    sql.PRIOR_TOOL_NAMES, (project_id, conversation_key, ctx.agent_id, ids)
-                )
-                return {row["tool_call_id"]: row["tool_name"] for row in cursor.fetchall()}
-
-            messages = normalize_turns(
-                request.messages, task_id, now, prior_tools=prior_tools if conversation_id else None
-            )[0]
+            messages = normalize_turns(request.messages, task_id, now)[0]
             turns, rows, batch_start = self._store_messages(cursor, ctx, messages, episodes)
             closed = []
             for space in scopes:
@@ -317,7 +310,7 @@ class AddAcceptance:
         messages: list[dict[str, Any]],
         episodes: dict[str, dict],
     ) -> tuple[list[_Turn], list[Message], int]:
-        """Number the batch, retaining sequence holes for system and filtered messages.
+        """Number the batch, retaining sequence holes for system messages.
         Only the first writable fragment can continue a Turn from a previous Add.
         """
         cursor.execute(sql.CONVERSATION_SEQUENCES, (ctx.project_id, ctx.conversation_key))
@@ -357,10 +350,20 @@ class AddAcceptance:
             calls.update(
                 {call["id"]: call for call in message.get("tool_calls") or [] if call.get("id")}
             )
-        if not rows:
-            raise AddRequestError(
-                "INVALID_PARAM", "messages contain no writable project content after filtering"
+        # An empty tool result is a real event. A wholly blank Turn needs no
+        # vector. A continuation must still rebuild the preceding Turn's vector.
+        empty_turns = {
+            turn.turn_seq
+            for turn in turns
+            if not turn.continued
+            and not any(
+                (m["content"] or "").strip() or m["tool_calls"] or m["attachments"]
+                for m in turn.messages
             )
+        }
+        for row in rows:
+            if row.turn_seq in empty_turns:
+                row.turn_embed_status = "done"
         insert_message_rows(cursor, rows)
         return turns, rows, batch_start
 

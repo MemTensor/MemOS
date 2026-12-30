@@ -411,3 +411,20 @@ def test_s3_commits_once_across_concurrent_formation(
     assert ep["topic_ids"] == ([target["id"]] if select_existing else [])
     assert "snapshot" not in ep["topic_plan"]
     assert add_store.read_space(space)["formation_version"] == 0
+
+
+def test_formation_and_assignment_agree_on_an_omitted_summary():
+    from datetime import datetime, timezone
+
+    from memos.project_memory.add_algorithm import _assignment_input, organize_staged
+
+    episode = {"id": "episode", "space_id": "space", "episode_summary": None}
+    hub = hub_for()
+    organize_staged(hub, [episode], {"id": "space"}, [], now=datetime.now(timezone.utc))
+    formation = next(data for scope, data in hub.calls if scope == "episode.formation")
+    assert (
+        formation["episodes"][0]["summary"]
+        == _assignment_input(episode, [])["episode_summary"]
+        == ""
+    )
+    assert episode["episode_summary"] is None

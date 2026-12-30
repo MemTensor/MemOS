@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from memos.project_memory import config
 from memos.project_memory.judge import noul
 
 
@@ -12,7 +13,7 @@ if TYPE_CHECKING:
 
 
 CHATTER_SCOPE = "episode.chatter"
-CHATTER_LIMIT = 800
+CHATTER_LIMIT = config.CHATTER_CHARS
 
 # Only chatter, thanks, acknowledgement and sign-off: nothing worth recording.
 CHATTER_QUESTION = (

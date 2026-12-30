@@ -7,6 +7,7 @@ import os
 from typing import Any
 
 from memos.project_dbs import sql
+from memos.project_memory import config
 
 from .types import time_key
 
@@ -23,17 +24,17 @@ def _number(name: str, default: int, minimum: int = 1, maximum: int | None = Non
 
 
 def invalid_action_retries() -> int:
-    return _number("INVALID_ACTION_RETRIES", 1, 0)
+    return _number("INVALID_ACTION_RETRIES", config.S4_INVALID_ACTION_RETRIES, 0)
 
 
 def _recent_limit() -> int:
-    return _number("TOPIC_TIMELINE_LIMIT", 5, 0, 5)
+    return _number("TOPIC_TIMELINE_LIMIT", config.S4_TOPIC_TIMELINE_LIMIT, 0, 5)
 
 
 def topic_cards(topics: dict[str, dict], topic_ids: list[str]) -> list[dict]:
     """A row can be shared. Supply each of its Topics once, never sibling rows."""
-    summary = _number("TOPIC_SUMMARY_CHARS", 240)
-    width = _number("TOPIC_TIMELINE_CHARS", 80)
+    summary = _number("TOPIC_SUMMARY_CHARS", config.S4_TOPIC_SUMMARY_CHARS)
+    width = _number("TOPIC_TIMELINE_CHARS", config.S4_TOPIC_TIMELINE_CHARS)
     limit = _recent_limit()
     cards = []
     for key in dict.fromkeys(topic_ids):
@@ -42,7 +43,9 @@ def topic_cards(topics: dict[str, dict], topic_ids: list[str]) -> list[dict]:
             continue
         card = {
             "id": key,
-            "title": (topic.get("topic_name") or "")[: _number("TOPIC_TITLE_CHARS", 120)],
+            "title": (topic.get("topic_name") or "")[
+                : _number("TOPIC_TITLE_CHARS", config.S4_TOPIC_TITLE_CHARS)
+            ],
             "summary": (topic.get("topic_summary") or "")[:summary],
         }
         if limit and topic.get("timeline"):
@@ -89,7 +92,9 @@ def enrich_decisions(
     for row in rows.values():
         episode = episodes.get(row.get("episode_id"), {})
         if summary := episode.get("episode_summary"):
-            row["episode_summary"] = summary[: _number("TOPIC_SUMMARY_CHARS", 240)]
+            row["episode_summary"] = summary[
+                : _number("TOPIC_SUMMARY_CHARS", config.S4_TOPIC_SUMMARY_CHARS)
+            ]
     for row in [*rows.values(), *prior]:
         if cards := topic_cards(topics, row.get("topic_ids") or []):
             row["topics"] = cards

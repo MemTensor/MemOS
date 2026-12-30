@@ -56,6 +56,146 @@ ENTRY_TYPE_NAMES = ("decision", "experience", "timeline")
 ENTRY_TYPES_ENV = "PROJECT_MEMORY_ENTRY_TYPES"
 
 
+# Project Add defaults. Lengths in units and chunk sizes are defined in
+# configs/project_memory_limits.yaml. Worker settings live in add_queue/settings.py.
+# The Episode close threshold and the S2 reading budget are independent token limits.
+TURN_IDLE_SECONDS = 60
+EPISODE_IDLE_SECONDS = 15 * 60
+EPISODE_WAIT_SECONDS = 30 * 60
+EPISODE_MAX_TURNS = 8
+EPISODE_MAX_TOKENS = 12_000
+CHARS_PER_TOKEN = 2
+SEGMENT_MEMBER_CHARS = 1200
+SEGMENT_AGENT_CHARS = 400
+
+# Input projections and attachments
+ROW_EMBED_CHARS = 8000
+ROW_ARGUMENT_CHARS = 160
+ROW_TOOL_PART_CHARS = 512
+ROW_ERROR_CONTEXT_CHARS = 64
+TURN_EMBED_CHARS = 6000
+TURN_ARGUMENT_CHARS = 80
+TURN_RESULT_END_CHARS = 40
+VECTOR_ATTEMPTS = 3
+VECTOR_ROW_BATCH_SIZE = 256
+VECTOR_BACKFILL_TURNS = 100
+VECTOR_FOREGROUND_SECONDS = 0.25
+VECTOR_BACKGROUND_SECONDS = 30
+ATTACHMENT_ATTEMPTS = 3
+ATTACHMENT_CLAIM_SECONDS = 120
+ATTACHMENT_CONTEXT_CHARS = 2000
+ATTACHMENT_POLL_SECONDS = 0.5
+ATTACHMENT_THREADS = 2
+
+# S2. Attempts include the initial model output and its corrections.
+EXTRACTION_ATTEMPTS = 3
+EXTRACTION_WORKERS = 4
+EXTRACTION_MIN_CHARS = 256
+EXTRACTION_TOOL_LIMIT = 24
+EXTRACTION_CITATIONS = 40
+EXTRACTION_FEEDBACK_LIMIT = 8
+EXPERIENCE_TOOL_CHARS = 512
+EXPERIENCE_REVIEW_BATCH_CARDS = 3
+USER_LANGUAGE_SAMPLE_CHARS = 120
+DECISION_REVIEW_CONTEXT_CHARS = 120
+CHATTER_CHARS = 800
+
+
+# S3 assignment. Reserve mandatory candidates in addition to the recall limit.
+TOPIC_RECALL_LIMIT = 20
+TOPIC_QUERY_TERMS = 20
+TOPIC_RECALL_WEIGHTS = {
+    "topic_overview": 1.0,
+    "recent_updates": 0.8,
+    "index": 1.0,
+    "anchors": 2.0,
+    "conversation": 1.5,
+    "explicit_reference": 2.0,
+}
+# S3 and S4 both downweight keys shared by too many candidates.
+ANCHOR_FREQUENCY_FLOOR = 3
+ANCHOR_FREQUENCY_DIVISOR = 3
+VERIFIED_ANCHOR_WEIGHT = 3
+GATE_PREDECESSOR = True
+STAGE_NO_EVIDENCE = "single"  # "off" | "single" | "all"
+INSTRUCTION_BUDGET = 3000
+ASSIGNMENT_QUOTES = 4
+QUOTED_CANDIDATES = 5
+RECENT_DECISION_QUOTES = 3
+EPISODE_ANCHORS = 80
+
+# Formation and staged Episode aging. The recent intake window does not
+# change when a deployment overrides the timer's formation_interval.
+FORMATION_BATCH_SIZE = 12
+FORMATION_TOPIC_LIMIT = 24
+FORMATION_PLANNING_RETRIES = 3
+FORMATION_INTAKE_MINUTES = 30
+FORMATION_MIN_COUNT = 3
+FORMATION_MAX_COUNT = 10
+FORMATION_VOLUME_STEP = 2
+FORMATION_COMMON_TERM_MIN_BATCH = 4
+FORMATION_SHARED_TERMS = 2
+COLD_TOPICS = 5
+MATURE_TOPICS = 25
+STAGED_MAX_ATTEMPTS = 3
+STAGED_MAX_DAYS = 7
+
+# Model judgments, S4 routing, and Topic overview generation
+TOPIC_JEV_CONFIDENCE = 0.60
+COLD_TOPIC_CONFIDENCE = 0.55
+JEV_YES_THRESHOLD = 0.70
+JEV_NO_THRESHOLD = 0.30
+JEV_FAILURES_BEFORE_OPEN = 3
+JEV_COOLDOWN_SECONDS = 60.0
+LLM_RETRIES = 1
+SHARED_ENTRY_CONFIDENCE = 0.90
+OVERVIEW_SECTION_CHARS = 200
+OVERVIEW_ATTEMPTS = 2
+S4_INVALID_ACTION_RETRIES = 1
+S4_ENTRY_RECALL_LIMIT = 12
+S4_EXPERIENCE_CONTEXT_CHARS = 400
+S4_EXPERIENCE_BATCH_SIZE = 10
+S4_EXPERIENCE_WORKERS = 4
+S4_TOPIC_TITLE_CHARS = 120
+S4_TOPIC_SUMMARY_CHARS = 240
+S4_TOPIC_TIMELINE_CHARS = 80
+S4_TOPIC_TIMELINE_LIMIT = 5
+
+PROJECTION_BATCH_SIZE = 128
+PROJECTION_CACHE_SECONDS = 1200
+PROJECTION_CACHE_BYTES = 32 * 1024 * 1024
+PROJECTION_CACHE_ITEMS = 2048
+
+
+def extraction_chars(budget: int) -> int:
+    """Convert a reading budget in tokens to the shared window size in characters."""
+    return max(EXTRACTION_MIN_CHARS, CHARS_PER_TOKEN * budget)
+
+
+@dataclass(frozen=True)
+class RuntimeSettings:
+    """PROJECT_MEMORY_<NAME> environment variables; the queue's are QueueSettings."""
+
+    scan_seconds: int = 60
+    formation_count: int = 5
+    formation_interval: int = 1800
+    input_budget: int = 12_000
+    experience_extra_budget: int = 2_048
+
+    @classmethod
+    def from_env(cls) -> RuntimeSettings:
+        return cls(
+            **{
+                name: type(default)(os.getenv(f"PROJECT_MEMORY_{name.upper()}", str(default)))
+                for name, default in vars(cls()).items()
+            }
+        )
+
+    def __post_init__(self) -> None:
+        if min(vars(self).values()) <= 0:
+            raise ValueError("Project memory runtime limits must be positive")
+
+
 def _env(name: str, *fallbacks: str, default: str | None = None) -> str | None:
     for key in (name, *fallbacks):
         val = os.getenv(key)
