@@ -15,6 +15,7 @@ from itertools import groupby
 from typing import Any
 
 from memos.log import get_logger
+from memos.project_memory import config
 from memos.project_memory._input_language import INPUT_PATTERNS
 from memos.project_memory.add_evidence import (
     OMISSION,
@@ -44,15 +45,15 @@ _GREETING = re.compile(INPUT_PATTERNS["greeting"], re.I)
 _KINDS = {"decision", "experience", "timeline"}
 _CITING = frozenset({"decision", "experience"})  # the entry types that carry citations
 DISABLED_NOTE = "kind_disabled"
-_CITATION_CHOICES = 40  # anchors offered to the model, one per anchor key
+_CITATION_CHOICES = config.EXTRACTION_CITATIONS  # anchors offered to the model, one per anchor key
 AGENT_NOTE = "agent_note"
 # The Agent's own recorded experience inside an assistant reply; several per reply are allowed.
 _EXPERIENCE_NOTE = re.compile(r"<experience_note>(.*?)</experience_note>", re.I | re.S)
 _ROLE_MEMBER = {"user", "member"}
 _ROLE_AGENT = {"assistant", "agent"}
 _OMITTED = f" {OMISSION} "
-_EXPERIENCE_TOOL_CHARS = 512
-_EXTRACTION_ATTEMPTS = 3
+_EXPERIENCE_TOOL_CHARS = config.EXPERIENCE_TOOL_CHARS
+_EXTRACTION_ATTEMPTS = config.EXTRACTION_ATTEMPTS
 # A member's machine home in an extracted value; the quote keeps the original absolute path.
 _HOME_PATH = re.compile(r"(?<![\w:/])/(?:Users|home)/[^/\s]+/")
 logger = get_logger(__name__)
@@ -61,6 +62,15 @@ logger = get_logger(__name__)
 def relative_paths(text: str) -> str:
     """Store a user's home path as `~/…`: content is a summary, not a copy of the machine path."""
     return _HOME_PATH.sub("~/", text)
+
+
+def copies_quote(content: str, quote: str) -> bool:
+    """Whitespace, path redaction and final punctuation alone do not constitute a rewrite."""
+
+    def normalize(text: str) -> str:
+        return "".join(relative_paths(text).split()).rstrip(".!?。！？…")
+
+    return normalize(content) == normalize(quote)
 
 
 def jsonable(value: Any) -> Any:
@@ -182,8 +192,8 @@ def _input_rows(
             (call.get("function") or {}).get("name", "") for call in row.get("tool_calls") or []
         ]
         if names:
-            out["tools"] = list(dict.fromkeys(names))[:24]
-            out["paths"] = list(dict.fromkeys(paths.get(mid, [])))[:24]
+            out["tools"] = list(dict.fromkeys(names))[: config.EXTRACTION_TOOL_LIMIT]
+            out["paths"] = list(dict.fromkeys(paths.get(mid, [])))[: config.EXTRACTION_TOOL_LIMIT]
         if attached := _attachment_inputs(row):
             out["attachments"] = attached
         result.append(out)
@@ -346,7 +356,7 @@ def _bounded_input(
     clipped: dict[str, dict[str, str]] | None = None,
 ) -> list[str]:
     """Clip input copies. Keep member rows even if their text floors and metadata exceed the budget."""
-    limit = max(256, budget * 2)
+    limit = config.extraction_chars(budget)
     excess = _json_size([prior, current]) - limit
     if excess <= 0:
         return []
@@ -576,6 +586,12 @@ def _has_context_identifier(
     return found
 
 
+def draft_id(episode_id: str, kind: str, ref: dict, content: str, subject: str | None) -> str:
+    if subject:
+        return stable_uuid(f"decision:{episode_id}:{ref}:{json.dumps([subject, content])}")
+    return stable_uuid(f"draft:{episode_id}:{kind}:{ref}:{content}")
+
+
 def _draft(
     episode: dict,
     raw: dict,
@@ -678,7 +694,6 @@ def _draft(
             )
         ):
             review_quote = content != source_quote
-            content = source_quote
     if origin == "adopted" and not (member_statement and (proposals or agent_citations)):
         return drop("adoption_without_proposal")
     if is_decision:
@@ -728,12 +743,10 @@ def _draft(
         if origin == "adopted":
             # An unsupported proposal cannot be replaced with a bare "I agree".
             return drop("unsupported_adopted_content")
-        if is_decision:
-            review_quote = True
-            content = source_quote
-        else:
-            _note(notes, raw, "content_replaced_by_quote", unwitnessed=missing)
-            content = raw["quote"].strip()
+        if kind == "experience":
+            _note(notes, raw, "unsupported_experience_content", unwitnessed=missing, source_ref=ref)
+            return None
+        review_quote = True
         member_sources = []
     origin = "adopted" if origin == "adopted" else "member" if member_statement else "delegated"
     author = member.get("role_id") or member.get("origin_user_id") or member.get("user_id")
@@ -777,12 +790,10 @@ def _draft(
     if subject and count_units(subject) > LIMITS.decision:
         subject = None
     # Preserve legacy IDs while keeping identical rules for distinct objects separate.
-    identity = f"draft:{episode['id']}:{kind}:{ref}:{content}"
     if subject:
         subject = relative_paths(subject)
-        identity = f"decision:{episode['id']}:{ref}:{json.dumps([subject, content])}"
     draft = {
-        "draft_id": stable_uuid(identity),
+        "draft_id": draft_id(episode["id"], kind, ref, content, subject),
         **({"subject": subject} if subject else {}),
         "episode_id": episode["id"],
         "origin_task_id": owner,
@@ -971,6 +982,7 @@ def _verify_drafts(
         history[mid] = row
 
     valid = {}
+    verified: set[str] = set()
     notes: list[dict] = []
     for item in raw_drafts:
         if (
@@ -1063,6 +1075,7 @@ def _verify_drafts(
                 and str(later.get("turn_id") or "") == turn
                 and mid not in prior_to[str(row["message_id"])]
             }
+        note_start = len(notes)
         draft = _draft(
             episode,
             item,
@@ -1079,7 +1092,21 @@ def _verify_drafts(
             visible_text=visible_text,
         )
         if draft:
-            valid[draft["draft_id"]] = draft
+            key = draft["draft_id"]
+            # Context is not part of the stable ID. A copy missing the supporting
+            # member quote must not put its already verified sibling up for review.
+            if any(n["reason"] == "decision_quote_pending" for n in notes[note_start:]):
+                valid.setdefault(key, draft)
+            else:
+                valid[key] = draft
+                if draft["kind"] == "decision":
+                    verified.add(key)
+    if verified:
+        notes = [
+            n
+            for n in notes
+            if n["reason"] != "decision_quote_pending" or n["draft_id"] not in verified
+        ]
     return legacy.restore(list(valid.values())), legacy.restore(notes)
 
 
@@ -1102,7 +1129,7 @@ def _windows(rows: list[dict], messages: list[dict], budget: int) -> list[list[d
         )
     ]
     turns.sort(key=lambda turn: _turn_order([message for message, _ in turn]))
-    limit = max(256, budget * 2)
+    limit = config.extraction_chars(budget)
     windows: list[list[dict]] = []
     window: list[dict] = []
     # Measure the same [prior, current] envelope as _bounded_input. The inner list's
@@ -1180,8 +1207,8 @@ COMMON_RULE = """## Verification
 Each draft is checked before storage.
 - An unknown message_id, missing quote or unauthorized decision invalidates the entire draft.
 - Values in content must occur in quote, context or an Agent reply from the same Turn.
-  Decisions may also use explicitly cited Agent excerpts. Unsupported values cause content
-  to revert to quote. Never fill gaps from general knowledge.
+  Decisions may also use explicitly cited Agent excerpts. Correct unsupported values using
+  verified evidence or omit the draft. Never fill gaps from general knowledge.
 - Only members can authorize decisions. Agent claims can support timeline and experience.
 - When quoting an image description or parsed attachment, use its /attachments/<i>/text
   source_path and copy quote directly from that text.

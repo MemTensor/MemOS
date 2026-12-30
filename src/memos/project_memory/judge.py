@@ -26,6 +26,7 @@ from memos.context.context import get_model_log_fields, model_log_context
 from memos.llms.usage import CHAT, expect_usage
 from memos.log import get_logger
 from memos.project_dbs.exceptions import LeaseLostError
+from memos.project_memory import config
 from memos.project_memory._input_language import INPUT_TERMS
 from memos.utils import timed_stage
 
@@ -50,7 +51,7 @@ SCOPE_GROUP: dict[str, str] = {
     "dec.select": "merge.decision",
     "exp.relevant": "merge.experience",
 }
-TOPIC_JEV_CONFIDENCE = 0.6
+TOPIC_JEV_CONFIDENCE = config.TOPIC_JEV_CONFIDENCE
 _TOPIC_CHOICE_SCOPES = {"episode.assign", "episode.formation.create"}
 _STRICT_CHOICE_SCOPES = _TOPIC_CHOICE_SCOPES | {"dec.select"}
 
@@ -62,8 +63,8 @@ PREFILTERS = {
     "exp.relevant",
 }
 # Consecutive Jev failures that open a group, and how long it stays open.
-JEV_FAILURES_BEFORE_OPEN = 3
-JEV_COOLDOWN_SECONDS = 60.0
+JEV_FAILURES_BEFORE_OPEN = config.JEV_FAILURES_BEFORE_OPEN
+JEV_COOLDOWN_SECONDS = config.JEV_COOLDOWN_SECONDS
 
 
 @dataclass
@@ -100,14 +101,6 @@ class ModelRequestError(ModelError):
 
 class ModelOutputError(ModelError):
     """A returned model response cannot be decoded safely."""
-
-
-class OverviewTextError(ModelOutputError):
-    """Only the overview writer may recover undecodable text. Keep it out of diagnostics."""
-
-    def __init__(self, text: str):
-        super().__init__("Invalid Topic overview JSON")
-        self.text = text
 
 
 def model_failure_category(error: ModelError | TimeoutError) -> str:
@@ -292,7 +285,7 @@ def normalize_noul(v: Any) -> str:
         v = v.get("noul", v.get("value"))
     if isinstance(v, int | float) and not isinstance(v, bool):
         return (
-            YES if v >= 0.7 else NO if v <= 0.3 else UNSURE
+            YES if v >= config.JEV_YES_THRESHOLD else NO if v <= config.JEV_NO_THRESHOLD else UNSURE
         )  # Default Jev probability thresholds (T1, appendix B.5)
     s = str(v or "").strip().lower()
     if s in ("yes", INPUT_TERMS["affirmative"], "true"):
@@ -333,7 +326,7 @@ def _generate(llm: Any, messages: list, seconds: float | None) -> str:
 class LLMBackend:
     """Use the configured MemOS model for judgments and generation."""
 
-    def __init__(self, llm: Any, retries: int = 1):
+    def __init__(self, llm: Any, retries: int = config.LLM_RETRIES):
         self.llm = llm
         self.retries = retries
 
@@ -394,9 +387,9 @@ class LLMBackend:
             except LeaseLostError:
                 raise
             except Exception as e:
-                if parsing and scope == "episode.metadata" and isinstance(raw, str) and raw.strip():
-                    # Let topic_metadata own the correction and its last nonempty answer.
-                    raise OverviewTextError(raw.strip()) from None
+                if parsing and scope == "episode.metadata":
+                    # The overview writer owns corrective prompts, including empty replies.
+                    raise ModelOutputError("Invalid Topic overview JSON") from None
                 last = _backend_error(
                     scope, e, parsing=parsing, attempt=attempt, retry=attempt < attempts
                 )

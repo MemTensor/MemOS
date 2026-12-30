@@ -188,20 +188,61 @@ def assert_draft_inserted(result):
     assert row["id"] == new_id and row["card"]["apply_steps"] == "先查连接池上限"
 
 
-@pytest.mark.parametrize("bad", [[], {}, [{"action": "update"}]])
-def test_invalid_batch_preserves_the_unmatched_draft(bad):
+def assert_draft_dropped(result):
+    receipt = result["draft_entries"]["draft"]
+    assert receipt["dropped"] and receipt["entries"] == []
+    assert not any(t["append"]["experiences"] for t in result["topics"])
+    for topic in result["topics"]:
+        assert topic["basis"]["experiences"] == topic["topic"]["experiences"]
+
+
+@pytest.mark.parametrize("bad", [[], {}, [{"action": "update"}], [action("unknown")]])
+def test_invalid_batch_never_inserts_an_unmatched_draft(bad):
     hub = Hub(lambda _: bad)
     result = prepare_merge(hub, plan_with("X"))
     assert hub.batches == [["X"], ["X"]]
-    assert_draft_inserted(result)
+    assert_draft_dropped(result)
 
 
-def test_unparseable_experience_output_keeps_one_stable_draft_across_batches():
-    def invalid(_):
+@pytest.mark.parametrize("sibling", ["invalid", "miss", "match"])
+def test_exhausted_batch_is_not_a_miss_even_on_checkpoint_resume(sibling):
+    from memos.project_memory.entry_checkpoint import checkpoints
+
+    def respond(ids):
+        if len(ids) == 1 and sibling != "invalid":
+            return [action(None, "add") if sibling == "miss" else action(ids[0])]
         raise ModelOutputError("unparseable")
 
-    result = prepare_merge(Hub(invalid), plan_with(*map(str, range(11))))
-    assert_draft_inserted(result)
+    hub = Hub(respond)
+    saved = {}
+    plan = plan_with(*map(str, range(11)))
+    for _ in range(2):
+        with checkpoints(saved, saved.update):
+            result = prepare_merge(hub, deepcopy(plan))
+        if sibling == "match":
+            assert result["draft_entries"]["draft"]["entries"] == ["10"]
+            assert not any(t["append"]["experiences"] for t in result["topics"])
+        else:
+            assert_draft_dropped(result)
+        assert sorted(map(len, hub.batches)) == (
+            [1, 1, 10, 10] if sibling == "invalid" else [1, 10, 10]
+        )
+
+
+@pytest.mark.parametrize("recover", ["add", "confirm"])
+def test_unparseable_output_retries_before_accepting_a_valid_action(recover):
+    def respond(ids):
+        if len(hub.batches) == 1:
+            raise ModelOutputError("private-response")
+        return [action(None, "add") if recover == "add" else action(ids[0])]
+
+    hub = Hub(respond)
+    result = prepare_merge(hub, plan_with("X"))
+    assert hub.batches == [["X"], ["X"]]
+    if recover == "add":
+        assert_draft_inserted(result)
+    else:
+        assert result["draft_entries"]["draft"]["entries"] == ["X"]
 
 
 def test_failed_request_propagates_with_batch_context_only(caplog):
@@ -218,18 +259,16 @@ def test_failed_request_propagates_with_batch_context_only(caplog):
     assert "private-" not in caplog.text
 
 
-@pytest.mark.parametrize(("op", "attempts"), [("confirm", 1), ("update", 2)])
-def test_rejected_actions_report_actual_attempts_without_card_ids(op, attempts, caplog):
+@pytest.mark.parametrize("op", ["confirm", "update"])
+def test_rejected_actions_report_actual_attempts_without_card_ids(op, caplog):
     hub = Hub(lambda _: [action("private-wrong", op)])
     with caplog.at_level("INFO"):
         change = prepare_merge(hub, plan_with("private-card"))
-    assert_draft_inserted(change)
+    assert_draft_dropped(change)
     issues = [r.message for r in caplog.records if "event=model_issue" in r.message]
-    assert len(issues) == len(hub.batches) == attempts
-    assert "action=fallback" in issues[-1] and f"call_attempt={attempts}" in issues[-1]
-    if attempts == 2:
-        assert "action=retry" in issues[0] and "call_attempt=1" in issues[0]
-        assert "Invalid experience action fallback" in caplog.text
+    assert len(issues) == len(hub.batches) == 2
+    assert "action=skip" in issues[-1] and "call_attempt=2" in issues[-1]
+    assert "action=retry" in issues[0] and "call_attempt=1" in issues[0]
     assert "private-" not in caplog.text
 
 
@@ -460,12 +499,13 @@ def test_guarded_update_and_match_in_one_batch_still_create_one_pending_card():
     assert new["exp_status"] == "candidate"
 
 
-def test_missing_confirm_target_saves_the_draft_without_retry():
-    hub = Hub(lambda ids: [action("unknown")])
-    changes = prepare_merge(hub, plan_with("X"))
-    assert hub.batches == [["X"]]
-    assert_draft_inserted(changes)
-    assert not changes["topics"][0]["topic"]["experiences"][0]["sources"]
+def test_repair_confirmation_of_missing_field_without_replaying_sibling():
+    replies = iter([[{**action("X"), "confirmed_fields": ["why"]}, action("Y")], [action("X")]])
+    hub = Hub(lambda ids: next(replies))
+    changes = prepare_merge(hub, plan_with("X", "Y"))
+    assert hub.batches == [["X", "Y"], ["X"]]
+    assert changes["draft_entries"]["draft"]["entries"] == ["X", "Y"]
+    assert [len(r["sources"]) for r in changes["topics"][0]["topic"]["experiences"]] == [1, 1]
 
 
 def test_update_keeps_null_fields_and_archives_previous_why():

@@ -87,14 +87,15 @@ def test_recovery_prefers_existing_summary_of_this_episode(invalid):
     assert len(writer.inputs("episode.summary")) == 3
 
 
-def test_new_episode_uses_current_evidence_instead_of_previous_episode_or_bad_candidate():
+def test_new_episode_omits_summary_when_all_attempts_fail():
     current = "本次座席采用环形布局"
     result, calls = summarize(
         "座席有 77 排", current, previous={"episode_summary": "海报选用绿色。"}
     )
     assert len(calls) == 3
-    assert result["episode_summary"] == current
-    assert result["draft_notes"][-1]["fallback"] == "quote"
+    assert result["episode_summary"] == ""
+    assert [draft["quote"] for draft in result["drafts"]] == [current]
+    assert result["draft_notes"][-1]["fallback"] == "missing"
     assert result["draft_notes"][-1]["reason"] == "summary_unwitnessed_tokens"
 
 
@@ -248,7 +249,7 @@ def test_source_list_numbers_cannot_witness_invented_business_values(in_attachme
     assert repair["validation_errors"]["summary"]["unwitnessed"] == ["2"]
 
 
-def test_verified_attachment_excerpt_survives_summary_failure():
+def test_verified_attachment_excerpt_stays_in_the_draft_after_summary_failure():
     from tests.project_memory.test_add_extraction import _with_attachment
 
     quote = "接口超时统一为 30 秒。"
@@ -269,13 +270,17 @@ def test_verified_attachment_excerpt_survives_summary_failure():
     result = extract_episode(
         writer, {"id": "ep"}, [_with_attachment("# 规范\n" + quote)], entry_types=["timeline"]
     )
-    assert result["episode_summary"] == quote
-    assert result["draft_notes"][-1]["fallback"] == "quote"
+    assert len(writer.inputs("episode.summary")) == 3
+    assert result["episode_summary"] == ""
+    assert [draft["quote"] for draft in result["drafts"]] == [quote]
+    assert result["draft_notes"][-1]["fallback"] == "missing"
 
 
-def test_excerpt_does_not_publish_a_local_home_directory():
-    result, _ = summarize("", "请改用 /Users/sample/project/config.yaml")
-    assert result["episode_summary"] == "请改用 ~/project/config.yaml"
+def test_repeated_empty_summary_does_not_publish_a_reformatted_source():
+    result, calls = summarize("", "请改用 /Users/sample/project/config.yaml")
+    assert len(calls) == 3
+    assert result["episode_summary"] == ""
+    assert result["draft_notes"][-1]["reason"] == "summary_empty"
 
 
 @pytest.mark.parametrize(

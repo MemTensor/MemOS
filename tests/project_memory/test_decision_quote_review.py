@@ -18,6 +18,7 @@ REVIEW = "episode.review.decision"
 EXTRACT = "episode.extract.decision"
 COMPLAINT = "怎么又打开了这个页面，启动时总是跳错地方吗？\n[image 1]"
 RULE = "报表超时统一设为 30 秒。"
+REWRITTEN = "报表的统一超时时间为 30 秒。"
 add_store = test_add_store.add_store
 space = test_add_topics.space
 
@@ -72,7 +73,7 @@ def test_clause_filter_runs_before_quote_review():
     llm = Mock()
     llm.generate.side_effect = [
         json.dumps(raw),
-        json.dumps({"reviews": [{"id": 1, "standalone": True}]}),
+        json.dumps({"reviews": [{"id": 1, "standalone": True, "content": REWRITTEN}]}),
     ]
     model = ModelHub(llm, jev={})
 
@@ -85,13 +86,13 @@ def test_clause_filter_runs_before_quote_review():
     hub.judge.return_value = {}
     hub.write.side_effect = write
     result = run(hub, row("a", "user", execution), row("b", "user", RULE))
-    assert [d["content"] for d in result["drafts"]] == [RULE]
+    assert [d["content"] for d in result["drafts"]] == [REWRITTEN]
     reviews = [c.args[2] for c in hub.write.call_args_list if c.args[0] == REVIEW]
     assert [[item["quote"] for item in r["candidates"]] for r in reviews] == [[RULE]]
     assert llm.generate.call_count == 2
 
 
-def test_review_only_unverified_decisions_together_and_keep_the_exact_member_rule():
+def test_review_only_unverified_decisions_and_keep_the_original_evidence():
     valid = "批量导出默认关闭。"
     hub = Reviewer(
         [
@@ -99,7 +100,7 @@ def test_review_only_unverified_decisions_together_and_keep_the_exact_member_rul
             candidate("b", RULE, "报表超时为 80 秒。"),
             candidate("c", valid, valid),
         ],
-        [{"id": 2, "standalone": True}, {"id": 1, "standalone": False}],
+        [{"id": 2, "standalone": True, "content": REWRITTEN}, {"id": 1, "standalone": False}],
     )
     result = run(
         hub,
@@ -109,12 +110,12 @@ def test_review_only_unverified_decisions_together_and_keep_the_exact_member_rul
     )
     (request,) = hub.inputs(REVIEW)
     assert [item["quote"] for item in request["candidates"]] == [COMPLAINT, RULE]
-    assert [d["content"] for d in result["drafts"]] == [RULE, valid]
+    assert [d["content"] for d in result["drafts"]] == [REWRITTEN, valid]
     assert result["drafts"][0]["evidence"][0]["quote"] == RULE
     assert result["dropped_drafts"] == 1
     assert [n["reason"] for n in result["draft_notes"]] == [
         "not_a_decision_statement",
-        "content_replaced_by_quote",
+        "decision_regenerated",
     ]
 
 
@@ -125,6 +126,10 @@ def test_review_only_unverified_decisions_together_and_keep_the_exact_member_rul
         [{"id": 1, "standalone": "false"}],
         [{"id": 2, "standalone": True}],
         [{"id": 1, "standalone": True}, {"id": 1, "standalone": False}],
+        [{"id": 1, "standalone": True}],
+        [{"id": 1, "standalone": True, "content": RULE}],
+        [{"id": 1, "standalone": True, "content": RULE.replace(" ", "").rstrip("。")}],
+        [{"id": 1, "standalone": True, "content": "Timeout set to 91 seconds."}],
         ModelError("unavailable"),
     ],
 )
@@ -133,7 +138,8 @@ def test_review_failure_cannot_publish_the_quote_or_repeat_extraction(answer):
     result = run(hub, row("m", "user", RULE))
     assert not result["drafts"]
     assert result["draft_notes"][0]["reason"] == "decision_review_failed"
-    assert len(hub.inputs(EXTRACT)) == len(hub.inputs(REVIEW)) == 1
+    assert len(hub.inputs(EXTRACT)) == 1
+    assert len(hub.inputs(REVIEW)) == 2
 
 
 def test_supported_decision_and_clear_question_do_not_need_a_review():
@@ -163,7 +169,7 @@ def test_checkpoint_restores_pending_review_without_repeating_the_decision_call(
 def test_candidates_from_two_extraction_windows_share_one_review():
     hub = Reviewer(
         [candidate("m1", RULE, "超时为 80 秒。")],
-        [{"id": 1, "standalone": True}, {"id": 2, "standalone": False}],
+        [{"id": 1, "standalone": True, "content": REWRITTEN}, {"id": 2, "standalone": False}],
     )
     hub.answers += (
         {
@@ -179,7 +185,7 @@ def test_candidates_from_two_extraction_windows_share_one_review():
     )
     assert len(hub.inputs(EXTRACT)) == 2
     assert len(hub.inputs(REVIEW)) == 1
-    assert [d["content"] for d in result["drafts"]] == [RULE]
+    assert [d["content"] for d in result["drafts"]] == [REWRITTEN]
 
 
 def test_oversized_quote_is_not_approved_from_a_truncated_excerpt():
@@ -240,3 +246,48 @@ def test_rejected_feedback_never_reaches_decision_status(add_store, project_db, 
     scopes = [call.args[0] for call in hub.write.call_args_list]
     assert scopes.count(EXTRACT) == scopes.count(REVIEW) == 1
     assert "dec.status" not in scopes
+
+
+def test_regeneration_retries_only_unresolved_rules_and_keeps_their_sources():
+    second = "导出只保留最近 7 天。"
+    hub = Reviewer(
+        [candidate("a", RULE, "报表超时为 80 秒。"), candidate("b", second, "导出 30 天。")],
+        [
+            {"id": 1, "standalone": True, "content": REWRITTEN},
+            {"id": 2, "standalone": True, "content": "导出 300 天。"},
+        ],
+    )
+    original = hub.write
+
+    def write(scope, prompt, inputs):
+        if scope == REVIEW and hub.inputs(REVIEW):
+            assert [c["id"] for c in inputs["candidates"]] == [2]
+            hub.verdicts = [{"id": 2, "standalone": True, "content": "导出范围为最近 7 天。"}]
+        return original(scope, prompt, inputs)
+
+    hub.write = write
+    result = run(hub, row("a", "user", RULE), row("b", "user", second))
+    assert len(hub.inputs(REVIEW)) == 2
+    assert [(d["content"], d["quote"]) for d in result["drafts"]] == [
+        (REWRITTEN, RULE),
+        ("导出范围为最近 7 天。", second),
+    ]
+    assert result["dropped_drafts"] == 0
+
+
+@pytest.mark.parametrize("invalid", [1, 2])
+def test_extraction_and_rewrite_share_attempts_across_checkpoints(invalid):
+    missing = candidate("m", "unknown quote", "报表超时为 80 秒。")
+    unsupported = candidate("m", RULE, "报表超时为 80 秒。")
+    hub = Reviewer([missing], [])
+    hub.answers = hub.answers * invalid + ({"drafts": [unsupported]},)
+    snapshots = []
+    message = row("m", "user", RULE)
+    result = run(hub, message, on_window=snapshots.append)
+    assert not result["drafts"]
+    assert len(hub.inputs(EXTRACT)) == invalid + 1
+    assert len(hub.inputs(REVIEW)) == 2 - invalid
+    resumed = Reviewer([], [])
+    assert not run(resumed, message, checkpoint=snapshots[-1])["drafts"]
+    assert not resumed.inputs(EXTRACT)
+    assert len(resumed.inputs(REVIEW)) == 2 - invalid

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from memos.project_memory import config
+
 from .add_algorithm import _terms
 from .decision_evidence import decision_text
 
@@ -19,7 +21,7 @@ def entry_text(draft: dict) -> str:
 
 
 # Only a directly shared entry can be replicated. Scores alone never authorize fan-out.
-_SHARED_CONFIDENCE = 0.90
+_SHARED_CONFIDENCE = config.SHARED_ENTRY_CONFIDENCE
 
 
 _Candidates = dict[str, tuple[dict, list[dict]]]

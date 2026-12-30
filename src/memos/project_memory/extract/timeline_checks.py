@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 
+from memos.project_memory import config
 from memos.project_memory.add_evidence import message_witnesses
 
 
@@ -29,7 +30,7 @@ def _artifact(text: str) -> bool:
 def _prose_sample(row: dict) -> str:
     text = _NON_PROSE.sub(" ", row.get("content") or "")
     prose = " ".join(line.strip() for line in text.splitlines() if not _artifact(line.strip()))
-    return prose[:120].strip()
+    return prose[: config.USER_LANGUAGE_SAMPLE_CHARS].strip()
 
 
 def latest_user_sample(messages: list[dict]) -> str:

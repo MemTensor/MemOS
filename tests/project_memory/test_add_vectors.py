@@ -423,3 +423,46 @@ def test_backfill_bounds_row_claims_even_within_one_turn(store, project_db, monk
     assert runtime.vectors.backfill() == 4
     assert [len(batch) for batch in backend.calls] == [2, 1, 1]
     assert all(r["turn_embedded"] for r in _rows(store))
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        {"role": "tool", "tool_call_id": "empty", "content": ""},
+        {"role": "user", "content": "   "},
+    ],
+)
+def test_empty_turn_is_traceable_without_model_input(store, project_db, message):
+    from memos.project_memory.add_extraction import extract_episode
+
+    embedder = Embedder()
+    runtime = _runtime(store, project_db, embedder)
+    result = runtime.accept(_request(message, session=None))
+    assert result["task_id"]
+    assert not embedder.calls
+    assert runtime.vectors.backlog()["waiting"] == 0
+    hub = Mock()
+    assert extract_episode(hub, {}, [{**message, "message_id": "m"}])["extract_status"] == "skipped"
+    assert not hub.mock_calls
+
+
+@pytest.mark.parametrize("mode", ["skeleton", "summary"])
+def test_blank_continuation_skips_models_without_suppressing_other_turns(store, project_db, mode):
+    backend = Embedder()
+    runtime = _runtime(store, project_db, backend)
+    runtime.vectors.mode = mode
+    runtime.hub.write.return_value = {"turn_summary": "Pool configuration"}
+    first = runtime.accept(_request({"role": "user", "content": "   "}))
+    second = runtime.accept(_request({"role": "assistant", "content": "\t"}))
+    assert first["task_id"] != second["task_id"]
+    runtime.flush("test")
+    assert not backend.calls
+    assert not runtime.hub.write.called
+    assert runtime.vectors.backlog()["waiting"] == 0
+    assert all(not row["turn_embedded"] for row in _rows(store))
+
+    runtime.accept(_request(TURN[0]))
+    runtime.accept(_request({"role": "assistant", "content": "  "}))
+    runtime.flush("test")
+    assert all(text.strip() for batch in backend.calls for text in batch)
+    assert sum(row["turn_embedded"] for row in _rows(store)) == 2

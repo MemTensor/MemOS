@@ -79,18 +79,20 @@ def test_subject_can_use_context_outside_the_rule_quote(subject):
     assert draft["content"] == content
     assert draft["quote"] == quote
     assert decision_text(draft) == f"{subject}\n{content}"
-    assert not any(n["reason"] == "content_replaced_by_quote" for n in result["draft_notes"])
+    assert not result["draft_notes"]
 
 
 def test_subject_cannot_authorize_an_unsupported_value_in_content():
     rule = {"subject": "Edition 42", "content": "Use 42 blue headings in print.", "quote": QUOTE}
     group = {"kind": "decision", "message_id": "m", "rules": [rule]}
-    writer = Writer({"episode_summary": "Brochure style", "drafts": [group]})
+    writer = Writer(
+        {"episode_summary": "Brochure style", "drafts": [group]}, decision_rewrite=CONTENT
+    )
     result = extract_episode(
         writer, {"id": "e"}, [row("m", "user", QUOTE)], entry_types=["decision"]
     )
     (draft,) = result["drafts"]
-    assert draft["content"] == QUOTE
+    assert draft["content"] == CONTENT and draft["quote"] == QUOTE
     assert draft["subject"] == rule["subject"]
     assert result["draft_notes"][0]["unwitnessed"] == ["42"]
 
