@@ -177,7 +177,7 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
   ]};
   const defaultSpaces = topicRows.map(({space_id, space_name, project_roots}) => ({space_id, space_name, project_roots}));
   async function harness(handler: (path: string, options: RequestInit) => unknown,
-    health = {apiVersion:LOCAL_API_VERSION, spaceAccessRevision:0}, spaces = defaultSpaces) {
+    health = {apiVersion:LOCAL_API_VERSION, spaceAccessRevision:0}, spaces = defaultSpaces, filters = filterOptions) {
     const nodes = new Map<string, Element>(), requests: string[] = [];
     const timers: (() => void)[] = [];
     let verifyScope: (() => Response) | undefined;
@@ -211,7 +211,7 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
           return Response.json({spaces}, {headers: {ETag:etag}});
         }
         const data = path === '/api/config' && context.window.location.hash !== '#overview' ? {connectionConfigured:true} : path === '/api/health' ? health :
-          path === '/api/memories/filters' ? filterOptions : await handler(path, options);
+          path === '/api/memories/filters' ? filters : await handler(path, options);
         if (data instanceof Response) return data;
         if (data === topics && path.startsWith('/api/memories/topics?')) {
           const id = new URL(path, 'http://viewer').searchParams.get('space_id');
@@ -589,6 +589,49 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
     assert.match(h.node('#memory-spaces').textContent, /研发/);
     assert.match(h.node('#memory-spaces').textContent, /空空间/);
   });
+  test('Space detail shows every local Agent and project binding, independent of list filters', async () => {
+    const filters = {
+      ...filterOptions,
+      agent_names: { codex: 'ChatGPT', claude: 'Claude Code' },
+      projects: [
+        ...filterOptions.projects,
+        { id: 'p3', name: '官网', root: '/dev/one', agent_types: ['claude'] },
+        { id: 'p4', name: '设计', root: '/dev/one', agent_types: ['codex'] },
+        { id: 'p5', name: '策划', root: '', agent_types: ['codex'] },
+      ],
+      space_bindings: [
+        ...filterOptions.space_bindings,
+        { space_id: 'space/a', project_id: 'p3', agent_type: 'claude' },
+        { space_id: 'space/a', project_id: 'p4', agent_type: 'codex' },
+        { space_id: 'space/a', project_id: 'p5', agent_type: 'codex' },
+      ],
+    };
+    const h = await harness(() => topics, undefined, [...defaultSpaces, { space_id: 'empty', space_name: '空空间', project_roots: [] }], filters);
+    const control = h.node('#memory-space-binding-control');
+    await h.start();
+    h.node('#memory-agent').value = 'codex';
+    await h.node('#memory-agent').listeners.change!();
+    await h.click('#memory-spaces', '研发');
+    const toggle = control.querySelector('button');
+    assert.deepEqual(toggle?.children.map(item => item.textContent), ['本机绑定', 'ChatGPT · Claude Code']);
+    assert.equal(toggle?.getAttribute('popovertarget'), 'memory-space-bindings');
+    const bindings = control.querySelector('[popover]');
+    assert.ok(bindings);
+    assert.deepEqual(bindings.querySelectorAll('li').map(row => row.children.map(item => item.textContent)), [
+      ['ChatGPT', '工程', '/dev/one'],
+      ['Claude Code', '官网', '/dev/one'],
+      ['ChatGPT', '设计', '/dev/one'],
+      ['ChatGPT', '策划', '未记录工作目录'],
+    ]);
+    await h.node('#memory-back').click();
+    assert.equal(control.textContent, '');
+    h.node('#memory-agent').value = '';
+    await h.node('#memory-agent').listeners.change!();
+    await h.click('#memory-spaces', '空空间');
+    assert.equal(control.textContent, '本机暂无绑定');
+    assert.equal(control.querySelector('button'), null);
+  });
+
   test('Space cards open scoped Topic cards and the Topic drawer shows dates and ID', async () => {
     const records = [{id:'a1',topic_name:'第一项',topic_summary:'真正摘要',topic_description:'详细描述',create_time:'2026-12-09T12:00:00Z'},
       {id:'a2',topic_name:'第二项',topic_description:'不得用作摘要'}];
