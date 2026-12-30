@@ -29,7 +29,7 @@ Candidates require judgment; extraction does not verify facts. Explain errors or
 
 Present useful candidates and uncertainties, stating that extract only previewed them. This does not mean automatic conversation archiving stopped or the turn was never captured. Respect a preview-only request.
 
-When task work warrants retaining useful findings, follow [writing.md](writing.md) and preserve real evidence. Do not turn an explicit preview-only or no-save request into a write.
+When the user explicitly asks to save selected findings, follow [writing.md](writing.md) and preserve real evidence. Do not turn an explicit preview-only or no-save request into a write.
 
 Empty candidates mean nothing was extracted this time; service failure means preview did not complete. Neither indicates existing cloud memory was deleted or modified.
 

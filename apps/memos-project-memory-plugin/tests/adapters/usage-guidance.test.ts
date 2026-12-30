@@ -18,7 +18,7 @@ test('prompt carriers inject usage guidance without changing recalled text or pu
   assert.match(result,/MemOS usage guidance/,agent);
   assert.equal(result.split('MemOS usage guidance').length-1,1,agent);
   assert.match(result,/memos search/);
-  assert.match(result,/memos add/);
+  assert.doesNotMatch(result,/memos add/);
   assert.doesNotMatch(result,/hidden-session|hidden-turn/);
   assert.ok(result.includes(typeof output==='string'?recall:JSON.stringify(recall).slice(1,-1)),agent);
  }
@@ -30,6 +30,49 @@ test('empty retrieval still supplies guidance; inactive integration supplies non
  assert.match(JSON.stringify(await processHook('claude-code',input,{request})),/MemOS usage guidance/);
  request.activation=async()=>false;
  assert.equal(await processHook('claude-code',input,{request}),'');
+});
+
+test('WorkBuddy and the memory Skill lead with a recalled decision mismatch even for a pending proposal', async () => {
+ const decision = '项目记忆\n\nDecisions (1)\n- [decisions id="retention"] [active] 导出文件保留 7 天。';
+ const request: Send = Object.assign(async () => ({
+  sessionId: 'session',
+  conversationId: 'turn',
+  context: decision,
+  overview: '',
+  retrieval: { status: 'FOUND' as const, content: decision },
+ }), { activation: async () => true });
+ const input = {
+  hook_event_name: 'UserPromptSubmit',
+  session_id: 'native',
+  generation_id: 'turn',
+  cwd: '/project',
+  prompt: '我倾向把导出文件保留 30 天。先留到评审，发布口径暂时不变。',
+ };
+ const output: any = await processHook('workbuddy', input, { request });
+ const context = output.hookSpecificOutput.additionalContext;
+ const checkGuidance = (text: string) => {
+  const guidance = text.replace(/\s+/g, ' ');
+  assert.match(guidance, /Apply decisions still in effect/);
+  assert.match(guidance, /Resume from the last verified result/);
+  assert.match(guidance, /Reuse proven solutions when conditions match/);
+  assert.match(guidance, /what was established earlier and how it affects this task/);
+  assert.match(guidance, /lead the reply with an explicit reminder/);
+  assert.match(guidance, /decision from project memory, .*specific difference/);
+  assert.match(guidance, /even without a recorded conflict or when the user wants to keep the current rule/);
+  assert.match(guidance, /Distinguish a proposal from a confirmed change/);
+  assert.match(guidance, /Use the supplied results first/);
+ };
+
+ checkGuidance(context);
+ assert.doesNotMatch(context, /memos add/);
+ assert.ok(context.includes(decision));
+ const files = await skillBundle('/skills');
+ const skill = files.find(file => file.path === '/skills/memos-memory/SKILL.md');
+ checkGuidance(skill?.text ?? '');
+ for (const file of files.filter(file => file.path.startsWith('/skills/memos-memory/'))) {
+  if (file === skill || file.path.endsWith('/writing.md')) assert.match(file.text, /only when the user explicitly asks to save/);
+  assert.doesNotMatch(file.text, /proactively retain|proactive recording|proactively add|task work warrants retaining/i);
+ }
 });
 
 test('Cline guidance alone neither suppresses later recall nor enters its user query or capture',async()=>{
@@ -112,7 +155,7 @@ test('automatic recall displays only safe failure notices and a single conflict 
    retrieval:{status,content:'',error:{message:'SECRET_ERROR'}}}),{activation:async()=>true});
   const output:any=await processHook('claude-code',input,{request});
   const text=output.hookSpecificOutput.additionalContext;
-  assert.equal(text.split('Memories may conflict.').length-1,1);
+  assert.equal(text.match(/If relevant records show an unresolved dispute, explain the disputed\s+point and each position\./g)?.length, 1);
   assert.doesNotMatch(text,/SECRET_ERROR/);
   if(notice)assert.ok(text.endsWith(notice));
   else assert.doesNotMatch(text,/unavailable/);

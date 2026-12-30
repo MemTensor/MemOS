@@ -4,16 +4,16 @@
 
 | Need | Operation and boundary |
 |---|---|
-| Retain new material, conclusions, explicit preferences, confirmed progress, or reusable experience | `add` |
+| The user asks to save text, conclusions, preferences, progress, or materials | `add` |
 | An identified record is incorrect or outdated, with evidence for a correction | `correct`: append a correction; do not claim to overwrite the entry |
 | Give feedback about content or retrieval | `feedback`: submit feedback text; this does not establish that a specific record changed |
 | Preview extraction candidates | `extract`; see [extraction.md](extraction.md) |
 
 A request to update something does not establish that the old record is identified. Irrelevance is not necessarily a factual error.
 
-## Recording judgment and destinations
+## Requested saves and destinations
 
-- Proactively retain useful experience, explicit user preferences, confirmed project progress, important decisions, effective constraints, verified results, and reusable lessons from failures discovered during task work. Use your judgment without waiting for another question or a separate request to remember.
+- Use `add` only when the user explicitly asks to save information. Limit the submission to the requested material.
 - Save concise records with applicable conditions and necessary evidence. Avoid unverified claims, duplicate material, unrelated uploads, sensitive credentials, and information the user explicitly excludes from retention.
 - The plugin handles automatic conversation archiving; do not upload another copy of an entire turn.
 - `memos add` optionally accepts `--space-id`. Without it, write to all Spaces bound to the current project directory, or personal memory for an ordinary unbound project. A session that lost its last Space through revocation cannot write to personal memory or a replacement Space. Start a new session after access is restored. With it, write only to that bound Space.
