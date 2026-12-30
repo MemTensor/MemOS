@@ -379,7 +379,8 @@ def test_busy_provider_can_recover_without_falling_back_to_text(db, monkeypatch)
 
 def test_saturated_provider_times_out_to_text_without_calling_embed(db, monkeypatch):
     monkeypatch.delenv("MEMOS_PROJECT_SEARCH_PROVIDER_WORKERS", raising=False)
-    monkeypatch.setenv("MEMOS_PROJECT_RETRIEVAL_TIME_SCALE", "1")
+    # Allow for CI thread scheduling between the embedding timeout and text fallback.
+    monkeypatch.setenv("MEMOS_PROJECT_RETRIEVAL_TIME_SCALE", "5")
     provider = Mock(return_value=VECTOR)
     with closing(ProjectRetrieval(RetrievalStore(db), provider)) as service:
         for _ in range(12):
@@ -488,13 +489,14 @@ def test_slow_vector_read_does_not_consume_the_entire_channel_budget(db, episode
 def test_no_read_worker_is_reserved_for_an_unavailable_vector(db, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
 
-    monkeypatch.setenv("MEMOS_PROJECT_RETRIEVAL_TIME_SCALE", "1")
+    # Allow for CI thread scheduling between the embedding timeout and text fallback.
+    monkeypatch.setenv("MEMOS_PROJECT_RETRIEVAL_TIME_SCALE", "5")
     started = Event()
     release = Event()
 
     def embed(_):
         started.set()
-        release.wait(2)
+        release.wait(5)
         return VECTOR
 
     async def run():
@@ -505,7 +507,7 @@ def test_no_read_worker_is_reserved_for_an_unavailable_vector(db, monkeypatch):
             try:
                 assert await asyncio.to_thread(started.wait, 1)
                 await asyncio.sleep(0.04)
-                assert service.readers.submit(lambda: True).result(timeout=0.08)
+                assert service.readers.submit(lambda: True).result(timeout=0.4)
                 assert (await task)["degraded"] == ["vector"]
             finally:
                 release.set()

@@ -1,6 +1,6 @@
 """A decision's object is separate from its rule and participates in vector recall."""
 
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from unittest.mock import MagicMock, Mock
 
 import pytest
@@ -129,7 +129,7 @@ def test_partial_replacement_preserves_the_original_object():
 
 def test_projection_stamp_matches_vector_input():
     item = {"id": "d", "subject": "spring brochure", "content": CONTENT, "user_ids": ["u"]}
-    entry = entry_model("decision", item, datetime.now(UTC), {"d": [1, 0, 0]}, new=True)
+    entry = entry_model("decision", item, datetime.now(timezone.utc), {"d": [1, 0, 0]}, new=True)
     _stamp_entries([entry], "model")
     assert entry.extra._projection_key == projection_key(f"spring brochure\n{CONTENT}", "model", 3)
     assert entry.content == CONTENT
@@ -137,7 +137,7 @@ def test_projection_stamp_matches_vector_input():
 
 def test_changed_subject_cannot_reuse_same_body_vector_after_embedder_failure():
     item = {"id": "d", "subject": "spring brochure", "content": CONTENT, "user_ids": ["u"]}
-    entry = entry_model("decision", item, datetime.now(UTC))
+    entry = entry_model("decision", item, datetime.now(timezone.utc))
     update = Mock(topic_id="t", upsert_entries=[entry])
     cursor = Mock()
     cursor.fetchall.return_value = [

@@ -546,15 +546,15 @@ def test_a_expands_one_members_parallel_rules_with_independent_evidence():
 
 
 def test_recalled_statements_display_their_own_speakers():
-    from datetime import UTC, datetime
+    from datetime import datetime, timezone
     from types import SimpleNamespace
 
     from memos.project_dbs.item import Decision
     from memos.project_memory.retrieval import chronological_decisions
     from memos.project_memory.store import _search_entry
 
-    early = datetime(2026, 1, 1, tzinfo=UTC)
-    late = datetime(2026, 1, 2, tzinfo=UTC)
+    early = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    late = datetime(2026, 1, 2, tzinfo=timezone.utc)
     current = Decision(
         id="new",
         user_ids=["s"],
