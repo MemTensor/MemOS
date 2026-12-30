@@ -6,7 +6,7 @@ import { ShellCalls } from '../../src/server/shell-calls.ts';
 import type { AgentEvent } from '../../src/adapters/types.ts';
 import type { Request } from '../../src/cli/run.ts';
 
-test('DSH Bash binds a one-use receipt to the admitted execution, session, literal args and turn', async t => {
+for (const field of ['toolSet', 'toolStep']) test(field + ': DSH Bash binds a one-use receipt to the admitted execution, session, literal args and turn', async t => {
   const handlers = new Map<string, (...args: any[]) => any>();
   let provider: any, contributor: any, current = 'u1';
   const agent = { session: { id: 'session-a', header: { cwd: '/project' } } };
@@ -42,9 +42,9 @@ test('DSH Bash binds a one-use receipt to the admitted execution, session, liter
   const command = "memos search '如何检查代码中的敏感信息' --format json";
   async function step(turn: number) {
     const toolSet = {};
-    provider.text({agent, toolSet});
+    provider.text({agent, [field]:toolSet});
     await handlers.get('agent/pre-step')!({agent, turn, messages:[{role:'user',id:current,source:{kind:'user'},content:'q'}]}, async () => ({}));
-    return {agent, toolSet, token:Symbol(), name:'bash', arguments:{command}, signal:new AbortController().signal};
+    return {agent, [field]:toolSet, token:Symbol(), name:'bash', arguments:{command}, signal:new AbortController().signal};
   }
   const execute = (exec: any, fn: () => Promise<void>) => handlers.get('tools/execute')!(exec, fn);
   const first = await step(1);
@@ -63,7 +63,7 @@ test('DSH Bash binds a one-use receipt to the admitted execution, session, liter
   assert.deepEqual(contributor.resolve(first), {});
   current = 'u2';
   const second = await step(2);
-  for (const invalid of [first, {...second,agent:{session:agent.session}}, {...second,arguments:{command:command+' | cat'}},
+  for (const invalid of [first, {...second,toolSet:{},toolStep:{}}, {...second,agent:{session:agent.session}}, {...second,arguments:{command:command+' | cat'}},
     {...second,arguments:{command:'env'}}, {...second,name:'other'}])
     await execute(invalid, async () => assert.deepEqual(contributor.resolve(invalid), {}));
   let unused: NodeJS.ProcessEnv = {};
