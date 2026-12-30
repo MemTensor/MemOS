@@ -228,7 +228,7 @@ class MultiModalParser:
             return []
 
         # Extract info from context_items if available
-        info = kwargs.get("info", {})
+        info = kwargs.pop("info", None) or {}
         if context_items and len(context_items) > 0:
             first_item = context_items[0]
             if not info:
@@ -266,7 +266,6 @@ class MultiModalParser:
         # Parse in fine mode (pass context_items and custom_tags to parse_fine)
         try:
             custom_tags = kwargs.pop("custom_tags", None)
-            info = kwargs.pop("info", None)
             return parser.parse_fine(
                 message, info, context_items=context_items, custom_tags=custom_tags, **kwargs
             )
