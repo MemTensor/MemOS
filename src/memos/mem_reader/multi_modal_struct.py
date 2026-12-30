@@ -11,6 +11,11 @@ from memos import log
 from memos.configs.mem_reader import MultiModalStructMemReaderConfig
 from memos.context.context import ContextThreadPoolExecutor
 from memos.exceptions import EmbedderError, LLMResponseParseError
+from memos.mem_reader.factual_json import (
+    FactualJSONExhaustedError,
+    needs_factual_quote_repair,
+    parse_factual_json,
+)
 from memos.mem_reader.read_multi_modal import MultiModalParser, detect_lang
 from memos.mem_reader.read_multi_modal.base import _derive_key
 from memos.mem_reader.read_pref_memory.process_preference_memory import process_preference_fine
@@ -538,6 +543,8 @@ class MultiModalStructMemReader(SimpleStructMemReader):
         messages = [{"role": "user", "content": prompt}]
         try:
             response_text = self.llm.generate(messages)
+            if prompt_type == "chat" and needs_factual_quote_repair(self.llm):
+                return parse_factual_json(response_text, self.llm, messages)
             response_json = parse_json_result(response_text)
         except LLMResponseParseError:
             raise
@@ -734,6 +741,10 @@ class MultiModalStructMemReader(SimpleStructMemReader):
             # ========== Stage 1: Normal extraction (without reference) ==========
             try:
                 resp = self._get_llm_response(mem_str, custom_tags, sources, prompt_type)
+            except FactualJSONExhaustedError:
+                if on_degraded := kwargs.get("on_factual_degraded"):
+                    on_degraded(fast_item.id)
+                return fine_items
             except LLMResponseParseError:
                 raise
             except Exception as e:
@@ -1177,7 +1188,12 @@ class MultiModalStructMemReader(SimpleStructMemReader):
         # Part A: call llm in parallel using thread pool
         with ContextThreadPoolExecutor(max_workers=4) as executor:
             future_string = executor.submit(
-                self._process_string_fine, non_file_url_nodes, info, custom_tags, **kwargs
+                self._process_string_fine,
+                non_file_url_nodes,
+                info,
+                custom_tags,
+                on_factual_degraded=kwargs.pop("on_factual_degraded", None),
+                **kwargs,
             )
             future_tool = executor.submit(
                 self._process_tool_trajectory_fine, non_file_url_nodes, info, **kwargs

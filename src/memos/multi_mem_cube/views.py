@@ -40,7 +40,9 @@ class MemCubeView(Protocol):
         """
         ...
 
-    def feedback_memories(self, feedback_req: APIFeedbackRequest) -> dict[str, Any]:
+    def feedback_memories(
+        self, feedback_req: APIFeedbackRequest, *, project_id: str | None = None
+    ) -> dict[str, Any]:
         """
         Process feedback_req, read memories from one or more cubes and feedback them.
 
