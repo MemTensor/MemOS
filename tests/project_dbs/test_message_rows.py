@@ -136,6 +136,54 @@ def test_row_vector_attempts_retry_until_three(pg_db, world):
     assert ok.id not in [x.id for x in pg_db.list_pending_message_vectors(limit=10)]
 
 
+def test_message_coverage_precedes_each_limit_but_preserves_raw_score(pg_db, world):
+    search = pg_db.search_message_rows_by_fulltext
+    with pg_db.transaction() as cur:
+        cur.execute(
+            """UPDATE project_memory.messages SET content = CASE message_seq
+               WHEN 1 THEN 'cache cache cache cache' WHEN 2 THEN 'timeout'
+               WHEN 3 THEN 'cache timeout retry' ELSE 'retry' END
+               WHERE project_id = %s""",
+            (world["p"],),
+        )
+        query = "Cache timeout retry cache"
+        # Raw ts_rank_cd alone would prefer repeated occurrences of one term.
+        for spaces in ([world["a"]], [world["a"], world["b"]]):
+            hits = search(cur, spaces, query, top_k=1)
+            assert [h.row.message_seq for h in hits] == [3]
+            assert hits[0].score == pytest.approx(0.3)
+        hits = search(cur, [world["a"], world["b"]], query)
+        assert [h.row.message_seq for h in hits] == [3, 1, 2, 4]
+        assert hits[1].score == pytest.approx(0.4)
+        assert search(cur, [world["other"]], query) == []
+
+
+def test_message_identifiers_are_alternatives_and_operators_are_literal(pg_db, world):
+    with pg_db.transaction() as cur:
+        cur.execute(
+            """UPDATE project_memory.messages SET content = CASE message_seq
+               WHEN 1 THEN 'HTTP_409' WHEN 2 THEN 'HTTP status'
+               WHEN 3 THEN 'retry' ELSE '409 status' END
+               WHERE project_id = %s""",
+            (world["p"],),
+        )
+        search = pg_db.search_message_rows_by_fulltext
+        spaces = [world["a"], world["b"]]
+        assert [h.row.message_seq for h in search(cur, spaces, "HTTP_409")] == [1]
+        hits = search(cur, spaces, "HTTP_409 retry")
+        assert {h.row.message_seq for h in hits} == {1, 3}
+        assert search(cur, spaces, "missing | !absent") == []
+
+
+def test_long_unfiltered_message_input_keeps_sql_bounded():
+    from memos.project_dbs import sql
+
+    query = " ".join(f"term{i}" for i in range(500))
+    statement, params = sql.message_hits("project_memory", ["s"], query, 20, None)
+    assert params == [["s"], "project_memory.zh", query, 20]
+    assert statement.count("plainto_tsquery") == 1
+
+
 def test_search_sees_rows_inside_an_episode_of_the_space(pg_db, world):
     hits = pg_db.search_message_rows_by_fulltext(None, [world["a"]], "rollback", top_k=10)
     # Rows 1 and 2 lie in e1; row 3 is in e2; row 4 is not in space a at all.

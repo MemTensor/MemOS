@@ -31,6 +31,20 @@ ROW_COLUMNS = (*MESSAGE_COLUMNS, "chunk_seq", "tool_name", "tool_call_id", "sour
                "source_start", "source_end", "content", "attachment")  # fmt: skip
 
 
+# The candidate cutoff and final message ordering use the same coverage scale.
+MAX_MESSAGE_KEYWORDS = 8
+EXTRA_KEYWORD_BONUS = 0.06
+MAX_EXTRA_KEYWORDS = 3
+
+
+def message_rank_terms(text: str) -> tuple[str, ...]:
+    """Deduplicate the selected keywords. Keep unbounded raw fallback queries out of SQL expansion."""
+    words = text.casefold().split(maxsplit=MAX_MESSAGE_KEYWORDS)
+    if len(words) > MAX_MESSAGE_KEYWORDS:
+        return ()
+    return tuple(dict.fromkeys(words))
+
+
 def join_field(rows: Iterable[Mapping[str, Any]]) -> str:
     """One field from its rows: in source_start order, each row's text past the joined end."""
     pieces: list[str] = []

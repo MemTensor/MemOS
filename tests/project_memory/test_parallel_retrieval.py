@@ -60,6 +60,52 @@ def test_successful_empty_reads_are_not_failures(db):
         assert not any(data["project_mem"].values())
 
 
+def test_only_message_fulltext_uses_weighted_keywords(db):
+    query = "How to debug Redis timeout in REDIS?"
+    embed = Mock(return_value=VECTOR)
+    data = search_data(db, embed, query=query)
+
+    assert "degraded" not in data
+    embed.assert_called_once_with(query)
+    assert db.search_episodes_by_fulltext.call_args.args[2] == query
+    assert db.search_topics_by_fulltext.call_args.args[2] == query
+    assert db.search_message_rows_by_fulltext.call_count == 1
+    assert db.search_message_rows_by_fulltext.call_args.args[2] == "redis timeout debug"
+    assert db.search_message_rows_by_embedding.call_args.args[2] == VECTOR.values
+    assert db.search_turns_by_embedding.call_args.args[2] == VECTOR.values
+
+
+def test_message_bonus_changes_order_without_changing_threshold_or_relativity(db):
+    def hit(key, content, score):
+        row = SimpleNamespace(
+            project_id="p",
+            conversation_key="c",
+            message_seq=key,
+            id=key,
+            message_id=key,
+            content=content,
+            role="user",
+        )
+        return SimpleNamespace(row=row, score=score)
+
+    db.search_message_rows_by_fulltext.return_value = [
+        hit("repeat", "cache " * 9, 0.9),
+        hit("coverage", "cache timeout retry", 0.3),
+    ]
+    with closing(RetrievalStore(db)) as store:
+        hits = store.search_messages(SCOPE, "cache timeout retry", None, 2, 0.45)
+        assert [h["message_id"] for h in hits] == ["coverage", "repeat"]
+        assert [h["relativity"] for h in hits] == pytest.approx([0.75, 0.9])
+        filtered = store.search_messages(SCOPE, "cache timeout retry", None, 2, 0.8)
+        assert [h["message_id"] for h in filtered] == ["repeat"]
+
+
+def test_uncertain_message_keywords_keep_one_or_read(db):
+    assert "degraded" not in search_data(db, None, query="cache refresh policy")
+    assert db.search_message_rows_by_fulltext.call_count == 1
+    assert db.search_message_rows_by_fulltext.call_args.args[2] == "refresh policy cache"
+
+
 @pytest.fixture
 def experience():
     card = {
