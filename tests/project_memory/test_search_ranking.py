@@ -28,7 +28,9 @@ VECTOR = Vector(model="fixture", values=[1.0, 0.0, 0.0])
 
 
 @pytest.fixture
-def db():
+def db(monkeypatch):
+    # Ranking assertions should not depend on CI workers meeting production latency targets.
+    monkeypatch.setenv("MEMOS_PROJECT_RETRIEVAL_TIME_SCALE", "5")
     db = Mock(spec=BaseProjectDB)
     db.assert_spaces.return_value = [SimpleNamespace(project_id="tenant")]
     db.transaction.side_effect = lambda *_: nullcontext(object())
