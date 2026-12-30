@@ -2,6 +2,7 @@
 const english = {
   "解绑只影响当前 Antigravity 项目。": "Unbinding only affects this Antigravity project.",
   "解绑只影响当前 ChatGPT 项目。": "Unbinding only affects this ChatGPT project.",
+  "解绑只影响当前 WorkBuddy 项目或分组。": "Unbinding only affects this WorkBuddy project or group.",
   "解绑会同步影响同目录下共享绑定的 Agent。": "Unbinding also affects other agents that share bindings by directory.",
   "Grok 未加载预期的 MemOS 服务。请核对 GROK_HOME 和 grok mcp list --json，确认 memos 已启用且使用 --agent grok-build，然后更新接入并重启。请保留独立旧版 Cursor 的配置。": "Grok did not load the expected MemOS server. Check GROK_HOME and grok mcp list --json. Confirm memos is enabled with --agent grok-build, then update the integration and restart. Keep the settings for a separate legacy Cursor CLI.",
   "Grok 配置已写入，尚未核实启动身份。请在相同环境运行 grok mcp list --json，确认 memos 使用 --agent grok-build。": "Grok settings were saved but the active server could not be verified. Run grok mcp list --json in the same environment and confirm memos uses --agent grok-build.",
@@ -376,7 +377,9 @@ const english = {
   "绑定项目与 Space": "Bind Project to Space",
   "Space 绑定说明": "About Space binding",
   "Agent 接入并配置云连接后，系统会为尚未绑定的工作目录自动创建并绑定 Space": "After you connect an agent and configure the cloud connection, MemOS automatically creates and binds a Space for each unbound working directory",
-  "ChatGPT 和 Antigravity App 按侧边栏项目独立绑定。其他 Agent 按工作目录共享绑定，父子目录分别管理。": "Each ChatGPT or Antigravity App sidebar project has its own bindings. Other agents share bindings by working directory. Parent and child directories are managed separately.",
+  "ChatGPT 和 Antigravity App 按侧边栏项目绑定。WorkBuddy 按项目、分组或工作目录绑定。目录绑定可在同目录下共享，父子目录分别管理。": "ChatGPT and Antigravity App bind by sidebar project. WorkBuddy binds by project, group, or working directory. Directory bindings can be shared within the same folder. Parent and child directories are managed separately.",
+  "项目、分组或工作目录": "Project, Group, or Working Directory",
+  "分组": "Group",
   "本地项目": "Local Project",
   "多个工作目录": "Multiple working folders",
   "无本地路径": "No local path",
