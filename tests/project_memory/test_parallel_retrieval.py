@@ -519,23 +519,39 @@ def test_no_read_worker_is_reserved_for_an_unavailable_vector(db, monkeypatch):
 
 
 def test_text_channels_can_finish_while_event_loop_is_blocked(db, monkeypatch):
-    import time
+    from queue import Queue
 
-    monkeypatch.setenv("MEMOS_PROJECT_RETRIEVAL_TIME_SCALE", "1")
+    monkeypatch.setenv("MEMOS_PROJECT_RETRIEVAL_TIME_SCALE", "5")
+    started = Event()
     release = Event()
+    completed = Queue()
 
     def embed(_):
-        release.wait(2)
+        started.set()
+        release.wait(5)
         return VECTOR
 
     async def run():
         with closing(ProjectRetrieval(RetrievalStore(db), embed)) as service:
-            asyncio.get_running_loop().call_later(0.10, time.sleep, 0.26)
+            submit = service.readers.submit
+
+            def track_read(*args, **kwargs):
+                future = submit(*args, **kwargs)
+                future.add_done_callback(completed.put)
+                return future
+
+            monkeypatch.setattr(service.readers, "submit", track_read)
+            task = asyncio.create_task(service.search(SCOPE, "sample", None, ["project"], 3))
             try:
-                data = await service.search(SCOPE, "sample", None, ["project"], 3)
-                assert data["degraded"] == ["vector"]
+                assert await asyncio.to_thread(started.wait, 1)
+                # Deliberately block the loop until all three text readers finish.
+                # A dispatch that needs the loop to wake up cannot pass this check.
+                for _ in range(3):
+                    completed.get(timeout=3).result()
+                assert (await task)["degraded"] == ["vector"]
             finally:
                 release.set()
+                await task
 
     asyncio.run(run())
 
