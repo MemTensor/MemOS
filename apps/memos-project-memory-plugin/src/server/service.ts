@@ -1,4 +1,4 @@
-import { sidebarAgent, sidebarKey, sidebarProject } from '../adapters/_shared/sidebar-project.ts';
+import { sidebarAgent, sidebarKey, sidebarProject, supportsSidebarProject } from '../adapters/_shared/sidebar-project.ts';
 import { KimiCalls } from './kimi-calls.ts';
 import { captureTurn } from '../storage/turn-capture.ts';
 import { recoverCaptures } from '../adapters/_shared/capture-inbox.ts';
@@ -508,8 +508,13 @@ export class PluginService {
             }
             await loading;
         }
-        const candidates: Project[] = catalog ?? [...this.projectCache.get(agentType)!];
-        if (!catalog) {
+        const candidates: Project[] = [...(catalog ?? this.projectCache.get(agentType) ?? [])];
+        if (agentType === 'workbuddy') {
+            candidates.unshift(...this.store.workbuddyProjects.list().map(project => ({
+                name: project.name, root: project.root, hostProjectId: project.id,
+            })));
+        }
+        if (!catalog || agentType === 'workbuddy') {
             const seen = new Set(candidates.map(project => project.root));
             const add = (row: { root: unknown; name: unknown }) => {
                 const root = String(row.root);
@@ -517,10 +522,15 @@ export class PluginService {
                 seen.add(root);
                 candidates.push({ name: String(row.name), root });
             };
-            for (const session of this.store.rows('SELECT s.cwd,t.name FROM sessions s JOIN tasks t ON t.id=s.taskId WHERE s.agentType=? ORDER BY s.createdAt DESC', agentType))
+            for (const session of this.store.rows('SELECT s.cwd,s.nativeSessionId,s.parentNativeSessionId,t.name FROM sessions s JOIN tasks t ON t.id=s.taskId WHERE s.agentType=? ORDER BY s.createdAt DESC', agentType)) {
+                if (agentType === 'workbuddy' && this.store.projectIdentity(agentType, String(session.nativeSessionId),
+                    typeof session.parentNativeSessionId === 'string' ? session.parentNativeSessionId : undefined) !== undefined) continue;
                 add({ name: session.name, root: session.cwd });
-            for (const project of this.store.rows('SELECT p.name,p.root FROM projects p JOIN project_agents a ON a.projectId=p.id WHERE a.agentType=? ORDER BY p.createdAt', agentType))
+            }
+            for (const project of this.store.rows('SELECT p.id,p.name,p.root FROM projects p JOIN project_agents a ON a.projectId=p.id WHERE a.agentType=? ORDER BY p.createdAt', agentType)) {
+                if (sidebarProject(String(project.id))) continue;
                 add({ name: project.name, root: project.root });
+            }
         }
         const projects = new Map<string, Project & { id?: string; spaceIds?: string[]; bindingStatus?: string }>();
         const allScopes = this.store.memory.all(true);
@@ -549,9 +559,11 @@ export class PluginService {
     async bindProject(input: { name?: string; root?: string; spaceId?: string; spaceName?: string; agentType?: string; hostProjectId?: string; workspaceKey?: string; domain?: string }, contextToken?: string) {
         const requestedRoot = typeof input.root === 'string' ? input.root.trim() : '';
         const agentType = typeof input.agentType === 'string' ? input.agentType.trim() : '';
-        const native = sidebarAgent(agentType) && typeof input.hostProjectId === 'string'
+        const native = supportsSidebarProject(agentType) && typeof input.hostProjectId === 'string'
             ? this.store.sidebarCatalog(agentType)?.project(input.hostProjectId) : undefined;
         if (sidebarAgent(agentType) && !native) throw new Error(agentType==='codex-cli' ? 'Select a ChatGPT project' : 'Select an Antigravity project');
+        if (agentType === 'workbuddy' && input.hostProjectId !== undefined && !native)
+            throw new Error('Select a verified WorkBuddy project or group');
         if (agentType === 'grok-build' && requestedRoot.endsWith('.code-workspace'))
             throw new Error('Select a single-folder workspace in Grok Build');
         if (typeof input.workspaceKey === 'string' && ['grok-build', 'doubao-work', 'opencode-v1', 'opencode-v2'].includes(agentType)) {
@@ -608,7 +620,9 @@ export class PluginService {
             const verified = native && this.store.sidebarCatalog(agentType)?.project(native.id);
             if (native && (!verified || verified.root !== native.root || verified.name !== native.name))
                 throw new Error('Sidebar project changed; refresh the project list');
-            if (contextToken && (!current || native && this.store.sidebarForSession(agentType, current.nativeSessionId)?.id !== native.id))
+            const currentProject = current && this.store.projectIdentity(agentType, current.nativeSessionId);
+            if (contextToken && (!current || supportsSidebarProject(agentType)
+                && (currentProject === null || currentProject?.id !== native?.id)))
                 throw new Error('The current user turn ended or project identity changed');
             if (this.config.revision !== revision)
                 throw new Error('The cloud connection changed; rebind the project');
@@ -714,7 +728,7 @@ export class PluginService {
         const context = verified && this.store.creation.get(verified.token);
         if (!context) return fail('CONTEXT_MISSING', 'Valid current-session creation context is missing');
         const { root, name, hostProjectId } = this.dialogProject(context);
-        if (sidebarAgent(context.agentType) && !hostProjectId) return fail('CONTEXT_MISSING', 'This session does not belong to a sidebar project');
+        if (!name) return fail('CONTEXT_MISSING', 'This session does not have a verified project or directory');
         const spaceName = (input.name as string | undefined)?.trim() || (hostProjectId ? name : basename(resolve(root)) || root);
         const request = JSON.stringify({ name: spaceName });
         // Earlier receipts also stored domain, which is no longer part of the cloud request.
@@ -850,13 +864,12 @@ export class PluginService {
         if (await this.doubao.verifies(identity)) return this.store.creation.get(token);
     }
     private dialogProject(context: CreationContext): { root: string; name: string; hostProjectId?: string } {
-        if (sidebarAgent(context.agentType)) {
-            const project = this.store.sidebarForSession(context.agentType, context.nativeSessionId);
-            return project ? { root: project.root, name: project.name, hostProjectId: project.id } : { root: context.cwd, name: '' };
-        }
+        const native = this.store.projectIdentity(context.agentType, context.nativeSessionId);
+        if (native) return { root: native.root, name: native.name, hostProjectId: native.id };
+        if (native === null) return { root: context.cwd, name: '' };
         const root = resolve(context.cwd);
         const project = this.store.projectForDirectory(root);
-        return { root, name: String(project?.name ?? basename(root)) };
+        return { root, name: project?.name ?? (basename(root) || root) };
     }
     async bindDialog(input: { context?: unknown; spaceId?: unknown }): Promise<BindResult> {
         const fail = (status: BindResult['status'], message: string): BindResult => ({ ok: false, status, data: null, error: { message } });
@@ -867,16 +880,18 @@ export class PluginService {
         if (!context) return fail('CONTEXT_MISSING', 'Valid current-session binding identity is missing');
         const spaceId = input.spaceId.trim();
         const { root, name, hostProjectId } = this.dialogProject(context);
-        if (sidebarAgent(context.agentType) && !hostProjectId) return fail('CONTEXT_MISSING', 'This session does not belong to a sidebar project');
+        if (!name) return fail('CONTEXT_MISSING', 'This session does not have a verified project or directory');
         const scope = this.store.memory.all().find(item => item.agentType === context.agentType &&
-            (hostProjectId ? item.projectId === sidebarKey(context.agentType, hostProjectId) : item.root === resolve(root)));
+            (hostProjectId ? item.projectId === sidebarKey(context.agentType, hostProjectId) : !sidebarProject(item.projectId) && item.root === resolve(root)));
         const binding = scope && this.store.binding(scope.id);
         if (binding && binding.connectionId !== connectionIdentity(this.config.value) && binding.status !== 'unbound')
             return fail('UNAVAILABLE', 'A binding cannot switch cloud connections');
         if (scope && binding?.spaceIds.includes(spaceId)) {
             try { await this.spaceAccess.require(spaceId); }
             catch (error) { return fail('UNAVAILABLE', this.error(error)); }
-            if (!await this.projectContext(input.context) || hostProjectId && this.store.sidebarForSession(context.agentType, context.nativeSessionId)?.id !== hostProjectId
+            const current = await this.projectContext(input.context);
+            const currentProject = current && this.store.projectIdentity(context.agentType, current.nativeSessionId);
+            if (!current || supportsSidebarProject(context.agentType) && (currentProject === null || currentProject?.id !== hostProjectId)
                 || !this.store.binding(scope.id)?.spaceIds.includes(spaceId))
                 return fail('CONTEXT_MISSING', 'Project binding or session changed');
             const space = this.store.spaces(scope.id).find(item => item.spaceId === spaceId);
@@ -926,7 +941,7 @@ export class PluginService {
         if (!projectKey && !this.store.row('SELECT id FROM projects WHERE root=?', root)) {
             try { root = realpathSync(root); } catch { /* Keep the host's absolute path when the directory is unavailable. */ }
         }
-        const members = sidebarAgent(context.agentType) && !projectKey ? [] : this.store.directoryBindings.members(root, projectKey);
+        const members = project.name ? this.store.directoryBindings.members(root, projectKey) : [];
         const bindings = this.store.rows(`SELECT objectId AS scopeId,spaceId,name,status FROM bindings
             WHERE objectId IN (SELECT value FROM json_each(?)) AND spaceId IS NOT NULL
             AND (? IS NULL OR connectionId=?) ORDER BY rowid`,
@@ -1230,7 +1245,7 @@ export class PluginService {
         this.store.db.prepare('UPDATE sessions SET overviewDelivered=0 WHERE agentType=? AND nativeSessionId=?').run(event.agentType, event.nativeSessionId);
         await Promise.all(scope.spaceIds.map(spaceId => this.refreshOverview(scope.id, spaceId, budget)));
         if (this.closed || !this.store.matchesConnection(scope.connectionId) || this.store.memory.get(scope.id)?.enabledAt !== scope.enabledAt
-            || sidebarAgent(event.agentType) && this.store.memory.resolve(event.agentType, event.cwd, true, event.nativeSessionId)?.id !== scope.id) return empty;
+            || supportsSidebarProject(event.agentType) && this.store.memory.resolve(event.agentType, event.cwd, true, event.nativeSessionId, event.parentNativeSessionId)?.id !== scope.id) return empty;
         const session = known ? this.store.session(String(known.id)) : undefined;
         let result = { ...empty, sessionId: session?.id ?? '', conversationId: session?.currentTurnId ?? null };
         // A resume may retain the current turn's recall, but never starts another search.
@@ -1327,7 +1342,7 @@ export class PluginService {
         const assertSnapshot = bindingSnapshot(this, scope);
         const assertBindings = () => {
             assertSnapshot();
-            if (sidebarAgent(session.agentType) && this.store.memory.forSession(session)?.id !== scope.id)
+            if (supportsSidebarProject(session.agentType) && this.store.memory.forSession(session)?.id !== scope.id)
                 throw new ReadFailure(failure('NOT_BOUND', 'Project scope changed'));
         };
         try {
@@ -1459,7 +1474,7 @@ export class PluginService {
                 this.deliveries.request(String(delivery.sessionId), String(delivery.spaceId), JSON.parse(String(delivery.messages)), userId),
                 this.deliveryContext(delivery), { beforeSend: async () => {
                     const session = this.store.session(String(delivery.sessionId));
-                    if (session && sidebarAgent(session.agentType) && this.store.memory.forSession(session)?.id !== delivery.objectId)
+                    if (session && supportsSidebarProject(session.agentType) && this.store.memory.forSession(session)?.id !== delivery.objectId)
                         throw Object.assign(new Error('会话所属项目与上传目标不一致，保留原快照'), { projectChanged: true, uncertain: false });
                 } });
             if (data.success !== true || typeof data.task_id !== 'string' || !data.task_id.trim()) throw Object.assign(new Error('上传缺少接收确认或task_id'), { uncertain: true });

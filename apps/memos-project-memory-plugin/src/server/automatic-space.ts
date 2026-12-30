@@ -1,4 +1,4 @@
-import { sidebarAgent, sidebarKey } from '../adapters/_shared/sidebar-project.ts';
+import { sidebarKey, supportsSidebarProject } from '../adapters/_shared/sidebar-project.ts';
 import { directoryKey } from '../storage/directory-bindings.ts';
 import type { CodexProject } from '../adapters/codex-cli/projects.ts';
 import type { SpaceAccess } from './space-access.ts';
@@ -54,8 +54,8 @@ export class AutomaticSpace {
         if (!profile || !await adapterInstalled(profile, { home: this.home }) || this.closed) return;
         if (connectionError(config.value)) return;
         const host = this.store.row('SELECT cwd FROM create_hosts WHERE agentType=? AND nativeSessionId=?', identity.agentType, identity.nativeSessionId);
-        const native = this.store.sidebarForSession(identity.agentType,identity.nativeSessionId, identity.parentNativeSessionId);
-        if (sidebarAgent(identity.agentType) && !native) return;
+        const native = this.store.projectIdentity(identity.agentType, identity.nativeSessionId, identity.parentNativeSessionId);
+        if (native === null) return;
         const root = native?.root ?? resolve(String(host?.cwd ?? identity.cwd));
         const projectKey = directoryKey(root, native && sidebarKey(identity.agentType, native.id));
         if (!projectKey) return;
@@ -79,7 +79,7 @@ export class AutomaticSpace {
             // The winning adapter may have registered a different native project.
             if (!this.closed && connectionIdentity(config.value) === connection
                 && !this.store.revokedSession(identity.agentType, identity.nativeSessionId)
-                && (!native || this.sameProject(identity, native))) {
+                && (!supportsSidebarProject(identity.agentType) || this.sameProject(identity, native))) {
                 this.join(identity, root, native, start);
             }
             return;
@@ -92,9 +92,9 @@ export class AutomaticSpace {
         return job.work;
     }
 
-    private sameProject(identity: CreationIdentity, original: CodexProject) {
-        const current = this.store.sidebarForSession(identity.agentType, identity.nativeSessionId);
-        return current?.id === original.id && current.root === original.root;
+    private sameProject(identity: CreationIdentity, original: CodexProject | undefined) {
+        const current = this.store.projectIdentity(identity.agentType, identity.nativeSessionId, identity.parentNativeSessionId);
+        return original ? current?.id === original.id && current.root === original.root : current === undefined;
     }
 
     private join(identity: CreationIdentity, root: string, native: CodexProject | undefined, start: string) {
@@ -168,7 +168,7 @@ export class AutomaticSpace {
             if (!await adapterInstalled(profile, { home: this.home }) || this.closed
                 || connectionIdentity(config.value) !== connection) return;
             const target = spaceId;
-            if (native && !this.sameProject(identity, native)) return;
+            if (supportsSidebarProject(agentType) && !this.sameProject(identity, native)) return;
             const replacement = store.revokedProject(agentType, root, nativeSessionId);
             this.history.bind(scopeId, target, () => {
                 const claim = store.row('SELECT name,pendingSpaceId,triggerSession,triggerTurn,triggerAt FROM bindings WHERE objectId=? AND spaceId IS NULL AND connectionId=?', scopeId, connection);

@@ -1073,7 +1073,11 @@ function openProjectSpaces(project, trigger) {
   header.append(heading, close); dialog.append(header, body);
   let spaces = [], active = true;
   const showNotice = (message, error = false) => { setText(notice, errorText(message)); notice.hidden = false; notice.className = error ? 'notice error' : 'notice'; };
-  heading.append(el('p', project.agentType === 'antigravity-app' ? t("解绑只影响当前 Antigravity 项目。") : project.agentType === 'codex-cli' ? t("解绑只影响当前 ChatGPT 项目。") : t("解绑会同步影响同目录下共享绑定的 Agent。"), 'hint'));
+  const unbindHint = project.agentType === 'workbuddy' && project.projectId?.startsWith('workbuddy-scope:')
+    ? t("解绑只影响当前 WorkBuddy 项目或分组。")
+    : project.agentType === 'antigravity-app' ? t("解绑只影响当前 Antigravity 项目。")
+      : project.agentType === 'codex-cli' ? t("解绑只影响当前 ChatGPT 项目。") : t("解绑会同步影响同目录下共享绑定的 Agent。");
+  heading.append(el('p', unbindHint, 'hint'));
   const copySpace = async spaceId => {
     try { await navigator.clipboard.writeText(spaceId); showNotice(t("Space ID 已复制。")); }
     catch { showNotice(t("复制失败，请手动选择 Space ID 复制。"), true); }
@@ -1119,7 +1123,9 @@ function projectOptionKey(project) { return project.hostProjectId ?? project.wor
 function projectPickerCopy(agentType) {
   if (['codex-cli','antigravity-app','doubao-work'].includes(agentType))
     return { label: t("项目"), select: t("选择项目"), empty: t("未发现项目") };
-  if (['grok-build', 'cursor-cli', 'workbuddy'].includes(agentType))
+  if (agentType === 'workbuddy')
+    return { label: t("项目、分组或工作目录"), select: t("选择工作区"), empty: t("未发现工作区") };
+  if (['grok-build', 'cursor-cli'].includes(agentType))
     return { label: t("工作区"), select: t("选择工作区"), empty: t("未发现工作区") };
   return { label: t("工作目录"), select: t("选择工作目录"), empty: t("未发现工作目录") };
 }
@@ -1127,7 +1133,8 @@ function displayProjectOptions(agentType, projects) {
   const form = $('#project-form'), selected = projectSelections.get(agentType);
   const bindings = (state.bindings ?? []).filter(scope => scope.agentType === agentType);
   projectOptions = projects.map(project => {
-    const binding = bindings.find(scope => project.hostProjectId ? scope.projectId === project.id : scope.root === project.root);
+    const binding = bindings.find(scope => project.hostProjectId ? scope.projectId === project.id
+      : scope.root === project.root && !scope.projectId?.startsWith('workbuddy-scope:'));
     if (!binding || project.workspaceFile || project.bindingUnavailable) return project;
     const bindingStatus = binding.spaceIds.length ? 'bound' : binding.bindingStatus ?? project.bindingStatus ?? 'unbound';
     return { ...project, spaceIds: binding.spaceIds, bindingStatus };
@@ -1137,7 +1144,9 @@ function displayProjectOptions(agentType, projects) {
   const options = [el('option', !agentType ? t("先选择 Agent") : projects.length ? copy.select : projectCache.has(agentType) ? copy.empty : t("正在读取项目…"))];
   options[0].value = '';
   for (const project of projectOptions) {
-    const location = project.root || t(project.bindingUnavailable === 'multiple-directories' ? "多个工作目录" : "无本地路径");
+    const location = agentType === 'workbuddy' && project.hostProjectId
+      ? t(project.hostProjectId.startsWith('group:') ? "分组" : "项目")
+      : project.root || t(project.bindingUnavailable === 'multiple-directories' ? "多个工作目录" : "无本地路径");
     const detail = t(' · {0}{1}', location, project.spaceIds?.length ? t('（已绑定）') : '');
     options.push(namedOption(projectOptionKey(project), project.name, detail));
   }
@@ -1257,13 +1266,14 @@ function updateProjectSelection() {
   }[project?.bindingUnavailable ?? project?.bindingStatus];
   setText($('#project-space-help'), help);
   $('#project-space-help').hidden = !help;
-  attr(form.elements.spaceName, 'placeholder', ['codex-cli','antigravity-app'].includes(form.elements.agentType.value)
+  attr(form.elements.spaceName, 'placeholder', project?.hostProjectId || ['codex-cli','antigravity-app'].includes(form.elements.agentType.value)
     ? t("留空使用项目名称") : t("留空使用项目文件夹名"));
 }
 function projectSpaceLimitReached(input) {
   const project = projectOptions.find(project => projectOptionKey(project) === (input.hostProjectId ?? input.workspaceKey ?? input.root));
   const binding = state.bindings.find(scope => scope.agentType === input.agentType &&
-    (input.hostProjectId ? scope.projectId === project?.id : scope.root === input.root));
+    (input.hostProjectId ? scope.projectId === project?.id
+      : scope.root === input.root && !scope.projectId?.startsWith('workbuddy-scope:')));
   if (binding?.spaceIds.length >= 20 && !binding.spaceIds.includes(input.spaceId)) {
     window.alert(String(t("单个项目绑定空间不能超过20个")));
     return true;
