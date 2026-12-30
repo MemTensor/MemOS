@@ -73,7 +73,7 @@ EMBEDDING_DIMENSION=1024
 MOS_RERANKER_BACKEND=cosine_local
 
 # Neo4j 连接 URI
-# 可选值: neo4j-community | neo4j | nebular | polardb
+# 可选值: neo4j-community | neo4j | nebular | polardb | postgres | hydradb
 NEO4J_BACKEND=neo4j-community
 # 当 backend=neo4j* 时必须
 NEO4J_URI=bolt://localhost:7687
@@ -138,7 +138,7 @@ EMBEDDING_DIMENSION=1024
 MOS_RERANKER_BACKEND=cosine_local
 
 # Neo4j 连接 URI
-# 可选值: neo4j-community | neo4j | nebular | polardb
+# 可选值: neo4j-community | neo4j | nebular | polardb | postgres | hydradb
 NEO4J_BACKEND=neo4j-community
 # 当 backend=neo4j* 时必须
 NEO4J_URI=bolt://localhost:7687

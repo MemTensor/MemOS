@@ -100,9 +100,10 @@ graph.add_node(
 ````
 ### 当前的后端:
 
-| 后端 | 状态 | 文件       |
-| ------- | ------ | ---------- |
-| Neo4j   | Stable | `neo4j.py` |
+| 后端 | 状态 | 文件          |
+| ------- | ------ | ------------- |
+| Neo4j   | Stable | `neo4j.py`    |
+| HydraDB | New    | `hydradb.py`  |
 
 ## 单库多租户（Shared DB, Multi-Tenant）
 
@@ -174,6 +175,14 @@ config = GraphDBConfigFactory(
 /neo4j_example.example_complex_shared_db(db_name="paper",
 community=True)`
 ::
+
+## HydraDB
+
+后端标识：`hydradb`。
+
+HydraDB 把图存在兼容 S3 的对象存储里，并通过 Bolt 提供查询。向量放在配置的 `vec_db` 中，和 `neo4j-community` 一样。HydraDB 的节点 id 是整数，MemOS 的字符串 id 会做成稳定哈希，原字符串保存在 `memos_id`。HydraDB 没有全文索引和向量索引：关键词检索是有上限的子串扫描；`IN`、`CONTAINS`、`IS NULL` 这些它表达不了的过滤在分页读出之后于进程内完成。参见 `src/memos/graph_dbs/hydradb.py` 和 `examples/basic_modules/hydradb_example.py`。
+
+`password` 是 HydraDB 的 bearer token，`db_name` 是 graph id（默认 `default`）。
 
 ## 扩展
 

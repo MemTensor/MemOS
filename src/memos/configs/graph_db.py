@@ -103,6 +103,56 @@ class Neo4jCommunityGraphDBConfig(Neo4jGraphDBConfig):
         return self
 
 
+class HydraDBGraphDBConfig(BaseConfig):
+    """HydraDB graph plus an external vector DB.
+
+    Bolt authentication is bearer-token auth: ``password`` is the token and
+    ``user`` can be any non-empty name. ``db_name`` is the HydraDB graph id
+    (the Bolt ``database``), default ``default``. Tenants share that graph and
+    are isolated by ``user_name``, same as neo4j-community. There is no
+    multi-database mode and no CREATE DATABASE.
+    """
+
+    uri: str = Field(..., description="Bolt URI, for example bolt://127.0.0.1:7687")
+    user: str = Field(default="neo4j", description="Any non-empty Bolt username")
+    password: str = Field(..., description="Bearer token, sent as the Bolt password")
+    db_name: str = Field(default="default", description="HydraDB graph id (Bolt database)")
+    user_name: str = Field(..., description="Tenant id stored on every node and query")
+    use_multi_db: bool = Field(
+        default=False,
+        description="Must stay false. HydraDB isolates tenants with user_name.",
+    )
+    auto_create: bool = Field(
+        default=False,
+        description="Must stay false. HydraDB has no CREATE DATABASE.",
+    )
+    embedding_dimension: int = Field(default=768, description="Dimension of vector embeddings")
+    vec_config: VectorDBConfigFactory = Field(
+        ..., description="Vector DB config. HydraDB does not store embeddings."
+    )
+    metadata_scan_limit: int = Field(
+        default=4096,
+        ge=1,
+        le=1_000_000,
+        description=(
+            "Max nodes read per tenant for metadata, fulltext, and tag scans. "
+            "get_all_memory_items, export, clear, and delete are not capped by this."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def validate_hydradb(self):
+        if not self.user_name:
+            raise ValueError("HydraDB config requires user_name for logical isolation.")
+        if self.use_multi_db:
+            raise ValueError("HydraDB does not support use_multi_db=True.")
+        if self.auto_create:
+            raise ValueError("HydraDB has no CREATE DATABASE; leave auto_create=False.")
+        if not self.user:
+            raise ValueError("HydraDB Bolt username must be non-empty.")
+        return self
+
+
 class PolarDBGraphDBConfig(BaseConfig):
     """
     PolarDB-specific configuration.
@@ -271,6 +321,7 @@ class GraphDBConfigFactory(BaseModel):
     backend_to_class: ClassVar[dict[str, Any]] = {
         "neo4j": Neo4jGraphDBConfig,
         "neo4j-community": Neo4jCommunityGraphDBConfig,
+        "hydradb": HydraDBGraphDBConfig,
         "polardb": PolarDBGraphDBConfig,
         "postgres": PostgresGraphDBConfig,
     }

@@ -99,9 +99,10 @@ See src/memos/graph_dbs/base.py for full method docs.
 ````
 ### Current Backend:
 
-| Backend | Status | File       |
-| ------- | ------ | ---------- |
-| Neo4j   | Stable | `neo4j.py` |
+| Backend | Status | File          |
+| ------- | ------ | ------------- |
+| Neo4j   | Stable | `neo4j.py`    |
+| HydraDB | New    | `hydradb.py`  |
 
 ## Shared DB, Multi-Tenant Support
 
@@ -173,6 +174,39 @@ config = GraphDBConfigFactory(
 No blah blah, just go check the code:
 `examples/basic_modules/neo4j_example.example_complex_shared_db(db_name="paper", community=True)`
 :::
+
+## HydraDB
+
+Backend identifier: `hydradb`.
+
+HydraDB keeps the graph in S3-compatible object storage and speaks Bolt. MemOS stores embeddings in the configured `vec_db`, the same split as `neo4j-community`. Node ids in HydraDB are integers, so MemOS string ids are hashed and the original id is kept as `memos_id`. There is no fulltext or vector index in HydraDB: keyword search is a bounded substring scan, and filters HydraDB cannot express (`IN`, `CONTAINS`, `IS NULL`) run in the client after a paged read. See `src/memos/graph_dbs/hydradb.py` and `examples/basic_modules/hydradb_example.py`.
+
+```python
+config = GraphDBConfigFactory(
+    backend="hydradb",
+    config={
+        "uri": "bolt://127.0.0.1:7687",
+        "user": "neo4j",
+        "password": "local-development-token-32-bytes",
+        "db_name": "default",
+        "user_name": "alice",
+        "use_multi_db": False,
+        "auto_create": False,
+        "embedding_dimension": 768,
+        "vec_config": {
+            "backend": "qdrant",
+            "config": {
+                "path": "/tmp/hydradb-qdrant",
+                "collection_name": "hydradb_vec_db",
+                "vector_dimension": 768,
+                "distance_metric": "cosine",
+            },
+        },
+    },
+)
+```
+
+`password` is the HydraDB bearer token. `db_name` is the graph id.
 
 ## Extending
 

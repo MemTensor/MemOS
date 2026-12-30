@@ -56,6 +56,7 @@ memos:
     PREFERENCE_ADDER_MODE: "fast"
     MOS_ENABLE_SCHEDULER: "false"
     MOS_SCHEDULER_TOP_K: "10"
+    # neo4j-community | neo4j | polardb | postgres | hydradb
     NEO4J_BACKEND: "neo4j-community"
     NEO4J_DB_NAME: "neo4j"
     MOS_NEO4J_SHARED_DB: "false"
