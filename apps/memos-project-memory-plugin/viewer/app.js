@@ -752,7 +752,7 @@ function renderMemoryTable(placeholder = t("暂无云端 Topic")) {
     for (const item of group) {
       const row = el('tr'), title = el('td');
       if (item === first) row.append(space);
-      const opener = el('button', item.topic_name || topicId(item), 'text-button memory-topic-link');
+      const opener = el('button', item.topic_name || topicId(item), 'memory-topic-link');
       opener.type = 'button'; attr(opener, 'aria-haspopup', 'dialog');
       attr(opener, 'data-memory-key', 'topic-' + item.space_id + '/' + topicId(item));
       opener.addEventListener('click', () => openMemoryTopic(item, opener));

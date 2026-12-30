@@ -496,6 +496,7 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
     assert.equal(rows[0]!.children[0]!.getAttribute('rowspan'), '2');
     assert.equal(rows[0]!.children[2]!.textContent,'真正摘要');
     assert.equal(rows[1]!.children[1]!.textContent,'—');
+    assert.equal(rows[0]!.querySelector('button')?.className, 'memory-topic-link');
     await h.click('#all-memory-topics','第一项');
     assert.equal(h.node('#memory-topic-id').textContent,'a1');
     assert.match(h.node('#memory-created').textContent,/2026/);
