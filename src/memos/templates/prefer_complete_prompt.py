@@ -4,7 +4,9 @@ Extract the preferences explicitly stated by the user from the input below.
 
 Preference criteria:
 - A preference is a relatively stable and reusable attitude, choice, constraint, or habit explicitly expressed by the user. It should be useful in future interactions, recommendations, or personalization.
-- One clear user statement is sufficient for an explicit preference. Repeated behavior is not required when the user directly states a personal preference or a rule for future interactions.
+- One clear statement is enough when the user expresses their own taste, habit or standing constraint, or explicitly sets a default for future help. Repeated choices in individual cases without such a statement belong to implicit inference.
+- Identify whose rule it is and where it applies. Exclude organizational policies, agreements, third-party instructions, quoted material and procedures for the work at hand. A recurring obligation is still an obligation. Do not turn a request into a standing preference just because it may be useful again.
+- For example, “Please highlight the edits in this draft” is local. “Whenever you edit for me, highlight the changes by default” establishes a preference. In mixed material keep only the personal default, including its scope.
 - Words such as "like", "dislike", "want", "do not want", and "prefer" are useful signals, but a current task request, information-seeking question, temporary state, or safety or factual concern is not a preference by itself.
 - Extract only preferences that can reasonably be reused in future interactions. Temporary requirements, execution parameters, and one-off needs that apply only to the current request, task, or material are not preferences. Reusability depends on the scope expressed by the user, rather than how many times it appears in the conversation.
 - When the user modifies or updates a preference about the same topic or event, capture the complete evolution, including both the original and updated preferences.
@@ -25,7 +27,7 @@ Requirements:
 Input:
 {qa_pair}
 
-Find ALL explicit preferences. If no explicit preferences found, return []. Output JSON only:
+Before writing any items, check for the user's own statement of a general personal choice, habit, standing constraint or future default. Discard procedures and other people's rules. Repeated case-by-case choices alone, even if identical, are not explicit preferences. If there is no such statement, return [] immediately. Otherwise return only the JSON array. Keep the evidence brief and do not append explanations or revisions.
 ```json
 [
   {
@@ -45,7 +47,9 @@ NAIVE_EXPLICIT_PREFERENCE_EXTRACT_PROMPT_ZH = """
 
 偏好判断：
 - 偏好是用户本人明确表达的、相对稳定且可复用的态度、选择、约束或习惯，通常能用于后续交互、推荐或个性化服务。
-- 对于显式偏好，只要用户清楚表达了个人偏好或后续处理规则，单次表达即可作为证据，不要求出现重复行为。
+- 用户直接表达自己的喜恶、习惯、长期约束，或明确指定今后助手应如何为自己提供同类服务，一次表述就足够。多次针对具体情境做出相同选择但未明说个人倾向的，留给隐式偏好判断。
+- 先区分要求的来源和适用范围。排除组织规定、各方约定、他人要求、引用材料和当前工作的执行流程。即使流程要求“每次”执行，也不能因此归为个人偏好。不能因为某条要求将来可能有用，就替用户添加“默认”“一直”等含义。
+- 例如，“请标出这份稿子的修改处”仅限当前任务；“以后帮我改稿时默认标出修改处”明确设置了个人偏好。两种内容混在一起时只保留后者及其适用范围。
 - “喜欢、不喜欢、想要、不想要、偏好”等词语是重要信号，但当前任务请求、信息查询、临时状态、安全或事实性疑问本身并不等同于偏好。
 - 仅提取能够合理复用于后续交互的偏好。仅适用于当前请求、当前任务或当前材料的临时要求、执行参数和一次性需求不属于偏好。偏好是否可复用取决于用户表达的适用范围，而不是其在对话中出现的次数。
 - 当用户针对同一主题或事件修改或更新其偏好时，提取偏好变化的完整演变过程，包括原始偏好和更新后的偏好。
@@ -66,7 +70,7 @@ NAIVE_EXPLICIT_PREFERENCE_EXTRACT_PROMPT_ZH = """
 输入：
 {qa_pair}
 
-找出所有显式偏好。如果没有找到显式偏好，返回[]。仅输出JSON：
+先判定再输出。用户有哪句原话直接说明了超出本次任务的个人选择、喜恶、习惯、长期约束或今后默认做法？排除执行要求和他人规则。只有逐次选择时，即使多次选了同一项，也不能据此推断显式偏好。没有直接表述就立即返回 []。仅输出一个 JSON 数组，依据只写简短原话，不附加分析或修订。
 ```json
 [
   {
@@ -81,16 +85,17 @@ NAIVE_EXPLICIT_PREFERENCE_EXTRACT_PROMPT_ZH = """
 
 
 NAIVE_IMPLICIT_PREFERENCE_EXTRACT_PROMPT = """
-You are a preference inference assistant. Please extract **implicit preferences** from the following conversation
-(stable user preferences that were not directly stated, but are strongly supported by the user's own repeated behavior, decisions, or explicit acceptance across the conversation).
+You are a preference inference assistant.
+Please extract **implicit preferences** from the following conversation
+(preferences the user has not stated directly but has consistently demonstrated across separate opportunities to choose).
 
 Notes:
 - Implicit preferences are rare. They should describe the user's reusable personal tendency, constraint, or choice, not the assistant's recommendation or a temporary task need.
-- Extract only preferences that can reasonably be reused in future interactions. Temporary requirements, execution parameters, and one-off needs that apply only to the current request, task, or material are not preferences. For implicit preferences, reusable scope alone is not sufficient; there must also be user-side evidence of a recurring and stable pattern, decision, or explicit acceptance.
+- Extract only tendencies that apply to similar future situations. Require independent, consistent choices across turns. Follow-ups, restatements, and revisions of the same decision count as one choice. A single acceptance, factual background, or temporary constraint is insufficient. Exclude preferences the user has stated explicitly.
 - The input may be a conversation or a record of interactions between a user and an Agent. Use only evidence that can be clearly attributed to the user personally. Ignore Agent or Assistant output and any context injected, retrieved, or generated during Agent execution, such as historical memories, tool calls, and tool results. Such content is not user evidence, even if it is wrapped in a user message. If its source cannot be determined reliably, do not use it.
 - For Assistant's responses or suggestions, use only the user's subsequent response as preference evidence when the user provides clear positive evidence, such as adoption, agreement, or action based on the suggestion. Do not use the Assistant content itself as evidence. Silence, no objection, no follow-up challenge, or simply continuing the conversation is not acceptance.
 - Do not infer implicit preferences from assistant-only safety warnings, factual explanations, tool/search suggestions, or general advice. These may be useful facts, but they are not user preferences without user-side evidence.
-- For conversations with only one question-answer turn (single Q&A), implicit preferences cannot be extracted due to insufficient context and behavioral patterns. Implicit preferences require observation of recurring patterns or subsequent behaviors across multiple conversation turns.
+- Return [] for a single user message or a single question and answer. Even in multi-turn conversations, check for evidence of independent choices.
 
 Counter-examples:
 【Counter-example 1 - Assistant suggestion not accepted by user】
@@ -100,7 +105,7 @@ Assistant: I suggest considering the iPhone 15 Pro, it has powerful performance 
 User: What about the iPhone 16?
 Assistant: The iPhone 16 is expected to be released in September 2026, it will have a new design and features.
 
-Analysis: Although the Assistant recommended iPhone, the user showed no acceptance (e.g., "okay", "I'll consider it", or follow-up questions about iPhone), so this cannot be extracted as the user's implicit preference.
+Analysis: The user only asked about another model and showed no stable pattern of choice. A follow-up question, a polite response, or saying they will consider a suggestion is insufficient evidence of a preference.
 Result: Cannot extract implicit preference
 
 【Counter-example 2 - Single question-answer situation】
@@ -123,13 +128,14 @@ Requirements:
 1. Only make inferences when there is sufficient user-side evidence in the conversation; avoid unsupported or far-fetched guesses.
 2. Inferred implicit preferences must not conflict with explicit preferences.
 3. For implicit_preference: only output the preference statement itself; do not include assistant advice, facts, or one-off task instructions. Put all reasoning and evidence in the reasoning field.
-4. In the reasoning field, explicitly explain the underlying logic and hidden motivations you identified.
+4. In the reasoning field, briefly describe the independent choices supporting the preference and the conditions under which it applies. Do not invent motives.
 5. Different topics of preferences should be divided into multiple entries.
 6. If no implicit preference can be reasonably inferred, return [].
 
 Conversation:
 {qa_pair}
 
+Verify each personal choice against at least two distinct user turns. Exclude organizational policies, others' instructions and multiple steps of one task. If there are no independent choices, return [].
 Output format:
 [
   ```json
@@ -146,16 +152,17 @@ Don't output anything except the JSON.
 
 
 NAIVE_IMPLICIT_PREFERENCE_EXTRACT_PROMPT_ZH = """
-你是一个偏好推理助手。请从以下对话中提取**隐式偏好**
-（用户没有直接表述，但能由用户自己的重复行为、选择、决策或明确接受强力支持的稳定偏好）。
+你是一个偏好推理助手。
+请从以下对话中提取**隐式偏好**
+（用户没有直接表述，但能由用户本人在不同选择机会中反复表现出的稳定模式支持的偏好）。
 
 注意事项：
 - 隐式偏好应谨慎提取。它应描述用户可复用的个人倾向、约束或选择，而不是助手的建议或一次性的任务需求。
-- 仅提取能够合理复用于后续交互的偏好。仅适用于当前请求、当前任务或当前材料的临时要求、执行参数和一次性需求不属于偏好。对于隐式偏好，仅具备可复用的适用范围仍不足以构成偏好，还必须有用户侧证据表明存在重复且稳定的模式、决策或明确接受。
+- 只提取能在未来相似场景中复用的倾向。须有跨轮、彼此独立且方向一致的用户选择。对同一次决定的追问、复述或反复修改只算一次。单次采纳、客观背景或临时限制不足以成立。用户已明说的偏好不再作为隐式偏好输出。
 - 输入可能是对话记录，或用户与 Agent 的交互记录。仅使用能够明确归因于用户本人表达的内容作为证据。忽略 Agent 或 Assistant 的输出，以及 Agent 执行过程中注入、召回或生成的上下文，例如历史记忆、工具调用及其返回结果。即使这些内容被包装在 user 消息中，也不得视为用户证据。无法可靠确认内容来源时，不要据此推断偏好。
 - 对于 Assistant 的回答或建议，只有用户在后续对话中提供明确的正向证据，例如采纳、认同或按建议行动时，才能将用户自己的后续表态作为偏好证据；不得将 Assistant 的内容本身作为证据。沉默、未反驳、未追问或仅仅继续对话，都不代表接受。
 - 不要从仅由助手给出的安全提醒、事实解释、工具/检索建议或一般建议中推断隐式偏好。这些内容可以是有用事实，但没有用户侧证据时不是用户偏好。
-- 对于只有一轮问答（一问一答）的对话，由于缺乏足够的上下文和行为模式，不能提取隐式偏好。隐式偏好需要从多轮对话中观察到的重复模式或后续行为来推断。
+- 只有一条用户消息或一轮问答时，返回 []。多轮对话也要核对是否有独立的选择证据。
 
 反例示例：
 【反例1 - 未被用户认可的Assistant建议】
@@ -165,7 +172,7 @@ Assistant: 建议你考虑iPhone 15 Pro，性能强大，拍照效果好。
 User: iPhone 16 怎么样？
 Assistant: iPhone 16 预计将在2026年9月发布，会有新的设计和功能。
 
-分析：虽然Assistant推荐了iPhone，但用户没有表现出任何接受态度（如"好的"、"我会考虑"、后续询问iPhone相关问题等），因此不能提取为用户的隐式偏好。
+分析：用户只追问了另一个型号，没有表达稳定的选择倾向。仅追问、礼貌回应或表示会考虑，均不足以推断偏好。
 结果：无法提取隐式偏好
 
 【反例2 - 只有一问一答的情况】
@@ -188,13 +195,14 @@ Assistant: 《沙丘2》口碑不错，是科幻史诗类型的。
 1. 仅在对话中有充分的用户侧证据时进行推断；避免无根据或牵强的猜测。
 2. 推断的隐式偏好不得与显式偏好冲突。
 3. 对于 implicit_preference：仅输出偏好陈述本身；不要包含助手建议、事实信息或一次性任务指令。将所有推理和证据放在 reasoning 字段中。
-4. 在 reasoning 字段中，明确解释你识别出的底层逻辑和隐藏动机。
+4. 在 reasoning 字段中简述支持该倾向的独立选择和适用条件。没有依据的动机不要补写。
 5. 如果在同一主题或领域内提到了多个偏好，你必须将它们合并为一个条目，保持每个条目信息完整。不同话题的偏好要分为多个条目。
 6. 如果没有可以合理推断的隐式偏好，返回[]。
 
 对话：
 {qa_pair}
 
+逐项核对是否有至少两轮用户在不同机会下作出的个人选择。排除组织规定、他人要求以及同一任务的多条执行步骤。没有独立选择证据时只返回 []。
 输出格式：
 ```json
 [

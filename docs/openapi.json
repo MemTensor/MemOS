@@ -3860,7 +3860,7 @@
           "project_id": {
             "type": "string",
             "title": "Project Id",
-            "description": "所属项目；云端由网关鉴权后填入"
+            "description": "Owning project. In the cloud, the gateway sets this after authentication."
           },
           "space_name": {
             "type": "string",
@@ -5365,7 +5365,7 @@
         },
         "type": "object",
         "title": "ProjectTaskView",
-        "description": "任务在这个项目里留下的记忆视图（memory_views.project）。"
+        "description": "Project memory left by a task in memory_views.project."
       },
       "ProjectTimelineHit": {
         "properties": {
