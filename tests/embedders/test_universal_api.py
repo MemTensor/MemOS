@@ -252,8 +252,6 @@ class TestUniversalAPIEmbedderFallback:
 
 
 def test_query_deadline_bounds_http_without_changing_the_shared_client():
-    from time import monotonic
-
     from memos.embedders.base import embedding_deadline
 
     with patch("memos.embedders.universal_api.OpenAIClient") as factory:
@@ -262,9 +260,15 @@ def test_query_deadline_bounds_http_without_changing_the_shared_client():
         for instance in (client, scoped):
             instance.embeddings.create.return_value = _mock_embedding_response()
         embedder = UniversalAPIEmbedder(_make_config())
-        with embedding_deadline(monotonic() + 0.23):
+        # Simulate two reads in the same clock tick, including subtraction roundoff.
+        with (
+            patch("memos.embedders.base.time.monotonic", return_value=512.0),
+            embedding_deadline(512.23),
+        ):
             embedder.embed(["query"])
         client.with_options.assert_called_once_with(max_retries=0)
-        assert 0 < scoped.embeddings.create.call_args.kwargs["timeout"] <= 0.23
+        assert scoped.embeddings.create.call_args.kwargs["timeout"] == pytest.approx(
+            0.23, abs=1e-12
+        )
         embedder.embed(["write"])
         assert client.embeddings.create.call_args.kwargs["timeout"] == 5
