@@ -5,6 +5,7 @@ import re
 import uuid
 
 from datetime import datetime, timezone
+from threading import Lock
 from typing import TYPE_CHECKING, Any, Literal
 
 from tenacity import retry, stop_after_attempt, wait_random_exponential
@@ -64,6 +65,32 @@ FEEDBACK_PROMPT_DICT = {
 }
 
 logger = get_logger(__name__)
+
+
+def _in_feedback_project(item: TextualMemoryItem, project_id: str | None) -> bool:
+    """Scoped feedback must never replace an unowned or another project's memory."""
+    if project_id is None:
+        return True
+    owner = getattr(item.metadata, "project_id", None)
+    return owner not in (None, "") and str(owner) == project_id
+
+
+class _FeedbackWrites:
+    """Deduplicate final writes across parallel judgements in one cube and request."""
+
+    def __init__(self) -> None:
+        self._lock = Lock()
+        self._seen: set[tuple[str, str | None, str]] = set()
+
+    def claim(self, op: dict, fallback: str) -> bool:
+        action = op["operation"].lower()
+        target = op["id"] if action == "update" else None
+        key = (action, target, op.get("text") or fallback)
+        with self._lock:
+            if key in self._seen:
+                return False
+            self._seen.add(key)
+            return True
 
 
 class MemFeedback(BaseMemFeedback):
@@ -142,13 +169,23 @@ class MemFeedback(BaseMemFeedback):
                 results.extend([[0.0] * dim for _ in range(len(batch))])
         return results
 
-    def _pure_add(self, user_name: str, feedback_content: str, feedback_time: str, info: dict):
+    def _pure_add(
+        self,
+        user_name: str,
+        feedback_content: str,
+        feedback_time: str,
+        info: dict,
+        project_id: str | None = None,
+    ):
         """
         Directly add new memory
         """
         scene_data = [[{"role": "user", "content": feedback_content, "chat_time": feedback_time}]]
         memories = self.mem_reader.get_memory(scene_data, type="chat", info=info)
         to_add_memories = [item for scene in memories for item in scene]
+        if project_id is not None:
+            for item in to_add_memories:
+                item.metadata.project_id = project_id
         added_ids = self._retry_db_operation(
             lambda: self.memory_manager.add(to_add_memories, user_name=user_name, use_batch=False)
         )
@@ -279,7 +316,6 @@ class MemFeedback(BaseMemFeedback):
         user_id: str,
         user_name: str,
         async_mode: str = "sync",
-        operation: dict | None = None,
     ) -> dict:
         """
         Individual update operations
@@ -293,10 +329,6 @@ class MemFeedback(BaseMemFeedback):
             and old_memory_item.metadata.file_ids
             else None
         )
-        if operation and "text" in operation and operation["text"]:
-            new_memory_item.memory = operation["text"]
-            new_memory_item.metadata.embedding = self._batch_embed([operation["text"]])[0]
-
         if getattr(self.mem_reader, "memory_version_switch", "off") != "on":
             if memory_type == "WorkingMemory":
                 fields = {
@@ -379,8 +411,6 @@ class MemFeedback(BaseMemFeedback):
                 )
             if getattr(new_memory_item.metadata, "embedding", None) is not None:
                 updated_item.metadata.embedding = new_memory_item.metadata.embedding
-            if updated_item.metadata.memory_type == "PreferenceMemory":
-                updated_item.metadata.preference = updated_item.memory
             updated_fields = {
                 "memory": updated_item.memory,
                 "key": updated_item.metadata.key,
@@ -395,6 +425,8 @@ class MemFeedback(BaseMemFeedback):
                 ],
                 "covered_history": old_memory_item.id,
             }
+            if updated_item.metadata.memory_type == "PreferenceMemory":
+                updated_fields["preference"] = updated_item.memory
             archived_item = None
             archived_metadata = None
 
@@ -458,11 +490,15 @@ class MemFeedback(BaseMemFeedback):
         history_str: str,
         chat_history_list: list,
         info: dict,
+        *,
+        writes: _FeedbackWrites | None = None,
     ):
         """Modify memory at the semantic level"""
         lang = detect_lang("".join(memory_item.memory))
         template = FEEDBACK_PROMPT_DICT["compare"][lang]
-        if current_memories == []:
+        # Each correction runs concurrently and must own its recall list.
+        current_memories = list(current_memories)
+        if not current_memories:
             user_indices = [i for i, d in enumerate(chat_history_list) if d["role"] == "user"]
             if user_indices:
                 last_user_index = max(user_indices)
@@ -483,6 +519,10 @@ class MemFeedback(BaseMemFeedback):
             current_memories = [
                 item for item in current_memories if self._info_comparison(item, info, include_keys)
             ]
+        project_id = getattr(memory_item.metadata, "project_id", None)
+        current_memories = [
+            item for item in current_memories if _in_feedback_project(item, project_id)
+        ]
         operations = []
         if not current_memories:
             operations = [{"operation": "ADD"}]
@@ -531,7 +571,9 @@ class MemFeedback(BaseMemFeedback):
             standard_operations = self.standard_operations(all_operations, current_memories)
             operations = self.filter_fault_update(standard_operations)
 
-        logger.info(f"[Feedback Core Operations]: {operations!s}")
+        writes = writes or _FeedbackWrites()
+        operations = [op for op in operations if writes.claim(op, memory_item.memory)]
+        logger.info("[Feedback Core Operations] %s", operations)
 
         if not operations:
             return {"record": {"add": [], "update": []}}
@@ -540,16 +582,35 @@ class MemFeedback(BaseMemFeedback):
         update_results = []
         id_to_item = {item.id: item for item in current_memories}
 
+        # A single judgement can yield several distinct ADD and UPDATE texts.
+        # Embed changed texts together, keeping the original for the no-recall ADD.
+        changed_texts = list(
+            dict.fromkeys(
+                op["text"]
+                for op in operations
+                if op.get("text") and op["text"] != memory_item.memory
+            )
+        )
+        embeddings = (
+            dict(zip(changed_texts, self._batch_embed(changed_texts), strict=True))
+            if changed_texts
+            else {}
+        )
+
         with ContextThreadPoolExecutor(max_workers=10) as executor:
             future_to_op = {}
             for op in operations:
                 event_type = op.get("operation", "").lower()
+                item = memory_item.model_copy(deep=True)
+                if op.get("text") in embeddings:
+                    item.memory = op["text"]
+                    item.metadata.embedding = embeddings[item.memory]
 
                 if event_type == "add":
                     future = executor.submit(
                         self._single_add_operation,
                         None,
-                        memory_item,
+                        item,
                         user_id,
                         user_name,
                     )
@@ -558,10 +619,9 @@ class MemFeedback(BaseMemFeedback):
                     future = executor.submit(
                         self._single_update_operation,
                         id_to_item[op["id"]],
-                        memory_item,
+                        item,
                         user_id,
                         user_name,
-                        operation=op,
                     )
                     future_to_op[future] = ("update", op)
 
@@ -625,6 +685,7 @@ class MemFeedback(BaseMemFeedback):
             if "mode:fast" not in item["metadata"]["tags"]
         ]
 
+        writes = _FeedbackWrites()
         with ContextThreadPoolExecutor(max_workers=3) as ex:
             futures = {
                 ex.submit(
@@ -636,6 +697,7 @@ class MemFeedback(BaseMemFeedback):
                     history_str,
                     chat_history,
                     info,
+                    writes=writes,
                 ): i
                 for i, mem in enumerate(feedback_memories)
             }
@@ -864,6 +926,10 @@ class MemFeedback(BaseMemFeedback):
                     and data["operation"].lower() == "update"
                 ), "Invalid operation item"
 
+                text = data["text"].strip()
+                if not text or text == data["old_memory"].strip():
+                    return None
+                data = {**data, "text": text}
                 if not should_keep_update(data["text"], data["old_memory"]):
                     logger.warning(
                         "[0107 Feedback Core: correct_item] Due to the excessive proportion "
@@ -902,17 +968,18 @@ class MemFeedback(BaseMemFeedback):
         logger.info(f"[0107 Feedback Core: dehalluded_operations] {dehalluded_operations}")
 
         # c add objects
-        add_texts = []
+        add_texts = set()
         llm_operations = []
         for item in dehalluded_operations:
             if item["operation"].lower() == "add":
                 add_text = item.get("text")
-                if not add_text:
+                if not isinstance(add_text, str):
                     continue
-                if add_text in add_texts:
+                add_text = add_text.strip()
+                if not add_text or add_text in add_texts:
                     continue
-                llm_operations.append(item)
-                add_texts.append(add_text)
+                llm_operations.append({**item, "text": add_text})
+                add_texts.add(add_text)
             elif item["operation"].lower() == "update":
                 llm_operations.append(item)
         logger.info(
@@ -989,7 +1056,12 @@ class MemFeedback(BaseMemFeedback):
         return filter_memories
 
     def process_keyword_replace(
-        self, user_id: str, user_name: str, kwp_judge: dict | None = None, info: dict | None = None
+        self,
+        user_id: str,
+        user_name: str,
+        kwp_judge: dict | None = None,
+        info: dict | None = None,
+        project_id: str | None = None,
     ):
         """
         Memory keyword replace process
@@ -1030,7 +1102,8 @@ class MemFeedback(BaseMemFeedback):
         retrieved_memories = [
             item
             for item in retrieved_memories
-            if self._info_comparison(item, mem_info, include_keys)
+            if _in_feedback_project(item, project_id)
+            and self._info_comparison(item, mem_info, include_keys)
         ]
 
         if doc_scope != "NONE":
@@ -1116,10 +1189,9 @@ class MemFeedback(BaseMemFeedback):
         try:
             feedback_time = kwargs.get("feedback_time") or datetime.now().isoformat()
             session_id = kwargs.get("session_id")
-            if not info:
-                info = {"user_id": user_id, "user_name": user_name, "session_id": session_id}
-            else:
-                info.update({"user_id": user_id, "user_name": user_name, "session_id": session_id})
+            project_id = kwargs.get("project_id")
+            info = dict(info or {})
+            info.update({"user_id": user_id, "user_name": user_name, "session_id": session_id})
 
             logger.info(
                 f"[0107 Feedback Core: process_feedback_core] Starting memory feedback process for user {user_name}"
@@ -1133,27 +1205,33 @@ class MemFeedback(BaseMemFeedback):
                 and kwp_judge.get("target", "NONE") != "NONE"
             ):
                 return self.process_keyword_replace(
-                    user_id, user_name, kwp_judge=kwp_judge, info=info
+                    user_id, user_name, kwp_judge=kwp_judge, info=info, project_id=project_id
                 )
 
             # llm update memory
             if not chat_history:
-                return self._pure_add(user_name, feedback_content, feedback_time, info)
+                return self._pure_add(
+                    user_name, feedback_content, feedback_time, info, project_id=project_id
+                )
             else:
                 raw_judge = self._feedback_judgement(
                     chat_history, feedback_content, feedback_time=feedback_time
                 )
-                valid_feedback = (
-                    [item for item in raw_judge if check_validity(item)] if raw_judge else []
-                )
+                # Deduplicate within this feedback only, before launching parallel writes.
+                by_text = {}
+                for item in raw_judge or []:
+                    if check_validity(item):
+                        by_text.setdefault(item["corrected_info"].strip(), item)
                 if (
                     raw_judge
                     and raw_judge[0]["validity"].lower() == "false"
                     and raw_judge[0]["user_attitude"].lower() == "irrelevant"
                 ):
-                    return self._pure_add(user_name, feedback_content, feedback_time, info)
+                    return self._pure_add(
+                        user_name, feedback_content, feedback_time, info, project_id=project_id
+                    )
 
-                if not valid_feedback:
+                if not by_text:
                     logger.warning(
                         f"[0107 Feedback Core: process_feedback_core] No valid judgements for user {user_name}: {raw_judge}."
                     )
@@ -1161,13 +1239,13 @@ class MemFeedback(BaseMemFeedback):
 
                 feedback_memories = []
 
-                corrected_infos = [item["corrected_info"] for item in valid_feedback]
+                corrected_infos = list(by_text)
                 feedback_memories_embeddings = self._batch_embed(corrected_infos)
 
-                for item, embedding in zip(
-                    valid_feedback, feedback_memories_embeddings, strict=False
+                for value, embedding in zip(
+                    corrected_infos, feedback_memories_embeddings, strict=False
                 ):
-                    value = item["corrected_info"]
+                    item = by_text[value]
                     key = item["key"]
                     tags = item["tags"]
                     background = (
@@ -1196,6 +1274,8 @@ class MemFeedback(BaseMemFeedback):
                         type="fine",
                         info=info,
                     )
+                    if project_id is not None:
+                        mem_item.metadata.project_id = project_id
                     feedback_memories.append(mem_item)
 
                 mem_record = self._feedback_memory(
