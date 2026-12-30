@@ -14,6 +14,7 @@ import requests
 from dotenv import load_dotenv
 
 from memos.context.context import ContextThread
+from memos.exceptions import ConfigurationError
 
 
 if TYPE_CHECKING:
@@ -418,6 +419,24 @@ class APIConfig:
             "api_base": os.getenv("MEMRADER_API_BASE", "https://api.openai.com/v1"),
             "remove_think_prefix": True,
         }
+
+        thinking = os.getenv("MEMRADER_ENABLE_THINKING", "").strip().lower()
+        if thinking:
+            if thinking not in {"false", "open", "true"}:
+                raise ConfigurationError(
+                    "MEMRADER_ENABLE_THINKING must be false, open, or true (or unset)"
+                )
+            config["enable_thinking"] = thinking in {"open", "true"}
+
+        effort = os.getenv("MEMRADER_REASONING_EFFORT", "").strip().lower()
+        if effort:
+            if effort not in {"low", "medium", "xhigh"}:
+                raise ConfigurationError(
+                    "MEMRADER_REASONING_EFFORT must be low, medium, or xhigh (or unset)"
+                )
+            # An explicit opt-out takes precedence over any configured effort.
+            if thinking != "false":
+                config["extra_body"] = {"reasoning_effort": effort}
 
         general_model = os.getenv("MEMREADER_GENERAL_MODEL")
         enable_backup = os.getenv("MEMREADER_ENABLE_BACKUP", "false").lower() == "true"

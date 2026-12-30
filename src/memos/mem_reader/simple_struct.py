@@ -18,6 +18,11 @@ from memos.embedders.factory import EmbedderFactory
 from memos.exceptions import LLMResponseParseError
 from memos.llms.factory import LLMFactory
 from memos.mem_reader.base import BaseMemReader
+from memos.mem_reader.factual_json import (
+    FactualJSONExhaustedError,
+    needs_factual_quote_repair,
+    parse_factual_json,
+)
 
 
 if TYPE_CHECKING:
@@ -294,6 +299,8 @@ class SimpleStructMemReader(BaseMemReader, ABC):
         messages = [{"role": "user", "content": prompt}]
 
         response_text = self._safe_generate(messages)
+        if response_text is not None and needs_factual_quote_repair(self.llm):
+            return parse_factual_json(response_text, self.llm, messages)
         response_json = self._safe_parse(response_text)
 
         if response_json is None:
@@ -410,7 +417,10 @@ class SimpleStructMemReader(BaseMemReader, ABC):
             logger.debug("Using unified Fine Mode")
             chat_read_nodes = []
             for w in windows:
-                resp = self._get_llm_response(w["text"], custom_tags)
+                try:
+                    resp = self._get_llm_response(w["text"], custom_tags)
+                except FactualJSONExhaustedError:
+                    continue
                 for m in resp.get("memory list", []):
                     try:
                         memory_type = (
@@ -437,7 +447,12 @@ class SimpleStructMemReader(BaseMemReader, ABC):
         self, raw_node: TextualMemoryItem, custom_tags: list[str] | None = None, **kwargs
     ):
         raw_memory = raw_node.memory
-        response_json = self._get_llm_response(raw_memory, custom_tags)
+        try:
+            response_json = self._get_llm_response(raw_memory, custom_tags)
+        except FactualJSONExhaustedError:
+            if on_degraded := kwargs.get("on_factual_degraded"):
+                on_degraded(raw_node.id)
+            return []
 
         user_context: UserContext | None = kwargs.get("user_context")
         ctx_kwargs: dict[str, Any] = {}
