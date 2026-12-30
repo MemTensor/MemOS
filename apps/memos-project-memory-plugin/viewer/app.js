@@ -297,10 +297,13 @@ function renderMemoryFilters() {
   const available = projects.filter(project => !memoryFilters.agent || project.agent_types.includes(memoryFilters.agent));
   for (const prefix of ['#memory-', '#all-memory-']) {
     setFilterOptions($(prefix + 'agent'), t("全部 Agent"), agents.map(id =>
-      [id, agentDisplayName(id, memoryFilters.options.agent_names?.[id] ?? agentName(id))]), memoryFilters.agent);
+      [id, memoryAgentName(id)]), memoryFilters.agent);
     setFilterOptions($(prefix + 'project'), t("全部项目"), available.map(project =>
       [project.id, project.name, project.root ?? '']), memoryFilters.project);
   }
+}
+function memoryAgentName(id) {
+  return agentDisplayName(id, memoryFilters.options.agent_names?.[id] ?? agentName(id));
 }
 function memoryBindingQuery() {
   const { agent, project } = memoryFilters;
@@ -684,16 +687,51 @@ function renderMemoryBrowser(placeholder) {
   $('#memory-topic-view').hidden = !browsing;
   $('#memory-single-view').hidden = memory.all;
   $('#memory-all-view').hidden = !memory.all;
+  const bindings = clear('#memory-space-binding-control');
   if (memory.all) {
     setText($('#memory-space-title'), t("全部话题"));
     renderMemoryTable(placeholder);
   } else if (memory.space) {
     setText($('#memory-space-title'), memory.space.space_name || memory.space.space_id);
+    renderMemorySpaceBindings(bindings, memory.space.space_id);
     renderMemoryTopics(placeholder);
   } else {
     clear('#memory-topics');
     renderMemorySpaces(placeholder);
   }
+}
+
+function renderMemorySpaceBindings(container, spaceId) {
+  const { projects, space_bindings = [] } = memoryFilters.options;
+  const bindings = space_bindings.filter(binding => binding.space_id === spaceId);
+  if (!bindings.length) {
+    container.append(el('p', t("本机暂无绑定"), 'hint'));
+    return;
+  }
+  const trigger = el('button', '', 'text-button memory-binding-toggle');
+  trigger.type = 'button';
+  attr(trigger, 'popovertarget', 'memory-space-bindings');
+  const panel = el('section', '', 'dropdown-surface memory-space-bindings');
+  panel.id = 'memory-space-bindings';
+  attr(panel, 'popover', 'auto');
+  attr(panel, 'aria-labelledby', 'memory-space-bindings-title');
+  const heading = el('h3', t("本机绑定")), list = el('ul');
+  heading.id = 'memory-space-bindings-title';
+  const projectsById = new Map(projects.map(project => [project.id, project]));
+  const names = new Set();
+  for (const { agent_type, project_id } of bindings) {
+    const project = projectsById.get(project_id), row = el('li');
+    const name = memoryAgentName(agent_type);
+    names.add(name);
+    row.append(el('strong', name));
+    if (project?.name && project.name !== workingDirectoryName(project.root)) row.append(el('span', project.name));
+    row.append(project?.root ? el('code', project.root, 'memory-binding-path')
+      : el('span', t("未记录工作目录"), 'memory-binding-path'));
+    list.append(row);
+  }
+  trigger.append(el('span', t("本机绑定")), el('span', [...names].join(' · '), 'memory-binding-agents'));
+  panel.append(heading, list);
+  container.append(trigger, panel);
 }
 
 function renderMemoryTable(placeholder = t("暂无云端 Topic")) {

@@ -95,8 +95,11 @@
           <h2 id="memory-space-title" tabindex="-1"></h2>
         </div>
         <div id="memory-single-view">
-          <div id="memory-filters" class="trace-scopebar" role="search" aria-label="Topic 搜索">
-            <input id="memory-topic-search" type="search" aria-label="搜索 Topic 标题" placeholder="搜索 Topic 标题" autocomplete="off" spellcheck="false">
+          <div id="memory-filters" class="trace-scopebar">
+            <div class="memory-topic-search" role="search" aria-label="Topic 搜索">
+              <input id="memory-topic-search" type="search" aria-label="搜索 Topic 标题" placeholder="搜索 Topic 标题" autocomplete="off" spellcheck="false">
+            </div>
+            <div id="memory-space-binding-control" class="memory-space-binding-control"></div>
           </div>
           <div id="memory-topics" class="memory-card-grid" role="group" aria-label="Topic 列表"></div>
           <div class="memory-card-footer"><span id="memory-topic-count" class="hint" aria-live="polite"></span><div id="memory-topic-pages"></div></div>
