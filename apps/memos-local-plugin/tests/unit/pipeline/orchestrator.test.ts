@@ -415,4 +415,29 @@ describe("pipeline/orchestrator", () => {
     await pipeline.shutdown("test.ok");
     pipeline = null; // Mark so afterEach doesn't re-shutdown.
   });
+
+  it("prunes expired l2_candidate_pool rows at pipeline startup while preserving unexpired rows", () => {
+    const startupNow = 1_700_000_000_000;
+    dbHandle!.repos.candidatePool.insert({
+      id: "startup_expired_1",
+      policyId: null,
+      evidenceTraceIds: ["tr_old"],
+      signature: "expired:sig",
+      similarity: 1,
+      expiresAt: startupNow - 1_000,
+    });
+    dbHandle!.repos.candidatePool.insert({
+      id: "startup_fresh_1",
+      policyId: null,
+      evidenceTraceIds: ["tr_new"],
+      signature: "fresh:sig",
+      similarity: 1,
+      expiresAt: startupNow + 60_000,
+    });
+
+    pipeline = createPipeline(buildDeps(dbHandle!));
+
+    expect(dbHandle!.repos.candidatePool.getById("startup_expired_1")).toBeNull();
+    expect(dbHandle!.repos.candidatePool.getById("startup_fresh_1")).not.toBeNull();
+  });
 });

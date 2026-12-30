@@ -119,6 +119,17 @@ export async function runL2(
 
   // ─── Step 2: Candidate pool for unmatched traces ────────────────────────
   const pool = makeCandidatePool({ db: deps.db, repos });
+  try {
+    const pruned = pool.prune(input.now ?? Date.now());
+    if (pruned > 0) {
+      log.info("candidate_pool.pruned", {
+        episodeId: input.episodeId,
+        pruned,
+      });
+    }
+  } catch (err) {
+    warnings.push(stageWarn("candidate.prune", err));
+  }
   {
     const t0 = Date.now();
     const ttlMs = config.candidateTtlDays * 24 * 60 * 60 * 1000;

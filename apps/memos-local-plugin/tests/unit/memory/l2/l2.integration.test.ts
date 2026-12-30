@@ -821,4 +821,81 @@ describe("memory/l2/integration", () => {
     expect(updated.gain).toBeLessThan(0.1);
     expect(updated.status).toBe("active");
   });
+
+  it("prunes expired l2_candidate_pool rows on runL2 while keeping unexpired rows", async () => {
+    ensureEpisode(handle, "ep_prune", "s_int");
+    handle.repos.policies.insert({
+      id: "po_old" as never,
+      title: "old policy",
+      trigger: "old trigger",
+      procedure: "old procedure",
+      verification: "old verify",
+      boundary: "old boundary",
+      support: 1,
+      gain: 0.1,
+      status: "candidate",
+      sourceEpisodeIds: ["ep_prune" as EpisodeId],
+      inducedBy: "unit-test",
+      decisionGuidance: { preference: [], antiPattern: [] },
+      vec: vec([1, 0, 0]),
+      createdAt: (NOW - 10_000) as never,
+      updatedAt: (NOW - 10_000) as never,
+    });
+    handle.repos.candidatePool.insert({
+      id: "cand_expired_unpromoted",
+      policyId: null,
+      evidenceTraceIds: ["tr_old_1"],
+      signature: "old:sig:1",
+      similarity: 1,
+      expiresAt: NOW - 10_000,
+    });
+    handle.repos.candidatePool.insert({
+      id: "cand_expired_promoted",
+      policyId: "po_old" as never,
+      evidenceTraceIds: ["tr_old_2"],
+      signature: "old:sig:2",
+      similarity: 1,
+      expiresAt: NOW - 1,
+    });
+    handle.repos.candidatePool.insert({
+      id: "cand_fresh",
+      policyId: null,
+      evidenceTraceIds: ["tr_fresh"],
+      signature: "fresh:sig",
+      similarity: 1,
+      expiresAt: NOW + 60_000,
+    });
+
+    const tr = mkTrace({
+      id: "tr_prune_trigger",
+      episodeId: "ep_prune",
+      tags: ["docker", "pip"],
+      value: 0.8,
+      vecSummary: vec([0, 0, 1]),
+    });
+    handle.repos.traces.insert(tr);
+
+    await runL2(
+      {
+        episodeId: "ep_prune" as EpisodeId,
+        sessionId: "s_int" as SessionId,
+        traces: [tr],
+        trigger: "manual",
+        now: NOW,
+      },
+      {
+        db: handle.db,
+        repos: handle.repos,
+        llm: fakeLlm({ completeJson: {} }),
+        log: rootLogger.child({ channel: "core.memory.l2" }),
+        bus: createL2EventBus(),
+        config: cfg(),
+        thresholds: { minSupport: 3, minGain: 0.15, archiveGain: -0.05 },
+      },
+    );
+
+    expect(handle.repos.candidatePool.getById("cand_expired_unpromoted")).toBeNull();
+    expect(handle.repos.candidatePool.getById("cand_expired_promoted")).toBeNull();
+    expect(handle.repos.candidatePool.getById("cand_fresh")).not.toBeNull();
+  });
 });

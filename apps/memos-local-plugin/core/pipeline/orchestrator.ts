@@ -149,6 +149,19 @@ export function createPipeline(deps: PipelineDeps): PipelineHandle {
     foregroundResources,
   );
 
+  try {
+    const pruned = deps.repos.candidatePool.prune(
+      deps.now ? deps.now() : Date.now(),
+    );
+    if (pruned > 0) {
+      log.info("candidate_pool.startup_pruned", { pruned });
+    }
+  } catch (err) {
+    log.warn("candidate_pool.startup_prune_failed", {
+      err: err instanceof Error ? err.message : String(err),
+    });
+  }
+
   // Core-event aggregator. Every internal bus funnels into one stream.
   const eventListeners = new Set<(e: CoreEvent) => void>();
   const logListeners = new Set<(r: LogRecord) => void>();
