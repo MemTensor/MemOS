@@ -410,7 +410,8 @@ class BaseProjectDB(ABC):
         Episode.
 
         Returns:
-            At most top_k hits by ts_rank_cd, best first; [] for blank text or no space.
+            At most top_k hits ordered by lexical relevance and distinct keyword coverage.
+            Scores remain raw ts_rank_cd values. Blank text or no space returns [].
         """
 
     @abstractmethod
