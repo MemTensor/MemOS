@@ -1122,12 +1122,59 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
     const supported = await render('5.13.1', 'range-matched');
     assert.equal(supported.querySelector('button')!.disabled, false);
     const absent = await render(null, 'not-detected');
-    assert.equal(absent.querySelector('button')!.disabled, true);
+    assert.equal(absent.querySelector('button'), null);
     const old = await render('5.13.0', 'incompatible', true);
     assert.match(old.text, /不兼容.*升级到 5\.13\.1/);
     const [repair, uninstall] = old.querySelectorAll('button');
     assert.equal(repair!.disabled, true);
     assert.equal(uninstall!.disabled, false);
+  });
+
+  test('Agent cards hide setup when the host is missing and keep existing integration controls', async () => {
+    const h = await harness();
+    h.app.setPage('agents');
+    const loading = h.app.renderAgents();
+    h.requests.at(-1)!.finish([
+      { id: 'pi', name: 'Pi', installed: false, detected: false, support: 'not-detected' },
+      { id: 'qwenwork-cn', name: '千问办公', installed: false, detected: false, support: 'not-detected' },
+      { id: 'grok-build', name: 'Grok Build', installed: true, detected: false, support: 'not-detected' },
+    ]);
+    await loading;
+    const [pi, qwen, grok] = h.node('#agent-list').children;
+    assert.equal(pi!.querySelector('button'), null);
+    assert.equal(qwen!.querySelector('button'), null);
+    assert.equal(qwen!.querySelector('input'), null);
+    assert.match(grok!.text, /未检测到宿主/);
+    assert.ok(grok!.querySelectorAll('button').some(button => button.text === '停止接入' && !button.disabled));
+  });
+
+  test('usage notes switch language in place and preserve the entered QwenWork Skill directory', async () => {
+    const { profiles } = await import('../src/adapters/registry.ts');
+    // @ts-expect-error Viewer translations are plain browser JavaScript.
+    const { getLanguage, setLanguage } = await import('../viewer/i18n.js');
+    const h = await harness();
+    const list = h.node('#agent-list'), previous = getLanguage();
+    const agents = profiles.filter(profile => profile.limitations?.length);
+    try {
+      setLanguage('zh', list);
+      h.app.setPage('agents');
+      const loading = h.app.renderAgents();
+      h.requests.at(-1)!.finish(agents.map(agent => ({ ...agent, detected: true, installed: false })));
+      await loading;
+      const notes = list.querySelectorAll('.agent-notes');
+      assert.equal(notes.length, agents.length);
+      for (const group of notes) for (const item of group.children) assert.match(item.text, /\p{Script=Han}/u);
+      const directory = list.querySelector('input')!;
+      directory.value = '/examples/qwenwork/skills';
+      setLanguage('en', list);
+      for (const group of notes) for (const item of group.children) assert.doesNotMatch(item.text, /\p{Script=Han}/u);
+      assert.match(list.text, /Usage Notes/);
+      assert.equal(list.querySelector('input'), directory);
+      assert.equal(directory.value, '/examples/qwenwork/skills');
+      assert.equal(directory.attributes.placeholder, 'Enter an absolute path');
+      setLanguage('zh', list);
+      assert.equal(directory.attributes.placeholder, '输入绝对路径');
+    } finally { setLanguage(previous, list); }
   });
 
   test('Grok distinguishes failed route checks from a successful installation', async () => {
@@ -1186,7 +1233,7 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
     const list = h.node('#agent-list');
     const render = async (backgroundAuthorization = false) => {
       const done = h.app.renderAgents({ backgroundAuthorization });
-      h.requests.at(-1)!.finish([{ id: 'codex-cli', installed: true }, { id: 'qwenwork-cn', installed: false }]);
+      h.requests.at(-1)!.finish([{ id: 'codex-cli', installed: true }, { id: 'qwenwork-cn', installed: false, detected: true }]);
       await new Promise(resolve => setImmediate(resolve));
       assert.equal(h.requests.at(-1)!.path, '/api/adapters/codex-cli/authorization');
       assert.equal(list.children.length, 2);

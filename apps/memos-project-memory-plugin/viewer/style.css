@@ -1114,6 +1114,10 @@ main:has(#sessions:not([hidden])) .topbar { margin-bottom:0; }
 #agent-list .hook-review li::marker { color:var(--accent); font-weight:600; }
 #agent-list .hook-review li + li { margin-top:6px; }
 #agent-list .metadata { grid-template-columns:72px minmax(0,1fr); gap:8px; }
+#agent-list .detail > summary:focus-visible { outline:2px solid #aaa6ff; outline-offset:-2px; border-radius:9px; }
+.agent-skill-field { display:grid; gap:8px; padding:12px 13px 14px; border-top:1px solid var(--line); }
+.agent-skill-field input { font-weight:400; }
+.agent-skill-field .hint { margin:0; color:#61728b; line-height:1.55; }
 #agent-list .actions button { white-space:normal; font-size:12px; padding:8px 10px; }
 #agent-list .actions button.unavailable:disabled {
   background:#eef0f3; border-color:#dce0e6; color:#657083;
