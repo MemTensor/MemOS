@@ -19,6 +19,8 @@ import type {
   ProviderCompletion,
 } from "../types.js";
 
+export const DEFAULT_OPENAI_MODEL = "gpt-4o-mini";
+
 interface OaChoice {
   message?: { content?: string };
   finish_reason?: string;
@@ -65,7 +67,7 @@ export class OpenAiLlmProvider implements LlmProvider {
         { provider: this.name },
       );
     }
-    const model = config.model && config.model.length > 0 ? config.model : "gpt-4o-mini";
+    const model = config.model || DEFAULT_OPENAI_MODEL;
 
     const body: Record<string, unknown> = {
       model,
@@ -134,7 +136,7 @@ export class OpenAiLlmProvider implements LlmProvider {
         { provider: this.name },
       );
     }
-    const model = config.model && config.model.length > 0 ? config.model : "gpt-4o-mini";
+    const model = config.model || DEFAULT_OPENAI_MODEL;
 
     const body: Record<string, unknown> = {
       model,

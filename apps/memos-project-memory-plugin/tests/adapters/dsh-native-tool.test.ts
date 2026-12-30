@@ -5,7 +5,7 @@ import type { AgentEvent, EventResult } from '../../src/adapters/types.ts';
 import type { CreateIdentity } from '../../src/adapters/_shared/create-context.ts';
 import type { Request } from '../../src/cli/run.ts';
 
-test('DSH exposes memos and binds search to its admitted step, including across turns with identical call IDs', async () => {
+for (const field of ['toolSet', 'toolStep']) test(field + ': DSH exposes memos and binds search to its admitted step, including across turns with identical call IDs', async () => {
   const handlers = new Map<string, (...args: any[]) => any>();
   let tool: any;
   let provider: any;
@@ -54,7 +54,7 @@ test('DSH exposes memos and binds search to its admitted step, including across 
   // refresh the context provider without a toolSet.
   async function step(turn: number, ordinal: number, newInput: boolean) {
     const toolSet = { view: () => new Map([['memos', tool]]), dispose() {} };
-    provider.text({ agent, toolSet, signal });
+    provider.text({ agent, [field]: toolSet, signal });
     const message = {
       id: 'user-' + turn, role: 'user', source: { kind: 'user' },
       content: [{ type: 'text', text: 'same question' }],
@@ -67,7 +67,7 @@ test('DSH exposes memos and binds search to its admitted step, including across 
   }
   function execute(toolSet: unknown, owner: typeof agent = agent, args: object = input) {
     return tool.execute(args, {
-      agent: owner, toolSet, name: 'memos', callId: 'repeated', rootCallId: 'repeated',
+      agent: owner, [field]: toolSet, name: 'memos', callId: 'repeated', rootCallId: 'repeated',
       arguments: args, token: Symbol(), signal,
     });
   }

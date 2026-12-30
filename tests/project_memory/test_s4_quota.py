@@ -11,6 +11,9 @@ from memos.project_memory.config import S4Settings
 from tests.project_memory.test_add_entry_retry import _job, _step
 
 
+pytestmark = pytest.mark.usefixtures("mock_add_json")
+
+
 def test_config_validation(monkeypatch):
     prefix = "PROJECT_MEMORY_ADD_S4_"
     monkeypatch.setenv(prefix + "WARN_RETRY_RATIO", "3.5")
