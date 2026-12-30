@@ -14,7 +14,9 @@ class VecDBItem(BaseModel):
     vector database implementations (Qdrant, FAISS, Weaviate, etc.).
     """
 
-    id: str = Field(default=str(uuid.uuid4()), description="Unique identifier for the item")
+    id: str = Field(
+        default_factory=lambda: str(uuid.uuid4()), description="Unique identifier for the item"
+    )
     vector: list[float] | None = Field(default=None, description="Embedding vector")
     payload: dict[str, Any] | None = Field(
         default=None, description="Additional payload for filtering/retrieval"
