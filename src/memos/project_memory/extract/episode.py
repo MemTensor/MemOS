@@ -350,6 +350,11 @@ def _kind(
             if isinstance(item, dict) and item.get("kind") in _KINDS and item["kind"] != kind
         )
         dropped = len(raw) - foreign - len(drafts)
+        # Clause filtering happens before verification. A broken link is a
+        # rejected draft, not an empty answer. Any surviving draft ends retries.
+        clause_errors = output.get("clause_errors", []) if kind == decision.KIND else []
+        notes.extend(clause_errors)
+        dropped += len(clause_errors)
         # Decision reviews run after all windows finish, possibly from a checkpoint.
         # Carry forward the number of attempts already spent in this window.
         if kind == decision.KIND and attempt:
@@ -372,7 +377,7 @@ def _kind(
         # A non-decision is a final outcome, not a malformed extraction to repair.
         finished = (
             bool(drafts)
-            or (not failed and not raw)
+            or (not failed and not raw and not clause_errors)
             or (
                 kind == decision.KIND
                 and bool(notes)
@@ -393,7 +398,8 @@ def _kind(
             )
         if finished:
             break
-        failed = True
+        # A clause-only correction may legitimately reclassify all rules as execution.
+        failed = failed or bool(raw)
     # A draft of another kind was never this lane's candidate, so it is not a dropped draft
     # of this lane either: keep the reason out of the Episode's notes.
     return drafts, [note for note in notes if note["reason"] != "kind_mismatch"], dropped
