@@ -15,14 +15,26 @@ import os
 import random as _random
 import socket
 
-from fastapi import APIRouter, HTTPException, Query
+from typing import Annotated
+
+from fastapi import APIRouter, Body, HTTPException, Query, Request
+from pydantic import Discriminator, Tag
+from starlette.concurrency import run_in_threadpool
 
 from memos.api import handlers
+from memos.api.handlers import project_view
 from memos.api.handlers.add_handler import AddHandler
 from memos.api.handlers.base_handler import HandlerDependencies
 from memos.api.handlers.chat_handler import ChatHandler
 from memos.api.handlers.cube_handler import CubeHandler
 from memos.api.handlers.feedback_handler import FeedbackHandler
+from memos.api.handlers.project_retrieval import (
+    ProjectReadError,
+    get_project,
+    list_project,
+    list_project_entries,
+    search_project,
+)
 from memos.api.handlers.search_handler import SearchHandler
 from memos.api.product_models import (
     AllStatusResponse,
@@ -48,6 +60,10 @@ from memos.api.product_models import (
     GetUserNamesByMemoryIdsRequest,
     GetUserNamesByMemoryIdsResponse,
     MemoryResponse,
+    ProjectEntryListRequest,
+    ProjectListRequest,
+    ProjectSearchErrorResponse,
+    ProjectSearchResponse,
     RecoverMemoryByRecordIdRequest,
     RecoverMemoryByRecordIdResponse,
     RegisterCubeRequest,
@@ -61,6 +77,7 @@ from memos.api.product_models import (
 from memos.log import get_logger
 from memos.mem_scheduler.base_scheduler import BaseScheduler
 from memos.mem_scheduler.utils.status_tracker import TaskStatusTracker
+from memos.project_memory.types import ProjectTaskStatus
 
 
 logger = get_logger(__name__)
@@ -104,20 +121,41 @@ status_tracker = TaskStatusTracker(redis_client=redis_client)
 graph_db = components["graph_db"]
 
 
+def _memory_mode(req: APIADDRequest | APISearchRequest) -> str:
+    if req.project_view_only_flag:
+        return "project"
+    return "mixed" if req.project_view_flag else "personal"
+
+
 # =============================================================================
 # Search API Endpoints
 # =============================================================================
 
 
-@router.post("/search", summary="Search memories", response_model=SearchResponse)
-def search_memories(search_req: APISearchRequest):
-    """
-    Search memories for a specific user.
-
-    This endpoint uses the class-based SearchHandler for better code organization.
-    """
-    search_results = search_handler.handle_search_memories(search_req)
-    return search_results
+@router.post(
+    "/search",
+    summary="Search memories",
+    response_model=SearchResponse,
+    response_model_exclude_none=True,
+    responses={
+        200: {"model": ProjectSearchResponse | SearchResponse},
+        500: {
+            "model": ProjectSearchErrorResponse,
+            "description": "Project retrieval timed out or was unavailable.",
+        },
+    },
+)
+async def search_memories(search_req: APISearchRequest, request: Request) -> SearchResponse | dict:
+    """Search the requested memory views and return project hits grouped by category."""
+    request.state.memory_mode = _memory_mode(search_req)
+    views = set(search_req.include_memory_view or [])
+    if views & {"trajectory", "episode"}:
+        raise HTTPException(400, "Project retrieval uses the project view")
+    if "project" in views:
+        # The relational reader supplies project results to the personal search hook.
+        with project_view.retrieval_serves_project():
+            return await search_project(request, search_req, search_handler.handle_search_memories)
+    return await run_in_threadpool(search_handler.handle_search_memories, search_req)
 
 
 # =============================================================================
@@ -126,12 +164,13 @@ def search_memories(search_req: APISearchRequest):
 
 
 @router.post("/add", summary="Add memories", response_model=MemoryResponse)
-def add_memories(add_req: APIADDRequest):
+def add_memories(add_req: APIADDRequest, request: Request) -> MemoryResponse:
     """
     Add memories for a specific user.
 
     This endpoint uses the class-based AddHandler for better code organization.
     """
+    request.state.memory_mode = _memory_mode(add_req)
     return add_handler.handle_add_memories(add_req)
 
 
@@ -207,10 +246,42 @@ def scheduler_allstatus():
     "/scheduler/status", summary="Get scheduler running status", response_model=StatusResponse
 )
 def scheduler_status(
-    user_id: str = Query(..., description="User ID"),
-    task_id: str | None = Query(None, description="Optional Task ID to query a specific task"),
+    user_id: str | None = Query(
+        None,
+        description=(
+            "User ID: personal-memory tasks, merged into the project-memory task of the same "
+            "task_id. Without it only the project-memory task is read"
+        ),
+    ),
+    task_id: str | None = Query(
+        None, description="Task ID; required without user_id, optional with it"
+    ),
 ):
     """Get scheduler running status."""
+    if not task_id and not user_id:
+        raise HTTPException(422, "user_id or task_id is required")
+    # Project memory first: looked up by task_id; its project is checked by the gateway.
+    project_task = project_view.task_status(task_id=task_id) if task_id else None
+    if not user_id:
+        # Project memory only: an unknown task is a 404.
+        if project_task is None:
+            raise HTTPException(404, f"Task {task_id} not found")
+        return StatusResponse(data=[ProjectTaskStatus.model_validate(project_task)])
+    if project_task is not None:
+        # One add may carry both views: merge the task's personal status into the project part.
+        # A core error (e.g. no personal part, a 404) leaves the project part alone.
+        try:
+            core = handlers.scheduler_handler.handle_scheduler_status(
+                user_id=user_id,
+                task_id=task_id,
+                status_tracker=status_tracker,
+                prefer_running=True,
+            )
+            project_task = project_view.merge_task_status(project_task, core)
+        except Exception:
+            pass
+        return StatusResponse(data=[ProjectTaskStatus.model_validate(project_task)])
+    # Project memory does not know the task: the personal status answers alone, as before.
     return handlers.scheduler_handler.handle_scheduler_status(
         user_id=user_id,
         task_id=task_id,
@@ -368,17 +439,72 @@ def get_all_memories(memory_req: GetMemoryPlaygroundRequest):
         )
 
 
+def _list_target(body) -> str:
+    if isinstance(body, dict):
+        entries = body.get("topic_id") is not None or body.get("type") is not None
+        if body.get("space_id") is not None:
+            return "conflicting_scopes" if entries else "space"
+        return "entries" if entries else "personal"
+    if isinstance(body, ProjectEntryListRequest):
+        return "entries"
+    return "space" if isinstance(body, ProjectListRequest) else "personal"
+
+
+ProjectOrPersonalList = Annotated[
+    Annotated[ProjectEntryListRequest, Tag("entries")]
+    | Annotated[ProjectListRequest, Tag("space")]
+    | Annotated[GetMemoryRequest, Tag("personal")],
+    Discriminator(_list_target),
+]
+
+
 @router.post("/get_memory", summary="Get memories for user", response_model=GetMemoryResponse)
-def get_memories(memory_req: GetMemoryRequest):
-    return handlers.memory_handler.handle_get_memories(
+async def get_memories(memory_req: Annotated[ProjectOrPersonalList, Body()], request: Request):
+    """Page project topics by space_id (topic_detail_list), or entries by topic_id and type
+    (entry_detail_list). Each project page includes total. Also supports personal memory lists.
+    """
+    if isinstance(memory_req, ProjectEntryListRequest):
+        return await list_project_entries(request, memory_req)
+    if isinstance(memory_req, ProjectListRequest):
+        return await list_project(request, memory_req)
+    return await run_in_threadpool(
+        handlers.memory_handler.handle_get_memories,
         get_mem_req=memory_req,
         naive_mem_cube=naive_mem_cube,
     )
 
 
 @router.get("/get_memory/{memory_id}", summary="Get memory by id", response_model=GetMemoryResponse)
-def get_memory_by_id(memory_id: str):
-    return handlers.memory_handler.handle_get_memory(
+async def get_memory_by_id(
+    memory_id: str,
+    request: Request,
+    filter: Annotated[
+        str | None,
+        Query(
+            description="JSON-encoded created_at or updated_at filter for the requested project memory."
+        ),
+    ] = None,
+) -> GetMemoryResponse | dict:
+    """Read a project topic, decision, experience, or timeline entry directly in data by ID.
+
+    Project topics and decisions include the stored modification timestamp in `update_time`.
+    A filter checks the object identified by the path ID. Its children are returned unchanged.
+    A missing or non-matching project memory returns 404 when a filter is supplied.
+    Personal memory IDs continue to use the personal memory lookup.
+    """
+    if request.query_params.keys() - {"filter"}:
+        raise ProjectReadError(
+            400,
+            "INVALID_PARAM",
+            "Memory detail accepts only its path ID and an optional project filter",
+        )
+    retrieval = getattr(request.app.state, "project_retrieval", None)
+    if retrieval is not None or filter is not None:
+        result = await get_project(request, memory_id, filter)
+        if result is not None:
+            return result
+    return await run_in_threadpool(
+        handlers.memory_handler.handle_get_memory,
         memory_id=memory_id,
         naive_mem_cube=naive_mem_cube,
     )
@@ -396,6 +522,12 @@ def get_memory_by_ids(memory_ids: list[str]):
     "/delete_memory", summary="Delete memories for user", response_model=DeleteMemoryResponse
 )
 def delete_memories(memory_req: DeleteMemoryRequest):
+    if project_view.deletes_project_memory(memory_req):
+        project_view.delete_topics(memory_req)
+        return DeleteMemoryResponse(
+            message="Memories deleted successfully",
+            data={"status": "success"},
+        )
     return handlers.memory_handler.handle_delete_memories(
         delete_mem_req=memory_req, naive_mem_cube=naive_mem_cube
     )

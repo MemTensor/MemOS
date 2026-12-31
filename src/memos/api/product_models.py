@@ -1,16 +1,28 @@
 import uuid
 
-from typing import Any, Generic, Literal, TypeVar
+from typing import Annotated, Any, Generic, Literal, TypeVar
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import (
+    AliasChoices,
+    BaseModel,
+    Field,
+    ValidationInfo,
+    ValidatorFunctionWrapHandler,
+    field_validator,
+    model_validator,
+)
+from pydantic.json_schema import SkipJsonSchema
 
 # Import message types from core types module
+from memos.api.project_fields import ProjectAddFields, ProjectSearchFields
 from memos.log import get_logger
+from memos.project_memory.types import ProjectTaskStatus
 from memos.types import MessageList, MessagesType, PermissionDict, SearchMode
 
 
 logger = get_logger(__name__)
 T = TypeVar("T")
+_ADD_CONTENT_PART_TYPES = frozenset({"text", "image_url", "input_audio", "file", "refusal"})
 
 
 class BaseRequest(BaseModel):
@@ -315,8 +327,19 @@ class ConfigResponse(BaseResponse[None]):
     """Response model for configuration endpoint."""
 
 
+DegradedChannels = Annotated[
+    list[str] | SkipJsonSchema[None],
+    Field(
+        default_factory=lambda: None,
+        description="Unavailable or incomplete search channels. Omitted for complete results.",
+    ),
+]
+
+
 class SearchResponse(BaseResponse[dict]):
     """Response model for search operations."""
+
+    degraded: DegradedChannels
 
 
 class ChatResponse(BaseResponse[str]):
@@ -363,7 +386,7 @@ class SearchRequest(BaseRequest):
     session_id: str | None = Field(None, description="Session ID for soft-filtering memories")
 
 
-class APISearchRequest(BaseRequest):
+class APISearchRequest(BaseRequest, ProjectSearchFields):
     """Request model for searching memories."""
 
     # ==== Basic inputs ====
@@ -372,6 +395,8 @@ class APISearchRequest(BaseRequest):
         description="User search query",
     )
     user_id: str = Field(..., description="User ID")
+
+    # Project fields are supplied by ProjectSearchFields.
 
     # ==== Cube scoping ====
     readable_cube_ids: list[str] | None = Field(
@@ -485,6 +510,9 @@ class APISearchRequest(BaseRequest):
             '"and" / "or" conditions and comparison operators such as "gt" for fields '
             'like "id", "created_at", or other indexed metadata. Example: '
             '{"and": [{"id": "uuid-xxx"}, {"created_at": {"gt": "2024-01-01"}}]}'
+            " Project memory supports only created_at and updated_at with ISO dates or timestamps, "
+            "eq/gt/gte/lt/lte, and nested and/or conditions. "
+            "Each result is filtered by its own stored timestamps."
         ),
     )
 
@@ -605,7 +633,7 @@ class APISearchRequest(BaseRequest):
         return self
 
 
-class APIADDRequest(BaseRequest):
+class APIADDRequest(BaseRequest, ProjectAddFields):
     """Request model for creating memories."""
 
     # Model-level example so the interactive docs (/docs) show a copy-paste-ready
@@ -749,6 +777,44 @@ class APIADDRequest(BaseRequest):
         None,
         description="(Internal) Operation definitions for multi-cube write permissions.",
     )
+
+    @field_validator("messages", mode="wrap")
+    @classmethod
+    def _validate_project_content_parts(
+        cls, value: Any, handler: ValidatorFunctionWrapHandler, info: ValidationInfo
+    ) -> Any:
+        """Validate known content parts, leaving new part types to project ingestion."""
+        if not info.data.get("project_view_flag") or not isinstance(value, list):
+            return handler(value)
+
+        messages = list(value)
+        original_parts = {}
+        for index, message in enumerate(value):
+            if not isinstance(message, dict):
+                continue
+            content = message.get("content")
+            parts = [content] if isinstance(content, dict) else content
+            if not isinstance(parts, list):
+                continue
+            known = [
+                part
+                for part in parts
+                if not (
+                    isinstance(part, dict)
+                    and isinstance(part.get("type"), str)
+                    and part["type"] not in _ADD_CONTENT_PART_TYPES
+                )
+            ]
+            if len(known) != len(parts):
+                messages[index] = {**message, "content": known}
+                original_parts[index] = content
+
+        validated = handler(messages)
+        if info.data.get("project_view_only_flag"):
+            # The raw part indices locate attachments in the submitted project message.
+            for index, content in original_parts.items():
+                validated[index]["content"] = content
+        return validated
 
     @model_validator(mode="after")
     def _convert_deprecated_fields(self) -> "APIADDRequest":
@@ -940,6 +1006,51 @@ class AddStatusRequest(BaseRequest):
     session_id: str | None = Field(None, description="Session ID")
 
 
+ProjectTimeFilter = Annotated[
+    dict[str, Any] | None,
+    Field(
+        description=(
+            "Filter the returned topics or entries by their own stored created_at or updated_at timestamps. "
+            "Supports ISO dates or timestamps, eq/gt/gte/lt/lte, and nested and/or conditions."
+        )
+    ),
+]
+
+
+class ProjectPageRequest(BaseRequest):
+    model_config = {"extra": "forbid"}
+
+    # Recognize conflicting scopes for the existing INVALID_PARAM response.
+    mem_cube_id: SkipJsonSchema[str | None] = Field(None, exclude=True)
+    user_id: SkipJsonSchema[str | None] = Field(None, exclude=True)
+    agent_id: SkipJsonSchema[str | None] = Field(None, exclude=True)
+    page: int = Field(1, ge=1)
+    page_size: int = Field(
+        10,
+        ge=1,
+        le=50,
+        validation_alias=AliasChoices("page_size", "size"),
+        description="Number of items per page. Also accepts size. When both are provided, page_size takes precedence.",
+    )
+    filter: ProjectTimeFilter = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _prefer_page_size(cls, values: Any) -> Any:
+        if isinstance(values, dict) and "page_size" in values and "size" in values:
+            return {key: value for key, value in values.items() if key != "size"}
+        return values
+
+
+class ProjectListRequest(ProjectPageRequest):
+    space_id: str
+
+
+class ProjectEntryListRequest(ProjectPageRequest):
+    topic_id: str = Field(min_length=1)
+    type: Literal["decision", "experience", "timeline"]
+
+
 class GetMemoryRequest(BaseRequest):
     """Request model for getting memories."""
 
@@ -957,7 +1068,9 @@ class GetMemoryRequest(BaseRequest):
         description="Page number (starts from 1). If None, exports all data without pagination.",
     )
     page_size: int | None = Field(
-        None, description="Number of items per page. If None, exports all data without pagination."
+        None,
+        validation_alias=AliasChoices("page_size", "size"),
+        description="Number of items per page. Also accepts size. If None, exports all data without pagination.",
     )
 
 
@@ -971,7 +1084,13 @@ class DeleteMemoryRequest(BaseRequest):
     """Request model for deleting memories."""
 
     writable_cube_ids: list[str] | None = Field(None, description="Writable cube IDs")
-    memory_ids: list[str] | None = Field(None, description="Memory IDs")
+    memory_ids: list[str] | None = Field(
+        None,
+        description=(
+            "Memory IDs. When all of them start with `topic_`, those project memory topics "
+            "are deleted. Cannot be used together with space_id."
+        ),
+    )
     file_ids: list[str] | None = Field(None, description="File IDs")
     filter: dict[str, Any] | None = Field(
         None,
@@ -994,6 +1113,13 @@ class DeleteMemoryRequest(BaseRequest):
         description=(
             "(Internal) Whether to automatically delete related WorkingMemory nodes "
             "based on working_binding metadata when deleting by memory_ids."
+        ),
+    )
+    space_id: str | None = Field(
+        None,
+        description=(
+            "Project memory: clear all topics of this space (keeps the space and its domains). "
+            "Cannot be used together with memory_ids, file_ids, filter, user_id or session_id."
         ),
     )
 
@@ -1051,7 +1177,123 @@ class GetCreateKnowledgebaseData(BaseModel):
     id: str = Field(..., description="Knowledgebase id")
 
 
-class SearchMemoryData(BaseModel):
+class ProjectSearchSource(BaseModel):
+    user_ids: list[str] = Field(
+        default_factory=list, description="Member IDs for this evidence record"
+    )
+    episode_id: str | SkipJsonSchema[None] = Field(default_factory=lambda: None)
+    conversation_id: str | None
+    message_id: str | SkipJsonSchema[None] = Field(default_factory=lambda: None)
+
+
+class ProjectRankedHit(BaseModel):
+    content: str
+    relativity: float = Field(ge=0, le=1)
+
+
+class ProjectStructuredHit(ProjectRankedHit):
+    id: str
+    space_id: str
+    create_time: str
+    user_ids: list[str]
+    sources: list[ProjectSearchSource]
+
+
+class ProjectTopicHit(ProjectStructuredHit):
+    update_time: str
+    topic_name: str
+    topic_description: str
+
+
+class ProjectEntryHit(ProjectStructuredHit):
+    topic_ids: list[str]
+
+
+class ProjectStatement(BaseModel):
+    sources: list[ProjectSearchSource] = Field(default_factory=list)
+    content: str
+    create_time: str
+    user_ids: list[str]
+
+
+class ProjectHistoryStatement(ProjectStatement):
+    change_sources: list[ProjectSearchSource] = Field(default_factory=list)
+    reason: str | None
+
+
+class ProjectDecisionHit(ProjectEntryHit):
+    history: list[ProjectHistoryStatement] | SkipJsonSchema[None] = Field(
+        default_factory=lambda: None
+    )
+    conflicts: list[ProjectStatement] | SkipJsonSchema[None] = Field(default_factory=lambda: None)
+
+
+class ProjectExperienceHit(ProjectEntryHit):
+    task_intent: str
+    exp_status: Literal["verified", "candidate", "failed_attempt"]
+    confidence: float
+    lifecycle: Literal["active", "stale"]
+
+
+class ProjectTimelineHit(ProjectEntryHit):
+    create_time: str = Field(description="Stored entry creation time used by the created_at filter")
+    chat_time: str = Field(description="Source message time shown as time in the timeline detail")
+
+
+class ProjectEpisodeHit(ProjectRankedHit):
+    id: str
+    topic_ids: list[str]
+    space_id: str
+    create_time: str
+
+
+class ProjectMessageHit(ProjectRankedHit):
+    episode_id: str | SkipJsonSchema[None] = Field(default_factory=lambda: None)
+    conversation_id: str
+    message_id: str
+
+
+class ProjectMem(BaseModel):
+    topics: list[ProjectTopicHit]
+    decisions: list[ProjectDecisionHit]
+    experiences: list[ProjectExperienceHit]
+    timelines: list[ProjectTimelineHit]
+    episodes: list[ProjectEpisodeHit]
+    messages: list[ProjectMessageHit]
+
+
+class SearchMemoryBucket(BaseModel):
+    cube_id: str
+    memories: list[dict[str, Any]]
+    total_nodes: int | SkipJsonSchema[None] = Field(default_factory=lambda: None)
+
+
+class ProjectSearchData(BaseModel):
+    text_mem: list[SearchMemoryBucket] | SkipJsonSchema[None] = Field(default_factory=lambda: None)
+    pref_mem: list[SearchMemoryBucket] | SkipJsonSchema[None] = Field(default_factory=lambda: None)
+    tool_mem: list[SearchMemoryBucket] | SkipJsonSchema[None] = Field(default_factory=lambda: None)
+    skill_mem: list[SearchMemoryBucket] | SkipJsonSchema[None] = Field(default_factory=lambda: None)
+    profile_mem: list[SearchMemoryBucket] | SkipJsonSchema[None] = Field(
+        default_factory=lambda: None
+    )
+    event_mem: list[SearchMemoryBucket] | SkipJsonSchema[None] = Field(default_factory=lambda: None)
+    project_mem: ProjectMem | SkipJsonSchema[None] = Field(default_factory=lambda: None)
+
+
+class ProjectSearchResponse(BaseModel):
+    code: Literal[200]
+    message: str
+    data: ProjectSearchData
+    degraded: DegradedChannels
+
+
+class ProjectSearchErrorResponse(BaseModel):
+    code: Literal[500]
+    message: str
+    data: None
+
+
+class SearchMemoryData(ProjectSearchData):
     """Data model for search memory response based on actual API."""
 
     memory_detail_list: list[MemoryDetail] = Field(
@@ -1098,6 +1340,9 @@ class GetKnowledgebaseFileData(BaseModel):
 class GetMemoryData(BaseModel):
     """Data model for search memory response based on actual API."""
 
+    topic_detail_list: list[MemoryDetail] = Field(default_factory=list)
+    entry_detail_list: list[MemoryDetail] = Field(default_factory=list)
+    space_id: str | None = None
     memory_detail_list: list[MemoryDetail] = Field(
         default_factory=list, alias="memory_detail_list", description="List of memory details"
     )
@@ -1371,7 +1616,7 @@ class StatusResponseItem(BaseModel):
     )
 
 
-class StatusResponse(BaseResponse[list[StatusResponseItem]]):
+class StatusResponse(BaseResponse[list[ProjectTaskStatus | StatusResponseItem]]):
     """Response model for scheduler status operations."""
 
     message: str = "Memory get status successfully"

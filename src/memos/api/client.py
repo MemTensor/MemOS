@@ -195,7 +195,7 @@ class MemOSClient:
         user_id: str | None = None,
         conversation_id: str | None = None,
         agent_id: str | None = None,
-        memory_limit_number: int = 6,
+        memory_limit_number: int | None = None,
         include_preference: bool = True,
         knowledgebase_ids: list[str] | None = None,
         filter: dict[str, Any] | None = None,
@@ -208,12 +208,20 @@ class MemOSClient:
         skill_limit_number: int = 6,
         include_memory_view: list[str] | None = None,
         context_format: str = "memory",
+        space_ids: str | list[str] | None = None,
     ) -> MemOSSearchResponse | None:
         """Search memories"""
-        # Validate required parameters
         self._validate_required_params(query=query)
-        self._validate_profile_subject(user_id, agent_id)
-
+        views = set(include_memory_view or [])
+        if "project" in views:
+            self._validate_required_params(user_id=user_id, space_ids=space_ids)
+            if memory_limit_number is not None and memory_limit_number < 1:
+                raise ValueError("memory_limit_number must be at least 1 for project search")
+            memory_limit_number = min(30, memory_limit_number or 10)
+        else:
+            self._validate_profile_subject(user_id, agent_id)
+            if memory_limit_number is None:
+                memory_limit_number = 6
         url = f"{self.base_url}/search/memory"
         payload = {
             "query": query,
@@ -234,6 +242,22 @@ class MemOSClient:
             "source": source,
             "include_tool_memory": include_tool_memory,
         }
+
+        if space_ids is not None:
+            payload["space_ids"] = [space_ids] if isinstance(space_ids, str) else space_ids
+        if views == {"project"}:
+            fields = (
+                "query",
+                "user_id",
+                "conversation_id",
+                "space_ids",
+                "include_memory_view",
+                "memory_limit_number",
+                "relativity",
+                "agent_id",
+                "filter",
+            )
+            payload = {field: payload[field] for field in fields if payload.get(field) is not None}
 
         for retry in range(MAX_RETRY_COUNT):
             try:
@@ -259,10 +283,27 @@ class MemOSClient:
         include_tool_memory: bool = True,
         include_memory_view: list[str] | None = None,
         filter: dict[str, Any] | None = None,
+        space_id: str | None = None,
+        topic_id: str | None = None,
+        type: str | None = None,
+        *,
+        page_size: int | None = None,
     ) -> MemOSGetMemoryResponse | None:
-        """get memories"""
+        """Get a page of memories. page_size takes precedence over size."""
         # Validate required parameters
-        self._validate_profile_subject(user_id, agent_id)
+        if topic_id is not None or type is not None:
+            if (
+                not topic_id
+                or type not in {"decision", "experience", "timeline"}
+                or any((space_id, user_id, agent_id))
+            ):
+                raise ValueError("Supply topic_id and entry type for a topic entry page")
+        elif space_id is None:
+            self._validate_profile_subject(user_id, agent_id)
+        elif not space_id.strip() or user_id or agent_id:
+            raise ValueError("Supply exactly one of space_id, user_id or agent_id")
+        if page_size is not None:
+            size = page_size
         if size > 50:
             raise ValueError("size must be less than or equal to 50")
 
@@ -277,6 +318,12 @@ class MemOSClient:
             "page": page,
             "size": size,
         }
+
+        if topic_id is not None or space_id is not None:
+            selector = {"topic_id": topic_id, "type": type} if topic_id else {"space_id": space_id}
+            payload = {**selector, "page": page, "size": size}
+            if filter is not None:
+                payload["filter"] = filter
 
         for retry in range(MAX_RETRY_COUNT):
             try:
@@ -305,11 +352,11 @@ class MemOSClient:
         finally:
             response.close()
 
-    def get_memory_by_id(self, memid: str) -> dict[str, Any] | None:
+    def get_memory_by_id(self, memory_id: str) -> dict[str, Any] | None:
         """Get one memory detail by its memory ID."""
-        self._validate_required_params(memid=memid)
+        self._validate_required_params(memory_id=memory_id)
 
-        url = f"{self.base_url}/get/memory/{quote(memid, safe='')}"
+        url = f"{self.base_url}/get/memory/{quote(memory_id, safe='')}"
         for retry in range(MAX_RETRY_COUNT):
             try:
                 response = requests.get(url, headers=self.headers, timeout=30)

@@ -20,7 +20,13 @@ from memos.mem_scheduler.schemas.general_schemas import (
     DEFAULT_STOP_WAIT,
 )
 from memos.mem_scheduler.schemas.message_schemas import ScheduleLogForWebItem, ScheduleMessageItem
-from memos.mem_scheduler.schemas.task_schemas import RunningTaskItem, TaskPriorityLevel
+from memos.mem_scheduler.schemas.task_schemas import (
+    PROJECT_ADD_TASK_LABELS,
+    SCHEDULER_DEFERRED_INFO_KEY,
+    SCHEDULER_SKIP_ACK_INFO_KEY,
+    RunningTaskItem,
+    TaskPriorityLevel,
+)
 from memos.mem_scheduler.task_schedule_modules.base_handler import SchedulerBatchError
 from memos.mem_scheduler.task_schedule_modules.orchestrator import SchedulerOrchestrator
 from memos.mem_scheduler.task_schedule_modules.redis_queue import SchedulerRedisQueue
@@ -120,6 +126,10 @@ class SchedulerDispatcher(BaseSchedulerModule):
             return
         # This is handled in BaseScheduler now
 
+    @staticmethod
+    def _non_deferred_messages(messages: list[ScheduleMessageItem]) -> list[ScheduleMessageItem]:
+        return [msg for msg in messages if not (msg.info or {}).get(SCHEDULER_DEFERRED_INFO_KEY)]
+
     def _create_task_wrapper(self, handler: Callable, task_item: RunningTaskItem):
         """
         Create a wrapper around the handler to track task execution and capture results.
@@ -135,6 +145,10 @@ class SchedulerDispatcher(BaseSchedulerModule):
         def wrapped_handler(messages: list[ScheduleMessageItem]):
             start_time = time.time()
             start_iso = datetime.fromtimestamp(start_time, tz=timezone.utc).isoformat()
+            for msg in messages:
+                if msg.info:
+                    msg.info.pop(SCHEDULER_DEFERRED_INFO_KEY, None)
+                    msg.info.pop(SCHEDULER_SKIP_ACK_INFO_KEY, None)
             if self.status_tracker:
                 for msg in messages:
                     self.status_tracker.task_started(task_id=msg.item_id, user_id=msg.user_id)
@@ -203,9 +217,10 @@ class SchedulerDispatcher(BaseSchedulerModule):
                 duration = finish_time - start_time
                 self.metrics.observe_task_duration(duration, m.user_id, m.label)
                 if self.status_tracker:
-                    for msg in messages:
+                    completed = self._non_deferred_messages(messages)
+                    for msg in completed:
                         self.status_tracker.task_completed(task_id=msg.item_id, user_id=msg.user_id)
-                    self._maybe_emit_task_completion(messages)
+                    self._maybe_emit_task_completion(completed)
                 self.metrics.task_completed(user_id=m.user_id, task_type=m.label)
 
                 emit_monitor_event(
@@ -239,7 +254,8 @@ class SchedulerDispatcher(BaseSchedulerModule):
                 finish_time = time.time()
                 self.metrics.task_failed(m.user_id, m.label, type(e).__name__)
                 if self.status_tracker:
-                    for msg in messages:
+                    terminal = self._non_deferred_messages(messages)
+                    for msg in terminal:
                         if isinstance(e, SchedulerBatchError) and msg.item_id not in e.failed_ids:
                             self.status_tracker.task_completed(
                                 task_id=msg.item_id, user_id=msg.user_id
@@ -248,7 +264,7 @@ class SchedulerDispatcher(BaseSchedulerModule):
                             self.status_tracker.task_failed(
                                 task_id=msg.item_id, user_id=msg.user_id, error_message=str(e)
                             )
-                    self._maybe_emit_task_completion(messages, error=e)
+                    self._maybe_emit_task_completion(terminal, error=e)
                 emit_monitor_event(
                     "finish",
                     m,
@@ -276,13 +292,15 @@ class SchedulerDispatcher(BaseSchedulerModule):
 
                 raise
             finally:
-                # Ensure Redis messages are acknowledged even if handler fails
+                # ACK delivered messages unless a handler left one pending for reclaim.
                 if (
                     isinstance(self.memos_message_queue, SchedulerRedisQueue)
                     and self.memos_message_queue is not None
                 ):
                     try:
                         for msg in messages:
+                            if (msg.info or {}).get(SCHEDULER_SKIP_ACK_INFO_KEY):
+                                continue
                             redis_message_id = msg.redis_message_id
                             self.memos_message_queue.ack_message(
                                 user_id=msg.user_id,
@@ -308,6 +326,8 @@ class SchedulerDispatcher(BaseSchedulerModule):
         task_id_to_doc_id = {}
 
         for msg in messages:
+            if msg.label in PROJECT_ADD_TASK_LABELS:
+                continue
             tid = getattr(msg, "task_id", None)
             if tid:
                 task_ids.add(tid)

@@ -1,0 +1,2 @@
+import type { AdapterProfile } from '../types.ts';
+export const profile: AdapterProfile = { id: 'prime-agent', agentId: 'prime-agent', name: 'Prime Agent', kind: 'native-skill', command: 'prime-agent', versions: ['0.10.5'], skillPath: '.prime/agent/skills', retention: 'history', limitations: ['The native terminal retrieves project memory through the Skill as needed. Bound projects collect and upload complete turns after background verification of native completion state.'] };

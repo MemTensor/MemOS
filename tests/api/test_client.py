@@ -203,8 +203,9 @@ def test_search_memory_sends_updated_existing_request_fields(
     assert payload["context_format"] == "json"
 
 
+@pytest.mark.parametrize("key", ["size", "page_size"])
 def test_get_memory_can_scope_by_agent_and_include_updated_filters(
-    client: Any, posted_requests: list[dict]
+    key: str, client: Any, posted_requests: list[dict]
 ) -> None:
     memory_filter = {"and": [{"memory_type": "LongTermMemory"}]}
 
@@ -215,7 +216,7 @@ def test_get_memory_can_scope_by_agent_and_include_updated_filters(
         include_memory_view=["kb-1"],
         filter=memory_filter,
         page=2,
-        size=20,
+        **{key: 20},
     )
 
     payload = _json_payload(posted_requests[0])
@@ -670,8 +671,8 @@ def test_get_memory_by_id_uses_detail_get_endpoint(
     }
 
 
-def test_get_memory_by_id_requires_memid(client: Any, fetched_requests: list[dict]) -> None:
-    with pytest.raises(ValueError, match="memid is required"):
+def test_get_memory_by_id_requires_memory_id(client: Any, fetched_requests: list[dict]) -> None:
+    with pytest.raises(ValueError, match="memory_id is required"):
         client.get_memory_by_id("")
 
     assert fetched_requests == []
@@ -710,3 +711,58 @@ def test_chat_stream_yields_sse_data_and_closes_response(monkeypatch, client_mod
     assert chunks == ['{"response":"first"}', "[DONE]"]
     assert stream_response.json_called is False
     assert stream_response.closed is True
+
+
+def test_project_sdk_parameters(client, posted_requests, fetched_requests):
+    client.search_memory(
+        query="rollout",
+        user_id="member",
+        include_memory_view=["project"],
+        space_ids=["A", "B"],
+        conversation_id="codex:release",
+    )
+    body = _json_payload(posted_requests[-1])
+    assert body == {
+        "query": "rollout",
+        "user_id": "member",
+        "include_memory_view": ["project"],
+        "space_ids": ["A", "B"],
+        "conversation_id": "codex:release",
+        "memory_limit_number": 10,
+    }
+    client.get_memory_by_id(memory_id="decision-1")
+    assert "params" not in fetched_requests[-1]
+
+
+def test_project_sdk_rejects_legacy_get_detail_options(client, fetched_requests):
+    with pytest.raises(TypeError, match="view"):
+        client.get_memory_by_id("decision-1", view="metadata")
+    assert fetched_requests == []
+
+
+def test_project_sdk_requires_user_and_project_scope(client, posted_requests):
+    with pytest.raises(ValueError, match="user_id"):
+        client.search_memory(
+            query="migration", agent_id="agent", space_ids="A", include_memory_view=["project"]
+        )
+    with pytest.raises(ValueError, match="space_ids"):
+        client.search_memory(query="migration", user_id="member", include_memory_view=["project"])
+    assert posted_requests == []
+
+
+def test_project_review_sdk_views_and_scope(client, posted_requests):
+    client.search_memory(
+        query="migration",
+        user_id="member",
+        space_ids="space-a",
+        include_memory_view=["project"],
+    )
+    req = _json_payload(posted_requests[-1])
+    assert req["space_ids"] == ["space-a"] and req["include_memory_view"] == ["project"]
+    client.get_memory(space_id="space-a", page=2, size=3, filter={"related_id": "agent"})
+    assert _json_payload(posted_requests[-1]) == {
+        "space_id": "space-a",
+        "page": 2,
+        "size": 3,
+        "filter": {"related_id": "agent"},
+    }

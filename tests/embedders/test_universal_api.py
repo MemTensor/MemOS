@@ -249,3 +249,26 @@ class TestUniversalAPIEmbedderFallback:
         assert "dimensions" not in mock_create.call_args.kwargs
         assert mock_create.call_args.kwargs["timeout"] == 5
         assert result == [[0.1]]
+
+
+def test_query_deadline_bounds_http_without_changing_the_shared_client():
+    from memos.embedders.base import embedding_deadline
+
+    with patch("memos.embedders.universal_api.OpenAIClient") as factory:
+        client = factory.return_value
+        scoped = client.with_options.return_value
+        for instance in (client, scoped):
+            instance.embeddings.create.return_value = _mock_embedding_response()
+        embedder = UniversalAPIEmbedder(_make_config())
+        # Simulate two reads in the same clock tick, including subtraction roundoff.
+        with (
+            patch("memos.embedders.base.time.monotonic", return_value=512.0),
+            embedding_deadline(512.23),
+        ):
+            embedder.embed(["query"])
+        client.with_options.assert_called_once_with(max_retries=0)
+        assert scoped.embeddings.create.call_args.kwargs["timeout"] == pytest.approx(
+            0.23, abs=1e-12
+        )
+        embedder.embed(["write"])
+        assert client.embeddings.create.call_args.kwargs["timeout"] == 5

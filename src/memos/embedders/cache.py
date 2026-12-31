@@ -9,8 +9,9 @@ from typing import TYPE_CHECKING, Any
 
 from memos.context.context import get_current_trace_id
 from memos.dependency import require_python_package
-from memos.embedders.base import BaseEmbedder
+from memos.embedders.base import BaseEmbedder, embedding_remaining
 from memos.exceptions import EmbedderError
+from memos.llms.usage import EMBEDDING, record_usage
 from memos.log import get_logger
 
 
@@ -84,7 +85,7 @@ class CachingEmbedder(BaseEmbedder):
         self.config = backend.config
         self._lru_cache_cls: type[LRUCache] = LRUCache
         self._lock = threading.RLock()
-        self._inflight: dict[str, Future[CachedVector]] = {}
+        self._inflight: dict[tuple[str, bool], Future[CachedVector]] = {}
         self._stats: Counter[str] = Counter()
 
         cache_ttl = _env_float(_CACHE_TTL_ENV, _DEFAULT_CACHE_TTL_SECONDS)
@@ -115,6 +116,9 @@ class CachingEmbedder(BaseEmbedder):
         if not texts:
             return []
 
+        # A short-lived Search request may time out while an Add of the same
+        # text is running. Share completed vectors, never the two provider calls.
+        limited = embedding_remaining() is not None
         unique_texts = list(dict.fromkeys(texts))
         request_id = get_current_trace_id()
         resolved: dict[str, CachedVector] = {}
@@ -141,12 +145,12 @@ class CachingEmbedder(BaseEmbedder):
                     if request_cache is not None:
                         request_cache[text] = resolved[text]
                     local_stats["ttl_hits"] += 1
-                elif text in self._inflight:
-                    waiting[text] = self._inflight[text]
+                elif (text, limited) in self._inflight:
+                    waiting[text] = self._inflight[text, limited]
                     local_stats["singleflight_joins"] += 1
                 else:
                     future: Future[CachedVector] = Future()
-                    self._inflight[text] = future
+                    self._inflight[text, limited] = future
                     owned[text] = future
                     local_stats["misses"] += 1
 
@@ -168,7 +172,7 @@ class CachingEmbedder(BaseEmbedder):
                 with self._lock:
                     self._stats["backend_errors"] += 1
                     for text, future in owned.items():
-                        self._inflight.pop(text, None)
+                        self._inflight.pop((text, limited), None)
                         future.set_exception(exc)
                 raise
 
@@ -179,11 +183,15 @@ class CachingEmbedder(BaseEmbedder):
                         self._cache[text] = vector
                     if request_cache is not None:
                         request_cache[text] = vector
-                    self._inflight.pop(text, None)
+                    self._inflight.pop((text, limited), None)
                     owned[text].set_result(vector)
 
+        if not owned:
+            # Served from cache or another request's in-flight call: no provider tokens spent here.
+            model = getattr(getattr(self._backend, "config", None), "model_name_or_path", None)
+            record_usage(EMBEDDING, model, {})
         for text, future in waiting.items():
-            vector = future.result()
+            vector = future.result(timeout=embedding_remaining())
             resolved[text] = vector
             if request_cache is not None:
                 with self._lock:

@@ -60,6 +60,13 @@ def preserve_managed_metadata(current: dict[str, Any], incoming: dict[str, Any])
 _VALID_FIELD_NAME_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
 
 
+class ConcurrentUpdateError(RuntimeError):
+    """A conditional write found the row changed since it was read (optimistic concurrency).
+
+    Raised by backends that support `add_node(..., expected_rev=n)` (`supports_cas = True`).
+    """
+
+
 class BaseGraphDB(ABC):
     """Graph storage interface for memory-augmented retrieval."""
 

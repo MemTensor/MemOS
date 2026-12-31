@@ -152,6 +152,12 @@ def hookable(name: str):
     Auto-declares before/after Hooks (idempotent); no need to manually define_hook in hook_defs.py.
     Supports piped return values: before can modify request, after can modify result.
     Compatible with both sync and async methods.
+
+    Also declares a single-provider ``name.intercept`` hook: when a plugin registers it and
+    the callback returns a value other than ``None``, that value is the result and the
+    decorated method (and ``name.after``) is skipped. A plugin that serves a whole request
+    kind on its own (e.g. a memory view) uses it instead of editing the handler body.
+    The completed notification observes either successful path exactly once.
     """
     from memos.plugins.hook_defs import define_hook
 
@@ -160,6 +166,11 @@ def hookable(name: str):
         description=f"Before {name} executes; can modify request",
         params=["request"],
         pipe_key="request",
+    )
+    define_hook(
+        f"{name}.intercept",
+        description=f"Serve {name} instead of the core; return None to fall through",
+        params=["request"],
     )
     define_hook(
         f"{name}.after",
@@ -174,6 +185,30 @@ def hookable(name: str):
         params=["request", "result", "event_id", "at"],
     )
 
+    def _intercept(request):
+        if not _hooks.get(f"{name}.intercept"):
+            return None
+        callbacks = _hooks[f"{name}.intercept"]
+        if len(callbacks) > 1:
+            raise RuntimeError(
+                f"Multiple plugins registered single-provider hook: {name}.intercept"
+            )
+        # Called directly rather than via trigger_single_hook: a plugin answering with an
+        # HTTP 4xx (e.g. "Space not found") is a normal outcome, not an error to log with a
+        # traceback. Unexpected exceptions still reach the global exception handler.
+        return callbacks[0](request=request)
+
+    def _completed(request, result):
+        if _hooks.get(f"{name}.completed"):
+            notify_hook(
+                f"{name}.completed",
+                request=request,
+                result=result,
+                event_id=f"{name}:" + uuid4().hex,
+                at=datetime.now(timezone.utc),
+            )
+        return result
+
     def decorator(func):
         if asyncio.iscoroutinefunction(func):
 
@@ -181,18 +216,12 @@ def hookable(name: str):
             async def async_wrapper(self, request, *args, **kwargs):
                 rv = trigger_hook(f"{name}.before", request=request)
                 request = rv if rv is not None else request
-                result = await func(self, request, *args, **kwargs)
-                rv = trigger_hook(f"{name}.after", request=request, result=result)
-                result = rv if rv is not None else result
-                if _hooks.get(f"{name}.completed"):
-                    notify_hook(
-                        f"{name}.completed",
-                        request=request,
-                        result=result,
-                        event_id=f"{name}:" + uuid4().hex,
-                        at=datetime.now(timezone.utc),
-                    )
-                return result
+                result = _intercept(request)
+                if result is None:
+                    result = await func(self, request, *args, **kwargs)
+                    rv = trigger_hook(f"{name}.after", request=request, result=result)
+                    result = rv if rv is not None else result
+                return _completed(request, result)
 
             return async_wrapper
 
@@ -200,18 +229,12 @@ def hookable(name: str):
         def sync_wrapper(self, request, *args, **kwargs):
             rv = trigger_hook(f"{name}.before", request=request)
             request = rv if rv is not None else request
-            result = func(self, request, *args, **kwargs)
-            rv = trigger_hook(f"{name}.after", request=request, result=result)
-            result = rv if rv is not None else result
-            if _hooks.get(f"{name}.completed"):
-                notify_hook(
-                    f"{name}.completed",
-                    request=request,
-                    result=result,
-                    event_id=f"{name}:" + uuid4().hex,
-                    at=datetime.now(timezone.utc),
-                )
-            return result
+            result = _intercept(request)
+            if result is None:
+                result = func(self, request, *args, **kwargs)
+                rv = trigger_hook(f"{name}.after", request=request, result=result)
+                result = rv if rv is not None else result
+            return _completed(request, result)
 
         return sync_wrapper
 

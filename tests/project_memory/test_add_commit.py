@@ -1,0 +1,475 @@
+import os
+import uuid
+
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+
+import pytest
+
+from memos.project_memory.add_acceptance import AddAcceptance, CloseRules
+from memos.project_memory.add_commit import DraftWitnessError, EpisodeFenceError, commit_changeset
+from memos.project_memory.add_extraction import extract_episode
+from memos.project_memory.add_index import index_changeset, ranked_topics
+from memos.project_memory.add_merge import StaleSnapshot, prepare_merge
+from memos.project_memory.add_store import json_value
+from tests.project_memory.helpers import add_store_on, insert_message
+
+
+@pytest.fixture
+def store():
+    dsn = os.environ.get("PG_TEST_DSN")
+    if not dsn:
+        pytest.skip("PG_TEST_DSN is required for atomic Add verification")
+    from psycopg2 import sql
+
+    db = add_store_on(
+        {
+            "dsn": dsn,
+            "schema_name": f"test_add_commit_{uuid.uuid4().hex}",
+            "embedding_dimension": 3,
+        },
+    )
+    try:
+        with db.transaction() as cursor:
+            cursor.execute(
+                "INSERT INTO spaces(id, project_id, space_name) VALUES ('space','project','Test')"
+            )
+        yield db
+    finally:
+        with db.transaction() as cursor:
+            cursor.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(db.schema_name)))
+        db.pool.closeall()
+
+
+@pytest.fixture
+def add_store(store):
+    """The store under the name the shared project_db fixture builds on."""
+    return store
+
+
+def commit(store, episode_id, changeset, *, key=None):
+    """S4's write: the queue's advance to DONE, then commit_changeset in its transaction (the
+    lease itself is not modelled here)."""
+    with store.transaction() as cursor:
+        cursor.execute("UPDATE add_jobs SET stage = 5 WHERE episode_id = %s", (episode_id,))
+        return commit_changeset(cursor, episode_id, changeset, key=key or f"{episode_id}:1")
+
+
+def episode(store, eid, draft, *, start=1):
+    """An Episode at S4 over one member message at message_seq `start` of conversation eid."""
+    with store.transaction() as cursor:
+        insert_message(cursor, "project", eid, eid, start, "user", "池大小设为 16")
+        cursor.execute(
+            """INSERT INTO episodes(id, space_id, conversation_key, message_seq_start,
+                          message_seq_end, first_chat_time, last_chat_time)
+               VALUES (%s,'space',%s,%s,%s,now(),now())""",
+            (eid, eid, start, start),
+        )
+        cursor.execute(
+            """INSERT INTO add_jobs(episode_id, space_id, conversation_key, user_id,
+                          task_ids, stage, accept_time, drafts, organize_result)
+               VALUES (%s,'space',%s,'user','{task}',4,now(),%s,%s)""",
+            (
+                eid,
+                eid,
+                json_value([draft]),
+                json_value(
+                    {
+                        "task_ranges": {"task": [start, start]},
+                        "task_owners": {"task": {"user_id": "user"}},
+                        "extract": {"at": "2026-11-19T00:00:00+00:00", "windows_done": 1},
+                        "anchors": [],
+                    }
+                ),
+            ),
+        )
+
+
+def draft_for(eid):
+    return {
+        "kind": "timeline",
+        "content": "池大小设为 16",
+        "draft_id": eid,
+        "episode_id": eid,
+        "origin_task_id": "task",
+        "origin": "member",
+        "authors": ["user"],
+        "chat_time": "2026-11-19T11:00:00+08:00",
+        "quote": "池大小设为 16",
+        "source_refs": [{"message_id": eid, "source_path": "/content", "start": 0, "end": 8}],
+    }
+
+
+def changeset(eid, draft, basis, *, store=None, hub=None):
+    out = prepare_merge(
+        hub,
+        {
+            "episode_id": eid,
+            "space_id": "space",
+            "staging": None,
+            "staged_updates": [],
+            "formation": None,
+            "warnings": [],
+            "assignments": [
+                {"topic": basis, "episodes": [{"id": eid, "space_id": "space", "drafts": [draft]}]}
+            ],
+        },
+        store=store,
+    )
+    out["topics"][0]["topic"]["topic_summary"] = draft["content"]
+    return out
+
+
+def test_topic_projection_and_receipt_commit_together_and_replay_once(store):
+    basis = {
+        "id": "topic",
+        "space_id": "space",
+        "version": None,
+        "topic_name": "Connection pool",
+        "topic_summary": "",
+        "topic_description": "",
+        "deliverable": "Connection pool",
+    }
+    draft = draft_for("one")
+    episode(store, "one", draft)
+    edit = changeset("one", draft, basis)
+    with pytest.raises(EpisodeFenceError):
+        commit(store, "two", edit)  # a change set commits for its own Episode only
+    assert not store.read_topics("space")
+    first = commit(store, "one", edit)
+    assert commit(store, "one", edit) == first
+    (topic,) = store.read_topics("space")
+    # Storage names the new Topic; the receipt, the Episode and the creator mark follow it.
+    assert topic["id"].startswith("topic_") and first["topic_ids"] == [topic["id"]]
+    assert first["created_topic_ids"] == [topic["id"]]
+    assert topic["created_by_episode_id"] == "one" and topic["last_commit_key"] == "one:1"
+    assert topic["deliverable"] == "Connection pool"
+    committed = store.load_episode("one")
+    assert committed["commit_key"] == "one:1" and committed["topic_ids"] == [topic["id"]]
+    # The receipt only: the stage is the queue's advance_job.
+    assert committed["outcome"] == "committed" and committed["stage"] == 5
+    assert topic["version"] == 1
+    # timestamptz renders in the session's zone (the shared RDS runs on +08:00), so compare
+    # the instant rather than the offset it is printed with.
+    assert topic["first_chat_time"].astimezone(timezone.utc).isoformat() == (
+        "2026-11-19T03:00:00+00:00"
+    )
+    with store.transaction(readonly=True) as cursor:
+        cursor.execute("SELECT entry_type, content, version FROM project_entries")
+        assert cursor.fetchone() == {
+            "entry_type": "timeline",
+            "content": "池大小设为 16",
+            "version": 1,
+        }
+
+
+@pytest.mark.parametrize("separate_tasks", [False, True])
+def test_commit_accepts_extracted_quote_with_source_whitespace(store, project_db, separate_tasks):
+    source_quote = "Updated the\u00a0connection pool."
+    acceptance = AddAcceptance(store, CloseRules(), db=project_db)
+    messages = [
+        {"message_id": "request", "role": "user", "content": "Update the pool."},
+        {"message_id": "result", "role": "assistant", "content": f"Done. {source_quote}"},
+    ]
+    acceptance.accept(
+        SimpleNamespace(
+            task_id="pool-task",
+            user_id="user",
+            space_ids=["space"],
+            session_id="pool",
+            messages=messages[:1] if separate_tasks else messages,
+        )
+    )
+    if separate_tasks:
+        acceptance.accept(
+            SimpleNamespace(
+                task_id="result-task",
+                user_id="user",
+                space_ids=["space"],
+                session_id="pool",
+                messages=messages[1:],
+            )
+        )
+    (episode_id,) = acceptance.close_open("space")
+    current = store.load_episode(episode_id)
+    assert len(current["turns"]) == 1
+    assert current["turns"][0]["message_count"] == 2
+    writer = SimpleNamespace(
+        write=lambda *_args: {
+            "episode_summary": "Connection pool updated",
+            "drafts": [
+                {
+                    "kind": "timeline",
+                    "content": "Connection pool updated",
+                    "message_id": "result",
+                    "quote": "Updated the connection pool.",
+                }
+            ],
+        }
+    )
+    (draft,) = extract_episode(writer, current, current["messages"])["drafts"]
+    assert draft["origin_task_id"] == "pool-task"
+    assert current["messages"][1]["origin_task_id"] == (
+        "result-task" if separate_tasks else "pool-task"
+    )
+    with store.transaction() as cursor:
+        cursor.execute(
+            "UPDATE add_jobs SET stage = 4, drafts = %s WHERE episode_id = %s",
+            (json_value([draft]), episode_id),
+        )
+    edit = changeset(
+        episode_id,
+        draft,
+        {
+            "id": "topic",
+            "space_id": "space",
+            "version": None,
+            "topic_name": "Connection pool",
+            "topic_summary": "",
+            "topic_description": "",
+        },
+    )
+
+    (topic_id,) = commit(store, episode_id, edit)["topic_ids"]
+    assert [topic["id"] for topic in store.read_topics("space")] == [topic_id]
+
+
+def test_version_conflict_rolls_back_entire_episode_change(store):
+    original = {
+        "id": "topic",
+        "space_id": "space",
+        "version": None,
+        "topic_name": "Connection pool",
+        "topic_summary": "",
+        "topic_description": "",
+    }
+    first = draft_for("one")
+    episode(store, "one", first)
+    commit(store, "one", changeset("one", first, original))
+    (basis,) = store.read_topics("space")
+    second, third = draft_for("two"), draft_for("three")
+    episode(store, "two", second)
+    episode(store, "three", third)
+    competing = changeset("three", third, basis)
+    commit(store, "two", changeset("two", second, basis))
+    with pytest.raises(StaleSnapshot):
+        commit(store, "three", competing)
+    (after,) = store.read_topics("space")
+    assert after["version"] == 2
+    assert len(after["timeline"]) == 2
+    assert store.load_episode("three")["commit_key"] is None
+    assert store.load_episode("three")["stage"] == 4
+
+
+def test_vector_index_uses_same_commit_and_ignores_domains(store):
+    basis = {
+        "id": "topic",
+        "space_id": "space",
+        "version": None,
+        "topic_name": "Connection pool",
+        "topic_summary": "",
+        "topic_description": "",
+    }
+    draft = draft_for("vector")
+    episode(store, "vector", draft)
+
+    def embed(texts):
+        return [[0.1, 0.2, 0.3] for _ in texts]
+
+    edit = index_changeset(changeset("vector", draft, basis), embed, 3, model_id="local-fixture")
+    commit(store, "vector", edit)
+    ranked, degraded = ranked_topics(
+        store,
+        {"space_id": "space", "domains": ["project"], "episode_summary": "unmatched-lexical"},
+        embed,
+    )
+    (stored,) = store.read_topics("space")
+    assert [topic["id"] for _, topic in ranked] == [stored["id"]]
+    assert degraded is False
+    # Add ranks every Topic of the Space, whatever domain the Episode names.
+    other, _ = ranked_topics(
+        store,
+        {"space_id": "space", "domains": ["other"], "episode_summary": "unmatched-lexical"},
+        embed,
+    )
+    assert [topic["id"] for _, topic in other] == [stored["id"]]
+    with store.transaction(readonly=True) as cursor:
+        cursor.execute(
+            """SELECT e.embedding, t.extra->>'embedding_model_id' AS embedding_model_id
+               FROM project_entries e JOIN topics t ON t.id = ANY(e.topic_ids)"""
+        )
+        assert cursor.fetchone() == {
+            "embedding": "[0.1,0.2,0.3]",
+            "embedding_model_id": "local-fixture",
+        }
+
+
+@pytest.mark.parametrize(
+    ("role", "same_conversation", "seq", "fits"),
+    [
+        ("assistant", True, 0, True),
+        ("tool", True, 0, False),
+        ("assistant", False, 0, False),
+        ("assistant", True, 1, False),
+    ],
+)
+@pytest.mark.parametrize("via", ["context", "agent_citations"])
+def test_commit_checks_the_original_assistant_proposal(
+    store, role, same_conversation, seq, fits, via
+):
+    draft = draft_for("adopted")
+    ref = {"message_id": "proposal", "source_path": "/content", "start": 0, "end": 6}
+    draft.update(
+        kind="decision",
+        origin="adopted",
+        context_refs=[ref],
+        authorizing_evidence_refs=draft["source_refs"],
+        evidence=[{"kind": "assistant_proposal", "ref": ref, "quote": "Propose"}],
+    )
+    if via == "agent_citations":
+        draft["context_refs"] = []
+        draft["agent_citations"] = [{"ref": ref, "quote": "Propose"}]
+        draft["evidence"][0]["kind"] = "agent_citation"
+    # The span should select the exact cited proposal, even when the message is longer.
+    ref["end"] = len("Propose")
+    # The proposal precedes the authorization (seq 1 < 2) or follows it (seq 3).
+    proposal_seq = 3 if seq else 1
+    episode(store, "adopted", draft, start=2)
+    with store.transaction() as cursor:
+        conversation = "adopted" if same_conversation else "other"
+        cursor.execute("SELECT now() - interval '5 minutes' AS earlier")
+        earlier = cursor.fetchone()["earlier"]
+        insert_message(cursor, "project", conversation, "proposal", proposal_seq, role,
+                       "Propose 16", chat_time=earlier, accept_time=earlier,
+                       task_id="earlier")  # fmt: skip
+        low, high = sorted((2, proposal_seq))
+        cursor.execute(
+            """UPDATE episodes SET message_seq_start = %s, message_seq_end = %s
+               WHERE id = 'adopted'""",
+            (low, high),
+        )
+        if proposal_seq > 2:
+            # A later proposal is accepted after the authorization.
+            cursor.execute(
+                """UPDATE messages SET accept_time = now() + interval '1 minute',
+                          chat_time = now() + interval '1 minute' WHERE message_id = 'proposal'"""
+            )
+    prepared = prepare_merge(
+        None,
+        {
+            "episode_id": "adopted",
+            "space_id": "space",
+            "assignments": [],
+            "staging": {"reason": "NO_MATCH"},
+            "formation": None,
+            "staged_updates": [],
+            "warnings": [],
+        },
+    )
+    if fits:
+        assert commit(store, "adopted", prepared)["outcome"] == "staged"
+    else:
+        with pytest.raises(DraftWitnessError, match="earlier assistant proposal"):
+            commit(store, "adopted", prepared)
+
+
+@pytest.mark.parametrize("proposal_id", ["earlier-proposal", "later-proposal"])
+def test_commit_checks_adoption_in_conversation_order_across_episodes(store, proposal_id):
+    now = datetime(2026, 11, 19, tzinfo=timezone.utc)
+    acceptance = AddAcceptance(store, CloseRules(max_turns=1), clock=lambda: now)
+    proposal = "建议把池大小设为 16。"
+    authorization = "同意，按这个方案执行。"
+    (earlier_id,) = acceptance.accept(
+        SimpleNamespace(
+            project_id="project",
+            task_id="proposal-task",
+            user_id="user",
+            space_ids=["space"],
+            session_id="adoption",
+            messages=[
+                {"message_id": "question", "role": "user", "content": "池大小用多少？"},
+                {"message_id": "earlier-proposal", "role": "assistant", "content": proposal},
+            ],
+        )
+    ).closed_episode_ids
+    now += timedelta(seconds=1)
+    (current_id,) = acceptance.accept(
+        SimpleNamespace(
+            project_id="project",
+            task_id="authorization-task",
+            user_id="user",
+            space_ids=["space"],
+            session_id="adoption",
+            messages=[
+                {"message_id": "authorization", "role": "user", "content": authorization},
+                {"message_id": "later-proposal", "role": "assistant", "content": proposal},
+            ],
+        )
+    ).closed_episode_ids
+
+    current = store.load_episode(current_id)
+    previous = current["previous"]
+    assert previous["id"] == earlier_id
+    proposal_row = previous["messages"][1]
+    authorization_row = current["messages"][0]
+    assert (proposal_row["message_seq"], authorization_row["message_seq"]) == (2, 3)
+    writer = SimpleNamespace(
+        write=lambda *_args: {
+            "episode_summary": "选择池大小",
+            "drafts": [
+                {
+                    "kind": "decision",
+                    "content": "池大小设为 16",
+                    "message_id": "authorization",
+                    "quote": authorization,
+                    "origin": "adopted",
+                    "context": [{"message_id": "earlier-proposal", "quote": proposal}],
+                }
+            ],
+        }
+    )
+    (draft,) = extract_episode(writer, current, current["messages"], previous["messages"])["drafts"]
+    if proposal_id == "later-proposal":
+        # Simulate a forged reference to the same quote after authorization in the current Turn.
+        ref = {**draft["context_refs"][0], "message_id": proposal_id}
+        draft["context_refs"] = [ref]
+        for evidence in draft["evidence"]:
+            if evidence.get("kind") == "assistant_proposal":
+                evidence["ref"] = ref
+    with store.transaction() as cursor:
+        cursor.execute(
+            "UPDATE add_jobs SET stage = 4, drafts = %s WHERE episode_id = %s",
+            (json_value([draft]), current_id),
+        )
+
+    def approve(scope, prompt, payload):
+        assert scope == "dec.status"
+        (new,) = payload["new_decisions"]
+        return {
+            "actions": [
+                {"id": new["id"], "action": "active", "write_type": "create", "reason": "Adopted"}
+            ]
+        }
+
+    prepared = changeset(
+        current_id,
+        draft,
+        {
+            "id": "topic",
+            "space_id": "space",
+            "version": None,
+            "topic_name": "Connection pool",
+            "topic_description": "",
+        },
+        store=store,
+        hub=SimpleNamespace(write=approve),
+    )
+    if proposal_id == "earlier-proposal":
+        (topic_id,) = commit(store, current_id, prepared)["topic_ids"]
+        (topic,) = store.read_topics("space")
+        assert topic["id"] == topic_id
+        assert topic["decisions"][0]["content"] == "池大小设为 16"
+    else:
+        with pytest.raises(DraftWitnessError, match="earlier assistant proposal"):
+            commit(store, current_id, prepared)
+        assert not store.read_topics("space")

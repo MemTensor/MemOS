@@ -11,30 +11,30 @@ desc: Retrieve the raw user-assistant conversation history for a specified sessi
 **This article focuses on functional explanations of the open-source project. For detailed API fields and constraints, please click the link above.**
 ::
 
-**API Path**: `POST /product/get/message`
+**Gateway API path**: `POST /api/openmem/v1/get/message`
 **Description**: This API retrieves the raw user-assistant conversation records for a specified session. Unlike the "memory" API which returns summary information, this API returns unprocessed raw text — making it the core interface for building chat history review functionality.
 
 ## 1. Memory vs. Message
 
 When developing, please distinguish between these two data types:
 * **Get Memory (`/get_memory`)**: Returns system-processed **fact and preference summaries** (e.g., "The user prefers R language for visualization").
-* **Get Message (`/get_message`)**: Returns the **raw conversation text** (e.g., "I've been learning R recently, recommend a visualization package").
+* **Get Message (`/get/message`)**: Returns the **raw conversation text** (e.g., "I've been learning R recently, recommend a visualization package").
 
 ## 2. Key API Parameters
 
 | Parameter | Type | Required | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | `user_id` | `str` | Yes | - | Unique user identifier associated with the messages to retrieve. |
-| `conversation_id` | `str` | No | `None` | Unique identifier for the specified conversation. |
-| `message_limit_number` | `int` | No | `6` | Limits the number of returned messages. Recommended maximum is 50. |
-| `conversation_limit_number`| `int` | No | `6` | Limits the number of returned conversation histories. |
-| `source` | `str` | No | `None` | Identifies the source channel of the messages. |
+| `conversation_id` | `str` | Yes | - | Unique identifier for the specified conversation. |
+| `message_limit_number` | `int` | No | — | Maximum messages to return, capped at 50. |
+| `conversation_limit_number`| `int` | No | — | When no message limit is supplied, the gateway doubles this turn count. With neither limit, it returns up to 20 messages. |
+| `source` | `str` | No | `None` | Accepted by the SDK. The gateway does not use this field for lookup. |
 
 ## 3. How It Works
 
 1. **Locate Session**: The system retrieves message records belonging to the user and conversation from the underlying storage based on the provided `conversation_id`.
 2. **Slicing**: Based on the `message_limit_number` parameter, the system fetches the specified count in reverse chronological order, ensuring the most recent messages are returned.
-3. **Security Isolation**: All requests pass through `RequestContextMiddleware`, which strictly validates `user_id` ownership to prevent unauthorized access.
+3. **Access control**: The gateway checks the API key and reads the conversation within the authorized project.
 
 ## 4. Quick Start
 
@@ -45,8 +45,7 @@ from memos.api.client import MemOSClient
 
 # Initialize the client
 client = MemOSClient(
-    api_key="YOUR_LOCAL_API_KEY",
-    base_url="http://localhost:8000/product"
+    api_key="YOUR_GATEWAY_API_KEY"
 )
 
 # Retrieve the last 10 messages from a specified conversation
@@ -56,10 +55,10 @@ res = client.get_message(
     message_limit_number=10
 )
 
-if res and res.code == 200:
+if res and res.code == 0:
     # Iterate over the returned message list
-    for msg in res.data:
-        print(f"[{msg['role']}]: {msg['content']}")
+    for msg in res.messages:
+        print(f"[{msg.role}]: {msg.content}")
 ```
 
 ## 5. Use Cases

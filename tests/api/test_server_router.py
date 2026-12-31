@@ -5,6 +5,7 @@ This module tests that the server_router endpoints correctly validate
 input request formats and return properly formatted responses.
 """
 
+from threading import Event
 from unittest.mock import Mock, patch
 
 import pytest
@@ -19,6 +20,8 @@ from memos.api.product_models import (
     SearchResponse,
     SuggestionResponse,
 )
+from memos.project_memory.retrieval import ProjectRetrieval
+from memos.project_memory.store import MissingSpaceError, RetrievalStore
 
 
 # Patch init_server so we can import server_api without starting the full MemOS stack,
@@ -178,6 +181,99 @@ class TestServerRouterSearch:
         assert data["message"] == "Search completed successfully"
         assert isinstance(data["data"], dict)
         assert "text_mem" in data["data"]
+
+
+@pytest.fixture
+def project_store(client, monkeypatch):
+    store = Mock(spec=RetrievalStore)
+    store.validate.side_effect = lambda scope: scope
+    store.recall.return_value = ([], False)
+    store.search_messages.return_value = []
+    store.search_episodes.return_value = []
+    service = ProjectRetrieval(store)
+    monkeypatch.setattr(client.app.state, "project_retrieval", service, raising=False)
+    try:
+        yield store
+    finally:
+        service.close()
+
+
+def _search_project(client, *other_views):
+    return client.post(
+        "/product/search",
+        json={
+            "user_id": "test_user",
+            "query": "sample",
+            "space_ids": ["test_space"],
+            "include_memory_view": ["project", *other_views],
+        },
+    )
+
+
+def test_project_deadline_differs_from_successful_empty_search(client, project_store, monkeypatch):
+    monkeypatch.setenv("MEMOS_PROJECT_RETRIEVAL_TIME_SCALE", "1")
+    release = Event()
+    try:
+        with (
+            patch.object(project_store, "recall", side_effect=lambda *_: release.wait(2)),
+            patch.object(project_store, "search_messages", side_effect=lambda *_: release.wait(2)),
+            patch.object(project_store, "search_episodes", side_effect=lambda *_: release.wait(2)),
+        ):
+            failed = _search_project(client)
+    finally:
+        release.set()
+
+    assert failed.status_code == 500
+    assert failed.json() == {"code": 500, "message": "Project retrieval timed out", "data": None}
+    recovered = _search_project(client)
+    assert recovered.status_code == 200
+    body = recovered.json()
+    assert body["code"] == 200 and body["message"] == "ok"
+    assert "degraded" not in body
+    assert not any(body["data"]["project_mem"].values())
+
+
+def test_all_channels_failed_or_mixed_with_personal_success(client, project_store, mock_handlers):
+    project_store.recall.side_effect = ValueError("private detail")
+    project_store.search_messages.side_effect = TimeoutError
+    project_store.search_episodes.side_effect = TimeoutError
+    failed = _search_project(client)
+    assert failed.status_code == 500
+    assert failed.json() == {"code": 500, "message": "Project retrieval unavailable", "data": None}
+
+    personal = [{"cube_id": "cube", "memories": [{"id": "one", "memory": "sample"}]}]
+    mock_handlers["search"].handle_search_memories.return_value = SearchResponse(
+        message="ok", data={"text_mem": personal}
+    )
+    mixed = _search_project(client, "detail_factual")
+    assert mixed.status_code == 200
+    assert mixed.json()["data"]["text_mem"] == personal
+    assert set(mixed.json()["degraded"]) == {"project", "evidence", "episodes"}
+
+
+@pytest.mark.parametrize("messages", [[], [{"message_id": "m", "relativity": 0.9}]])
+def test_completed_channel_counts_even_with_no_hits(client, project_store, messages):
+    project_store.recall.side_effect = TimeoutError
+    project_store.search_episodes.side_effect = TimeoutError
+    project_store.search_messages.return_value = messages
+    response = _search_project(client)
+    assert response.status_code == 200
+    body = response.json()
+    assert body["code"] == 200 and body["message"] != "ok"
+    assert set(body["degraded"]) == {"project", "episodes"}
+    assert body["data"]["project_mem"]["messages"] == messages
+
+
+def test_scope_errors_keep_their_status(client, project_store):
+    project_store.validate.side_effect = MissingSpaceError
+    missing = _search_project(client)
+    assert missing.status_code == 404
+    assert missing.json()["reason"] == "SPACE_NOT_FOUND"
+    project_store.validate.side_effect = TimeoutError
+    timeout = _search_project(client)
+    assert timeout.status_code == 500
+    assert timeout.json() == {"code": 500, "message": "Project retrieval timed out", "data": None}
+    project_store.recall.assert_not_called()
 
 
 class TestServerRouterAdd:
@@ -415,6 +511,76 @@ class TestServerRouterGetAll:
         data = response.json()
         assert data["message"] == "Memories retrieved successfully"
         assert isinstance(data["data"], list)
+
+
+def test_project_reads_without_database_do_not_return_sample_data(mock_init_server, monkeypatch):
+    with TestClient(mock_init_server) as http:
+        response = http.post("/product/get_memory", json={"space_id": "unconfigured"})
+        assert response.status_code == 500
+        assert response.json() == {
+            "code": 500,
+            "message": "Project retrieval is not configured",
+            "data": None,
+        }
+        assert not hasattr(mock_init_server.state, "project_retrieval")
+
+
+@pytest.mark.parametrize("endpoint", ["add", "search"])
+@pytest.mark.parametrize(
+    ("views", "mode"),
+    [(None, "personal"), (["project"], "project"), (["project", "preference"], "mixed")],
+)
+def test_request_memory_mode(client, mock_handlers, endpoint, views, mode):
+    payload = {"user_id": "u", "mem_cube_id": "cube"}
+    if endpoint == "add":
+        payload["messages"] = [{"role": "user", "content": "test"}]
+        view_field = "allow_memory_view"
+    else:
+        payload["query"] = "test"
+        view_field = "include_memory_view"
+    if views:
+        payload.update(space_ids=["space"], **{view_field: views})
+    with (
+        patch("memos.api.middleware.request_context.logger") as logger,
+        patch(
+            "memos.api.routers.server_router.search_project",
+            return_value=SearchResponse(message="ok", data={}),
+        ),
+    ):
+        response = client.post(f"/product/{endpoint}", json=payload)
+    assert response.status_code == 200
+    message, *args = logger.info.call_args.args
+    assert f"memory_mode={mode}" in message % tuple(args)
+
+
+def test_request_memory_mode_validation_and_unrelated_routes(client):
+    with patch("memos.api.middleware.request_context.logger") as logger:
+        assert client.post("/product/search", json={}).status_code == 422
+        message, *args = logger.error.call_args.args
+        assert "memory_mode=unknown" in message % tuple(args)
+        logger.reset_mock()
+        client.get("/health")
+        assert "memory_mode" not in str(logger.mock_calls)
+
+
+def test_request_error_keeps_original_handling(client, mock_handlers):
+    payload = {
+        "user_id": "u",
+        "allow_memory_view": ["project"],
+        "space_ids": ["sp"],
+        "messages": [{"role": "user", "content": "test"}],
+    }
+    handler = mock_handlers["add"].handle_add_memories
+    with patch("memos.api.middleware.request_context.logger") as logger:
+        handler.side_effect = ValueError("invalid")
+        assert client.post("/product/add", json=payload).status_code == 400
+        message, *args = logger.error.call_args.args
+        assert "memory_mode=project" in message % tuple(args)
+        logger.reset_mock()
+        handler.side_effect = RuntimeError("test")
+        with pytest.raises(RuntimeError):
+            client.post("/product/add", json=payload)
+        logger.error.assert_not_called()
 
 
 @pytest.mark.parametrize(

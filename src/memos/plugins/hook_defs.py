@@ -94,6 +94,13 @@ class H:
     # dream — single-provider business hook
     DREAM_EXECUTE = "dream.execute"
 
+    # project memory (memory view `project`) — single-provider business hooks.
+    # The core only validates fields and routes requests; the active project-memory plugin
+    # implements them and runs the Add stages on its own queue (add_jobs).
+    PROJECT_MEMORY_ACCEPT = "project_memory.accept"
+    PROJECT_MEMORY_DELETE = "project_memory.delete"
+    PROJECT_MEMORY_TASK_STATUS = "project_memory.task_status"
+
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 #  CE custom Hook declarations (@hookable-generated ones need not be declared here)
@@ -186,9 +193,28 @@ define_hook(
     ],
 )
 
-
 define_hook(
     H.MEMORY_FEEDBACK_COMMITTED,
     description="Observe explicitly affected IDs after a successful feedback update",
     params=["cube_id", "memory_ids", "action", "event_id", "at"],
+)
+
+# ── project memory ────────────────────────────────────────────────────────────
+
+define_hook(
+    H.PROJECT_MEMORY_ACCEPT,
+    description="Accept an add request for the `project` view: store messages, enqueue work",
+    params=["request"],
+)
+
+define_hook(
+    H.PROJECT_MEMORY_DELETE,
+    description="Delete topics of a project space (by memory_ids or whole space)",
+    params=["request"],
+)
+
+define_hook(
+    H.PROJECT_MEMORY_TASK_STATUS,
+    description="Status and memory_views of a project-memory task; None when unknown",
+    params=["task_id"],
 )
