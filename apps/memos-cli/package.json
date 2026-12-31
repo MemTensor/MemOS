@@ -1,5 +1,5 @@
 {
-  "name": "memos-project-memory-plugin",
+  "name": "memos-cli",
   "version": "0.1.0",
   "type": "module",
   "private": true,

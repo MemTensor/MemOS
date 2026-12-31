@@ -13,7 +13,7 @@ MemOS 可以帮你记住项目里的决定、讨论和资料。换一个会话�
 在安装包所在的文件夹打开终端，运行下面一条命令。无需解压，文件名请以你下载的版本为准。
 
 ```sh
-npm install -g ./memos-project-memory-plugin-0.1.0.tgz
+npm install -g ./memos-cli-0.1.0.tgz
 ```
 
 安装会注册 `memos` 命令、启动本地服务，为检测到的默认 Agent 写入或更新 MemOS 接入配置，然后用浏览器打开工作台。工作台打开后，请在「Agent 接入」确认接入范围，并按提示完成授权。不需要的 Agent 可以点击「停止接入」。
@@ -109,12 +109,14 @@ memos list
 
 更新前请等上传完成，退出正在使用插件的 Agent，并停止旧版 MemOS 本地服务。关闭浏览器后，服务仍可能在后台运行。如果你改过 MemOS 的 Skill 文件，请先备份，更新接入时会替换这些文件。
 
+如果之前全局安装的是 `memos-project-memory-plugin`，请先运行 `npm uninstall -g memos-project-memory-plugin`，再安装 `memos-cli`。两个包都注册 `memos` 命令，卸载旧包会保留本地数据和云端记忆。
+
 在新版安装包所在的文件夹中，用新文件名重新执行安装命令。工作台打开后，在「Agent 接入」核对结果。安装会重新检测默认 Agent，之前停止接入的默认 Agent 可能再次接入。手动接入的非默认 Agent 会保留，可以按需点击「更新接入配置」。
 
 如果不再使用插件，先在工作台为每个已接入的 Agent 点击「停止接入」，重新加载这些 Agent，再在终端运行以下命令移除全局 `memos` 命令。此操作会保留本地数据和云端记忆。
 
 ```sh
-npm uninstall -g memos-project-memory-plugin
+npm uninstall -g memos-cli
 ```
 
 ## 常见问题
@@ -124,7 +126,7 @@ npm uninstall -g memos-project-memory-plugin
 在安装包所在的文件夹运行以下命令，重新安装并查看部署日志。如果终端显示了工作台地址，可以复制到浏览器打开。
 
 ```sh
-npm install -g --foreground-scripts ./memos-project-memory-plugin-0.1.0.tgz
+npm install -g --foreground-scripts ./memos-cli-0.1.0.tgz
 ```
 
 如果 npm 禁用了安装脚本，或者在持续集成（CI）环境中安装，插件会跳过自动接入和打开工作台。此时可以手动打开工作台，在「Agent 接入」中选择要接入的 Agent。若提示本地服务启动失败，请运行 `memos doctor` 查看原因。
@@ -134,7 +136,7 @@ npm install -g --foreground-scripts ./memos-project-memory-plugin-0.1.0.tgz
 无需重新安装，在终端运行以下命令即可。
 
 ```sh
-npm --prefix "$(npm root -g)/memos-project-memory-plugin" run viewer
+npm --prefix "$(npm root -g)/memos-cli" run viewer
 ```
 
 **云连接显示「已配置」，为什么仍然无法读取记忆？**

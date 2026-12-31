@@ -238,7 +238,7 @@ print(res.json())
 | --- | --- | --- |
 | [MemOS 云插件](./apps/MemOS-Cloud-OpenClaw-Plugin/README_ZH.md) | 对话前从云端召回记忆，结束后写回新消息 | [MemOS 控制台](https://memos-dashboard.openmem.net/login/) · [完整教程](https://memos-docs.openmem.net/openclaw/guide#_4-update-plugin) |
 | [memos-local-plugin 2.0](./apps/memos-local-plugin/README.md) | 本地存储、混合检索、技能演化和记忆查看器 | [官网](https://memos-claw.openmem.net/) · [文档](https://memos-docs.openmem.net/cn/openclaw/local_plugin) · [NPM](https://www.npmjs.com/package/@memtensor/memos-local-plugin) |
-| [项目记忆插件](./apps/memos-project-memory-plugin/README.md) | 按项目共享决策、进展和经验，支持查询来源 | [接入说明](#project-memory) · [决策历史](./src/memos/project_memory/DECISION_STATUS.md) |
+| [项目记忆插件](./apps/memos-cli/README.md) | 按项目共享决策、进展和经验，支持查询来源 | [接入说明](#project-memory) · [决策历史](./src/memos/project_memory/DECISION_STATUS.md) |
 
 #### 1. MemOS 云插件
 
@@ -331,12 +331,12 @@ irm https://raw.githubusercontent.com/MemTensor/MemOS/main/apps/memos-local-plug
 安装前准备好 Node.js 24.12.0 或更高版本、npm、支持项目记忆的服务地址和 API Key。
 
 > [!IMPORTANT]
-> 部署时会自动接入检测到的默认 Agent，并在本机采集会话轨迹。配置云连接后，对话、工具参数和执行结果可能自动上传。新增绑定默认补传最近 7 天内最多 1,000 轮完整对话。请先确认[采集和上传范围](./apps/memos-project-memory-plugin/README.md#数据与隐私)。
+> 部署时会自动接入检测到的默认 Agent，并在本机采集会话轨迹。配置云连接后，对话、工具参数和执行结果可能自动上传。新增绑定默认补传最近 7 天内最多 1,000 轮完整对话。请先确认[采集和上传范围](./apps/memos-cli/README.md#数据与隐私)。
 
 在 `project-memory` 分支的仓库根目录运行以下命令。
 
 ```bash
-cd apps/memos-project-memory-plugin
+cd apps/memos-cli
 npm ci
 npm run deploy
 npm run viewer
@@ -347,7 +347,7 @@ npm run viewer
 3. 在「项目与空间」中选择 Agent 和本地项目，新建或绑定已有 Space。不同 Agent 需要分别绑定，即使它们使用同一个目录。
 4. 重新加载 Agent，在项目目录里开启新会话。写入的内容会在后台整理，可以在「记忆列表」中查看结果。
 
-[支持的客户端与完整配置](./apps/memos-project-memory-plugin/README.md) · [项目记忆服务部署](./docker/project-memory/README.md)
+[支持的客户端与完整配置](./apps/memos-cli/README.md) · [项目记忆服务部署](./docker/project-memory/README.md)
 
 ## 🤝 社区
 

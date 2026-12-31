@@ -11,6 +11,8 @@ try {
  const packed=await exec('npm',['pack','--pack-destination',root,'--json']);
  const pack=JSON.parse(packed.stdout.slice(packed.stdout.indexOf('[')))[0];
  const archive=pack.filename;
+ assert.equal(pack.name,'memos-cli');
+ assert.equal(archive,`memos-cli-${pack.version}.tgz`);
  assert.deepEqual(pack.files.filter(file=>file.path.startsWith('scripts/')).map(file=>file.path),['scripts/postinstall.mjs']);
  const {current: selectedRelease}=JSON.parse(await readFile('dist/current.json','utf8'));
  const releases=new Set(pack.files.map(file=>file.path.match(/^dist\/releases\/([^/]+)\//)?.[1]).filter(Boolean));
@@ -27,7 +29,7 @@ try {
  assert.ok(!pack.files.some(file=>file.path==='dist/runtime/repair-codex.js'),'Package must not expose the retired manual history scanner');
  const clean=join(root,'clean');await mkdir(clean);
  await exec('npm',['install','--prefix',clean,'--ignore-scripts','--no-audit','--no-fund',join(root,archive)]);
- const pkg=join(clean,'node_modules','memos-project-memory-plugin');
+ const pkg=join(clean,'node_modules','memos-cli');
  const metadata=JSON.parse(await readFile(join(pkg,'package.json'),'utf8'));
  assert.equal(metadata.license,'Apache-2.0');
  assert.match(await readFile(join(pkg,'LICENSE'),'utf8'),/Apache License/);
