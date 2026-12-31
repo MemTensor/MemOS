@@ -75,7 +75,7 @@ def test_only_message_fulltext_uses_weighted_keywords(db):
     assert db.search_turns_by_embedding.call_args.args[2] == VECTOR.values
 
 
-def test_message_bonus_changes_order_without_changing_threshold_or_relativity(db):
+def test_message_ranking_has_no_extra_coverage_bonus(db):
     def hit(key, content, score):
         row = SimpleNamespace(
             project_id="p",
@@ -94,8 +94,8 @@ def test_message_bonus_changes_order_without_changing_threshold_or_relativity(db
     ]
     with closing(RetrievalStore(db)) as store:
         hits = store.search_messages(SCOPE, "cache timeout retry", None, 2, 0.45)
-        assert [h["message_id"] for h in hits] == ["coverage", "repeat"]
-        assert [h["relativity"] for h in hits] == pytest.approx([0.75, 0.9])
+        assert [h["message_id"] for h in hits] == ["repeat", "coverage"]
+        assert [h["relativity"] for h in hits] == pytest.approx([0.9, 0.75])
         filtered = store.search_messages(SCOPE, "cache timeout retry", None, 2, 0.8)
         assert [h["message_id"] for h in filtered] == ["repeat"]
 

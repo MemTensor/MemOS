@@ -12,12 +12,12 @@ from memos.project_memory import message_keywords
     [
         ("   ", ""),
         ("  cache server  ", "server cache"),
-        ("cache db log", "cache log"),
+        ("cache db log", "cache log db"),
         ("cache servers", "servers cache"),
-        ("one two three four five six seven eight", "three seven eight four five"),
+        ("one two three four five six seven eight", "three seven eight four five one two six"),
         (
             "one two three four five six seven eight nine",
-            "three seven eight four five nine one two",
+            "three seven eight four five nine one two six",
         ),
         ("client's retry policy", "client policy retry"),
         ("the and", "the and"),
@@ -27,13 +27,44 @@ def test_message_keyword_budget_and_weighting(query, expected):
     assert message_keywords.message_fulltext_query(query) == expected
 
 
-@pytest.mark.parametrize(("length", "limit"), [(12, 2), (13, 5), (120, 5), (121, 8)])
-def test_chinese_keywords_use_character_count(monkeypatch, length, limit):
-    tags = ["索引", "缓存", "超时", "端口", "日志", "备份", "队列", "配置", "请求"]
-    extract = Mock(side_effect=lambda text, **kwargs: tags[: kwargs["topK"]])
+@pytest.mark.parametrize(
+    ("size", "limit"),
+    [
+        (1, 1),
+        (8, 8),
+        (16, 16),
+        (17, 17),
+        (20, 17),
+        (21, 18),
+        (24, 18),
+        (32, 20),
+        (44, 23),
+        (45, 24),
+        (48, 24),
+        (500, 24),
+    ],
+)
+def test_dynamic_budget_counts_unique_terms_after_stopwords(monkeypatch, size, limit):
+    tags = [f"term{i:03}" for i in range(size)]
+    query = " ".join(["the", *tags, "TERM000", "and"])
+    assert message_keywords.message_fulltext_query(query).split() == tags[:limit]
+    extract = Mock(return_value=["内容", *tags, "TERM000"])
     monkeypatch.setattr(message_keywords, "chinese_extractor", lambda: extract)
-    query = "查" * length
-    assert message_keywords.message_fulltext_query("  " + query) == " ".join(tags[:limit])
+    assert message_keywords.message_fulltext_query("查询项目配置").split() == tags[:limit]
+
+
+def test_chinese_budget_includes_identifiers_only_once(monkeypatch):
+    tags = ["HTTP_409", *[f"tag{i}" for i in range(20)]]
+    monkeypatch.setattr(message_keywords, "chinese_extractor", lambda: Mock(return_value=tags))
+    terms = message_keywords.message_fulltext_query("处理 HTTP_409 超时并解决连接失败").split()
+    assert len(terms) == 18
+    assert terms.count("http_409") == 1
+
+
+def test_fallback_does_not_expand_long_or_query(monkeypatch):
+    monkeypatch.setattr(message_keywords, "chinese_extractor", lambda: None)
+    query = " ".join(f"检索词{i}" for i in range(80))
+    assert len(message_keywords.message_fulltext_query(query).split()) <= 24
 
 
 @pytest.mark.parametrize("extractor", [None, Mock(return_value=[]), Mock(side_effect=ValueError)])
@@ -47,14 +78,13 @@ def test_chinese_keywords_remove_stopwords_and_case_duplicates(monkeypatch):
     tags = ["内容", "Redis", "REDIS", "缓存", "队列"]
     extract = Mock(side_effect=lambda text, **kwargs: tags[: kwargs["topK"]])
     monkeypatch.setattr(message_keywords, "chinese_extractor", lambda: extract)
-    assert message_keywords.message_fulltext_query("缓存查询") == "redis 缓存"
+    assert message_keywords.message_fulltext_query("缓存查询") == "redis 缓存 队列"
 
 
 def test_mixed_query_with_installed_chinese_tokenizer():
     pytest.importorskip("jieba.analyse")
     keywords = message_keywords.message_fulltext_query("如何升级 PostgreSQL 实例并配置自动备份？")
-    assert "postgresql" in keywords.split()
-    assert len(keywords.split()) == 5
+    assert set(keywords.split()) == {"postgresql", "备份", "实例", "升级", "自动", "配置"}
     assert set(message_keywords.message_fulltext_query("连接池超时").split()) == {"连接池", "超时"}
 
 
@@ -73,26 +103,6 @@ def test_identifiers_and_products_are_plain_deduplicated_terms(query, words):
     terms = message_keywords.message_fulltext_query(query).split()
     assert len(terms) == len(words)
     assert set(terms) == words
-
-
-@pytest.mark.parametrize(
-    ("content", "keywords", "expected"),
-    [
-        ("cache CACHE cache", ("cache", "retry"), 0),
-        ("cache2 retrying", ("cache", "retry"), 0),
-        ("cache timeout", ("cache", "timeout"), 0.06),
-        ("Cache HTTP_409 retry", ("cache", "http_409", "retry"), 0.12),
-        ("cache HTTP_409 retry", ("cache", "http", "409"), 0),
-        ("绑定工作目录", ("绑定", "工作", "目录"), 0.12),
-        (
-            "cache request timeout retry deploy",
-            ("cache", "request", "timeout", "retry", "deploy"),
-            0.18,
-        ),
-    ],
-)
-def test_coverage_counts_distinct_terms_and_caps_bonus(content, keywords, expected):
-    assert message_keywords.coverage_bonus(content, keywords) == pytest.approx(expected)
 
 
 def test_repeated_chinese_action_keeps_or(monkeypatch):
