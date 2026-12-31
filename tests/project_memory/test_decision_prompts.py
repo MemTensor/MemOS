@@ -180,7 +180,14 @@ def test_decision_hub_reports_clause_rejections_without_retry_or_member_text(cap
         }
     )
     with caplog.at_level("INFO"):
-        assert hub.write(decision.SCOPE, decision.prompt({}), {}) == {"drafts": []}
+        result = hub.write(decision.SCOPE, decision.prompt({}), {})
+        assert result["drafts"] == []
+        assert [e["reason"] for e in result["clause_errors"]] == [
+            "clause_bad_id",
+            "clause_bad_id",
+            "clause_unlinked",
+        ]
+        assert "private-text" not in str(result)
     assert llm.generate.call_count == 1
     assert "private-text" not in caplog.text
     issues = [r.message for r in caplog.records if "event=model_issue" in r.message]
@@ -223,7 +230,9 @@ def test_decision_hub_filters_execution_before_source_validation():
     assert result == {"drafts": decision.expand_rules([group])[:1]}
     assert hub.write("episode.extract.experience", "{inputs}", {}) == answer
     llm.generate.return_value = json.dumps({"drafts": [group]})
-    assert hub.write(decision.SCOPE, decision.prompt({}), {}) == {"drafts": []}
+    result = hub.write(decision.SCOPE, decision.prompt({}), {})
+    assert result["drafts"] == []
+    assert [e["reason"] for e in result["clause_errors"]] == ["clause_unlinked"] * 2
     # Leave a malformed drafts envelope for the existing S2 schema retry.
     llm.generate.return_value = '{"drafts":null}'
     assert hub.write(decision.SCOPE, decision.prompt({}), {}) == {"drafts": None}
@@ -588,3 +597,135 @@ def test_late_example_keeps_newer_rule_without_explicit_status_instructions():
     assert result["d1"]["status"] == decision_status.ARCHIVED
     assert result["d1"]["target_id"] == "d0"
     hub.write.assert_called_once()
+
+
+def _clause_window(*answers):
+    from memos.project_memory.extract.episode import _kind
+    from memos.project_memory.judge import ModelHub
+    from tests.project_memory.test_add_extraction import row
+
+    llm = Mock()
+    llm.generate.side_effect = [json.dumps(answer) for answer in answers]
+    hub = ModelHub(llm, jev={})
+    writer = Mock(wraps=hub)
+    text = "Always require approval. Always archive reports."
+    result = _kind(
+        writer,
+        "decision",
+        {"episode": [{"id": "m", "role": "user", "content": text}]},
+        {
+            "episode": {"id": "e"},
+            "messages": [row("m", "user", text)],
+            "previous_messages": [],
+            "anchors": [],
+        },
+    )
+    return result, [call.args[2] for call in writer.write.call_args_list]
+
+
+def _clause_answer(*ids, intent="decision"):
+    rules = []
+    for cid in ids:
+        text = "Always require approval." if cid == 1 else "Always archive reports."
+        rule = {"quote": text, "content": text}
+        if cid is not None:
+            rule["clause_id"] = cid
+        rules.append(rule)
+    return {
+        "clauses": [{"id": i, "message_id": "m", "intent": intent} for i in (1, 2)],
+        "drafts": [{"kind": "decision", "message_id": "m", "rules": rules}],
+    }
+
+
+@pytest.mark.parametrize(
+    "reason", ["bad_id", "unlinked", "duplicate", "other_message", "unknown_intent"]
+)
+def test_clause_retry_only_when_no_decision_survives(reason):
+    bad = _clause_answer({"bad_id": None, "unlinked": 99}.get(reason, 2))
+    clause = bad["clauses"][1]
+    if reason == "duplicate":
+        bad["clauses"].append(clause.copy())
+    elif reason == "other_message":
+        clause["message_id"] = "elsewhere"
+    elif reason == "unknown_intent":
+        clause["intent"] = "unknown"
+
+    (drafts, notes, dropped), calls = _clause_window(bad, _clause_answer(2))
+    assert len(calls) == 2
+    assert calls[1]["validation_errors"]["drafts"] == [
+        {"reason": "clause_" + reason, "message_id": "m"}
+    ]
+    assert [d["content"] for d in drafts] == ["Always archive reports."]
+    assert not notes and not dropped
+
+
+def test_clause_retry_shares_schema_budget():
+    (drafts, notes, dropped), calls = _clause_window(
+        _clause_answer(99), {"drafts": None}, _clause_answer(2)
+    )
+    assert len(calls) == 3
+    assert "schema" in calls[-1]["validation_errors"]
+    assert len(drafts) == 1 and not notes and not dropped
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [{"drafts": []}, _clause_answer(1, intent="execution"), _clause_answer(2, intent="other")],
+)
+def test_no_clause_retry_for_empty_or_non_decision(answer):
+    result, calls = _clause_window(answer)
+    assert len(calls) == 1
+    assert result == ([], [], 0)
+
+
+@pytest.mark.parametrize("prefix", [[], [_clause_answer(99)]])
+def test_partial_clause_success_stops_without_merging(prefix):
+    (drafts, notes, dropped), calls = _clause_window(*prefix, _clause_answer(1, None))
+    assert len(calls) == len(prefix) + 1
+    assert [d["content"] for d in drafts] == ["Always require approval."]
+    assert dropped == 1 and [n["reason"] for n in notes] == ["clause_bad_id"]
+
+
+def test_clause_retry_accepts_corrected_execution():
+    result, calls = _clause_window(_clause_answer(None), _clause_answer(2, intent="execution"))
+    assert len(calls) == 2
+    assert result == ([], [], 0)
+
+
+def test_clause_retry_counts_attempts_for_pending_quote():
+    corrected = _clause_answer(1)
+    corrected["drafts"][0]["rules"][0]["content"] = "Always require approval from team XYZ-987."
+    (drafts, notes, dropped), calls = _clause_window(_clause_answer(None), corrected)
+    assert len(calls) == 2 and len(drafts) == 1 and not dropped
+    assert notes[0]["reason"] == "decision_quote_pending"
+    assert notes[0]["draft_id"] == drafts[0]["draft_id"]
+    assert notes[0]["extraction_attempts"] == 2
+
+
+def test_clause_retry_exhaustion_records_final_drops_only():
+    bad = _clause_answer(None, 99)
+    (drafts, notes, dropped), calls = _clause_window(bad, bad, bad)
+    assert len(calls) == 3 and not drafts
+    assert dropped == 2
+    assert [n["reason"] for n in notes] == ["clause_bad_id", "clause_unlinked"]
+
+
+def test_linked_rule_must_pass_evidence_checks_to_stop_retry():
+    bad = _clause_answer(1, None)
+    bad["drafts"][0]["rules"][0]["quote"] = "No such quote."
+    (drafts, notes, dropped), calls = _clause_window(bad, _clause_answer(2))
+    assert len(calls) == 2
+    feedback = calls[1]["validation_errors"]["drafts"]
+    assert {item["reason"] for item in feedback} == {"quote_not_found", "clause_bad_id"}
+    assert len(drafts) == 1 and not notes and not dropped
+
+
+def test_clause_retry_ignores_execution_and_only_reports_broken_link():
+    mixed = _clause_answer(1, None)
+    mixed["clauses"][0]["intent"] = "execution"
+    result, calls = _clause_window(mixed, {"drafts": []})
+    assert len(calls) == 2
+    assert calls[1]["validation_errors"]["drafts"] == [
+        {"reason": "clause_bad_id", "message_id": "m"}
+    ]
+    assert result == ([], [], 0)

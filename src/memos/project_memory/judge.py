@@ -742,7 +742,22 @@ class ModelHub:
                         log_model_issue(
                             scope, reason, action="filter", field="clauses", count=count
                         )
-                return {"drafts": kept}
+                # Only S2 owns retries. Pass structural errors through without
+                # copying rejected text or treating execution as a failed decision.
+                errors = []
+                for item in rejected:
+                    if item["reason"] in ("execution", "other"):
+                        continue
+                    rule = rules[item["rule_index"]]
+                    mid = rule.get("message_id") if isinstance(rule, dict) else None
+                    errors.append(
+                        {
+                            "kind": decision.KIND,
+                            "reason": "clause_" + item["reason"],
+                            "message_id": mid if isinstance(mid, str) else None,
+                        }
+                    )
+                return {"drafts": kept, "clause_errors": errors} if errors else {"drafts": kept}
         return result
 
 
