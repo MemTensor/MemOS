@@ -31,10 +31,8 @@ ROW_COLUMNS = (*MESSAGE_COLUMNS, "chunk_seq", "tool_name", "tool_call_id", "sour
                "source_start", "source_end", "content", "attachment")  # fmt: skip
 
 
-# The candidate cutoff and final message ordering use the same coverage scale.
-MAX_MESSAGE_KEYWORDS = 8
-EXTRA_KEYWORD_BONUS = 0.06
-MAX_EXTRA_KEYWORDS = 3
+# Bound the number of alternatives produced by message keyword extraction.
+MAX_MESSAGE_KEYWORDS = 24
 
 
 def message_rank_terms(text: str) -> tuple[str, ...]:

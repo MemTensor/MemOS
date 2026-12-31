@@ -17,8 +17,6 @@ from pydantic import FiniteFloat, TypeAdapter
 from memos.project_dbs.exceptions import ProjectDBError
 from memos.project_dbs.item import AddJob, AddStage, EntryStatus, Message, TopicFilter
 from memos.project_dbs.message_rows import (
-    EXTRA_KEYWORD_BONUS,
-    MAX_EXTRA_KEYWORDS,
     ROW_COLUMNS,
     message_rank_terms,
 )
@@ -2420,32 +2418,17 @@ def _vector_candidates(messages: str, time_clause: str, *, turns: bool, single_s
         {turn_order} OFFSET 0)"""
 
 
-def _message_terms(schema: str, query: str, params: list[Any]) -> tuple[str, str]:
-    """Prepare an OR query and a separate priority for the SQL candidate cutoffs."""
+def _message_terms(schema: str, query: str, params: list[Any]) -> str:
+    """OR the selected terms, keeping identifiers such as HTTP_409 together."""
     terms = message_rank_terms(query)
     config = f"{schema}.zh"
-    if len(terms) < 2:
-        # PostgreSQL can split a single identifier into multiple lexemes.
-        if terms and "_" in terms[0]:
-            params.extend([config, terms[0]])
-            return "SELECT plainto_tsquery(%s::regconfig, %s) AS value", "r.raw_score"
+    if not terms:
+        # Direct callers may supply arbitrary raw text. Keep the SQL size bounded.
         params.extend([config, query])
-        return f"SELECT {_ANY_TERMS} AS value", "r.raw_score"
-
-    # Only generated aliases go into the SQL. Parse each keyword once, keeping
-    # compound identifiers like HTTP_409 a single alternative and a single vote.
-    aliases = [f"term{i}" for i in range(len(terms))]
-    columns = ", ".join(f"plainto_tsquery(%s::regconfig, %s) AS {name}" for name in aliases)
+        return _ANY_TERMS
     for term in terms:
         params.extend([config, term])
-    any_term = " || ".join(aliases)
-    cte = f"SELECT *, {any_term} AS value FROM (SELECT {columns}) terms"
-    count = " + ".join(f"(r.search_tsv @@ (SELECT {name} FROM q))::int" for name in aliases)
-    # Mirror lexical_score before adding the capped bonus. Return raw_score
-    # to fusion so the bonus never changes eligibility or reported relevance.
-    priority = f"""r.raw_score / (r.raw_score + 0.1)
-        + {EXTRA_KEYWORD_BONUS} * LEAST({MAX_EXTRA_KEYWORDS}, GREATEST(0, ({count}) - 1))"""
-    return cte, priority
+    return " || ".join("plainto_tsquery(%s::regconfig, %s)" for _ in terms)
 
 
 def message_hits(
@@ -2464,8 +2447,8 @@ def message_hits(
     single_space = space_ids is not None and len(space_ids) == 1
     load = f"JOIN {messages} m ON m.project_id = hit.project_id AND m.id = hit.row_id"
     if isinstance(query, str):
-        terms, priority = _message_terms(schema, query, params)
-        query_cte = f", q AS ({terms})"
+        terms = _message_terms(schema, query, params)
+        query_cte = f", q AS (SELECT {terms} AS value)"
         # Match inside the projection so a common term does not cause a scan
         # of the entire GIN posting list for every visible Episode.
         score = """CASE WHEN m.search_tsv @@ (SELECT value FROM q)
@@ -2474,11 +2457,11 @@ def message_hits(
         measure = "hit.raw_score"
         time_clause = filters_sql(filters, params, MESSAGE_TIME_COLUMNS)
         rows = f"""SELECT r.row_id, r.project_id, r.conversation_key, r.message_seq,
-               r.chunk_seq, r.turn_seq, r.raw_score, {priority} AS rank_value,
+               r.chunk_seq, r.turn_seq, r.raw_score, r.raw_score AS rank_value,
                e.id AS episode_id, e.space_id, e.topic_ids
         FROM visible e JOIN LATERAL (
             SELECT m.id AS row_id, m.project_id, m.conversation_key, m.message_seq,
-                   m.chunk_seq, m.turn_seq, m.search_tsv, {score} AS raw_score
+                   m.chunk_seq, m.turn_seq, {score} AS raw_score
             FROM {messages} m
             WHERE m.project_id = e.project_id
               AND m.conversation_key = e.conversation_key

@@ -214,7 +214,7 @@ def test_general_conventions_keep_original_scores_and_tool_candidates():
     result = store.search_messages(scope, query, None, 1, 0.45, filters)
     assert [item["message_id"] for item in result] == [1]
     db.search_message_rows_by_fulltext.assert_called_once_with(
-        "cursor", ["s"], "conventions current parser follow edit", top_k=20, filters=filters
+        "cursor", ["s"], "conventions current parser follow edit team", top_k=20, filters=filters
     )
 
 
