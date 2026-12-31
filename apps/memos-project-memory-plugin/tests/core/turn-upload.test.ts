@@ -1,6 +1,7 @@
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { accountSpaces, codexProject, PluginService, Store, reply, seedLegacyBatch } from '../helpers/configured-service.ts';
@@ -159,7 +160,7 @@ import { Configuration } from '../../src/config/config.ts';
       service.store.startTurn(session.id, 'turn');
       service.store.capture(session.id, [{ sourceId: 'message', raw: { role: 'user', content: '完整正文', timestamp: new Date(Date.now() + 1000).toISOString() } }]);
       seedLegacyBatch(service.store, session.id, 'turn');
-      return { get service() { return service; }, project, calls,
+      return { home, get service() { return service; }, project, calls,
           reopen() { service.close(); service = new PluginService(home, { home, codexRoots: [] }); mockCloud(); } };
   }
 
@@ -181,6 +182,143 @@ import { Configuration } from '../../src/config/config.ts';
       assert.equal(event.agentType,'qwen-code');
       assert.equal(event.attempts,1);
       assert.doesNotMatch(JSON.stringify(rows),/secret server details|完整正文|fixture/);
+  });
+
+  for (const release of ['after-write-error', 'next-sync', 'after-stop'] as const)
+      test('a locked acceptance write never replays the cloud request: '+release, async t => {
+          t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+          const f = fixture(t);
+          const writer = new DatabaseSync(join(f.home, 'memory.sqlite'));
+          t.after(() => writer.close());
+          const call = f.service.cloud.call.bind(f.service.cloud);
+          f.service.cloud.call = async <T>(endpoint: string) => {
+              const result = await call<T>(endpoint, {});
+              if (f.calls.length === 1) writer.exec('BEGIN IMMEDIATE');
+              return result;
+          };
+          // Release exactly between the failed local write and the old transport catch.
+          const update = f.service.deliveries.update.bind(f.service.deliveries);
+          let conflicts = 0;
+          t.mock.method(f.service.deliveries, 'update', (row: any, values: any) => {
+              try { update(row, values); }
+              catch (error: any) {
+                  if (values.status === 'accepted' && error.errcode === 5) {
+                      conflicts++;
+                      if (release === 'after-write-error') writer.exec('ROLLBACK');
+                  }
+                  throw error;
+              }
+          });
+          await f.service.sync();
+          assert.ok(conflicts > 0);
+          if (release !== 'after-write-error') {
+              const row = f.service.store.row('SELECT * FROM batch_deliveries')!;
+              assert.equal(row.status, 'sending');
+              assert.equal(row.acceptanceUnknown, 1);
+              if (release === 'after-stop') await f.service.stop();
+              writer.exec('ROLLBACK');
+              if (release === 'after-stop') f.reopen();
+          }
+          t.mock.timers.tick(6000);
+          await f.service.sync();
+          f.reopen();
+          await f.service.sync();
+          assert.deepEqual(f.calls, ['add/message']);
+          const receipt = f.service.store.row('SELECT * FROM batch_deliveries')!;
+          const batch = f.service.store.row('SELECT * FROM batches')!;
+          assert.equal(receipt.attempts, 1);
+          assert.equal(receipt.status, release === 'after-stop' ? 'blocked' : 'accepted');
+          assert.equal(receipt.acceptanceUnknown, release === 'after-stop' ? 1 : 0);
+          assert.equal(receipt.taskId, release === 'after-stop' ? null : 'accepted-task');
+          assert.equal(batch.status, receipt.status);
+          assert.equal(batch.taskId, receipt.taskId);
+      });
+
+  test('a failed aggregate write rolls back the delivery inside an outer savepoint', t => {
+      const { service } = fixture(t);
+      service.deliveries.queueLive();
+      const delivery = service.deliveries.nextPending()!;
+      const { db } = service.store;
+      db.exec("CREATE TEMP TRIGGER reject_parent BEFORE UPDATE OF status ON batches WHEN NEW.status='accepted' BEGIN SELECT RAISE(ABORT,'parent failure'); END");
+      db.exec('SAVEPOINT outer_review');
+      service.deliveries.update(delivery, { status: 'sending', attempts: 1 });
+      assert.throws(() => service.deliveries.update(delivery, { status: 'accepted', taskId: 'ack' }), /parent failure/);
+      const row = service.store.row('SELECT * FROM batch_deliveries')!;
+      assert.equal(row.status, 'sending');
+      assert.equal(row.taskId, null);
+      assert.equal(row.acceptanceUnknown, 1);
+      db.exec('ROLLBACK TO outer_review; RELEASE outer_review');
+      assert.equal(service.deliveries.nextPending()?.attempts, 0);
+  });
+
+  test('a failed claim cannot send or leave a partial attempt', async t => {
+      const f = fixture(t);
+      f.service.deliveries.queueLive();
+      const { db } = f.service.store;
+      db.exec("CREATE TEMP TRIGGER reject_claim BEFORE UPDATE OF attempts ON batches WHEN NEW.attempts=1 BEGIN SELECT RAISE(ABORT,'claim failure'); END");
+      await assert.rejects(f.service.sync(), /claim failure/);
+      assert.deepEqual(f.calls, []);
+      assert.equal(f.service.deliveries.nextPending()?.attempts, 0);
+      db.exec('DROP TRIGGER reject_claim');
+      await f.service.sync();
+      assert.deepEqual(f.calls, ['add/message']);
+  });
+
+  test('a local receipt constraint failure stops replay and leaves a reviewable attempt', async t => {
+      const f = fixture(t);
+      const { db } = f.service.store;
+      db.exec("CREATE TEMP TRIGGER reject_receipt BEFORE UPDATE OF status ON batches WHEN NEW.status='accepted' BEGIN SELECT RAISE(ABORT,'receipt failure'); END");
+      await f.service.sync();
+      db.exec('DROP TRIGGER reject_receipt');
+      assert.equal(f.service.deliveries.reviewCount(), 1);
+      f.reopen();
+      await f.service.sync();
+      assert.deepEqual(f.calls, ['add/message']);
+      assert.equal(f.service.store.row('SELECT status FROM batches')?.status, 'blocked');
+  });
+
+  test('the scheduler flushes a delayed receipt while uploads are paused without another send', async t => {
+      const f = fixture(t);
+      const writer = new DatabaseSync(join(f.home, 'memory.sqlite'));
+      t.after(() => writer.close());
+      accountSpaces(f.service, 'space');
+      f.service.cloud.call = async <T>(endpoint: string) => {
+          f.calls.push(endpoint);
+          writer.exec('BEGIN IMMEDIATE');
+          return { success: true, task_id: 'late-task' } as T;
+      };
+      f.service.start();
+      try {
+          await t.waitFor(() => assert.ok(writer.isTransaction), { timeout: 5000 });
+          // Wait until bounded local retries have finished, leaving only the timer.
+          await t.waitFor(() => assert.equal(f.service.runtimeHealth().upload, 'idle'), { timeout: 5000 });
+          assert.equal(f.service.store.row('SELECT status FROM batch_deliveries')!.status, 'sending');
+          writer.exec('ROLLBACK');
+          f.service.configure({ paused: true });
+          await t.waitFor(() => assert.equal(f.service.store.row('SELECT taskId FROM batch_deliveries')!.taskId, 'late-task'), { timeout: 5000 });
+          assert.deepEqual(f.calls, ['add/message']);
+      } finally {
+          if (writer.isTransaction) writer.exec('ROLLBACK');
+          await f.service.stop();
+      }
+  });
+
+  test('a network failure with a locked diagnostics database stays uncertain after recovery', async t => {
+      const f = fixture(t);
+      const writer = new DatabaseSync(join(f.home, 'memory.sqlite'));
+      t.after(() => writer.close());
+      f.service.cloud.call = async endpoint => {
+          f.calls.push(endpoint);
+          writer.exec('BEGIN IMMEDIATE');
+          throw Object.assign(new Error('response lost'), { uncertain: true });
+      };
+      await f.service.sync();
+      writer.exec('ROLLBACK');
+      await f.service.sync();
+      assert.equal(f.service.deliveries.reviewCount(), 1);
+      f.reopen();
+      await f.service.sync();
+      assert.deepEqual(f.calls, ['add/message']);
   });
 
   test('successful acceptance is terminal locally, releases queue capacity and does not query extraction status', async t => {

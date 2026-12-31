@@ -4,7 +4,9 @@ import { appendFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { PluginService, accountSpaces } from '../helpers/configured-service.ts';
-import { processHook, hookEvents } from '../../src/adapters/_shared/hooks.ts';
+import { captureUploads } from '../helpers/capture-uploads.ts';
+import { stageCapture } from '../../src/adapters/_shared/capture-inbox.ts';
+import { processHook, hookEvents, normalizeHook } from '../../src/adapters/_shared/hooks.ts';
 import { hasHostIdentity } from '../../src/cli/personal.ts';
 import { kimiShellCommand, kimiMcpRequest } from '../../src/adapters/kimi-code/tools.ts';
 import { handleMcp } from '../../src/mcp/server.ts';
@@ -72,7 +74,7 @@ async function fixture(t: test.TestContext) {
     await submit(0);
     return {id,cwd,append,hook,submit,invoke};
   }
-  return {service,session,calls};
+  return {service,session,calls,home};
 }
 
 test('Kimi verifies CLI and MCP arguments against one live wire call and the same project turn',async t=>{
@@ -139,4 +141,86 @@ test('Kimi recovers a completed wire turn if the CLI exits before Stop is delive
   assert.equal(service.store.rows('SELECT id FROM traces').length,2);
   await a.hook('Stop',{turn_id:0});
   assert.equal(service.store.rows('SELECT id FROM traces').length,2);
+});
+
+for (const staged of [false,true]) test('Kimi polling recovers a short reply before the regular scan with '+(staged?'only a staged Stop':'no Stop'),async t=>{
+  const {service,session,home}=await fixture(t);
+  t.mock.timers.enable({apis:['Date'],now:Date.now()});
+  service.start();
+  await service.sync(); // Finish startup recovery before the user submits.
+  const a=await session('A');
+  const question=new Date().toISOString();
+  t.mock.timers.tick(250);
+  const answer=new Date().toISOString();
+  await a.append({type:'context.append_loop_event',event:{type:'content.part',turnId:'0',part:{type:'text',text:'done'}}});
+  await a.append({type:'turn.ended',turnId:0,reason:'completed'});
+  if(staged){
+    const stop=await normalizeHook(agentType,{cwd:a.cwd,session_id:a.id,turn_id:0,hook_event_name:'Stop'},{event:'Stop',env:{HOME:home}});
+    assert.ok(await stageCapture(stop,join(home,'data'),home));
+  }
+  const {uploads,call}=captureUploads();
+  service.cloud.call=call;
+  const clocks=()=>service.store.rows("SELECT json_extract(message,'$.chat_time') AS time FROM traces ORDER BY id").map(r=>r.time);
+  await service.sync();
+  assert.deepEqual(clocks(),[]);
+  t.mock.timers.tick(5_000);
+  await service.sync();
+  assert.deepEqual(clocks(),[question,answer]);
+  assert.equal(uploads.length,1);
+  if(!staged) await a.hook('Stop',{turn_id:0});
+  t.mock.timers.tick(35_000);
+  await service.sync();
+  assert.deepEqual(clocks(),[question,answer]);
+  assert.equal(uploads.length,1);
+});
+
+test('Kimi short check only restores registered turns and leaves the regular scan due for the same wire',async t=>{
+  const {service,session}=await fixture(t);
+  t.mock.timers.enable({apis:['Date'],now:Date.now()});
+  service.start();
+  await service.sync();
+  const a=await session('A');
+  const finish=async (id:number)=>{
+    await a.append({type:'context.append_loop_event',event:{type:'content.part',turnId:String(id),part:{type:'text',text:'answer '+id}}});
+    await a.append({type:'turn.ended',turnId:id,reason:'completed'});
+  };
+  await finish(0);
+  // Another completed wire turn exists but its submit has not reached the plugin.
+  const origin={kind:'user'};
+  await a.append({type:'turn.prompt',turnId:1,origin,promptId:'p1'});
+  await a.append({type:'context.append_message',message:{role:'user',id:'p1',origin,content:'question 1'}});
+  await finish(1);
+  t.mock.timers.tick(5_000);
+  await service.sync();
+  const completed=()=>service.store.rows('SELECT id FROM turns WHERE completedAt IS NOT NULL').length;
+  assert.equal(completed(),1);
+  // Register the gap without scheduling a second short check. Only regular recovery can fill it.
+  service.store.startTurn(String(service.store.row('SELECT id FROM sessions')!.id),'1',false);
+  t.mock.timers.tick(55_000);
+  await service.sync();
+  assert.equal(completed(),2);
+});
+
+test('Kimi short check keeps a live turn open and does not rescan after a normal Stop',async t=>{
+  const {service,session}=await fixture(t);
+  t.mock.timers.enable({apis:['Date'],now:Date.now()});
+  service.start();
+  await service.sync();
+  const a=await session('A');
+  await a.append({type:'context.append_loop_event',event:{type:'content.part',turnId:'0',part:{type:'text',text:'answer'}}});
+  t.mock.timers.tick(5_000);
+  await service.sync();
+  assert.equal(service.store.row('SELECT completedAt FROM turns')!.completedAt,null);
+  assert.equal(service.store.rows('SELECT id FROM traces').length,0);
+  await a.append({type:'turn.ended',turnId:0,reason:'completed'});
+  await a.hook('Stop',{turn_id:0});
+  await a.submit(1);
+  await a.append({type:'context.append_loop_event',event:{type:'content.part',turnId:'1',part:{type:'text',text:'second'}}});
+  await a.append({type:'turn.ended',turnId:1,reason:'completed'});
+  await a.hook('Stop',{turn_id:1});
+  const scans=t.mock.method(service.history,'recoverNative');
+  t.mock.timers.tick(5_000);
+  await service.sync();
+  assert.equal(scans.mock.callCount(),0);
+  assert.equal(service.store.rows('SELECT id FROM traces').length,4);
 });

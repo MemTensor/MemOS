@@ -130,6 +130,17 @@ import { isNativeInstalled, prepareNative } from '../../src/adapters/_shared/nat
     return { manifest, path: file.path, expected };
   }
 
+  test('postinstall keeps manually installed integrations while connecting detected default hosts', async t => {
+    const options = await fixture(t, ['codex']);
+    await installAdapter('qwen-code', options);
+    const manual = await readManifest(options.home, 'qwen-code');
+    const settings = await readFile(manual.configPath!, 'utf8');
+    const results = await deployAdapters({ ...options, preserveManual: true });
+    assert.equal(results.find(item => item.id === 'codex-cli')?.status, 'updated');
+    assert.deepEqual(await readManifest(options.home, 'qwen-code'), manual);
+    assert.equal(await readFile(manual.configPath!, 'utf8'), settings);
+  });
+
   test('deployment removes non-default integrations and reconnects an uninstalled default host', async t => {
     const options = await fixture(t);
     await installAdapter('qwen-code', options);

@@ -350,6 +350,26 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
     assert.ok(!h.requests.includes('/api/adapters/installed'));
   });
 
+  test('overview distinguishes receipt files from pending uploads on the existing heartbeat', async () => {
+    const capabilities: {captureInbox?: {count:number; oldestAt?:number; sampledAt:number}} = {};
+    const health = {apiVersion:LOCAL_API_VERSION, spaceAccessRevision:0, capabilities};
+    const h = await harness(path => path === '/api/overview'
+      ? {counts:{active:0,sessions:0,pending:0},recent:[],projects:[],sessions:[]} : [], health);
+    h.window.location.hash = '#overview';
+    await h.start();
+    const inbox = h.node('#capture-inbox');
+    assert.match(inbox.textContent, /回执.*未知/);
+    capabilities.captureInbox = {count:66, oldestAt:Date.now()-120_000, sampledAt:Date.now()};
+    await h.check();
+    assert.match(inbox.textContent, /66 个采集回执文件.*最早/);
+    assert.match(h.node('#metrics').textContent, /待上传批次.*0/);
+    capabilities.captureInbox = {count:0, sampledAt:Date.now()};
+    await h.check();
+    assert.match(inbox.textContent, /0 个采集回执文件/);
+    assert.doesNotMatch(inbox.textContent, /最早/);
+    assert.ok(!h.requests.some(path => path.includes('diagnostics')));
+  });
+
   test('transient file and capture delays leave the local service status stable', async () => {
     const health = {apiVersion:LOCAL_API_VERSION, spaceAccessRevision:0, capabilities:{fileIO:'ok', capture:'degraded'}};
     const h = await harness(path => {

@@ -46,6 +46,10 @@ export class UploadTargets {
     // Only local identifiers and routing metadata. Never serialize host payloads,
     // cloud errors, authentication data, or message bodies into this log.
     report(reason: string, evidence: Evidence) {
+        this.store.tryDiagnostic('upload', () => this.record(reason, evidence));
+    }
+
+    private record(reason: string, evidence: Evidence) {
         if (!this.store.memory.writable) return;
         const session = evidence.sessionId ? this.store.session(evidence.sessionId,evidence.turnId) : undefined;
         const scopeId = evidence.scopeId ?? session?.objectId;

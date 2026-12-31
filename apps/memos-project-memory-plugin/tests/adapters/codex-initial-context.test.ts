@@ -138,3 +138,96 @@ test('Codex restores a pending candidate before processing contradictory or inva
         assert.deepEqual(rows.map(r => [r.message.id, r.message.chat_time]), [['env', clock(3)], ['u', clock(6)], ['a', clock(18)]]);
     }
 });
+
+const instructions = '# AGENTS.md instructions for /work\n\n<INSTRUCTIONS>\nprivate rules\n</INSTRUCTIONS>';
+const env = '<environment_context>\n<new_field>private path</new_field>\n</environment_context>';
+test('unmarked host blocks are removed before capture and upload, independently of source, version and turn position', () => {
+    for (const source of ['cli', 'exec', 'vscode', 'app-server']) {
+        const header = row('session_meta', { id:'session', source, cwd }, 0);
+        const task = row('event_msg', { type:'task_started', turn_id:'t' }, 1);
+        const injected = { ...candidate, content: [input(instructions), input(env)] };
+        const mixed = { ...message('u', 'unused', 6), content: [input(env), input('question'), input(instructions)] };
+        const rows = records(header + task + row('response_item', injected, 2) + context +
+            row('response_item', mixed, 6) + row('response_item', injected, 7) + answer);
+        assert.deepEqual(rows.map(r=>r.message.id), ['u','a']);
+        assert.deepEqual(rows[0].message.content, [input('question')]);
+        assert.doesNotMatch(JSON.stringify(rows), /private rules|private path/);
+        assert.deepEqual(filterUploadTraces(rows, 'codex-cli').map(r=>[r.message.content,r.message.chat_time]),
+            [['question',clock(6)],['done',clock(18)]]);
+    }
+});
+
+test('legacy upload filters only host-supplied user blocks and leaves evidence unchanged', () => {
+    const rows = [
+        {role:'user',content:instructions+'\n'+env},
+        {role:'user',content:[input(env),input('Why does AGENTS.md matter?')]},
+        {role:'tool',tool_call_id:'tool',content:instructions},
+        {role:'assistant',content:env},
+    ].map(message=>({raw:{},message}));
+    const original = structuredClone(rows);
+    const result = filterUploadTraces(rows,'codex-cli');
+    assert.deepEqual(result.map(r=>r.message.content), ['Why does AGENTS.md matter?',instructions,env]);
+    assert.deepEqual(rows, original);
+});
+
+test('explicit user examples and mixed provenance survive capture and replay', () => {
+    const value = { ...candidate, content:[input(instructions),input(env),input('question')], internal_chat_message_metadata_passthrough:{
+        turn_id:'t', content_item_kinds:['agents_md.instructions','user.text','user.text'],
+    }};
+    const rows = records(prefix + row('response_item',value,3) + context + answer);
+    assert.deepEqual(rows[0].message.content,[input(env),input('question')]);
+    assert.equal(filterUploadTraces(rows,'codex-cli')[0].message.content,env+'\nquestion');
+});
+
+test('unmarked consecutive envelopes, truncated context and user text with similar prefixes', () => {
+    const host = instructions.replace(' for /work','').replace('private rules','İ').replaceAll('\n','\r\n');
+    const combined = host + '\n<environment-context version="2">private</environment-context>\nquestion';
+    const values = [combined, '<environment_context>truncated', '<permissions-example>example</permissions-example>'];
+    const rows = values.map(content => ({raw:{}, message:{role:'user', content}}));
+    assert.deepEqual(filterUploadTraces(rows, 'codex-cli').map(r => r.message.content), ['question', values[2]]);
+});
+
+test('structured host markers are filtered across adapters without matching user prose', () => {
+    for (const agent of ['codex-cli','claude-code','qwen-code','qwenwork-cn']) {
+        const rows = [
+            {raw:{source:{kind:'system_prompt'}},message:{role:'user',content:'hidden'}},
+            {raw:{},message:{role:'user',content:[{type:'environment_context',text:'hidden'},input('explain system_prompt')]}},
+        ];
+        assert.deepEqual(filterUploadTraces(rows, agent).map(r=>r.message.content), ['explain system_prompt'], agent);
+    }
+});
+
+test('unknown Codex labels fall back to content and literal tags stay readable', () => {
+    for (const fields of [
+        {provenance:{type:'human'}},
+        {provenance:{type:'new-origin'}},
+        {internal_chat_message_metadata_passthrough:{content_item_kinds:['input_text']}},
+    ]) {
+        const project = (text:string) => filterUploadTraces([{raw:{payload:fields},message:{role:'user',content:text}}], 'codex-cli');
+        for (const text of ['normal question', '<permissions> 功能如何使用？', '<environment_context> 是什么？', 'example:\n```xml\n'+env+'\n```']) {
+            assert.equal(project(text)[0]?.message.content,text);
+        }
+        assert.deepEqual(project(instructions+'\n'+env), []);
+        assert.equal(project('question\n'+env)[0]?.message.content,'question');
+    }
+});
+
+test('a typed mirror confirms a literal example, but unmarked host-only input never reaches upload', () => {
+    const raw = prefix + init + context + prompt(environment) + answer;
+    const rows = records(raw);
+    assert.deepEqual(filterUploadTraces(rows,'codex-cli').map(r=>r.message.content),[environment,'done']);
+    const cli = records(prefix.replace('"exec"', '"cli"') + init + context + prompt('question') + answer);
+    assert.deepEqual(filterUploadTraces(cli,'codex-cli').map(r=>r.message.content),['question','done']);
+});
+
+test('mirror identity cannot promote a mixed host message or discard a literal XML example', () => {
+    for (const id of ['u','mirror']) {
+        const project = (text:string) => {
+            const body = prompt(text).replace('"id":"mirror"', '"id":"'+id+'"');
+            return filterUploadTraces(records(prefix + context + body + answer), 'codex-cli').map(r=>r.message.content);
+        };
+        assert.deepEqual(project(environment), [environment,'done']);
+        assert.deepEqual(project('question\n'+env), ['question','done']);
+        assert.deepEqual(project(env+'\n'+instructions), ['done']);
+    }
+});

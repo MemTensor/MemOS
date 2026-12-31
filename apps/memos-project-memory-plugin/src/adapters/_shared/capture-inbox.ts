@@ -71,13 +71,28 @@ export async function stageCapture(event: AgentEvent, directory = defaultDataDir
     }
 }
 
+export type CaptureInboxSnapshot = { count: number; oldestAt?: number; sampledAt: number };
+
 export async function recoverCaptures(directory: string, home: string | undefined,
     commit: (event: AgentEvent) => Promise<boolean>, report: (error: unknown) => void, now = Date.now()) {
     const dir = join(directory,'capture-inbox');
-    const names = await checkInbox(dir).then(() => readdir(dir)).catch(error => { if (error.code !== 'ENOENT') report(error); return []; });
-    let count = 0;
+    const names = await checkInbox(dir).then(() => readdir(dir)).catch(error => {
+        if (error.code === 'ENOENT') return [];
+        report(error);
+    });
+    if (!names) return;
+    // Count candidates at discovery, before the replay budget or a concurrent ACK can change the picture.
+    const snapshot: CaptureInboxSnapshot = { count: 0, sampledAt: now };
+    const receiptName = /^\d+-\d+-[a-f0-9-]+\.json(?:\.tmp|\.disconnected)?$/;
+    for (const name of names) {
+        if (!name.endsWith('.json') || !receiptName.test(name)) continue;
+        const createdAt = Number(name.slice(0, name.indexOf('-')));
+        snapshot.count++;
+        if (snapshot.oldestAt === undefined || createdAt < snapshot.oldestAt) snapshot.oldestAt = createdAt;
+    }
+    let count = 0, missingNative = 0;
     for (const name of names.sort()) {
-        if (!/^\d+-\d+-[a-f0-9-]+\.json(?:\.tmp|\.disconnected)?$/.test(name)) continue;
+        if (!receiptName.test(name)) continue;
         const path = join(dir,name);
         try {
             const age = now - Number(name.split('-')[0]);
@@ -111,7 +126,11 @@ export async function recoverCaptures(directory: string, home: string | undefine
                 report(new Error('CAPTURE_PREVIOUS_INSTALLATION '+event.agentType));
                 continue;
             }
-            if (event.agentType==='qwenwork-cn') await restoreQwenWorkReceipt(event);
+            if (event.agentType==='qwenwork-cn' && !await restoreQwenWorkReceipt(event)) {
+                await lutimes(path,new Date(),new Date());
+                missingNative++;
+                continue;
+            }
             if (awaitingNative(event)) {
                 const { refreshNativeTurn } = await import('./hook-transcript.ts');
                 if (!await refreshNativeTurn(event,home)) {
@@ -123,8 +142,10 @@ export async function recoverCaptures(directory: string, home: string | undefine
             else await lutimes(path,new Date(),new Date());
         } catch (error) {
             if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
-            report(error);
             await lutimes(path,new Date(),new Date()).catch(()=>{});
+            report(error);
         }
     }
+    if (missingNative) report(new Error('CAPTURE_NATIVE_MISSING qwenwork-cn count='+missingNative));
+    return snapshot;
 }

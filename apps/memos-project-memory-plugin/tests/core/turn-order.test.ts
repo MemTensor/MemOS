@@ -129,3 +129,27 @@ test('a conflicting dependency cycle preserves the original run', () => {
     }));
     assert.deepEqual(orderTurnTraces(rows),rows);
 });
+
+test('late candidates collapse repeated evidence without changing delivery eligibility', t => {
+    const {store,session,deliveries,at,add} = fixture(t);
+    for (const turn of ['first','second']) {
+        add(turn+' prompt',1,{role:'user'},turn);
+        add(turn+' answer',5,{},turn);
+        store.finalizeTurn(session.id,turn,at(6));
+    }
+    deliveries.queueLive();
+    for (const delivery of deliveries.pending()) deliveries.update(delivery,{status:'accepted',attempts:1,taskId:'ok-'+delivery.batchId});
+    const originals = store.batches();
+    assert.equal(originals.length,2);
+    const ids = () => [...store.lateCandidates()].map(b=>b.id).sort();
+    assert.deepEqual(ids(),[]);
+    for (let i=0;i<80;i++) add('unbatched '+i,3,{},'running');
+    assert.deepEqual(ids(),[]);
+    for (const turn of ['first','second']) for (let i=0;i<3;i++) add(turn+' late '+i,3,{},turn);
+    assert.deepEqual(ids(),originals.map(b=>b.id).sort());
+    deliveries.queueLive();
+    assert.deepEqual(ids(),[]);
+    assert.deepEqual(store.batches().filter(b=>!originals.some(o=>o.id===b.id)).map(b=>b.messages.length),[3,3]);
+    deliveries.queueLive();
+    assert.equal(store.batches().length,4);
+});

@@ -204,32 +204,87 @@ function unwrap(text: string): { text: string; unresolved: boolean } {
   } catch { return {text:'',unresolved:true}; }
 }
 
-/** Source provenance is checked before interpreting the desktop's textual envelope. */
-export function normalizeCodexContent(payload: Record<string, any>): {content: Message['content']; unresolved: boolean} {
-  const meta=object(payload.internal_chat_message_metadata_passthrough);
-  let unresolved=false;
-  const isUserContent=(index:number):boolean=>{
-    if(payload.role!=='user')return true;
-    const kind=Array.isArray(meta.content_item_kinds)?meta.content_item_kinds[index]:undefined;
-    const metadata=Array.isArray(meta.content_item_metadata)?object(meta.content_item_metadata[index]):{};
-    const provenance=object(metadata.provenance).type;
-    return (!kind||String(kind).startsWith('user.'))&&(!provenance||provenance==='user');
-  };
-  if(typeof payload.content==='string'){
-    if(!isUserContent(0))return {content:'',unresolved:false};
-    const result=payload.role==='user'?unwrap(payload.content):{text:payload.content,unresolved:false};
-    return {content:result.text,unresolved:result.unresolved};
+// Only recognize host envelopes at a block boundary, outside code fences.
+// Body fields and their order are deliberately opaque.
+const header = /^#{1,6}[ \t]*(?:AGENTS|CLAUDE)\.md\b[^\r\n<]*\s*<instructions(?=[\s>])/i;
+const envelope = /^<(environment[-_]context|skills[-_]instructions|system[-_]prompt|system[-_]reminder|developer[-_]instructions|permissions|collaboration[-_]mode|runtime[-_]context|memos-usage-guidance)(?=[\s>])[^>]*>/i;
+export function withoutHostContext(text: string): string {
+  if (!text.includes('<')) return text;
+  const boundaries = /^[ \t]*(?:```|~~~|#{1,6}[ \t]*(?:AGENTS|CLAUDE)\.md\b|<)/gim;
+  const kept: string[] = [];
+  let fence = '', start = 0;
+  for (let match; (match = boundaries.exec(text));) {
+    const marker = match[0].trimStart();
+    if (marker === '```' || marker === '~~~') {
+      if (!fence || fence === marker) fence = fence ? '' : marker;
+      continue;
+    }
+    if (fence) continue;
+    let rest = text.slice(match.index).trimStart();
+    for (;;) {
+      const tag = header.test(rest) ? 'instructions' : envelope.exec(rest)?.[1];
+      if (!tag) break;
+      const close = new RegExp('</' + tag + '\\s*>', 'i').exec(rest);
+      // A bare tag in a question (e.g. <permissions>) is not an envelope.
+      if (!close && tag !== 'instructions' && !/^<environment[-_]context[^>]*>(?:\s*<|[^\s])/i.test(rest)) break;
+      if (match.index > start) kept.push(text.slice(start, match.index).trimEnd());
+      rest = close ? rest.slice(close.index + close[0].length).trimStart() : '';
+      start = boundaries.lastIndex = text.length - rest.length;
+      if (!rest) break;
+    }
   }
-  if(!Array.isArray(payload.content))return {content:'',unresolved:false};
-  const content=payload.content.flatMap((part:unknown,index:number)=>{
-    const value=object(part);if(value.type==='encrypted_content')return [];
-    if(payload.role!=='user')return [part];
-    if(!isUserContent(index))return [];
-    if(typeof value.text!=='string')return [part];
-    const result=unwrap(value.text);unresolved ||= result.unresolved;
-    return result.text?[{...value,text:result.text}]:[];
+  return start ? [...kept, text.slice(start)].filter(Boolean).join('\n') : text;
+}
+
+export function isEnvironmentExample(content: Message['content']) {
+  const part = Array.isArray(content) && content.length === 1 ? content[0] : content;
+  const text = typeof part === 'string' ? part : object(part).text;
+  if (typeof text !== 'string' || !/^\s*<environment[-_]context[\s>]/i.test(text)) return false;
+  const close = /<\/environment[-_]context\s*>/i.exec(text);
+  return !!close && !text.slice(close.index + close[0].length).trim();
+}
+
+const injected = /^(?:agents_md|environments?|environment_context|harness|system|developer|runtime_context|skills_instructions|permissions|collaboration_mode|system_prompt|system_reminder)(?:[.:]|$)/i;
+function origin(value: unknown) {
+  const label = typeof value === 'string' ? value : object(value).type;
+  if (typeof label !== 'string') return;
+  if (injected.test(label.replaceAll('-', '_'))) return 'host';
+  if (/^user(?:[.:]|$)/i.test(label)) return 'user';
+}
+
+export function normalizeCodexContent(payload: Record<string, any>, rollout = false) {
+  const meta = object(payload.internal_chat_message_metadata_passthrough);
+  const parts = Array.isArray(payload.content) ? payload.content : [payload.content];
+  // Standalone environment XML can also be pasted by the user. The rollout
+  // reader can confirm this from a native UserMessage before trace projection.
+  const defer = rollout && payload.role === 'user' && !meta.content_item_kinds && !meta.content_item_metadata
+    && !parts.some(part => {
+      const text = typeof part === 'string' ? part : object(part).text;
+      return !!object(part).provenance || typeof text === 'string' && /^\s*#{1,6}[ \t]*(?:AGENTS|CLAUDE)\.md\b/im.test(text);
+    });
+  let unresolved = false, deferred = false;
+  const content = parts.flatMap((part: unknown, index: number) => {
+    const value = object(part);
+    if (value.type === 'encrypted_content') return [];
+    if (payload.role !== 'user') return [part];
+    const kind = origin(Array.isArray(meta.content_item_kinds) && meta.content_item_kinds[index]);
+    const metadata = Array.isArray(meta.content_item_metadata) ? object(meta.content_item_metadata[index]) : {};
+    const provenance = origin(metadata.provenance ?? value.provenance
+      ?? meta.provenance ?? payload.provenance ?? payload.metadata?.provenance);
+    if (kind === 'host' || provenance === 'host') return [];
+    const text = typeof part === 'string' ? part : value.text;
+    if (typeof text !== 'string') return [part];
+    let body = text;
+    if (!kind && !provenance) {
+      if (defer && /^\s*<environment[-_]context[\s>]/im.test(text)) deferred = true;
+      else body = withoutHostContext(text);
+    }
+    const result = unwrap(body);
+    unresolved ||= result.unresolved;
+    return result.text ? [typeof part === 'string' ? result.text : { ...value, text: result.text }] : [];
   });
-  return {content,unresolved};
+  const body = Array.isArray(payload.content) ? content : typeof payload.content === 'string' ? content[0] ?? '' : '';
+  return {content: body as Message['content'], unresolved, deferred};
 }
 
 /** Keep source identity, not a second copy of pre-normalization content. */
@@ -243,6 +298,7 @@ export function codexRecordRaw(raw: unknown, message?: Message): Record<string, 
     return out;
   };
   const source=object(raw),out=identity(source),payload=object(source.payload);
+  if (source.codexInputChecked === true) out.codexInputChecked = true;
   // MCP can return literal text identical to a JSON envelope. The raw payload
   // is discarded here, so carry its type through capture and sanitization.
   const item = object(payload.item);

@@ -83,6 +83,13 @@ const now = () => new Date().toISOString();
 const historyRetentionMonths = historyLimits.months;
 const traceRetentionDays = 7;
 const visibleTraceSql = "COALESCE(json_extract(raw,'$.type'),'') NOT IN ('memos-bind-operation','memos-skill-read')";
+// SQLite extended result codes retain the primary result in the low byte.
+function sqliteCode(error: unknown) {
+    const code = object(error).errcode;
+    return typeof code === 'number' ? code & 0xff : undefined;
+}
+export function isSqliteBusy(error: unknown) { return sqliteCode(error) === 5; }
+
 export class Store {
     db: DatabaseSync;
     private ids: InternalIds;
@@ -1574,10 +1581,13 @@ AND EXISTS(SELECT 1 FROM bindings WHERE objectId=? AND connectionId=? AND spaceI
     }
     /** A trace without a batch link is durable work even if the service exits before fan-out. */
     *lateCandidates() {
-        const ids = this.rows(`SELECT DISTINCT b.id FROM traces t JOIN batches b
+        // Check delivery eligibility once per turn, even for long unbatched tool traces.
+        const ids = this.rows(`WITH pending AS MATERIALIZED (
+            SELECT DISTINCT conversationId,sessionId FROM traces WHERE isLive=1 AND batchId IS NULL
+        ) SELECT DISTINCT b.id FROM pending t JOIN batches b
             ON b.conversationId=t.conversationId AND b.sessionId=t.sessionId
             LEFT JOIN codex_rounds r ON r.conversationId=t.conversationId
-            WHERE t.isLive=1 AND t.batchId IS NULL AND (b.attempts>0 OR b.uploaded=1 OR b.status='local_only')
+            WHERE (b.attempts>0 OR b.uploaded=1 OR b.status='local_only')
               AND (r.captureStatus IS NULL OR r.captureStatus='complete')
               AND EXISTS(SELECT 1 FROM traces prior JOIN batch_traces bt ON bt.traceId=prior.id
                   JOIN batch_deliveries d ON d.batchId=bt.batchId WHERE prior.conversationId=t.conversationId AND d.kind='live')`);
@@ -1619,7 +1629,21 @@ AND EXISTS(SELECT 1 FROM bindings WHERE objectId=? AND connectionId=? AND spaceI
         this.db.prepare('INSERT INTO recalls(id,sessionId,conversationId,kind,query,content,status,createdAt) VALUES(?,?,?,?,?,?,?,?)')
             .run(randomUUID(), sessionId, conversationId, kind, query, content, status, now());
     }
-    diagnostic(message: string) { this.db.prepare('INSERT INTO diagnostics(message,createdAt) VALUES(?,?)').run(message, now()); }
+    private diagnosticWarnings = new Map<string, number>();
+    // Logging must not replace the original failure or recurse into a locked database.
+    tryDiagnostic(source: 'local' | 'cloud' | 'upload', record: () => void) {
+        try { record(); }
+        catch (error) {
+            const key = source + ' code=' + (sqliteCode(error) ?? 'unknown');
+            const time = Date.now();
+            if ((this.diagnosticWarnings.get(key) ?? 0) > time) return;
+            this.diagnosticWarnings.set(key, time + 60_000);
+            process.stderr.write('[memos-project-memory] diagnostic unavailable ' + key + '\n');
+        }
+    }
+    diagnostic(message: string) {
+        this.tryDiagnostic('local', () => this.db.prepare('INSERT INTO diagnostics(message,createdAt) VALUES(?,?)').run(message, now()));
+    }
     orderedSessions() {
         // Look up the latest trace time by index. Codex counts come from eligible rounds.
         return this.codex.decorateSessions(this.rows(`SELECT s.*,

@@ -14,7 +14,15 @@ function pageSignal(ms = 3000) {
 function showRuntimeHealth(health) {
   // A transient slow read is a diagnostic, not a change in service availability.
   captureStopped = health.capabilities?.capture === undefined ? undefined : health.capabilities.capture === 'stopped';
-  if (pageName() === 'overview') renderLocalStatus();
+  if (pageName() === 'overview') {
+    renderLocalStatus();
+    const inbox = health.capabilities?.captureInbox;
+    setText($('#capture-inbox'), !inbox ? t("采集回执文件数未知") : joinText([
+      t("上次扫描发现 {0} 个采集回执文件", inbox.count),
+      ...(inbox.oldestAt === undefined ? [] : [t("最早创建于 {0}", dateText(inbox.oldestAt))]),
+      t("扫描时间 {0}", dateText(inbox.sampledAt)),
+    ]));
+  }
 }
 const memory = { all: false, spaces: null, space: null, topics: null, topic: null, type: 'decision', entries: null, pages: {} };
 const memoryTypes = { decision: t("决策"), experience: t("经验"), timeline: t("时间线") };

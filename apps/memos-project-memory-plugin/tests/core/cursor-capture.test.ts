@@ -1,12 +1,14 @@
 import { cloudMessages } from '../../src/cloud/message-ids.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, writeFile, appendFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, writeFile, appendFile, rm } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { PluginService } from '../helpers/configured-service.ts';
+import { recoverCaptures, stageCapture } from '../../src/adapters/_shared/capture-inbox.ts';
+import type { AgentEvent } from '../../src/adapters/types.ts';
 import { processHook } from '../../src/adapters/_shared/hooks.ts';
 import { captureUploads } from '../helpers/capture-uploads.ts';
 
@@ -23,9 +25,9 @@ async function fixture(t: import('node:test').TestContext) {
   service.store.bindProject('Cursor', home, 'space', service.config.value.baseUrl, 'cursor-cli');
   const path = join(home, 'transcript.jsonl');
   await writeFile(path, line(native('user', 'old task')) + line(native('assistant', 'old answer')) + line({ type: 'turn_ended', status: 'success' }));
-  const hook = (name: string, extra: Record<string, unknown> = {}, generation = 'turn-1') => processHook('cursor-cli', {
+  const hook = (name: string, extra: Record<string, unknown> = {}, generation = 'turn-1', request = service.event.bind(service)) => processHook('cursor-cli', {
     conversation_id: 'cursor-session', generation_id: generation, workspace_roots: [home], hook_event_name: name, transcript_path: path, ...extra,
-  }, { env: { HOME: home }, request: event => service.event(event) });
+  }, { env: { HOME: home }, request });
   return { path, hook, uploads, get service() { return service; }, restart() { service.close(); service = new PluginService(join(home, 'data'), { home, codexRoots: [] }); service.cloud.call = call; } };
 }
 
@@ -52,6 +54,52 @@ test('Cursor stop before answer flush never uploads a partial turn; long native 
   assert.deepEqual(f.uploads.map(upload => upload.space_ids), [['space']]);
   assert.equal(f.service.store.rows("SELECT * FROM traces WHERE json_extract(message,'$.role')='assistant'").length, 1);
 });
+
+for (const terminal of ['stop', 'sessionEnd']) {
+  test(`Cursor retains an early ${terminal} until the matching generation arrives after restart`, async t => {
+    const f = await fixture(t), home = dirname(f.path), data = join(home, 'data');
+    const append = (task: string) => appendFile(f.path, [
+      native('user', task), native('assistant', task + ' answer'), { type: 'turn_ended', status: 'success' },
+    ].map(line).join(''));
+    await f.hook('beforeSubmitPrompt', { prompt: 'first' });
+    await append('first');
+    await f.hook('stop');
+    await f.service.sync();
+    assert.equal(f.uploads.length, 1);
+
+    // Capture the source offset at submission, but delay delivery to the service.
+    let start!: AgentEvent;
+    await f.hook('beforeSubmitPrompt', { prompt: 'next' }, 'turn-2', async event => {
+      start = event;
+      return { sessionId: '', conversationId: null, context: '', overview: '' };
+    });
+    await append('next');
+    const end = { status: 'completed', reason: 'completed' };
+    await f.hook(terminal, end, 'turn-2', async event => {
+      assert.ok(await stageCapture(event, data, home));
+      const result = await f.service.event(event);
+      assert.ok(!result.captured, 'an existing session cannot acknowledge a missing generation');
+      return result;
+    });
+    const replay = () => recoverCaptures(data, home, event => f.service.recoverTrace(event), error => { throw error; }, Date.now() + 60_000);
+    await replay();
+    assert.equal((await readdir(join(data, 'capture-inbox'))).length, 1);
+    f.restart();
+    assert.ok(await f.service.recoverTrace(start));
+    await replay();
+    await f.service.sync();
+    assert.deepEqual(await readdir(join(data, 'capture-inbox')), []);
+    assert.deepEqual(f.uploads.map(upload => upload.messages.map(m => m.content)), [['first', 'first answer'], ['next', 'next answer']]);
+    await f.hook(terminal, end, 'turn-2', async event => {
+      const result = await f.service.event(event);
+      assert.ok(result.captured);
+      return result;
+    });
+    await f.service.sync();
+    assert.equal(f.service.store.rows('SELECT id FROM traces').length, 4);
+    assert.equal(f.uploads.length, 2);
+  });
+}
 
 async function writeChat(home: string, rows: unknown[]) {
   const folder = join(home, '.cursor/chats', createHash('md5').update(home).digest('hex'), 'cursor-session');

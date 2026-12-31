@@ -8,6 +8,7 @@ import { createServer, type ServerResponse } from 'node:http';
 import { InvalidViewerAsset, loadViewerAssets, viewerAssets, viewerUnavailable } from '../runtime/viewer-assets.ts';
 import { runtimeInstanceId } from '../runtime/service-state.ts';
 import type { PluginService } from './service.ts';
+import { isSqliteBusy } from '../storage/store.ts';
 import { CaptureCapacityError } from '../storage/capture-capacity.ts';
 import type { AgentEvent } from '../adapters/types.ts';
 import { LOCAL_API_VERSION, SUPPORTED_API_VERSIONS, currentRuntimeRevision } from '../runtime/revision.ts';
@@ -148,6 +149,10 @@ export function createLocalServer(service: PluginService, lifecycle: () => strin
             if (error instanceof FileBusy) {
                 res.setHeader('Retry-After', '2');
                 return json({ code: error.code, error: error.message, retryable: true }, 503);
+            }
+            if (path === '/api/events' && isSqliteBusy(error)) {
+                res.setHeader('Retry-After', '1');
+                return json({ code: 'SQLITE_BUSY', error: 'Local capture database is busy', retryable: true }, 503);
             }
             if (error instanceof CaptureCapacityError) return json({ error: error.message }, 507);
             json(requestError(service, error), 400);

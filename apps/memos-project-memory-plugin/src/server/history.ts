@@ -47,6 +47,8 @@ const historyTimes: Record<string, (raw: Record<string, unknown>) => string | un
 
 const fileAgents = [...integrations.keys(),...Object.keys(historyTimes),'workbuddy','opencode-v1','opencode-v2'];
 type Source = { path: string; nativeSessionId: string; cwd: string; readerIdentity?: string; startedAt?: string; parentNativeSessionId?: string; doubao?: CompletedDoubaoTurn[]; modifiedAt?: number; latestCompletedAt?: string };
+type RecoveryTarget = { agentType:'workbuddy'; sources:(Source & {start:string})[] }
+    | { agentType:'kimi-code'; turns:Map<string,Set<string>> };
 type HistoricalTurn = { outcome?: 'cancelled'|'failed'|'interrupted'; key: string; records: TraceInput[]; completedAt: string; missingCompletionTime?: boolean };
 type SessionTurn = HistoricalTurn & { source?: Source; localId?: string };
 export type SelectedHistoryTurn = { sessionId: string; turnKey: string; completedAt: string; digest: string | [nativeSessionId: string, sourceId: string, hash: string][]; localId?: string; sources?: Source[] };
@@ -574,17 +576,44 @@ export class HistoryService {
         if (!this.workBuddyGaps.size) return;
         const sources = [...this.workBuddyGaps.values()];
         this.workBuddyGaps.clear();
-        await this.recoverNative(true,sources);
+        await this.recoverNative(true,{agentType:'workbuddy',sources});
+    }
+    // One best-effort check per submission. Overflow and long turns still have the regular gap scan.
+    private kimiChecks: { sessionId:string; nativeSessionId:string; key:string; due:number }[] = [];
+    queueKimi(sessionId:string, nativeSessionId:string, key:string) {
+        if (this.kimiChecks.length < 64) this.kimiChecks.push({sessionId,nativeSessionId,key,due:Date.now()+5_000});
+    }
+    get kimiDue() { return (this.kimiChecks[0]?.due ?? Infinity) <= Date.now(); }
+    async flushKimi() {
+        const turns = new Map<string,Set<string>>();
+        while (this.kimiDue && turns.size < 4) {
+            const {sessionId,nativeSessionId,key} = this.kimiChecks.shift()!;
+            if (!this.store.row(`SELECT 1 FROM turns u LEFT JOIN local_turn_state l ON l.conversationId=u.id
+                WHERE u.sessionId=? AND u.nativeKey=turn_key(?) AND l.outcome IS NULL
+                  AND (u.completedAt IS NULL OR l.captureStatus='incomplete')`,sessionId,key)) continue;
+            const keys = turns.get(nativeSessionId) ?? new Set<string>();
+            turns.set(nativeSessionId,keys.add(key));
+        }
+        if (turns.size) await this.recoverNative(true,{agentType:'kimi-code',turns});
+    }
+    private async *kimiGapSources(turns:Map<string,Set<string>>) {
+        const index = await this.kimiSources();
+        for (const id of turns.keys()) {
+            const source = index.get(id);
+            if (source && isAbsolute(source.cwd)) yield source;
+        }
     }
     // Service startup and interrupted captures share the native history readers.
     // No binding, history job, recall request or automatic creation is involved.
-    async recoverNative(onlyGaps=false, workBuddySources?: (Source & {start:string})[]) {
-        for (const agentType of workBuddySources ? ['workbuddy'] : fileAgents) {
+    async recoverNative(onlyGaps=false, target?: RecoveryTarget) {
+        const kimiTurns = target?.agentType==='kimi-code' ? target.turns : undefined;
+        const workBuddySources = target?.agentType==='workbuddy' ? target.sources : undefined;
+        for (const agentType of target ? [target.agentType] : fileAgents) {
             if (this.closed) return;
             const start = this.store.memory.captureStart(agentType);
             if (!start) continue;
             const adapter = integrations.get(agentType);
-            const gaps = !adapter && onlyGaps && new Set(this.store.rows(`SELECT DISTINCT s.nativeSessionId FROM sessions s
+            const gaps = !kimiTurns && !adapter && onlyGaps && new Set(this.store.rows(`SELECT DISTINCT s.nativeSessionId FROM sessions s
                 JOIN turns u ON u.sessionId=s.id LEFT JOIN local_turn_state l ON l.conversationId=u.id
                 WHERE s.agentType=? AND l.outcome IS NULL AND (l.captureStatus='incomplete'
                     OR (s.agentType='kimi-code' AND u.completedAt IS NULL))`,
@@ -594,7 +623,8 @@ export class HistoryService {
                 if (this.closed || this.store.memory.captureStart(agentType)!==start) throw new Error('CAPTURE_INSTALLATION_CHANGED');
             };
             try {
-                const sources: AsyncIterable<Source> | Source[] = workBuddySources?.filter(source=>source.start===start)
+                const sources: AsyncIterable<Source> | Source[] = kimiTurns ? this.kimiGapSources(kimiTurns)
+                    : workBuddySources?.filter(source=>source.start===start)
                     ?? adapter?.sources(undefined, this.options.home) ?? this.fileSources(agentType,isAbsolute,Date.parse(start));
                 for await (const source of sources) {
                     check();
@@ -623,14 +653,15 @@ export class HistoryService {
                         let deferred = false;
                         for await (const turn of native) {
                             if (agentType==='workbuddy' && turn.completedAt>cutoff) { deferred=true; continue; }
-                            if (turn.completedAt>=start) turns.push(turn);
+                            if (turn.completedAt>=start && (!kimiTurns || kimiTurns.get(source.nativeSessionId)?.has(turn.key))) turns.push(turn);
                         }
                         if ((await fingerprint()).revision!==before) continue;
                         if (source.readerIdentity && !ownsOpenCodeSource(agentType,this.options,source)) continue;
                         check();
                         for (const turn of turns) restoreNativeTurn(this.store,{agentType,...source},turn,start);
                         // An unchanged JSONL can become eligible when the host clock catches up.
-                        if (deferred || activityAt<sourceCutoff()) continue;
+                        // A targeted read cannot checkpoint unrelated turns in this file.
+                        if (kimiTurns || deferred || activityAt<sourceCutoff()) continue;
                         this.store.db.prepare('INSERT OR REPLACE INTO native_checkpoints(agentType,source,revision,activityAt) VALUES(?,?,?,?)').run(agentType,key,before,activityAt);
                     } catch (error) {
                         check();

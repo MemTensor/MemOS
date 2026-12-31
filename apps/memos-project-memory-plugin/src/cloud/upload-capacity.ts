@@ -5,7 +5,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type { Message } from '../adapters/types.ts';
 
 export const uploadFragmentKey = '_memosUploadFragment';
-type Fragment = { source: Omit<Message, 'content'>; key: string; start: number; end: number; total: number };
+type Fragment = { codexInputChecked?: boolean; source: Omit<Message, 'content'>; key: string; start: number; end: number; total: number };
 type UploadRow = { message: Message; conversationId?: unknown };
 let tokenizer: Tiktoken | undefined;
 let maximumTokenBytes: number | undefined;

@@ -12,6 +12,7 @@
   },
   "files": [
     "dist",
+    "scripts/postinstall.mjs",
     "viewer",
     "skills",
     "README.md",
@@ -24,6 +25,7 @@
     "deploy": "npm run build && npm link && node dist/runtime/deploy.js",
     "lint": "node scripts/check.mjs",
     "start": "node dist/runtime/main.js",
+    "postinstall": "node scripts/postinstall.mjs",
     "prepack": "npm run build",
     "dev": "node src/runtime/main.ts",
     "viewer": "node dist/runtime/open.js",

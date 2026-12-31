@@ -3,7 +3,7 @@ import { DirectoryConflict } from '../storage/directory-identity.ts';
 import { sidebarAgent, sidebarKey } from '../adapters/_shared/sidebar-project.ts';
 import { KimiCalls } from './kimi-calls.ts';
 import { captureTurn } from '../storage/turn-capture.ts';
-import { recoverCaptures } from '../adapters/_shared/capture-inbox.ts';
+import { recoverCaptures, type CaptureInboxSnapshot } from '../adapters/_shared/capture-inbox.ts';
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { setImmediate as yieldToIO } from 'node:timers/promises';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -27,8 +27,8 @@ import { readSessionTitles } from '../adapters/session-titles.ts';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { Configuration, connectionError, connectionIdentity } from '../config/config.ts';
 import { trimTarget, trimThreshold } from '../storage/capture-capacity.ts';
-import { Store, type Session } from '../storage/store.ts';
-import { CloudClient, uploadLimitError, type CloudBudget, type CloudContext } from '../cloud/client.ts';
+import { Store, isSqliteBusy, type Session } from '../storage/store.ts';
+import { CloudClient, uploadLimitError, type CloudBudget, type CloudContext, type CloudFailure } from '../cloud/client.ts';
 import { PersonalCloud } from '../cloud/personal.ts';
 import { failure, ReadFailure, isCloudStatus, operationFailure, type CloudStatus, type ErrorDetail } from '../cloud/errors.ts';
 import { bindingSnapshot } from './memory-access.ts';
@@ -102,8 +102,15 @@ export class PluginService {
     private syncing: Promise<void> | null = null;
     private readonly capturing = new Map<string, Promise<void>>();
     private nextRecovery = 0;
+    private captureInbox?: CaptureInboxSnapshot;
     private lastStorageStatus: ReturnType<Store['captureCapacity']>['status'] = 'ok';
     private uploading: Promise<void> | null = null;
+    // Uploads are serial. Keep only the unsaved outcome, never the request body.
+    private pendingResult?: {
+        batchId: string; connectionId: string; spaceId: string; attempts: number;
+        values: Record<string, unknown>; rejected: boolean;
+    };
+    private uploadRetryAt = 0;
     private sendingTo?: UploadTarget & { batchId: string };
     private readonly expireStalledUploads: boolean;
     private uploadThrottle?: { until: number; failures: number };
@@ -159,9 +166,12 @@ export class PluginService {
         this.kimiCalls = new KimiCalls(this,options.home);
         this.dataDirectory = dataDir;
         this.recallDirectory = resolve(dataDir, 'recall-files');
-        this.config = new Configuration(dataDir, { home: options.home }); this.store = new Store(join(dataDir, 'memory.sqlite'), this.config, options.home); this.cloud = new CloudClient(this.config, failure => this.store.cloudDiagnostics.record(failure));
+        this.config = new Configuration(dataDir, { home: options.home });
+        this.store = new Store(join(dataDir, 'memory.sqlite'), this.config, options.home);
+        const report = (failure: CloudFailure) => this.store.tryDiagnostic('cloud', () => this.store.cloudDiagnostics.record(failure));
+        this.cloud = new CloudClient(this.config, report);
         this.projectNames = new ProjectNames(this.store, this.io, error => this.diagnostic(error));
-        this.personal = new PersonalCloud(this.config, failure => this.store.cloudDiagnostics.record(failure), this.cloud);
+        this.personal = new PersonalCloud(this.config, report, this.cloud);
         this.claude = new ClaudeCapture(this.store);
         this.cursor = new CursorCapture(this.store, options.home);
         this.copilot = new CopilotCapture(this.store);
@@ -189,7 +199,7 @@ export class PluginService {
         void this.doubao.configure();
     }
     runtimeHealth() {
-        return { ...this.io.snapshot(),
+        return { ...this.io.snapshot(), captureInbox: this.captureInbox,
             capture: this.lastStorageStatus === 'stopped' ? 'stopped' : this.io.paused || this.io.captureDelayed ? 'degraded' : 'ok',
             upload: this.config.value.paused ? 'paused' : this.uploadThrottle ? 'busy' : this.uploading ? 'sending' : 'idle' };
     }
@@ -285,25 +295,36 @@ export class PluginService {
         this.rerun = true;
         this.schedule(Date.now());
     }
+    private backgroundUploadError(error: unknown) {
+        this.diagnostic(error);
+        this.uploadRetryAt = Date.now() + 1000;
+        if (isSqliteBusy(error)) this.schedule(this.uploadRetryAt);
+    }
     private schedule(at?: number) {
         if (this.background !== 'running') return;
         if (at === undefined) {
             at = this.deliveries.nextRun(this.uploading ? [] : ['pending']);
             if (at !== undefined && this.uploadThrottle) at = Math.max(at, this.uploadThrottle.until);
         }
-        if (at === undefined || at >= this.scheduledAt) return;
+        if (this.pendingResult && !this.uploading) at = Date.now();
+        if (at === undefined) return;
+        at = Math.max(at, this.uploadRetryAt);
+        if (at >= this.scheduledAt) return;
         clearTimeout(this.timer); this.scheduledAt = at;
         this.timer = setTimeout(() => {
             this.scheduledAt = Infinity;
-            this.deliveries.expire();
-            if (!this.uploading) {
+            // uploadDue expires queued work itself. A concurrent timer only handles expiry.
+            if (this.uploading) {
+                try { this.deliveries.expire(); }
+                catch (error) { this.backgroundUploadError(error); return; }
+            } else {
                 this.rerun = false;
-                void this.upload().catch(error => this.diagnostic(error)).finally(() => {
+                void this.upload().catch(error => this.backgroundUploadError(error)).finally(() => {
                     if (this.closed) return;
                     if (this.rerun || this.historyReady()) this.wake(); else this.schedule();
                 });
             }
-            if (this.historyReady()) void this.prepareHistory().catch(error => this.diagnostic(error)).finally(() => this.wake());
+            if (this.historyReady()) void this.prepareHistory().catch(error => this.backgroundUploadError(error)).finally(() => this.wake());
             this.schedule();
         }, Math.max(0, Math.min(at - Date.now(), 2147483647)));
         this.timer.unref();
@@ -329,8 +350,10 @@ export class PluginService {
         const scan = this.io.canScan;
         const refreshTitles = scan && !this.capturing.has('titles') && Date.now() >= this.nextTitleRefresh;
         if (refreshTitles) this.assignmentsDue = true;
-        this.poll('capture.inbox', () => recoverCaptures(this.dataDirectory, this.store.home,
-            event => this.recoverTrace(event), error => this.diagnostic(error)));
+        this.poll('capture.inbox', async () => {
+            this.captureInbox = await recoverCaptures(this.dataDirectory, this.store.home,
+                event => this.recoverTrace(event), error => this.diagnostic(error));
+        });
         this.poll('capture.claude-code', () => this.claude.flush());
         this.poll('capture.cursor-cli', () => this.cursor.flush());
         this.poll('capture.copilot-cli', () => this.copilot.flush());
@@ -354,6 +377,8 @@ export class PluginService {
                 await this.history.recoverNative(this.nextRecovery !== 0);
                 this.nextRecovery = Date.now() + 60_000;
             });
+        } else if (scan && this.background === 'running' && this.history.kimiDue) {
+            this.poll('capture.recovery', () => this.history.flushKimi());
         }
     }
 
@@ -1195,6 +1220,8 @@ export class PluginService {
             if (!event.records.length && original?.length && event.event!=='turn-start') return;
         }
         const context = captureTurn(this.store,event,live);
+        if (context && event.agentType==='kimi-code' && event.event==='turn-start' && event.nativeTurnId)
+            this.history.queueKimi(context.sessionId,event.nativeSessionId,event.nativeTurnId);
         if (context && event.agentType==='workbuddy' && ['turn-start','turn-end','session-end'].includes(event.event)) {
             const raw = object(event.raw), path = raw.transcript_path ?? raw.transcriptPath;
             if (typeof path==='string' && isAbsolute(path)) this.history.queueWorkBuddy(context.sessionId,path);
@@ -1548,7 +1575,7 @@ export class PluginService {
         }
     }
     private historyReady() {
-        return this.background !== 'draining' && this.io.canScan && !this.preparing && !this.spaceAccess.inFlight && !this.config.value.paused && !connectionError(this.config.value)
+        return !this.pendingResult && this.background !== 'draining' && this.io.canScan && !this.preparing && !this.spaceAccess.inFlight && !this.config.value.paused && !connectionError(this.config.value)
             && !!this.automatic.next(this.sendingTo);
     }
     private prepareHistory(): Promise<void> {
@@ -1565,6 +1592,7 @@ export class PluginService {
     }
     private async uploadDue() {
         if (this.closed) return;
+        if (this.pendingResult && !await this.flushUploadResult()) return;
         this.refreshAgentConfiguration();
         this.deliveries.settleAccepted();
         this.deliveries.expire();
@@ -1589,6 +1617,7 @@ export class PluginService {
             this.sendingTo = { scopeId: scope.id, spaceId: String(delivery.spaceId), batchId: String(delivery.batchId) };
             try { await this.sendDelivery(delivery); }
             finally { this.sendingTo = undefined; }
+            if (this.pendingResult) return;
             await yieldToIO();
         }
     }
@@ -1596,6 +1625,7 @@ export class PluginService {
         const attempts = Number(delivery.attempts) + 1;
         const userId = delivery.userId ?? this.config.value.uploadUserId;
         this.deliveries.update(delivery, { status: 'sending', attempts, userId });
+        let taskId: string;
         try {
             const data = await this.cloud.call<{ success: boolean; task_id?: string; status?: string }>('add/message',
                 this.deliveries.request(String(delivery.sessionId), String(delivery.spaceId), JSON.parse(String(delivery.messages)), userId),
@@ -1604,8 +1634,7 @@ export class PluginService {
                         throw Object.assign(new Error('会话所属项目与上传目标不一致，保留原快照'), { projectChanged: true, uncertain: false });
                 } });
             if (data.success !== true || typeof data.task_id !== 'string' || !data.task_id.trim()) throw Object.assign(new Error('上传缺少接收确认或task_id'), { uncertain: true });
-            this.uploadThrottle = undefined;
-            this.deliveries.update(delivery, { status: 'accepted', taskId: data.task_id, processingStatus: null, nextRunAt: 0, error: null });
+            taskId = data.task_id;
         } catch (error) {
             const failure = error as { projectChanged?: boolean; uncertain?: boolean; retryAfterMs?: number; httpStatus?: number; businessCode?: string | number };
             if (!failure.projectChanged) this.store.uploads.report(failure.uncertain ? 'acceptance_unknown'
@@ -1634,12 +1663,49 @@ export class PluginService {
                 return;
             }
             if (limitError) {
-                this.deliveries.update(delivery, { status: 'blocked', nextRunAt: 0, error: limitError });
-                return;
+                return this.saveUploadResult(delivery, attempts, { status: 'blocked', nextRunAt: 0, error: limitError });
             }
             const delay = retryDelay(attempts, failure.retryAfterMs);
-            this.deliveries.update(delivery, { status: failure.uncertain ? 'blocked' : 'pending', nextRunAt: Date.now() + delay, error: this.error(error) });
+            return this.saveUploadResult(delivery, attempts, { status: failure.uncertain ? 'blocked' : 'pending', nextRunAt: Date.now() + delay, error: this.error(error) }, failure.uncertain === false);
         }
+        this.uploadThrottle = undefined;
+        await this.saveUploadResult(delivery, attempts, { status: 'accepted', taskId, processingStatus: null, nextRunAt: 0, error: null });
+    }
+
+    private async saveUploadResult(delivery: Record<string, any>, attempts: number, values: Record<string, unknown>, rejected = false) {
+        const { batchId, connectionId, spaceId } = delivery;
+        this.pendingResult = { batchId, connectionId, spaceId, attempts, values, rejected };
+        await this.flushUploadResult();
+    }
+    private async flushUploadResult() {
+        const result = this.pendingResult;
+        if (!result) return true;
+        const { batchId, connectionId, spaceId, attempts, values } = result;
+        for (const wait of [0, 25, 100]) {
+            if (wait) await delay(wait);
+            try {
+                // A rebind can cancel an in-flight attempt. Only a late acceptance
+                // may override cancellation, and only for the original destination.
+                const row = this.store.row('SELECT status,attempts,acceptanceUnknown FROM batch_deliveries WHERE batchId=? AND connectionId=? AND spaceId=?',
+                    batchId, connectionId, spaceId);
+                if (row?.attempts === attempts && row.acceptanceUnknown) {
+                    if (row.status === 'sending' || values.status === 'accepted') this.deliveries.update(result, values);
+                    else if (result.rejected) this.deliveries.recordLateRejection(result);
+                }
+                this.pendingResult = undefined;
+                return true;
+            } catch (error) {
+                if (isSqliteBusy(error)) continue;
+                this.pendingResult = undefined;
+                this.diagnostic(new Error('UPLOAD_RESULT_WRITE_FAILED code=' + (object(error).errcode ?? 'unknown')));
+                if (this.deliveries.isPending(result))
+                    this.deliveries.update(result, { status: 'blocked', error: '上传结果保存失败，待核对' });
+                return true;
+            }
+        }
+        this.uploadRetryAt = Date.now() + 1000;
+        this.diagnostic(new Error('UPLOAD_RESULT_WRITE_BUSY'));
+        return false;
     }
 
     error(error: unknown) {

@@ -384,3 +384,44 @@ import { PersonalCloud } from '../../src/cloud/personal.ts';
       assert.deepEqual(messages, before);
   });
 }
+
+test('SQLite write lock on cloud diagnostics preserves unknown upload acceptance', async t => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const home = mkdtempSync(join(tmpdir(), 'pm-cloud-busy-'));
+  const service = new PluginService(home);
+  const writer = new DatabaseSync(join(home, 'memory.sqlite'));
+  t.after(async () => { writer.close(); await service.stop(); rmSync(home, { recursive: true, force: true }); });
+  service.configure({ apiKey: 'fixture' });
+  let unavailable = false;
+  t.mock.method(service.cloud.uploads, 'post', async () => {
+    if (unavailable) return Response.json({ code: 50001 }, { status: 503, headers: { 'Retry-After': '2' } });
+    throw new Error('synthetic network interruption');
+  });
+  const request = () => service.cloud.call('add/message', {
+    user_id: 'fixture', space_ids: ['fixture'], messages: [{ role: 'user', content: 'fixture' }],
+  }, { batchId: 'fixture' });
+  await assert.rejects(request(), { kind: 'network', uncertain: true });
+  writer.exec('BEGIN IMMEDIATE');
+  await assert.rejects(request(), { kind: 'network', uncertain: true });
+  unavailable = true;
+  await assert.rejects(request(), { kind: 'http', uncertain: true, httpStatus: 503, businessCode: 50001, retryAfterMs: 2000 });
+});
+
+test('diagnostic fallback limits repeated errors and does not echo database error text', t => {
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  store.db.exec("CREATE TEMP TRIGGER refuse_log BEFORE INSERT ON diagnostics BEGIN SELECT RAISE(ABORT, 'private-value'); END");
+  const output: string[] = [];
+  const write = t.mock.method(process.stderr, 'write', (line: string) => { output.push(line); return true; });
+  store.diagnostic('sensitive-message');
+  store.diagnostic('sensitive-message');
+  write.mock.restore();
+  assert.equal(output.length, 1);
+  assert.doesNotMatch(output[0]!, /sensitive-message|private-value/);
+  store.db.exec('DROP TRIGGER refuse_log');
+  store.diagnostic('recovered');
+  assert.equal(store.row('SELECT message FROM diagnostics')!.message, 'recovered');
+  // A failed metadata lookup must not replace the upload error being reported.
+  t.mock.method(store, 'session', () => { throw new Error('private-value'); });
+  assert.doesNotThrow(() => store.uploads.report('acceptance_unknown', { sessionId: 'fixture' }));
+});

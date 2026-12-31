@@ -54,11 +54,18 @@ export function qwenWorkReceipt(event:AgentEvent) {
   return {records,raw:records.length ? {engineResolved:true} : undefined};
 }
 
-export async function restoreQwenWorkReceipt(event:AgentEvent) {
+export async function restoreQwenWorkReceipt(event:AgentEvent): Promise<boolean> {
   const raw=object(event.raw);
-  if (!raw.readNative || event.event==='turn-start' && engineTurn(raw)) return;
+  if (!raw.readNative || event.event==='turn-start' && engineTurn(raw)) return true;
   const path=String(raw.transcript_path ?? raw.transcriptPath);
-  event.records=await readTranscript(path,event.agentType+':'+event.nativeSessionId);
+  try {
+    event.records=await readTranscript(path,event.agentType+':'+event.nativeSessionId);
+  } catch (error) {
+    // The locator can arrive before the host creates the transcript.
+    if (object(error).code==='ENOENT') return false;
+    throw error;
+  }
   if (!event.records.length || event.records.some(r=>object(r.raw).sessionId!==event.nativeSessionId))
     throw new Error('CAPTURE_NATIVE_NOT_READY');
+  return true;
 }

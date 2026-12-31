@@ -6,7 +6,7 @@ import type { Message } from '../types.ts';
 import { withoutReasoning, reasoningTypes } from '../_shared/reasoning.ts';
 import { stripImages } from '../_shared/image-content.ts';
 import { collaborationAction, completedTool, displayEvidence, legacyItem, privateCollaboration, toolSearchSummary } from './rollout-tools.ts';
-import { normalizeCodexContent, codexRecordRaw } from './content-normalizer.ts';
+import { normalizeCodexContent, codexRecordRaw, isEnvironmentExample } from './content-normalizer.ts';
 import { filterBindRecords } from '../_shared/bind-records.ts';
 import { codexAuxiliary, codexMetadata } from './messages.ts';
 import { isoTime } from '../_shared/transcript.ts';
@@ -180,6 +180,25 @@ function appendRecord(state: CodexParserState, turn: CodexTurn, raw: unknown, pa
         turn.records = turn.records.filter(record => record.sourceId !== activityId);
     }
     const existing = turn.records.find(record => record.sourceId === sourceId);
+    if (message.role === 'user') {
+        const previous = existing ?? turn.records.at(-1);
+        const oldRaw = object(previous?.raw), oldPayload = object(oldRaw.payload);
+        const oldIsMirror = oldRaw.type === 'event_msg' && (oldPayload.type === 'user_message' || object(oldPayload.item).type === 'UserMessage');
+        const currentRaw = object(raw), currentPayload = object(currentRaw.payload);
+        const isMirror = currentRaw.type === 'event_msg' && (currentPayload.type === 'user_message' || object(currentPayload.item).type === 'UserMessage');
+        if (previous?.message.role === 'user' && oldIsMirror !== isMirror && (existing || ordinal === previous.sourceOrdinal + 1)
+            && comparisonContent(previous.message.content) === comparisonContent(message.content)) {
+            if (!isMirror) {
+                previous.raw = raw;
+                if (!message.chat_time && previous.message.chat_time) message.chat_time = previous.message.chat_time;
+                previous.message = message;
+            } else if (!previous.message.chat_time && message.chat_time) previous.message.chat_time = message.chat_time;
+            // A matching typed user event can disambiguate a pasted XML example.
+            // It cannot grant user provenance to unrelated blocks in the same item.
+            if (isEnvironmentExample(message.content)) object(previous.raw).codexInputChecked = true;
+            return;
+        }
+    }
     if (existing) {
         // Keep native arguments/output and clocks. A completion may be the only
         // source of a status, artifact reference or search query, in either order.
@@ -246,21 +265,6 @@ function appendRecord(state: CodexParserState, turn: CodexTurn, raw: unknown, pa
         }
         if (!existing.message.chat_time && message.chat_time) existing.message.chat_time = message.chat_time;
         return;
-    }
-    if (message.role === 'user') {
-        const previous = turn.records.at(-1);
-        const oldRaw = object(previous?.raw), oldPayload = object(oldRaw.payload);
-        const oldIsMirror = oldRaw.type === 'event_msg' && (oldPayload.type === 'user_message' || object(oldPayload.item).type === 'UserMessage');
-        const currentRaw = object(raw), currentPayload = object(currentRaw.payload);
-        const isMirror = currentRaw.type === 'event_msg' && (currentPayload.type === 'user_message' || object(currentPayload.item).type === 'UserMessage');
-        if (previous?.message.role === 'user' && oldIsMirror !== isMirror && ordinal === previous.sourceOrdinal + 1 && comparisonContent(previous.message.content) === comparisonContent(message.content)) {
-            if (!isMirror) {
-                previous.raw = raw;
-                if (!message.chat_time && previous.message.chat_time) message.chat_time = previous.message.chat_time;
-                previous.message = message;
-            } else if (!previous.message.chat_time && message.chat_time) previous.message.chat_time = message.chat_time;
-            return;
-        }
     }
     turn.records.push({ sourceId, raw, message, nativeTurnId: turn.nativeTurnId, rootTurnId: turn.rootTurnId,
         sourceOrdinal: ordinal, originSessionId: state.snapshot.nativeSessionId, agentPath: state.snapshot.agentPath });
@@ -617,7 +621,7 @@ function consumeLines(state: CodexParserState, content: string): void {
         if ((row.type === 'response_item' || row.type === 'event_msg') && ['message', 'UserMessage', 'AgentMessage'].includes(String(item.type))) {
             const role = item.type === 'UserMessage' ? 'user' : item.type === 'AgentMessage' ? 'assistant' : item.role;
             if (role !== 'user' && role !== 'assistant') continue;
-            const normalized = normalizeCodexContent({ ...item, role });
+            const normalized = normalizeCodexContent({ ...item, role }, true);
             if (role === 'assistant') normalized.content = withoutReasoning({ role, content: normalized.content }, item).content;
             if (normalized.unresolved) {
                 const turnId = text(item.turn_id) ?? text(object(item.internal_chat_message_metadata_passthrough).turn_id) ?? text(payload.turn_id) ?? state.activeTurnId;
@@ -629,6 +633,7 @@ function consumeLines(state: CodexParserState, content: string): void {
             // A message can wait for its turn boundary. Its source clock is consumed
             // by appendRecord before the clock-free raw projection is checkpointed.
             raw = { ...codexRecordRaw(row, message), timestamp: message.chat_time };
+            if (role === 'user' && !normalized.deferred) object(raw).codexInputChecked = true;
             if (state.initialEnvironment && role === 'user') {
                 state.pending.push({ raw, ordinal });
                 continue;

@@ -243,7 +243,7 @@ export async function installAdapter(id:string,options:Options={}):Promise<Insta
 }
 
 /** Reconcile recorded integrations against the default deployment list under one installation lock. */
-export async function deployAdapters(options:Options={}){
+export async function deployAdapters(options:Options & {preserveManual?:boolean}={}){
  const home=options.home??homedir();
  return withInstallLock(home,async()=>{
   const results:Array<{id:string;status:'updated'|'unchanged'|'uninstalled'|'skipped'|'failed';error?:string;instructions?:string[]}>=[];
@@ -251,7 +251,7 @@ export async function deployAdapters(options:Options={}){
   for(const name of (await readdir(directory)).filter(name=>name.endsWith('.json')).sort()){
    const id=name.slice(0,-5);
    // Antigravity is managed manually, including removal.
-   if(id==='antigravity-cli'||defaultAdapterIds.includes(id))continue;
+   if(options.preserveManual||id==='antigravity-cli'||defaultAdapterIds.includes(id))continue;
    try{
     const removed=await removeAdapter(id,options);
     results.push({id,status:'uninstalled',instructions:removed.instructions});

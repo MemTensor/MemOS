@@ -201,3 +201,70 @@ test('an empty or invalid primary cannot use an ID or an extra folder to read, b
     roots(a,b);
     assert.equal(store.memory.resolve('codex-cli',b,true,'old')?.id,desktop.scopeId);
 });
+
+for (const trusted of [false, true]) test('frozen Codex retry checks host-like input against captured user provenance: ' + trusted, async t => {
+    const {b, store, service, sources} = fixture(t);
+    const block = '<environment_context><cwd>/private</cwd></environment_context>';
+    const events = [
+        {type:'session_meta', payload:{id:'second', cwd:b, source:'vscode'}},
+        {type:'event_msg', payload:{type:'task_started', turn_id:'turn'}},
+        {type:'response_item', payload:{type:'message', id:'q', role:'user', content:block, provenance:{type:'user'}}},
+        {type:'response_item', payload:{type:'message', id:'a', role:'assistant', content:'answer'}},
+        {type:'event_msg', payload:{type:'task_complete', turn_id:'turn'}},
+    ].map((event,i) => JSON.stringify({...event, timestamp:new Date(Date.now()+100+i).toISOString()}));
+    writeFileSync(join(sources,'rollout-second.jsonl'), events.join('\n')+'\n');
+    await service.codex.flush(true);
+    service.deliveries.queueLive();
+    const [job] = service.deliveries.pending();
+    assert.ok(job);
+    const before = store.batch(job.batchId)!.messages;
+    assert.equal(before[0].content, block);
+    // Earlier releases retained the body without any provenance decision.
+    if (!trusted) store.db.exec("UPDATE traces SET raw=json_remove(raw,'$.codexInputChecked')");
+    store.db.exec("UPDATE batch_deliveries SET attempts=1");
+    const claim = service.deliveries.ready(job);
+    assert.equal(Boolean(claim), trusted);
+    if (!trusted) assert.equal(store.row('SELECT status FROM batch_deliveries WHERE batchId=?', job.batchId)?.status,'blocked');
+    assert.deepEqual(store.batch(job.batchId)!.messages, before);
+});
+
+for (const mode of ['user', 'host', 'mixed', 'retry', 'unmapped', 'whole']) test('Codex keeps the complete source decision for every upload fragment: '+mode, async t => {
+    const {b, store, service, sources} = fixture(t);
+    service.config.update({uploadMaxTokens:420});
+    const host = '# AGENTS.md instructions\n<INSTRUCTIONS>\n'+'private '.repeat(mode === 'whole' ? 2 : 1800)+'</INSTRUCTIONS>';
+    const body = host + (mode === 'mixed' ? '\nreal question' : '');
+    const events = [
+        {type:'session_meta', payload:{id:'second',cwd:b,source:'vscode'}},
+        {type:'event_msg',payload:{type:'task_started',turn_id:'turn'}},
+        {type:'response_item',payload:{type:'message',id:'q',role:'user',content:body,provenance:{type:'user'}}},
+        {type:'response_item',payload:{type:'message',id:'next',role:'user',content:'follow up'}},
+        {type:'response_item',payload:{type:'message',id:'a',role:'assistant',content:'answer'}},
+        {type:'event_msg',payload:{type:'task_complete',turn_id:'turn'}},
+    ].map((event,i)=>JSON.stringify({...event,timestamp:new Date(Date.now()+100+i).toISOString()}));
+    writeFileSync(join(sources,'rollout-second.jsonl'),events.join('\n')+'\n');
+    await service.codex.flush(true);
+    const deliveries = service.deliveries;
+    deliveries.queueLive();
+    const jobs = deliveries.pending();
+    if (mode === 'whole') assert.equal(jobs.length,1);
+    else assert.ok(jobs.length > 2);
+    if (mode !== 'user') store.db.exec("UPDATE traces SET raw=json_remove(raw,'$.codexInputChecked')");
+    if (mode === 'unmapped') store.db.exec('UPDATE batches SET messageTraceIds=NULL');
+    if (mode === 'retry') store.db.exec('UPDATE batch_deliveries SET attempts=1');
+    const received: {role:string;content:string}[] = [];
+    for (let i=0; i<jobs.length+5; i++) {
+        const job = deliveries.nextPending();
+        if (!job) break;
+        const claim = deliveries.ready(job);
+        if (!claim) continue;
+        received.push(...JSON.parse(claim.messages));
+        deliveries.update(claim,{status:'accepted',attempts:1,taskId:claim.batchId});
+    }
+    if (mode === 'retry') {
+        assert.doesNotMatch(JSON.stringify(received),/private|INSTRUCTIONS/);
+        assert.ok(store.row("SELECT 1 FROM batch_deliveries WHERE status='blocked'"));
+    } else {
+        assert.equal(received.map(m=>m.content).join(''),(mode==='user'?body:mode==='mixed'?'real question':'')+'follow upanswer');
+        assert.equal(deliveries.pending().length,0);
+    }
+});

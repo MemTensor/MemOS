@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { profiles } from '../../src/adapters/registry.ts';
@@ -106,6 +106,32 @@ function fixture(t: test.TestContext) {
     const identity = {agentType:'qwen-code',nativeSessionId:'host',cwd:home,turnKey:'first'};
     return {home,service,identity};
 }
+test('capture inbox snapshot distinguishes unknown from empty and counts beyond the replay budget', async t => {
+    const {service, home} = fixture(t);
+    const snapshot = () => service.runtimeDiagnostics().captureInbox;
+    assert.equal(snapshot(), undefined);
+    await service.sync();
+    assert.equal(snapshot()?.count, 0);
+    const dir = join(home, 'capture-inbox'), oldest = Date.now() - 120_000;
+    mkdirSync(dir, {recursive:true});
+    for (let i = 0; i < 66; i++) {
+        const path = join(dir, (oldest + i) + '-1-abcd.json');
+        writeFileSync(path, JSON.stringify({event:{agentType:'qwenwork-cn'}}));
+        const time = new Date(oldest + 60_000);
+        utimesSync(path, time, time);
+    }
+    for (const name of ['other.json', '1-1-b.json.tmp', '1-1-c.json.disconnected']) writeFileSync(join(dir, name), '');
+    await service.sync();
+    assert.equal(snapshot()?.count, 66);
+    assert.equal(snapshot()?.oldestAt, oldest);
+    assert.ok(snapshot()!.sampledAt >= oldest);
+    rmSync(dir, {recursive:true});
+    assert.equal(service.runtimeHealth().captureInbox?.count, 66, 'health reads the last scan without touching disk');
+    writeFileSync(dir, 'not a directory');
+    await service.sync();
+    assert.equal(snapshot(), undefined);
+});
+
 test('an explicit creation admits its exact user and answer to one target, including a pre-bind question',async t=>{
     const {service,identity}=fixture(t);
     t.mock.method(service['automaticSpace'],'ensure',async()=>{});
@@ -334,6 +360,44 @@ test('a replacement and additional Space can both scan for unassigned history',a
     for(const target of ['other','third']) service['automatic'].bind(scope.scopeId,target,
         ()=>service.store.bind(scope.scopeId,target,service.config.value.baseUrl));
     assert.deepEqual(service.store.rows('SELECT spaceId FROM auto_history_jobs ORDER BY id').map(row=>row.spaceId),['other','third']);
+});
+
+for (const count of [63,64]) test(`${count} missing QwenWork transcripts yield to another Agent during cooldown`,async t=>{
+    const {service,home,identity}=fixture(t);
+    configureAgent(home,'qwenwork-cn');
+    const dir=join(home,'capture-inbox'), stamp=new Date().toISOString();
+    const host={agentType:'qwenwork-cn',cwd:home,nativeSessionId:'engine',nativeTurnId:'qwenwork-cn:user:u'};
+    for (let i=0;i<count;i++) {
+        await stageCapture({...host,event:'turn-start',raw:{transcript_path:join(home,i+'.jsonl')}},home,home);
+    }
+    await stageCapture({...identity,event:'turn-start',records:[record('user',stamp)]},home,home);
+    const receipts=readdirSync(dir).sort(), old=new Date(Date.now()-60_000);
+    assert.equal(receipts.length,count+1);
+    for (const name of receipts) utimesSync(join(dir,name),old,old);
+    const commits:string[]=[], diagnostics:unknown[]=[];
+    const scan=(now:number)=>recoverCaptures(home,home,async event=>{
+        commits.push(event.agentType);
+        return service.recoverTrace(event);
+    },error=>diagnostics.push(error),now);
+    await scan(Date.now());
+    assert.deepEqual(commits,count===63?['qwen-code']:[]);
+    await scan(Date.now()+1000);
+    assert.deepEqual(commits,['qwen-code']);
+    assert.equal(readdirSync(dir).length,count);
+    assert.deepEqual(diagnostics.map(String),['Error: CAPTURE_NATIVE_MISSING qwenwork-cn count='+count]);
+
+    // Only the first transcript becomes available. Retry it after the receipt's actual cooldown.
+    writeFileSync(join(home,'0.jsonl'),JSON.stringify({sessionId:'engine',type:'user',uuid:'u',promptId:'u',
+        timestamp:stamp,message:{role:'user',content:'late submission'}})+'\n');
+    const retry=statSync(join(dir,receipts[0]!)).mtimeMs+30_000;
+    await scan(retry-1);
+    assert.deepEqual(commits,['qwen-code']);
+    await scan(retry+1);
+    await scan(retry+1000);
+    assert.deepEqual(commits,['qwen-code','qwenwork-cn']);
+    assert.equal(readdirSync(dir).length,count-1);
+    const messages=service.store.rows('SELECT message FROM traces ORDER BY id').map(row=>JSON.parse(String(row.message)));
+    assert.deepEqual(messages.map(m=>[m.content,m.chat_time]),[['user text',stamp],['late submission',stamp]]);
 });
 
 test('QwenWork native tool ownership is identical after recovery',async t=>{

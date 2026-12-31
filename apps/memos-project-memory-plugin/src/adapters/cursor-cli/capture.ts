@@ -69,6 +69,8 @@ export class CursorCapture {
         }
       }
       const turn = key ? this.store.row('SELECT id,completedAt FROM turns WHERE sessionId=? AND nativeKey=turn_key(?)', session.id, key) : undefined;
+      // A known session cannot acknowledge a terminal receipt before its generation arrives.
+      if (key && !turn && (event.event === 'turn-end' || event.event === 'session-end')) return;
       // A delayed callback belongs to its native generation; never reopen an already frozen turn.
       if (turn && !turn.completedAt) {
         const pending = this.store.row('SELECT event FROM cursor_receipts WHERE id=?', String(turn.id));

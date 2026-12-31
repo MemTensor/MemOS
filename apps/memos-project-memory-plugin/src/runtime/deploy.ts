@@ -4,7 +4,7 @@ import { deployAdapters } from '../adapters/installer.ts';
 import { codexAuthorization } from '../adapters/codex-cli/authorization.ts';
 
 async function configureAgents() {
-  const results = await deployAdapters();
+  const results = await deployAdapters({ preserveManual: process.argv.includes('--postinstall') });
   for (const result of results) {
     if (result.status === 'failed') {
       await warn(`${result.id}: ${result.error}`);

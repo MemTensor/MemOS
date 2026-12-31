@@ -2,6 +2,7 @@ import { cursorMetadata } from '../cursor-cli/source.ts';
 import { harnessMessage } from '../deepseek-harness/history.ts';
 import { executionMessage } from '../pi/messages.ts';
 import { withoutPrimeContext } from '../prime-agent/messages.ts';
+import { normalizeCodexContent } from '../codex-cli/content-normalizer.ts';
 import { codexMessage, codexMetadata } from '../codex-cli/messages.ts';
 import { normalizeClaudeMessage } from '../claude-code/server-tools.ts';
 import type { Message, TraceInput } from '../types.ts';
@@ -49,6 +50,12 @@ export function normalizeTaskTrace(agentType: string, record: TraceInput): Trace
   if (!message && agentType === 'grok-build') message = grokMessage(raw);
   if (agentType === 'pi' || agentType === 'prime-agent') message = executionMessage(raw) ?? message;
   if (!message) return undefined;
+  if (agentType === 'codex-cli' && message.role === 'user' && raw.codexInputChecked !== true) {
+    const payload = object(raw.payload);
+    const source = payload.item ?? raw.payload ?? raw;
+    const { content } = normalizeCodexContent({ ...object(source), ...message });
+    message = { ...message, content };
+  }
   if (agentType === 'claude-code' || agentType === 'claude-cowork') message = normalizeClaudeMessage(message);
   const candidates = [raw, object(raw.message), object(raw.payload), object(raw.data), message];
   const source = message.source;
@@ -87,6 +94,7 @@ export function normalizeTaskTrace(agentType: string, record: TraceInput): Trace
     if (typeof object(value.item).type === 'string') metadata.item = { type: object(value.item).type };
     if (Object.keys(metadata).length) retainedRaw[key] = metadata;
   }
+  if (agentType === 'codex-cli' && message.role === 'user') retainedRaw.codexInputChecked = true;
   if (agentType === 'cursor-cli') cursorMetadata(raw, retainedRaw);
   if (Array.isArray(raw.bindCallIds)) retainedRaw.bindCallIds = raw.bindCallIds.filter((id: unknown) => typeof id === 'string');
   // Keep the distinction between literal stdout and an adapter-encoded object
@@ -101,13 +109,17 @@ export function normalizeTaskTrace(agentType: string, record: TraceInput): Trace
   return { ...record, raw: retainedRaw, message };
 }
 
+const hostKinds = new Set(['system-prompt', 'runtime-context', 'skill-catalog', 'tool-catalog',
+  'environment-context', 'agents-md.instructions', 'environments.environment-context', 'developer-instructions']);
+
 export function isInjected(value: Record<string, unknown>): boolean {
   const source = object(value.source).kind ?? value.source;
   return value.isMeta === true
     || (value.isSynthetic === true || value.synthetic === true) && !['user', 'model', 'tool', 'subagent'].includes(String(source))
     || value.customType === 'memos-project-memory'
-    || ['runtime-context', 'memos-project-memory', 'skill-catalog', 'tool-catalog', 'time-context', 'system-prompt', 'extension'].includes(String(source))
-    || ['system-prompt', 'runtime-context', 'skill-catalog', 'tool-catalog'].includes(String(value.type));
+    || ['memos-project-memory', 'time-context', 'extension'].includes(String(source))
+    || typeof source === 'string' && hostKinds.has(source.toLowerCase().replaceAll('_', '-'))
+    || typeof value.type === 'string' && hostKinds.has(value.type.toLowerCase().replaceAll('_', '-'));
 }
 
 function taskContent(content: unknown[]): unknown[] {

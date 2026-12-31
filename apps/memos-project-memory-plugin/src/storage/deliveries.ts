@@ -1,3 +1,4 @@
+import { withoutHostContext } from '../adapters/codex-cli/content-normalizer.ts';
 import { sidebarAgent } from '../adapters/_shared/sidebar-project.ts';
 import { readTrace } from './trace-content.ts';
 import { projectUploadCalls, sourceMessageId } from './upload-filter.ts';
@@ -280,7 +281,10 @@ ORDER BY COALESCE(CASE WHEN m.traceId IS NOT NULL THEN json_extract(t.message,'$
         return batch.messages.map(message => {
             const id = uploadFragment(message)?.source.id ?? message.id;
             const owner = sources.find(row => row.message.id === id)
-                ?? sources.find(row => independentCalls(row.message).some(part => part.id === id));
+                ?? sources.find(row => independentCalls(row.message).some(part => part.id === id))
+                // A filtered legacy prompt still owns its frozen fragments.
+                ?? (message.role === 'user' && id && this.store.session(batch.sessionId)?.agentType === 'codex-cli'
+                    && rows.find(row => JSON.parse(row.message).id === id));
             if (!owner) throw new Error('待拆批消息无法定位原始轨迹，完整快照已保留');
             return { ...owner, message };
         });
@@ -297,6 +301,36 @@ ORDER BY COALESCE(CASE WHEN m.traceId IS NOT NULL THEN json_extract(t.message,'$
             const id = uploadFragment(row.message)?.source.id ?? row.message.id;
             const source = sources.get(JSON.stringify([row.id, id]));
             return source ? [{ ...source, ...row }] : [];
+        });
+    }
+    // A legacy fragment has no trustworthy text boundary of its own. Reuse the
+    // original trace and select the same range of its cleaned projection.
+    private codexSelection(batch: Batch, frozen: (Row & {message: Message})[]) {
+        return frozen.flatMap(row => {
+            const message = row.message;
+            if (message.role !== 'user' || typeof message.content !== 'string') return [row];
+            const range = uploadFragment(message);
+            if (row.replayKey) {
+                // Temporary history has already lost its source trace. New ranges
+                // carry the decision made before splitting in queueHistoryPart.
+                if (range) return range.codexInputChecked ? [row] : [];
+                const content = withoutHostContext(message.content);
+                return content ? [{...row, message:{...message, content}}] : [];
+            }
+            if (!range && withoutHostContext(message.content) === message.content) return [row];
+            const trace = this.store.row(`SELECT json_extract(raw,'$.codexInputChecked') AS checked,
+                CASE WHEN json_extract(raw,'$.codexInputChecked') IS NOT 1 THEN message END AS message
+                FROM traces WHERE sessionId=? AND id=?`, batch.sessionId, row.id);
+            if (trace?.checked) return [row];
+            if (!trace) return [];
+            const [source] = uploadMessages(JSON.parse(String(trace.message)));
+            if (typeof source?.content !== 'string') return [];
+            const content = withoutHostContext(source.content);
+            if (!content) return [];
+            if (content === source.content) return [row];
+            const clean = range ? matchingReceipt({ ...range.source, role:'user', content }, range.start, range.end)
+                : { ...message, content };
+            return clean ? [{ ...row, message:clean }] : [];
         });
     }
     private rejectedResults(batch: Batch, current: Row) {
@@ -735,6 +769,12 @@ ORDER BY COALESCE(CASE WHEN m.traceId IS NOT NULL THEN json_extract(t.message,'$
             yield bytes;
         }
         let id: string;
+        if (rows[0]?.replayKey && this.store.memory.get(scopeId)?.agentType === 'codex-cli') {
+            for (const row of rows) {
+                const range = uploadFragment(row.message);
+                if (range && row.message.role === 'user') range.codexInputChecked = true;
+            }
+        }
         this.store.db.exec('SAVEPOINT history_part');
         try {
             id = this.queue(scopeId,sessionId,baseUrl,spaceId,rows,'history')!;
@@ -1060,11 +1100,22 @@ WHERE d.batchId=? AND d.connectionId=? AND d.spaceId=? AND d.status='pending'`, 
                 this.indexBatch(batch, projected);
             }
         }
+        if (scope?.agentType === 'codex-cli' && batch.messages.some(m => m.role === 'user'
+            && (uploadFragment(m) || typeof m.content === 'string' && withoutHostContext(m.content) !== m.content))) {
+            const frozen = retained || snapshot || (automatic && this.snapshotRows(batch))
+                || this.frozenRows(batch, automatic && !replay.length ? this.rowsForBatch(batch) : rows);
+            retained = this.codexSelection(batch, frozen);
+        }
         const changed = retained && !isDeepStrictEqual(retained.map(row => row.message), batch.messages);
         if (changed || budget.tokens(batch.messages) > budget.limit) {
             if (Number(current.attempts) > 0) {
-                this.update(current, {status:'blocked',error:'当前配置容量小于已尝试请求；保留原快照，请恢复容量后核对'});
+                this.update(current, {status:'blocked',error:changed ? '旧请求含宿主上下文，保留已尝试的原快照待核对'
+                    : '当前配置容量小于已尝试请求；保留原快照，请恢复容量后核对'});
                 return undefined;
+            }
+            if (scope?.agentType === 'codex-cli' && retained && !retained.length) {
+                this.update(current, {status:'cancelled',error:null});
+                return;
             }
             // The automatic job owns the ordered manifest and can regenerate this unsent
             // batch in source order, including recovered per-message times.
@@ -1124,6 +1175,17 @@ WHERE d.batchId=? AND d.connectionId=? AND d.spaceId=? AND d.status='pending'`, 
     update(delivery: Row, values: Row) {
         const fields = Object.keys(values);
         if (!fields.every(field => ['status', 'attempts', 'taskId', 'processingStatus', 'error', 'userId', 'memoryIds', 'nextRunAt'].includes(field))) throw new Error('非法上传状态字段');
+        const { db } = this.store;
+        db.exec('SAVEPOINT delivery_update');
+        try {
+            this.updateTargetAndBatch(delivery, values, fields);
+            db.exec('RELEASE delivery_update');
+        } catch (error) {
+            if (db.isTransaction) db.exec('ROLLBACK TO delivery_update; RELEASE delivery_update');
+            throw error;
+        }
+    }
+    private updateTargetAndBatch(delivery: Row, values: Row, fields: string[]) {
         // Keep certainty independent of scheduling state across cancellation, expiry, and rebinding.
         const certainty = values.status === 'sending' ? ',acceptanceUnknown=1'
             : ['pending','failed','accepted','completed','processing-failed'].includes(values.status) ? ',acceptanceUnknown=0' : '';

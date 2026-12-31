@@ -11,6 +11,7 @@ try {
  const packed=await exec('npm',['pack','--pack-destination',root,'--json']);
  const pack=JSON.parse(packed.stdout.slice(packed.stdout.indexOf('[')))[0];
  const archive=pack.filename;
+ assert.deepEqual(pack.files.filter(file=>file.path.startsWith('scripts/')).map(file=>file.path),['scripts/postinstall.mjs']);
  const {current: selectedRelease}=JSON.parse(await readFile('dist/current.json','utf8'));
  const releases=new Set(pack.files.map(file=>file.path.match(/^dist\/releases\/([^/]+)\//)?.[1]).filter(Boolean));
  assert.deepEqual([...releases],[selectedRelease],'The package must contain only the selected release');

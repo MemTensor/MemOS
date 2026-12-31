@@ -3,12 +3,14 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
-import { mkdtemp, rm, utimes, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { PluginService } from '../helpers/configured-service.ts';
+import { DatabaseSync } from 'node:sqlite';
+import { stageCapture } from '../../src/adapters/_shared/capture-inbox.ts';
+import { configureAgent, PluginService } from '../helpers/configured-service.ts';
 import type { Worker } from 'node:worker_threads';
 
 const main = fileURLToPath(new URL('../../src/runtime/main.ts', import.meta.url));
@@ -213,3 +215,59 @@ test('draining freezes background dispatch before waiting for a registered tail'
     const log = join(home, 'dispatched');
     assert.equal(existsSync(log) ? readFileSync(log,'utf8') : '', '');
 });
+
+for (const source of ['http', 'inbox']) {
+    test('SQLite write lock preserves ' + source + ' capture and service availability', { timeout: 15000 }, async t => {
+        const { home, start } = await fixture(t);
+        configureAgent(home, 'pi');
+        const { child, exited } = start([main]);
+        let errors = '';
+        child.stderr.on('data', data => errors += data);
+        await once(child.stdout, 'data');
+        const { url } = JSON.parse(readFileSync(join(home, 'service.json'), 'utf8'));
+        const chat_time = new Date().toISOString();
+        const event = {
+            agentType: 'pi', event: 'turn-start' as const, cwd: home, nativeSessionId: 'session', nativeTurnId: 'turn',
+            raw: { createdAt: chat_time },
+            records: [{ nativeTurnId: 'turn', sourceId: 'u', raw: {}, message: { role: 'user' as const, content: 'test', chat_time } }],
+        };
+        const post = () => fetch(url + '/api/events', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(event),
+        });
+        // Wait for the service to finish startup before adding a competing writer.
+        assert.equal((await fetch(url + '/api/health')).status, 200);
+        const writer = new DatabaseSync(join(home, 'memory.sqlite'));
+        t.after(() => writer.close());
+        writer.exec('BEGIN IMMEDIATE');
+        const old = new Date(Date.now() - 60_000);
+        let receipt: string;
+        if (source === 'http') {
+            const response = await post();
+            assert.equal(response.status, 503);
+            assert.ok(response.headers.has('Retry-After'));
+            const body = await response.json() as { code: string; captured?: boolean };
+            assert.equal(body.code, 'SQLITE_BUSY');
+            assert.ok(!body.captured);
+        } else {
+            assert.ok(await stageCapture(event, home, home));
+            const inbox = join(home, 'capture-inbox');
+            receipt = join(inbox, (await readdir(inbox))[0]!);
+            await utimes(receipt, old, old);
+            // A failed recovery must leave the receipt in place with a fresh cooldown.
+            await t.waitFor(async () => assert.ok(child.exitCode !== null || (await stat(receipt)).mtimeMs > old.getTime() + 1000), { timeout: 5000 });
+        }
+        assert.equal(child.exitCode, null, errors);
+        assert.equal((await fetch(url + '/api/health')).status, 200);
+        assert.equal(writer.prepare('SELECT count(*) n FROM traces').get()!.n, 0);
+        writer.exec('ROLLBACK');
+        if (source === 'http') {
+            assert.equal((await post()).status, 200);
+        } else {
+            await utimes(receipt!, old, old);
+            await t.waitFor(() => assert.ok(!existsSync(receipt!)), { timeout: 5000 });
+        }
+        assert.deepEqual(writer.prepare("SELECT json_extract(message,'$.chat_time') AS time FROM traces").all().map(row => row.time), [chat_time]);
+        child.kill('SIGTERM');
+        assert.deepEqual(await exited, [0, null], errors);
+    });
+}

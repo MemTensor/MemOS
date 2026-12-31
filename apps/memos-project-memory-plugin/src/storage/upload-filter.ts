@@ -137,13 +137,10 @@ export function filterUploadTraces<T extends Trace>(rows: T[], agentType = ''): 
         nativeSessionId: typeof (row.nativeSessionId ?? row.sessionId) === 'string' ? String(row.nativeSessionId ?? row.sessionId) : undefined,
         nativeTurnId: typeof (row.nativeTurnId ?? row.conversationId) === 'string' ? String(row.nativeTurnId ?? row.conversationId) : undefined,
         message: replacements.get(index) ?? messages[index]!,
-    }))).map(record => {
-        const normalized = normalizeTaskTrace(agentType, record);
-        return normalized ?? record;
-    });
+    }))).map(record => normalizeTaskTrace(agentType, record));
     return rows.flatMap((row, index) => {
-        const message = filtered[index]!.message!;
-        if (!['user', 'assistant', 'tool'].includes(message.role)) return [];
+        const message = filtered[index]?.message;
+        if (!message || !['user', 'assistant', 'tool'].includes(message.role)) return [];
         if (typeof message.tool_call_id === 'string' && omitted.has(key(row, message.tool_call_id))) return [];
         const toolCalls = Array.isArray(message.tool_calls) ? message.tool_calls.filter(value => !omitted.has(key(row, String(object(value).id)))) : message.tool_calls;
         const content = Array.isArray(message.content) ? message.content.filter(value => {
