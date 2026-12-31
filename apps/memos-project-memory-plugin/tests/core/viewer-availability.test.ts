@@ -175,12 +175,16 @@ test('release manifests detect a same-length change and reject a linked Viewer d
     t.after(() => rm(root, { recursive: true, force: true }));
     const url = pathToFileURL(root + '/');
     await cp(new URL('../../viewer', import.meta.url), join(root, 'viewer'), { recursive: true });
+    await cp(new URL(import.meta.resolve('markdown-it/browser')), join(root, 'viewer', 'markdown-it.js'));
     const assets = await loadViewerAssets(url);
     await writeFile(join(root, 'release.json'), 'null');
     await assert.rejects(loadViewerAssets(url), InvalidViewerAsset);
     const viewer = Object.fromEntries([...assets].map(([name, content]) => [name, viewerAssetInfo(content)]));
     await writeFile(join(root, 'release.json'), JSON.stringify({ viewer }));
-    assert.equal((await loadViewerAssets(url)).size, 6);
+    assert.equal((await loadViewerAssets(url)).size, 7);
+    await rename(join(root,'viewer','markdown-it.js'), join(root,'markdown-it.js'));
+    await assert.rejects(loadViewerAssets(url), /ENOENT/);
+    await rename(join(root,'markdown-it.js'), join(root,'viewer','markdown-it.js'));
     const file = join(root, 'viewer', 'style.css');
     const changed = Buffer.from(assets.get('style.css')!);
     changed[changed.length - 1] ^= 1;

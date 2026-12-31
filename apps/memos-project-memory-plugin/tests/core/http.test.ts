@@ -40,6 +40,9 @@ import { defaultAdapterIds } from '../../src/adapters/registry.ts';
    assert.equal((await fetch(base+'/')).status,200);
    const translations=await fetch(base+'/i18n.js');assert.equal(translations.status,200);assert.match(translations.headers.get('content-type')??'',/javascript/);
    assert.equal((await fetch(base+'/topic-pager.js')).status,200);
+   const markdown = await fetch(base+'/markdown-it.js');
+   assert.equal(markdown.status,200);
+   assert.match(markdown.headers.get('content-type') ?? '', /javascript/);
    assert.equal((await fetch(base+'/unknown.js')).status,404);
   });
 

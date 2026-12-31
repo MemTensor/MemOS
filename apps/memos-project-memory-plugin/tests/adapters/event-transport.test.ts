@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { codexProject, PluginService } from '../helpers/configured-service.ts';
+import { sidebarFixture, PluginService } from '../helpers/configured-service.ts';
 import { createLocalServer } from '../../src/server/http.ts';
 import { Bridge } from '../../src/adapters/opencode-v1/extension/bridge.ts';
 import { maxBodyBytes, serviceRequest } from '../../src/adapters/_shared/client.ts';
@@ -113,7 +113,7 @@ test('each registered agent rejects swapped channels, foreign owners and the pre
     t.mock.method(service.doubao, 'verifies', async () => true);
     for (const {agentId:agentType} of profiles) await t.test(agentType, async () => {
         const cwd = join(home,agentType), nativeSessionId = 'same-session';
-        const nativeProject = agentType === 'codex-cli' ? codexProject(service.store, cwd, [nativeSessionId], 'fixture') : undefined;
+        const nativeProject = sidebarFixture(service.store, agentType, cwd, [nativeSessionId], 'fixture');
         service.store.bindProject('fixture',cwd,'space',service.config.value.baseUrl,agentType, '', false, nativeProject);
         const identity = {agentType,nativeSessionId,nativeTurnId:'one',cwd,event:'turn-start'};
         const cli = service.store.creation.observe(identity).createContext;
@@ -154,7 +154,7 @@ test('per-agent durable capture keeps source time and linkage when a call is ski
     const {store,deliveries}=service;
     for(const {agentId:agentType} of profiles) await t.test(agentType,()=>{
         const cwd=join(home,agentType), nativeSessionId='session';
-        const nativeProject = agentType === 'codex-cli' ? codexProject(store, cwd, [nativeSessionId], 'fixture') : undefined;
+        const nativeProject = sidebarFixture(store, agentType, cwd, [nativeSessionId], 'fixture');
         store.bindProject('fixture',cwd,'space',service.config.value.baseUrl,agentType, '', false, nativeProject);
         const session=store.registerSession({agentType,nativeSessionId,cwd});
         store.startTurn(session.id,'turn');

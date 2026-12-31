@@ -1,3 +1,5 @@
+import { appPrefix } from '../adapters/antigravity-app/projects.ts';
+import { sidebarKey, sidebarAgent } from '../adapters/_shared/sidebar-project.ts';
 import { recordTime } from './record-time.ts';
 import { codexProjectKey, isCodexProjectKey } from '../adapters/codex-cli/projects.ts';
 import { adapterConfigured } from '../adapters/installer.ts';
@@ -89,11 +91,11 @@ ON CONFLICT(projectId,agentType) DO UPDATE SET id=excluded.id`).run(projectId, a
 
     // Use the recorded identity for mutations, even when the directory has since moved.
     directory(project: { id: string } | { root: string }) {
-        const identity = 'id' in project
+        const identity = 'id' in project && project.id.startsWith(appPrefix) ? undefined : 'id' in project
             ? this.store.db.prepare('SELECT directoryKey,birthtimeNs FROM projects WHERE id=?').get(project.id)
             : directoryIdentity(project.root);
         return this.store.rows(`SELECT a.id,a.agentType,a.projectId FROM projects p JOIN project_agents a ON a.projectId=p.id
-            WHERE a.id IS NOT NULL AND (p.id=? OR (p.directoryKey=? AND p.birthtimeNs IS ?))
+            WHERE a.id IS NOT NULL AND (p.id=? OR (a.agentType<>'antigravity-app' AND p.directoryKey=? AND p.birthtimeNs IS ?))
             AND (a.agentType<>'codex-cli' OR p.id LIKE 'codex-project:%' OR p.id LIKE 'codex-cli-project:%') ORDER BY a.rowid`,
             'id' in project ? project.id : null, identity?.directoryKey ? String(identity.directoryKey) : null,
             identity?.birthtimeNs ? String(identity.birthtimeNs) : null
@@ -158,7 +160,8 @@ ON CONFLICT(projectId,agentType) DO UPDATE SET id=excluded.id`).run(projectId, a
 
     get(id: string): MemoryScope | undefined {
         const scope = this.store.row('SELECT a.id,a.projectId,a.agentType,COALESCE(a.localName,p.name) AS name,p.root FROM project_agents a JOIN projects p ON p.id=a.projectId WHERE a.id=?', id);
-        if (!scope || scope.agentType === 'codex-cli' && !isCodexProjectKey(String(scope.projectId))) return undefined;
+        if (!scope || scope.agentType === 'codex-cli' && !isCodexProjectKey(String(scope.projectId))
+            || scope.agentType === 'antigravity-app' && !String(scope.projectId).startsWith(appPrefix)) return undefined;
         const binding = this.store.binding(id);
         const open = this.store.row('SELECT startedAt FROM capture_windows WHERE scopeId=? AND endedAt IS NULL', id);
         return { ...scope, baseUrl: binding?.baseUrl ?? '', connectionId: binding?.connectionId ?? '', spaceIds: binding?.spaceIds ?? [], enabledAt: open && this.configured(String(scope.agentType)) ? String(open.startedAt) : null } as MemoryScope;
@@ -190,9 +193,9 @@ ON CONFLICT(projectId,agentType) DO UPDATE SET id=excluded.id`).run(projectId, a
         if (!isAbsolute(cwd)) return;
         const enabledAt = this.captureStart(agentType);
         if (!enabledAt) return;
-        const native = agentType === 'codex-cli' && nativeSessionId ? this.store.codexProjectForSession(nativeSessionId, parent) : undefined;
+        const native = sidebarAgent(agentType) && nativeSessionId ? this.store.sidebarForSession(agentType, nativeSessionId, parent) : undefined;
         const root = native?.root ?? resolve(cwd), name = native?.name ?? (basename(root) || root);
-        const project = agentType === 'codex-cli' ? native && (create && this.writable ? this.store.ensureCodexProject(native,cwd) : { id: codexProjectKey(native.id), root })
+        const project = sidebarAgent(agentType) ? native && (create && this.writable ? this.store.ensureSidebarProject(native,agentType,cwd) : { id: sidebarKey(agentType,native.id), root })
             : this.store.projectForDirectory(root) ?? (create && this.writable ? this.store.createProject(name,root) : undefined);
         if (project && this.store.directoryIssue(project.id)) return;
         const id = !project ? '' : create && this.writable ? this.ensure(project.id,agentType)
@@ -200,7 +203,7 @@ ON CONFLICT(projectId,agentType) DO UPDATE SET id=excluded.id`).run(projectId, a
         return { id, agentType, projectId: project?.id ?? '', root: project?.root ?? root, name, enabledAt, spaceIds: [], connectionId: '', baseUrl: '' };
     }
     localSession(session: Pick<Session, 'objectId' | 'agentType' | 'cwd' | 'parentNativeSessionId' | 'nativeSessionId'>) {
-        if (session.agentType === 'codex-cli') return this.local(session.agentType, session.cwd, false, session.nativeSessionId, session.parentNativeSessionId ?? undefined);
+        if (sidebarAgent(session.agentType)) return this.local(session.agentType, session.cwd, false, session.nativeSessionId, session.parentNativeSessionId ?? undefined);
         const scope = this.get(session.objectId);
         if (!scope || scope.agentType !== session.agentType || !this.ownsDirectory(session,scope)) return;
         return this.local(scope.agentType,scope.root);
@@ -213,19 +216,19 @@ ON CONFLICT(projectId,agentType) DO UPDATE SET id=excluded.id`).run(projectId, a
     }
 
     resolve(agentType: string, cwd: string, requireCurrentConnection = true, nativeSessionId?: string): MemoryScope | undefined {
-        const native = agentType === 'codex-cli' && nativeSessionId ? this.store.codexProjectForSession(nativeSessionId) : undefined;
-        if (!this.configured(agentType) || agentType === 'codex-cli' && !native) return;
+        const native = nativeSessionId ? this.store.sidebarForSession(agentType,nativeSessionId) : undefined;
+        if (!this.configured(agentType) || sidebarAgent(agentType) && !native) return;
         const root = native?.root ?? cwd;
-        let project = native ? this.store.db.prepare('SELECT id,root FROM projects WHERE id=?').get(codexProjectKey(native.id)) as {id:string;root:string} | undefined
+        let project = native ? this.store.db.prepare('SELECT id,root FROM projects WHERE id=?').get(sidebarKey(agentType,native.id)) as {id:string;root:string} | undefined
             : this.store.projectForDirectory(root);
         if (project && this.store.directoryIssue(project.id)) return;
         // A stale or unverified Desktop assignment must not read the previous
         // directory's Space. A verified rename can leave the old path missing.
-        if (native && !native.cli && project && project.root !== root
+        if (agentType === 'codex-cli' && native && !native.cli && project && project.root !== root
             && !this.store.sessionDirectoryMatches({projectId:project.id,root:project.root},root)
             && (!directoryMissing(root) || this.store.codexProjects.multiRoots()?.get(project.id)?.includes(project.root))) return;
         let row = project && this.store.row('SELECT id FROM project_agents WHERE projectId=? AND agentType=?',project.id,agentType);
-        if (!row && this.writable && this.directoryBinding(project ?? {root})) {
+        if (!row && agentType !== 'antigravity-app' && this.writable && this.directoryBinding(project ?? {root})) {
             project ??= native ? this.store.ensureCodexProject(native,cwd) : this.store.createProject(basename(root) || root,root);
             row = {id:this.ensure(project.id,agentType)};
         }
@@ -236,6 +239,10 @@ ON CONFLICT(projectId,agentType) DO UPDATE SET id=excluded.id`).run(projectId, a
     }
 
     ownsDirectory(session: Pick<Session,'objectId'|'cwd'> & Partial<Pick<Session,'parentNativeSessionId'|'nativeSessionId'>>, scope: MemoryScope) {
+        if (scope.agentType === 'antigravity-app') {
+            const native = session.nativeSessionId && this.store.antigravityProjects.session(session.nativeSessionId);
+            return !!native && sidebarKey(scope.agentType, native.id) === scope.projectId;
+        }
         if (this.store.directoryIssue(scope.projectId)) return false;
         if (session.parentNativeSessionId || this.store.sessionDirectoryMatches(scope,session.cwd)) return true;
         // Only an existing session can prove ownership of an old, now missing path.
@@ -247,7 +254,7 @@ ON CONFLICT(projectId,agentType) DO UPDATE SET id=excluded.id`).run(projectId, a
     forSession(session: Pick<Session, 'objectId' | 'agentType' | 'cwd'> & Partial<Pick<Session, 'parentNativeSessionId' | 'nativeSessionId'>>): MemoryScope | undefined {
         if (session.nativeSessionId && this.store.revokedSession(session.agentType, session.nativeSessionId)) return;
         const scope = this.get(session.objectId);
-        if (session.agentType === 'codex-cli') {
+        if (sidebarAgent(session.agentType)) {
             const current = this.resolve(session.agentType, session.cwd, true, session.nativeSessionId);
             return current?.id === scope?.id ? current : undefined;
         }

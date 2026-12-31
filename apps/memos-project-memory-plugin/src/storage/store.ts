@@ -1,3 +1,5 @@
+import { antigravityProjects } from '../adapters/antigravity-app/projects.ts';
+import { sidebarAgent, sidebarKey } from '../adapters/_shared/sidebar-project.ts';
 import { initializeAuxiliaryRetention, pruneAuxiliary } from './auxiliary-retention.ts';
 import { pruneConversations } from './conversation-retention.ts';
 import { migrateSourceRetention, pruneSourceRetention } from './source-retention.ts';
@@ -93,6 +95,7 @@ export class Store {
     creation: CreateContexts;
     config?: Configuration;
     readonly home?: string;
+    readonly antigravityProjects: ReturnType<typeof antigravityProjects>;
     readonly codexProjects: ReturnType<typeof codexProjects>;
     private lastBoundAt = 0;
     private hasDesktopProjects = false;
@@ -108,6 +111,7 @@ export class Store {
         this.config = config;
         this.home = home;
         this.codexProjects = codexProjects(home);
+        this.antigravityProjects = antigravityProjects(home);
         // A history reader attaches to the already-migrated database with a read-only SQLite handle.
         if (typeof path !== 'string') {
             this.db = path;
@@ -578,6 +582,10 @@ INSERT OR IGNORE INTO project_agents(projectId,agentType) SELECT t.projectId,s.a
         }
     }
     private resolveDirectory(agentType: string, cwd: string, nativeSessionId: string) {
+        if (agentType === 'antigravity-app') {
+            const native = this.antigravityProjects.session(nativeSessionId);
+            return native && this.ensureSidebarProject(native, agentType);
+        }
         if (agentType !== 'codex-cli') return this.projectForDirectory(cwd);
         const source = this.codexRootSession(nativeSessionId);
         if (!source) return;
@@ -711,6 +719,39 @@ INSERT OR IGNORE INTO project_agents(projectId,agentType) SELECT t.projectId,s.a
         if (issue) throw new DirectoryConflict(issue);
         return project;
     }
+    sidebarCatalog(agent: string) {
+        if (agent === 'antigravity-app') return this.antigravityProjects;
+        if (agent === 'codex-cli') return this.codexProjects;
+    }
+    sidebarForSession(agent: string, id: string, parent?: string): CodexProject | undefined {
+        if (agent === 'antigravity-app') return this.antigravityProjects.session(id);
+        if (agent === 'codex-cli') return this.codexProjectForSession(id, parent);
+    }
+    ensureSidebarProject(native: CodexProject, agent: string, cwd?: string): Project {
+        if (agent === 'codex-cli') return this.ensureCodexProject(native, cwd);
+        const project = { id: sidebarKey(agent, native.id), name: native.name, root: native.root, createdAt: now() };
+        this.db.prepare(`INSERT INTO projects(id,name,root,createdAt) VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,root=excluded.root
+            WHERE projects.name<>excluded.name OR projects.root<>excluded.root`).run(project.id, project.name, project.root, project.createdAt);
+        return project;
+    }
+    private assignSidebarSession(session: Session, native: CodexProject | undefined) {
+        const projectId = native ? this.ensureSidebarProject(native, session.agentType).id : null;
+        const scopeId = projectId ? this.memory.ensure(projectId, session.agentType) : session.taskId;
+        if (scopeId === session.objectId) return;
+        this.db.exec('SAVEPOINT sidebar_assignment');
+        try {
+            this.db.prepare('UPDATE tasks SET projectId=?,objectId=?,name=? WHERE id=?').run(projectId, scopeId, native?.name ?? (basename(session.cwd) || '独立任务'), session.taskId);
+            this.db.prepare('UPDATE sessions SET objectId=?,overview=NULL,overviewDelivered=0 WHERE id=?').run(scopeId, session.id);
+            this.db.exec('RELEASE sidebar_assignment');
+        } catch (error) { this.db.exec('ROLLBACK TO sidebar_assignment; RELEASE sidebar_assignment'); throw error; }
+    }
+    syncAntigravityAssignments() {
+        if (!this.antigravityProjects.available()) return;
+        for (const row of this.rows("SELECT * FROM sessions WHERE agentType='antigravity-app'")) {
+            const session = row as unknown as Session;
+            this.assignSidebarSession(session, this.antigravityProjects.session(session.nativeSessionId));
+        }
+    }
     ensureCodexProject(native: CodexProject, cwd?: string): Project {
         if (!isAbsolute(native.root)) throw new DirectoryConflict('directory-unavailable');
         const project = { id: codexProjectKey(native.id), name: native.name, root: native.root, createdAt: now() };
@@ -809,14 +850,14 @@ INSERT OR IGNORE INTO project_agents(projectId,agentType) SELECT t.projectId,s.a
         }
     }
     bindProject(name: string, root: string, spaceId: string, baseUrl: string, agentType?: string, spaceName = '', nextTurnOnly = false, native?: CodexProject): Project & { scopeId: string } {
-        if (!name.trim() || !spaceId.trim() || !agentType?.trim() || (agentType === 'codex-cli' ? !native : !isAbsolute(root)))
+        if (!name.trim() || !spaceId.trim() || !agentType?.trim() || (sidebarAgent(agentType) ? !native : !isAbsolute(root)))
             throw new Error('Select an Agent and provide a project name, absolute directory, and Space ID');
         root = native ? native.root : resolve(root);
         spaceId = spaceId.trim();
         this.db.exec('SAVEPOINT bind_project');
         try {
             const localName = agentType === 'doubao-work' || agentType === 'qwenwork-cn';
-            const project = native ? this.ensureCodexProject(native) : this.projectForDirectory(root) ?? this.createProject(localName ? basename(root) || root : name, root);
+            const project = native ? this.ensureSidebarProject(native, agentType) : this.projectForDirectory(root) ?? this.createProject(localName ? basename(root) || root : name, root);
             const issue = this.directoryIssue(project.id);
             if (issue) throw new DirectoryConflict(issue);
             root = project.root;
@@ -833,7 +874,8 @@ INSERT OR IGNORE INTO project_agents(projectId,agentType) SELECT t.projectId,s.a
                     AND substr(s.cwd,1,length(p.root)+1)=p.root||'/'))`,agentType,root,scopeId,root);
             this.memory.captureStart(agentType);
             this.bind(scopeId, spaceId, baseUrl, spaceName, nextTurnOnly);
-            if (native) this.syncCodexAssignments(project.id);
+            if (native && agentType === 'codex-cli') this.syncCodexAssignments(project.id);
+            else if (native) this.syncAntigravityAssignments();
             for (const session of sessions) {
                 // Preserve session/turn identities, raw traces, payloads and retry counters.
                 this.db.prepare('UPDATE tasks SET projectId=?,objectId=? WHERE id=?').run(project.id, scopeId, String(session.taskId));
@@ -896,13 +938,15 @@ INSERT OR IGNORE INTO project_agents(projectId,agentType) SELECT t.projectId,s.a
             throw new Error('Reliable session identity or working directory is missing');
         }
         const known = this.row('SELECT * FROM sessions WHERE agentType=? AND nativeSessionId=?', event.agentType, event.nativeSessionId);
-        const native = event.agentType === 'codex-cli' ? this.codexProjectForSession(event.nativeSessionId, event.parentNativeSessionId) : undefined;
+        const native = this.sidebarForSession(event.agentType, event.nativeSessionId, event.parentNativeSessionId);
         if (known) {
             const session = known as unknown as Session;
             if (event.agentType === 'codex-cli') {
                 if (!event.parentNativeSessionId && known.cwd !== resolve(event.cwd))
                     this.observeDirectory(event.agentType,event.cwd,event.nativeSessionId);
                 if (native || this.codexProjects.available()) this.assignCodexSession(session,native);
+            } else if (event.agentType === 'antigravity-app') {
+                if (this.antigravityProjects.available()) this.assignSidebarSession(session, native);
             } else if (!session.parentNativeSessionId && !event.parentNativeSessionId && (!event.event || event.event === 'turn-start')) {
                 const key = event.nativeTurnId ?? event.turnKey;
                 if (!key || !this.row('SELECT 1 FROM turns WHERE sessionId=? AND nativeKey=turn_key(?)',session.id,key))
@@ -915,8 +959,8 @@ INSERT OR IGNORE INTO project_agents(projectId,agentType) SELECT t.projectId,s.a
         }
         const cwd = resolve(event.cwd);
         const parent = event.parentNativeSessionId ? this.row('SELECT * FROM sessions WHERE agentType=? AND nativeSessionId=?', event.agentType, event.parentNativeSessionId) as unknown as Session | undefined : undefined;
-        const scope = event.agentType === 'codex-cli' ? undefined : (parent && this.memory.localSession(parent)) || (this.home || this.config ? this.memory.local(event.agentType, cwd) : undefined) || this.memory.resolve(event.agentType, cwd);
-        const project = event.agentType === 'codex-cli' ? native && this.ensureCodexProject(native,cwd)
+        const scope = sidebarAgent(event.agentType) ? undefined : (parent && this.memory.localSession(parent)) || (this.home || this.config ? this.memory.local(event.agentType, cwd) : undefined) || this.memory.resolve(event.agentType, cwd);
+        const project = sidebarAgent(event.agentType) ? native && this.ensureSidebarProject(native,event.agentType,cwd)
             : scope ? this.row('SELECT * FROM projects WHERE id=?', scope.projectId) as unknown as Project : this.projectForDirectory(cwd);
         const taskId = randomUUID(), objectId = String(native && project ? this.memory.ensure(project.id, event.agentType) : scope?.id ?? project?.id ?? taskId), id = randomUUID(), createdAt = now();
         const ownTransaction = !this.db.isTransaction;
@@ -1140,7 +1184,7 @@ AND EXISTS(SELECT 1 FROM bindings WHERE objectId=? AND connectionId=? AND spaceI
         this.db.prepare(`INSERT OR IGNORE INTO create_hosts(agentType,nativeSessionId,cwd,parentNativeSessionId)
             SELECT agentType,nativeSessionId,cwd,parentNativeSessionId FROM sessions WHERE objectId=?`).run(scopeId);
         this.db.prepare(`UPDATE create_hosts SET accessRevoked=1 WHERE (agentType,cwd) IN (
-            SELECT a.agentType,p.root FROM project_agents a JOIN projects p ON p.id=a.projectId WHERE a.id=? AND a.agentType<>'codex-cli')
+            SELECT a.agentType,p.root FROM project_agents a JOIN projects p ON p.id=a.projectId WHERE a.id=? AND a.agentType NOT IN ('codex-cli','antigravity-app'))
             OR (agentType,nativeSessionId) IN (SELECT agentType,nativeSessionId FROM sessions WHERE objectId=?)`)
             .run(scopeId, scopeId);
     }
@@ -1149,10 +1193,10 @@ AND EXISTS(SELECT 1 FROM bindings WHERE objectId=? AND connectionId=? AND spaceI
             agentType, nativeSessionId);
     }
     revokedProject(agentType: string, cwd: string, nativeSessionId?: string) {
-        if (agentType === 'codex-cli') {
-            const project = nativeSessionId && this.codexProjectForSession(nativeSessionId);
+        if (sidebarAgent(agentType)) {
+            const project = nativeSessionId && this.sidebarForSession(agentType,nativeSessionId);
             return !!project && !!this.row('SELECT 1 FROM project_agents WHERE agentType=? AND projectId=? AND revokedConnection IS NOT NULL',
-                agentType, codexProjectKey(project.id));
+                agentType, sidebarKey(agentType, project.id));
         }
         return !!this.row(`SELECT 1 FROM project_agents a JOIN projects p ON p.id=a.projectId
             WHERE a.agentType=? AND p.root=? AND a.revokedConnection IS NOT NULL`, agentType, resolve(cwd));

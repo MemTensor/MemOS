@@ -8,6 +8,56 @@ export function el(tag, text = '', className = '') {
   return element;
 }
 
+export function renderTopicMarkdown(container, tokens) {
+  container.replaceChildren();
+  const stack = [container];
+  function appendTokens(items) {
+    for (const token of items) {
+      if (token.hidden) continue;
+      const parent = stack.at(-1);
+      if (token.nesting === -1) {
+        stack.pop();
+      } else if (token.nesting === 1) {
+        // Tags come from the Markdown parser with raw HTML disabled. Copy only supported attributes.
+        const node = el(token.tag);
+        if (token.tag === 'a') {
+          const href = token.attrGet('href');
+          if (/^(?:https?:\/\/|mailto:)/i.test(href)) {
+            node.setAttribute('href', href);
+            node.setAttribute('target', '_blank');
+            node.setAttribute('rel', 'noopener noreferrer');
+          }
+          const title = token.attrGet('title');
+          if (title) node.setAttribute('title', title);
+        } else if (token.tag === 'ol') {
+          const start = token.attrGet('start');
+          if (start) node.setAttribute('start', start);
+        } else if (token.tag === 'th' || token.tag === 'td') {
+          const align = /^text-align:(left|center|right)$/.exec(token.attrGet('style'))?.[1];
+          if (align) node.setAttribute('data-align', align);
+        }
+        parent.append(node);
+        stack.push(node);
+      } else if (token.type === 'inline') {
+        appendTokens(token.children);
+      } else if (token.type === 'fence' || token.type === 'code_block') {
+        const pre = el('pre');
+        pre.append(el('code', token.content));
+        parent.append(pre);
+      } else if (token.type === 'code_inline') {
+        parent.append(el('code', token.content));
+      } else if (token.type === 'softbreak' || token.type === 'hardbreak') {
+        parent.append(el('br'));
+      } else if (token.type === 'hr') {
+        parent.append(el('hr'));
+      } else if (token.type === 'text' || token.type === 'image') {
+        parent.append(document.createTextNode(token.content));
+      }
+    }
+  }
+  appendTokens(tokens);
+}
+
 const selectMenus = new WeakMap();
 let selectMenuId = 0;
 

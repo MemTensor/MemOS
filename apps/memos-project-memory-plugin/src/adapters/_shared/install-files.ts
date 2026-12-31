@@ -94,12 +94,33 @@ export async function commitInstallPlans(plans: InstallPlan[], others: Record<st
     if (!originals.has(path)) originals.set(path, await readText(path));
     return originals.get(path)!;
   }
+  // Only the App/CLI pair can compose shared Antigravity settings. Retain
+  // ownership checks for the rest of the file (including other plugins).
+  function mergeAntigravitySettings(plan: InstallPlan, path: string, current: string | null, text: string) {
+    if (plan.id!=='antigravity-app' && plan.id!=='antigravity-cli') return;
+    const app = plan.id==='antigravity-app', hooks = basename(path)==='hooks.json';
+    if (!hooks && basename(path)!=='mcp_config.json') return;
+    const key = hooks ? (app?'memos-project-memory-app':'memos-project-memory') : (app?'memos-app':'memos');
+    function parse(body: string|null) {
+      const config = object(JSON.parse(body?.trim() || '{}'));
+      const group = hooks ? config : object(config.mcpServers ??= {});
+      return {config,group};
+    }
+    const original = parse(current), proposed = parse(text), combined = parse(desired.get(path) ?? current);
+    const next = proposed.group[key];
+    delete original.group[key]; delete proposed.group[key];
+    if (JSON.stringify(original.config)!==JSON.stringify(proposed.config)) throw new Error('Unexpected changes outside '+key);
+    if (next===undefined) delete combined.group[key]; else combined.group[key]=next;
+    return JSON.stringify(combined.config,null,2)+'\n';
+  }
   async function stage(file: { path: string; text: string }, plan: InstallPlan, config = false) {
     const path = await installPath(file.path), current = await snapshot(path);
-    if (desired.has(path) && desired.get(path) !== file.text) throw new Error(`Conflicting adapter contents for shared file: ${path}`);
+    const shared = config && (external.has(path) || desired.has(path))
+      ? mergeAntigravitySettings(plan, path, current, file.text) : undefined;
+    if (shared === undefined && desired.has(path) && desired.get(path) !== file.text) throw new Error(`Conflicting adapter contents for shared file: ${path}`);
     if (!config && current !== null && current !== file.text && !old.get(path)?.has(digest(current))) throw new Error(`Existing file is not owned by MemOS (modified): ${path}`);
-    if (external.has(path) && current !== file.text) throw new Error(`Shared file requires updating its other configured Agent(s) together: ${path}`);
-    desired.set(path, file.text);
+    if (shared === undefined && external.has(path) && current !== file.text) throw new Error(`Shared file requires updating its other configured Agent(s) together: ${path}`);
+    desired.set(path, shared ?? file.text);
     if (!affected.has(path)) affected.set(path, new Set());
     affected.get(path)!.add(plan.id);
   }

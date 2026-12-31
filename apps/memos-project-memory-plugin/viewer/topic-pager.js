@@ -40,7 +40,8 @@ export class TopicPager {
     const done = this.#index === this.#spaces.length;
     const remaining = (this.#total ?? 0) - this.#ids.size;
     return {
-      current, size: pageSize, checked: this.#index + (this.#total === undefined ? 0 : 1),
+      current, size: pageSize, loaded: this.#rows.length, spaceCount: this.#spaces.length,
+      checked: this.#index + (this.#total === undefined ? 0 : 1),
       topic_detail_list: this.#rows.slice(end - pageSize, end),
       hasNext: this.#rows.length + remaining > end,
       ...(done ? { total: this.#rows.length, pages: Math.ceil(this.#rows.length / pageSize) } : {}),

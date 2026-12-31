@@ -21,7 +21,7 @@ function fixture(t: TestContext) {
 
 test('every Agent matches only the registered project directory and binding a parent leaves child sessions independent', async t => {
     const { service, bind } = fixture(t);
-    for (const { agentId } of profiles.filter(profile => profile.agentId !== 'codex-cli')) await t.test(agentId, () => {
+    for (const { agentId } of profiles.filter(profile => !['codex-cli','antigravity-app'].includes(profile.agentId))) await t.test(agentId, () => {
         const root = '/projects/' + agentId, cwd = root + '/child';
         const session = service.store.registerSession({ agentType: agentId, nativeSessionId: agentId, cwd });
         const parent = bind(root, agentId, 'parent');

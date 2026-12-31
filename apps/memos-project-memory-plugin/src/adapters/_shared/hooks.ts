@@ -50,7 +50,7 @@ function foreignHook(agent:string,input:unknown,env:NodeJS.ProcessEnv) {
 
 function hookIdentity(agentType:string,input:unknown,env:NodeJS.ProcessEnv,name:string) {
  const raw=object(input);
- const camel=['copilot-cli','grok-build','antigravity-cli'].includes(agentType);
+ const camel=['copilot-cli','grok-build','antigravity-cli','antigravity-app'].includes(agentType);
  const nativeSessionId=agentType==='cursor-cli' ? cursorSession(raw) : camel ? textField(raw,'sessionId','conversationId','session_id') : textField(raw,'session_id','sessionId');
  if (!nativeSessionId) throw new Error(`${agentType}: hook has no native session ID`);
  const roots=raw.workspace_roots ?? raw.workspacePaths;
@@ -85,10 +85,12 @@ function hookBoundary(agentType:string,raw:Record<string,unknown>,name:string) {
  const event=hookKind(agentType,name);
  if (agentType==='workbuddy') return workBuddyBoundary(raw,event);
  const nativeTurnId=(agentType==='kimi-code'?kimiTurnId(raw):undefined)??textField(raw,'prompt_id','promptId','generation_id','turn_id','turnId');
+ if (agentType==='antigravity-app' && name==='PreInvocation' && nativeTurnId && textField(raw,'prompt'))
+   return {event:'turn-start' as const,nativeTurnId};
  return {event,nativeTurnId};
 }
 
-async function normalizeCapturedHook(agentType:string,raw:Record<string,any>,options:{event?:string;env?:NodeJS.ProcessEnv}):Promise<AgentEvent> {
+async function normalizeCapturedHook(agentType:string,raw:Record<string,any>,options:{event?:string;env?:NodeJS.ProcessEnv}, mode: 'capture' | 'interactive' = 'capture', submission?:TraceInput):Promise<AgentEvent> {
  const env=options.env ?? process.env; const name=eventName(raw,options.event);
  const {nativeSessionId,cwd}=hookIdentity(agentType,raw,env,name);
  const compact=['precompact','postcompact','postcompaction'].includes(normalizedName(name)) || isStart(name) && raw.source==='compact';
@@ -106,7 +108,8 @@ async function normalizeCapturedHook(agentType:string,raw:Record<string,any>,opt
  }
  if (agentType==='kimi-code') return kimiHook(event,name,env);
  if (agentType==='claude-code') return transcriptNotification(event,name,env);
- const {records,handled}=await decodeHookTranscript(event,name,env);
+ // A prompt-bearing submit does not wait for transcript replay. Subsequent callbacks recover the full turn.
+ const {records,handled}=await decodeHookTranscript(event,name,env,mode==='interactive',submission);
  if(agentType==='qwenwork-cn')return qwenWorkHook(event);
  if(agentType==='workbuddy')return workBuddyHook(event,name);
  if(compact||handled)return event;
@@ -143,7 +146,7 @@ export function hookOutput(agentType:string,name:string,result:EventResult,input
  if(agentType==='cursor-cli')return cursorOutput(name,result.context);
  if(!result.context||agentType==='grok-build')return '';
  if(agentType==='copilot-cli')return copilotOutput(name,result.context,input);
- if(agentType==='antigravity-cli')return antigravityOutput(name,result.context);
+ if(agentType==='antigravity-cli'||agentType==='antigravity-app')return antigravityOutput(name,result.context);
  if(agentType==='kimi-code')return kimiOutput(hookKind(agentType,name),name,result.context);
  if(isStart(name)||hookKind(agentType,name)==='turn-start'||['PostCompact','PostCompaction'].includes(name))return {hookSpecificOutput:{hookEventName:name,additionalContext:result.context}};
  return '';
@@ -165,6 +168,7 @@ function hookUserInput(event: AgentEvent, name: string): string {
   const message = user && normalizeTaskTrace(event.agentType,user)?.message;
   return message?.role==='user' ? userInputText(message.content) : '';
  }
+ if (event.agentType==='antigravity-app' && name==='PreInvocation') return event.event==='turn-start'?textField(raw,'prompt')??'':'';
  if (hookKind(event.agentType,name)!=='turn-start') return '';
  const value = ['copilot-cli','cursor-cli'].includes(event.agentType) ? raw.prompt
   : typeof raw.submitted_prompt === 'string' ? raw.submitted_prompt : raw.prompt;
@@ -186,19 +190,22 @@ async function processHookWork(agentType:string,input:unknown,options:HookOption
  if(hookKind(agentType,name)==='turn-start'&&isInternalTranscriptRecord(agentType,object(input)))return '';
  const identity=hookIdentity(agentType,input,env,name);
  const createRequest=options.request?options.request.createContext:requestCreateContext;
+ let submission:TraceInput|undefined;
  if(agentType==='qwenwork-cn'){
-   input=await prepareQwenWorkHook(object(input),{agentType,...identity,event:hookKind(agentType,name)},env,createRequest);
-   if(!input)return '';
+   const prepared=await prepareQwenWorkHook(object(input),{agentType,...identity,event:hookKind(agentType,name)},env,createRequest);
+   if(!prepared)return '';
+   input=prepared.raw;
+   submission=prepared.submission;
  }
  const receipt=captureEvent(object(input));
- const preparedCopilot=agentType==='copilot-cli'?await normalizeCapturedHook(agentType,receipt,options):undefined;
+ const preparedCopilot=agentType==='copilot-cli'?await normalizeCapturedHook(agentType,receipt,options,'interactive'):undefined;
  if(agentType==='claude-code'&&isStart(name))await exportClaudeSession(identity.nativeSessionId,env).catch(()=>{});
  const rawInput=object(input),{event:kind,nativeTurnId}=hookBoundary(agentType,rawInput,name);
  const submissionKey=kind==='turn-start'&&!nativeTurnId?`${name}:${textField(rawInput,'message_id','messageId','event_id')??String(receipt.timestamp??receipt.createdAt)}`:undefined;
  let metadata=createIdentity({agentType,...identity,event:kind,
   nativeTurnId:preparedCopilot?.nativeTurnId??nativeTurnId,turnKey:preparedCopilot?.turnKey??submissionKey,createdAt:isoTime(rawInput.chat_time ?? rawInput.timestamp ?? object(rawInput.message).chat_time) ?? receipt.createdAt});
 
- const event=preparedCopilot??await normalizeCapturedHook(agentType,receipt,options);
+ const event=preparedCopilot??await normalizeCapturedHook(agentType,receipt,options,'interactive',submission);
  throwIfExpired(options.deadlineAt);
  event.deadlineAt=options.deadlineAt;
  if(submissionKey&&!event.nativeTurnId&&!preparedCopilot)event.turnKey=submissionKey;
@@ -268,7 +275,18 @@ export async function runHook(agentType:string, toolHook?: ToolHook):Promise<voi
 async function dispatchHook(agentType: string, toolHook?: ToolHook): Promise<void> {
  try {
    const chunks:Buffer[]=[];for await(const chunk of process.stdin)chunks.push(Buffer.from(chunk));
-   const input=JSON.parse(Buffer.concat(chunks).toString('utf8'));
+   let input=JSON.parse(Buffer.concat(chunks).toString('utf8'));
+   if(agentType==='antigravity-cli'||agentType==='antigravity-app'){
+     const {antigravityProjects}=await import('../antigravity-app/projects.ts');
+     const session=textField(object(input),'conversationId','conversation_id','cascadeId','sessionId','session_id');
+     const desktop=session ? antigravityProjects().lookup(session) : undefined;
+     if (agentType==='antigravity-app') {
+       if (!desktop?.project) return;
+       const {desktopInput}=await import('../antigravity-app/conversation.ts');
+       input=desktopInput(input,eventName(object(input),process.argv[2]));
+       if (!input) return;
+     } else if (desktop || /[\\\/]\.gemini[\\\/]antigravity[\\\/]/.test(String(textField(object(input),'transcriptPath','transcript_path') ?? ''))) return;
+   }
    if(foreignHook(agentType,input,process.env))return;
    const name=eventName(object(input),process.argv[2]);
    if(toolHook && (agentType==='claude-code'&&normalizedName(name)===normalizedName(claudeBatchEvent)

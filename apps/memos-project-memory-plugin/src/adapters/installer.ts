@@ -24,6 +24,7 @@ import { commitInstallPlans, digest, installPath, readText, recordedPaths, skill
 export { adapterConfigured };
 const run=promisify(execFile);
 const marker='memos-project-memory';
+const antigravityGroup=(id:string)=>id==='antigravity-app'?marker+'-app':marker;
 interface Options { home?:string; cwd?:string; dshHome?:string; skillDirectory?:string; codexShellOnly?:boolean }
 interface Manifest { configPath?:string; entries?:Record<string,unknown>; skillFile:string; skillHash:string; skillFiles?:Array<{path:string;hash:string}>; previousEnabled?:unknown; codexShellOnly?:boolean; codexConfig?:CodexMcpConfig }
 export interface InstallResult { installed:boolean; pluginEnabled?:boolean; files:string[]; instructions:string[]; mcp?:unknown }
@@ -42,7 +43,11 @@ function targetPath(profile:AdapterProfile,relative:string,options:Options):stri
 }
 function eventMap(config:Record<string,unknown>,id:string,create:boolean):Record<string,unknown>{
  if(id==='factory-droid')return config;
- if(id==='antigravity-cli'){if(create)config[marker]??={};return object(config[marker]);}
+ if(id==='antigravity-cli'||id==='antigravity-app'){
+  const key=antigravityGroup(id);
+  if(create)config[key]??={};
+  return object(config[key]);
+ }
  if(create)config.hooks??={};
  const hooks=object(config.hooks);
  if(id==='zcode'){if(create)hooks.events??={};return object(hooks.events);}
@@ -71,7 +76,7 @@ async function handlers(profile:AdapterProfile):Promise<Record<string,unknown>>{
   if(profile.id==='cursor-cli')return [event,{command}];
   if(profile.id==='copilot-cli')return [event,{type:'command',exec:executable,args:[entry,event],timeoutSec:handler.timeout}];
   if(profile.id==='zcode')return [event,{hooks:[{type:'process',command:executable,args:[entry,event],timeoutMs:handler.timeout*1000}]}];
-  if(profile.id==='antigravity-cli'&&!event.includes('ToolUse'))return [event,handler];
+  if(profile.id.startsWith('antigravity-')&&!event.includes('ToolUse'))return [event,handler];
   return [event,{hooks:[handler]}];
  }));
 }
@@ -118,7 +123,7 @@ async function prepareAdapterBase(id:string,options:Options):Promise<InstallPlan
   }else{
    const config=before?.trim()?JSON.parse(before):{};
    if(config===null||typeof config!=='object'||Array.isArray(config))throw new Error(`Invalid configuration object in ${path}`);
-   for(const value of id==='factory-droid'?[]:id==='antigravity-cli'?[config[marker]]:id==='zcode'?[config.hooks,object(config.hooks).events]:[config.hooks]){
+   for(const value of id==='factory-droid'?[]:id.startsWith('antigravity-')?[config[antigravityGroup(id)]]:id==='zcode'?[config.hooks,object(config.hooks).events]:[config.hooks]){
     if(value!==undefined&&(value===null||typeof value!=='object'||Array.isArray(value)))throw new Error(`Invalid hook configuration object in ${path}`);
    }
    if(id==='qwenwork-cn'&&(config.disableAllHooks===true||object(config.hooksConfig).enabled===false||object(config.hooksConfig).headlessFastMode===true))throw new Error('QwenWork user hooks are disabled; enable them in the host configuration before installing');
@@ -259,7 +264,7 @@ export async function deployAdapters(options:Options={}){
    try{
     const profile=getProfile(id);
     const binary=openCode.get(id);
-    const host=profile.command==='opencode'?{detected:!!binary,version:binary?.version??null}:await detectAgent(profile,hosts);
+    const host=profile.command==='opencode'?{detected:!!binary,version:binary?.version??null}:await detectAgent(profile,hosts,options.home);
     if(!host.detected){
      results.push({id,status:'skipped',instructions:[id==='cursor-cli'&&hosts.unknownCursor
       ?'Cursor version could not be verified. Existing integration was left unchanged.'
@@ -346,7 +351,7 @@ async function removeAdapter(id:string,options:Options):Promise<InstallResult>{
    for(const[event,entry]of Object.entries(object(manifest.entries))){
     if(Array.isArray(map[event])){map[event]=(map[event] as unknown[]).filter(value=>JSON.stringify(value)!==JSON.stringify(entry));if(!(map[event] as unknown[]).length)delete map[event];}
    }
-   if(id==='antigravity-cli'&&!Object.keys(map).length)delete config[marker];
+   if(id.startsWith('antigravity-')&&!Object.keys(map).length)delete config[antigravityGroup(id)];
    if(id==='zcode'&&object(config.hooks).enabled===true){if(Object.hasOwn(manifest,'previousEnabled'))object(config.hooks).enabled=manifest.previousEnabled;else delete object(config.hooks).enabled;}
    configs.push({path:configPath,text:JSON.stringify(config,null,2)+'\n',before});
   }
@@ -418,7 +423,14 @@ async function detectCursorHosts(){
  const canRetireCursor=!!unified&&!legacy&&!unknownCursor;
  return {legacy,unified,grok:grok??unified,cursorUnified,grokCommand,unknownCursor,canRetireCursor};
 }
-async function detectAgent(profile:AdapterProfile,hosts?:Awaited<ReturnType<typeof detectCursorHosts>> | ReturnType<typeof detectCursorHosts>):Promise<{detected:boolean;version:string|null}>{
+async function detectAgent(profile:AdapterProfile,hosts?:Awaited<ReturnType<typeof detectCursorHosts>> | ReturnType<typeof detectCursorHosts>,home?:string):Promise<{detected:boolean;version:string|null}>{
+  if(profile.id==='antigravity-app'){
+   const {antigravityProjects}=await import('./antigravity-app/projects.ts');
+   const detected=antigravityProjects(home).available() || !home && await exists('/Applications/Antigravity.app');
+   const version=!home && detected && process.platform==='darwin'
+    ? await run('plutil',['-extract','CFBundleShortVersionString','raw','/Applications/Antigravity.app/Contents/Info.plist']).then(r=>r.stdout.trim(),()=>null) : null;
+   return {detected,version};
+  }
   const integration=integrations.get(profile.id);
   if(integration)return integration.detect();
   if(profile.id==='cursor-cli'||profile.id==='grok-build'){
@@ -442,7 +454,7 @@ export async function listAgents(options:Options & {defaultsOnly?:boolean}={}):P
  const rows=await Promise.all(available.map(async profile=>{
   const binary=profile.command==='opencode'?(await openCode).get(profile.id):undefined;
   const {detected,version}=profile.command==='opencode'?{detected:!!binary,version:binary?.version??null}
-   :await detectAgent(profile,hosts).catch(()=>({detected:false,version:null}));
+   :await detectAgent(profile,hosts,options.home).catch(()=>({detected:false,version:null}));
   const installed=await adapterInstalled(profile,options);
   if(profile.id==='cursor-cli'){
    const {legacy,cursorUnified}=await hosts;

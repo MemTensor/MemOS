@@ -2,7 +2,7 @@
 
 MemOS 可以帮你记住项目里的决定、讨论和资料。换一个会话后，你可以问 Agent「上次为什么选这个方案？」，也可以在浏览器里查看当时的对话。
 
-每个项目可以关联一个或多个云端记忆空间（Space）。同一云连接下，不同 Agent 在同一个项目目录中会共用已绑定的 Space，各自保留会话记录。
+每个项目可以关联一个或多个云端记忆空间（Space）。同一云连接下，除 Antigravity App 外，不同 Agent 在同一个项目目录中会共用已绑定的 Space，各自保留会话记录。
 
 > **安装前请确认哪些对话可以上传。** 接入 Agent 后，即使项目尚未绑定空间，插件也会在本机记录对话。配置好云连接后，开始或继续对话时，插件可能自动为尚未绑定的项目新建 Space。每次新增绑定，默认会向该空间补传最近 **7 天**内最多 **1,000 轮**尚未分配上传目标的完整项目对话，包括同一 Agent 在该项目中的其他会话。对话可能包含工具读取的文件内容和命令输出。
 
@@ -56,6 +56,8 @@ npm --prefix "$(npm root -g)/memos-project-memory-plugin" run viewer
 
 每个项目目录最多可绑定 **20 个 Space**，父目录和子目录分别管理。ChatGPT 桌面端的多文件夹项目使用主目录的绑定。
 
+Antigravity App 按侧边栏项目独立绑定。即使多个项目使用同一目录，它们也不会共享绑定。未归入项目的会话不会使用项目记忆。
+
 ## 日常使用
 
 在支持记忆操作的 Agent 中，可以直接用日常语言查找和保存记忆。
@@ -88,7 +90,7 @@ memos list
 | 使用环境 | Agent |
 | --- | --- |
 | 命令行 | Codex CLI、Claude Code、Cursor CLI、GitHub Copilot CLI、DeepSeek Harness、Grok Build、OpenCode v1 / v2、Pi、Prime Agent、Antigravity CLI、Qwen Code、Kimi Code（2.8.1 及以上）、Factory Droid、Devin CLI、Deep Agents Code、CodeBuddy Code CLI、Kilo CLI、Cline CLI |
-| 桌面应用 | ChatGPT、Claude Cowork、WorkBuddy（5.13.1 及以上）、豆包工作、千问办公、TRAE 国内版、ZCode |
+| 桌面应用 | ChatGPT、Claude Cowork、Antigravity App、WorkBuddy（5.13.1 及以上）、豆包工作、千问办公、TRAE 国内版、ZCode |
 
 不同 Agent 支持的自动检索、历史读取和对话内操作有所不同。请查看工作台中对应 Agent 的接入说明。无法读取历史会话时，插件只能补传本机已经采集的对话。
 

@@ -130,7 +130,7 @@ export function captureTurn(store: Store, event: AgentEvent, live: boolean) {
     const standalone = root && known && known.cwd !== cwd && event.event !== 'turn-start' && key
         && !store.row('SELECT 1 FROM turns WHERE sessionId=? AND nativeKey=turn_key(?)',known.id,key);
     let scope = previous && !(root && event.event==='turn-start' || standalone)
-        ? store.memory.localSession(previous) : store.memory.local(agentType,cwd);
+        ? store.memory.localSession(previous) : store.memory.local(agentType,cwd,true,agentType==='antigravity-app' ? nativeSessionId : undefined);
     if (!scope) {
         const session = previous;
         const project = session && store.memory.get(session.objectId);

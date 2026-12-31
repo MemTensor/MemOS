@@ -35,6 +35,20 @@ export function codexProject(store: Storage, root: string, sessions: string[], n
     return { id, name, root };
 }
 
+// Shared transport tests use synthetic session IDs. Real desktop catalog and
+// reassignment checks have dedicated SQLite tests in antigravity-app.test.ts.
+export function sidebarFixture(store: Storage, agent: string, root: string, sessions: string[], name: string) {
+    if (agent === 'codex-cli') return codexProject(store,root,sessions,name);
+    if (agent !== 'antigravity-app') return;
+    const project = {id:'abcd1234-1111-4000-8000-000000000001',root,name};
+    const catalog=store.antigravityProjects;
+    catalog.available=()=>true;
+    catalog.session=id=>sessions.includes(id)?project:undefined;
+    catalog.project=id=>id===project.id?project:undefined;
+    catalog.list=()=>[project];
+    return project;
+}
+
 /** Bound-business fixtures represent an Agent whose MemOS installation already exists. */
 function configureBoundAgents(store: Storage, home: string) {
     const bind = store.bindProject.bind(store);

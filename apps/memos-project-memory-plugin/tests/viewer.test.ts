@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { runInNewContext } from 'node:vm';
+import MarkdownIt from 'markdown-it';
 import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
 
 // viewer
@@ -176,7 +177,7 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
   ]};
   const defaultSpaces = topicRows.map(({space_id, space_name, project_roots}) => ({space_id, space_name, project_roots}));
   async function harness(handler: (path: string, options: RequestInit) => unknown,
-    health = {apiVersion:LOCAL_API_VERSION, spaceAccessRevision:0}, spaces = defaultSpaces) {
+    health = {apiVersion:LOCAL_API_VERSION, spaceAccessRevision:0}, spaces = defaultSpaces, filters = filterOptions) {
     const nodes = new Map<string, Element>(), requests: string[] = [];
     const timers: (() => void)[] = [];
     let verifyScope: (() => Response) | undefined;
@@ -194,6 +195,7 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
     form.querySelector = () => submit;
     node('#pause-overview').hidden = true;
     const document = {querySelector: node, querySelectorAll: () => [], createElement: (tag: string) => new Element(tag),
+      createTextNode: (text: string) => Object.assign(new Element('#text'), {textContent: text}),
       createElementNS: (_ns: string, tag: string) => new Element(tag), hidden: false,
       addEventListener(name: string, callback: () => Promise<void>) { events[name] = callback; }, body: new Element('body')};
     (globalThis as any).document = document;
@@ -203,7 +205,7 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
       .replace(/^import .*?;\n/gm, '').replace(/\nreload\(\)\.catch\([\s\S]*$/, '');
     // @ts-expect-error Browser pager is plain JavaScript.
     const { TopicPager } = await import('../viewer/topic-pager.js');
-    const context: any = {...view, TopicPager, document, Date, URLSearchParams, AbortController, AbortSignal,
+    const context: any = {...view, MarkdownIt, TopicPager, document, Date, URLSearchParams, AbortController, AbortSignal,
       clearTimeout(id: number) { cancelled.add(id); }, setTimeout(callback: () => void, delay: number) { delays.push(delay); return timers.push(callback); }, window:{location:{hash:'#memories'},
         addEventListener(name: string, fn: () => Promise<void>) { windowListeners[name] = fn; }},
       fetch: async (path: string, options: RequestInit) => {
@@ -217,7 +219,7 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
           return Response.json({spaces}, {headers: {ETag:etag}});
         }
         const data = path === '/api/config' && context.window.location.hash !== '#overview' ? {connectionConfigured:true} : path === '/api/health' ? health :
-          path === '/api/memories/filters' ? filterOptions : await handler(path, options);
+          path === '/api/memories/filters' ? filters : await handler(path, options);
         if (data instanceof Response) return data;
         if (data === topics && path.startsWith('/api/memories/topics?')) {
           const id = new URL(path, 'http://viewer').searchParams.get('space_id');
@@ -237,6 +239,82 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
     return {timers, delays, cancelled, events, document, monitor:context.monitor, windowListeners, openAll, verify(fn: () => Response) { verifyScope = fn; },
       check: context.check, start: context.start, queryAt: context.queryAt, node, requests, click, window: context.window};
   }
+  test('Space detail shows every local Agent and project binding, independent of list filters', async () => {
+    const filters = {
+      ...filterOptions,
+      agent_names: { codex: 'ChatGPT', claude: 'Claude Code' },
+      projects: [
+        ...filterOptions.projects,
+        { id: 'p3', name: '官网', root: '/dev/one', agent_types: ['claude'] },
+        { id: 'p4', name: '设计', root: '/dev/one', agent_types: ['codex'] },
+        { id: 'p5', name: '策划', root: '', agent_types: ['codex'] },
+      ],
+      space_bindings: [
+        ...filterOptions.space_bindings,
+        { space_id: 'space/a', project_id: 'p3', agent_type: 'claude' },
+        { space_id: 'space/a', project_id: 'p4', agent_type: 'codex' },
+        { space_id: 'space/a', project_id: 'p5', agent_type: 'codex' },
+      ],
+    };
+    const h = await harness(() => topics, undefined, [...defaultSpaces, { space_id: 'empty', space_name: '空空间', project_roots: [] }], filters);
+    const control = h.node('#memory-space-binding-control');
+    await h.start();
+    h.node('#memory-agent').value = 'codex';
+    await h.node('#memory-agent').listeners.change!();
+    await h.click('#memory-spaces', '研发');
+    const toggle = control.querySelector('button');
+    assert.deepEqual(toggle?.children.map(item => item.textContent), ['本机绑定', 'ChatGPT · Claude Code']);
+    assert.equal(toggle?.getAttribute('popovertarget'), 'memory-space-bindings');
+    const bindings = control.querySelector('[popover]');
+    assert.ok(bindings);
+    assert.deepEqual(bindings.querySelectorAll('li').map(row => row.children.map(item => item.textContent)), [
+      ['ChatGPT', '工程', '/dev/one'],
+      ['Claude Code', '官网', '/dev/one'],
+      ['ChatGPT', '设计', '/dev/one'],
+      ['ChatGPT', '策划', '未记录工作目录'],
+    ]);
+    await h.node('#memory-back').click();
+    assert.equal(control.textContent, '');
+    h.node('#memory-agent').value = '';
+    await h.node('#memory-agent').listeners.change!();
+    await h.click('#memory-spaces', '空空间');
+    assert.equal(control.textContent, '本机暂无绑定');
+    assert.equal(control.querySelector('button'), null);
+  });
+
+  test('the Topic drawer renders Markdown and keeps user-supplied HTML inert', async () => {
+    const description = [
+      '**Current approach**', '合并到 `upstream/project-memory`。',
+      '', '**Latest progress**', '- 更新 Viewer', '- [详情](https://example.org)',
+      '', '<img src=x onerror="test">', '', '[脚本](javascript:bad) [本地文件](file:///tmp/example)',
+    ].join('\n');
+    const records = [
+      {id:'first', topic_name:'Markdown 示例', topic_description:description, topic_summary:'列表摘要'},
+      {id:'second', topic_name:'只有摘要', topic_summary:'**摘要回退**'},
+      {id:'third', topic_name:'正文为空'},
+    ];
+    const h = await harness(path => path.includes('/topics?') ? page('topic_detail_list', records) : entry('e'));
+    await h.start();
+    await h.click('#memory-spaces', '研发');
+    assert.match(h.node('#memory-topics').textContent, /列表摘要/);
+    assert.doesNotMatch(h.node('#memory-topics').textContent, /Current approach/);
+    await h.click('#memory-topics', 'Markdown 示例');
+    const summary = h.node('#memory-summary');
+    assert.deepEqual(summary.querySelectorAll('strong').map(node => node.textContent), ['Current approach', 'Latest progress']);
+    assert.equal(summary.querySelector('code')?.textContent, 'upstream/project-memory');
+    assert.equal(summary.querySelector('p')?.querySelector('br')?.tagName, 'br');
+    assert.deepEqual(summary.querySelector('ul')?.querySelectorAll('li').map(node => node.textContent), ['更新 Viewer', '详情']);
+    assert.deepEqual(summary.querySelectorAll('a').map(node => node.getAttribute('href')), ['https://example.org']);
+    assert.match(summary.textContent, /<img src=x onerror="test">/);
+    assert.equal(summary.querySelector('img'), null);
+    h.node('#close-memory').click();
+    await h.click('#memory-topics', '只有摘要');
+    assert.equal(summary.querySelector('strong')?.textContent, '摘要回退');
+    h.node('#close-memory').click();
+    await h.click('#memory-topics', '正文为空');
+    assert.deepEqual(summary.children, []);
+  });
+
   test('failed installation reads keep bindings usable with local retry and no global banners', async () => {
     const health = { apiVersion:LOCAL_API_VERSION, spaceAccessRevision:0, capabilities: { fileIO:'stalled' } };
     const h = await harness(path => {
@@ -514,6 +592,7 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
     });
     await h.openAll();
     assert.match(h.node('#all-memory-topics').textContent, /版本发布/);
+    assert.equal(h.node('#all-memory-topic-count').textContent, '已加载 1 个 Topic');
     assert.doesNotMatch(h.node('#all-memory-topics').textContent, /上线通知/);
     assert.match(h.node('#all-memory-topic-pages').textContent, /重试/);
     fail = false;
@@ -534,7 +613,7 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
     const reads = () => h.requests.filter(p => p.includes('/topics?'));
     await h.openAll();
     assert.equal(reads().length, 9);
-    assert.equal(h.node('#all-memory-topic-count').textContent,'');
+    assert.equal(h.node('#all-memory-topic-count').textContent, '已加载 0 个 Topic');
     assert.doesNotMatch(h.node('#all-memory-topics').textContent, /暂无云端 Topic|正在读取/);
     await h.click('#all-memory-topic-pages','继续查找');
     assert.equal(reads().length, 18);
@@ -555,7 +634,7 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
     },undefined,oneSpace);
     await h.openAll();
     await h.windowListeners.focus!();
-    assert.equal(h.node('#all-memory-topic-count').textContent,'');
+    assert.equal(h.node('#all-memory-topic-count').textContent, '已加载 10 个 Topic');
     assert.equal(h.requests.filter(p=>p.includes('/topics?')).length, 1);
     await h.click('#all-memory-topic-pages','下一页');
     assert.equal(h.requests.filter(p=>p.includes('/topics?')).length, 2);
@@ -639,7 +718,7 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
     await new Promise(resolve => setImmediate(resolve));
     const reads = () => h.requests.filter(p => p.includes('/topics?'));
     assert.equal(reads().length, 3);
-    assert.equal(h.node('#all-memory-topic-count').textContent, '');
+    assert.equal(h.node('#all-memory-topic-count').textContent, '已加载 10 个 Topic');
     await h.click('#all-memory-topic-pages', '继续查找');
     assert.equal(reads().length, 12);
     assert.match(h.node('#all-memory-topics').textContent, /record-9/);
@@ -1653,12 +1732,59 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
     const supported = await render('5.13.1', 'range-matched');
     assert.equal(supported.querySelector('button')!.disabled, false);
     const absent = await render(null, 'not-detected');
-    assert.equal(absent.querySelector('button')!.disabled, true);
+    assert.equal(absent.querySelector('button'), null);
     const old = await render('5.13.0', 'incompatible', true);
     assert.match(old.text, /不兼容.*升级到 5\.13\.1/);
     const [repair, uninstall] = old.querySelectorAll('button');
     assert.equal(repair!.disabled, true);
     assert.equal(uninstall!.disabled, false);
+  });
+
+  test('Agent cards hide setup when the host is missing and keep existing integration controls', async () => {
+    const h = await harness();
+    h.app.setPage('agents');
+    const loading = h.app.renderAgents();
+    h.requests.at(-1)!.finish([
+      { id: 'pi', name: 'Pi', installed: false, detected: false, support: 'not-detected' },
+      { id: 'qwenwork-cn', name: '千问办公', installed: false, detected: false, support: 'not-detected' },
+      { id: 'grok-build', name: 'Grok Build', installed: true, detected: false, support: 'not-detected' },
+    ]);
+    await loading;
+    const [pi, qwen, grok] = h.node('#agent-list').children;
+    assert.equal(pi!.querySelector('button'), null);
+    assert.equal(qwen!.querySelector('button'), null);
+    assert.equal(qwen!.querySelector('input'), null);
+    assert.match(grok!.text, /未检测到宿主/);
+    assert.ok(grok!.querySelectorAll('button').some(button => button.text === '停止接入' && !button.disabled));
+  });
+
+  test('usage notes switch language in place and preserve the entered QwenWork Skill directory', async () => {
+    const { profiles } = await import('../src/adapters/registry.ts');
+    // @ts-expect-error Viewer translations are plain browser JavaScript.
+    const { getLanguage, setLanguage } = await import('../viewer/i18n.js');
+    const h = await harness();
+    const list = h.node('#agent-list'), previous = getLanguage();
+    const agents = profiles.filter(profile => profile.limitations?.length);
+    try {
+      setLanguage('zh', list);
+      h.app.setPage('agents');
+      const loading = h.app.renderAgents();
+      h.requests.at(-1)!.finish(agents.map(agent => ({ ...agent, detected: true, installed: false })));
+      await loading;
+      const notes = list.querySelectorAll('.agent-notes');
+      assert.equal(notes.length, agents.length);
+      for (const group of notes) for (const item of group.children) assert.match(item.text, /\p{Script=Han}/u);
+      const directory = list.querySelector('input')!;
+      directory.value = '/examples/qwenwork/skills';
+      setLanguage('en', list);
+      for (const group of notes) for (const item of group.children) assert.doesNotMatch(item.text, /\p{Script=Han}/u);
+      assert.match(list.text, /Usage Notes/);
+      assert.equal(list.querySelector('input'), directory);
+      assert.equal(directory.value, '/examples/qwenwork/skills');
+      assert.equal(directory.attributes.placeholder, 'Enter an absolute path');
+      setLanguage('zh', list);
+      assert.equal(directory.attributes.placeholder, '输入绝对路径');
+    } finally { setLanguage(previous, list); }
   });
 
   test('Grok distinguishes failed route checks from a successful installation', async () => {
@@ -1717,12 +1843,12 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
     const list = h.node('#agent-list');
     const render = async (backgroundAuthorization = false) => {
       const done = h.app.renderAgents({ backgroundAuthorization });
-      h.requests.at(-1)!.finish([{ id: 'codex-cli', installed: true }, { id: 'qwenwork-cn', installed: false }]);
+      h.requests.at(-1)!.finish([{ id: 'codex-cli', installed: true }, { id: 'qwenwork-cn', installed: false, detected: true }]);
       await new Promise(resolve => setImmediate(resolve));
       assert.equal(h.requests.at(-1)!.path, '/api/adapters/codex-cli/authorization');
       assert.equal(list.children.length, 2);
       assert.match(list.text, /正在检查授权/);
-      assert.doesNotMatch(list.text, /接入已生效|待授权/);
+      assert.doesNotMatch(list.text, /已获信任并启用|待授权/);
       return { done, auth: h.requests.at(-1)! };
     };
     const first = await render(true);
@@ -1735,14 +1861,14 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
     first.auth.finish({status: 'active'});
     await new Promise(resolve => setImmediate(resolve));
     assert.match(list.text, /待授权/);
-    assert.doesNotMatch(list.text, /接入已生效/);
+    assert.doesNotMatch(list.text, /已获信任并启用/);
     assert.equal(list.querySelector('input'), input);
     assert.equal(input.value, 'custom-directory');
     const away = await render();
     h.app.setPage('sessions');
     away.auth.finish({status: 'active'});
     await away.done;
-    assert.doesNotMatch(list.text, /接入已生效/);
+    assert.doesNotMatch(list.text, /已获信任并启用/);
   });
 
   test('Agent installation shows pending and failure at its own card, then changes state after a successful retry', async () => {

@@ -11,8 +11,10 @@ import { runInNewContext } from 'node:vm';
     append(...nodes: Element[]) { this.children.push(...nodes); }
     replaceChildren(...nodes: Element[]) { this.children = nodes; }
     addEventListener(type: string, callback: (event?: any) => any) { this.listeners[type] = callback; }
-    focus() {}
-    showModal() {}
+    open = false; returnValue = ''; focused = false;
+    focus() { this.focused = true; }
+    showModal() { this.open = true; }
+    close(value = '') { this.open = false; this.returnValue = value; this.listeners.close?.(); }
     setAttribute() {} querySelector() { return this.elements.submit; }
     get text(): string { return this.textContent + this.children.map(node => node.text).join(''); }
   }
@@ -106,7 +108,9 @@ import { runInNewContext } from 'node:vm';
       h.app.renderSettings();
       h.app.setReload(refresh);
       h.form.elements.uploadUserId!.value = 'corrected';
-      await h.form.listeners.submit!({ preventDefault() {}, currentTarget: h.form });
+      const saving = h.form.listeners.submit!({ preventDefault() {}, currentTarget: h.form });
+      h.node('#user-id-dialog').close('confirm');
+      await saving;
       assert.equal(h.requests.length, 1);
       assert.match(h.notice.text, /设置已保存.*刷新失败/);
       assert.doesNotMatch(h.notice.text, /保存失败/);
@@ -158,7 +162,22 @@ import { runInNewContext } from 'node:vm';
     const field = h.form.elements.uploadUserId!;
     assert.equal(field.value, 'Alice-01');
     field.value = 'Bob_02';
-    await h.form.listeners.submit!({ preventDefault() {}, currentTarget: h.form });
+    const submit = () => h.form.listeners.submit!({ preventDefault() {}, currentTarget: h.form });
+    const cancel = submit();
+    const dialog = h.node('#user-id-dialog');
+    assert.equal(dialog.open, true);
+    assert.equal(h.node('#user-id-current').text, 'Alice-01');
+    assert.equal(h.node('#user-id-next').text, 'Bob_02');
+    assert.equal(h.requests.length, 0);
+    dialog.close('cancel');
+    await cancel;
+    assert.equal(h.requests.length, 0);
+    assert.equal(field.focused, true);
+    assert.equal(field.value, 'Bob_02');
+    const saving = submit();
+    dialog.close('confirm');
+    await saving;
+    assert.equal(h.requests.length, 1);
     assert.equal(JSON.parse(h.requests[0]!.options.body).uploadUserId, 'Bob_02');
     assert.equal(field.value, 'Bob_02');
     assert.match(h.notice.text, /设置已保存/);
@@ -290,6 +309,8 @@ test('the upload username and history settings switch between Chinese and Englis
     // @ts-expect-error Viewer is browser JavaScript.
     const view = await import('../viewer/view.js');
     let status = 'pending', unavailable = false;
+    let issues = [{ eventName: 'PreCompact', reason: 'untrusted' }];
+    let host: string | undefined = 'chatgpt';
     const requests: string[] = [];
     const source = (await readFile(new URL('../viewer/app.js', import.meta.url), 'utf8'))
       .replace(/^import .*?;\n/gm, '').replace(/\nreload\(\)\.catch\([\s\S]*$/, '');
@@ -298,30 +319,44 @@ test('the upload username and history settings switch between Chinese and Englis
         requests.push(path);
         if (unavailable && path.endsWith('/authorization')) throw new Error('offline');
         return { ok: true, json: async () => path === '/api/adapters?defaultsOnly=1'
-          ? [{ id: 'codex-cli', name: 'Codex CLI', version: 'codex-cli 0.177.4', installed: true, limitations: ['Hook trust'] }]
-          : path.endsWith('/authorization') ? { status } : { installed: true, authorization: { status } } };
+          ? [{ id: 'codex-cli', name: 'Codex CLI', version: host ? 'codex-cli 0.177.4' : null,
+            detected: !!host, codexHost: host, versions: ['0.149.0'], support: host ? 'unverified' : 'not-detected',
+            installed: true, limitations: ['Hook trust'] }]
+          : path.endsWith('/authorization') ? { status, issues } : { installed: true, authorization: { status, issues } } };
       } };
     runInNewContext(source + '\nreload = renderAgents; globalThis.app = { renderAgents, changeAdapter };', context);
     await context.app.renderAgents();
     assert.match(node('#agent-list').text, /待授权/);
     assert.match(node('#agent-list').text, /ChatGPT.*0\.177\.4/s);
     assert.doesNotMatch(node('#agent-list').text, /Codex CLI|codex-cli 0\./);
-    assert.match(node('#agent-list').text, /Settings.*Hooks/);
-    assert.doesNotMatch(node('#agent-list').text, /接入已生效/);
+    assert.match(node('#agent-list').text, /ChatGPT 内置 Codex/);
+    assert.match(node('#agent-list').text, /钩子.*用户配置.*MemOS 钩子.*信任.*启用/s);
+    assert.match(node('#agent-list').text, /1 个.*Hook/);
+    assert.match(node('#agent-list').text, /\/hooks/);
+    assert.doesNotMatch(node('#agent-list').text, /未检测到宿主|版本匹配|全部信任/);
+    assert.doesNotMatch(node('#agent-list').text, /已接入/);
     status = 'active';
     const recheck = all(node('#agent-list')).find(item => item.textContent === '重新检查授权');
     assert.ok(recheck);
     await recheck.listeners.click!({ currentTarget: recheck });
-    assert.match(node('#agent-list').text, /接入已生效/);
-    assert.match(node('#agent-notice').text, /接入已生效/);
+    assert.match(node('#agent-list').text, /已接入/);
+    assert.match(node('#agent-notice').text, /已接入/);
+    assert.doesNotMatch(node('#agent-list').text, /逐项点击|个 MemOS Hook 待/);
     status = 'pending';
+    host = undefined;
+    issues = [{ eventName: 'PostCompact', reason: 'disabled' }];
     await context.app.changeAdapter({ id: 'codex-cli', name: 'Codex', installed: true }, 'repair', new Element());
     assert.match(node('#agent-notice').text, /待授权/);
-    assert.doesNotMatch(node('#agent-notice').text, /接入已生效/);
+    assert.doesNotMatch(node('#agent-notice').text, /已接入/);
+    assert.match(node('#agent-list').text, /启用/);
+    assert.doesNotMatch(node('#agent-list').text, /未检测到宿主/);
+    issues = [{ eventName: 'Stop', reason: 'missing' }];
+    await context.app.renderAgents();
+    assert.match(node('#agent-list').text, /缺失.*更新接入配置/);
     unavailable = true;
     await context.app.renderAgents();
-    assert.match(node('#agent-list').text, /授权待核验/);
-    assert.doesNotMatch(node('#agent-list').text, /接入已生效/);
+    assert.match(node('#agent-list').text, /待授权/);
+    assert.doesNotMatch(node('#agent-list').text, /已接入/);
     assert.ok(requests.filter(path => path.endsWith('/authorization')).length >= 3);
   });
 }
@@ -367,7 +402,7 @@ test('the upload username and history settings switch between Chinese and Englis
     runInNewContext(source + `
     let reloadCount = 0;
     reload = async () => { reloadCount++; return true; };
-    globalThis.app = { checkConnection, setProjectSpaceMode, loadProjectOptions, displayProjectOptions, renderBindings, setReload(fn) { reload = fn; }, setBindings(bindings) { state.bindings = bindings; }, setConnected() { config.connectionConfigured = true; }, get reloadCount() { return reloadCount; },
+    globalThis.app = { checkConnection, bindingMode: () => projectSpaceMode, setProjectSpaceMode, loadProjectOptions, displayProjectOptions, renderBindings, setReload(fn) { reload = fn; }, setBindings(bindings) { state.bindings = bindings; }, setConnected() { config.connectionConfigured = true; }, get reloadCount() { return reloadCount; },
       select(bindingStatus) { window.location.hash='#projects'; adapters=[{agentId:'codex-cli',name:'ChatGPT',installed:true}]; projectOptions=[{name:'First',root:'/first',bindingStatus}]; }
     };`, context);
     context.app.select(); form.elements.agentType.value = 'codex-cli'; form.elements.root.value = '/first';
@@ -377,6 +412,23 @@ test('the upload username and history settings switch between Chinese and Englis
     return { app: context.app, form, node, requests, alerts, submit, click };
   }
   const body = (request: Request) => JSON.parse(request.options.body);
+
+  test('binding an existing Space is first by default and Home / End follow the tab order', async () => {
+    const html = await readFile(new URL('../viewer/index.html', import.meta.url), 'utf8');
+    const tabs = [...html.matchAll(/id="space-mode-(bind|create)"[^>]*aria-selected="(true|false)"/g)];
+    assert.deepEqual(tabs.map(([, mode, selected]) => [mode, selected]), [['bind', 'true'], ['create', 'false']]);
+    assert.ok(html.includes('role="tabpanel" aria-labelledby="space-mode-bind"'));
+    const h = await harness();
+    assert.equal(h.app.bindingMode(), 'bind');
+    for (const [from,key,to] of [['bind','End','create'],['create','Home','bind']] as const) {
+      h.node('#space-mode-'+from).listeners.keydown!({key,preventDefault(){}});
+      assert.equal(h.app.bindingMode(), to);
+      assert.equal(h.node('#space-mode-'+to).focused, true);
+      assert.equal(h.node('#project-space-panel').getAttribute('aria-labelledby'), 'space-mode-'+to);
+      assert.equal(h.node('#space-create-field').hidden,to==='bind');
+      assert.equal(h.node('#space-bind-field').hidden,to==='create');
+    }
+  });
 
   test('the existing Space picker loads names and submits the selected ID for duplicate names', async () => {
     const h = await harness();
@@ -582,6 +634,7 @@ test('the upload username and history settings switch between Chinese and Englis
 
   test('the Space limit is reported beside the project form, without alerts or writes', async () => {
     const h = await harness();
+    h.app.setProjectSpaceMode('create');
     h.app.displayProjectOptions('codex-cli', [{ root: '/first', name: 'First', spaceIds: Array.from({length:20}, (_, i) => String(i)) }]);
     h.form.elements.root.value = '/first';
     await h.submit();
@@ -595,6 +648,7 @@ test('the upload username and history settings switch between Chinese and Englis
     for (const refresh of [async () => false, async () => { throw new Error('offline'); }]) {
       const h = await harness();
       h.app.setReload(refresh);
+      h.app.setProjectSpaceMode('create');
       h.form.elements.spaceName.value = 'First';
       await h.submit();
       const confirming = h.click('#space-create-confirm');

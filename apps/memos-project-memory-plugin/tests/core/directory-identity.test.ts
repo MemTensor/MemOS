@@ -17,8 +17,8 @@ function fixture(t: TestContext) {
     return { home, path, store, root, moved };
 }
 
-test('all adapters retain their binding across directory rename and reject a replacement', async t => {
-    for (const { agentId } of profiles) await t.test(agentId, t => {
+test('directory-based adapters retain their binding across directory rename and reject a replacement', async t => {
+    for (const { agentId } of profiles.filter(p => p.agentId !== 'antigravity-app')) await t.test(agentId, t => {
         const { store, root, moved } = fixture(t);
         const native = agentId === 'codex-cli' ? codexProject(store, root, ['one','two']) : undefined;
         const project = store.bindProject('project', root, 'one', 'https://example.test', agentId, '', false, native);
@@ -74,7 +74,7 @@ test('agents keep their own scopes and share directory bindings across rename an
     for (const scope of [a,b]) assert.deepEqual(store.binding(scope.scopeId)?.spaceIds,[]);
 });
 
-test('all configured Agents resolve the shared directory before their first turn', t => {
+test('all configured directory-based Agents resolve the shared directory before their first turn', t => {
     const {store,root,home} = fixture(t);
     store.bindProject('repo',root,'shared','https://example.test','claude-code');
     codexProject(store,root,['desktop']);
@@ -82,11 +82,15 @@ test('all configured Agents resolve the shared directory before their first turn
     for (const {agentId} of profiles) {
         configureAgent(home,agentId);
         const scope = store.memory.resolve(agentId,root,true,'desktop');
+        if (agentId === 'antigravity-app') {
+            assert.equal(scope,undefined,'An unassigned desktop conversation cannot inherit directory bindings');
+            continue;
+        }
         assert.deepEqual(scope?.spaceIds,['shared'],agentId);
         assert.equal(scope?.agentType,agentId);
         owners.add(scope!.id);
     }
-    assert.equal(owners.size,profiles.length);
+    assert.equal(owners.size,profiles.filter(p => p.agentId !== 'antigravity-app').length);
 });
 
 test('verified Codex CLI inherits another Agent’s directory without a Desktop assignment', t => {

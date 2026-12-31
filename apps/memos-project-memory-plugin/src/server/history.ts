@@ -1,3 +1,4 @@
+import { sidebarAgent } from '../adapters/_shared/sidebar-project.ts';
 import { sourceCutoff } from '../storage/source-retention.ts';
 import { integrations } from '../adapters/registry.ts';
 import { DirectoryConflict } from '../storage/directory-identity.ts';
@@ -124,7 +125,7 @@ export class HistoryService {
         } catch (error) { if (object(error).code === 'ENOENT') return false; throw error; }
     }
     private storedTurn(scope: MemoryScope, sessionId: string, id: string): SessionTurn | undefined {
-        if (scope.agentType === 'codex-cli' && this.store.memory.resolve(scope.agentType, scope.root, true, sessionId)?.id !== scope.id) return;
+        if (sidebarAgent(scope.agentType) && this.store.memory.resolve(scope.agentType, scope.root, true, sessionId)?.id !== scope.id) return;
         const row = this.store.row(`SELECT s.id AS localSessionId,u.nativeKey,u.completedAt,r.captureStatus FROM turns u JOIN sessions s ON s.id=u.sessionId
             LEFT JOIN codex_rounds r ON r.conversationId=u.id LEFT JOIN local_turn_state l ON l.conversationId=u.id
             WHERE l.captureStatus IS NOT 'incomplete' AND l.outcome IS NULL AND (r.executionStatus IS NULL OR r.executionStatus='completed') AND u.id=? AND coalesce(u.scopeId,s.objectId)=? AND s.nativeSessionId=?
@@ -287,7 +288,7 @@ export class HistoryService {
         if (selected.some(item=>item.sessionId!==sessionId)) throw new Error('历史上传每批只读取同一会话');
         const sources = selected.find(item=>item.sources)?.sources ?? [];
         const owner = this.store.row('SELECT id,objectId FROM sessions WHERE agentType=? AND nativeSessionId=?',scope.agentType,sessionId);
-        const mismatch = scope.agentType === 'codex-cli'
+        const mismatch = sidebarAgent(scope.agentType)
             ? this.store.memory.resolve(scope.agentType, scope.root, true, sessionId)?.id !== scope.id
             : owner && owner.objectId !== scopeId && !this.store.row('SELECT 1 FROM turns WHERE sessionId=? AND scopeId=?',String(owner.id),scopeId);
         if (mismatch || sources.length && !sources.some(source=>source.nativeSessionId===sessionId
@@ -300,7 +301,7 @@ export class HistoryService {
         const native = await (readSources ? readSources() : this.readSelectedSources(scopeId,selected,cutoff));
         assertActive?.();
         this.active(scopeId,scope);
-        if (scope.agentType === 'codex-cli' && this.store.memory.resolve(scope.agentType, scope.root, true, sessionId)?.id !== scope.id)
+        if (sidebarAgent(scope.agentType) && this.store.memory.resolve(scope.agentType, scope.root, true, sessionId)?.id !== scope.id)
             return {records,skipped:selected.length};
         const accepted = new Map<string, {turn:SessionTurn; evidence:ReturnType<HistoryService['evidence']>}>();
         for (const [index,item] of selected.entries()) {
@@ -465,7 +466,7 @@ export class HistoryService {
         const local = new Map<string,typeof rows[number]>();
         for (const row of rows) {
             const id = String(row.nativeSessionId);
-            if (!local.has(id) && (scope.agentType === 'codex-cli'
+            if (!local.has(id) && (sidebarAgent(scope.agentType)
                 ? this.store.memory.resolve(scope.agentType,scope.root,true,id)?.id === scope.id
                 : this.store.memory.ownsDirectory(this.store.session(String(row.id),String(row.turnId))!,scope)))
                 local.set(id, row);

@@ -151,6 +151,7 @@ export class UploadTargets {
         if (!scope || scope.agentType !== session.agentType
             || !this.store.memory.configured(session.agentType) || !this.store.matchesConnection(scope.connectionId)
             || this.store.revokedSession(session.agentType,session.nativeSessionId)) return;
+        if (session.agentType === 'antigravity-app' && this.store.memory.forSession(session)?.id !== objectId) return;
         // A moved session may still own pending batches. Require evidence for every
         // turn, including split batches and temporary history bodies.
         if (session.objectId !== objectId && !this.store.row(`WITH members(id) AS (

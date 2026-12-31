@@ -3,7 +3,7 @@ import test from 'node:test';
 import { appendFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { codexProject, Store } from '../helpers/configured-service.ts';
+import { sidebarFixture, Store } from '../helpers/configured-service.ts';
 import { profiles } from '../../src/adapters/registry.ts';
 import { normalizeTaskTrace } from '../../src/adapters/_shared/task-trace.ts';
 import { stageCapture } from '../../src/adapters/_shared/capture-inbox.ts';
@@ -111,7 +111,7 @@ for (const {id:agentType} of profiles) test(agentType+' shared capture keeps two
   const store=new Store(':memory:');
   t.after(()=>store.close());
   const cwd='/fixture';
-  const nativeProject = agentType === 'codex-cli' ? codexProject(store, cwd, ['s'], 'P') : undefined;
+  const nativeProject = sidebarFixture(store, agentType, cwd, ['s'], 'P');
   store.bindProject('P',cwd,'space','http://fixture',agentType, '', false, nativeProject);
   const session=store.registerSession({agentType,nativeSessionId:'s',cwd});
   const start=Date.now()+1000;

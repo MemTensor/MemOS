@@ -79,7 +79,7 @@ export function matchDirectory(db: DatabaseSync, root: string, writable: boolean
     const identity = inspect(root);
     const rows = (projectId
         ? db.prepare('SELECT * FROM projects WHERE id=?').all(projectId)
-        : db.prepare(`SELECT * FROM projects WHERE id NOT LIKE 'codex-project:%' AND id NOT LIKE 'codex-cli-project:%'
+        : db.prepare(`SELECT * FROM projects WHERE id NOT LIKE 'antigravity-project:%' AND id NOT LIKE 'codex-project:%' AND id NOT LIKE 'codex-cli-project:%'
               AND (root=? OR directoryKey=?)`).all(root,identity?.directoryKey ?? null)) as unknown as (Directory & {name:string;createdAt:string})[];
     if (rows.length > 1) throw new DirectoryConflict('directory-conflict');
     const row = rows[0];

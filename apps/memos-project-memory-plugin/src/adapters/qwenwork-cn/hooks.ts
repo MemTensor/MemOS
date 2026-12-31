@@ -4,7 +4,7 @@ import type { AgentEvent } from '../types.ts';
 import type { CreateContextRequest, CreateIdentity } from '../_shared/create-context.ts';
 import { normalizeTaskTrace } from '../_shared/task-trace.ts';
 import { object, textField } from '../_shared/transcript.ts';
-import { readUserIdentity, userIdentity } from '../_shared/user-identity.ts';
+import { readSubmission, readUserIdentity, userIdentity } from '../_shared/user-identity.ts';
 import { engineTurn } from './engine.ts';
 
 // The bundled engine submits before the file exists. The desktop launcher
@@ -15,18 +15,21 @@ export function qwenWorkSubmission(raw:Record<string,unknown>) {
 
 export async function prepareQwenWorkHook(raw:Record<string,unknown>, identity:CreateIdentity,
   env:NodeJS.ProcessEnv, createRequest?:CreateContextRequest) {
-  if (identity.event==='session-start' || identity.event==='session-end') return raw;
+  if (identity.event==='session-start' || identity.event==='session-end') return {raw};
   const submitted=qwenWorkSubmission(raw);
-  if (submitted!==undefined) return identity.event==='turn-start' && !submitted ? undefined : raw;
+  if (submitted!==undefined) return identity.event==='turn-start' && !submitted ? undefined : {raw};
   const path=textField(raw,'transcript_path','transcriptPath');
-  const user=path ? await readUserIdentity(path.startsWith('~/') ? join(env.HOME??homedir(),path.slice(2)) : path,
-    identity.nativeSessionId,identity.agentType).catch(()=>undefined) : undefined;
+  const file=path?.startsWith('~/') ? join(env.HOME??homedir(),path.slice(2)) : path;
+  const submission=file && identity.event==='turn-start'
+    ? await readSubmission(file,identity.nativeSessionId,identity.agentType).catch(()=>undefined) : undefined;
+  const user=identity.event==='turn-start' ? userIdentity(submission?.raw,identity.agentType)
+    : file ? await readUserIdentity(file,identity.nativeSessionId,identity.agentType).catch(()=>undefined) : undefined;
   if (!user) {
     // Invalidate the previous launcher's authorization on a failed submission.
     if (identity.event==='turn-start') await createRequest?.({...identity,event:'turn-end'}).catch(()=>undefined);
     throw new Error('QwenWork current submission identity unavailable');
   }
-  return {...raw,turn_id:user.nativeTurnId};
+  return {raw:{...raw,turn_id:user.nativeTurnId},submission};
 }
 
 export function qwenWorkHook(event:AgentEvent) {

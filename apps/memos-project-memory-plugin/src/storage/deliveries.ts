@@ -1,3 +1,4 @@
+import { sidebarAgent } from '../adapters/_shared/sidebar-project.ts';
 import { readTrace } from './trace-content.ts';
 import { projectUploadCalls, sourceMessageId } from './upload-filter.ts';
 import { internalId } from './internal-ids.ts';
@@ -972,7 +973,7 @@ ORDER BY CASE WHEN d.status='pending' AND d.kind='live' THEN 0 ELSE 1 END,d.next
         }
         if (scope && scope.connectionId === delivery.connectionId && scope.spaceIds.includes(target)) {
             // Unverified legacy links may describe an ancestor of the actual working directory.
-            if (session.objectId !== scope.id || session.parentNativeSessionId || scope.agentType === 'codex-cli' || session.cwd === scope.root
+            if (session.objectId !== scope.id || session.parentNativeSessionId || sidebarAgent(scope.agentType) || session.cwd === scope.root
                 || this.store.row('SELECT 1 FROM projects WHERE id=? AND directoryKey IS NOT NULL',scope.projectId)) return true;
         }
         const reason = !session ? 'session_missing' : session.objectId !== delivery.objectId ? 'session_project_mismatch'

@@ -2,7 +2,7 @@ import { antigravityUserId } from '../antigravity-cli/hooks.ts';
 import { qwenWorkSession, qwenWorkUserId } from '../qwenwork-cn/engine.ts';
 import { createReadStream } from 'node:fs';
 import { createInterface } from 'node:readline';
-import { object, textField } from './transcript.ts';
+import { object, textField, transcriptRows } from './transcript.ts';
 import { isInjected, isInternalTranscriptRecord } from './task-trace.ts';
 
 export interface UserIdentity { nativeTurnId: string }
@@ -27,11 +27,25 @@ export function userIdentity(value: unknown, agentType: string): UserIdentity | 
   return { nativeTurnId };
 }
 
+// Hosts without a submitted prompt expose the current user only in the native file.
+// Keep one verified line, not a replay of tool results and previous conversations.
+export async function readSubmission(path: string, nativeSessionId: string, agentType: string) {
+  const line = await latestUserLine(path, nativeSessionId, agentType);
+  if (!line) return;
+  const submission = transcriptRows([line], agentType+':'+nativeSessionId);
+  return (await submission.next()).value;
+}
+
 /** The Hook supplies the exact source path; no recency discovery or body cache is used. */
-export async function readUserIdentity(path: string, nativeSessionId: string, agentType: string): Promise<UserIdentity | undefined> {
+export async function readUserIdentity(path: string, nativeSessionId: string, agentType = 'antigravity-cli'): Promise<UserIdentity | undefined> {
+  const line = await latestUserLine(path, nativeSessionId, agentType);
+  return line ? userIdentity(JSON.parse(line), agentType) : undefined;
+}
+
+async function latestUserLine(path: string, nativeSessionId: string, agentType: string) {
   const stream = createReadStream(path, { encoding: 'utf8' });
   const lines = createInterface({ input: stream, crlfDelay: Infinity });
-  let latest: UserIdentity | undefined;
+  let latest: string | undefined;
   try {
     for await (const line of lines) {
       if (!line.trim()) continue;
@@ -41,7 +55,7 @@ export async function readUserIdentity(path: string, nativeSessionId: string, ag
       if (headerId && headerId !== nativeSessionId) return;
       if (agentType === 'qwenwork-cn' && !qwenWorkSession(raw,nativeSessionId)) return;
       // An unidentifiable newer user invalidates older candidates; no recency guess.
-      if (nativeUser(raw, agentType)) latest = userIdentity(raw, agentType);
+      if (nativeUser(raw, agentType)) latest = userIdentity(raw, agentType) ? line : undefined;
     }
     return latest;
   } finally { lines.close(); stream.destroy(); }

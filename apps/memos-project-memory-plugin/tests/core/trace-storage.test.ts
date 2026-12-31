@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { profiles } from '../../src/adapters/registry.ts';
-import { codexProject, Store, seedLegacyBatch } from '../helpers/configured-service.ts';
+import { sidebarFixture, Store, seedLegacyBatch } from '../helpers/configured-service.ts';
 import { normalizeTaskTrace } from '../../src/adapters/_shared/task-trace.ts';
 import { sanitizeStoredContent } from '../../src/storage/sanitize-content.ts';
 
@@ -13,7 +13,7 @@ for (const agent of ['pi', 'deepseek-harness', 'codex-cli']) {
         const dir = mkdtempSync(join(tmpdir(), 'pm-trace-')), path = join(dir, 'memory.sqlite');
         let store = new Store(path);
         t.after(() => { store.close(); rmSync(dir, { recursive:true, force:true }); });
-        const nativeProject = agent === 'codex-cli' ? codexProject(store, dir, ['s'], 'trace') : undefined;
+        const nativeProject = sidebarFixture(store, agent, dir, ['s'], 'trace');
         store.bindProject('trace', dir, 'space', 'http://fixture', agent, '', false, nativeProject);
         const session = store.registerSession({agentType:agent, nativeSessionId:'s', cwd:dir});
         store.startTurn(session.id, 'turn');
@@ -94,7 +94,7 @@ test('every registered agent goes through single-body SQLite storage and restore
     t.after(() => store.close());
     for (const {agentId:agent} of profiles) {
         const cwd = '/fixture/' + agent;
-        const nativeProject = agent === 'codex-cli' ? codexProject(store, cwd, ['native-'+agent], agent) : undefined;
+        const nativeProject = sidebarFixture(store, agent, cwd, ['native-'+agent], agent);
         store.bindProject(agent,cwd,'space','http://fixture',agent, '', false, nativeProject);
         const session = store.registerSession({agentType:agent,nativeSessionId:'native-'+agent,cwd});
         store.startTurn(session.id,'t');

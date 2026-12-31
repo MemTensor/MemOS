@@ -23,16 +23,17 @@ import * as p20 from './prime-agent/profile.ts';
 import * as p21 from './deepseek-harness/profile.ts';
 import * as doubaoWork from './doubao-work/profile.ts';
 import * as qwenwork from './qwenwork-cn/profile.ts';
+import * as antigravityApp from './antigravity-app/profile.ts';
 import * as cowork from './claude-cowork/profile.ts';
 
 export const integrations = new Map([[cowork.profile.id, cowork]]);
-const adapters: {profile:AdapterProfile;events?:string[]}[] = [p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13, p14, p15, p16, p17, p18, p19, p20, p21, doubaoWork, qwenwork, ...integrations.values()];
+const adapters: {profile:AdapterProfile;events?:string[]}[] = [p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13, p14, p15, p16, p17, p18, p19, p20, p21, antigravityApp, doubaoWork, qwenwork, ...integrations.values()];
 export const profiles = adapters.map(adapter => adapter.profile);
 export const hookEvents: Record<string,string[]> = Object.fromEntries(
   adapters.flatMap(adapter => adapter.events ? [[adapter.profile.id,adapter.events]] : [])
 );
 export const defaultAdapterIds = [
- 'codex-cli', 'deepseek-harness', 'claude-code', 'cursor-cli', 'copilot-cli',
+ 'codex-cli', 'antigravity-app', 'deepseek-harness', 'claude-code', 'cursor-cli', 'copilot-cli',
  'grok-build', 'workbuddy', 'opencode-v1', 'opencode-v2', 'pi', 'prime-agent',
  'doubao-work', 'qwenwork-cn', 'kimi-code', 'claude-cowork',
 ];

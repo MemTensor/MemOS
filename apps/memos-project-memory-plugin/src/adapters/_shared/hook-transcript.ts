@@ -1,4 +1,5 @@
 import { dcodeCurrentPrompt } from '../deepagents-dcode/hooks.ts';
+import { readSubmission } from './user-identity.ts';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { codeBuddyReplay } from '../codebuddy-cli/hooks.ts';
@@ -10,14 +11,19 @@ import { normalizeTaskTrace, isInternalTranscriptRecord } from './task-trace.ts'
 import { object, readTranscript, textField } from './transcript.ts';
 
 // Decode the host file without running lifecycle, retrieval or callback synthesis.
-export async function decodeHookTranscript(event:AgentEvent,name:string,env:NodeJS.ProcessEnv) {
+export async function decodeHookTranscript(event:AgentEvent,name:string,env:NodeJS.ProcessEnv,interactive=false,submission?:TraceInput) {
  const {agentType,nativeSessionId}=event,raw=object(event.raw);
  const transcriptPath=hookTranscriptPath(event,raw,name);
- let records:TraceInput[]=[];
- if (transcriptPath) {
+ // Grok has explicit retrieval only. Its next prompt also closes a missing Stop.
+ const fastSubmit=interactive && agentType!=='grok-build' && event.event==='turn-start' && (submission || textField(raw,'submitted_prompt','prompt'));
+ let records:TraceInput[]=submission ? [submission] : [];
+ if (transcriptPath && !fastSubmit) {
    const path=transcriptPath.startsWith('~/')?join(env.HOME ?? homedir(),transcriptPath.slice(2)):transcriptPath;
    try {
-     records=await readTranscript(path,`${agentType}:${nativeSessionId}`);
+     if(interactive && agentType==='antigravity-cli' && name==='PreInvocation'){
+       const current=await readSubmission(path,nativeSessionId,agentType);
+       if(current)records.push(current);
+     } else records=await readTranscript(path,`${agentType}:${nativeSessionId}`);
    } catch(error) { if (object(error).code!=='ENOENT') throw error; }
  }
  event.records=records;

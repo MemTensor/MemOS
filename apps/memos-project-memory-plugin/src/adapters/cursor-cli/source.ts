@@ -117,10 +117,14 @@ export function orderCursorTraces<T extends Record<string, unknown>>(rows: T[]):
   return rows.map(row => replacements.get(row) ?? row);
 }
 
+export function emptyCursorSource(): CursorSource {
+  const empty = createHash('sha256').digest('hex');
+  return { offset: 0, size: 0, prefixHash: empty, sourceHash: empty };
+}
+
 /** The entry-time stat limits the read even if a prompt/answer flush races the hook. */
 export async function cursorSource(path: string, observed?: Pick<Stats, 'dev' | 'ino' | 'size'>): Promise<CursorSource> {
-  const empty = createHash('sha256').digest('hex');
-  if (!observed) return { offset: 0, size: 0, prefixHash: empty, sourceHash: empty };
+  if (!observed) return emptyCursorSource();
   const file = await open(path, 'r');
   try {
     const current = await file.stat();

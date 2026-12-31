@@ -3,7 +3,7 @@ import { constants } from 'node:fs';
 import { lstat, open } from 'node:fs/promises';
 import { withDeadline } from '../adapters/_shared/deadline.ts';
 
-export const viewerAssets = ['index.html', 'app.js', 'view.js', 'i18n.js', 'topic-pager.js', 'style.css'] as const;
+export const viewerAssets = ['index.html', 'app.js', 'view.js', 'i18n.js', 'topic-pager.js', 'style.css', 'markdown-it.js'] as const;
 export const viewerUnavailable = Buffer.from('<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>MemOS Viewer</title>' +
         '<h1>Viewer 资源不可用</h1><p>请稍后刷新。若仍无法打开，请运行 <code>memos doctor</code>，按诊断结果检查安装或重启服务。</p></html>');
 export const maxViewerAssetBytes = 4 * 1024 * 1024;
@@ -67,7 +67,10 @@ export async function loadViewerAssets(root: URL, pending?: Set<Promise<unknown>
     const assets = new Map<string, Buffer>();
     for (let index = 0; index < viewerAssets.length; index += 2) {
         await Promise.all(viewerAssets.slice(index, index + 2).map(name => within(async () => {
-            const content = await readRegularFile(new URL('viewer/' + name, root));
+            const path = name === 'markdown-it.js' && !manifest && import.meta.url.endsWith('.ts')
+                ? new URL(import.meta.resolve('markdown-it/browser'))
+                : new URL('viewer/' + name, root);
+            const content = await readRegularFile(path);
             const expected = manifest?.[name];
             if (!validViewerAsset(name, content.toString('utf8')) ||
                 (manifest && (expected?.bytes !== content.length || expected.sha256 !== viewerAssetInfo(content).sha256)))

@@ -1,3 +1,5 @@
+import { appPrefix } from '../adapters/antigravity-app/projects.ts';
+import { sidebarAgent } from '../adapters/_shared/sidebar-project.ts';
 import { directoryIdentity } from '../storage/directory-identity.ts';
 import type { CodexProject } from '../adapters/codex-cli/projects.ts';
 import type { SpaceAccess } from './space-access.ts';
@@ -26,7 +28,7 @@ export class AutomaticSpace {
     private manual = new Set<string>();
 
     private key(root: string) {
-        return JSON.stringify([this.store.connectionId(), directoryIdentity(root).directoryKey ?? resolve(root)]);
+        return JSON.stringify([this.store.connectionId(), root.startsWith(appPrefix) ? root : directoryIdentity(root).directoryKey ?? resolve(root)]);
     }
 
     isCreating(root: string) {
@@ -58,13 +60,13 @@ export class AutomaticSpace {
         if (!profile || !await adapterInstalled(profile, { home: this.home }) || this.closed) return;
         if (config.value.paused || connectionError(config.value)) return;
         const host = this.store.row('SELECT cwd FROM create_hosts WHERE agentType=? AND nativeSessionId=?', identity.agentType, identity.nativeSessionId);
-        const native = identity.agentType === 'codex-cli' ? this.store.codexProjectForSession(identity.nativeSessionId, identity.parentNativeSessionId) : undefined;
-        if (identity.agentType === 'codex-cli' && (!native?.root || native.cli)) return;
+        const native = this.store.sidebarForSession(identity.agentType, identity.nativeSessionId, identity.parentNativeSessionId);
+        if (sidebarAgent(identity.agentType) && (!native || identity.agentType === 'codex-cli' && (!native.root || native.cli))) return;
         const cwd = resolve(String(host?.cwd ?? identity.cwd));
-        const project = native ? this.store.ensureCodexProject(native,cwd) : this.store.projectForDirectory(cwd);
+        const project = native ? this.store.ensureSidebarProject(native,identity.agentType,cwd) : this.store.projectForDirectory(cwd);
         if (project && this.store.directoryIssue(project.id)) return;
         const root = project?.root ?? cwd;
-        const key = this.key(root);
+        const key = this.key(identity.agentType === 'antigravity-app' ? project!.id : root);
         if (this.manual.has(key) || this.store.revokedSession(identity.agentType, identity.nativeSessionId)) return;
         const connection = connectionIdentity(config.value);
         const start = isoTime(identity.createdAt) ?? new Date().toISOString();
@@ -100,7 +102,7 @@ export class AutomaticSpace {
         let scopeId: string, spaceId: string | undefined;
         store.db.exec('BEGIN IMMEDIATE');
         try {
-            const project = native ? store.ensureCodexProject(native) : store.projectForDirectory(root) ?? store.createProject(name, root);
+            const project = native ? store.ensureSidebarProject(native, identity.agentType) : store.projectForDirectory(root) ?? store.createProject(name, root);
             scopeId = store.memory.ensure(project.id, agentType);
             const binding = store.binding(scopeId);
             if (binding?.spaceIds.length) {
@@ -151,7 +153,7 @@ export class AutomaticSpace {
                 || config.value.paused || connectionIdentity(config.value) !== connection) return;
             const target = spaceId;
             if (native) {
-                const selected = store.codexProjectForSession(nativeSessionId);
+                const selected = store.sidebarForSession(agentType,nativeSessionId,identity.parentNativeSessionId);
                 if (selected?.id !== native.id || selected.root !== native.root) return;
             }
             const current = store.memory.get(scopeId);

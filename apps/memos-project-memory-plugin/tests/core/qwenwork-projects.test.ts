@@ -183,7 +183,8 @@ test('the name sweep visits every installed adapter and never uses a session tit
     await service.projectNames.refresh();
     assert.deepEqual(new Set(catalog.mock.calls.map(call => call.arguments[0])), new Set(profiles.map(p => p.agentId)));
     for (const session of sessions) {
-        assert.equal(store.memory.get(session.objectId)?.name, session.agentType === agent ? '独立任务' : 'mw123',session.agentType);
+        if (session.agentType === 'antigravity-app') assert.equal(store.memory.get(session.objectId), undefined);
+        else assert.equal(store.memory.get(session.objectId)?.name, session.agentType === agent ? '独立任务' : 'mw123',session.agentType);
         assert.equal(store.session(session.id)?.title,'会话名称');
     }
 });
