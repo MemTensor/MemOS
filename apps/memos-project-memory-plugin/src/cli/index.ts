@@ -7,7 +7,9 @@ import { codexShellCommand } from '../adapters/codex-cli/shell.ts';
 import { hostShellCommand } from '../adapters/_shared/shell.ts';
 export { run } from './run.ts';
 const args = process.argv.slice(2);
-if (args[0] === 'mcp') {
+if (args[0] === 'doctor' || args[0] === 'restart') {
+    process.exitCode = await (await import('./local-service.ts')).runLocal(args);
+} else if (args[0] === 'mcp') {
     if (args.length === 1 || args.length === 3 && args[1] === '--agent') await (await import('../mcp/server.ts')).serveMcp(args[2]);
     else {
         process.stderr.write('Usage: memos mcp (stdio transport)\n');
@@ -20,6 +22,7 @@ if (args[0] === 'mcp') {
     try { format = outputOptions(args).format; } catch { /* run reports invalid output options. */ }
     if (result.status === 'HELP') {
         process.stdout.write(String((result.data as { text: string }).text));
+        if (args.every(arg => arg === '-h' || arg === '--help')) process.stdout.write((await import('./local-service.ts')).serviceHelp);
     } else if (format === 'text') {
         const { data, error } = result;
         const codes = [result.status, error?.httpStatus !== undefined && 'HTTP ' + error.httpStatus,

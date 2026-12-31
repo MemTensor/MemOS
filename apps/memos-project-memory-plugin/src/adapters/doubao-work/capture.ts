@@ -20,19 +20,27 @@ function turnRows(assignment: string, trajectory: string, startedAt: number, end
   // Only complete, newline-committed records establish a turn boundary.
   if (trajectory && !trajectory.endsWith('\n')) return;
   const lines = trajectory ? trajectory.trimEnd().split('\n').map(line => sourceRow(object(JSON.parse(line)))) : [];
-  if (requests.some((r,i) => !r.text || !Number.isFinite(r.time) || i > 0 && r.time <= requests[i-1].time)) return;
+  if (requests.some(r => !r.text || !Number.isFinite(r.time))) return;
   // Legacy started_at_ms is the heading time. New send timestamps precede
   // assignment creation. Only a single heading inside a completed turn is safe.
-  let index = requests.findIndex(r => r.time === startedAt);
-  if (index < 0) {
-    if (endedAt === undefined) return;
-    index = requests.findIndex(r => r.time > startedAt && r.time <= endedAt);
-    if (index < 0 || requests[index+1]?.time <= endedAt) return;
-  }
+  const end = requests.some(r => r.time === startedAt) ? startedAt : endedAt ?? startedAt;
+  const index = requests.findIndex(r => r.time >= startedAt && r.time <= end);
+  if (index < 0 || requests.some((r,i) => i < index ? r.time >= startedAt : i > index && r.time <= end)) return;
   const prompt = requests[index].text;
-  let group = 0;
+  let group = 0, offset = 0;
+  // Duplicate headings elsewhere can invalidate ordinal alignment. Resume only
+  // at a unique native user row, never by sorting headings or guessing an offset.
+  if (requests.some((r,i) => i > 0 && r.time <= requests[i-1].time)) {
+    if (requests.some((r,i) => i !== index && r.text === prompt)) return;
+    const anchors = lines.flatMap((r,i) => r.role === 'user' && typeof r.content === 'string' && r.content.trim() === prompt ? [i] : []);
+    if (anchors.length > 1 || index > 0 && anchors.length !== 1) return;
+    offset = anchors[0] ?? 0;
+    if (index > 0) group = index - 1;
+    else if (offset !== 0) return;
+  }
   const selected: Message[] = [{ role: 'user', content: prompt }];
-  for (const [ordinal, row] of lines.entries()) {
+  for (let ordinal = offset; ordinal < lines.length; ordinal++) {
+    const row = lines[ordinal];
     if (row.role === 'user') {
       const text = typeof row.content === 'string' ? row.content.trim() : undefined;
       // The native journal may omit the very first user row. Identical opening

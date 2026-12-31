@@ -102,6 +102,24 @@ input,select {
   overscroll-behavior:contain;
   font:inherit;
   font-size:13px}
+.dropdown-group .dropdown-option-detail { display:block; }
+.dropdown-group .dropdown-choice { scroll-margin-block-start:32px; }
+.dropdown-value .dropdown-source ~ .dropdown-option-detail::before { content:" · "; }
+.dropdown-group-label {
+  position:sticky;
+  top:-4px;
+  z-index:1;
+  padding:6px 12px;
+  color:#5547bb;
+  background:#f5f4ff;
+  border-radius:5px;
+  font-size:12px;
+  font-weight:600}
+.dropdown-source {
+  margin-inline-end:8px;
+  color:#5547bb;
+  font-size:12px;
+  font-weight:600}
 .dropdown-choice {
   position:relative;
   min-width:0;
@@ -468,6 +486,17 @@ main {
 @media(max-width:530px) {
   .pagination { gap:10px; }
   .pagination button { padding:8px 10px; font-size:13px; }
+}
+.section-retry:empty { display:none }
+.section-retry:not(:empty) { margin:8px 0; text-align:center }
+.action-error { color:#9f4c45; overflow-wrap:anywhere }
+#memories[inert] { visibility:hidden }
+.page[aria-busy="true"] :is(#project-list,#recent-sessions,#session-list,#agent-list):empty,
+:is(#memory-spaces,#memory-topics,#memory-entries)[aria-busy="true"] > .empty:empty {
+  min-height:88px;
+  border-radius:6px;
+  background:linear-gradient(#f1f3f7 0 0) 0 16px/55% 12px no-repeat,
+             linear-gradient(#f1f3f7 0 0) 0 44px/80% 12px no-repeat;
 }
 .notice {
   padding:12px 16px;
@@ -924,7 +953,7 @@ main:has(#sessions:not([hidden])) .topbar { margin-bottom:0; }
 #sessions .trace-toggle { flex:1; gap:12px; }
 #sessions .trace-toggle strong { font-size:15px; font-weight:600; flex-shrink:0; }
 #sessions .trace-toggle .trace-preview { flex:1; color:#4f4b5c; font-size:13px; }
-#sessions .trace-toggle[aria-expanded=true] .trace-preview, #sessions .trace-toggle[aria-expanded=false] .turn-status,
+#sessions .trace-toggle[aria-expanded=true] .trace-preview,
 #sessions .trace-toggle[aria-expanded=false] + .trace-execution-toggle { display:none; }
 #sessions .trace-toggle[aria-expanded=false] time { margin-left:auto; }
 #sessions .turn-status { background:var(--accent-soft); color:#6355ad; border-radius:5px; padding:2px 8px; font-size:11.5px; }

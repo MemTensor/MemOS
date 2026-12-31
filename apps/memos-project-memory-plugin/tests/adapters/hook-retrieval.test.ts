@@ -251,7 +251,7 @@ import { createLocalServer } from '../../src/server/http.ts';
   test('an expired mutation budget is a known pre-send failure and remains retryable', async t => {
     const home=await mkdtemp(join(tmpdir(),'pm-budget-presend-'));
     t.after(()=>rm(home,{recursive:true,force:true}));
-    const config=new Configuration(home);config.update({apiKey:'fixture'});
+    const config=new Configuration(home);config.update({baseUrl:'https://fixture.invalid/api/openmem/v1',apiKey:'fixture'});
     const client=new CloudClient(config);t.after(()=>client.close());
     let requests=0;
     t.mock.method(globalThis,'fetch',async()=>{requests++;throw new Error('must not send');});

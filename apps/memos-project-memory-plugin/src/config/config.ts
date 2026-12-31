@@ -6,8 +6,9 @@ import { join } from 'node:path';
 import { booleanValue, cloudCliConfiguration, personalDefaults } from './cloud-cli.ts';
 type HistoryLookback = { count: number; unit: 'days' | 'months' };
 export interface Config {
+    // Stable input to the local connection ID. Renaming the cloud user must preserve bindings.
     userId: string;
-    // Project writes only. Changing this label must not change the connection or recall identity.
+    // Current user_id for cloud requests, shared by CLI, MCP and automatic capture/recall.
     uploadUserId: string;
     installationId: string;
     baseUrl: string;
@@ -19,15 +20,12 @@ export interface Config {
     historyLookback: HistoryLookback;
     historyTurnLimit: number;
 }
-const defaultDomain = 'https://memos.memtensor.cn/api';
 const defaultPrefix = '/openmem/v1';
-const defaultBaseUrl = defaultDomain + defaultPrefix;
-const legacySetupBaseUrl = 'https://memos.example.invalid/api/openmem/v1';
-export const defaultUploadMaxTokens = 17500;
+export const defaultUploadMaxTokens = 38000;
 // Up to 92 days can fit into three calendar months. Binding time determines the exact cap.
-const historyLimits = { days: 92, months: 3, turns: 50_000 } as const;
+export const historyLimits = { days: 92, months: 3, turns: 50_000 } as const;
 
-function validUploadUserId(value: unknown): value is string {
+export function validUploadUserId(value: unknown): value is string {
     return typeof value === 'string' && /^[A-Za-z0-9_-]{1,20}$/.test(value);
 }
 function validLookback(range: HistoryLookback | null | undefined): boolean {
@@ -61,13 +59,17 @@ export function connectionError(config: Config): string | undefined {
 type SavedConfig = Config & { cloudCliImported?: boolean; uploadPauses?: { start: number; end?: number }[]; identityMigration?: { previous: string; next: string } };
 function serviceUrl(input: string): string {
     if (typeof input !== 'string') throw new Error('Invalid service URL');
+    if (!input.trim()) return '';
     const url = new URL(input);
     if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash)
         throw new Error('Service URL must use HTTP or HTTPS without embedded credentials, query, or fragment');
+    // Older releases wrote a non-routable setup placeholder for imported keys.
+    if (url.hostname === 'memos.example.invalid' && url.pathname.replace(/\/+$/, '') === '/api/openmem/v1') return '';
     return url.href.replace(/\/+$/, '');
 }
 export function unifiedUrl(domain: string, prefix: string): string {
     const base = serviceUrl(domain);
+    if (!base) return '';
     if (typeof prefix !== 'string' || prefix && (!prefix.startsWith('/') || prefix.startsWith('//') || /[?#\\]/.test(prefix)))
         throw new Error('MEMOS_API_PREFIX must be a path prefix starting with /');
     let decoded: string;
@@ -90,11 +92,9 @@ export class Configuration {
         mkdirSync(directory, { recursive: true, mode: 0o700 });
         this.path = join(directory, 'config.json');
         const hasSavedConfig = existsSync(this.path);
-        const saved: SavedConfig & { personalBaseUrl?: string; apiMode?: unknown; cloudProjectId?: unknown; uploadMaxBytes?: unknown; historyUploadConfirmCount?: unknown } = hasSavedConfig ? JSON.parse(readFileSync(this.path, 'utf8')) : { userId: 'memos-cli', installationId: randomUUID(), baseUrl: defaultBaseUrl, apiKey: '', paused: false };
+        const saved: SavedConfig & { personalBaseUrl?: string; apiMode?: unknown; cloudProjectId?: unknown; uploadMaxBytes?: unknown; historyUploadConfirmCount?: unknown } = hasSavedConfig ? JSON.parse(readFileSync(this.path, 'utf8')) : { userId: 'memos-cli', installationId: randomUUID(), baseUrl: '', apiKey: '', paused: false };
         const hadSplitAddress = Object.hasOwn(saved, 'personalBaseUrl');
-        if (hadSplitAddress) {
-            saved.baseUrl = legacySetupBaseUrl;
-        }
+        saved.baseUrl = hadSplitAddress ? '' : serviceUrl(saved.baseUrl ?? '');
         delete saved.personalBaseUrl;
         delete saved.apiMode;
         delete saved.cloudProjectId;
@@ -108,11 +108,7 @@ export class Configuration {
         this.value.installationId ||= randomUUID();
         this.value.authMode ??= 'token';
         this.value.apiKey ??= '';
-        if (migrateCloudCli && !this.value.apiKey && legacy.apiKey) {
-            this.value.apiKey = legacy.apiKey;
-            // Keep the setup address for an imported Key whose cloud endpoint was not verified.
-            if (!hasSavedConfig) this.value.baseUrl = legacySetupBaseUrl;
-        }
+        if (migrateCloudCli && !this.value.apiKey && legacy.apiKey) this.value.apiKey = legacy.apiKey;
         this.value.cloudCliImported = true;
         this.value.personalDefaults = { ...legacy.defaults, ...this.value.personalDefaults };
         this.value.uploadMaxTokens ??= defaultUploadMaxTokens;
@@ -135,8 +131,8 @@ export class Configuration {
         const result = structuredClone(value), env = this.env;
         result.userId = 'memos-cli';
         if (env.MEMOS_BASE_URL !== undefined || env.MEMOS_API_PREFIX !== undefined) {
-            result.baseUrl = unifiedUrl(env.MEMOS_BASE_URL ?? defaultDomain, env.MEMOS_API_PREFIX ?? defaultPrefix);
-        } else result.baseUrl = serviceUrl(result.baseUrl);
+            result.baseUrl = unifiedUrl(env.MEMOS_BASE_URL ?? result.baseUrl, env.MEMOS_API_PREFIX ?? defaultPrefix);
+        }
         if (env.MEMOS_API_KEY) {
             if (/[\r\n]/.test(env.MEMOS_API_KEY)) throw new Error('Invalid API key');
             result.apiKey = env.MEMOS_API_KEY;
@@ -179,6 +175,25 @@ export class Configuration {
             renameSync(temporary, this.path);
         } finally { rmSync(temporary, { force: true }); }
     }
+    private diskConnection(input: { baseUrl?: string; apiKey?: string } = {}) {
+        const saved = JSON.parse(readFileSync(this.path, 'utf8'));
+        if (!saved || typeof saved !== 'object' || Array.isArray(saved)) throw new Error('Invalid configuration');
+        const apiKey = input.apiKey !== undefined ? input.apiKey : saved.apiKey ?? '';
+        if (typeof apiKey !== 'string' || /[\r\n]/.test(apiKey)) throw new Error('Invalid API key');
+        return { baseUrl: serviceUrl(input.baseUrl !== undefined ? input.baseUrl : saved.baseUrl ?? ''), apiKey };
+    }
+    // Load both fields from one snapshot. Never rewrite an editor's file from the watcher.
+    reloadConnection() {
+        const { baseUrl, apiKey } = this.diskConnection();
+        if (baseUrl === this.persisted.baseUrl && apiKey === this.persisted.apiKey) return false;
+        const next = { ...this.persisted, baseUrl, apiKey };
+        const effective = this.effective(next);
+        this.persisted = next;
+        if (effective.baseUrl === this.value.baseUrl && effective.apiKey === this.value.apiKey) return false;
+        this.value = effective;
+        this.revision++;
+        return true;
+    }
     update(input: {
         baseUrl?: string;
         personalDefaults?: Record<string, unknown>;
@@ -198,7 +213,8 @@ export class Configuration {
             throw new Error('History time range exceeds the allowed range');
         if (input.historyTurnLimit !== undefined && !validTurnLimit(input.historyTurnLimit))
             throw new Error('History turn count exceeds the allowed range');
-        const next = structuredClone(this.persisted);
+        // A settings save can arrive before the filesystem notification.
+        const next = { ...structuredClone(this.persisted), ...this.diskConnection(input) };
         if (input.uploadUserId !== undefined) {
             if (!validUploadUserId(input.uploadUserId)) throw new Error('Upload username must contain 1-20 English letters, digits, hyphens or underscores');
             next.uploadUserId = input.uploadUserId;
@@ -207,14 +223,7 @@ export class Configuration {
             if (!['none', 'token', 'bearer'].includes(input.authMode)) throw new Error('Unknown authentication mode');
             next.authMode = input.authMode;
         }
-        if (input.baseUrl !== undefined) {
-            next.baseUrl = serviceUrl(input.baseUrl);
-        }
         if (input.personalDefaults !== undefined) next.personalDefaults = { ...next.personalDefaults, ...personalDefaults(input.personalDefaults) };
-        if (input.apiKey !== undefined) {
-            if (typeof input.apiKey !== 'string' || /[\r\n]/.test(input.apiKey)) throw new Error('Invalid API key');
-            next.apiKey = input.apiKey;
-        }
         if (input.paused !== undefined && !!input.paused !== next.paused) {
             next.paused = !!input.paused;
             const time = Date.now();
@@ -232,5 +241,5 @@ export class Configuration {
         this.revision++;
         return this.public();
     }
-    public() { const { apiKey, installationId: _installationId, uploadPauses: _pauses, identityMigration: _migration, cloudCliImported: _imported, ...rest } = this.value; const error = connectionError(this.value); return { ...rest, historyLimits, keyConfigured: !!apiKey, apiKeyLength: Array.from(apiKey).length, connectionConfigured: !error, connectionError: error ?? null }; }
+    public() { const { apiKey, installationId: _installationId, uploadPauses: _pauses, identityMigration: _migration, cloudCliImported: _imported, ...rest } = this.value; const error = connectionError(this.value); return { ...rest, userId: rest.uploadUserId, historyLimits, keyConfigured: !!apiKey, apiKeyLength: Array.from(apiKey).length, connectionConfigured: !error, connectionError: error ?? null }; }
 }

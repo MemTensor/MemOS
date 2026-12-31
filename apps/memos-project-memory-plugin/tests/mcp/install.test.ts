@@ -56,6 +56,8 @@ test('each Agent installs CLI Skills without MCP instructions and retains its ow
  t.after(()=>{process.env.PATH=original;});
  await writeFile(join(root,'agent'),"#!/bin/sh\necho 2026.12.03-abcdef0\n",{mode:0o755});
  await writeFile(join(root,'kimi'),"#!/bin/sh\necho 2.8.1\n",{mode:0o755});
+ await writeFile(join(root,'opencode'),'#!/bin/sh\necho 1.19.6\n',{mode:0o755});
+ await writeFile(join(root,'opencode-v2'),'#!/bin/sh\necho 2.3.2\n',{mode:0o755});
  await writeFile(join(root,'workbuddy'),"#!/bin/sh\necho 5.13.1\n",{mode:0o755});
  process.env.PATH=root;
  for(const profile of profiles){
@@ -92,6 +94,8 @@ test('each Agent installs CLI Skills without MCP instructions and retains its ow
 });
 test('OpenCode retains the active JSONC file and refuses foreign or modified ownership',async t=>{
  const home=await mkdtemp('/tmp/memos-jsonc-owner-');t.after(()=>rm(home,{recursive:true,force:true}));
+ const oldPath=process.env.PATH;process.env.PATH=home;t.after(()=>{process.env.PATH=oldPath;});
+ await writeFile(join(home,'opencode'),'#!/bin/sh\necho 1.19.6\n',{mode:0o755});
  const directory=join(home,'.config/opencode');await mkdir(directory,{recursive:true});
  const path=join(directory,'opencode.jsonc');const original='{\n// keep user settings\n"mcp":{"other":{"command":["user"]},},\n}';await writeFile(path,original);
  await installAdapter('opencode-v1',{home,cwd:home});

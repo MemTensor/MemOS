@@ -55,7 +55,6 @@ export function personalDefaults(input: unknown): Record<string, unknown> {
     if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('Personal memory defaults must be an object');
     const result: Record<string, unknown> = {};
     for (const [key, value] of Object.entries(input)) {
-        if (key === 'user_id' && value === 'memos-cli') continue;
         if (!defaultKeys.has(key)) throw new Error('Unsupported personal memory default setting');
         if (key === 'multi_view_enabled') result[key] = booleanValue(value);
         else {

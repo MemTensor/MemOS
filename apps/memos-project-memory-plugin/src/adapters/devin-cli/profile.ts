@@ -13,3 +13,5 @@ export const profile: AdapterProfile = {
   "limitations": ["Only host-provided session records are captured; full Agent replies may be unavailable."],
   "configPath": ".config/devin/config.json"
 };
+
+export const events = ['SessionStart', 'UserPromptSubmit', 'PostToolUse', 'Stop', 'SessionEnd', 'PostCompaction'];

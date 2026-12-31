@@ -6,36 +6,39 @@ import { rememberHistoryDownload } from '../../src/storage/history-downloads.ts'
 import { Deliveries } from '../../src/storage/deliveries.ts';
 import { matchingReceipt, restoreUploadFragments } from '../../src/cloud/upload-capacity.ts';
 
-function fixture(t: TestContext, partial: boolean, legacy = false, recoveredTime = false) {
+function fixture(t: TestContext, partial: boolean, variant?: 'legacy' | 'untimed' | 'command') {
     const store = new Store(':memory:');
+    const agentType = variant === 'command' ? 'claude-code' : 'workbuddy';
     t.after(() => store.close());
     const deliveries = new Deliveries(store);
     const url = 'http://fixture', nativeSessionId = 'session', sourceId = 'result';
     store.setSpaceDomains(url, 'A', ['编程']);
-    const { scopeId } = store.bindProject('project', '/project', 'A', url, 'workbuddy');
-    const session = store.registerSession({ agentType: 'workbuddy', nativeSessionId, cwd: '/project' });
+    const { scopeId } = store.bindProject('project', '/project', 'A', url, agentType);
+    const session = store.registerSession({ agentType, nativeSessionId, cwd: '/project' });
     const turn = store.startTurn(session.id, 'turn', false);
     const text = JSON.stringify({ path: 'C:\\docs\\data', value: '中文 "quoted"'.repeat(50) });
     const output = { type: 'text', text: JSON.stringify([{ type: 'text', text }]) };
-    const raw = { type: 'function_call_result', toolOutputKind: 'object' };
-    const message = { role: 'tool', tool_call_id: 'c', name: 'mcp__memos_project_memory__get_memory',
-        content: JSON.stringify(output), chat_time: '2026-01-01T00:00:00.000Z' };
+    const raw = variant === 'command' ? {} : { type: 'function_call_result', toolOutputKind: 'object' };
+    const message = { role: 'tool', tool_call_id: 'c', chat_time: '2026-01-01T00:00:00.000Z',
+        ...(variant === 'command' ? { content: text, exit_code: 7 }
+            : { name: 'mcp__memos_project_memory__get_memory', content: JSON.stringify(output) }) };
     const conversationId = String(turn.id);
     store.db.prepare('INSERT INTO traces(sessionId,conversationId,sourceId,raw,message,createdAt) VALUES(?,?,?,?,?,?)')
         .run(session.id, conversationId, sourceId, JSON.stringify(raw), JSON.stringify(message), '2000-01-01T00:00:00.000Z');
     store.db.prepare('UPDATE turns SET completedAt=? WHERE id=?').run(message.chat_time, conversationId);
     const record = { nativeSessionId, sourceId, replay: { sourceId, conversationId, raw, message } };
-    const queue = (space: string) => [...deliveries.sessionHistoryBatches(scopeId, space, nativeSessionId, [record], true)]
+    const queue = (space: string) => [...deliveries.sessionHistoryBatches(scopeId, space, nativeSessionId, [record])]
         .filter(id => typeof id === 'string').flatMap(id => store.batch(id)!.messages);
 
     // Freeze the actual pre-upgrade wire layout, including its original offsets and digest.
     const initial = queue('A');
     assert.equal(initial.length, 1);
+    if (variant === 'command') assert.equal(JSON.parse(String(initial[0]!.content)).exit_code, 7);
     const previous: Message = { ...initial[0]!, content: message.content };
-    if (recoveredTime) delete previous.chat_time;
+    if (variant === 'untimed') delete previous.chat_time;
     const received: Message = partial ? matchingReceipt(previous, 0, 147)! : previous;
     const target = deliveries.nextPending()!;
-    if (legacy) {
+    if (variant === 'legacy') {
         delete received.id;
         delete received.chat_time;
     }
@@ -66,9 +69,8 @@ for (const expired of [false, true]) for (const partial of [false, true]) {
             assert.deepEqual(JSON.parse(String(store.row('SELECT message FROM traces')!.message)), message);
         }
         store.bind(scopeId, 'B', url);
-        const other = queue('B');
-        assert.deepEqual(restoreUploadFragments(other), [{ ...previous, content: text }]);
-        assert.deepEqual(queue('B'), []);
+        assert.deepEqual(queue('B'),[]);
+
     });
 }
 
@@ -82,7 +84,7 @@ test('an earlier tool result with the same ID cannot suppress a corrected body',
 });
 
 test('pre-metadata snapshots still cover a wrapped result before and after retention', t => {
-    const { store, deliveries, queue } = fixture(t, false, true);
+    const { store, deliveries, queue } = fixture(t, false, 'legacy');
     assert.deepEqual(queue('A'), []);
     assert.equal(store.expireLiveTraces(deliveries), 1);
     assert.deepEqual(queue('A'), []);
@@ -106,12 +108,12 @@ test('both receipt layouts suppress downloaded history before comparing the body
         .run(JSON.stringify([{ ...previous, content: wrap(marker) }]), target.batchId);
     assert.deepEqual(queue('A'), []);
     store.bind(scopeId, 'B', url);
-    assert.deepEqual(queue('B'), [{ ...previous, content: JSON.stringify(marker) }]);
+    assert.deepEqual(queue('B'),[]);
 });
 
 for (const expired of [false, true]) for (const partial of [false, true]) {
     test(`a recovered host timestamp preserves ${partial ? 'partial' : 'complete'} coverage with ${expired ? 'digest' : 'snapshot'}`, t => {
-        const { store, deliveries, queue, previous, received, message } = fixture(t, partial, false, true);
+        const { store, deliveries, queue, previous, received, message } = fixture(t, partial, 'untimed');
         if (expired) {
             const original: Message = { ...message };
             delete original.chat_time;
@@ -123,6 +125,17 @@ for (const expired of [false, true]) for (const partial of [false, true]) {
             assert.equal(remaining.map(m => m.content).join(''), String(previous.content).slice(147));
             assert.deepEqual(restoreUploadFragments([received, ...remaining]), [previous]);
         } else assert.deepEqual(remaining, []);
+        assert.deepEqual(queue('A'), []);
+    });
+}
+
+for (const expired of [false, true]) for (const partial of [false, true]) {
+    test(`pre-upgrade exit code coverage survives ${expired ? 'retention' : 'a frozen batch'} (${partial ? 'partial' : 'full'})`, t => {
+        const { store, deliveries, queue, previous, received } = fixture(t, partial, 'command');
+        if (expired) assert.equal(store.expireLiveTraces(deliveries), 1);
+        const remaining = queue('A');
+        if (partial) assert.deepEqual(restoreUploadFragments([received, ...remaining]), [previous]);
+        else assert.deepEqual(remaining, []);
         assert.deepEqual(queue('A'), []);
     });
 }

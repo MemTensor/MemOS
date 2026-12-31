@@ -61,10 +61,13 @@ CREATE TABLE IF NOT EXISTS creation_upload_grants(
             || typeof input.cwd !== 'string' || !isAbsolute(input.cwd)
             || !['session-start', 'turn-start', 'trace-available', 'turn-end', 'session-end'].includes(input.event))
             throw new Error('Creation context lacks reliable host identity or a project directory');
-        const known = this.store.row('SELECT cwd FROM sessions WHERE agentType=? AND nativeSessionId=?', input.agentType, input.nativeSessionId);
+        const observed = !input.parentNativeSessionId && (input.event === 'session-start' || input.event === 'turn-start')
+            ? this.store.observeDirectory(input.agentType,input.cwd,input.nativeSessionId) : undefined;
+        const known = this.store.row('SELECT s.cwd,COALESCE(a.projectId,t.projectId) AS projectId FROM sessions s JOIN tasks t ON t.id=s.taskId LEFT JOIN project_agents a ON a.id=s.objectId WHERE s.agentType=? AND s.nativeSessionId=?', input.agentType, input.nativeSessionId);
         const parent = typeof input.parentNativeSessionId === 'string' ? this.store.row('SELECT cwd FROM create_hosts WHERE agentType=? AND nativeSessionId=?', input.agentType, input.parentNativeSessionId) : undefined;
-        this.store.db.prepare('INSERT OR IGNORE INTO create_hosts(agentType,nativeSessionId,cwd,parentNativeSessionId) VALUES(?,?,?,?)')
-            .run(input.agentType, input.nativeSessionId, String(parent?.cwd ?? known?.cwd ?? resolve(input.cwd)), input.parentNativeSessionId ?? null);
+        const root = observed && (!known || known.projectId === observed.id) ? observed.root : known?.cwd;
+        this.store.db.prepare('INSERT OR IGNORE INTO create_hosts(agentType,nativeSessionId,cwd,parentNativeSessionId,receivedAt) VALUES(?,?,?,?,?)')
+            .run(input.agentType, input.nativeSessionId, String(parent?.cwd ?? root ?? resolve(input.cwd)), input.parentNativeSessionId ?? null, new Date().toISOString());
         const host = this.store.row('SELECT cwd FROM create_hosts WHERE agentType=? AND nativeSessionId=?', input.agentType, input.nativeSessionId)!;
         const key = input.nativeTurnId ?? input.turnKey;
         if (input.event === 'turn-start') {
@@ -75,6 +78,11 @@ CREATE TABLE IF NOT EXISTS creation_upload_grants(
                 const time = input.createdAt && Number.isFinite(Date.parse(input.createdAt)) ? new Date(input.createdAt).toISOString() : new Date().toISOString();
                 const latest = this.store.row('SELECT startedAt FROM create_contexts WHERE agentType=? AND nativeSessionId=? ORDER BY startedAt DESC LIMIT 1', input.agentType, input.nativeSessionId);
                 if (latest && time < String(latest.startedAt)) return { createContext: '' };
+                if (!input.parentNativeSessionId && (input.agentType !== 'codex-cli' || observed)) {
+                    host.cwd = observed?.root ?? resolve(input.cwd);
+                    this.store.db.prepare('UPDATE create_hosts SET cwd=?,overviewDelivered=0 WHERE agentType=? AND nativeSessionId=? AND cwd<>?')
+                        .run(String(host.cwd),input.agentType,input.nativeSessionId,String(host.cwd));
+                }
                 this.store.db.prepare('UPDATE create_contexts SET current=0,endedAt=COALESCE(endedAt,?) WHERE agentType=? AND nativeSessionId=? AND endedAt IS NULL').run(time, input.agentType, input.nativeSessionId);
                 this.store.db.prepare('INSERT INTO create_contexts(token,agentType,nativeSessionId,cwd,nativeTurnId,startedAt,nativeAnswerId) VALUES(?,?,?,?,?,?,?)')
                     .run(randomUUID(), input.agentType, input.nativeSessionId, String(host.cwd), key, time, nativeAnswerId ?? null);
@@ -108,7 +116,7 @@ CREATE TABLE IF NOT EXISTS creation_upload_grants(
         const scope = this.store.memory.resolve(context.agentType, context.cwd, true, context.nativeSessionId);
         if (!scope) return;
         const session = this.store.registerSession(context);
-        if (session.objectId !== scope.id || session.cwd !== scope.root) return;
+        if (session.objectId !== scope.id || !this.store.memory.ownsDirectory(session,scope)) return;
         return { sessionId: session.id, conversationId: this.store.startTurn(session.id, context.nativeTurnId).id };
     }
     private turnIdentity(sessionId: string, conversationId: string) {
@@ -130,7 +138,7 @@ CREATE TABLE IF NOT EXISTS creation_upload_grants(
     }
     granted(sessionId: string, conversationId: string, spaceId: string) {
         return !!this.store.row(`SELECT 1 FROM sessions s JOIN turns u ON u.sessionId=s.id
-            JOIN creation_upload_grants g ON g.scopeId=s.objectId AND g.nativeSessionId=s.nativeSessionId
+            JOIN creation_upload_grants g ON g.scopeId=coalesce(u.scopeId,s.objectId) AND g.nativeSessionId=s.nativeSessionId
             JOIN bindings b ON b.objectId=g.scopeId AND b.spaceId=g.spaceId
                 AND b.connectionId=g.connectionId AND b.boundAt=g.boundAt
             WHERE s.id=? AND u.id=? AND g.spaceId=? AND u.nativeKey=turn_key(g.nativeTurnId)`,sessionId,conversationId,spaceId);
@@ -141,7 +149,8 @@ CREATE TABLE IF NOT EXISTS creation_upload_grants(
         this.store.db.prepare('INSERT OR REPLACE INTO create_space_boundaries(scopeId,spaceId,baseUrl,connectionId,startedAfter) VALUES(?,?,?,?,?)').run(scopeId, spaceId, baseUrl, String(binding.connectionId), String(binding.boundAt));
     }
     liveRowsAllowed(sessionId: string, spaceId: string, baseUrl: string, rows: { conversationId?: unknown }[]): boolean {
-        const session = this.store.session(sessionId);
+        const first = rows[0]?.conversationId;
+        const session = this.store.session(sessionId,typeof first === 'string' ? first : undefined);
         if (!session) return false;
         const boundary = this.store.row('SELECT startedAfter FROM create_space_boundaries WHERE scopeId=? AND spaceId=? AND connectionId=?', session.objectId, spaceId, this.store.connectionId(baseUrl));
         const ids = new Set(rows.map(row => row.conversationId));

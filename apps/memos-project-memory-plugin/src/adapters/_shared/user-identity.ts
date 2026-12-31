@@ -1,3 +1,5 @@
+import { antigravityUserId } from '../antigravity-cli/hooks.ts';
+import { qwenWorkSession, qwenWorkUserId } from '../qwenwork-cn/engine.ts';
 import { createReadStream } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { object, textField } from './transcript.ts';
@@ -16,20 +18,17 @@ function nativeUser(value: unknown, agentType: string): Record<string, unknown> 
 }
 
 /** Project IDs, role and source metadata only; task text is never normalized or returned. */
-export function userIdentity(value: unknown, agentType = 'antigravity-cli'): UserIdentity | undefined {
-  const raw = object(value), message = object(raw.message), payload = object(raw.payload), user = nativeUser(value, agentType);
-  if (!user) return;
-  const id = textField(raw, 'uuid', 'id', 'message_id', 'messageId') ?? textField(message, 'id') ?? textField(payload, 'id');
-  const nativeTurnId = agentType === 'qwenwork-cn'
-    ? (textField(raw, 'promptId') && textField(raw, 'uuid') ? `qwenwork-cn:user:${raw.uuid}` : undefined)
-    : textField(raw, 'turn_id', 'prompt_id', 'generation_id', 'turnId') ?? textField(payload, 'turn_id')
-    ?? (id ? `antigravity:user:${id}` : undefined);
+export function userIdentity(value: unknown, agentType: string): UserIdentity | undefined {
+  if (!nativeUser(value,agentType)) return;
+  const raw = object(value);
+  const nativeTurnId = agentType === 'qwenwork-cn' ? qwenWorkUserId(raw)
+    : agentType === 'antigravity-cli' ? antigravityUserId(raw) : undefined;
   if (!nativeTurnId) return;
   return { nativeTurnId };
 }
 
 /** The Hook supplies the exact source path; no recency discovery or body cache is used. */
-export async function readUserIdentity(path: string, nativeSessionId: string, agentType = 'antigravity-cli'): Promise<UserIdentity | undefined> {
+export async function readUserIdentity(path: string, nativeSessionId: string, agentType: string): Promise<UserIdentity | undefined> {
   const stream = createReadStream(path, { encoding: 'utf8' });
   const lines = createInterface({ input: stream, crlfDelay: Infinity });
   let latest: UserIdentity | undefined;
@@ -40,7 +39,7 @@ export async function readUserIdentity(path: string, nativeSessionId: string, ag
       const headerId = raw.type === 'session' ? textField(raw, 'id', 'session_id')
         : raw.type === 'session_meta' ? textField(payload, 'id', 'session_id') : undefined;
       if (headerId && headerId !== nativeSessionId) return;
-      if (agentType === 'qwenwork-cn' && raw.sessionId !== nativeSessionId) return;
+      if (agentType === 'qwenwork-cn' && !qwenWorkSession(raw,nativeSessionId)) return;
       // An unidentifiable newer user invalidates older candidates; no recency guess.
       if (nativeUser(raw, agentType)) latest = userIdentity(raw, agentType);
     }

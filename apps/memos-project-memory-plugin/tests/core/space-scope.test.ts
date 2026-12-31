@@ -230,13 +230,13 @@ import { createLocalServer } from '../../src/server/http.ts';
 
   test('dialog unbind removes a directory Space from all Agent associations atomically', async t => {
       const f = await fixture(t);
-      const unbind = f.service.store.unbind.bind(f.service.store);
-      let attempts = 0;
-      f.service.store.unbind = (...args) => { if (++attempts === 2) throw new Error('fixture failure'); return unbind(...args); };
+      f.service.store.db.exec(`CREATE TRIGGER fail_second_unbind BEFORE DELETE ON bindings
+        WHEN OLD.spaceId='shared' AND (SELECT count(*) FROM bindings WHERE spaceId='shared')=1
+        BEGIN SELECT RAISE(ABORT,'fixture failure'); END`);
       const input = { context: f.context, spaceId: 'shared' };
       assert.equal((await f.request<any>('/api/unbind-project', input)).status, 'UNAVAILABLE');
       assert.equal(f.service.store.rows("SELECT * FROM bindings WHERE spaceId='shared'").length, 2);
-      f.service.store.unbind = unbind;
+      f.service.store.db.exec('DROP TRIGGER fail_second_unbind');
       assert.equal((await f.request<any>('/api/unbind-project', input)).status, 'UNBOUND');
       assert.equal(f.service.store.rows("SELECT * FROM bindings WHERE spaceId='shared'").length, 0);
       const other = await f.request<any>('/api/unbind-project', { context: f.context, spaceId: 'other-agent' });

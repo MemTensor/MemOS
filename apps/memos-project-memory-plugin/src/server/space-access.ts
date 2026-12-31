@@ -4,6 +4,7 @@ import { connectionError } from '../config/config.ts';
 import type { Store } from '../storage/store.ts';
 
 const ttl = 5 * 60_000;
+const viewerListTtl = 60_000;
 const unavailable = (message: string): PersonalResult => ({ ok: false, status: 'UNAVAILABLE', data: null, error: { message } });
 
 // /list/space is an account-wide operation with no page selector. Never infer
@@ -40,6 +41,7 @@ export class SpaceAccess {
     private pending?: Promise<PersonalResult>;
     private generation = 0;
     private checked = 0;
+    private viewerList?: Map<string, string>;
     private connection = '';
     private stopped = false;
     private readonly receipts = new Set<string>();
@@ -60,6 +62,7 @@ export class SpaceAccess {
         this.createdDuringRead = undefined;
         this.generation++;
         this.checked = 0;
+        this.viewerList = undefined;
         this.pending = undefined;
         this.resetRevision = ++this.revision;
     }
@@ -105,6 +108,12 @@ export class SpaceAccess {
         const elapsed = Date.now() - this.checked;
         return this.connection === this.store.connectionId() && this.checked > 0 && elapsed >= 0 && elapsed < ttl;
     }
+    // This projection preserves account order. Reading it never renews the access check.
+    recentViewerSpaces() {
+        if (!this.viewerList || this.pending || this.store.suspendedSpaces.size || !this.fresh()
+            || Date.now() - this.checked >= viewerListTtl) return;
+        return Array.from(this.viewerList, ([space_id, space_name]) => ({ space_id, space_name }));
+    }
     currentSpaces() {
         if (!this.checked || this.connection !== this.store.connectionId()) return;
         return this.store.rows(`SELECT spaceId AS space_id,name AS space_name FROM space_names
@@ -145,12 +154,14 @@ export class SpaceAccess {
             name=excluded.name,accessStatus='accessible',checkedAt=excluded.checkedAt,deniedAt=NULL,lastErrorCode=NULL`)
             .run(this.store.connectionId(), id, name, Date.now());
         this.store.suspendedSpaces.delete(id);
+        this.viewerList?.set(id, name);
         this.receipts.add(id);
         this.createdDuringRead?.add(id);
     }
     refresh(stillCurrent?: () => Promise<boolean>): Promise<PersonalResult> {
         if (this.stopped) return Promise.resolve(unavailable('Service stopped'));
         if (this.pending) return this.pending;
+        this.viewerList = undefined;
         const generation = this.generation, connection = this.store.connectionId();
         // Only creations completed after the start of this read can be missing
         // from an otherwise valid snapshot. Protect them without skipping other revocations.
@@ -183,6 +194,9 @@ export class SpaceAccess {
             this.receipts.clear();
             this.checked = now;
             this.connection = connection;
+            // A concurrent creation can be newer than this snapshot. Recheck rather
+            // than treating an incomplete inventory as a cacheable account result.
+            if (!newer.size) this.viewerList = list;
             const resumed = this.store.suspendedSpaces.size > 0;
             this.store.suspendedSpaces.clear();
             this.invalidate(scopes.revoked, scopes.affected);

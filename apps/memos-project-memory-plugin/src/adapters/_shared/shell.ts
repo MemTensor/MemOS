@@ -39,6 +39,18 @@ export async function hostShellHook(agentType: string, name: string, input: unkn
     return adapter.update(tool, prefix + command);
 }
 
+// A parent session is not a call. Only an explicit child hook can disambiguate nesting.
+export function hasCodexShellConflict(env: NodeJS.ProcessEnv) {
+    const marked = env.MEMOS_PM_CODEX_CALL_ID !== undefined;
+    if (!marked && env.CLAUDE_CODE_SESSION_ID !== undefined) return true;
+    return routingEnvironmentKeys.some(key => {
+        if (key === 'CODEX_THREAD_ID' || env[key] === undefined) return false;
+        if (key === 'MEMOS_PM_BIND_SESSION' && marked)
+            return !shellAdapters.get('claude-code')?.boundSession?.(env)?.trim();
+        return true;
+    });
+}
+
 export async function hostShellCommand(args: string[], env: NodeJS.ProcessEnv, request: Request = local): Promise<CliResult | undefined> {
     const fail = (): CliResult => ({ ok: false, status: 'CONTEXT_MISSING', data: null,
         error: { message: missingShellContextMessage } });
@@ -62,8 +74,12 @@ export async function hostShellCommand(args: string[], env: NodeJS.ProcessEnv, r
     if (typeof agentType !== 'string' || typeof callId !== 'string' || !callId.trim()) return fail();
     const adapter = shellAdapters.get(agentType);
     if (!adapter || Object.keys(identity).sort().join(',') !== (adapter.boundSession ? 'agentType,callId' : 'agentType,callId,sessionId')) return fail();
+    if (agentType === 'claude-code' && env.MEMOS_PM_CODEX_CALL_ID !== undefined)
+        return { ok: false, status: 'CONTEXT_MISSING', data: null,
+            error: { code: 'CONTEXT_MISMATCH', message: 'Conflicting Claude Code and Codex tool calls.' } };
     const sessionId = adapter.boundSession ? adapter.boundSession(env) : identity.sessionId;
     if (typeof sessionId !== 'string' || !sessionId.trim() || routingEnvironmentKeys.some(key =>
-        key !== 'MEMOS_PM_TOOL_CALL' && !(adapter.boundSession && key === 'MEMOS_PM_BIND_SESSION') && env[key] !== undefined)) return fail();
+        key !== 'MEMOS_PM_TOOL_CALL' && !(adapter.boundSession && key === 'MEMOS_PM_BIND_SESSION') &&
+        !(agentType === 'claude-code' && key === 'CODEX_THREAD_ID') && env[key] !== undefined)) return fail();
     return redeem(agentType, sessionId, callId);
 }

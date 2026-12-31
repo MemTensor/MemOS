@@ -47,7 +47,10 @@ function configureBoundAgents(store: Storage, home: string) {
 export class PluginService extends Service {
     constructor(dataDir: string, options: ConstructorParameters<typeof Service>[1] = {}) {
         const home = options.home ?? join(dataDir, 'fixture-agent-home');
+        const fresh = !existsSync(join(dataDir, 'config.json'));
         super(dataDir, { ...options, home });
+        // These fixtures represent an installed service. Preserve saved addresses on reopen.
+        if (fresh && !this.config.value.baseUrl) this.configure({ baseUrl: 'https://fixture.invalid/api/openmem/v1' });
         configureBoundAgents(this.store, home);
     }
 }

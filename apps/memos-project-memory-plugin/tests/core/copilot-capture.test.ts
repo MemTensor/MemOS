@@ -277,3 +277,52 @@ test('Copilot rejects overlapping submission invocations instead of selecting th
   await f.save();
   await assert.rejects(f.replay(stop), /提交调用记录重叠/);
 });
+
+test('Copilot retains both failure details and partial output, with mirror events counted only once',async t=>{
+  const f=await fixture(t);await f.prompt('u');
+  const result={content:'partial output'},error={code:'E_TIMEOUT',message:'timed out'};
+  f.add('tool.execution_start',{toolCallId:'root',toolName:'run',arguments:{}});
+  f.add('external_tool.requested',{requestId:'mirror',toolCallId:'root'});
+  f.add('external_tool.completed',{requestId:'mirror',result});
+  f.add('tool.execution_complete',{toolCallId:'root',success:false,result,error});
+  f.answer('u','done');
+  const replay=await f.replay(await f.stop());
+  const tools=replay.records!.filter(r=>r.message?.role==='tool');
+  assert.equal(tools.length,1);
+  assert.equal(tools[0].message!.isError,true);
+  assert.deepEqual(JSON.parse(String(tools[0].message!.content)),{result,error});
+});
+
+test('Copilot separates parallel child tools from each other and from the parent answer',async t=>{
+  const f=await fixture(t);await f.prompt('u');
+  const child=(agentId:string,type:string,data:unknown)=>{f.add(type,data);f.rows.at(-1)!.agentId=agentId;};
+  for(const id of ['alpha','beta']){
+    f.add('tool.execution_start',{toolCallId:id,toolName:'task',arguments:{}});
+    child('worker-'+id,'subagent.started',{toolCallId:id,agentName:'explore'});
+    child('worker-'+id,'assistant.message',{content:'',toolRequests:[{toolCallId:'same',name:'read',arguments:{}}]});
+    child('worker-'+id,'tool.execution_start',{toolCallId:'same',toolName:'read',arguments:{}});
+  }
+  for(const id of ['beta','alpha']){
+    child('worker-'+id,'tool.execution_complete',{toolCallId:'same',success:true,result:{content:'output-'+id}});
+    child('worker-'+id,'assistant.message',{content:'report-'+id});
+    child('worker-'+id,'subagent.completed',{toolCallId:id});
+    f.add('tool.execution_complete',{toolCallId:id,success:true,result:{content:'done-'+id}});
+  }
+  child('unowned','assistant.message',{content:'unverified child'});
+  f.answer('u','main answer');
+  const results=(await f.replay(await f.stop())).records!;
+  const tools=results.filter(r=>r.message?.role==='tool');
+  assert.equal(tools.length,4);
+  assert.equal(new Set(tools.map(r=>r.message!.tool_call_id)).size,4);
+  for(const id of ['alpha','beta']){
+    const own=results.filter(r=>r.message?.role_id==='worker-'+id);
+    assert.ok(own.length>=2);
+    assert.ok(own.every(r=>r.message?.parentToolCallId===id));
+    const tool=own.find(r=>r.message!.role==='tool')!.message!;
+    assert.match(String(tool.content),new RegExp('output-'+id));
+    assert.equal((own.find(r=>r.message!.tool_calls)?.message!.tool_calls?.[0] as any).id,tool.tool_call_id);
+  }
+  assert.equal(results.at(-1)!.message!.content,'main answer');
+  assert.doesNotMatch(JSON.stringify(results),/unverified child/);
+  for(const r of results)assert.equal(r.message!.chat_time,(r.raw as any).timestamp);
+});

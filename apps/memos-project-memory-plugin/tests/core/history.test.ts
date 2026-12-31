@@ -47,7 +47,7 @@ import { captureUploads } from '../helpers/capture-uploads.ts';
       assert.equal(store.row("SELECT COUNT(*) n FROM traces WHERE json_type(message,'$.chat_time') IS NOT NULL")!.n, 2);
   });
 
-  for (const kind of ['live', 'history']) test(`Space receipts deduplicate ${kind} messages across rebinds without suppressing a different Space`, t => {
+  for (const kind of ['live', 'history']) test(`Space receipts deduplicate ${kind} messages across rebinds and prevent reassignment to a different Space`, t => {
       const {store, deliveries, scopeId, append, batch} = fixture(t);
       const first = Array.from({length: 10}, (_, i) => append('old-' + i, 'old ' + i, '2026-12-01T09:00:00.000Z'));
       const [accepted] = batch(first);
@@ -62,8 +62,7 @@ import { captureUploads } from '../helpers/capture-uploads.ts';
       assert.deepEqual(batch(catalog), [], 'pending receipts also prevent duplicate queueing');
       store.bind(scopeId, 'B', 'http://fixture');
       store.db.prepare('UPDATE bindings SET boundAt=? WHERE objectId=? AND spaceId=?').run('2026-12-02T00:00:00.000Z', scopeId, 'B');
-      const [other] = [...deliveries.sessionHistoryBatches(scopeId, 'B', 'session', catalog)].filter((id): id is string => typeof id === 'string');
-      assert.equal(JSON.parse(String(store.row('SELECT messages FROM batches WHERE id=?', other!)!.messages)).length, 15);
+      assert.deepEqual([...deliveries.sessionHistoryBatches(scopeId, 'B', 'session', catalog)].filter(id=>typeof id==='string'),[]);
       assert.equal(store.row('SELECT messages FROM batches WHERE id=?', accepted!)!.messages, frozen);
       assert.equal(store.row('SELECT count(*) n FROM traces')!.n, 15);
   });
@@ -84,8 +83,9 @@ import { captureUploads } from '../helpers/capture-uploads.ts';
       store.unbind(scopeId,'A');
       store.bind(scopeId,'A','http://fixture');
       store.db.prepare('UPDATE bindings SET boundAt=? WHERE objectId=?').run('2026-12-02T00:00:00.000Z',scopeId);
-      assert.throws(()=>batch([sent]),/上传结果待核对/);
-      assert.throws(()=>batch([blocked]),/上传结果待核对/);
+      assert.deepEqual(batch([sent]),[]);
+      assert.deepEqual(batch([blocked]),[]);
+      assert.ok(store.row("SELECT 1 FROM diagnostics WHERE message LIKE '%acceptance_unknown%'"));
       assert.equal(batch([retry]).length,1);
       assert.deepEqual(batch([accepted]),[]);
       assert.equal(store.row("SELECT COUNT(*) n FROM batch_deliveries WHERE status='pending'")!.n,1);
@@ -213,7 +213,7 @@ import { captureUploads } from '../helpers/capture-uploads.ts';
       ].map(row=>JSON.stringify(row)).join('\n'));
       t.mock.timers.enable({apis:['Date'],now:Date.parse('2025-05-01T00:00:00.000Z')});
       store.db.prepare('UPDATE turns SET completedAt=? WHERE id=?').run(time,turn.id);
-      const queue = (space:string, records:HistoryRecord[]) => [...deliveries.sessionHistoryBatches(scopeId,space,sessionId,records,true)]
+      const queue = (space:string, records:HistoryRecord[]) => [...deliveries.sessionHistoryBatches(scopeId,space,sessionId,records)]
           .filter(id=>typeof id==='string').flatMap(id=>store.batch(id)!.messages.map(message=>message.content));
       assert.deepEqual(queue('S',[{nativeSessionId:sessionId,sourceId:'workbuddy:s:message:a'}]),['expired reply']);
       deliveries.update(deliveries.nextPending()!,{status:'accepted',taskId:'native'});
@@ -225,7 +225,7 @@ import { captureUploads } from '../helpers/capture-uploads.ts';
       const replay = await history.materializeSelected(scopeId,selected.turns,time,undefined,undefined,true);
       assert.deepEqual(queue('S',replay.records),['prompt']);
       store.bind(scopeId,'other','http://fixture');
-      assert.deepEqual(queue('other',replay.records),['prompt','expired reply']);
+      assert.deepEqual(queue('other',replay.records),[]);
       assert.deepEqual(store.rows('SELECT sourceId FROM traces').map(row=>row.sourceId),['workbuddy:s:message:q']);
   });
 
@@ -323,7 +323,7 @@ import { captureUploads } from '../helpers/capture-uploads.ts';
           failNext(){failOnce=true;},async reopen(){await service.stop();service=open();mockCloud();}};
   }
 
-  test('expired native history survives restart for a new Space only, without restoring traces or retaining accepted bodies',async t=>{
+  test('expired native history retains its original Space across restarts and rebinds',async t=>{
       const f=await fixture(t,14);
       f.service.configure({historyLookback:{count:30,unit:'days'}});
       accountSpaces(f.service,'one','two');
@@ -341,12 +341,12 @@ import { captureUploads } from '../helpers/capture-uploads.ts';
       accountSpaces(f.service,'one','two');
       await f.bind('two');
       await f.service.sync();
-      assert.deepEqual(f.sent.filter(batch=>batch.space==='two').flatMap(batch=>batch.messages),original);
+      assert.deepEqual(f.sent.filter(batch=>batch.space==='two'),[]);
       for (const space of ['one','two']) {
           f.service.unbind(scopeId,space);
           await f.bind(space);
           await f.service.sync();
-          assert.equal(f.sent.filter(batch=>batch.space===space).flatMap(batch=>batch.messages).length,6);
+          assert.deepEqual(f.sent.filter(batch=>batch.space===space).flatMap(batch=>batch.messages),space==='one' ? original : []);
       }
       assert.equal(f.service.store.row('SELECT COUNT(*) n FROM traces')!.n,0);
       assert.equal(f.service.store.row("SELECT 1 FROM batches WHERE messages<>'[]'"),undefined);
@@ -517,11 +517,11 @@ import { captureUploads } from '../helpers/capture-uploads.ts';
    await service.sync();assert.equal(uploads.length,4);
    service.unbind(project.scopeId,'B');
    await service.bindProject({hostProjectId,spaceId:'B',agentType:'codex-cli'});
-   await service.sync();assert.equal(uploads.length,8);
-   assert.ok(uploads.slice(4).every(body=>body.space_ids[0]==='B'));
+   await service.sync();assert.equal(uploads.length,4);
+   assert.ok(uploads.every(body=>body.space_ids[0]==='A'));
    const frozen=service.store.rows("SELECT id,messages,attempts,status FROM batches WHERE uploaded=1 ORDER BY id");
    await service.stop();service=new PluginService(data,{home:dir,codexRoots:[sources]});service.cloud.call=send; accountSpaces(service, 'A','B');
    await service.sync();
-   assert.equal(uploads.length,8);assert.deepEqual(service.store.rows("SELECT id,messages,attempts,status FROM batches WHERE uploaded=1 ORDER BY id"),frozen);
+   assert.equal(uploads.length,4);assert.deepEqual(service.store.rows("SELECT id,messages,attempts,status FROM batches WHERE uploaded=1 ORDER BY id"),frozen);
   });
 }

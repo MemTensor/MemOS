@@ -1,5 +1,5 @@
 import type { ErrorDetail } from '../cloud/errors.ts';
-import { PayloadTooLarge, maxBodyBytes, serviceRequest } from '../adapters/_shared/client.ts';
+import { PayloadTooLarge, maxBodyBytes, searchIOFailure, serviceRequest } from '../adapters/_shared/client.ts';
 import { contextFailure, projectContext, searchCurrentTurn } from './context.ts';
 import { type AddOptions, readAddArgs, readCorrectArgs } from './add-input.ts';
 import { runPersonal, hasHostIdentity, outputOptions, help, readSearchArgs } from './personal.ts';
@@ -65,7 +65,10 @@ async function search(args: string[], request: Request, env: NodeJS.ProcessEnv):
     const { query, ...options } = input;
     try {
         return await searchCurrentTurn(request, env, query as string, options);
-    } catch (error) { if (error instanceof PayloadTooLarge) throw error; return fail('UNAVAILABLE', 'Memory retrieval is unavailable'); }
+    } catch (error) {
+        if (error instanceof PayloadTooLarge) throw error;
+        return searchIOFailure(error) ?? fail('UNAVAILABLE', 'Memory retrieval is unavailable');
+    }
 }
 
 async function add(args: string[], request: Request, env: NodeJS.ProcessEnv, command: 'add' | 'correct', addOptions: AddOptions): Promise<AddResult> {

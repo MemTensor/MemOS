@@ -1,6 +1,6 @@
 import { encodeTraceRaw } from './trace-content.ts';
 import type { DatabaseSync } from 'node:sqlite';
-import { codexReaderVersion } from '../adapters/codex-cli/types.ts';
+import { restoreCodexReader } from '../adapters/codex-cli/rollout.ts';
 import type { AgentEvent, Message } from '../adapters/types.ts';
 import { stripImages } from '../adapters/_shared/image-content.ts';
 import { codexRecordRaw, normalizeCodexContent } from '../adapters/codex-cli/content-normalizer.ts';
@@ -78,7 +78,7 @@ export function sanitizeStoredContent(db: DatabaseSync): void {
             const state = parse(row.state);
             // Old parser snapshots contain duplicate raw messages and unparsed bytes.
             // Dropping them also makes the existing reader rebuild from byte zero.
-            if (!replaySources.has(String(row.path)) && state?.version === codexReaderVersion && JSON.stringify(stripImages(state)) === JSON.stringify(state)) continue;
+            if (!replaySources.has(String(row.path)) && restoreCodexReader(state) && JSON.stringify(stripImages(state)) === JSON.stringify(state)) continue;
             db.prepare('UPDATE codex_sources SET state=NULL WHERE path=?').run(String(row.path));
             if (has('codex_source_meta')) {
                 const prior = db.prepare('SELECT gaps FROM codex_source_meta WHERE sourcePath=?').get(String(row.path));
@@ -103,7 +103,7 @@ export function sanitizeStoredContent(db: DatabaseSync): void {
             }).filter(value => !(object(value).role === 'user' && (object(value).content === '' || Array.isArray(object(value).content) && !object(value).content.length))) : stripImages(old);
             const encoded = JSON.stringify(messages);
             if (encoded !== row.messages) {
-                db.prepare('UPDATE batches SET messages=? WHERE id=?').run(encoded, String(row.id));
+                db.prepare('UPDATE batches SET messages=?,messageTraceIds=NULL WHERE id=?').run(encoded, String(row.id));
                 if (row.conversationId) changedRounds.add(String(row.conversationId));
                 if (Number(row.attempts) > 0 && !row.uploaded) db.prepare("UPDATE batches SET status='blocked',error='历史内容已净化；先核验已有上传结果，禁止自动重发' WHERE id=?").run(String(row.id));
             }

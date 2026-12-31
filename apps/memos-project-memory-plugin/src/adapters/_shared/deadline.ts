@@ -3,9 +3,13 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 export const submitHookTimeoutSeconds = 20;
 // Leave time for process startup, output serialization and the host reading stdout.
 export const contextWorkMs = 18_000;
-export interface RequestBudget { deadlineAt?: number; signal?: AbortSignal }
+export const searchIdentityMs = 3000;
+export interface RequestBudget { deadlineAt?: number; signal?: AbortSignal; searchIdentity?: boolean }
 const budgets = new AsyncLocalStorage<RequestBudget>();
 export const currentBudget = (): RequestBudget => budgets.getStore() ?? {};
+export function withRequestSignal<T>(signal: AbortSignal, operation: () => Promise<T>): Promise<T> {
+  return budgets.run({ ...currentBudget(), signal }, operation);
+}
 
 export function throwIfExpired(deadlineAt?: number): void {
   if (deadlineAt !== undefined && (!Number.isFinite(deadlineAt) || Date.now() >= deadlineAt))
@@ -36,4 +40,16 @@ export async function withDeadline<T>(deadlineAt: number | undefined, operation:
       error => { clearTimeout(timer); reject(error); },
     );
   }));
+}
+
+/** Limit local identity work, leaving the subsequent cloud request on its own timeout. */
+export async function withSearchIdentity<T>(deadlineAt: number | undefined, operation: () => Promise<T>): Promise<T> {
+  try {
+    if (deadlineAt === undefined) return operation();
+    return await withDeadline(deadlineAt, () => budgets.run({...currentBudget(), searchIdentity: true}, operation));
+  } catch (error) {
+    if (deadlineAt !== undefined && error instanceof Error && error.name === 'TimeoutError')
+      throw Object.assign(new Error('Local identity check timed out'), {code: 'IO_BUSY'});
+    throw error;
+  }
 }

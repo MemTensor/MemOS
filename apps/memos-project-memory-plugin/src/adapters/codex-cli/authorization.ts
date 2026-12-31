@@ -1,5 +1,6 @@
 import { execFile, spawn } from 'node:child_process';
-import { readFile } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { open } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
@@ -71,7 +72,12 @@ export const codexAuthorization = {
   async check(options: { home?: string; cwd?: string } = {}): Promise<HookAuthorization> {
     try {
       const home = options.home ?? homedir();
-      const manifest = object(JSON.parse(await readFile(join(home, '.memos-project-memory/adapters/codex-cli.json'), 'utf8')));
+      const file = await open(join(home, '.memos-project-memory/adapters/codex-cli.json'), constants.O_RDONLY | constants.O_NONBLOCK);
+      let manifest;
+      try {
+        if (!(await file.stat()).isFile()) return { status: 'unknown' };
+        manifest = object(JSON.parse(await file.readFile('utf8')));
+      } finally { await file.close(); }
       if (typeof manifest.configPath !== 'string' || manifest.installed === false) return { status: 'unknown' };
       const expected = Object.entries(object(manifest.entries)).flatMap(([eventName, group]) =>
         (Array.isArray(object(group).hooks) ? object(group).hooks as unknown[] : []).map(handler => ({ eventName, command: object(handler).command })));

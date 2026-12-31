@@ -1,13 +1,15 @@
 import { createHash } from 'node:crypto';
 import { validateMcpCall } from '../mcp/tools.ts';
-import { isCliCommand } from '../cli/personal.ts';
+import { SearchIdentity } from './search-identity.ts';
+import { searchIdentityMs, type RequestBudget } from '../adapters/_shared/deadline.ts';
+import { isCliCommand, isCliSearch } from '../cli/personal.ts';
 import { callKey } from '../adapters/_shared/call-key.ts';
 import { shellLifetimeMs } from '../adapters/shell-registry.ts';
 import type { PluginService } from './service.ts';
 
 const maxPending = 1024;
 type CallInput = { agentType?: unknown; sessionId?: unknown; turnId?: unknown; callId?: unknown; args?: unknown };
-type Pending = { sessionId: string; turnId: string; signature: string; expiresAt: number; token: string };
+type Pending = { sessionId: string; turnId: string; signature: string; expiresAt: number; token: string; identityMs?: number };
 const isId = (value: unknown): value is string => typeof value === 'string' && !!value.trim() && value.length <= 512;
 const digest = (values: unknown[]) => createHash('sha256').update(JSON.stringify(values)).digest('base64url');
 
@@ -91,7 +93,7 @@ export class ShellCalls {
         return { agentType, sessionId: input.sessionId, key: callKey(input.sessionId, input.callId), lifetime };
     }
 
-    async register(input: CallInput) {
+    async register(input: CallInput, budget?: RequestBudget) {
         const id = this.identify(input), signature = this.signature(input?.args);
         if (!id || !signature || !isId(input.turnId)) return { registered: false };
         const { agentType, key, sessionId, lifetime } = id;
@@ -104,7 +106,11 @@ export class ShellCalls {
         pool.pending.set(key, call);
         pool.schedule(call.expiresAt);
         try {
-            const { context } = await this.resolve({ agentType, nativeSessionId: sessionId, nativeTurnId: call.turnId });
+            const search = agentType === 'codex-cli' && Array.isArray(input.args) && isCliSearch(input.args)
+                ? new SearchIdentity(budget) : undefined;
+            const bind = () => this.resolve({ agentType, nativeSessionId: sessionId, nativeTurnId: call.turnId }, search);
+            const { context } = await (search ? search.wait(bind) : bind());
+            if (search) call.identityMs = search.deadlineAt - Date.now();
             if (!context || call.expiresAt <= Date.now() || pool.pending.get(key) !== call) return { registered: false };
             call.token = context;
             return { registered: true };
@@ -113,13 +119,13 @@ export class ShellCalls {
         }
     }
 
-    async redeem(input: CallInput) {
+    async redeem(input: CallInput, budget?: RequestBudget) {
         const id = this.identify(input);
         if (!id) return { context: '' };
-        return this.redeemKey(id.agentType, id.key, input.args);
+        return this.redeemKey(id.agentType, id.key, input.args, budget);
     }
 
-    async redeemKey(agentType: string, key: string, args: unknown) {
+    async redeemKey(agentType: string, key: string, args: unknown, budget?: RequestBudget) {
         const pool = this.agents.get(agentType), call = pool?.pending.get(key);
         if (!pool || !call?.token || call.expiresAt <= Date.now() || call.signature !== this.signature(args))
             return { context: '' };
@@ -128,8 +134,15 @@ export class ShellCalls {
         const token = call.token;
         call.token = '';
         try {
-            const { context } = await this.resolve({ agentType, nativeSessionId: sessionId, nativeTurnId: call.turnId, context: token });
-            return { context: pool.pending.get(key) === call && call.expiresAt > Date.now() && context === token ? token : '' };
+            // The redemption header is anchored to CLI start. Exclude approval but charge discovery.
+            const search = call.identityMs === undefined ? undefined : new SearchIdentity({
+                signal: budget?.signal,
+                deadlineAt: budget?.deadlineAt === undefined ? undefined : budget.deadlineAt - searchIdentityMs + call.identityMs,
+            }, call.identityMs);
+            const bind = () => this.resolve({ agentType, nativeSessionId: sessionId, nativeTurnId: call.turnId, context: token }, search);
+            const { context } = await (search ? search.wait(bind) : bind());
+            if (pool.pending.get(key) !== call || call.expiresAt <= Date.now() || context !== token) return { context: '' };
+            return { context: token, ...(search && budget?.deadlineAt !== undefined && { identityDeadlineAt: search.deadlineAt }) };
         } finally {
             pool.retire(key, call);
         }

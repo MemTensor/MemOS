@@ -6,7 +6,7 @@ Delete only when the user explicitly requests deletion and the target and scope 
 memos delete '<explicitly selected or verified Memory ID>'
 ```
 
-`memos delete --all` clears memory for the fixed `memos-cli` user. Use it only for an explicit request to clear that personal scope. Cleaning a project does not mean clearing the user account. Do not use legacy `--user-id` to switch users.
+`memos delete --all` clears personal memory for the current cloud username. Verify the target with `memos config get defaults.user_id` before clearing it. Use it only for an explicit request to clear that personal scope. Cleaning a project does not mean clearing the user account. Do not use legacy `--user-id` to switch users.
 
 ## Targets and scope
 

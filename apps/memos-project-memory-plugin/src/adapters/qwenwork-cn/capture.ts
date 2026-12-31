@@ -1,7 +1,7 @@
 import type { AgentEvent, TraceInput } from '../types.ts';
 import type { Store } from '../../storage/store.ts';
 import { isInternalTranscriptRecord, normalizeTaskTrace } from '../_shared/task-trace.ts';
-import { object } from '../_shared/transcript.ts';
+import { object, readTranscript } from '../_shared/transcript.ts';
 import {engineRecords,engineTurn} from './engine.ts';
 import { userIdentity } from '../_shared/user-identity.ts';
 
@@ -42,4 +42,23 @@ export function qwenworkRecords(store: Store, event: AgentEvent, recovering=fals
     if (!key && event.event !== 'session-end') event.event = 'trace-available';
   }
   return records;
+}
+
+// Native ownership depends on the original UUID chain. Only persist the
+// locator when the source file is available.
+export function qwenWorkReceipt(event:AgentEvent) {
+  const raw=object(event.raw), path=raw.transcript_path ?? raw.transcriptPath;
+  if (typeof path==='string' && path) return {records:[],raw:{readNative:true}};
+  if (!engineTurn(raw)) return {records:event.records};
+  const records=engineRecords(event);
+  return {records,raw:records.length ? {engineResolved:true} : undefined};
+}
+
+export async function restoreQwenWorkReceipt(event:AgentEvent) {
+  const raw=object(event.raw);
+  if (!raw.readNative || event.event==='turn-start' && engineTurn(raw)) return;
+  const path=String(raw.transcript_path ?? raw.transcriptPath);
+  event.records=await readTranscript(path,event.agentType+':'+event.nativeSessionId);
+  if (!event.records.length || event.records.some(r=>object(r.raw).sessionId!==event.nativeSessionId))
+    throw new Error('CAPTURE_NATIVE_NOT_READY');
 }

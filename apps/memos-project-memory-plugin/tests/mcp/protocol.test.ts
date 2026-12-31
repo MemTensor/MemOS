@@ -63,3 +63,44 @@ test('CLI stdio and the retained installation entry expose the same eight tools 
         assert.deepEqual(replies[2].result, {});
     }
 });
+
+test('only Codex search binds with a short identity deadline and passes it outside the cloud request body', async t => {
+    const {currentBudget}=await import('../../src/adapters/_shared/deadline.ts');
+    const start=Date.now();
+    t.mock.timers.enable({apis:['Date'],now:start});
+    for(const [agentType,name] of [['codex-cli','search_project_memory'],['claude-code','search_project_memory'],['codex-cli','list_topics']]) {
+        const query=name==='list_topics'?{}:{query:'test'};
+        const expected=agentType==='codex-cli' && name==='search_project_memory'?Date.now()+3000:undefined;
+        let bound:number|undefined, sent:number|undefined;
+        const result=await handleMcp({jsonrpc:'2.0',id:1,method:'tools/call',params:{name,arguments:query}},{
+            agentType, context:async()=>{bound=currentBudget().deadlineAt;t.mock.timers.tick(900);return 'private';},
+            run:async (_name,args,_context,deadlineAt?:number)=>{
+                assert.equal(currentBudget().deadlineAt,undefined);
+                assert.deepEqual(args,query);
+                sent=deadlineAt;
+                t.mock.timers.tick(7000);
+                return {ok:true,status:'FOUND'};
+            }
+        });
+        assert.equal(result!.result.structuredContent.status,'FOUND');
+        assert.equal(bound,expected);
+        assert.equal(sent,expected);
+    }
+});
+
+test('Codex MCP search returns a retryable I/O code for late or stalled verification without running the tool', async t => {
+    t.mock.timers.enable({apis:['Date'],now:Date.now()});
+    for (const code of ['IO_BUSY','IO_STALLED']) {
+        let calls=0;
+        const result=await handleMcp({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'search_project_memory',arguments:{query:'q'}}},{
+            agentType:'codex-cli',
+            context:async()=>{if(code==='IO_STALLED')throw Object.assign(new Error('private'),{code});t.mock.timers.tick(3001);return 'private';},
+            run:async()=>{calls++;return {ok:true};}
+        });
+        assert.equal(calls,0);
+        assert.equal(result!.result.isError,true);
+        assert.equal(result!.result.structuredContent.status,'UNAVAILABLE');
+        assert.equal(result!.result.structuredContent.error.code,code);
+        assert.doesNotMatch(JSON.stringify(result),/private|receipts/);
+    }
+});

@@ -49,6 +49,49 @@ test('Viewer reads saved titles while background title discovery is unfinished',
     assert.equal(index.sessions[0].title, 'Refreshed title');
 });
 
+test('Viewer removes only sessions whose last visible turn expired, before counting and paging', async t => {
+    const { service, base, session, project } = await fixture(t);
+    const { store } = service;
+    const create = (nativeSessionId: string) => store.registerSession({ agentType: session.agentType, cwd: session.cwd, nativeSessionId });
+    const partial = create('partly-expired'), fresh = create('just-created');
+    const add = (id: string, key: string, old = false) => {
+        const turn = store.startTurn(id, key);
+        store.db.prepare("INSERT INTO traces(sessionId,conversationId,sourceId,raw,message,createdAt) VALUES(?,?,?,'{}',?,?)")
+            .run(id, String(turn.id), key, JSON.stringify({role:'user', content:key}), old ? '2001-01-01T00:00:00.000Z' : new Date().toISOString());
+    };
+    add(session.id, 'removed', true);
+    add(partial.id, 'old', true);
+    add(partial.id, 'kept');
+    store.db.prepare('INSERT INTO expired_trace_sources(agentType,nativeSessionId,sourceHash) VALUES(?,?,?)').run('pi', fresh.nativeSessionId, 'other-agent');
+    const get = async (path: string) => {
+        const response = await fetch(base + path);
+        assert.equal(response.status, 200);
+        return await response.json() as any;
+    };
+    const version = (await get('/api/health')).traceExpiryRevision;
+    assert.equal((await get('/api/session-index')).sessions.length, 3, 'age alone must not hide a session');
+    assert.equal(store.expireLiveTraces(service.deliveries), 2);
+    const index = await get('/api/session-index');
+    assert.deepEqual(index.sessions.map((s: any) => s.id).sort(), [partial.id, fresh.id].sort());
+    assert.equal(index.sessions.find((s: any) => s.id === partial.id).turnCount, 1);
+    const overview = await get('/api/overview');
+    assert.equal(overview.counts.sessions, 2);
+    assert.ok(!overview.recent.includes(session.id));
+    const pages = await Promise.all([1,2].map(page => get('/api/sessions?projectId=' + project.id + '&page=' + page + '&size=1')));
+    assert.deepEqual(pages.map(page => page.total), [2,2]);
+    assert.deepEqual(pages.map(page => page.sessions[0].id).sort(), [fresh.id,partial.id].sort());
+    assert.ok(store.session(session.id));
+    assert.ok(service.state().sessions.some(s => s.id === session.id));
+    const detail = await get('/api/sessions/' + session.id + '?unit=turn&view=compact');
+    assert.equal(detail.tracesExpired, true, 'detail opened from an old list must report expiry');
+    const next = (await get('/api/health')).traceExpiryRevision;
+    assert.ok(next > version);
+    assert.equal(store.expireLiveTraces(service.deliveries), 0);
+    assert.equal((await get('/api/health')).traceExpiryRevision, next);
+    add(session.id, 'new-turn');
+    assert.equal((await service.sessionIndex()).sessions.find(s => s.id === session.id)?.turnCount, 1);
+});
+
 test('overview ranks the ten most recently updated visible sessions and keeps full counts', async t => {
     const { service, session, project } = await fixture(t);
     const updateCreated = service.store.db.prepare('UPDATE sessions SET createdAt=? WHERE id=?');

@@ -199,3 +199,31 @@ test('Cursor rolls back a failed finalization including Hook replacement and ret
   assert.equal(store.row('SELECT id FROM cursor_receipts'), undefined);
   assert.equal(traces().filter(row => JSON.parse(String(row.raw)).hook_event_name === 'afterAgentResponse').length, 0);
 });
+
+test('legacy Cursor associates partial shell output only with an interrupted call of the same generation', async t => {
+  const f=await fixture(t);
+  await f.hook('beforeSubmitPrompt',{prompt:'shell'});
+  await appendFile(f.path,line(native('user','shell')));
+  const shell=(id:string)=>({tool_name:'Shell',tool_use_id:id,tool_input:{command:'demo'}});
+  const interrupt=(id:string)=>f.hook('postToolUseFailure',{...shell(id),error_message:'Command was aborted',is_interrupt:true});
+  const output=(id:string)=>f.hook('afterShellExecution',{tool_use_id:id,command:'demo',output:'partial-'+id});
+  await output('first');await output('first');await interrupt('first');
+  await interrupt('second');await output('second');
+  await output('ok');await f.hook('postToolUse',{...shell('ok'),tool_output:'success'});
+  await output('unused');
+  await f.hook('afterShellExecution',{command:'demo',output:'unattributed'});
+  await f.hook('afterShellExecution',{tool_use_id:'other',command:'demo',output:'stale'},'old-turn');
+  await interrupt('other');
+  await appendFile(f.path,line(native('assistant','done'))+line({type:'turn_ended',status:'success'}));
+  await f.hook('stop',{status:'completed'});await f.service.sync();
+  const messages=f.service.store.batches()[0]!.messages;
+  assert.equal(messages.flatMap(m=>m.tool_calls??[]).length,4);
+  const results=messages.filter(m=>m.role==='tool');
+  assert.equal(results.length,4);
+  for(const id of ['first','second']){
+    const result=results.find(m=>m.tool_call_id===id)!;
+    assert.ok(String(result.content).includes('partial-'+id));
+    assert.ok(String(result.content).includes('Command was aborted'));
+  }
+  assert.doesNotMatch(JSON.stringify(results),/partial-ok|unused|unattributed|stale/);
+});

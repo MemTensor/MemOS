@@ -1,10 +1,12 @@
+import { initializeReceiptClock } from '../../storage/auxiliary-retention.ts';
+import { encoded, mcpText } from '../_shared/tool-result.ts';
 import { encodeTraceRaw } from '../../storage/trace-content.ts';
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { AgentEvent, Message, TraceInput } from '../types.ts';
-import { messageMetadata, sourceRow, messagePart, object, textField } from '../_shared/transcript.ts';
+import { boundedMessageId, messageMetadata, sourceRow, messagePart, object, textField } from '../_shared/transcript.ts';
 import type { Store } from '../../storage/store.ts';
 import { normalizeTaskTrace } from '../_shared/task-trace.ts';
 import { currentBudget, throwIfExpired } from '../_shared/deadline.ts';
@@ -91,14 +93,15 @@ export class CopilotCapture {
   constructor(store: Store) {
     this.store = store;
     store.db.exec('CREATE TABLE IF NOT EXISTS copilot_receipts(id TEXT PRIMARY KEY,event TEXT NOT NULL,scopeId TEXT NOT NULL,enabledAt TEXT NOT NULL,error TEXT)');
+    initializeReceiptClock(store.db, 'copilot_receipts');
   }
   close() { this.closed = true; }
   enqueue(event: AgentEvent) {
-    const session = this.store.row("SELECT * FROM sessions WHERE agentType='copilot-cli' AND nativeSessionId=?", event.nativeSessionId);
-    const scope = session ? this.store.memory.localSession(this.store.session(String(session.id))!) : this.store.memory.local('copilot-cli',event.cwd);
+    const session = this.store.sessionForEvent(event);
+    const scope = session && session.cwd === event.cwd ? this.store.memory.localSession(session) : this.store.memory.local('copilot-cli',event.cwd);
     if (!scope?.enabledAt || !this.store.memory.accepts(scope.id, this.store.memory.recordTime(event.raw))) return;
     const raw = object(event.raw), id = JSON.stringify([event.nativeSessionId, raw.hook_event_name, raw.hookInvocationId ?? raw.timestamp]);
-    this.store.db.prepare('INSERT OR IGNORE INTO copilot_receipts(id,event,scopeId,enabledAt) VALUES(?,?,?,?)').run(id, JSON.stringify(event), scope.id, scope.enabledAt);
+    this.store.db.prepare('INSERT OR IGNORE INTO copilot_receipts(id,event,scopeId,enabledAt,receivedAt) VALUES(?,?,?,?,?)').run(id, JSON.stringify(event), scope.id, scope.enabledAt, new Date().toISOString());
     return true;
   }
   async flush(): Promise<void> {
@@ -125,7 +128,7 @@ export class CopilotCapture {
         let event = await copilotEvent(notification, String(object(notification.raw).hook_event_name), process.env);
         if (this.closed) return;
         if (!this.store.memory.configured('copilot-cli')) continue;
-        const session = this.store.row("SELECT id FROM sessions WHERE agentType='copilot-cli' AND nativeSessionId=? AND objectId=?", event.nativeSessionId, scope.id);
+        const session = this.store.sessionForEvent(event);
         let turn = session && event.turnKey && this.store.row('SELECT * FROM turns WHERE sessionId=? AND nativeKey=turn_key(?)', String(session.id), event.turnKey);
         if (session && !turn) {
           // Old installations reserved timestamp keys before the native user ID
@@ -149,6 +152,8 @@ export class CopilotCapture {
           }
         }
         if (!session || !turn) throw new Error('Copilot 完成记录缺少对应的已登记用户轮');
+        if (this.store.session(session.id,String(turn.id))?.objectId !== scope.id)
+          throw new Error('Copilot 完成记录与已登记用户轮的项目不一致');
         event.records = this.store.admittedTraces('copilot-cli',scope.id,event.records ?? []);
         this.store.db.exec('BEGIN');
         try {
@@ -329,13 +334,15 @@ function applyTurnEvent(turn: CopilotTurn, sessionId: string, row: NativeRow) {
   } else if (row.type === 'tool.execution_complete') {
     if (typeof data.toolCallId !== 'string' || !turn.toolCalls.has(data.toolCallId)) throw new Error('Copilot 工具结果缺少对应调用');
     turn.toolCalls.set(data.toolCallId, 'complete');
-    addRecord({ role: 'tool', tool_call_id: data.toolCallId, content: JSON.stringify(data.result ?? data.error ?? ''), ...(data.success === false ? { isError: true } : {}) });
+    const body = data.result != null && data.error != null ? { result: data.result, error: data.error } : data.result ?? data.error ?? '';
+    addRecord({ role: 'tool', tool_call_id: data.toolCallId, content: JSON.stringify(body), ...(data.success === false ? { isError: true } : {}) });
   }
 }
 
 function replaySubmission(event: AgentEvent, rows: NativeRow[]): AgentEvent {
   let pending: Submission | undefined;
   let current: CopilotTurn | undefined;
+  const children = new Map<string, CopilotTurn & {parentToolCallId: string}>();
   const seen = new Map<string, string>();
   for (const row of rows) {
     const data = object(row.data);
@@ -345,9 +352,18 @@ function replaySubmission(event: AgentEvent, rows: NativeRow[]): AgentEvent {
     seen.set(row.id, serialized);
     if (injectedUser(row)) continue;
     if (row.agentId) {
-      // Child actors need an explicit parent-call association; never mix by recency.
-      if (current && ['user.message', 'assistant.message', 'tool.execution_start', 'tool.execution_complete'].includes(String(row.type)))
-        throw new Error('Copilot 子 Agent 轨迹尚无法核对归属，保留轮次待核对');
+      // Only an explicit spawn under this submission establishes ownership.
+      // Child tool IDs and turn boundaries are independent of the main agent.
+      if (!current || typeof row.agentId !== 'string') continue;
+      const child = children.get(row.agentId);
+      if (row.type === 'subagent.started') {
+        if (child || data.parentId || typeof data.toolCallId !== 'string' || current.toolCalls.get(data.toolCallId) !== 'pending')
+          children.delete(row.agentId);
+        else children.set(row.agentId, { key: current.key, parentToolCallId: data.toolCallId, records: [], openSteps: new Set(), toolCalls: new Map(), hasAnswer: false });
+      } else if (child) {
+        try { applyTurnEvent(child, event.nativeSessionId, row); }
+        catch { children.delete(row.agentId); } // Incomplete child evidence cannot invalidate a verified parent.
+      }
       continue;
     }
     if (row.type === 'hook.start' && data.hookType === 'userPromptTransformed') {
@@ -361,6 +377,7 @@ function replaySubmission(event: AgentEvent, rows: NativeRow[]): AgentEvent {
     }
     if (row.type === 'user.message') {
       current = beginTurn(event, row, pending);
+      children.clear();
       pending = undefined;
       continue;
     }
@@ -369,6 +386,22 @@ function replaySubmission(event: AgentEvent, rows: NativeRow[]): AgentEvent {
   if (!current) return { ...event, event: 'trace-available', records: [] };
   if (pending || current.openSteps.size || [...current.toolCalls.values()].includes('pending') || !current.hasAnswer)
     throw new Error('Copilot 轮次正文或执行完成证据不完整，暂不上传');
+  if (children.size) {
+    for (const [agentId, child] of children) {
+      if (child.openSteps.size || [...child.toolCalls.values()].includes('pending')) continue;
+      const scoped = (id: unknown) => boundedMessageId('child:' + encodeURIComponent(agentId) + ':' + encodeURIComponent(String(id)));
+      for (const record of child.records) {
+        const m = record.message!;
+        m.role_id = agentId;
+        m.parentToolCallId = child.parentToolCallId;
+        if (m.tool_calls) m.tool_calls = m.tool_calls.map(call => ({...object(call), id: scoped(object(call).id)}));
+        if (m.tool_call_id) m.tool_call_id = scoped(m.tool_call_id);
+        current.records.push(record);
+      }
+    }
+    const order = new Map(rows.map((row,i) => [row.id,i]));
+    current.records.sort((a,b) => order.get(object(a.raw).id)! - order.get(object(b.raw).id)!);
+  }
   // Never use session-end's generic "finish all turns" path for a single verified round.
   return { ...event, event: 'turn-end', nativeTurnId: undefined, turnKey: current.key, records: current.records };
 }
@@ -425,4 +458,29 @@ export function copilotToolOwner(input:unknown[],nativeSessionId:string,toolCall
  if(object(end.data).hookInvocationId!==data.hookInvocationId||object(end.data).success!==true||object(object(end.data).output).decision==='block'||submission.sessionId!==nativeSessionId
   ||typeof data.hookInvocationId!=='string'||!data.hookInvocationId)return;
  return {agentType:'copilot-cli',nativeSessionId,nativeTurnId:submissionKey(submission,data.hookInvocationId)};
+}
+
+export function copilotOutput(name:string,context:string,input:unknown) {
+  if(name==='sessionStart')return {additionalContext:context};
+  if(name==='userPromptTransformed')return {modifiedTransformedPrompt:`${textField(object(input),'transformedPrompt','prompt') ?? ''}\n\n${context}`};
+  return '';
+}
+
+export function copilotToolResult(raw:Record<string,unknown>,body:string) {
+  if(raw.type!=='tool.execution_complete')return;
+  const value=encoded(body);
+  if(typeof value==='string')return value;
+  const result=object(value);
+  return mcpText(typeof result.content==='string'?{...result,content:[{type:'text',text:result.content}]}:value);
+}
+
+export const copilotReceiptFields = ['hookInvocationId'];
+
+export function copilotHook(event:AgentEvent,name:string,env:NodeJS.ProcessEnv) {
+  return name==='agentStop'||name==='sessionEnd'?copilotNotification(event,name,env):copilotEvent(event,name,env);
+}
+
+export function copilotBoundary(name:string) {
+  if(name==='userprompttransformed')return 'turn-start';
+  if(name==='agentstop')return 'turn-end';
 }

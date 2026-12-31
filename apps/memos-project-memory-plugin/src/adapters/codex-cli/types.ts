@@ -1,3 +1,4 @@
+import type { ProtocolLevel } from '../_shared/tool-protocol.ts';
 import type { Message, TraceInput } from '../types.ts';
 
 export type CodexSourceKind = 'user' | 'subagent' | 'background' | 'unknown';
@@ -27,6 +28,7 @@ export interface CodexTurn {
     status: CodexTurnStatus;
     records: CodexRecord[];
     expectedChildren: CodexExpectedChild[];
+    displays?: { id: string; type: string; ordinal: number; level: Exclude<ProtocolLevel, 'L0'> }[];
     gaps: string[];
     sourceKind?: CodexSourceKind;
 }
@@ -39,6 +41,8 @@ export interface CodexSnapshot {
     startedAt?: string;
     sourcePath: string;
     turns: CodexTurn[];
+    rolledBack?: boolean;
+    warnings?: string[];
     gaps: string[];
 }
 export interface CodexParserState {
@@ -47,15 +51,19 @@ export interface CodexParserState {
     pending: { raw: unknown; ordinal: number }[];
     lineNumber: number;
     historyStartOrdinal?: number;
+    expiredPrefix?: string;
+    checkedCompactTools?: boolean;
+    initialEnvironment?: { developerTurn?: string; current_date?: string; timezone?: string };
 }
-// Re-read sources previously truncated at a Space boundary. Expired IDs stay tombstoned.
-export const codexReaderVersion = 6;
+// This describes the persisted parser format, independently of the plugin release.
+export const codexReaderVersion = 17;
 export interface CodexReaderState {
     version: typeof codexReaderVersion;
     byteOffset: number;
     fileIdentity: string;
     observedSize: number;
     modifiedAt: number;
+    changedAt?: number;
     prefixDigest: string;
     prefixLength: number;
     tailDigest: string;

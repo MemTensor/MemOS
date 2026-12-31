@@ -102,7 +102,7 @@ export async function addMemory(service: PluginService, body: Record<string, unk
     if (session.objectId !== scope.id) return fail('CONTEXT_MISSING', 'The current session project does not match the verified binding');
     // Keep the existing receipt table so pre-upgrade MCP tasks remain queryable.
     const insert = store.db.prepare('INSERT INTO mcp_submissions(scopeId,connectionId,spaceId,status,createdAt) VALUES(?,?,?,?,?)');
-    const update = store.db.prepare('UPDATE mcp_submissions SET taskId=?,status=? WHERE id=?');
+    const update = store.db.prepare('UPDATE mcp_submissions SET taskId=?,status=?,createdAt=coalesce(?,createdAt) WHERE id=?');
     const deliveries: Delivery[] = [];
     let singleFailure: Failure | undefined;
     for (const { id, boundAt } of targets) {
@@ -132,7 +132,8 @@ export async function addMemory(service: PluginService, body: Record<string, unk
                     error: failure.error.message, failure: failure.error };
             }
         }
-        update.run(delivery.status === 'accepted' ? delivery.taskId : null, delivery.status, submission);
+        update.run(delivery.status === 'accepted' ? delivery.taskId : null, delivery.status,
+            delivery.status === 'accepted' ? new Date().toISOString() : null, submission);
         deliveries.push(delivery);
     }
     if (singleFailure && isCloudStatus(singleFailure.status))

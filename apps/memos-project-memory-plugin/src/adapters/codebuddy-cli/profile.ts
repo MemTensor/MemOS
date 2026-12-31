@@ -1,3 +1,4 @@
+import { standardEvents } from '../_shared/hook-events.ts';
 import type { AdapterProfile } from '../types.ts';
 export const profile: AdapterProfile = {
   "id": "codebuddy-cli",
@@ -13,3 +14,5 @@ export const profile: AdapterProfile = {
   "limitations": ["Windows users must install Git Bash before running integration commands."],
   "configPath": ".codebuddy/settings.json"
 };
+
+export const events = [...standardEvents, 'PostToolUseFailure', 'PostCompact'];

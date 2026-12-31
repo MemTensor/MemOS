@@ -170,3 +170,46 @@ test('an unreaped exited service does not prevent a cold restart', { skip: proce
         }
     }
 });
+
+test('draining freezes background dispatch before waiting for a registered tail', {timeout:12000}, async t => {
+    const {home, start} = await fixture(t);
+    const preload = join(home,'drain.mjs');
+    await writeFile(preload, `
+        import {PluginService} from ${JSON.stringify(serviceModule)};
+        import {appendFileSync} from 'node:fs';
+        const start = PluginService.prototype.start;
+        PluginService.prototype.start = function () {
+            let draining = false;
+            const record = label => { if (draining) appendFileSync('dispatched', label + '\\n'); };
+            this.claude.flush = async () => record('capture');
+            this.uploadDue = async () => record('upload');
+            this.event = async () => ({captured:true});
+            start.call(this);
+            process.once('SIGTERM', () => {
+                draining = true;
+                this.store.onUploadQueued();
+            });
+        };
+    `);
+    const {child,exited} = start(['--import',preload,main]);
+    await once(child.stdout, 'data');
+    const {url} = JSON.parse(readFileSync(join(home,'service.json'),'utf8'));
+    const bytes = 2 * 1024 ** 2;
+    const id = crypto.randomUUID();
+    const post = (tail: boolean) => fetch(url + '/api/events', {method:'POST', headers:{
+        'Content-Type':'application/octet-stream','x-memos-api-version':'18','x-memos-transfer':id,
+        'Content-Range':'bytes '+(tail ? bytes+'-'+(bytes+1) : '0-'+(bytes-1))+'/'+(bytes+2)
+    }, body:tail?'{}':' '.repeat(bytes)});
+    const first = await post(false);
+    assert.equal(first.status, 202);
+    assert.deepEqual(await first.json(),{offset:bytes});
+    child.kill('SIGTERM');
+    await t.waitFor(async () => assert.equal((await (await fetch(url+'/api/health')).json() as {state:string}).state,'draining'));
+    await delay(1150);
+    const last = await post(true);
+    assert.equal(last.status,200);
+    assert.deepEqual(await last.json(),{captured:true});
+    assert.deepEqual(await exited, [0,null]);
+    const log = join(home, 'dispatched');
+    assert.equal(existsSync(log) ? readFileSync(log,'utf8') : '', '');
+});

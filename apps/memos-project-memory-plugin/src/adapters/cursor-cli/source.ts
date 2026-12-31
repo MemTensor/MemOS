@@ -135,3 +135,9 @@ export async function cursorSource(path: string, observed?: Pick<Stats, 'dev' | 
     return { dev: observed.dev, ino: observed.ino, ...sourceBoundary(bytes) };
   } finally { await file.close(); }
 }
+
+export function cursorMetadata(raw:Record<string,unknown>,retained:Record<string,unknown>) {
+  if(typeof raw.cursorReadKey==='string'&&/^[a-f0-9]{64}$/.test(raw.cursorReadKey))retained.cursorReadKey=raw.cursorReadKey;
+}
+
+export const cursorReceiptFields = ['cursor_source_stat', 'cursor_source', 'parent_generation_id'];

@@ -1,5 +1,6 @@
 const pageSize = 10;
 const windowSize = 3;
+const readsPerAction = 9;
 
 // Only the head of the Space window may append rows. Later reads can finish
 // out of order, but cannot move the cursor or delay an already full page.
@@ -11,18 +12,27 @@ export class TopicPager {
   #ids = new Set();
   #total;
   #pending = new Map();
+  #failed = new Set();
   #active;
-  #prefetched = 0;
   #stopped = false;
 
-  constructor(spaces, read) {
+  constructor(spaces, read, progress) {
     this.#spaces = spaces;
     this.#read = read;
+    if (progress) {
+      this.#rows = progress.rows;
+      this.#index = progress.index;
+      this.#ids = progress.ids;
+      this.#total = progress.total;
+    }
   }
 
   stop() {
     this.#stopped = true;
     this.#pending.clear();
+    this.#failed.clear();
+    // Only committed rows and the cursor travel to the next verified view.
+    return { rows: this.#rows, index: this.#index, ids: this.#ids, total: this.#total };
   }
 
   page(current) {
@@ -30,7 +40,7 @@ export class TopicPager {
     const done = this.#index === this.#spaces.length;
     const remaining = (this.#total ?? 0) - this.#ids.size;
     return {
-      current, size: pageSize, checked: this.#index,
+      current, size: pageSize, checked: this.#index + (this.#total === undefined ? 0 : 1),
       topic_detail_list: this.#rows.slice(end - pageSize, end),
       hasNext: this.#rows.length + remaining > end,
       ...(done ? { total: this.#rows.length, pages: Math.ceil(this.#rows.length / pageSize) } : {}),
@@ -45,52 +55,47 @@ export class TopicPager {
         await task.promise;
         return this.load(page, onProgress);
       }
-      task.foreground = true;
       if (onProgress) task.onProgress = onProgress;
       return task.promise;
     }
-    return this.#start({ page, foreground: true, onProgress });
-  }
-
-  async prefetch(page) {
-    if (this.#stopped || this.#active || page <= this.#prefetched) return;
-    this.#prefetched = page;
-    return this.#start({ page, foreground: false });
-  }
-
-  #start(task) {
+    // Retry all failures in this window without repeating successful reads.
+    for (const index of this.#failed) this.#pending.delete(index);
+    this.#failed.clear();
+    const task = { page, onProgress, remaining: readsPerAction };
     this.#active = task;
     task.promise = this.#fill(task).finally(() => { this.#active = undefined; });
     return task.promise;
   }
 
-  #schedule(needed) {
+  #schedule(task, needed) {
     const remaining = (this.#total ?? 0) - this.#ids.size;
     const width = remaining >= needed ? 1 : windowSize;
     const end = Math.min(this.#index + width, this.#spaces.length);
-    for (let i = this.#index; i < end; i++) {
+    for (let i = this.#index; i < end && task.remaining; i++) {
       if (this.#pending.has(i)) continue;
       const page = i === this.#index ? this.#ids.size / pageSize + 1 : 1;
-      this.#pending.set(i, this.#fetch(this.#spaces[i].space_id, page));
+      task.remaining--;
+      this.#pending.set(i, this.#fetch(i, page));
     }
   }
 
   // Capture failures even for speculative requests that nobody is awaiting yet.
-  async #fetch(spaceId, cloudPage) {
+  async #fetch(index, cloudPage) {
+    const spaceId = this.#spaces[index].space_id;
     try {
       return { data: await this.#read(spaceId, cloudPage, pageSize) };
     } catch (error) {
+      if (!this.#stopped) this.#failed.add(index);
       return { error: Object.assign(error, { spaceId, cloudPage }) };
     }
   }
 
   async #fill(task) {
     const end = task.page * pageSize;
-    let needsWindow = !this.#pending.has(this.#index);
     while (!this.#stopped && this.#index < this.#spaces.length && this.#rows.length < end) {
-      // Background work gets one window. A click can promote it in place.
-      if (task.foreground || needsWindow) this.#schedule(end - this.#rows.length);
-      needsWindow = false;
+      // Consume the current window before opening another. An unfinished page
+      // resumes at the same cursor only when the user asks to continue.
+      if (!this.#pending.has(this.#index)) this.#schedule(task, end - this.#rows.length);
       const pending = this.#pending.get(this.#index);
       if (!pending) break;
       const { data, error } = await pending;
@@ -105,7 +110,7 @@ export class TopicPager {
   #append({ total, topic_detail_list: rows }) {
     const space = this.#spaces[this.#index];
     const ids = rows.map(row => row.id || row.topic_id);
-    if ((this.#total !== undefined && this.#total !== total)
+    if (!Number.isSafeInteger(total) || total < 0 || (this.#total !== undefined && this.#total !== total)
         || rows.length !== Math.min(pageSize, total - this.#ids.size)
         || new Set(ids).size !== ids.length || ids.some(id => !id || this.#ids.has(id))) {
       throw Object.assign(new Error('The cloud Topic list changed; refresh before retrying'),

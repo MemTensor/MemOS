@@ -262,14 +262,15 @@ export function codexRecordRaw(raw: unknown, message?: Message): Record<string, 
   for(const key of ['id','tool_calls','tool_call_id','role_id','role_name'])if(message[key]!==undefined)cleanMessage[key]=message[key];
   if(source.payload){
     const clean=identity(payload),item=object(payload.item);
-    if(payload.type==='function_call'){
-      const call=object(message.tool_calls?.[0]),fn=object(call.function);
-      clean.call_id=call.id??payload.call_id;
-      clean.name=fn.name;
-      clean.arguments=fn.arguments;
-    } else if(payload.type==='function_call_output'){
-      clean.call_id=message.tool_call_id??payload.call_id;
-      clean.output=message.content;
+    // A generated name or item ID cannot establish that a native tool pair exists.
+    if(payload.type==='function_call'||payload.type==='custom_tool_call'){
+      const fn=object(object(message.tool_calls?.[0]).function);
+      const input=payload.type==='function_call'?'arguments':'input';
+      if(payload.name)clean.name=fn.name;
+      if(payload[input]!=null)clean[input]=fn.arguments;
+    } else if(payload.type==='function_call_output'||payload.type==='custom_tool_call_output'){
+      if(payload.output!=null)clean.output=message.content;
+      else if(payload.result!=null)clean.result=message.content;
     } else if(payload.item)clean.item=['UserMessage','AgentMessage'].includes(String(item.type))
       ? {...identity(item),...cleanMessage} : {...identity(item),message:cleanMessage};
     else if((payload.type==='user_message'||payload.type==='agent_message'))clean.message=message.content;

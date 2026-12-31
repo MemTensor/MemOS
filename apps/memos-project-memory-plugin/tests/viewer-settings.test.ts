@@ -12,6 +12,7 @@ import { runInNewContext } from 'node:vm';
     replaceChildren(...nodes: Element[]) { this.children = nodes; }
     addEventListener(type: string, callback: (event?: any) => any) { this.listeners[type] = callback; }
     focus() {}
+    showModal() {}
     setAttribute() {} querySelector() { return this.elements.submit; }
     get text(): string { return this.textContent + this.children.map(node => node.text).join(''); }
   }
@@ -31,18 +32,19 @@ import { runInNewContext } from 'node:vm';
     let revealKey = async () => ({ apiKey: savedKey });
     const requests: { path: string; options: any }[] = [];
     const source = (await readFile(new URL('../viewer/app.js', import.meta.url), 'utf8')).replace(/^import .*?;\n/gm, '').replace(/\nreload\(\)\.catch\([\s\S]*$/, '');
-    const context: any = { ...view, document, window: { location: { hash: '' }, addEventListener() {} }, fetch: async (path: string, options: any) => {
+    const context: any = { ...view, document, setTimeout, clearTimeout, window: { location: { hash: '' }, addEventListener() {} }, fetch: async (path: string, options: any) => {
       requests.push({ path, options });
       if (path === '/api/config/reveal-key') return { ok: true, json: revealKey };
+      if (!options.body) return { ok: true, json: async () => ({ ...settings }) };
       const body = JSON.parse(options.body);
       if (body.apiKey !== undefined) savedKey = body.apiKey;
       if (body.baseUrl && new URL(body.baseUrl).pathname === '/') body.baseUrl = body.baseUrl.replace(/\/+$/, '') + '/api/openmem/v1';
       Object.assign(settings, body, { apiKey: undefined, apiKeyLength: savedKey.length, keyConfigured: !!savedKey });
       return { ok: true, json: async () => ({ ...settings }) };
     } };
-    runInNewContext(source + `\nreload = async () => {}; globalThis.app = { setConfig(next) { config = next; }, renderSettings };`, context);
+    runInNewContext(source + `\nreload = async () => true; globalThis.app = { setConfig(next) { config = next; }, setReload(fn) { reload = fn; }, renderSettings, toggleUpload };`, context);
     context.app.setConfig({ ...settings });
-    return { app: context.app, form, requests, clear: node('#clear-api-key'), toggle: node('#toggle-api-key'),
+    return { app: context.app, form, requests, node, settings, window: context.window, clear: node('#clear-api-key'), toggle: node('#toggle-api-key'),
       dialog: node('#settings-dialog'), notice: node('#config-notice'), setReveal(fn: typeof revealKey) { revealKey = fn; } };
   }
 
@@ -71,6 +73,69 @@ import { runInNewContext } from 'node:vm';
     assert.equal(Object.hasOwn(body, 'apiKey'), false);
     assert.equal(h.form.elements.baseUrl!.value, 'https://another.invalid/api/openmem/v1');
     assert.match(h.notice.text, /设置已保存/);
+  });
+
+  test('settings allow clearing the service URL without clearing the saved API key', async () => {
+    const html = await readFile(new URL('../viewer/index.html', import.meta.url), 'utf8');
+    const field = html.match(/<input[^>]*name="baseUrl"[^>]*>/)?.[0];
+    assert.ok(field && !/\brequired\b|\bvalue=/.test(field));
+    const h = await harness(); h.app.renderSettings();
+    h.form.elements.baseUrl!.value = '';
+    await h.form.listeners.submit!({ preventDefault() {}, currentTarget: h.form });
+    const body = JSON.parse(h.requests[0]!.options.body);
+    assert.equal(body.baseUrl, '');
+    assert.equal(Object.hasOwn(body, 'apiKey'), false);
+    assert.equal(h.form.elements.baseUrl!.value, '');
+    assert.equal(h.form.elements.apiKey!.placeholder, '*****');
+  });
+
+  test('opening settings reads the current server URL even with cached settings', async () => {
+    const h = await harness();
+    const trigger = h.node('#open-settings');
+    for (const url of ['', 'https://changed.invalid/custom']) {
+      h.settings.baseUrl = url;
+      await trigger.listeners.click!({ currentTarget: trigger });
+      assert.equal(h.form.elements.baseUrl!.value, url);
+    }
+    assert.deepEqual(h.requests.map(r => r.path), ['/api/config', '/api/config']);
+  });
+
+  test('a saved configuration stays saved if the following read fails', async () => {
+    for (const refresh of [async () => false, async () => { throw new Error('offline'); }]) {
+      const h = await harness();
+      h.app.renderSettings();
+      h.app.setReload(refresh);
+      h.form.elements.uploadUserId!.value = 'corrected';
+      await h.form.listeners.submit!({ preventDefault() {}, currentTarget: h.form });
+      assert.equal(h.requests.length, 1);
+      assert.match(h.notice.text, /设置已保存.*刷新失败/);
+      assert.doesNotMatch(h.notice.text, /保存失败/);
+      assert.equal(h.form.elements.uploadUserId!.value, 'corrected');
+    }
+  });
+
+  test('automatic upload waits for a configured cloud connection', async () => {
+    const h = await harness();
+    h.window.location.hash = '#overview';
+    h.settings.baseUrl = '';
+    h.settings.connectionConfigured = false;
+    await h.app.toggleUpload();
+    await h.app.toggleUpload();
+    assert.equal(h.node('#upload-status').text, '待配置云连接');
+  });
+
+  test('upload control uses the write receipt without rereading the whole Viewer', async () => {
+    const h = await harness();
+    h.window.location.hash = '#overview';
+    let reloads = 0;
+    h.app.setReload(async () => { reloads++; });
+    await h.app.toggleUpload();
+    assert.equal(h.node('#upload-status').text, '已暂停');
+    assert.equal(h.node('#pause-overview').text, '恢复上传');
+    await h.app.toggleUpload();
+    assert.equal(h.node('#upload-status').text, '自动上传中');
+    assert.equal(h.requests.length, 2);
+    assert.equal(reloads, 0);
   });
 
   test('saving unchanged settings hides the revealed Key without resubmitting credentials', async () => {
@@ -172,10 +237,10 @@ test('the upload username and history settings switch between Chinese and Englis
     initTranslations(root);
     setLanguage('en', root);
     assert.equal(nodes[0]!.data, 'Automatic History Upload');
-    assert.equal(nodes[1]!.data, 'Upload username');
-    assert.match(nodes[2]!.data, /project memory uploads only/i);
+    assert.equal(nodes[1]!.data, 'Cloud username');
+    assert.match(nodes[2]!.data, /personal and project memory.*new username/i);
     setLanguage('zh', root);
-    assert.deepEqual(nodes.map(node => node.data), ['自动历史上传', '上传用户名', help]);
+    assert.deepEqual(nodes.map(node => node.data), ['自动历史上传', '云端用户名', help]);
   } finally { setLanguage(previous, root); }
 });
 
@@ -191,6 +256,32 @@ test('the upload username and history settings switch between Chinese and Englis
     get text(): string { return this.textContent + this.children.map(node => node.text).join(''); }
   }
   const all = (node: Element): Element[] => [node, ...node.children.flatMap(all)];
+  test('Viewer keeps a configured Desktop plugin pending until the host confirms activation', async () => {
+    const nodes = new Map<string, Element>();
+    const node = (id: string) => { if (!nodes.has(id)) nodes.set(id, new Element()); return nodes.get(id)!; };
+    const document = { querySelector: node, querySelectorAll: () => [], createElement: () => new Element(), addEventListener() {} };
+    (globalThis as any).document = document;
+    // @ts-expect-error Viewer is browser JavaScript.
+    const view = await import('../viewer/view.js');
+    const source = (await readFile(new URL('../viewer/app.js', import.meta.url), 'utf8'))
+      .replace(/^import .*?;\n/gm, '').replace(/\nreload\(\)\.catch\([\s\S]*$/, '');
+    const context: any = { ...view, document, window: { location: { hash: '#agents' }, addEventListener() {} } };
+    runInNewContext(source + '\nglobalThis.app = { renderAgents, agentActionMessage };', context);
+    const agent = { id: 'claude-cowork', name: 'Claude Cowork', installed: false, pluginEnabled: false };
+    const render = () => context.app.renderAgents({ available: [agent] });
+    await render();
+    assert.match(node('#agent-list').text, /未接入/);
+    agent.installed = true;
+    await render();
+    assert.match(node('#agent-list').text, /已配置，待启用.*Claude Cowork.*当前账号.*更新接入配置.*停止接入/s);
+    assert.doesNotMatch(node('#agent-list').text, /已接入/);
+    assert.match(String(context.app.agentActionMessage(agent, 'install')), /当前账号/);
+    assert.doesNotMatch(String(context.app.agentActionMessage(agent, 'uninstall')), /当前账号/);
+    agent.pluginEnabled = true;
+    await render();
+    assert.match(node('#agent-list').text, /已接入/);
+    assert.doesNotMatch(node('#agent-list').text, /待启用/);
+  });
   test('Viewer keeps Codex pending until recheck confirms trust and never treats a failed check as active', async () => {
     const nodes = new Map<string, Element>();
     const node = (id: string) => { if (!nodes.has(id)) nodes.set(id, new Element()); return nodes.get(id)!; };
@@ -275,8 +366,8 @@ test('the upload username and history settings switch between Chinese and Englis
     })) };
     runInNewContext(source + `
     let reloadCount = 0;
-    reload = async () => { reloadCount++; };
-    globalThis.app = { setProjectSpaceMode, loadProjectOptions, displayProjectOptions, renderBindings, setBindings(bindings) { state.bindings = bindings; }, setConnected() { config.connectionConfigured = true; }, get reloadCount() { return reloadCount; },
+    reload = async () => { reloadCount++; return true; };
+    globalThis.app = { checkConnection, setProjectSpaceMode, loadProjectOptions, displayProjectOptions, renderBindings, setReload(fn) { reload = fn; }, setBindings(bindings) { state.bindings = bindings; }, setConnected() { config.connectionConfigured = true; }, get reloadCount() { return reloadCount; },
       select(bindingStatus) { window.location.hash='#projects'; adapters=[{agentId:'codex-cli',name:'ChatGPT',installed:true}]; projectOptions=[{name:'First',root:'/first',bindingStatus}]; }
     };`, context);
     context.app.select(); form.elements.agentType.value = 'codex-cli'; form.elements.root.value = '/first';
@@ -291,7 +382,8 @@ test('the upload username and history settings switch between Chinese and Englis
     const h = await harness();
     h.app.setConnected();
     const loading = h.app.setProjectSpaceMode('bind');
-    assert.equal(h.requests[0]?.path, '/api/memories/spaces');
+    assert.equal(h.requests[0]?.path, '/api/memories/spaces?cached=1');
+    assert.doesNotMatch(h.form.elements.spaceId.children[0]!.textContent, /正在读取/);
     h.requests[0]!.finish({ list: [{ space_id: 'space-a', space_name: 'Shared' }, { space_id: 'space-b', space_name: 'Shared' }] });
     await loading;
     assert.deepEqual(h.form.elements.spaceId.children.slice(1).map(option => [option.value, option.getAttribute('data-option-name')]), [
@@ -406,13 +498,69 @@ test('the upload username and history settings switch between Chinese and Englis
     h.app.setProjectSpaceMode('create');
     assert.equal(h.form.elements.submit.disabled, false);
     assert.equal(h.node('#project-space-help').hidden, true);
-    h.app.setProjectSpaceMode('bind');
+    const checking = h.app.setProjectSpaceMode('bind');
+    assert.equal(h.requests[1]?.path, '/api/memories/spaces?cached=1');
+    h.requests[1]!.finish({ list: [{space_id:'existing', space_name:'Existing Space'}] });
+    await checking;
     assert.equal(h.form.elements.spaceId.disabled, false);
     assert.equal(h.form.elements.submit.disabled, false);
     const binding = h.submit();
-    assert.deepEqual(body(h.requests[1]!), { name: 'First', root: '/first', agentType: 'codex-cli', spaceId: 'existing' });
-    h.requests[1]!.finish({ id: 'project', scopeId: 'scope' }); await binding;
+    assert.deepEqual(body(h.requests[2]!), { name: 'First', root: '/first', agentType: 'codex-cli', spaceId: 'existing' });
+    h.requests[2]!.finish({ id: 'project', scopeId: 'scope' }); await binding;
     assert.equal(h.app.reloadCount, 1);
+  });
+
+  test('redrawing the same Agent refreshes a changed label and preserves the selection', async () => {
+    const h = await harness();
+    const select = h.form.elements.root;
+    for (const [index,name] of ['初始名称','最新名称'].entries()) {
+      const loading = h.app.loadProjectOptions();
+      assert.equal(h.requests.length, index + 1);
+      h.requests[index]!.finish([{hostProjectId:'one',root:'/same',name}]);
+      await loading;
+      assert.equal(select.children[1]!.getAttribute('data-option-name'), name);
+      if (index === 0) select.value = 'one';
+      else assert.equal(select.value,'one');
+    }
+  });
+
+  test('the connection monitor refreshes a visible project list only on a name change', async () => {
+    const h = await harness();
+    for (const [index,revision] of [1,1,2,2].entries()) {
+      const pending = h.app.checkConnection();
+      h.requests[index]!.finish({projectNamesRevision:revision, pid:1});
+      await pending;
+    }
+    assert.equal(h.app.reloadCount,1);
+  });
+
+  test('Claude groups share a binding but keep distinct picker selections', async () => {
+    const h = await harness();
+    h.form.elements.agentType.value = 'claude-code';
+    const select = h.form.elements.root;
+    const projects = [
+      { root: '/shared', name: 'Shared', claudeSources: ['desktop', 'cli'] },
+      { root: '/terminal', name: 'Terminal', claudeSources: ['cli'] },
+      { root: '/legacy', name: 'Old' },
+    ];
+    h.app.setBindings([{ root: '/shared', agentType: 'claude-code', spaceIds: ['space'] }]);
+    h.app.displayProjectOptions('claude-code', projects);
+    const groups = select.children.slice(1);
+    assert.deepEqual(groups.map(g => [g.getAttribute('label'), g.children.length]), [['Desktop', 1], ['CLI', 2], ['其他', 1]]);
+    const [desktop, cli] = groups.map(g => g.children[0]!);
+    assert.notEqual(desktop.value, cli.value);
+    for (const option of [desktop, cli]) assert.match(option.textContent, /两端共用.*已绑定/);
+    select.value = cli.value;
+    h.app.setProjectSpaceMode('create');
+    assert.match(h.node('#project-space-help').textContent, /Desktop.*CLI/);
+    await h.submit();
+    const confirmed = h.click('#space-create-confirm');
+    assert.deepEqual(body(h.requests[0]!), { name: 'Shared', root: '/shared', agentType: 'claude-code', spaceName: '' });
+    h.requests[0]!.finish({ id: 'shared', scopeId: 'scope' });
+    await confirmed;
+    h.app.setBindings([]);
+    h.app.displayProjectOptions('claude-code', projects);
+    for (const group of select.children.slice(1, 3)) assert.doesNotMatch(group.children[0]!.textContent, /已绑定/);
   });
 
   test('two ChatGPT projects in the same directory can be selected and bound independently', async () => {
@@ -432,6 +580,34 @@ test('the upload username and history settings switch between Chinese and Englis
     await confirming;
   });
 
+  test('the Space limit is reported beside the project form, without alerts or writes', async () => {
+    const h = await harness();
+    h.app.displayProjectOptions('codex-cli', [{ root: '/first', name: 'First', spaceIds: Array.from({length:20}, (_, i) => String(i)) }]);
+    h.form.elements.root.value = '/first';
+    await h.submit();
+    assert.deepEqual(h.alerts, []);
+    assert.equal(h.requests.length, 0);
+    assert.equal(h.node('#space-create-dialog').open, false);
+    assert.match(h.node('#project-binding-result').textContent, /20个/);
+  });
+
+  test('a committed Space binding is never resubmitted when the page reload fails', async () => {
+    for (const refresh of [async () => false, async () => { throw new Error('offline'); }]) {
+      const h = await harness();
+      h.app.setReload(refresh);
+      h.form.elements.spaceName.value = 'First';
+      await h.submit();
+      const confirming = h.click('#space-create-confirm');
+      h.requests[0]!.finish({ id: 'project', scopeId: 'scope', spaceId: 'S' });
+      await confirming;
+      assert.equal(h.requests.length, 1);
+      assert.equal(h.node('#space-create-dialog').open, false);
+      assert.equal(h.form.elements.spaceName.value, '');
+      assert.match(h.node('#project-binding-result').textContent, /已绑定.*刷新失败/);
+      assert.deepEqual(h.alerts, []);
+    }
+  });
+
   test('a known created Space ID survives binding failure and retry uses only existing binding', async () => {
     const h = await harness(); h.app.setProjectSpaceMode('create'); h.form.elements.spaceName.value = '已创建空间'; await h.submit();
     h.app.setConnected();
@@ -442,11 +618,12 @@ test('the upload username and history settings switch between Chinese and Englis
     assert.equal(h.form.elements.spaceId.disabled, false);
     assert.equal(h.form.elements.spaceName.disabled, true);
     assert.equal(h.node('#space-create-dialog').open, false);
-    assert.match(h.node('#notice').textContent, /created-space/);
+    assert.match(h.node('#project-binding-result').textContent, /created-space/);
     const refreshing = h.app.setProjectSpaceMode('bind');
     h.requests[1]!.finish({ list: [] });
     await refreshing;
     assert.equal(h.form.elements.spaceId.value, 'created-space');
+    assert.match(h.node('#project-binding-result').textContent, /created-space/);
     const retry = h.submit();
     assert.equal(h.requests.length, 3);
     assert.deepEqual(body(h.requests[2]!), { name: 'First', root: '/first', agentType: 'codex-cli', spaceId: 'created-space' });

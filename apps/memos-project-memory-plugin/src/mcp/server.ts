@@ -1,5 +1,6 @@
 import { createInterface } from 'node:readline';
-import { serviceRequest } from '../adapters/_shared/client.ts';
+import { searchIOFailure, serviceRequest } from '../adapters/_shared/client.ts';
+import { currentBudget, searchIdentityMs, withRequestSignal, withSearchIdentity } from '../adapters/_shared/deadline.ts';
 import { object } from '../adapters/_shared/transcript.ts';
 import { qwenworkMcpRequest } from '../adapters/qwenwork-cn/tools.ts';
 import { kimiMcpRequest } from '../adapters/kimi-code/tools.ts';
@@ -10,7 +11,7 @@ import { mcpTools, validateMcpCall } from './tools.ts';
 export interface McpDependencies {
     agentType?: string;
     context(metadata: unknown): Promise<string>;
-    run(name: string, args: Record<string, unknown>, context: string): Promise<unknown>;
+    run(name: string, args: Record<string, unknown>, context: string, identityDeadlineAt?: number): Promise<unknown>;
 }
 interface Reply {
     jsonrpc: '2.0';
@@ -23,10 +24,14 @@ interface Reply {
 }
 const defaults: McpDependencies = {
     context: resolveMcpContext,
-    run: (name, args, context) => serviceRequest('/api/mcp', { name, arguments: args, context }),
+    run: (name, args, context, deadlineAt) => serviceRequest('/api/mcp', { name, arguments: args, context },
+        undefined, deadlineAt === undefined ? undefined : {'x-memos-deadline-at': String(deadlineAt)}),
 };
 const toolError = (message: string, code = 'INVALID_INPUT') => ({ content: [{ type: 'text', text: message }], isError: true,
     structuredContent: { ok:false, status:code, data:null, error:{message,code} } });
+function isCodexSearch(agentType: string | undefined, name: unknown) {
+    return (agentType ?? 'codex-cli') === 'codex-cli' && name === 'search_project_memory';
+}
 /** Shared protocol and transport. Host adapters only supply the private context resolver. */
 export async function handleMcp(input: unknown, dependencies: McpDependencies = defaults): Promise<Reply | undefined> {
     const request = object(input);
@@ -55,14 +60,18 @@ export async function handleMcp(input: unknown, dependencies: McpDependencies = 
     const error = validateMcpCall(params.name, args);
     if (error)
         return reply(toolError(error));
+    const search = isCodexSearch(dependencies.agentType, params.name);
+    const deadlineAt = search ? Date.now() + searchIdentityMs : undefined;
     try {
-        const context = await dependencies.context(params._meta);
+        const context = await withSearchIdentity(deadlineAt, () => dependencies.context(params._meta));
         if (!context)
             return reply(toolError('This execution lacks valid host context.' + (cursor ? ' ' + cursorHint : ''), 'CONTEXT_MISSING'));
-        const result = await dependencies.run(String(params.name), object(args), context);
+        const result = await dependencies.run(String(params.name), object(args), context, deadlineAt);
         return reply({ content: [{ type: 'text', text: JSON.stringify(result) }], structuredContent: result, ...(object(result).ok === false ? { isError: true } : {}) });
     }
     catch (error) {
+        const failure = search && searchIOFailure(error);
+        if (failure) return reply({content: [{type: 'text', text: failure.error.message}], structuredContent: failure, isError: true});
         const code = object(error).code;
         if (code === 'PAYLOAD_TOO_LARGE') return reply(toolError('MCP request exceeds the local size limit.', code));
         if (code === 'CONTEXT_EXPIRED' || code === 'CONTEXT_MISMATCH') return reply(toolError('This execution lacks valid host context.', code));
@@ -74,8 +83,10 @@ export async function serveMcp(agentType = 'codex-cli') {
     if (agentType === 'doubao-work') throw new Error('Doubao Work supports CLI commands only.');
     const dependencies = {...defaults, agentType, context:(metadata:unknown)=>resolveMcpContext(metadata,agentType)};
     const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
-    // dsh supplies an opaque, per-turn context. Order only dependent calls from that
-    // context. The shared service owns the actual cloud concurrency limits.
+    // Preserve Codex request order while reading cancellation notifications immediately.
+    // DSH serializes only calls sharing the same opaque per-turn context.
+    const codex = agentType === 'codex-cli';
+    const searches = new Map<unknown, AbortController>();
     const tails = new Map<string, Promise<void>>();
     const cancelled = new Set<unknown>();
     const waiting = new Set<unknown>();
@@ -92,7 +103,7 @@ export async function serveMcp(agentType = 'codex-cli') {
         catch {
             reply = parseError;
         }
-        if (reply)
+        if (reply && !currentBudget().signal?.aborted)
             process.stdout.write(JSON.stringify(reply) + '\n');
     };
     try {
@@ -105,26 +116,35 @@ export async function serveMcp(agentType = 'codex-cli') {
             }
             const request = object(input);
             const params = object(request.params);
-            if (request.method === 'notifications/cancelled' && waiting.has(params.requestId)) {
-                cancelled.add(params.requestId);
+            if (request.method === 'notifications/cancelled') {
+                searches.get(params.requestId)?.abort();
+                if (waiting.has(params.requestId)) cancelled.add(params.requestId);
                 continue;
             }
-            const context = object(params._meta).context;
-            if (agentType !== 'deepseek-harness' || request.method !== 'tools/call' || typeof context !== 'string' || !context) {
+            const context = codex ? 'codex-cli' : agentType === 'deepseek-harness' && request.method === 'tools/call'
+                ? object(params._meta).context : undefined;
+            if (typeof context !== 'string' || !context) {
                 await dispatch(input);
                 continue;
             }
             const prior = tails.get(context);
-            if (prior) waiting.add(request.id);
+            const search = request.method === 'tools/call' && isCodexSearch(agentType, params.name)
+                ? new AbortController() : undefined;
+            if (search) searches.set(request.id, search);
+            if (!codex && prior) waiting.add(request.id);
             const task = (prior ?? Promise.resolve()).then(() => {
+                if (search?.signal.aborted) return;
+                if (search) return withRequestSignal(search.signal, () => dispatch(input));
                 waiting.delete(request.id);
                 if (!cancelled.delete(request.id)) return dispatch(input);
             }).finally(() => {
+                if (search) searches.delete(request.id);
                 if (tails.get(context) === task) tails.delete(context);
             });
             tails.set(context, task);
         }
     } finally {
+        for (const search of searches.values()) search.abort();
         await Promise.all(tails.values());
     }
 }

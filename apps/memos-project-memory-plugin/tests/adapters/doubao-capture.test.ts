@@ -154,3 +154,24 @@ test('Doubao ignores standalone reasoning between a call and its result without 
   assert.doesNotMatch(JSON.stringify([traces,store.batches()]),/PRIVATE_REASONING_MARKER/);
   assert.deepEqual(store.batches()[0]!.messages.map(m=>m.role),['user','assistant','tool','assistant']);
 });
+
+test('an unrelated duplicate heading cannot hide a uniquely matched later journal turn',async t=>{
+  const {home,store,first,second,save}=await fixture(t);
+  const assignment=join(doubaoSessionsPath(home),first.sessionId,'agents','m_test','system','assignment.md');
+  const entry=(time:number,text:string)=>'## ['+new Date(time).toISOString()+'] 需求\n'+text+'\n';
+  const write=(last:string)=>writeFile(assignment,'# Assignment\n- Role: main\n'+entry(first.startedAt,'old')+entry(first.startedAt,'old')+entry(second.startedAt,last));
+  const answer={role:'assistant',content:'valid answer'};
+  await write('second request');
+  await save([{role:'assistant',content:'old answer'},{role:'user',content:'unrelated'},boundary,answer]);
+  assert.equal(await captureDoubaoTurn(store,first,home),'pending');
+  await save([boundary,answer,boundary,answer]);
+  assert.equal(await captureDoubaoTurn(store,second,home),'pending');
+  await writeFile(assignment,'# Assignment\n- Role: main\n'+entry(second.startedAt,'second request')+entry(first.startedAt,'old'));
+  await save([boundary,answer]);
+  assert.equal(await captureDoubaoTurn(store,second,home),'pending');
+  await write('old');await save([{role:'user',content:'old'},answer]);
+  assert.equal(await captureDoubaoTurn(store,second,home),'pending');
+  await write('second request');await save([{role:'assistant',content:'old answer'},{role:'user',content:'unrelated'},boundary,answer]);
+  assert.equal(await captureDoubaoTurn(store,{...second,endedAt:second.startedAt+200},home),'complete');
+  assert.deepEqual(store.batches()[0]!.messages.map(m=>m.content),['second request','valid answer']);
+});

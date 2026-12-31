@@ -26,7 +26,7 @@ export function bindingSnapshot(service: PluginService, scope: MemoryScope, targ
             throw new ReadFailure(failure('UNAVAILABLE', 'Cloud connection changed during the request'));
         if (service.spaceAccess.invalidated(accessRevision, targets ?? scope.spaceIds))
             throw new ReadFailure(failure('NOT_BOUND', 'Space authorization changed or is unavailable'));
-        if (service.store.memory.get(scope.id)?.enabledAt !== scope.enabledAt || signature() !== initial)
+        if (service.store.directoryIssue(scope.projectId) || service.store.memory.get(scope.id)?.enabledAt !== scope.enabledAt || signature() !== initial)
             throw new ReadFailure(failure('NOT_BOUND', 'Project bindings changed'));
     }
     return assertBindings;

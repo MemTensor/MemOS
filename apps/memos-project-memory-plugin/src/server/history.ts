@@ -1,3 +1,6 @@
+import { sourceCutoff } from '../storage/source-retention.ts';
+import { integrations } from '../adapters/registry.ts';
+import { DirectoryConflict } from '../storage/directory-identity.ts';
 import { restoreNativeTurn, isAnswer, orderCaptured, captureGap } from '../storage/turn-capture.ts';
 import { orderTurnTraces } from '../storage/trace-order.ts';
 import { encodeTraceRaw, readTrace } from '../storage/trace-content.ts';
@@ -7,15 +10,14 @@ import { hasTaskContent } from '../adapters/_shared/message-content.ts';
 import { open, readFile, readdir, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve, sep, isAbsolute } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import { isDeepStrictEqual } from 'node:util';
 import { isoTime, object, transcriptLines, transcriptRows, sourceRow, textField } from '../adapters/_shared/transcript.ts';
 import { createClaudeCompactionFilter } from '../adapters/claude-code/compaction.ts';
 import { isInternalTranscriptRecord, normalizeTaskTrace } from '../adapters/_shared/task-trace.ts';
 import { stripImages } from '../adapters/_shared/image-content.ts';
-import { readCodexRollout } from '../adapters/codex-cli/rollout.ts';
+import { matchesCodexChild, readCodexRollout } from '../adapters/codex-cli/rollout.ts';
 import type { CodexSnapshot } from '../adapters/codex-cli/types.ts';
-import { captureRecords, historyMessageTime, historyCompletionTime, isContinuation, openCodeTurnOwner } from '../adapters/opencode-v1/extension/capture.ts';
+import { openCodeSource, openCodeSources, ownsOpenCodeSource } from '../adapters/opencode/history.ts';
 import type { TraceInput } from '../adapters/types.ts';
 import type { Store } from '../storage/store.ts';
 import type { MemoryScope } from '../storage/memory-scopes.ts';
@@ -42,8 +44,8 @@ const historyTimes: Record<string, (raw: Record<string, unknown>) => string | un
     'deepseek-harness': dshTime, 'pi': piTime, 'claude-code': claudeTime, 'kimi-code': kimiTime,
 };
 
-const fileAgents = [...Object.keys(historyTimes),'workbuddy','opencode-v1','opencode-v2'];
-type Source = { path: string; nativeSessionId: string; cwd: string; startedAt?: string; parentNativeSessionId?: string; doubao?: CompletedDoubaoTurn[]; modifiedAt?: number; latestCompletedAt?: string };
+const fileAgents = [...integrations.keys(),...Object.keys(historyTimes),'workbuddy','opencode-v1','opencode-v2'];
+type Source = { path: string; nativeSessionId: string; cwd: string; readerIdentity?: string; startedAt?: string; parentNativeSessionId?: string; doubao?: CompletedDoubaoTurn[]; modifiedAt?: number; latestCompletedAt?: string };
 type HistoricalTurn = { outcome?: 'cancelled'|'failed'|'interrupted'; key: string; records: TraceInput[]; completedAt: string; missingCompletionTime?: boolean };
 type SessionTurn = HistoricalTurn & { source?: Source; localId?: string };
 export type SelectedHistoryTurn = { sessionId: string; turnKey: string; completedAt: string; digest: string | [nativeSessionId: string, sourceId: string, hash: string][]; localId?: string; sources?: Source[] };
@@ -63,6 +65,7 @@ export class HistoryService {
         if (!scope?.spaceIds.length) throw new Error('项目尚未绑定 Space');
         if (!this.store.memory.configured(scope.agentType)) throw new Error('Agent 接入已断开');
         if (scope.agentType === 'doubao-work' && (!scope.enabledAt || !this.store.matchesConnection(scope.connectionId))) throw new Error('豆包工作项目绑定已失效');
+        if (this.store.directoryIssue(scope.projectId)) throw new Error('项目目录已变化，历史读取已停止');
         if (expected && (scope.enabledAt !== expected.enabledAt || scope.root !== expected.root)) throw new Error('项目绑定已变化，历史读取已停止');
         return scope;
     }
@@ -91,6 +94,7 @@ export class HistoryService {
     }
     private async sameSource(scope: MemoryScope, source: Source) {
         if (this.store.memory.resolve(scope.agentType, source.cwd, true, source.nativeSessionId)?.id !== scope.id) return false;
+        if (integrations.has(scope.agentType)) return true; // The native reader verifies ownership immediately before replay.
         if (scope.agentType === 'prime-agent') return true; // readPrimeSession verifies both the session and cwd.
         if (scope.agentType === 'kimi-code') {
             const current = (await this.kimiSources()).get(source.nativeSessionId);
@@ -106,13 +110,7 @@ export class HistoryService {
                 return now?.root === scope.root && now.answerId === turn.answerId && now.startedAt === turn.startedAt && now.endedAt === turn.endedAt;
             });
         }
-        if (scope.agentType.startsWith('opencode-')) {
-            const db = new DatabaseSync(source.path, {readOnly:true});
-            try {
-                const table = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_v2'").get() ? 'session_v2' : 'session';
-                return db.prepare(`SELECT directory FROM ${table} WHERE id=?`).get(source.nativeSessionId)?.directory === source.cwd;
-            } finally { db.close(); }
-        }
+        if (scope.agentType.startsWith('opencode-')) return ownsOpenCodeSource(scope.agentType,this.options,source);
         const header = await this.header(source.path);
         for (const line of header.split('\n')) {
             let row; try {row = object(JSON.parse(line));} catch {continue;}
@@ -127,10 +125,11 @@ export class HistoryService {
     }
     private storedTurn(scope: MemoryScope, sessionId: string, id: string): SessionTurn | undefined {
         if (scope.agentType === 'codex-cli' && this.store.memory.resolve(scope.agentType, scope.root, true, sessionId)?.id !== scope.id) return;
-        const row = this.store.row(`SELECT u.nativeKey,u.completedAt,r.captureStatus FROM turns u JOIN sessions s ON s.id=u.sessionId
+        const row = this.store.row(`SELECT s.id AS localSessionId,u.nativeKey,u.completedAt,r.captureStatus FROM turns u JOIN sessions s ON s.id=u.sessionId
             LEFT JOIN codex_rounds r ON r.conversationId=u.id LEFT JOIN local_turn_state l ON l.conversationId=u.id
-            WHERE l.captureStatus IS NOT 'incomplete' AND l.outcome IS NULL AND (r.executionStatus IS NULL OR r.executionStatus='completed') AND u.id=? AND s.objectId=? AND s.nativeSessionId=?
-            AND (s.agentType='codex-cli' OR s.cwd=? OR s.parentNativeSessionId IS NOT NULL) AND u.completedAt IS NOT NULL`, id, scope.id, sessionId, scope.root);
+            WHERE l.captureStatus IS NOT 'incomplete' AND l.outcome IS NULL AND (r.executionStatus IS NULL OR r.executionStatus='completed') AND u.id=? AND coalesce(u.scopeId,s.objectId)=? AND s.nativeSessionId=?
+            AND u.completedAt IS NOT NULL`, id, scope.id, sessionId);
+        if (row && scope.agentType !== 'codex-cli' && !this.store.memory.ownsDirectory(this.store.session(String(row.localSessionId),id)!,scope)) return;
         if (!row || row.captureStatus && row.captureStatus !== 'complete') return;
         const records = row.captureStatus
             ? this.store.codex.orderedRoundRecords(id).map(record => ({...record,sourceId:'codex:v2:'+record.sourceId}))
@@ -167,7 +166,7 @@ export class HistoryService {
         }
         return {records,digest:digest.digest('hex'),local,invalid,first,expired};
     }
-    async selectTurns(scopeId: string, from: string, cutoff: string, limit: number, assertActive?: () => void): Promise<{turns:SelectedHistoryTurn[]; skipped:number}> {
+    async selectTurns(scopeId: string, from: string, cutoff: string, limit: number, assertActive?: () => void, spaceId?: string): Promise<{turns:SelectedHistoryTurn[]; skipped:number}> {
         assertActive?.();
         const scope = this.active(scopeId), groups = new Map<string,Source[]>();
         type Ranked = SelectedHistoryTurn & {order:number};
@@ -188,6 +187,15 @@ export class HistoryService {
             await new Promise<void>(resolve => setImmediate(resolve));
             assertActive?.();
             this.active(scopeId,scope);
+            // Exclude already owned turns before applying the history limit. The
+            // writer repeats the ownership check when it reserves a batch.
+            const owned = new Set(spaceId && localId ? this.store.rows(`SELECT u.nativeKey,r.rootTurnId
+                FROM turns u JOIN sessions s ON s.id=u.sessionId
+                LEFT JOIN local_turn_state l ON l.conversationId=u.id LEFT JOIN codex_rounds r ON r.conversationId=u.id
+                WHERE u.sessionId=? AND (coalesce(u.scopeId,s.objectId)<>? OR (l.uploadTargets IS NOT NULL AND NOT EXISTS(
+                    SELECT 1 FROM json_each(l.uploadTargets) j WHERE l.connectionId=?
+                    AND json_extract(j.value,'$.history')=1 AND json_extract(j.value,'$.spaceId')=?)))`,
+                localId,scopeId,scope.connectionId,spaceId).flatMap(row=>[String(row.nativeKey),String(row.rootTurnId ?? row.nativeKey)]) : []);
             const turns = new Set<string>();
             const nativeTurns = scope.agentType==='codex-cli'
                 ? (await this.sessionTurns(scope,group,cutoff,false)).turns.values() : this.groupTurns(scope,group,cutoff,assertActive);
@@ -196,6 +204,7 @@ export class HistoryService {
             const sourceStart = group.find(source => source.nativeSessionId === sessionId)?.startedAt;
             let start: string | undefined;
             const consider = (turn:SessionTurn, list:typeof native) => {
+                if (owned.has(turn.key)) return;
                 const evidence = this.evidence(scope.agentType,sessionId,turn,cutoff,true);
                 if (!evidence.records.length) return;
                 if (evidence.invalid) { skipped++; return; }
@@ -277,12 +286,16 @@ export class HistoryService {
         const scope = this.active(scopeId), sessionId = selected[0]!.sessionId;
         if (selected.some(item=>item.sessionId!==sessionId)) throw new Error('历史上传每批只读取同一会话');
         const sources = selected.find(item=>item.sources)?.sources ?? [];
-        const owner = this.store.row('SELECT objectId FROM sessions WHERE agentType=? AND nativeSessionId=?',scope.agentType,sessionId);
-        if (scope.agentType === 'codex-cli'
+        const owner = this.store.row('SELECT id,objectId FROM sessions WHERE agentType=? AND nativeSessionId=?',scope.agentType,sessionId);
+        const mismatch = scope.agentType === 'codex-cli'
             ? this.store.memory.resolve(scope.agentType, scope.root, true, sessionId)?.id !== scope.id
-            : owner && owner.objectId !== scopeId) return {records,skipped:selected.length};
-        if (sources.length && !sources.some(source=>source.nativeSessionId===sessionId && this.store.memory.resolve(scope.agentType,source.cwd,true,source.nativeSessionId)?.id===scopeId))
+            : owner && owner.objectId !== scopeId && !this.store.row('SELECT 1 FROM turns WHERE sessionId=? AND scopeId=?',String(owner.id),scopeId);
+        if (mismatch || sources.length && !sources.some(source=>source.nativeSessionId===sessionId
+            && this.store.memory.resolve(scope.agentType,source.cwd,true,source.nativeSessionId)?.id===scopeId)) {
+            this.store.uploads.report(mismatch ? 'history_session_mismatch' : 'history_source_mismatch',
+                {scopeId,nativeSessionId:sessionId,cwd:sources.find(source=>source.nativeSessionId===sessionId)?.cwd});
             return {records,skipped:selected.length};
+        }
         this.store.requireCaptureSpace();
         const native = await (readSources ? readSources() : this.readSelectedSources(scopeId,selected,cutoff));
         assertActive?.();
@@ -347,7 +360,7 @@ export class HistoryService {
             // Only a revalidated native turn may supply expired content. Keep it out of traces and checkpoints.
             if (evidence.expired.size) {
                 const owner = this.store.row(`SELECT u.id FROM turns u JOIN sessions s ON s.id=u.sessionId
-                    WHERE s.objectId=? AND s.nativeSessionId=? AND u.nativeKey=turn_key(?)`,scopeId,sessionId,turn.key);
+                    WHERE coalesce(u.scopeId,s.objectId)=? AND s.nativeSessionId=? AND u.nativeKey=turn_key(?)`,scopeId,sessionId,turn.key);
                 if (!owner) { skipped++; continue; }
                 for (const record of evidence.records) {
                     const input = evidence.expired.get(record.sourceId);
@@ -387,9 +400,12 @@ export class HistoryService {
         return {records:records.filter(record=>record.replay || !this.store.isExpiredSource(scope.agentType,record.nativeSessionId,record.sourceId)),skipped};
     }
     private importTurns(scope: MemoryScope, source: Source, turns: HistoricalTurn[], allowed: Set<string>) {
-        const session = this.store.registerSession({ agentType: scope.agentType, nativeSessionId: source.nativeSessionId, cwd: source.cwd });
-        if (source.doubao && (session.cwd !== scope.root || session.objectId !== scope.id)) throw new Error('豆包工作会话已关联其他项目，历史读取已停止');
+        const known = this.store.row('SELECT id FROM sessions WHERE agentType=? AND nativeSessionId=?',scope.agentType,source.nativeSessionId);
+        const session = known ? this.store.session(String(known.id))!
+            : this.store.registerSession({ agentType: scope.agentType, nativeSessionId: source.nativeSessionId, cwd: source.cwd });
+        if (source.doubao && (session.objectId !== scope.id || !this.store.memory.ownsDirectory(session,scope))) throw new Error('豆包工作会话已关联其他项目，历史读取已停止');
         let consistent = true;
+        const touched = new Set<string>();
         for (const item of turns) {
             this.store.requireCaptureSpace();
             const records = item.records.filter(record => {
@@ -403,27 +419,33 @@ export class HistoryService {
             if (source.doubao) this.checkStoredDoubao(session.id, item);
             const conversations = new Set(existing.flatMap(record => record?.conversationId ? [String(record.conversationId)] : []));
             const knownTurn = conversations.size === 1 ? this.store.row('SELECT id FROM turns WHERE id=?', [...conversations][0]!) : undefined;
-            const turn = knownTurn ?? this.store.startTurn(session.id, item.key, false);
+            const key = knownTurn ?? this.store.row('SELECT id FROM turns WHERE sessionId=? AND nativeKey=turn_key(?)',session.id,item.key);
+            if (key && this.store.session(session.id,String(key.id))?.objectId !== scope.id) return false;
+            const turn = key ?? this.store.startTurn(session.id,item.key,false,scope.id);
             for (const [index, input] of records.entries()) {
                 if (!isTraceControl(input) && !allowed.has(JSON.stringify({ nativeSessionId: source.nativeSessionId, sourceId: input.sourceId }))) continue;
                 const record = isTraceControl(input) ? input : stripImages(normalizeTaskTrace(scope.agentType, input));
                 if (!record?.message || !isTraceControl(record) && !hasTaskContent(record.message)) continue;
                 if (Array.isArray(object(input.raw).bindCallIds)) record.raw = { ...object(record.raw), bindCallIds: object(input.raw).bindCallIds };
-                if (existing[index] && this.store.restoreTrace(Number(existing[index]!.id), record)) continue;
-                if (scope.agentType === 'workbuddy' && this.store.mergeWorkBuddyTrace(session, record)) {
+                if (existing[index] && this.store.restoreTrace(Number(existing[index]!.id), record)) {
+                    touched.add(String(existing[index]!.conversationId));
+                    continue;
+                }
+                if (scope.agentType === 'workbuddy' && this.store.mergeWorkBuddyTrace(session, record, touched)) {
                     const merged = this.store.row("SELECT json_extract(message,'$.chat_time') AS time FROM traces WHERE sessionId=? AND sourceId=source_key(?)", session.id, input.sourceId);
                     if (record.message.chat_time && merged?.time !== record.message.chat_time) consistent = false;
                     continue;
                 }
                 if (existing[index] && record.message.chat_time !== JSON.parse(String(existing[index]!.message)).chat_time) consistent = false;
-                this.store.db.prepare('INSERT OR IGNORE INTO traces(sessionId,conversationId,sourceId,raw,message,createdAt) VALUES(?,?,?,?,?,?)')
+                const inserted = this.store.db.prepare('INSERT OR IGNORE INTO traces(sessionId,conversationId,sourceId,raw,message,createdAt) VALUES(?,?,?,?,?,?)')
                     .run(session.id, String(turn.id), this.store.sourceKey(record.sourceId), encodeTraceRaw(record.raw, record.message), JSON.stringify(record.message), new Date().toISOString());
+                if (inserted.changes) touched.add(String(turn.id));
             }
             this.store.db.prepare('UPDATE turns SET completedAt=COALESCE(completedAt,?) WHERE id=?').run(item.completedAt, String(turn.id));
             if (this.store.row("SELECT 1 FROM local_turn_state WHERE conversationId=? AND captureStatus='incomplete'",String(turn.id)))
                 this.store.updateCaptureState(session,String(turn.id));
         }
-        if (scope.agentType === 'workbuddy') this.store.refreshUnsentBatches(session.id);
+        if (scope.agentType === 'workbuddy') this.store.refreshUnsentBatches(session.id, touched);
         return consistent;
     }
     private checkStoredDoubao(sessionId: string, turn: HistoricalTurn) {
@@ -437,13 +459,15 @@ export class HistoryService {
             throw new Error('豆包工作历史轨迹与已有本地记录冲突');
     }
     private async *sourceGroups(scope: MemoryScope, assertActive?: () => void) {
-        const rows = this.store.rows(`SELECT s.id,s.nativeSessionId,t.completedAt AS latestCompletedAt FROM sessions s
-            JOIN turns t ON t.sessionId=s.id WHERE s.objectId=? AND (s.agentType='codex-cli' OR s.cwd=? OR s.parentNativeSessionId IS NOT NULL)
-            AND t.completedAt IS NOT NULL ORDER BY julianday(t.completedAt) DESC`,scope.id,scope.root);
+        const rows = this.store.rows(`SELECT s.id,s.nativeSessionId,t.id AS turnId,t.completedAt AS latestCompletedAt FROM sessions s
+            JOIN turns t ON t.sessionId=s.id WHERE coalesce(t.scopeId,s.objectId)=?
+            AND t.completedAt IS NOT NULL ORDER BY julianday(t.completedAt) DESC`,scope.id);
         const local = new Map<string,typeof rows[number]>();
         for (const row of rows) {
             const id = String(row.nativeSessionId);
-            if (!local.has(id) && (scope.agentType !== 'codex-cli' || this.store.memory.resolve(scope.agentType, scope.root, true, id)?.id === scope.id))
+            if (!local.has(id) && (scope.agentType === 'codex-cli'
+                ? this.store.memory.resolve(scope.agentType,scope.root,true,id)?.id === scope.id
+                : this.store.memory.ownsDirectory(this.store.session(String(row.id),String(row.turnId))!,scope)))
                 local.set(id, row);
         }
         const localRows=[...local.values()];
@@ -486,6 +510,8 @@ export class HistoryService {
         }
     }
     private async *sources(scope: MemoryScope): AsyncGenerator<Source> {
+        const adapter = integrations.get(scope.agentType);
+        if (adapter) return yield* adapter.sources(scope.root, this.options.home);
         if (scope.agentType === 'doubao-work') {
             if (!await adapterInstalled(doubaoProfile, {home: this.options.home})) throw new Error('豆包工作接入尚未安装');
             this.active(scope.id, scope);
@@ -494,9 +520,9 @@ export class HistoryService {
             this.active(scope.id, scope);
             const sessions = new Map<string, Source>();
             for (const turn of this.doubao.completed()) {
-                if (turn.root !== scope.root || this.store.memory.resolve('doubao-work', turn.root)?.id !== scope.id) continue;
+                if (!this.store.sessionDirectoryMatches(scope,turn.root) || this.store.memory.resolve('doubao-work', turn.root)?.id !== scope.id) continue;
                 const known = this.store.row('SELECT cwd,objectId FROM sessions WHERE agentType=? AND nativeSessionId=?', 'doubao-work', turn.sessionId);
-                if (known && (known.cwd !== turn.root || known.objectId !== scope.id)) continue;
+                if (known && (known.objectId !== scope.id || !this.store.memory.ownsDirectory({objectId:scope.id,nativeSessionId:turn.sessionId,cwd:String(known.cwd)},scope))) continue;
                 let source = sessions.get(turn.sessionId);
                 if (!source) {
                     source = {path:join(doubaoSessionsPath(this.options.home),turn.sessionId), cwd:turn.root, nativeSessionId:turn.sessionId, doubao:[]};
@@ -509,14 +535,14 @@ export class HistoryService {
                 .sort((a,b)=>b.modifiedAt-a.modifiedAt); return;
         }
         if (scope.agentType === 'prime-agent') {
-            const sources=(await primeSources(this.options.home)).filter(source=>source.cwd===scope.root);
+            const sources=(await primeSources(this.options.home)).filter(source=>this.store.sessionDirectoryMatches(scope,source.cwd));
             yield* await this.byModification(sources);
             return;
         }
         const home = this.options.home ?? homedir();
         const base = (variable: string, fallback: string) => this.options.home ? join(home, fallback) : process.env[variable] || join(home, fallback);
         if (scope.agentType === 'codex-cli') {
-            const roots = this.options.codexRoots ?? [join(base('CODEX_HOME', '.codex'), 'sessions'), join(base('CODEX_HOME', '.codex'), 'archived_sessions')];
+            const roots = this.options.codexRoots ?? [join(base('CODEX_HOME', '.codex'), 'sessions')];
             const headers = [];
             for (const root of roots) for (const path of await sourceFiles(root)) {
                 const header = await sourceHeader(path); if (header) headers.push(header);
@@ -529,7 +555,10 @@ export class HistoryService {
             })));
             return;
         }
-        yield* this.fileSources(scope.agentType,cwd=>this.store.memory.resolve(scope.agentType,cwd)?.id===scope.id);
+        yield* this.fileSources(scope.agentType,cwd => {
+            try { return this.store.memory.resolve(scope.agentType,cwd)?.id === scope.id; }
+            catch (error) { if (error instanceof DirectoryConflict) return false; throw error; }
+        });
     }
     // Coalesce Stop/SessionEnd on the existing capture tick. A later append or a
     // restart is still covered by the normal fingerprint-based gap scan.
@@ -553,7 +582,8 @@ export class HistoryService {
             if (this.closed) return;
             const start = this.store.memory.captureStart(agentType);
             if (!start) continue;
-            const gaps = onlyGaps && new Set(this.store.rows(`SELECT DISTINCT s.nativeSessionId FROM sessions s
+            const adapter = integrations.get(agentType);
+            const gaps = !adapter && onlyGaps && new Set(this.store.rows(`SELECT DISTINCT s.nativeSessionId FROM sessions s
                 JOIN turns u ON u.sessionId=s.id LEFT JOIN local_turn_state l ON l.conversationId=u.id
                 WHERE s.agentType=? AND l.outcome IS NULL AND (l.captureStatus='incomplete'
                     OR (s.agentType='kimi-code' AND u.completedAt IS NULL))`,
@@ -563,39 +593,44 @@ export class HistoryService {
                 if (this.closed || this.store.memory.captureStart(agentType)!==start) throw new Error('CAPTURE_INSTALLATION_CHANGED');
             };
             try {
-                const sources = workBuddySources?.filter(source=>source.start===start) ?? this.fileSources(agentType,isAbsolute,Date.parse(start));
+                const sources: AsyncIterable<Source> | Source[] = workBuddySources?.filter(source=>source.start===start)
+                    ?? adapter?.sources(undefined, this.options.home) ?? this.fileSources(agentType,isAbsolute,Date.parse(start));
                 for await (const source of sources) {
                     check();
                     if (gaps && !gaps.has(source.nativeSessionId)) continue;
                     const fingerprint = async () => {
+                        let activityAt = 0;
                         const revision = async (path:string) => {
                             const info = await stat(path,{bigint:true});
+                            activityAt = Math.max(activityAt,Number(info.mtimeMs));
                             return [info.dev,info.ino,info.size,info.mtimeNs].join(':');
                         };
-                        return start + ':' + await revision(source.path) + (agentType.startsWith('opencode-')
-                            ? ':' + await revision(source.path+'-wal').catch(()=>'-') : '');
+                        return { revision:start + ':' + (source.readerIdentity ? source.readerIdentity + ':' : '') + await revision(source.path) + (agentType.startsWith('opencode-')
+                            ? ':' + await revision(source.path+'-wal').catch(()=>'-') : ''), activityAt:new Date(activityAt).toISOString() };
                     };
                     const key = createHash('sha256').update(JSON.stringify([source.path,source.nativeSessionId,source.cwd])).digest('hex');
                     try {
-                        const before = await fingerprint();
+                        const {revision:before,activityAt} = await fingerprint();
                         check();
                         if (this.store.row('SELECT revision FROM native_checkpoints WHERE agentType=? AND source=?',agentType,key)?.revision===before) continue;
                         const scope = this.store.memory.local(agentType,source.cwd,false);
                         if (!scope || workBuddySources && !await this.sameSource(scope,source)) continue;
                         const turns: HistoricalTurn[] = [];
                         const cutoff = new Date().toISOString();
-                        const native = agentType==='workbuddy' ? this.workBuddyTurns(source,check) : this.fileTurns(scope,source,cutoff,check);
+                        const native = adapter ? adapter.history(source,cutoff,this.options.home)
+                            : agentType==='workbuddy' ? this.workBuddyTurns(source,check) : this.fileTurns(scope,source,cutoff,check);
                         let deferred = false;
                         for await (const turn of native) {
                             if (agentType==='workbuddy' && turn.completedAt>cutoff) { deferred=true; continue; }
                             if (turn.completedAt>=start) turns.push(turn);
                         }
-                        if (await fingerprint()!==before) continue;
+                        if ((await fingerprint()).revision!==before) continue;
+                        if (source.readerIdentity && !ownsOpenCodeSource(agentType,this.options,source)) continue;
                         check();
                         for (const turn of turns) restoreNativeTurn(this.store,{agentType,...source},turn,start);
                         // An unchanged JSONL can become eligible when the host clock catches up.
-                        if (deferred) continue;
-                        this.store.db.prepare('INSERT OR REPLACE INTO native_checkpoints VALUES(?,?,?)').run(agentType,key,before);
+                        if (deferred || activityAt<sourceCutoff()) continue;
+                        this.store.db.prepare('INSERT OR REPLACE INTO native_checkpoints(agentType,source,revision,activityAt) VALUES(?,?,?,?)').run(agentType,key,before,activityAt);
                     } catch (error) {
                         check();
                         if (object(error).code!=='ENOENT') this.store.diagnostic('Native capture '+agentType+': '+String(error));
@@ -609,15 +644,8 @@ export class HistoryService {
         const home = this.options.home ?? homedir();
         const base = (variable: string, fallback: string) => this.options.home ? join(home, fallback) : process.env[variable] || join(home, fallback);
         if (agentType.startsWith('opencode-')) {
-            const data = this.options.home ? join(home, '.local/share') : process.env.XDG_DATA_HOME || join(home, '.local/share');
-            const path = join(data, 'opencode', 'opencode.db');
-            let db: DatabaseSync; try { db = new DatabaseSync(path, { readOnly: true }); } catch (error) { if (object(error).code === 'ERR_SQLITE_ERROR' && String(error).includes('unable to open')) return []; throw error; }
-            try {
-                const table = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='session_v2'").get() ? 'session_v2' : 'session';
-                for(const row of db.prepare(`SELECT id,directory FROM ${table}`).all())
-                    if(matches(String(row.directory)))yield {path,nativeSessionId:String(row.id),cwd:String(row.directory)};
-                return;
-            } finally { db.close(); }
+            yield* openCodeSources(agentType,this.options,matches);
+            return;
         }
         if (agentType === 'kimi-code') {
             const sources=[...(await this.kimiSources()).values()].filter(source=>matches(source.cwd));
@@ -715,7 +743,7 @@ export class HistoryService {
             if (!group.some(item => item.snapshot.sourceKind === 'user' && item.turn.records.some(record => record.message.role === 'user'))) continue;
             if (!group.some(item => item.snapshot.sourceKind==='user' && item.turn.records.some(record=>isAnswer(record.message)))) continue;
             if (group.some(item => item.turn.status !== 'completed' || !item.turn.completedAt || item.turn.completedAt > scan.cutoff! || item.turn.gaps.length || item.snapshot.gaps.length)) continue;
-            if (group.some(item => item.turn.expectedChildren.some(child => child.status !== 'failed' && !group.some(candidate => candidate.snapshot.nativeSessionId !== item.snapshot.nativeSessionId && (candidate.snapshot.nativeSessionId === child.agentId || !!child.agentPath && candidate.snapshot.agentPath === child.agentPath))))) continue;
+            if (group.some(item => item.turn.expectedChildren.some(child => child.status !== 'failed' && !group.some(candidate => candidate.snapshot.nativeSessionId !== item.snapshot.nativeSessionId && matchesCodexChild(child, candidate.snapshot, candidate.turn.startedAt))))) continue;
             for (const item of group) complete.add(item.turn);
         }
         return snapshots.map(snapshot => ({ ...snapshot, turns: snapshot.turns.filter(turn => complete.has(turn)) })).filter(snapshot => snapshot.turns.length);
@@ -728,6 +756,8 @@ export class HistoryService {
     }
     private async *sourceTurns(scope: MemoryScope, source: Source, cutoff: string, assertActive?: () => void): AsyncGenerator<HistoricalTurn> {
         this.active(scope.id, scope);
+        const adapter = integrations.get(scope.agentType);
+        if (adapter) return yield* adapter.history(source, cutoff, this.options.home);
         if (source.doubao) {
             for (const turn of source.doubao) {
                 if (turn.endedAt > Date.parse(cutoff)) continue;
@@ -812,55 +842,20 @@ export class HistoryService {
         const turn=finish();if(turn)yield turn;
     }
     private *openCodeTurns(scope: Pick<MemoryScope,'agentType'|'id'>, source: Source, cutoff: string): Generator<HistoricalTurn> {
-        const db = new DatabaseSync(source.path, { readOnly: true });
+        const opened = openCodeSource(scope.agentType,this.options,source);
+        if (!opened) return;
+        const {db,schema,reader} = opened;
         try {
-            const tables = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(row => String(row.name)));
-            const table = tables.has('message') ? 'message' : tables.has('message_v2') ? 'message_v2' : tables.has('session_message') ? 'session_message' : undefined;
-            if (!table) throw new Error('OpenCode 本地数据库尚无可读取的消息表');
-            const owner = scope.agentType === 'opencode-v1' ? openCodeTurnOwner(scope.agentType) : undefined;
-            let records: TraceInput[] = [], key = '', completedAt: string | undefined;
-            const finish = () => {const turn=key&&records.length&&completedAt?{key,records,completedAt}:undefined;records=[];completedAt=undefined;return turn;};
-            for (const row of db.prepare(`SELECT * FROM ${table} WHERE session_id=? ORDER BY time_created,id`).iterate(source.nativeSessionId)) {
-                const info: Record<string, unknown> = { ...object(JSON.parse(String(row.data))), id: String(row.id), sessionID: source.nativeSessionId };
-                const role = textField(info, 'role') ?? String(row.type ?? '');
-                if (!['user', 'assistant'].includes(role)) continue;
-                const time = historyMessageTime(info) ?? isoTime(row.time_created);
-                if (time && time > cutoff) continue;
-                const partTable = tables.has('part') ? 'part' : tables.has('part_v2') ? 'part_v2' : undefined;
-                const parts = partTable ? db.prepare(`SELECT * FROM ${partTable} WHERE message_id=? ORDER BY time_created,id`).all(row.id!).map(part => ({ ...object(JSON.parse(String(part.data))), id: String(part.id), messageID: String(row.id), sessionID: source.nativeSessionId })) : info.content ?? info.parts ?? info.text ?? '';
-                const content = typeof parts === 'string' || Array.isArray(parts) ? parts : [];
-                if (owner) {
-                    const user = owner({...info,role},content);
-                    if (!user || (role === 'assistant' && user !== key)) continue;
-                }
-                if (role === 'user') {const turn=finish();if(turn)yield turn;key=String(row.id);}
-                if (!key) continue;
-                // Older imports kept the whole native message under one ID. Reuse that retained
-                // row when present. New imports share the extension's per-part IDs and timestamps.
-                const legacy = this.store.row(`SELECT t.sourceId FROM traces t JOIN sessions s ON s.id=t.sessionId
-                    WHERE s.objectId=? AND s.nativeSessionId=? AND (json_extract(t.raw,'$.data.message.id')=? OR json_extract(t.raw,'$.info.id')=?) LIMIT 1`,
-                    scope.id, source.nativeSessionId, String(row.id), String(row.id));
-                if (legacy) {
-                    let body = parts as string | unknown[];
-                    if (owner && role === 'user') {
-                        const keep = (value: unknown) => {
-                            const part = object(value);
-                            return part.type !== 'compaction' && !isContinuation(part);
-                        };
-                        if (Array.isArray(body)) body = body.filter(keep);
-                        // Some legacy rows also cache the parts inline alongside a string body.
-                        if (Array.isArray(info.content)) info.content = info.content.filter(keep);
-                        if (Array.isArray(info.parts)) info.parts = info.parts.filter(keep);
-                    }
-                    records.push({sourceId:String(legacy.sourceId),nativeTurnId:key,raw:{info,parts:body},
-                        message:{...info,role,content:body,...(time && {chat_time:time})}});
-                } else records.push(...captureRecords({...sourceRow(info),role,chat_time:time},content,key));
-                completedAt = undefined;
-                const completion = historyCompletionTime(info);
-                if (role === 'assistant' && completion && completion <= cutoff && info.finish !== 'tool-calls') completedAt = completion;
-            }
-            const turn=finish();if(turn)yield turn;
-        } finally { db.close(); }
+            const legacyId = (id:string) => {
+                const row = this.store.row(`SELECT t.sourceId FROM traces t JOIN sessions s ON s.id=t.sessionId
+                    LEFT JOIN turns u ON u.id=t.conversationId
+                    WHERE s.agentType=? AND coalesce(u.scopeId,s.objectId)=? AND s.nativeSessionId=?
+                      AND (json_extract(t.raw,'$.data.message.id')=? OR json_extract(t.raw,'$.info.id')=?) LIMIT 1`,
+                    scope.agentType, scope.id, source.nativeSessionId, id, id);
+                return row ? String(row.sourceId) : undefined;
+            };
+            yield* reader.turns(db,schema,source.nativeSessionId,cutoff,legacyId);
+        } finally {db.close();}
     }
     private async *nativeRows(agentType: string, path: string): AsyncGenerator<TraceInput> {
         let index=0;

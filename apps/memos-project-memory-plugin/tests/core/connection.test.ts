@@ -111,6 +111,7 @@ DROP TABLE batch_deliveries; ALTER TABLE delivery_old RENAME TO batch_deliveries
   test('snapshots with unknown legacy connection identity remain unavailable after restart', t => {
       const dir = mkdtempSync(join(tmpdir(), 'pm-unknown-connection-'));
       const config = new Configuration(dir), path = join(dir, 'memory.sqlite');
+      config.update({ baseUrl: 'https://fixture.invalid/api/openmem/v1' });
       let store = new Store(path, config);
       const project = store.bindProject('demo', '/demo', 'A', config.value.baseUrl, 'copilot-cli');
       const session = store.registerSession({ agentType: 'copilot-cli', nativeSessionId: 'unknown', cwd: '/demo' });
@@ -213,16 +214,16 @@ DROP TABLE batch_deliveries; ALTER TABLE delivery_old RENAME TO batch_deliveries
       const f = await fixture(t);
       const originalBinding = f.service.store.row('SELECT objectId,spaceId,baseUrl,status,boundAt,connectionId FROM bindings WHERE objectId=?', f.scopeId);
       await f.appendTurn('before');
-      await f.service.captureCodex(true);
+      await f.service['capture']();
       t.mock.timers.enable({ apis: ['Date'], now: Date.now() + 1000 });
       await f.service.changeAdapter('codex-cli', true);
       assert.deepEqual(f.service.store.row('SELECT objectId,spaceId,baseUrl,status,boundAt,connectionId FROM bindings WHERE objectId=?', f.scopeId), originalBinding);
       t.mock.timers.tick(1000);
       await f.appendTurn('gap');
-      await f.service.captureCodex(true);
+      await f.service['capture']();
       t.mock.timers.tick(1000);
       await installAdapter('codex-cli', { home: f.home });
-      await f.service.captureCodex(true);
+      await f.service['capture']();
       const restored = f.service.bindingState().find(scope => scope.id === f.scopeId);
       assert.equal(restored?.configured, true);
       assert.equal(restored?.active, true);
@@ -230,7 +231,7 @@ DROP TABLE batch_deliveries; ALTER TABLE delivery_old RENAME TO batch_deliveries
       assert.deepEqual(f.service.store.row('SELECT objectId,spaceId,baseUrl,status,boundAt,connectionId FROM bindings WHERE objectId=?', f.scopeId), originalBinding);
       t.mock.timers.tick(1000);
       await f.appendTurn('resumed');
-      await f.service.captureCodex(true);
+      await f.service.codex.flush(true);
       await f.service.sync();
       const local = JSON.stringify(f.service.store.rows('SELECT message FROM traces'));
       const uploaded = JSON.stringify(f.uploads);

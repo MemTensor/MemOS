@@ -1,3 +1,4 @@
+import { cursorMcpEvent } from './profile.ts';
 import { callKey } from '../_shared/call-key.ts';
 import { serviceRequest } from '../_shared/client.ts';
 import { object, textField } from '../_shared/transcript.ts';
@@ -31,7 +32,7 @@ export async function cursorMcpHook(event: string, input: unknown, request: Requ
         if (validateMcpCall(tool.slice(4), raw.tool_input)) return;
         return { permission: 'allow', updated_input: { [field]: callKey(sessionId, callId) } };
     }
-    if (event !== 'beforeMCPExecution' || raw.mcp_server_name !== 'memos' || typeof raw.tool_input !== 'string') return;
+    if (event !== cursorMcpEvent || raw.mcp_server_name !== 'memos' || typeof raw.tool_input !== 'string') return;
     let forwarded: unknown;
     try { forwarded = JSON.parse(raw.tool_input); } catch { return; }
     const { [field]: nonce, ...args } = object(forwarded);

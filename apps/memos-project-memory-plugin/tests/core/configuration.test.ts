@@ -36,14 +36,76 @@ import { once } from 'node:events';
       return { root, directory: join(root, 'plugin'), home: join(root, 'home') };
   }
 
-  test('new configurations default to the MemOS Cloud API', t => {
+  test('new installations require an explicit URL even with credentials or a prefix', t => {
       const { directory, home } = fixture(t);
       const config = new Configuration(directory, { env: {}, home });
-      assert.equal(config.public().baseUrl, 'https://memos.memtensor.cn/api/openmem/v1');
+      assert.equal(config.public().baseUrl, '');
+      assert.equal(JSON.parse(readFileSync(config.path, 'utf8')).baseUrl, '');
+      assert.equal(config.public().connectionConfigured, false);
       assert.equal(config.public().keyConfigured, false);
+      const keyOnly = new Configuration(directory, { env: { MEMOS_API_KEY: 'fixture', MEMOS_API_PREFIX: '/v2' }, home });
+      assert.equal(keyOnly.public().baseUrl, '');
+      assert.match(keyOnly.public().connectionError!, /base URL/);
+      assert.equal(keyOnly.update({ baseUrl: 'https://custom.example/api' }).baseUrl, 'https://custom.example/api/v2');
+      assert.equal(keyOnly.update({ baseUrl: '  ' }).connectionConfigured, false);
   });
 
-  test('project upload username persists independently of the connection and search identity', t => {
+  test('external URL and key changes are atomic, deduplicated and survive a racing settings save', t => {
+      const { directory, home } = fixture(t);
+      const config = new Configuration(directory, { env: {}, home });
+      const saved = JSON.parse(readFileSync(config.path, 'utf8'));
+      const edit = (baseUrl: string, apiKey: string) =>
+          writeFileSync(config.path, JSON.stringify({ ...saved, baseUrl, apiKey }));
+      edit('https://a.example/api/', 'first');
+      assert.equal(config.reloadConnection(), true);
+      assert.equal(config.value.baseUrl, 'https://a.example/api');
+      assert.equal(config.value.apiKey, 'first');
+      assert.equal(config.reloadConnection(), false);
+      writeFileSync(config.path, '{"baseUrl":');
+      assert.throws(() => config.reloadConnection());
+      edit('file:///invalid', 'second');
+      assert.throws(() => config.reloadConnection());
+      assert.equal(config.value.baseUrl, 'https://a.example/api');
+      assert.equal(config.value.apiKey, 'first');
+      assert.equal(config.revision, 1);
+      edit('https://b.example/api', 'second');
+      config.update({ paused: true });
+      assert.equal(config.reloadConnection(), false);
+      assert.equal(config.revision, 2);
+      const restarted = new Configuration(directory, { env: {}, home });
+      assert.equal(restarted.value.baseUrl, 'https://b.example/api');
+      assert.equal(restarted.value.apiKey, 'second');
+      assert.equal(restarted.value.paused, true);
+  });
+
+  test('environment overrides remain transient and do not erase manually saved connection settings', t => {
+      const { directory, home } = fixture(t);
+      const config = new Configuration(directory, { home, env: {
+          MEMOS_BASE_URL: 'https://env.example/api', MEMOS_API_KEY: 'override'
+      } });
+      const saved = JSON.parse(readFileSync(config.path, 'utf8'));
+      writeFileSync(config.path, JSON.stringify({ ...saved, baseUrl: 'https://custom.example', apiKey: 'saved' }));
+      assert.equal(config.reloadConnection(), false);
+      assert.equal(config.value.baseUrl, 'https://env.example/api/openmem/v1');
+      assert.equal(config.value.apiKey, 'override');
+      const restarted = new Configuration(directory, { env: {}, home });
+      assert.equal(restarted.value.baseUrl, 'https://custom.example');
+      assert.equal(restarted.value.apiKey, 'saved');
+  });
+
+  test('the old setup placeholder is retired on upgrade without losing the saved key', t => {
+      const { directory, home } = fixture(t);
+      mkdirSync(directory, { recursive: true });
+      writeFileSync(join(directory, 'config.json'), JSON.stringify({
+          baseUrl: 'https://memos.example.invalid/api/openmem/v1', apiKey: 'saved'
+      }));
+      const config = new Configuration(directory, { home, env: {} });
+      assert.equal(config.public().connectionConfigured, false);
+      assert.equal(config.value.apiKey, 'saved');
+      assert.equal(JSON.parse(readFileSync(config.path, 'utf8')).baseUrl, '');
+  });
+
+  test('cloud username persists independently of the local connection identity', t => {
       const { directory, home } = fixture(t);
       const config = new Configuration(directory, { env: {}, home });
       const connection = connectionIdentity(config.value);
@@ -54,6 +116,7 @@ import { once } from 'node:events';
           assert.throws(() => config.update({ uploadUserId: invalid as string }), /upload username/i);
       const reload = new Configuration(directory, { env: {}, home });
       assert.equal(reload.public().uploadUserId, name);
+      assert.equal(reload.public().userId, name);
       assert.equal(reload.value.userId, 'memos-cli');
       assert.equal(connectionIdentity(reload.value), connection);
   });
@@ -64,7 +127,7 @@ import { once } from 'node:events';
       writeFileSync(join(home, '.memos', 'config.yaml'), `platform:\n  api_key: 'legacy-key'\n  base_url: https://legacy.example/api/openmem/v1\ndefaults:\n  user_id: old-user\n  conversation_id: saved-conversation\n  agent_id: null\n  app_id: "app\\nvalue"\n  multi_view_enabled: true\n`);
       const config = new Configuration(directory, { env: {}, home });
       assert.equal(config.value.apiKey, 'legacy-key');
-      assert.equal(config.value.baseUrl, 'https://memos.example.invalid/api/openmem/v1');
+      assert.equal(config.value.baseUrl, '');
       assert.equal(config.value.userId, 'memos-cli');
       assert.equal(config.value.personalDefaults?.conversation_id, 'saved-conversation');
       assert.equal(config.value.personalDefaults?.multi_view_enabled, true);
@@ -115,7 +178,7 @@ import { once } from 'node:events';
           baseUrl: 'https://legacy-project.example.invalid/product', personalBaseUrl: 'https://legacy-personal.example.invalid/api/openmem/v1',
           apiMode: 'algorithm', authMode: 'token', apiKey: 'retained-key', paused: true }));
       const config = new Configuration(directory, { home: directory, env: {} });
-      assert.equal(config.value.baseUrl, 'https://memos.example.invalid/api/openmem/v1');
+      assert.equal(config.value.baseUrl, '');
       assert.equal(Object.hasOwn(config.value, 'apiMode'), false);
       assert.equal(config.value.apiKey, 'retained-key');
       assert.equal(config.value.paused, true);

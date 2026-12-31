@@ -15,9 +15,47 @@ import { type Message, type TraceInput } from '../../src/adapters/types.ts';
 import { DatabaseSync } from 'node:sqlite';
 import { Store as ProductionStore } from '../../src/storage/store.ts';
 import { repairRejectedMessageIds } from '../../src/storage/repair-message-ids.ts';
+import { InternalIds } from '../../src/storage/internal-ids.ts';
 
 // internal-ids
 {
+  test('new and upgraded ID tables keep only the primary key and preserve native IDs and pruning cursors', t => {
+    const db = new DatabaseSync(':memory:');
+    t.after(() => db.close());
+    const indexes = () => db.prepare("PRAGMA index_list(internal_id_values)").all().map(row => row.origin);
+    const mappings = () => db.prepare('SELECT rowid,* FROM internal_id_values ORDER BY rowid').all();
+    const ids = new InternalIds(db, true);
+    assert.deepEqual(indexes(), ['pk']);
+    db.exec(`DROP TABLE internal_id_values;
+      CREATE TABLE internal_id_values(kind TEXT NOT NULL, key TEXT NOT NULL, originalValue TEXT NOT NULL,
+        PRIMARY KEY(kind,key), UNIQUE(kind,originalValue))`);
+    const kinds = ['source', 'turn', 'connection'] as const;
+    const value = 'codex:v2:' + 'x'.repeat(100);
+    const keys = kinds.map(kind => ids.remember(kind, value));
+    db.exec('UPDATE internal_id_values SET rowid=42 WHERE rowid=3');
+    const before = mappings();
+    assert.equal(new InternalIds(db, false).original('source', keys[0]!), value);
+    assert.equal(indexes().length, 2);
+    const upgraded = new InternalIds(db, true);
+    // A failed rebuild must leave the old table usable and retryable.
+    db.exec('CREATE TABLE internal_id_values_new(blocked)');
+    upgraded.migrate(':memory:');
+    assert.equal(db.isTransaction, false);
+    assert.deepEqual(mappings(), before);
+    assert.equal(indexes().length, 2);
+    db.exec('DROP TABLE internal_id_values_new');
+    upgraded.migrate(':memory:');
+    assert.deepEqual(indexes(), ['pk']);
+    kinds.forEach((kind, i) => {
+      assert.equal(upgraded.remember(kind, value), keys[i]);
+      assert.equal(upgraded.original(kind, keys[i]!), value);
+    });
+    const version = db.prepare('PRAGMA schema_version').get();
+    upgraded.migrate(':memory:');
+    assert.deepEqual(db.prepare('PRAGMA schema_version').get(), version);
+    assert.deepEqual(mappings(), before);
+  });
+
   function fixture(t: test.TestContext) {
     const home = mkdtempSync(join(tmpdir(), 'pm-internal-ids-'));
     const config = new Configuration(home, { home, env: {} });

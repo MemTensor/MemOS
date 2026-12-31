@@ -42,6 +42,10 @@ export function commandName(args: string[]): string {
     return ['kb', 'config', 'space'].includes(args[0] ?? '') ? args.slice(0, 2).join(' ') : aliases[args[0] ?? ''] ?? args[0] ?? '';
 }
 
+export function isCliSearch(args: string[]): boolean {
+    return !args.includes('--help') && !args.includes('-h') && outputOptions(args).args[0] === 'search';
+}
+
 // Keep Shell admission in sync with the public command catalog, including aliases.
 export function isCliCommand(args: string[]): boolean {
     try { return Object.hasOwn(usages, commandName(outputOptions(args).args)); }

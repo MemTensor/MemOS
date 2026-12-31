@@ -1,4 +1,6 @@
+import { validUploadUserId } from '../config/config.ts';
 import { rememberHistoryDownload } from '../storage/history-downloads.ts';
+import type { SearchIdentity } from './search-identity.ts';
 import type { PluginService } from './service.ts';
 import { contextScope, isProjectId, projectAccess } from './memory-access.ts';
 import { failure, operationFailure, ReadFailure } from '../cloud/errors.ts';
@@ -44,16 +46,19 @@ export async function readSourceMessages(service: PluginService, input: Record<s
     return response;
 }
 
-export async function personalMemory(service: PluginService, body: Record<string, unknown>): Promise<PersonalResult> {
+export async function personalMemory(service: PluginService, body: Record<string, unknown>,
+    verified?: { identity: CreationContext; budget: SearchIdentity }): Promise<PersonalResult> {
     if (typeof body.command !== 'string' || !body.input || typeof body.input !== 'object' || Array.isArray(body.input)
         || Object.keys(body).some(key => !['command', 'input', 'context'].includes(key)))
         return personalFailure('INVALID_INPUT', 'Provide a valid command and arguments');
     const input = { ...object(body.input) };
+    const search = verified?.budget;
     let identity: CreationContext | undefined;
     if ('context' in body) {
-        if (body.command !== 'space list' && service.spaceAccess.inFlight && !await service.spaceAccess.settle())
+        const pending = body.command !== 'space list' && service.spaceAccess.inFlight;
+        if (pending && !await (search ? search.wait(() => service.spaceAccess.settle()) : service.spaceAccess.settle()))
             return personalFailure('UNAVAILABLE', 'Cloud connection changed during the request');
-        identity = await service.projectContext(body.context);
+        identity = verified && !pending ? verified.identity : await service.projectContext(body.context, search);
         if (!identity) return personalFailure('CONTEXT_MISSING', 'The current host identity has expired');
         if (body.command !== 'space list' && (service.store.revokedSession(identity.agentType, identity.nativeSessionId)
             || (['search','add','list'].includes(body.command) && service.store.revokedProject(identity.agentType, identity.cwd, identity.nativeSessionId))))
@@ -91,15 +96,16 @@ export async function personalMemory(service: PluginService, body: Record<string
     const beforeSend = async () => {
         if (!identity) return;
         if (service.spaceAccess.inFlight) await service.spaceAccess.settle();
-        const current = await service.projectContext(body.context);
+        const current = await service.projectContext(body.context, search);
         if (!current) throw new ReadFailure(failure('CONTEXT_MISSING', 'The current host identity has expired'));
         if (service.store.revokedSession(current.agentType, current.nativeSessionId)
             || (body.command !== 'feedback' && (service.store.revokedProject(current.agentType, current.cwd, current.nativeSessionId) || contextScope(service, current)?.spaceIds.length)))
             throw new ReadFailure(failure('NOT_BOUND', 'Project bindings changed'));
     };
     const result = body.command === 'space list' && !Object.keys(input).length
-        ? await service.spaceAccess.refresh(identity ? async () => !!await service.projectContext(body.context) : undefined) : await service.personal.execute(body.command, input, { beforeSend });
-    if (identity && !await service.projectContext(body.context)) {
+        ? await service.spaceAccess.refresh(identity ? async () => !!await service.projectContext(body.context) : undefined) : await service.personal.execute(body.command, input, search ? service.searchCloudBudget(search, beforeSend) : { beforeSend });
+    if (identity && !await (search ? search.recheck(() => service.projectContext(body.context, search))
+        : service.projectContext(body.context))) {
         const failure = personalFailure(isPersonalMutation(body.command) ? 'UNCERTAIN' : 'CONTEXT_MISSING', 'The user turn changed during the request; check existing receipts');
         if (['add', 'feedback'].includes(body.command)) failure.data = result.data;
         return failure;
@@ -122,7 +128,7 @@ export async function personalMemory(service: PluginService, body: Record<string
 function publicCloudConfig(service: PluginService) {
     const value = service.config.value;
     return { platform: { base_url: value.baseUrl, api_key: value.apiKey ? '[REDACTED]' : '' },
-        defaults: { ...value.personalDefaults, user_id: 'memos-cli' } };
+        defaults: { ...value.personalDefaults, user_id: value.uploadUserId } };
 }
 
 export async function adminCommand(service: PluginService, body: Record<string, unknown>, hostContext?: unknown): Promise<PersonalResult> {
@@ -161,7 +167,8 @@ export async function adminCommand(service: PluginService, body: Record<string, 
         if (body.command !== 'config set' || !Object.hasOwn(input, 'value')) return personalFailure('INVALID_INPUT', 'Provide a configuration value');
         if (section === 'defaults') {
             if (key === 'user_id') {
-                if (input.value !== 'memos-cli') return personalFailure('INVALID_INPUT', 'user_id is fixed to memos-cli');
+                if (!validUploadUserId(input.value)) return personalFailure('INVALID_INPUT', 'Use 1–20 letters (A–Z, a–z), digits, hyphens or underscores for user_id');
+                service.configure({ uploadUserId: input.value });
             } else {
                 let value: unknown = input.value;
                 if (key === 'multi_view_enabled') {

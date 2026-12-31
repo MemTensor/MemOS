@@ -317,7 +317,7 @@ test('ordinary cloud reads keep their payload when task queries expose the cloud
     assert.deepEqual(await f.service.cloud.callRaw('get/status',{task_id}),expected);
     assert.deepEqual(await f.service.cloud.taskStatus(task_id),{code:0, data:expected});
 });
-test('CLI and MCP use the upload user ID only for project writes', async t => {
+test('CLI and MCP use the latest username for project writes, searches and source reads', async t => {
     const f = await fixture(t);
     f.service.configure({ uploadUserId: 'alice' });
     assert.equal((await f.cli('add', 'from CLI')).status, 'ACCEPTED');
@@ -330,9 +330,28 @@ test('CLI and MCP use the upload user ID only for project writes', async t => {
     assert.equal(f.calls.length, 7);
     for (const { path, body } of f.calls) {
         const write = path.endsWith('/add/message');
-        assert.equal(body.user_id, write ? 'alice' : 'memos-cli', path);
+        assert.equal(body.user_id, 'alice', path);
         if (write) assert.deepEqual(body.space_ids, ['A']);
     }
+});
+test('CLI and Viewer share the cloud username without changing bindings or host identity', async t => {
+    const f = await fixture(t);
+    const key = 'defaults.user_id';
+    const binding = f.service.store.binding(f.scopeId);
+    f.service.configure({ uploadUserId: 'Alice' });
+    assert.equal(((await f.cli('config', 'show')).data as any).defaults.user_id, 'Alice');
+    assert.equal(((await f.cli('config', 'get', key)).data as any).value, 'Alice');
+    assert.equal((await f.cli('config', 'set', key, 'bad name')).status, 'INVALID_INPUT');
+    assert.equal(f.service.config.public().uploadUserId, 'Alice');
+    assert.equal(((await f.cli('config', 'set', key, 'Bob_02')).data as any).value, 'Bob_02');
+    assert.equal(f.service.config.public().uploadUserId, 'Bob_02');
+    assert.deepEqual(f.service.store.binding(f.scopeId), binding);
+    assert.equal((await f.cli('search', 'question')).status, 'FOUND');
+    assert.equal((await f.call('search_project_memory', { query: 'question' })).status, 'FOUND');
+    assert.deepEqual(f.calls.map(c => c.body.user_id), ['Bob_02', 'Bob_02']);
+    await f.restart();
+    assert.equal(f.service.config.public().uploadUserId, 'Bob_02');
+    assert.deepEqual(f.service.store.binding(f.scopeId), binding);
 });
 test('CLI and MCP project tasks share durable receipts and classified errors', async t => {
     const f = await fixture(t);
@@ -412,7 +431,7 @@ test('MCP list snapshots the authorized turn while still rejecting revoked bindi
     assert.equal((await f.call('list_memories',args)).status,'CONTEXT_MISSING');
     assert.equal(f.calls.length,3);
 });
-test('equal project, session and turn names across Agents retain independent writes and receipts',async t=>{
+test('Agents sharing directory Spaces keep their MCP contexts and task receipts independent',async t=>{
  const f=await fixture(t);
  f.service.store.bindProject('project',f.home,'B',f.service.config.value.baseUrl,'claude-code');
  const other=(await f.service.createContext({...f.identity,agentType:'claude-code'})).mcpContext;
@@ -421,12 +440,17 @@ test('equal project, session and turn names across Agents retain independent wri
  assert.equal(await resolveMcpContext({context:other},'qwen-code',{},request),'');
  assert.equal(await resolveMcpContext({context:f.mcpContext},'claude-code',{},request),'');
  const a=await f.call('add_materials',{messages:[{role:'user',content:'Qwen material'}]},f.mcpContext);
- assert.equal(a.status,'ACCEPTED');assert.deepEqual(f.calls.at(-1)!.body.space_ids,['A']);
+ assert.equal(a.status,'ACCEPTED');
+ assert.deepEqual(f.calls.slice(-2).map(call=>call.body.space_ids).sort(),[['A'],['B']]);
  const b=await f.call('add_materials',{messages:[{role:'user',content:'Claude material'}]},other);
- assert.equal(b.status,'ACCEPTED');assert.deepEqual(f.calls.at(-1)!.body.space_ids,['B']);
+ assert.equal(b.status,'ACCEPTED');
+ assert.deepEqual(f.calls.slice(-2).map(call=>call.body.space_ids).sort(),[['A'],['B']]);
  const count=f.calls.length;
- assert.equal((await f.call('get_task_status',{task_id:a.data.deliveries[0].taskId},other)).status,'OUT_OF_SCOPE');
- assert.equal((await f.call('get_task_status',{task_id:b.data.deliveries[0].taskId},f.mcpContext)).status,'OUT_OF_SCOPE');
+ assert.equal(count,4);
+ for (const delivery of a.data.deliveries)
+   assert.equal((await f.call('get_task_status',{task_id:delivery.taskId},other)).status,'OUT_OF_SCOPE');
+ for (const delivery of b.data.deliveries)
+   assert.equal((await f.call('get_task_status',{task_id:delivery.taskId},f.mcpContext)).status,'OUT_OF_SCOPE');
  assert.equal(f.calls.length,count);
 });
 test('both MCP writes submit once per binding and retain each task across restart', async t => {
@@ -574,6 +598,22 @@ test('source messages use cloud authorization and accept message_detail_list wit
     assert.deepEqual(result.data.messages, (cli.data as any).data.message_detail_list);
     assert.equal(result.data.messages[0].chat_time, '2026-12-10T10:00:00.123Z');
     assert.deepEqual(f.calls.at(-1)!.body, { conversation_id: f.session.id, message_limit_number: 20, user_id: 'memos-cli' });
+});
+test('CLI and MCP read only the latest upload username, even when no messages match', async t => {
+    const f = await fixture(t);
+    const conversation_id = f.session.id;
+    for (const [uploadUserId, mode] of [['Alice', 'unscoped-source'], ['Bob', 'empty-source']] as const) {
+        f.service.configure({ uploadUserId });
+        f.mode(mode);
+        const cli = await f.cli('messages', '--conversation-id', conversation_id);
+        const mcp = await f.call('get_source_messages', { conversation_id });
+        assert.equal(cli.status, 'SUCCESS');
+        assert.equal(mcp.status, 'OK');
+        assert.deepEqual((cli.data as any).data.message_detail_list, mcp.data.messages);
+        assert.equal(mcp.data.messages.length, mode === 'empty-source' ? 0 : 1);
+    }
+    const reads = f.calls.filter(call => call.path.endsWith('/get/message'));
+    assert.deepEqual(reads.map(call => call.body.user_id), ['Alice', 'Alice', 'Bob', 'Bob']);
 });
 test('CLI and MCP match explicit IDs only at the exact chat_time and keep incomplete records', async t => {
     const f = await fixture(t);
@@ -799,7 +839,8 @@ test('MCP and bound CLI agree on ownership, HTTP and business failures without l
             if (mode.startsWith('reject-')) {
                 assert.equal(result.error.httpStatus,Number(mode.slice(7)));
                 assert.equal(result.error.businessCode,status==='NOT_FOUND'?40085:123);
-                assert.match(result.error.message,/Memory ID does not exist/);
+                assert.doesNotMatch(result.error.message, /Memory ID does not exist/);
+                assert.match(result.error.message, /HTTP \d{3}$|business error 40085$/);
             }
         }
     }
@@ -820,7 +861,8 @@ test('CLI and MCP retry the search only and preserve the last cloud error', asyn
     for (const result of [await f.cli('search', 'question'), await f.call('search_project_memory', { query: 'question' })]) {
         assert.equal(result.error.httpStatus, 503);
         assert.equal(result.error.businessCode, 123);
-        assert.match(result.error.message, /Memory ID does not exist/);
+        assert.match(result.error.message, /HTTP 503$/);
+        assert.doesNotMatch(result.error.message, /Memory ID does not exist/);
     }
     assert.equal(f.calls.filter(c => c.path.endsWith('/search/memory')).length, 6);
 });

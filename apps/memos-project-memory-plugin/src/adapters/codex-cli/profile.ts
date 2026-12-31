@@ -1,3 +1,4 @@
+import { standardEvents } from '../_shared/hook-events.ts';
 import type { AdapterProfile } from '../types.ts';
 export const profile: AdapterProfile = {
   "id": "codex-cli",
@@ -13,3 +14,5 @@ export const profile: AdapterProfile = {
   "limitations": ["After installation or update, review and trust MemOS in ChatGPT under Settings → Hooks or Review hooks. In the codex command line, use /hooks. Then recheck authorization in the Viewer. MCP supplies the native MemOS tool; restart the session after installation or update."],
   "configPath": ".codex/hooks.json"
 };
+
+export const events = [...standardEvents, 'PreToolUse', 'PostCompact', 'Interrupt', 'SubagentStop'];

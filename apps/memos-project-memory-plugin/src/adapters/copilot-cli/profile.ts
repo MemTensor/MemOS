@@ -13,3 +13,5 @@ export const profile: AdapterProfile = {
   "limitations": ["Enable native extensions (Copilot --experimental) for the native memos tool and private MCP identity. Project extensions in prompt mode additionally require the host prompt-mode opt-in; the user-scoped installed extension loads across projects."],
   "configPath": ".copilot/hooks/memos-project-memory.json"
 };
+
+export const events = ['sessionStart', 'userPromptTransformed', 'postToolUse', 'postToolUseFailure', 'agentStop', 'sessionEnd'];

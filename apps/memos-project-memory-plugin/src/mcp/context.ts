@@ -4,15 +4,21 @@ import { qwenMcpIdentity } from '../adapters/qwen-code/identity.ts';
 import { zcodeMcpIdentity } from '../adapters/zcode/identity.ts';
 import { serviceRequest } from '../adapters/_shared/client.ts';
 import { object, textField } from '../adapters/_shared/transcript.ts';
-import { getProfile } from '../adapters/registry.ts';
+import { getProfile, integrations } from '../adapters/registry.ts';
 
 type Request=(path:string,body:unknown)=>Promise<unknown>;
 
 /** All adapter results converge here; the installed Agent is an independent ownership check. */
 export async function resolveMcpContext(metadata:unknown,agentType='codex-cli',env:NodeJS.ProcessEnv=process.env,request:Request=serviceRequest):Promise<string> {
     getProfile(agentType);
-    const meta=object(metadata);
+    let meta=object(metadata);
     if (meta.agentType!==undefined&&meta.agentType!==agentType) return '';
+    const adapter=integrations.get(agentType);
+    if (adapter) {
+        const call=await adapter.mcpIdentity(meta,env);
+        if (!call) return '';
+        meta=call;
+    }
     let native:Record<string,unknown>|undefined;
     if (agentType==='codex-cli' && ('threadId' in meta || 'x-codex-turn-metadata' in meta)) {
         native=codexNativeIdentity(meta);

@@ -1,8 +1,10 @@
+import { recordTime } from './record-time.ts';
 import { codexProjectKey, isCodexProjectKey } from '../adapters/codex-cli/projects.ts';
 import { adapterConfigured } from '../adapters/installer.ts';
 import { isoTime } from '../adapters/_shared/transcript.ts';
 import { randomUUID } from 'node:crypto';
 import { chmodSync } from 'node:fs';
+import { directoryIdentity, directoryMissing } from './directory-identity.ts';
 import { captureInstallation } from '../adapters/_shared/installation.ts';
 import { basename, isAbsolute, resolve } from 'node:path';
 import type { Store, Session } from './store.ts';
@@ -19,10 +21,10 @@ export interface MemoryScope {
     enabledAt: string | null;
 }
 
-/** A project is discoverable independently; only its Agent binding admits memory work. */
+/** A directory shares its Spaces. Each Agent keeps its own session and capture scope. */
 export class MemoryScopes {
     private store: Store;
-    private writable: boolean;
+    readonly writable: boolean;
     constructor(store: Store, path?: string) {
         this.store = store;
         this.writable = path !== undefined;
@@ -52,7 +54,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS capture_window_open ON capture_windows(scopeId
             if (!migrated) {
                 const time = new Date().toISOString();
                 for (const association of store.rows('SELECT projectId,agentType FROM project_agents')) {
-                    const projectId = String(association.projectId), agentType = String(association.agentType), id = this.ensure(projectId, agentType);
+                    const projectId = String(association.projectId), agentType = String(association.agentType), id = this.insert(projectId, agentType);
                     // Only known Agent associations inherit a legacy project binding.
                     store.db.prepare(`INSERT INTO bindings(objectId,spaceId,baseUrl,name,status,boundAt)
 SELECT ?,spaceId,baseUrl,name,status,CASE WHEN spaceId IS NULL THEN NULL ELSE ? END FROM bindings WHERE objectId=?`).run(id, time, projectId);
@@ -73,21 +75,83 @@ SELECT ?,spaceId,baseUrl,name,status,CASE WHEN spaceId IS NULL THEN NULL ELSE ? 
         if (!agentType.trim()) throw new Error('Select an Agent');
         const known = this.store.row('SELECT id FROM project_agents WHERE projectId=? AND agentType=?', projectId, agentType);
         if (known?.id) return String(known.id);
+        const id = this.insert(projectId, agentType);
+        this.inherit(id, this.directory({id:projectId}));
+        return id;
+    }
+
+    private insert(projectId: string, agentType: string) {
         const id = randomUUID();
         this.store.db.prepare(`INSERT INTO project_agents(projectId,agentType,id) VALUES(?,?,?)
 ON CONFLICT(projectId,agentType) DO UPDATE SET id=excluded.id`).run(projectId, agentType, id);
         return id;
     }
 
-    syncDoubaoNames(projects: { root: string; name: string }[]) {
-        // A complete snapshot may rename an existing association, never create one.
+    // Use the recorded identity for mutations, even when the directory has since moved.
+    directory(project: { id: string } | { root: string }) {
+        const identity = 'id' in project
+            ? this.store.db.prepare('SELECT directoryKey,birthtimeNs FROM projects WHERE id=?').get(project.id)
+            : directoryIdentity(project.root);
+        return this.store.rows(`SELECT a.id,a.agentType,a.projectId FROM projects p JOIN project_agents a ON a.projectId=p.id
+            WHERE a.id IS NOT NULL AND (p.id=? OR (p.directoryKey=? AND p.birthtimeNs IS ?))
+            AND (a.agentType<>'codex-cli' OR p.id LIKE 'codex-project:%' OR p.id LIKE 'codex-cli-project:%') ORDER BY a.rowid`,
+            'id' in project ? project.id : null, identity?.directoryKey ? String(identity.directoryKey) : null,
+            identity?.birthtimeNs ? String(identity.birthtimeNs) : null
+        ) as unknown as Pick<MemoryScope,'id'|'agentType'|'projectId'>[];
+    }
+
+    directoryBinding(project: { id: string } | { root: string }) {
+        for (const peer of this.directory(project)) {
+            const binding = this.store.binding(peer.id);
+            if (binding?.spaceIds.length && this.store.matchesConnection(binding.connectionId)) return binding;
+        }
+    }
+
+    // Deliveries, history jobs and capture windows reference the Agent's own scope.
+    // Copy only the active grants, preserving their original upload boundaries.
+    inherit(id: string, members: {id:string}[]) {
+        if (members.length < 2) return;
+        const store = this.store;
+        const current = store.binding(id);
+        if (current?.status === 'creating') return;
+        const rows = store.db.prepare(`SELECT b.*,c.startedAfter FROM bindings b
+            LEFT JOIN create_space_boundaries c ON c.scopeId=b.objectId AND c.spaceId=b.spaceId AND c.connectionId=b.connectionId
+            WHERE b.objectId IN (SELECT value FROM json_each(?)) AND b.spaceId IS NOT NULL AND b.status='bound'
+            AND NOT EXISTS (SELECT 1 FROM bindings WHERE objectId=? AND spaceId=b.spaceId)
+            ORDER BY b.boundAt,b.rowid`).all(JSON.stringify(members.map(peer => peer.id)),id);
+        const connection = current?.connectionId ?? rows.find(row => store.matchesConnection(String(row.connectionId)))?.connectionId;
+        const grants = rows.filter(row => row.connectionId === connection);
+        if (!grants.length) return;
+        store.db.exec('SAVEPOINT share_bindings');
+        try {
+            store.db.prepare('DELETE FROM bindings WHERE objectId=? AND spaceId IS NULL').run(id);
+            const insert = store.db.prepare(`INSERT OR IGNORE INTO bindings(objectId,spaceId,baseUrl,name,status,boundAt,connectionId,captureStartsAt)
+                VALUES(?,?,?,?,'bound',?,?,?)`);
+            for (const row of grants) {
+                const space = String(row.spaceId);
+                if (!insert.run(id,space,row.baseUrl!,row.name!,row.boundAt!,row.connectionId!,row.captureStartsAt!).changes) continue;
+                store.ensureProjectOverview(id,space);
+                if (row.startedAfter === row.boundAt) store.creation.markBinding(id,space,String(row.baseUrl));
+            }
+            this.activate(id,String(grants[0]!.captureStartsAt ?? grants[0]!.boundAt));
+            store.db.prepare('DELETE FROM auto_space_attempts WHERE scopeId=?').run(id);
+            store.db.prepare('UPDATE project_agents SET revokedConnection=NULL WHERE id=?').run(id);
+            store.db.prepare('UPDATE sessions SET overview=NULL,overviewDelivered=0 WHERE objectId=?').run(id);
+            store.db.exec('RELEASE share_bindings');
+        } catch (error) { store.db.exec('ROLLBACK TO share_bindings; RELEASE share_bindings'); throw error; }
+    }
+
+    syncProjectNames(agentType: string, projects: { root: string; name: string; hostProjectId?: string }[]) {
+        // Codex projects can share a root. Only update existing, unambiguous associations.
+        const names = Object.fromEntries(projects.map(p => [p.hostProjectId ? codexProjectKey(p.hostProjectId) : p.root, p.name]));
         this.store.db.prepare(`WITH known AS (
-            SELECT root, MIN(a.id) AS id FROM project_agents a JOIN projects p ON p.id=a.projectId
-            WHERE a.agentType='doubao-work' GROUP BY root HAVING COUNT(*)=1
+            SELECT CASE WHEN a.agentType='codex-cli' THEN p.id ELSE p.root END AS identity, MIN(a.id) AS id
+            FROM project_agents a JOIN projects p ON p.id=a.projectId
+            WHERE a.agentType=? GROUP BY identity HAVING COUNT(*)=1
         )
-        UPDATE project_agents AS a SET localName=s.value->>'$.name'
-        FROM json_each(?) AS s JOIN known ON known.root=s.value->>'$.root'
-        WHERE a.id=known.id AND a.localName IS NOT (s.value->>'$.name')`).run(JSON.stringify(projects));
+        UPDATE project_agents AS a SET localName=s.value
+        FROM json_each(?) AS s JOIN known ON known.identity=s.key
+        WHERE a.id=known.id AND a.localName IS NOT s.value`).run(agentType, JSON.stringify(names));
     }
 
     configured(agentType: string): boolean { return adapterConfigured(agentType, this.store.home); }
@@ -101,7 +165,7 @@ ON CONFLICT(projectId,agentType) DO UPDATE SET id=excluded.id`).run(projectId, a
     }
 
     all(includeLocal = false): MemoryScope[] {
-        return this.store.rows(`SELECT id FROM project_agents WHERE id IS NOT NULL AND (agentType<>'codex-cli' OR projectId LIKE 'codex-project:%') AND (EXISTS(SELECT 1 FROM bindings WHERE objectId=project_agents.id) OR (? AND EXISTS(SELECT 1 FROM sessions WHERE objectId=project_agents.id))) ORDER BY projectId,agentType`,Number(includeLocal))
+        return this.store.rows(`SELECT id FROM project_agents WHERE id IS NOT NULL AND (agentType<>'codex-cli' OR projectId LIKE 'codex-project:%' OR projectId LIKE 'codex-cli-project:%') AND (EXISTS(SELECT 1 FROM bindings WHERE objectId=project_agents.id) OR (? AND EXISTS(SELECT 1 FROM sessions WHERE objectId=project_agents.id))) ORDER BY projectId,agentType`,Number(includeLocal))
             .flatMap(row => { const scope = this.get(String(row.id)); return scope ? [scope] : []; });
     }
 
@@ -128,16 +192,17 @@ ON CONFLICT(projectId,agentType) DO UPDATE SET id=excluded.id`).run(projectId, a
         if (!enabledAt) return;
         const native = agentType === 'codex-cli' && nativeSessionId ? this.store.codexProjectForSession(nativeSessionId, parent) : undefined;
         const root = native?.root ?? resolve(cwd), name = native?.name ?? (basename(root) || root);
-        const project = agentType === 'codex-cli' ? native && (create && this.writable ? this.store.ensureCodexProject(native) : { id: codexProjectKey(native.id) })
+        const project = agentType === 'codex-cli' ? native && (create && this.writable ? this.store.ensureCodexProject(native,cwd) : { id: codexProjectKey(native.id), root })
             : this.store.projectForDirectory(root) ?? (create && this.writable ? this.store.createProject(name,root) : undefined);
+        if (project && this.store.directoryIssue(project.id)) return;
         const id = !project ? '' : create && this.writable ? this.ensure(project.id,agentType)
             : String(this.store.row('SELECT id FROM project_agents WHERE projectId=? AND agentType=?',project.id,agentType)?.id ?? '');
-        return { id, agentType, projectId: project?.id ?? '', root, name, enabledAt, spaceIds: [], connectionId: '', baseUrl: '' };
+        return { id, agentType, projectId: project?.id ?? '', root: project?.root ?? root, name, enabledAt, spaceIds: [], connectionId: '', baseUrl: '' };
     }
     localSession(session: Pick<Session, 'objectId' | 'agentType' | 'cwd' | 'parentNativeSessionId' | 'nativeSessionId'>) {
         if (session.agentType === 'codex-cli') return this.local(session.agentType, session.cwd, false, session.nativeSessionId, session.parentNativeSessionId ?? undefined);
         const scope = this.get(session.objectId);
-        if (!scope || scope.agentType !== session.agentType || (!session.parentNativeSessionId && resolve(session.cwd) !== scope.root)) return;
+        if (!scope || scope.agentType !== session.agentType || !this.ownsDirectory(session,scope)) return;
         return this.local(scope.agentType,scope.root);
     }
     accepts(scopeId: string, sourceTime?: string) {
@@ -149,11 +214,34 @@ ON CONFLICT(projectId,agentType) DO UPDATE SET id=excluded.id`).run(projectId, a
 
     resolve(agentType: string, cwd: string, requireCurrentConnection = true, nativeSessionId?: string): MemoryScope | undefined {
         const native = agentType === 'codex-cli' && nativeSessionId ? this.store.codexProjectForSession(nativeSessionId) : undefined;
-        const projectId = agentType === 'codex-cli' ? native && codexProjectKey(native.id) : this.store.projectForDirectory(cwd)?.id;
-        if (!projectId) return undefined;
-        const row = this.store.row('SELECT id FROM project_agents WHERE projectId=? AND agentType=?', projectId, agentType);
+        if (!this.configured(agentType) || agentType === 'codex-cli' && !native) return;
+        const root = native?.root ?? cwd;
+        let project = native ? this.store.db.prepare('SELECT id,root FROM projects WHERE id=?').get(codexProjectKey(native.id)) as {id:string;root:string} | undefined
+            : this.store.projectForDirectory(root);
+        if (project && this.store.directoryIssue(project.id)) return;
+        // A stale or unverified Desktop assignment must not read the previous
+        // directory's Space. A verified rename can leave the old path missing.
+        if (native && !native.cli && project && project.root !== root
+            && !this.store.sessionDirectoryMatches({projectId:project.id,root:project.root},root)
+            && (!directoryMissing(root) || this.store.codexProjects.multiRoots()?.get(project.id)?.includes(project.root))) return;
+        let row = project && this.store.row('SELECT id FROM project_agents WHERE projectId=? AND agentType=?',project.id,agentType);
+        if (!row && this.writable && this.directoryBinding(project ?? {root})) {
+            project ??= native ? this.store.ensureCodexProject(native,cwd) : this.store.createProject(basename(root) || root,root);
+            row = {id:this.ensure(project.id,agentType)};
+        }
         const scope = row?.id ? this.get(String(row.id)) : undefined;
-        return scope?.spaceIds.length && this.configured(agentType) && (!requireCurrentConnection || this.store.matchesConnection(scope.connectionId)) ? scope : undefined;
+        if (scope && native?.cli && this.store.codexProjects.cliRoot(nativeSessionId!)
+            && !this.ownsDirectory({objectId:scope.id,nativeSessionId,cwd},scope)) return;
+        return scope?.spaceIds.length && (!requireCurrentConnection || this.store.matchesConnection(scope.connectionId)) ? scope : undefined;
+    }
+
+    ownsDirectory(session: Pick<Session,'objectId'|'cwd'> & Partial<Pick<Session,'parentNativeSessionId'|'nativeSessionId'>>, scope: MemoryScope) {
+        if (this.store.directoryIssue(scope.projectId)) return false;
+        if (session.parentNativeSessionId || this.store.sessionDirectoryMatches(scope,session.cwd)) return true;
+        // Only an existing session can prove ownership of an old, now missing path.
+        return !!this.store.row(`SELECT 1 FROM sessions s JOIN project_agents a ON a.id=s.objectId JOIN projects p ON p.id=a.projectId
+            WHERE s.objectId=? AND s.cwd=? AND p.id=? AND s.nativeSessionId=? AND p.directoryKey IS NOT NULL LIMIT 1`,session.objectId,session.cwd,scope.projectId,session.nativeSessionId ?? '')
+            && directoryMissing(session.cwd);
     }
 
     forSession(session: Pick<Session, 'objectId' | 'agentType' | 'cwd'> & Partial<Pick<Session, 'parentNativeSessionId' | 'nativeSessionId'>>): MemoryScope | undefined {
@@ -163,7 +251,7 @@ ON CONFLICT(projectId,agentType) DO UPDATE SET id=excluded.id`).run(projectId, a
             const current = this.resolve(session.agentType, session.cwd, true, session.nativeSessionId);
             return current?.id === scope?.id ? current : undefined;
         }
-        return scope?.agentType === session.agentType && (resolve(session.cwd) === scope.root || !!session.parentNativeSessionId)
+        return scope?.agentType === session.agentType && this.ownsDirectory(session,scope)
             && this.configured(session.agentType) && scope.spaceIds.length && this.store.matchesConnection(scope.connectionId) ? scope : undefined;
     }
 
@@ -186,11 +274,5 @@ ON CONFLICT(projectId,agentType) DO UPDATE SET id=excluded.id`).run(projectId, a
         this.store.db.prepare('UPDATE capture_windows SET endedAt=? WHERE scopeId=? AND endedAt IS NULL').run(time, scopeId);
     }
 
-    recordTime(raw: unknown): string | undefined {
-        if (!raw || typeof raw !== 'object') return undefined;
-        const value = raw as Record<string, any>;
-        return [value.createdAt, value.message?.chat_time, value.chat_time, value.timestamp, value.time?.created, value.time,
-            value.payload?.timestamp, value.message?.timestamp, value.message?.createdAt, value.data?.timestamp,
-            value.data?.message?.timestamp, value.info?.time?.created].map(isoTime).find(Boolean);
-    }
+    recordTime(raw: unknown) { return recordTime(raw); }
 }

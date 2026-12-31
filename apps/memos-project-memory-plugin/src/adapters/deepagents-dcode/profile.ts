@@ -1,3 +1,4 @@
+import { standardEvents } from '../_shared/hook-events.ts';
 import type { AdapterProfile } from '../types.ts';
 export const profile: AdapterProfile = {
   "id": "deepagents-dcode",
@@ -13,3 +14,5 @@ export const profile: AdapterProfile = {
   "limitations": [],
   "configPath": ".deepagents/hooks.json"
 };
+
+export const events = [...standardEvents, 'PostToolUseFailure', 'SubagentStart', 'SubagentStop'];

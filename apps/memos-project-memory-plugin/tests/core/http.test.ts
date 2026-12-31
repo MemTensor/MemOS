@@ -9,7 +9,7 @@ import { PluginService, configureAgent, accountSpaces } from '../helpers/configu
 import { createLocalServer } from '../../src/server/http.ts';
 import { request, createServer, type Server } from 'node:http';
 import { PluginService as ProductionPluginService } from '../../src/server/service.ts';
-import { memoryFilters, memoryPage } from '../../src/server/memory-browser.ts';
+import { memoryFilters, memoryPage, memorySpaces, scopedTopics, topicScope } from '../../src/server/memory-browser.ts';
 import { defaultAdapterIds } from '../../src/adapters/registry.ts';
 
 // http
@@ -41,6 +41,111 @@ import { defaultAdapterIds } from '../../src/adapters/registry.ts';
    const translations=await fetch(base+'/i18n.js');assert.equal(translations.status,200);assert.match(translations.headers.get('content-type')??'',/javascript/);
    assert.equal((await fetch(base+'/topic-pager.js')).status,200);
    assert.equal((await fetch(base+'/unknown.js')).status,404);
+  });
+
+  test('Viewer Space inventory reuses only a fresh complete account read and never renews authorization', async t => {
+    t.mock.timers.enable({apis:['Date'], now:Date.now()});
+    const {service,base} = await fixture(t);
+    service.configure({baseUrl:'https://mock.invalid',apiKey:'fixture'});
+    let calls = 0, rows = [{space_id:'b',space_name:'B'}, {space_id:'a',space_name:'A'}];
+    let partial = false;
+    service.personal.execute = async command => {
+      assert.equal(command, 'space list');
+      calls++;
+      return {ok:true,status:'SUCCESS',data:{code:0,data:{list:rows,partial}},error:null};
+    };
+    const get = (query = '?cached=1') => fetch(base+'/api/memories/spaces'+query);
+    assert.deepEqual(await (await get()).json(), {list:rows});
+    const checked = service.spaceAccess.checkedAt;
+    t.mock.timers.tick(59_999);
+    assert.deepEqual(await (await get()).json(), {list:rows});
+    assert.equal(service.spaceAccess.checkedAt, checked);
+    assert.equal(calls, 1);
+    service.spaceAccess.created('new','New');
+    assert.deepEqual(await (await get()).json(), {list:[...rows,{space_id:'new',space_name:'New'}]});
+    t.mock.timers.tick(1);
+    rows = [{space_id:'a',space_name:'Renamed'}];
+    assert.deepEqual(await (await get()).json(), {list:rows});
+    assert.equal(calls, 2);
+    assert.ok(service.spaceAccess.denied('b'));
+    rows = [];
+    assert.deepEqual(await (await get('')).json(), {list:[]});
+    assert.deepEqual(await (await get()).json(), {list:[]});
+    assert.equal(calls, 3);
+    partial = true;
+    assert.equal((await get('')).status,400);
+    assert.equal((await get()).status,400);
+    assert.equal(calls, 5);
+    partial = false;
+    await service.listSpaces({scope:'account'});
+    assert.ok((await get()).ok);
+    assert.equal(calls, 6);
+    service.configure({apiKey:'changed'});
+    rows = [{space_id:'different',space_name:'Different'}];
+    assert.deepEqual(await (await get()).json(), {list:rows});
+    assert.equal(calls, 7);
+  });
+
+  test('Viewer joins manual checks in flight and cannot return the old Space list during revocation', async t => {
+    const {service} = await fixture(t);
+    service.configure({baseUrl:'https://mock.invalid',apiKey:'fixture'});
+    accountSpaces(service,'a');
+    await service.spaceAccess.refresh();
+    let release!: () => void;
+    const ready = new Promise<void>(resolve => { release = resolve; });
+    let calls = 0;
+    service.personal.execute = async () => {
+      calls++;
+      await ready;
+      return {ok:true,status:'SUCCESS',data:{code:0,data:{list:[]}},error:null};
+    };
+    const manual = service.listSpaces({scope:'account'});
+    await t.waitFor(()=>assert.ok(service.spaceAccess.inFlight));
+    const joined = memorySpaces(service, true);
+    release();
+    assert.ok((await manual).ok);
+    assert.deepEqual(await joined,{list:[]});
+    assert.equal(calls,1);
+  });
+
+  test('Viewer shares a Topic read only while pending and cancels it when the last reader leaves', async t => {
+    const {service} = await fixture(t);
+    service.configure({baseUrl:'https://mock.invalid',apiKey:'fixture'});
+    accountSpaces(service,'a');
+    await service.spaceAccess.refresh();
+    const params = new URLSearchParams({space_id:'a'});
+    const scope = await topicScope(service,params);
+    assert.ok(scope);
+    const pending: {signal:AbortSignal;done:()=>void}[] = [];
+    service.cloud.call = async <T>(_endpoint: string, _data: unknown, _context?: unknown, options?: {signal?: AbortSignal}) => {
+      const signal = options?.signal;
+      assert.ok(signal);
+      await new Promise<void>((resolve,reject)=>{
+        pending.push({signal,done:resolve});
+        signal.addEventListener('abort',()=>reject(signal.reason),{once:true});
+      });
+      return {total:1,topic_detail_list:[{id:'row'}]} as T;
+    };
+    const start = (signal:AbortSignal, page = 1) => scopedTopics(service, new URLSearchParams({space_id:'a',page:String(page)}), scope.etag, signal);
+    const a = new AbortController(), b = new AbortController(), c = new AbortController();
+    const first = start(a.signal);
+    const other = start(b.signal);
+    const separate = start(c.signal,2);
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(pending.length,2);
+    a.abort();
+    assert.equal(pending[0]!.signal.aborted,false);
+    c.abort();
+    assert.equal(pending[1]!.signal.aborted,true);
+    pending[0]!.done();
+    await assert.rejects(first,{name:'AbortError'});
+    await assert.rejects(separate,{name:'AbortError'});
+    assert.deepEqual((await other)?.topic_detail_list,[{id:'row',space_id:'a'}]);
+    const next = start(b.signal);
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(pending.length,3);
+    pending[2]!.done();
+    assert.equal((await next)?.total,1);
   });
 
   test('Viewer scopes use local inventory and invalidate old readers on binding or access changes', async t => {

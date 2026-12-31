@@ -1,4 +1,5 @@
-import { codexProjectKey, type CodexProject } from '../adapters/codex-cli/projects.ts';
+import { directoryIdentity } from '../storage/directory-identity.ts';
+import type { CodexProject } from '../adapters/codex-cli/projects.ts';
 import type { SpaceAccess } from './space-access.ts';
 import { basename, isAbsolute, resolve } from 'node:path';
 import { adapterInstalled } from '../adapters/installer.ts';
@@ -24,12 +25,17 @@ export class AutomaticSpace {
     private running = new Map<string, Pending>();
     private manual = new Set<string>();
 
-    isManualCreation(agentType: string, root: string) {
-        return this.manual.has(JSON.stringify([agentType, resolve(root)]));
+    private key(root: string) {
+        return JSON.stringify([this.store.connectionId(), directoryIdentity(root).directoryKey ?? resolve(root)]);
     }
 
-    startManualCreation(agentType: string, root: string) {
-        const key = JSON.stringify([agentType, resolve(root)]);
+    isCreating(root: string) {
+        const key = this.key(root);
+        return this.manual.has(key) || this.running.has(key);
+    }
+
+    startManualCreation(root: string) {
+        const key = this.key(root);
         this.manual.add(key);
         return () => this.manual.delete(key);
     }
@@ -53,20 +59,22 @@ export class AutomaticSpace {
         if (config.value.paused || connectionError(config.value)) return;
         const host = this.store.row('SELECT cwd FROM create_hosts WHERE agentType=? AND nativeSessionId=?', identity.agentType, identity.nativeSessionId);
         const native = identity.agentType === 'codex-cli' ? this.store.codexProjectForSession(identity.nativeSessionId, identity.parentNativeSessionId) : undefined;
-        if (identity.agentType === 'codex-cli' && !native) return;
-        const root = native?.root ?? resolve(String(host?.cwd ?? identity.cwd));
-        const projectKey = native ? codexProjectKey(native.id) : root;
-        if (this.isManualCreation(identity.agentType, projectKey) ||
-            this.store.revokedSession(identity.agentType, identity.nativeSessionId)) return;
-        const project = native ?? this.store.projectForDirectory(root);
-        const connection = connectionIdentity(config.value), key = JSON.stringify([identity.agentType, projectKey, connection]);
+        if (identity.agentType === 'codex-cli' && (!native?.root || native.cli)) return;
+        const cwd = resolve(String(host?.cwd ?? identity.cwd));
+        const project = native ? this.store.ensureCodexProject(native,cwd) : this.store.projectForDirectory(cwd);
+        if (project && this.store.directoryIssue(project.id)) return;
+        const root = project?.root ?? cwd;
+        const key = this.key(root);
+        if (this.manual.has(key) || this.store.revokedSession(identity.agentType, identity.nativeSessionId)) return;
+        const connection = connectionIdentity(config.value);
         const start = isoTime(identity.createdAt) ?? new Date().toISOString();
         const pending = this.running.get(key);
         if (pending) {
             if (start < pending.start) pending.start = start;
             if (pending.scopeId) {
-                this.claimAttempt(pending.scopeId, connection, identity.nativeSessionId);
-                if (identity.event === 'turn-start') this.store.db.prepare(`UPDATE bindings SET triggerTurn=?
+                const scopeId = this.store.memory.ensure((project ?? this.store.createProject(basename(root) || root,root)).id,identity.agentType);
+                this.claimAttempt(scopeId, connection, identity.nativeSessionId);
+                if (scopeId === pending.scopeId && identity.event === 'turn-start') this.store.db.prepare(`UPDATE bindings SET triggerTurn=?
                     WHERE objectId=? AND spaceId IS NULL AND connectionId=? AND triggerSession=? AND triggerTurn IS NULL`)
                     .run(identity.nativeTurnId ?? identity.turnKey ?? null,pending.scopeId,connection,identity.nativeSessionId);
             }
@@ -100,14 +108,23 @@ export class AutomaticSpace {
                     store.bindProject(name, root, binding.spaceIds[0]!, config.value.baseUrl, agentType);
                 store.db.exec('COMMIT'); return;
             }
-            const prior = store.row('SELECT pendingSpaceId FROM bindings WHERE objectId=? AND spaceId IS NULL', scopeId);
-            spaceId = prior?.pendingSpaceId ? String(prior.pendingSpaceId) : undefined;
-            if (spaceId && binding?.connectionId !== connection) throw new Error('自动初始化的云连接已变更，请核对原创建结果');
+            const members = store.memory.directory(project).map(peer => peer.id);
+            const prior = store.row(`SELECT objectId,pendingSpaceId,name,triggerAt FROM bindings WHERE spaceId IS NULL
+                AND pendingSpaceId IS NOT NULL AND connectionId=? AND objectId IN (SELECT value FROM json_each(?))`,
+                connection,JSON.stringify(members));
+            spaceId = prior && String(prior.pendingSpaceId);
+            if (!prior && binding?.connectionId !== connection && store.row('SELECT 1 FROM bindings WHERE objectId=? AND pendingSpaceId IS NOT NULL',scopeId))
+                throw new Error('自动初始化的云连接已变更，请核对原创建结果');
             if (binding?.status === 'creating' || (!spaceId && !this.claimAttempt(scopeId, connection, nativeSessionId))) {
                 store.db.exec('COMMIT'); return;
             }
             if (!spaceId) job.scopeId = scopeId;
             store.setCreating(scopeId, config.value.baseUrl);
+            if (prior && prior.objectId !== scopeId) {
+                store.db.prepare('UPDATE bindings SET pendingSpaceId=?,name=?,triggerAt=? WHERE objectId=? AND spaceId IS NULL')
+                    .run(String(prior.pendingSpaceId),String(prior.name),String(prior.triggerAt ?? job.start),scopeId);
+                store.db.prepare('DELETE FROM bindings WHERE objectId=? AND spaceId IS NULL').run(String(prior.objectId));
+            }
             if (!spaceId) store.db.prepare(`UPDATE bindings SET triggerSession=?,triggerTurn=?,triggerAt=?
                 WHERE objectId=? AND spaceId IS NULL`).run(nativeSessionId,identity.nativeTurnId ?? identity.turnKey ?? null,job.start,scopeId);
             store.db.exec('COMMIT');
@@ -133,17 +150,26 @@ export class AutomaticSpace {
             if (!await adapterInstalled(profile, { home: this.home }) || this.closed
                 || config.value.paused || connectionIdentity(config.value) !== connection) return;
             const target = spaceId;
-            if (native && store.codexProjectForSession(nativeSessionId)?.id !== native.id) return;
+            if (native) {
+                const selected = store.codexProjectForSession(nativeSessionId);
+                if (selected?.id !== native.id || selected.root !== native.root) return;
+            }
+            const current = store.memory.get(scopeId);
+            if (!current || current.root !== root || store.directoryIssue(current.projectId)) return;
             const replacement = store.revokedProject(agentType, root, nativeSessionId);
             this.history.bind(scopeId, target, () => {
                 const claim = store.row('SELECT name,pendingSpaceId,triggerSession,triggerTurn,triggerAt FROM bindings WHERE objectId=? AND spaceId IS NULL AND connectionId=?', scopeId, connection);
                 if (claim?.pendingSpaceId !== target) throw new Error('自动创建的绑定状态已变更');
                 store.db.prepare('DELETE FROM bindings WHERE objectId=? AND spaceId IS NULL').run(scopeId);
                 // Keep the exact trigger as well as the normal live upload boundary.
-                const from = String(claim.triggerAt ?? job.start);
-                store.memory.activate(scopeId, from);
+                const from = claim.triggerAt && String(claim.triggerAt) < job.start ? String(claim.triggerAt) : job.start;
                 const project = store.bindProject(name, root, target, config.value.baseUrl, agentType, String(claim.name), false, native);
-                store.db.prepare('UPDATE bindings SET captureStartsAt=? WHERE objectId=? AND spaceId=?').run(from, scopeId, target);
+                const members = store.memory.directory(project).map(peer => peer.id);
+                const rows = store.rows(`UPDATE bindings SET captureStartsAt=? WHERE spaceId=? AND connectionId=?
+                    AND objectId IN (SELECT value FROM json_each(?)) RETURNING objectId`,
+                    from,target,connection,JSON.stringify(members));
+                for (const row of rows) store.db.prepare(`UPDATE capture_windows SET startedAt=?
+                    WHERE scopeId=? AND endedAt IS NULL AND startedAt>?`).run(from,String(row.objectId),from);
                 if (claim.triggerSession && claim.triggerTurn)
                     store.creation.grantCreation(scopeId,target,String(claim.triggerSession),String(claim.triggerTurn));
                 return project;

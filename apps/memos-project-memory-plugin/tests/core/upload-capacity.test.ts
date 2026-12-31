@@ -179,9 +179,9 @@ const wireBudget = (limit: number) => uploadBudget(limit, 'user', { id: 'session
   });
 
   test('live packing counts the entire dispatched JSON, including IDs, clocks, escapes and tool calls', async t => {
-      assert.equal(defaultUploadMaxTokens, 17500);
+      assert.equal(defaultUploadMaxTokens, 38000);
       const f = fixture(t);
-      const rows: Message[] = Array.from({length: 330}, (_, i) => ({
+      const rows: Message[] = Array.from({length: 550}, (_, i) => ({
           role: 'assistant', content: 'same "text"\\\n' + i,
           tool_calls: [{ id: 'call-' + i, type: 'function', function: { name: 'lookup', arguments: JSON.stringify({ path: 'x\\y' }) } }],
       }));
@@ -279,8 +279,9 @@ const wireBudget = (limit: number) => uploadBudget(limit, 'user', { id: 'session
       assert.deepEqual(f.service.store.batches().find(batch => batch.id === original.id)!.messages, original.messages);
       const raw = f.service.store.rows('SELECT sourceId FROM traces');
       f.service.store.db.prepare('UPDATE bindings SET boundAt=? WHERE objectId=?').run(new Date(Date.now() + 2000).toISOString(), f.project.scopeId);
-      assert.throws(() => [...f.service.deliveries.sessionHistoryBatches(f.project.scopeId, 'space', 'native',
-          raw.map(row => ({ nativeSessionId: 'native', sourceId: String(row.sourceId) })))], /待核对/);
+      assert.deepEqual([...f.service.deliveries.sessionHistoryBatches(f.project.scopeId, 'space', 'native',
+          raw.map(row => ({ nativeSessionId: 'native', sourceId: String(row.sourceId) })))], []);
+      assert.equal(f.service.store.row('SELECT acceptanceUnknown FROM batch_deliveries')?.acceptanceUnknown,1);
       assert.equal(f.service.store.rows('SELECT * FROM batch_deliveries').length, 1);
   });
 
@@ -399,6 +400,24 @@ const wireBudget = (limit: number) => uploadBudget(limit, 'user', { id: 'session
       assert.equal(f.service.store.rows("SELECT 1 FROM batch_deliveries WHERE status='blocked'").length,0);
   });
 
+  test('capacity recovery ignores unrelated blocks without decoding their messages', t => {
+      const f = fixture(t);
+      f.capture([{ role: 'assistant', content: 'snapshot' }]);
+      const { store, deliveries } = f.service;
+      const { id } = store.batches()[0]!;
+      const decode = t.mock.method(store as any, 'decodeBatch');
+      const capacity = '整轮轨迹超出保守上传容量；完整内容已保留';
+      for (const error of [null, capacity + '!', 'a tool call exceeds the token limit', 'other: A tool call exceeds the token limit']) {
+          store.updateBatch(id, { status: 'blocked', error });
+          deliveries.queueLive();
+          assert.equal(store.row('SELECT status FROM batches WHERE id=?', id)?.status, 'blocked');
+      }
+      assert.equal(decode.mock.callCount(), 0);
+      store.updateBatch(id, { error: capacity });
+      deliveries.queueLive();
+      assert.equal(deliveries.nextPending()?.batchId, id);
+  });
+
   test('restart recovers only unattempted legacy oversize blocks from the stored snapshot', async t => {
       const f=fixture(t,180);
       f.capture([{role:'assistant',content:'',tool_calls:[{id:'big',function:{name:'run',arguments:'long '.repeat(250)}}]},
@@ -429,6 +448,7 @@ const wireBudget = (limit: number) => uploadBudget(limit, 'user', { id: 'session
   test('a full queue retains only a turn marker and restores its original binding after restart', t => {
       const dir = mkdtempSync(join(tmpdir(), 'pm-queue-capacity-'));
       const path = join(dir,'memory.sqlite'), config = new Configuration(dir);
+      config.update({ baseUrl: 'https://fixture.invalid/api/openmem/v1' });
       let store = new Store(path, config), deliveries = new Deliveries(store);
       t.after(() => { store.close(); rmSync(dir, {recursive:true,force:true}); });
       for (const id of ['A','B','C']) store.setSpaceDomains(config.value.baseUrl,id,['编程']);

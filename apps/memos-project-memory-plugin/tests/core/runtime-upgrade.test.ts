@@ -79,7 +79,14 @@ test('real managed upgrades drain upload receipts, restore Viewer on the same po
     const a = await manage('ensure');
     const browser = process.env.VIEWER_TEST_CHROME ? await viewerBrowser(process.env.VIEWER_TEST_CHROME, root, a.url) : undefined;
     if (browser) closeBrowser = () => browser.close();
-    if (browser) await until(() => browser.evaluate("document.querySelector('#connection')?.textContent === '连接已配置'"), 'Viewer did not load in Chrome');
+    const ready = `document.querySelector('#local-status')?.textContent === '运行正常'
+        && document.querySelector('#connection')?.textContent === '已配置'
+        && document.querySelector('#metrics')?.children.length > 0`;
+    if (browser) {
+        await until(() => browser.evaluate("document.querySelector('#project-list')?.textContent.includes('Upgrade fixture')"), 'Viewer did not load the bound project');
+        await browser.evaluate(`document.querySelector('[data-page="overview"]').click(); true`);
+        await until(() => browser.evaluate(ready), 'Viewer did not load the configured overview in Chrome');
+    }
     const pageIdentity = await browser?.evaluate('performance.timeOrigin');
     assert.equal(endpoint().pid, a.pid);
     for (const path of ['/', '/app.js', '/view.js', '/i18n.js', '/style.css']) assert.equal((await fetch(a.url + path)).status, 200);
@@ -127,14 +134,14 @@ for await (const line of createInterface({input:process.stdin})) { try { console
     await pause(500); assert.equal(endpoint().pid, a.pid);
     if (browser) {
         await browser.evaluate("document.querySelector('#refresh').click(); true");
-        await until(() => browser.evaluate("document.querySelector('#connection').className.includes('error')"), 'Viewer did not observe the upgrade interruption');
+        await until(() => browser.evaluate("document.querySelector('#local-status').textContent === '本地服务连接失败' && document.querySelector('#local-status').classList.contains('warning')"), 'Viewer did not observe the upgrade interruption');
     }
     releaseUpload!();
     const b = await upgrading;
     assert.notEqual(b.pid, a.pid); assert.equal(b.url, a.url); assert.notEqual(b.revision, a.revision);
     assert.equal(await ask(), a.url);
     if (browser) {
-        await until(() => browser.evaluate("document.querySelector('#connection')?.textContent === '连接已配置' && !document.querySelector('#connection').className.includes('error')"), 'Viewer did not reconnect after upgrade');
+        await until(() => browser.evaluate(ready), 'Viewer did not reconnect after upgrade');
         assert.equal(await browser.evaluate('performance.timeOrigin'), pageIdentity, 'Viewer should recover without reloading the browser document');
     }
     assert.equal(endpoint().pid, b.pid, 'resident client must not replace the newer backend');
@@ -147,10 +154,23 @@ for await (const line of createInterface({input:process.stdin})) { try { console
     assert.deepEqual(uploads.map(item => item.messages[0].content), ['before-upgrade', 'during-upgrade', 'after-upgrade']);
 
     const originalMain = await readFile(join(root, 'src/runtime/main.ts'), 'utf8');
+    // Disk preflight passes, but the candidate fails to serve Viewer assets before activation.
+    await writeFile(join(root, 'src/runtime/main.ts'), originalMain + `
+        import { ServerResponse } from 'node:http';
+        const send = ServerResponse.prototype.writeHead;
+        ServerResponse.prototype.writeHead = function (status, ...args) {
+            return send.call(this, this.req.url === '/app.js' ? 503 : status, ...args);
+        };
+    `);
+    await build();
+    await assert.rejects(manage('upgrade'), /previous release restored.*VIEWER_UNAVAILABLE/);
+    assert.equal((await (await fetch(b.url+'/api/health')).json() as any).runtimeRevision, b.revision);
+    assert.equal((await fetch(b.url+'/app.js')).status, 200);
+    const beforeFailure = endpoint();
     await writeFile(join(root, 'src/runtime/main.ts'), "throw new Error('fixture startup failure');\n");
     await build();
     await assert.rejects(manage('upgrade'), /previous release restored/);
-    const restored = endpoint(); assert.equal(restored.url, b.url); assert.notEqual(restored.pid, b.pid);
+    const restored = endpoint(); assert.equal(restored.url, b.url); assert.notEqual(restored.pid, beforeFailure.pid);
     const health = await (await fetch(b.url + '/api/health')).json() as any;
     assert.equal(health.runtimeRevision, b.revision);
     assert.equal(JSON.parse(await readFile(join(root, 'dist/current.json'), 'utf8')).current, b.revision);
@@ -169,9 +189,9 @@ for await (const line of createInterface({input:process.stdin})) { try { console
     await pause(300); assert.equal(uploads.length, 4);
     await writeFile(join(root, 'src/runtime/main.ts'), originalMain);
     const revisionSource = await readFile(join(root, 'src/runtime/revision.ts'), 'utf8');
-    await writeFile(join(root, 'src/runtime/revision.ts'), revisionSource.replace('STORAGE_EPOCH = 1', 'STORAGE_EPOCH = 2'));
+    await writeFile(join(root, 'src/runtime/revision.ts'), revisionSource.replace(/STORAGE_EPOCH = (\d+)/, (_, epoch) => 'STORAGE_EPOCH = '+(Number(epoch)+1)));
     await build();
     await assert.rejects(manage('upgrade'), /incompatible storage epoch/);
     assert.equal(endpoint().pid, one.pid, 'an incompatible storage release must not stop the healthy backend');
-    t.diagnostic(JSON.stringify({ upgrades: 1, rollback: true, samePort: b.url === a.url, uploads: uploads.length, residentClientStable: true, sourceTimestampMatched: true, browserRecovery: !!browser }));
+    t.diagnostic(JSON.stringify({ upgrades: 1, rollback: true, viewerRollback: true, samePort: b.url === a.url, uploads: uploads.length, residentClientStable: true, sourceTimestampMatched: true, browserRecovery: !!browser }));
 });

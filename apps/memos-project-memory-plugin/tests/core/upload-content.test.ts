@@ -77,6 +77,55 @@ import { projectSearchContent } from '../../src/recall/format.ts';
     assert.equal(projected[3]!.message.content, 'SEARCH_RESULT');
   });
 
+  test('Codex matches plain exec output once per command within the native execution only', () => {
+    const wrap = (output: string, ...extra: string[]) => {
+      const inner = pair('inner', 'printf hello', 'hello\n');
+      for (const item of inner) item.raw = { type: 'event_msg', payload: { type: 'item_completed', item: { type: 'CommandExecution' } } };
+      return [row('outer-call', { role: 'assistant', content: '', tool_calls: [{ id: 'outer', type: 'function', function: {
+        name: 'exec', arguments: 'text((await tools.exec_command({cmd:"printf hello"})).output)',
+      } }] }), ...inner, row('outer-result', { role: 'tool', tool_call_id: 'outer', content: JSON.stringify(
+        ['Script completed\nWall time 0.1 seconds\nOutput:\n', output, ...extra].map(text => ({type:'input_text',text}))) })];
+    };
+    const rows = wrap('hello'), original = structuredClone(rows);
+    const ids = (input: Row[]) => filterUploadTraces(input, 'codex-cli').map(r => r.sourceId);
+    assert.deepEqual(ids(rows), ['inner-call', 'inner-result']);
+    assert.deepEqual(rows, original);
+    for (const args of ['await eval(load("run"))("printf hello")', 'await tools.exec_command({cmd})', 'await tools.exec_command({cmd:`printf hello`})']) {
+      const dynamic = wrap('hello');
+      dynamic[0]!.message.tool_calls = [{ id:'outer', type:'function', function:{name:'exec',arguments:args} }];
+      assert.deepEqual(ids(dynamic), ['inner-call', 'inner-result']);
+    }
+    const partial = wrap('hello', 'hello', 'summary');
+    const second = pair('second', 'printf other', 'other');
+    for (const item of second) item.raw = rows[1]!.raw;
+    partial.splice(3, 0, ...second);
+    const mixed = filterUploadTraces(partial, 'codex-cli');
+    assert.deepEqual(mixed.map(r=>r.sourceId), partial.map(r=>r.sourceId));
+    assert.deepEqual(JSON.parse(String(mixed.at(-1)!.message.content)).map((b: any)=>b.text), ['hello', 'summary']);
+    const overlap = wrap('hello');
+    overlap.splice(1, 0, row('another-call',{role:'assistant',content:'',tool_calls:[{id:'another',type:'function',function:{name:'exec',arguments:'run()'}}]}));
+    overlap.push(row('another-result',{role:'tool',tool_call_id:'another',content:rows.at(-1)!.message.content}));
+    assert.deepEqual(ids(overlap), overlap.map(r=>r.sourceId));
+    assert.equal(ids(wrap('hello ')).length, 4);
+    assert.equal(ids(wrap('different')).length, 4);
+    assert.equal(ids(rows.slice(0, 3)).length, 3);
+    assert.equal(filterUploadTraces(rows, 'claude-code').length, 4);
+    const extra = filterUploadTraces(wrap('hello', 'summary'), 'codex-cli');
+    assert.equal(extra.length, 4);
+    assert.match(String(extra.at(-1)!.message.content), /summary/);
+    assert.doesNotMatch(String(extra.at(-1)!.message.content), /hello/);
+    for (const scope of [{originSessionId:'child'}, {nativeTurnId:'later'}]) {
+      const isolated = rows.map((r, i) => ({...r, originSessionId:'main', nativeTurnId:'turn', ...([1,2].includes(i) && scope)}));
+      assert.equal(ids(isolated).length, 4);
+    }
+    const siblings = ['main','child'].flatMap(originSessionId => rows.map(r => ({...r, originSessionId})));
+    assert.deepEqual(ids(siblings), ['inner-call','inner-result','inner-call','inner-result']);
+    const wire = filterUploadTraces(siblings,'codex-cli').map(r=>r.message);
+    const idsOnWire = wire.flatMap(m=>m.tool_calls ?? []).map(c=>(c as {id:string}).id);
+    assert.equal(new Set(idsOnWire).size,2);
+    assert.deepEqual(wire.filter(m=>m.role==='tool').map(m=>m.tool_call_id),idsOnWire);
+  });
+
   test('DSH stored raw strings retain native Skill correlation during upload projection', () => {
     const rows = [
       row('native-call', { role: 'assistant', content: '', tool_calls: [{ id: 'native', type: 'function', function: { name: 'skill', arguments: '{"name":"memos-project-memory"}' } }] }),
@@ -101,7 +150,7 @@ import { projectSearchContent } from '../../src/recall/format.ts';
     const skill = installed.files.find(path => path.endsWith('/memos-memory/SKILL.md'))!;
     const service = new PluginService(join(home, 'data'), { home, codexRoots: [] });
     t.after(async () => { service.close(); await rm(home, { recursive: true, force: true }); });
-    service.configure({ authMode: 'none' });
+    service.configure({ baseUrl: 'https://fixture.invalid/api/openmem/v1', authMode: 'none' });
     const { uploads, call } = captureUploads(); service.cloud.call = call;
     const project = service.store.bindProject('Fixture', home, 'A', service.config.value.baseUrl, 'claude-code');
     service.store.db.exec("UPDATE agent_capture_periods SET startedAt='2020-01-01T00:00:00.000Z'; UPDATE capture_windows SET startedAt='2020-01-01T00:00:00.000Z'; UPDATE bindings SET boundAt='2020-01-01T00:00:00.000Z'");
@@ -275,3 +324,30 @@ import { projectSearchContent } from '../../src/recall/format.ts';
       assert.deepEqual(input, before);
   });
 }
+
+test('Codex upload filters old auxiliary rows and scopes collaboration summaries to their original execution', () => {
+  const hidden = [
+    {type:'inter_agent_communication'}, {type:'dynamic_tools_updated'}, {type:'retained_context'}, {type:'realtime_item'},
+    {type:'response_item',payload:{type:'function_call_output',id:'same',name:'browser_tabs'}},
+    {type:'event_msg',payload:{type:'item_completed',item:{type:'FunctionCallOutput'}}},
+  ].map(raw => ({raw,message:{role:'tool',tool_call_id:'same',content:'PRIVATE'}}));
+  assert.equal(filterUploadTraces(hidden,'codex-cli').length,0);
+  const pair = (originSessionId: string, name: string, content: string) => [
+    {originSessionId, nativeTurnId:'t', raw:{},message:{role:'assistant',content:'',tool_calls:[{id:'same',type:'function',
+        function:{name,arguments:'{"target":"worker","message":"PRIVATE"}'}}]}},
+    {originSessionId, nativeTurnId:'t', raw:{},message:{role:'tool',tool_call_id:'same',content}},
+  ];
+  for (const action of ['send_message','followup_task','interrupt_agent','list_agents','spawn_agent','wait_agent','send_input','close_agent','resume_agent']) {
+    const name = 'multi_agent_v1.' + action;
+    const scoped = pair('root',name,'{"status":"completed","agents":["PRIVATE"]}');
+    const other = pair('child','read','business');
+    const result = filterUploadTraces([...scoped,...other],'codex-cli');
+    assert.equal(result.length,4);
+    assert.doesNotMatch(JSON.stringify(result.slice(0,2).map(row => row.message)),/PRIVATE/);
+    assert.equal(result[3]!.message.content,'business');
+    assert.match(JSON.stringify(scoped),/PRIVATE/);
+    const partial = {role:'tool',tool_call_id:'same',name,content:'PRIVATE'};
+    assert.doesNotMatch(JSON.stringify(filterUploadTraces([{message:partial}],'codex-cli')), /PRIVATE/);
+    assert.match(JSON.stringify(filterUploadTraces(scoped,'claude-code')), /PRIVATE/);
+  }
+});

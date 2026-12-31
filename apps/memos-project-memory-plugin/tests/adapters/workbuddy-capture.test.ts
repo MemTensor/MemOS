@@ -16,7 +16,7 @@ async function fixture(t: test.TestContext) {
     t.after(async()=>{ history.close(); store.close(); await rm(home,{recursive:true,force:true}); });
     const deliveries=new Deliveries(store);
     const {scopeId}=store.bindProject('P',home,'space','http://fixture','workbuddy');
-    const start = Date.parse(store.memory.captureStart('workbuddy')!);
+    const start = Date.parse(String(store.row('SELECT boundAt FROM bindings WHERE objectId=?',scopeId)!.boundAt));
     const user = {type:'message',id:'u',role:'user',content:'question',timestamp:start};
     const answer = {type:'message',id:'a',role:'assistant',content:'answer',status:'completed',timestamp:start+1};
     const end = {type:'acp-terminal-state',requestId:'t',parentId:'a',stopReason:'end_turn',timestamp:start+2};
@@ -84,7 +84,7 @@ test('WorkBuddy preserves native clock gaps, repairs them and keeps identical an
 
 test('WorkBuddy never substitutes receipt time or borrows a pre-install prompt',async t=>{
     const f=await fixture(t);
-    await f.write({...f.user,timestamp:f.user.timestamp-1},f.answer,f.end);
+    await f.write({...f.user,timestamp:Date.parse(f.store.memory.captureStart('workbuddy')!)-1},f.answer,f.end);
     await f.hook('UserPromptSubmit',{prompt:'question'});
     await f.hook('Stop',{last_assistant_message:'answer'});
     assert.deepEqual(f.messages().map(m=>m.id),['a']);

@@ -1,4 +1,3 @@
-import { isInternalTranscriptRecord } from '../_shared/task-trace.ts';
 import { object, textField } from '../_shared/transcript.ts';
 
 /** One pass over one Claude transcript. Only a manual boundary and its summary
@@ -14,7 +13,7 @@ export function createClaudeCompactionFilter() {
       command = false;
       return true;
     }
-    const internal = isInternalTranscriptRecord('claude-code', raw);
+    const internal = internalClaudeRecord(raw);
     if (!boundary || raw.isMeta === true || !['user', 'assistant'].includes(String(raw.type))) return internal;
     const id = textField(raw, 'promptId', 'prompt_id', 'turn_id');
     const message = object(raw.message);
@@ -37,4 +36,8 @@ export function createClaudeCompactionFilter() {
     boundary = undefined;
     return internal;
   };
+}
+
+export function internalClaudeRecord(raw: Record<string,unknown>) {
+  return raw.type === 'api-request-blob' || raw.type === 'user' && object(raw.message).role === 'user' && raw.isCompactSummary === true;
 }

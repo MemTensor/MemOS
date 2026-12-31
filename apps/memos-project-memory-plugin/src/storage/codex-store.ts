@@ -1,3 +1,5 @@
+import { omitCodexPrefix, rememberCodexPrefix, sourceCutoff } from './source-retention.ts';
+import { isoTime, object } from '../adapters/_shared/transcript.ts';
 import { isAnswer } from './turn-capture.ts';
 import { encodeTraceRaw, readTrace } from './trace-content.ts';
 import { filterBindRecords, isTraceControl } from '../adapters/_shared/bind-records.ts';
@@ -6,10 +8,11 @@ import { normalizeTaskTrace } from '../adapters/_shared/task-trace.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { chmodSync } from 'node:fs';
 import { basename, isAbsolute, resolve } from 'node:path';
-import { codexReaderVersion, type CodexReaderState, type CodexSnapshot, type CodexTurn, type CodexSourceKind } from '../adapters/codex-cli/types.ts';
+import { codexReaderVersion, type CodexReaderState, type CodexRecord, type CodexSnapshot, type CodexTurn, type CodexSourceKind } from '../adapters/codex-cli/types.ts';
 import type { Message } from '../adapters/types.ts';
 import type { Store, Session } from './store.ts';
-import { hasCodexActivity } from '../adapters/codex-cli/rollout.ts';
+import { hasCodexActivity, matchesCodexChild, restoreCodexReader } from '../adapters/codex-cli/rollout.ts';
+import { internalId } from './internal-ids.ts';
 import { orderTraceRecords } from './trace-order.ts';
 
 type Row = Record<string, unknown>;
@@ -17,10 +20,35 @@ type TraceRow = Row & { message: Message };
 interface Source { sourcePath: string; nativeSessionId: string; cwd: string; parentNativeSessionId?: string; agentPath?: string; sourceKind: CodexSourceKind; startedAt?: string; gaps: string[] }
 interface Execution extends Omit<CodexTurn, 'records'> { nativeSessionId: string; agentPath?: string; ownerSessionId?: string; conversationId?: string }
 const now = () => new Date().toISOString();
-const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const messageDigest = (encoded: string) => createHash('sha256').update(encoded).digest('hex');
+const hash = (value: unknown) => messageDigest(JSON.stringify(value));
+type StoredRecord = CodexRecord & { traceId?: number; messageHash?: string; rawRef?: number };
+// Indices are part of the checkpoint format. Only share content with the verified message.
+const rawPaths = [['message','content'], ['payload','item','message','content'], ['payload','output'], ['payload','content']];
+function compactRaw(raw: unknown, content: Message['content']) {
+    // A null placeholder and the rawRef field cost 15 bytes.
+    if (typeof content === 'string' && content.length <= 13) return;
+    for (const [rawRef, path] of rawPaths.entries()) {
+        const value = path.reduce<unknown>((item, key) => object(item)[key], raw);
+        if (Array.isArray(content)) {
+            if (!Array.isArray(value)) continue;
+            const encoded = JSON.stringify(content);
+            if (encoded.length <= 15 || encoded !== JSON.stringify(value)) continue;
+        } else if (value !== content) continue;
+        const copy = { ...object(raw) };
+        let parent = copy;
+        for (const key of path.slice(0, -1)) parent = parent[key] = { ...object(parent[key]) };
+        parent[path.at(-1)!] = null;
+        return { raw: copy, rawRef };
+    }
+}
+const canReference = (turn: CodexTurn) => turn.status === 'completed' && !turn.gaps.length && turn.records.length > 0;
+const traceKey = (snapshot: CodexSnapshot, record: CodexRecord) =>
+    internalId('source', 'codex:v2:' + JSON.stringify([record.originSessionId || snapshot.nativeSessionId, record.sourceId]));
 const minimum = (values: (string | undefined | null)[]) => values.filter((value): value is string => !!value).sort()[0];
 const maximum = (values: (string | undefined | null)[]) => values.filter((value): value is string => !!value).sort().at(-1);
 const executionKey = (session: string, turn: string) => JSON.stringify([session, turn]);
+const incompleteRound = 'Codex 整轮轨迹尚未收齐';
 const terminal = (status: string) => ['completed', 'failed', 'cancelled', 'interrupted'].includes(status);
 
 /** Codex source identities and completeness are isolated from other adapters' capture rules. */
@@ -80,6 +108,8 @@ AND NOT EXISTS (SELECT 1 FROM codex_rounds r WHERE r.conversationId=batches.conv
             const prior = merged.get(source.nativeSessionId);
             if (!prior) { merged.set(source.nativeSessionId, source); continue; }
             const conflicts = prior.sourceKind !== source.sourceKind ? ['source_kind_conflict'] : [];
+            if (prior.parentNativeSessionId && source.parentNativeSessionId && prior.parentNativeSessionId !== source.parentNativeSessionId)
+                conflicts.push('source_parent_conflict');
             merged.set(source.nativeSessionId, { ...prior, sourceKind: conflicts.length ? 'unknown' : prior.sourceKind, startedAt: minimum([prior.startedAt, source.startedAt]), gaps: [...new Set([...prior.gaps, ...source.gaps, ...conflicts, ...(resolve(prior.cwd) !== resolve(source.cwd) ? ['source_directory_conflict'] : [])])], parentNativeSessionId: prior.parentNativeSessionId ?? source.parentNativeSessionId, agentPath: prior.agentPath ?? source.agentPath });
         }
         return merged;
@@ -107,12 +137,47 @@ AND NOT EXISTS (SELECT 1 FROM codex_rounds r WHERE r.conversationId=batches.conv
         for (const turn of snapshot.turns) {
             turn.records = turn.records.filter(record => {
                 const origin = record.originSessionId || snapshot.nativeSessionId;
-                if (!this.store.isExpiredSource('codex-cli', origin, `codex:v2:${JSON.stringify([origin, record.sourceId])}`)) return true;
+                if (!this.store.isExpiredSource('codex-cli', origin, `codex:v2:${JSON.stringify([origin, record.sourceId])}`,record.message.chat_time)) return true;
                 if (record.message.role === 'user' && !turn.gaps.includes('expired_user')) turn.gaps.push('expired_user');
                 return false;
             });
         }
         return true;
+    }
+    // Fetch references in rowid order, once per file. Never substitute another
+    // event if a trace was replaced or its message was corrected after capture.
+    restoreCheckpoint(path: string, body: string): CodexReaderState | undefined {
+        const state = JSON.parse(body) as CodexReaderState;
+        if (!state?.parser?.snapshot?.turns) return;
+        const snapshot = state.parser.snapshot;
+        const references: StoredRecord[] = [];
+        for (const turn of snapshot.turns) for (const record of turn.records as StoredRecord[]) {
+            if (record.messageHash !== undefined) references.push(record);
+            else if (!record.message) return;
+        }
+        if (!references.length) return state;
+        if (snapshot.sourcePath !== path) return;
+        const ids = references.map(record => record.traceId);
+        const rows = this.store.db.prepare('SELECT id,sourceId,message FROM traces WHERE id IN (SELECT value FROM json_each(?))');
+        const messages = new Map<number, Row>();
+        for (const row of rows.iterate(JSON.stringify(ids))) messages.set(Number(row.id), row);
+        for (const record of references) {
+            const row = messages.get(Number(record.traceId));
+            if (!row || row.sourceId !== traceKey(snapshot, record) || messageDigest(String(row.message)) !== record.messageHash) return;
+            record.message = JSON.parse(String(row.message));
+            if (record.rawRef !== undefined) {
+                const path = rawPaths[record.rawRef];
+                if (!path) return;
+                const parent = path.slice(0, -1).reduce((item, key) => object(item[key]), object(record.raw));
+                const key = path.at(-1)!;
+                if (parent[key] !== null) return;
+                parent[key] = record.message.content;
+                delete record.rawRef;
+            }
+            delete record.messageHash;
+            delete record.traceId;
+        }
+        return state;
     }
     checkpoint(state: CodexReaderState): string | null {
         if (state.version !== codexReaderVersion) return null;
@@ -120,7 +185,27 @@ AND NOT EXISTS (SELECT 1 FROM codex_rounds r WHERE r.conversationId=batches.conv
         // Pending events have no stable turn identity yet. Re-read the file when
         // its next boundary arrives instead of persisting an unattributed body.
         if (hasExpired && state.parser.pending.length) return null;
-        return JSON.stringify(state);
+        const { parser } = state, { snapshot } = parser;
+        const cutoff = sourceCutoff();
+        snapshot.turns = snapshot.turns.filter(turn=>turn.records.length || !turn.gaps.includes('expired_user')
+            || turn.nativeTurnId===parser.activeTurnId || !turn.completedAt || turn.completedAt>=cutoff);
+        if (!snapshot.turns.some(canReference)) return JSON.stringify(state);
+        const stored = new Map<string, Row>();
+        const rows = this.store.db.prepare(`SELECT id,sourceId,message FROM traces WHERE id IN (
+            SELECT m.traceId FROM codex_event_sources s JOIN codex_event_meta m ON m.sourceId=s.sourceId
+            WHERE s.sourcePath=?)`);
+        for (const row of rows.iterate(snapshot.sourcePath)) stored.set(String(row.sourceId), row);
+        const turns = snapshot.turns.map(turn => {
+            if (!canReference(turn)) return turn;
+            const records = turn.records.map(record => {
+                const saved = stored.get(traceKey(snapshot, record));
+                if (!saved || saved.message !== JSON.stringify(record.message)) return record;
+                const { message: _message, ...rest } = record;
+                return { ...rest, ...compactRaw(record.raw, record.message.content), traceId: saved.id, messageHash: messageDigest(saved.message) };
+            });
+            return {...turn, records};
+        });
+        return JSON.stringify({ ...state, parser: { ...parser, snapshot: { ...snapshot, turns } } });
     }
     expireTraces(ids: number[]) {
         const selected = JSON.stringify(ids);
@@ -133,7 +218,10 @@ AND NOT EXISTS (SELECT 1 FROM codex_rounds r WHERE r.conversationId=batches.conv
             for (const source of sources) {
                 let scrubbed: string | null = null;
                 const cached = this.store.row('SELECT state,updatedAt FROM codex_sources WHERE path=?', String(source.path));
-                try { scrubbed = this.checkpoint(JSON.parse(String(cached?.state)) as CodexReaderState); }
+                try {
+                    const state = restoreCodexReader(this.restoreCheckpoint(String(source.path), String(cached?.state)));
+                    if (state) { rememberCodexPrefix(this.store,state); scrubbed = this.checkpoint(state); }
+                }
                 catch (error) { if (!(error instanceof SyntaxError || error instanceof TypeError)) throw error; }
                 const updatedAt = new Date(Math.max(Date.now(), Date.parse(String(cached?.updatedAt)) + 1)).toISOString();
                 this.store.db.prepare('UPDATE codex_sources SET state=?,updatedAt=? WHERE path=?').run(scrubbed, updatedAt, String(source.path));
@@ -148,10 +236,14 @@ AND NOT EXISTS (SELECT 1 FROM codex_rounds r WHERE r.conversationId=batches.conv
     }
     apply(snapshots: CodexSnapshot[], options: { prepareUploads?: boolean; requireBinding?: boolean; historical?: boolean; rootIds?: string[]; liveScopes?: ReadonlyMap<string, string> } = {}) {
         return this.transaction(() => {
+            // A live replay can repair execution metadata, but cannot rewrite
+            // historical traces outside the current installation's capture window.
+            const liveStart = options.liveScopes?.size ? this.store.memory.captureStart('codex-cli') : undefined;
             const affected = new Set(options.rootIds ?? snapshots.flatMap(snapshot => snapshot.turns.map(turn => turn.rootTurnId)));
             for (const snapshot of snapshots) {
                 if (!snapshot.sourcePath || !snapshot.nativeSessionId) continue;
                 if (!options.rootIds) for (const row of this.store.rows('SELECT rootTurnId FROM codex_execution_sources WHERE sourcePath=?', snapshot.sourcePath)) affected.add(String(row.rootTurnId));
+                if (!options.historical && !options.rootIds) omitCodexPrefix(this.store,snapshot);
                 this.filterExpired(snapshot);
                 if (options.rootIds) {
                     const roots = JSON.stringify(options.rootIds);
@@ -173,9 +265,16 @@ AND NOT EXISTS (SELECT 1 FROM codex_rounds r WHERE r.conversationId=batches.conv
                 }
                 this.store.db.prepare(`INSERT INTO codex_source_meta VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(sourcePath) DO UPDATE SET nativeSessionId=excluded.nativeSessionId,cwd=excluded.cwd,parentNativeSessionId=excluded.parentNativeSessionId,agentPath=excluded.agentPath,sourceKind=excluded.sourceKind,startedAt=excluded.startedAt,gaps=excluded.gaps`).run(snapshot.sourcePath, snapshot.nativeSessionId, snapshot.cwd, snapshot.parentNativeSessionId ?? null, snapshot.agentPath ?? null, snapshot.sourceKind, snapshot.startedAt ?? null, JSON.stringify(snapshot.gaps));
                 if (!['user', 'subagent'].includes(snapshot.sourceKind)) continue;
-                const scopeId = options.liveScopes?.get(snapshot.sourcePath);
+                const scopeId = options.historical ? undefined : options.liveScopes?.get(snapshot.sourcePath);
                 for (const turn of snapshot.turns) {
                     if (turn.sourceKind === 'background' || turn.sourceKind === 'unknown') continue;
+                    if (turn.displays && turn.status !== 'running') {
+                        const counts = { L1: 0, L2: 0, L3: 0 };
+                        for (const display of turn.displays) counts[display.level]++;
+                        const note = JSON.stringify({ agentType: 'codex-cli', version: codexReaderVersion,
+                            sessionId: snapshot.nativeSessionId, turnId: turn.nativeTurnId, ...counts });
+                        if (!this.store.row('SELECT 1 FROM diagnostics WHERE message=?', note)) this.store.diagnostic(note);
+                    }
                     this.store.db.prepare('INSERT INTO codex_execution_sources VALUES(?,?,?,?,?,?,?,?,?,?)').run(snapshot.sourcePath, snapshot.nativeSessionId, turn.nativeTurnId, turn.rootTurnId, turn.parentTurnId ?? null, turn.startedAt ?? null, turn.completedAt ?? null, turn.status, JSON.stringify(turn.expectedChildren), JSON.stringify(turn.gaps));
                     for (const record of filterBindRecords(turn.records)) {
                         const sourceId = JSON.stringify([record.originSessionId || snapshot.nativeSessionId, record.sourceId]);
@@ -184,11 +283,13 @@ AND NOT EXISTS (SELECT 1 FROM codex_rounds r WHERE r.conversationId=batches.conv
                         if (!normalized?.message || !isTraceControl(normalized) && !hasTaskContent(normalized.message)) continue;
                         if (Array.isArray((record.raw as Record<string, unknown>).bindCallIds)) normalized.raw = { ...(normalized.raw as Record<string, unknown>), bindCallIds: (record.raw as Record<string, unknown>).bindCallIds };
                         let meta = this.store.row('SELECT traceId FROM codex_event_meta WHERE sourceId=source_key(?)', sourceId);
+                        const time = isoTime(record.message.chat_time);
+                        const isLive = scopeId && liveStart && (!time || time >= liveStart);
                         if (!meta) {
-                            const isLive = scopeId && !options.historical && this.store.memory.accepts(scopeId, record.message.chat_time);
                             const inserted = this.store.db.prepare('INSERT INTO traces(sessionId,conversationId,sourceId,raw,message,createdAt,isLive) VALUES(NULL,NULL,?,?,?,?,?)').run(this.store.sourceKey(`codex:v2:${sourceId}`), encodeTraceRaw(normalized.raw, normalized.message), JSON.stringify(normalized.message), now(), isLive ? 1 : 0);
                             meta = { traceId: Number(inserted.lastInsertRowid) };
-                        } else if ((isTraceControl(record) || hasTaskContent(record.message))
+                        } else if ((!scopeId || isLive)
+                            && (isTraceControl(record) || hasTaskContent(record.message))
                             && (!(isTraceControl(record) || Array.isArray((record.raw as Record<string, unknown>).bindCallIds)) || !this.bindingAuditFrozen(Number(meta.traceId)))) {
                             const raw = encodeTraceRaw(normalized.raw, normalized.message), message = JSON.stringify(normalized.message);
                             this.store.db.prepare('UPDATE traces SET raw=?,message=? WHERE id=? AND (raw<>? OR message<>?)').run(raw, message, Number(meta.traceId), raw, message);
@@ -322,6 +423,8 @@ AND NOT EXISTS (SELECT 1 FROM codex_rounds r WHERE r.conversationId=batches.conv
                 if (source.sourceKind !== 'subagent') return undefined;
                 current = source.parentNativeSessionId;
             }
+            // A broken or cyclic explicit parent chain cannot be replaced by a matching root ID.
+            if (current) return undefined;
             // Some child metadata only has an explicit root turn; resolve it only when unique.
             const candidates = executions.filter(execution => execution.nativeTurnId === rootTurnId && metadata.get(execution.nativeSessionId)?.sourceKind === 'user');
             return candidates.length === 1 ? local.get(candidates[0]!.nativeSessionId) : undefined;
@@ -368,12 +471,8 @@ AND NOT EXISTS (SELECT 1 FROM codex_rounds r WHERE r.conversationId=batches.conv
             const missing: string[] = [];
             for (const execution of group) for (const expected of execution.expectedChildren) {
                 if (expected.status === 'failed') continue;
-                const candidates = group.filter(child => child.nativeSessionId !== execution.nativeSessionId && ((expected.agentId && child.nativeSessionId === expected.agentId) || (expected.agentPath && child.agentPath === expected.agentPath)));
-                const call = this.callRecord(records, execution, expected.callId);
-                const dispatchedAt = expected.dispatchedAt ?? call?.message.chat_time;
-                const covered = candidates.filter(child => expected.kind !== 'followup' || !dispatchedAt || !child.completedAt || child.completedAt >= dispatchedAt);
-                if (!covered.length) missing.push(expected.callId);
-
+                if (!group.some(child => child.nativeSessionId !== execution.nativeSessionId && matchesCodexChild(expected, child, child.startedAt)))
+                    missing.push(expected.callId);
             }
             const ordered = orderTraceRecords(records, this.dependencyEdges(records, group));
             if (ordered.cyclic) gaps.add('source_order_conflict');
@@ -430,16 +529,28 @@ AND NOT EXISTS (SELECT 1 FROM codex_rounds r WHERE r.conversationId=batches.conv
         const rootIds = [...new Set(records.map(record=>String(record.rootTurnId)))];
         return orderTraceRecords(records, this.dependencyEdges(records, this.executions(rootIds))).records;
     }
-    prepareUploads(requireBinding = false, rootIds?: string[]) {
+    prepareUploads(requireBinding = false, rootIds?: string[], repaired?: ReadonlySet<string>) {
         this.transaction(() => {
             const rounds = rootIds ? this.store.rows('SELECT * FROM codex_rounds WHERE rootTurnId IN (SELECT value FROM json_each(?)) ORDER BY startedAt,ownerSessionId,conversationId', JSON.stringify(rootIds))
                 : this.store.rows('SELECT * FROM codex_rounds ORDER BY startedAt,ownerSessionId,conversationId');
             for (const round of rounds) {
-                const owner = this.store.session(String(round.ownerSessionId));
-                const scope = owner && this.store.memory.get(owner.objectId);
-                if (scope ? !owner || !this.store.memory.forSession(owner) : requireBinding) continue;
+                const owner = this.store.session(String(round.ownerSessionId),String(round.conversationId));
+                if (!owner) {
+                    this.store.uploads.report('session_missing',{sessionId:String(round.ownerSessionId),turnId:String(round.conversationId),agentType:'codex-cli'});
+                    continue;
+                }
                 const id = String(round.conversationId), existing = this.store.batchForTurn(id);
-                if (existing && owner && existing.objectId !== owner.objectId) continue;
+                // A later pending-queue scan must not turn pre-installation history into a live upload.
+                if (!existing && requireBinding && typeof round.completedAt === 'string'
+                    && round.completedAt < (this.store.memory.captureStart('codex-cli') ?? '')) continue;
+                // Repairing historical evidence cannot grant a new upload.
+                if (repaired?.has(String(round.rootTurnId)) && (existing?.status !== 'blocked'
+                    || existing.error !== incompleteRound || !existing.spaceIds?.length)) continue;
+                if (existing && existing.objectId !== owner.objectId) {
+                    this.store.uploads.report('session_project_mismatch',{sessionId:owner.id,turnId:id,batchId:existing.id,scopeId:existing.objectId});
+                    continue;
+                }
+                if (existing?.status === 'expired') continue;
                 if (existing?.attempts || existing?.uploaded) {
                     if (!round.snapshotHash) {
                         const messages = this.store.uploadTraces(String(round.ownerSessionId), this.orderedRoundRecords(id)).map(row => row.message);
@@ -449,16 +560,18 @@ AND NOT EXISTS (SELECT 1 FROM codex_rounds r WHERE r.conversationId=batches.conv
                     continue;
                 }
                 if (round.captureStatus !== 'complete' || round.executionStatus !== 'completed') {
-                    if (existing) this.store.updateBatch(existing.id, { status: 'blocked', error: 'Codex 整轮轨迹尚未收齐' });
+                    if (existing) this.store.updateBatch(existing.id, { status: 'blocked', error: incompleteRound });
                     continue;
                 }
                 if (existing && round.snapshotHash === round.eventSetHash && (['pending', 'deferred', 'local_only', 'cancelled'].includes(existing.status) || existing.error === '整轮轨迹超出保守上传容量；完整内容已保留')) continue;
-                const messages = this.store.uploadTraces(String(round.ownerSessionId), this.orderedRoundRecords(id)).map(row => row.message), payload = JSON.stringify(messages);
-                if (!messages.length) continue;
-                const batchId = existing?.id ?? randomUUID(), session = this.store.session(String(round.ownerSessionId))!;
-                const snapshot = this.store.liveSnapshot(payload, session.objectId, existing?.id, existing?.spaceIds);
-                if (existing) this.store.db.prepare('UPDATE batches SET messages=?,status=?,error=?,spaceIds=? WHERE id=? AND attempts=0 AND uploaded=0').run(snapshot.payload, snapshot.status, snapshot.error, snapshot.targets, batchId);
-                else this.store.db.prepare('INSERT INTO batches(id,sessionId,objectId,conversationId,messages,status,error,spaceIds,createdAt) VALUES(?,?,?,?,?,?,?,?,?)').run(batchId, session.id, session.objectId, id, snapshot.payload, snapshot.status, snapshot.error, snapshot.targets, typeof round.startedAt === 'string' ? round.startedAt : now());
+                const rows = this.store.uploadTraces(String(round.ownerSessionId), this.orderedRoundRecords(id));
+                if (!rows.length && !existing) continue;
+                const batchId = existing?.id ?? randomUUID(), session = owner;
+                const targets = existing?.spaceIds ?? this.store.uploads.live(session,id);
+                if (!targets.length && (requireBinding || this.store.admitsSnapshot)) continue;
+                const snapshot = this.store.liveSnapshot(rows, session.objectId, existing?.id, targets);
+                if (existing) this.store.db.prepare('UPDATE batches SET messages=?,messageTraceIds=?,status=?,error=?,spaceIds=? WHERE id=? AND attempts=0 AND uploaded=0').run(snapshot.payload, snapshot.messageTraceIds, snapshot.status, snapshot.error, snapshot.targets, batchId);
+                else this.store.db.prepare('INSERT INTO batches(id,sessionId,objectId,conversationId,messages,messageTraceIds,status,error,spaceIds,createdAt) VALUES(?,?,?,?,?,?,?,?,?,?)').run(batchId, session.id, session.objectId, id, snapshot.payload, snapshot.messageTraceIds, snapshot.status, snapshot.error, snapshot.targets, typeof round.startedAt === 'string' ? round.startedAt : now());
                 this.store.db.prepare('UPDATE traces SET batchId=? WHERE conversationId=? AND id IN (SELECT traceId FROM codex_event_meta)').run(batchId, id);
                 this.store.db.prepare('UPDATE codex_rounds SET snapshotHash=? WHERE conversationId=?').run(String(round.eventSetHash), id);
             }

@@ -1,3 +1,5 @@
+import { encoded, only } from '../_shared/tool-result.ts';
+import { plainToolText } from '../_shared/message-content.ts';
 import type { Message, TraceInput } from '../types.ts';
 import { asMessage, isoTime, object, textField } from '../_shared/transcript.ts';
 
@@ -47,7 +49,7 @@ export function normalizeWorkBuddyRecord(record: TraceInput): TraceInput {
             }
             const clean = (text: string) => {
                 if (!unwrap || unwrapped) return text;
-                const body = userText(text);
+                const body = workBuddyUserText(text);
                 if (body !== text) unwrapped = true;
                 return body;
             };
@@ -88,7 +90,7 @@ function splitUserContent(blocks: unknown[]): unknown[] | undefined {
 }
 
 /** Only the complete native prefix is a host envelope; the user query is opaque. */
-function userText(text: string): string {
+export function workBuddyUserText(text: string): string {
     let rest = text.trimStart();
     if (!/^<system-reminder data-role="(?:user-context|additional-data)">/.test(rest)) return text;
     while (rest.startsWith('<system-reminder')) {
@@ -104,4 +106,30 @@ function userText(text: string): string {
 /** Native WorkBuddy records carry the message timestamp outside provider bookkeeping. */
 export function historyTime(raw: Record<string, unknown>): string | undefined {
     return isoTime(object(raw.message).chat_time) ?? isoTime(object(raw.message).timestamp) ?? isoTime(raw.chat_time) ?? isoTime(raw.timestamp);
+}
+
+export function internalWorkBuddyRecord(raw: Record<string,unknown>) {
+    const data = object(raw.providerData);
+    return raw.type === 'message' && raw.role === 'user' && data.isCompactInternal === true
+        && data.startsNewUserRequest !== true && !data.isPtlRecovery && !data.isMediaBodyRecovery;
+}
+
+export function workBuddyMetadata(raw: Record<string,unknown>, retained: Record<string,unknown>) {
+    for (const field of ['parentId','status','workBuddyEnd']) {
+        if (typeof raw[field] === 'string') retained[field] = raw[field];
+    }
+    if (raw.type === 'function_call_result' && (typeof raw.output === 'string' || raw.output && typeof raw.output === 'object'))
+        retained.toolOutputKind = typeof raw.output;
+}
+
+export function workBuddyToolResult(name:string,value:unknown) {
+    const result=object(value);
+    if (only(result, ['type', 'text']) && result.type === 'text' && typeof result.text === 'string') {
+        return name.startsWith('mcp__memos_project_memory__')
+            ? plainToolText(encoded(result.text)) ?? result.text : result.text;
+    }
+}
+
+export function workBuddyResultRecord(raw:Record<string,unknown>) {
+    return raw.type==='function_call_result';
 }

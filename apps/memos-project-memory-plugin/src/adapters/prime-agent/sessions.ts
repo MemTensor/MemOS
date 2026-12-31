@@ -3,7 +3,8 @@ import { homedir } from 'node:os';
 import { basename, isAbsolute, join, resolve } from 'node:path';
 import type { TraceInput } from '../types.ts';
 import { object, sourceRow } from '../_shared/transcript.ts';
-import { executionMessage, normalizeTaskTrace } from '../_shared/task-trace.ts';
+import { executionMessage } from '../pi/messages.ts';
+import { normalizeTaskTrace } from '../_shared/task-trace.ts';
 
 export function primePaths(home?: string, env: NodeJS.ProcessEnv = process.env) {
   const userHome = home ?? homedir();

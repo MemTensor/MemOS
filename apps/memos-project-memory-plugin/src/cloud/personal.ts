@@ -1,9 +1,9 @@
 import { MemoryPools } from './search-pool.ts';
 import { createHash } from 'node:crypto';
-import type { Configuration } from '../config/config.ts';
+import { connectionError, type Configuration } from '../config/config.ts';
 import { cloudHeaders } from './protocol.ts';
 import { operationFailure, type ErrorDetail } from './errors.ts';
-import { redactCloudText, retryAfter, searchWithRetry, writeOnce, uploadLimitError, type CloudFailure, type CloudBudget } from './client.ts';
+import { quotaFailure, safeBusinessCode, redactCloudText, retryAfter, searchWithRetry, writeOnce, uploadLimitError, type CloudFailure, type CloudBudget } from './client.ts';
 import { cloudMessages } from './message-ids.ts';
 
 export const defaultMessageLimit = 20;
@@ -15,7 +15,6 @@ export interface PersonalResult {
 }
 type Input = Record<string, unknown>;
 type Operation = { path: string; method?: 'GET' | 'POST'; body?: Input; mutation?: boolean };
-const userId = 'memos-cli';
 const identity = ['conversation_id', 'agent_id', 'app_id'];
 const searchFields = ['query', ...identity, 'memory_limit_number', 'include_preference', 'filter', 'knowledgebase_ids', 'preference_limit_number', 'include_tool_memory', 'tool_memory_limit_number', 'include_skill', 'skill_limit_number', 'relativity'];
 const allowed: Record<string, string[]> = {
@@ -175,7 +174,7 @@ function encodedId(value: string): string {
     try { return encodeURIComponent(decodeURIComponent(value)); }
     catch { return encodeURIComponent(value); }
 }
-function operation(command: string, input: Input): Operation {
+function operation(command: string, input: Input, userId: string): Operation {
     const fields = Object.hasOwn(allowed, command) ? allowed[command] : undefined;
     if (!fields || !record(input)) throw new Error('Unsupported personal-memory command or input');
     if (command === 'add' && Array.isArray(input.messages) && input.messages.every(record))
@@ -261,11 +260,12 @@ export class PersonalCloud {
     }
     close() { this.lifetime.abort(); if (this.ownsPool) this.pools.close(); }
 
-    private async send(op: Operation, signal = AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(15_000)])): Promise<unknown> {
+    private async send(op: Operation, signal = AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(15_000)]), lookup?: CloudBudget['lookup']): Promise<unknown> {
         const config = this.config.value;
         const { apiKey, baseUrl } = config;
         const secret = apiKey.trim();
-        if (config.authMode !== 'none' && !secret) throw new Error('API key is not configured; configure the cloud connection first');
+        const configurationError = connectionError(config);
+        if (configurationError) throw new Error(configurationError);
         let base: URL;
         try {
             base = new URL(baseUrl);
@@ -278,6 +278,7 @@ export class PersonalCloud {
         const method = op.method ?? 'POST';
         const endpoint = method === 'GET' && path.includes('/get/memory/') ? 'get/memory' : path.replace(/^\//, '');
         let httpStatus: number | null = null, businessCode: string | number | null = null;
+        let reason: string | undefined;
         let kind: CloudFailure['kind'] = 'network';
         let retryAfterMs: number | undefined;
         try {
@@ -285,7 +286,7 @@ export class PersonalCloud {
             const pool = op.path === paths.search ? this.pools.searches
                 : op.path === paths.add || op.path === paths.feedback ? this.pools.writes : undefined;
             const response = pool
-                ? await pool.post(url, headers, body, signal)
+                ? await pool.post(url, headers, body, signal, lookup)
                 : await fetch(url, {method, headers, body, redirect:'error', signal});
             httpStatus = response.status;
             retryAfterMs = retryAfter(response);
@@ -293,14 +294,15 @@ export class PersonalCloud {
             kind = response.ok ? 'response' : 'http';
             let result: unknown;
             try { result = JSON.parse(raw); } catch { /* Never forward a gateway body. */ }
-            if (record(result) && (typeof result.code === 'string' || typeof result.code === 'number')) businessCode = result.code;
-            const description = record(result) ? result.message ?? result.msg : undefined;
-            const detail = typeof description === 'string' ? ': ' + description.slice(0, 2000) : '';
-            if (!response.ok) throw new Error('MemOS ' + endpoint + ' HTTP ' + httpStatus + detail);
-            if (!record(result) || typeof result.code !== 'number') throw new Error('Invalid cloud response format');
+            if (record(result)) {
+                businessCode = safeBusinessCode(result.code);
+                if (quotaFailure(result.reason, result.message, result.msg)) reason = 'insufficient_quota';
+            }
+            if (!response.ok) throw new Error('MemOS ' + endpoint + ' HTTP ' + httpStatus);
+            if (!record(result) || typeof result.code !== 'number' || businessCode === null) throw new Error('Invalid cloud response format');
             if (result.code !== 0) {
                 kind = 'business';
-                throw new Error('MemOS ' + endpoint + ' business error ' + result.code + detail);
+                throw new Error('MemOS ' + endpoint + ' business error ' + businessCode);
             }
             const statusQuery = op.path === '/get/status';
             const payload = record(result.data) ? result.data : {};
@@ -312,10 +314,11 @@ export class PersonalCloud {
             if (!failedTask && (result.success === false || ['error','fail','failed'].includes(status)
                 || payload.success === false || ['error','failed','fail'].includes(payloadStatus))) {
                 kind = 'business';
-                throw new Error('Cloud service error: ' + String(description ?? payload.message ?? payloadStatus).slice(0, 2000));
+                throw new Error('Cloud service error');
             }
             return result;
         } catch (error) {
+            if (lookup && (error as NodeJS.ErrnoException)?.code === 'IO_STALLED') throw error;
             if ((op.path === paths.search && signal.aborted) || (error instanceof Error && ['AbortError','TimeoutError'].includes(error.name))) kind = 'timeout';
             const limitError = op.path === paths.add ? uploadLimitError(businessCode) : undefined;
             const uncertain = !!op.mutation && (!!limitError || ['network','timeout','response'].includes(kind)
@@ -323,24 +326,26 @@ export class PersonalCloud {
             const message = redactCloudText(limitError ?? (error instanceof Error ? error.message : 'Cloud request failed'), secret);
             // Do not persist a personal response body or a detail ID from the URL.
             this.report?.({endpoint, method, kind, message, httpStatus, businessCode, responseBody:null, context:{}});
-            throw Object.assign(new Error(message), {kind,httpStatus,businessCode,uncertain,retryAfterMs});
+            throw Object.assign(new Error(message), {kind,httpStatus,businessCode,reason,uncertain,retryAfterMs});
         }
     }
 
     async execute(command: string, input: Input, budget: CloudBudget = {}): Promise<PersonalResult> {
         let op: Operation;
-        try { op = operation(command,input); }
+        try { op = operation(command, input, this.config.value.uploadUserId); }
         catch (error) { return failure(redactCloudText(error instanceof Error ? error.message : 'Invalid input',this.config.value.apiKey), 'INVALID_INPUT'); }
         const secret = this.config.value.apiKey;
         try {
             const revision = this.config.revision;
             const send = (signal: AbortSignal) => {
                 if (revision !== this.config.revision) throw new Error('Cloud connection changed during the request');
-                return this.send(op, signal);
+                return this.send(op, signal, budget.lookup);
             };
             const data = command === 'search' ? await searchWithRetry(this.pools.searches, budget, this.lifetime.signal, send)
                 : command === 'add' || command === 'feedback' ? await writeOnce(this.pools.writes, budget, this.lifetime.signal, send)
                 : await this.send(op);
+            if (!op.mutation && op.body?.user_id !== undefined && op.body.user_id !== this.config.value.uploadUserId)
+                return failure('Cloud username changed during the request');
             const envelope = record(data) ? data : {};
             const payload = record(envelope.data) ? envelope.data : {};
             if (command === 'messages' && !sourceMessages(record(envelope.data) ? envelope.data : envelope,
@@ -352,19 +357,20 @@ export class PersonalCloud {
             }
             return {ok:true,status:command === 'status' && payload.status === 'failed' ? 'TASK_FAILED' : 'SUCCESS',data,error:null};
         } catch (error) {
+            if (budget.lookup && ['IO_BUSY','IO_STALLED'].includes((error as NodeJS.ErrnoException)?.code ?? '')) throw error;
             return operationFailure(error, redactCloudText(error instanceof Error ? error.message : 'Cloud service is unavailable', secret), command === 'show');
         }
     }
 
     async probe(): Promise<PersonalResult> {
+        const revision = this.config.revision;
         let last = failure('Cloud connection verification failed');
         for (const op of [
             {path:'/v1/ping/',method:'GET'}, {path:'/ping',method:'GET'},
-            {path:'/search/memory',body:{query:'ping',user_id:userId,memory_limit_number:1}},
+            {path:'/search/memory',body:{query:'ping',user_id:this.config.value.uploadUserId,memory_limit_number:1}},
         ] satisfies Operation[]) {
             try {
                 const signal = AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(5000)]);
-                const revision = this.config.revision;
                 const data = op.path === paths.search ? await this.pools.searches.run(signal, () => {
                     if (revision !== this.config.revision) throw new Error('Cloud connection changed during the request');
                     return this.send(op, signal);
