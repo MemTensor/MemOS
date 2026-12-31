@@ -1,0 +1,34 @@
+name: "Remind and close inactive issues and PRs"
+
+on:
+  schedule:
+    - cron: '0 2 * * *' # Runs every day at 2 AM UTC
+
+permissions:
+  issues: write
+  pull-requests: write
+
+jobs:
+  stale:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/stale@v9
+        with:
+          days-before-stale: 358
+          days-before-close: 7
+          stale-issue-message: >-
+            This issue has been inactive for at least 358 days. Please comment
+            if it still needs attention. It will close automatically after
+            7 more days without activity.
+          stale-pr-message: >-
+            This PR has been inactive for at least 358 days. Please comment
+            or push an update to keep it open. It will close automatically
+            after 7 more days without activity.
+          close-issue-message: 'This issue has been automatically closed due to inactivity.'
+          close-pr-message: 'This PR has been automatically closed due to inactivity.'
+          # A legacy 30-day label must not start the 7-day countdown.
+          stale-issue-label: 'status:stale-358d'
+          stale-pr-label: 'status:stale-358d'
+          exempt-issue-labels: 'status:do not close'
+          exempt-pr-labels: 'status:do not close'
+          remove-stale-when-updated: true

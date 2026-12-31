@@ -343,7 +343,7 @@ jobs:
     strategy:
       matrix:
         include:
-          - os: macos-14
+          - os: macos-26
             platform: darwin-arm64
           - os: macos-15-intel
             platform: darwin-x64
