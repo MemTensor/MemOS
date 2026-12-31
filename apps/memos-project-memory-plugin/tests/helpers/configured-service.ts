@@ -4,7 +4,6 @@ import { homedir, tmpdir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
 import { PluginService as Service } from '../../src/server/service.ts';
 import { Store as Storage } from '../../src/storage/store.ts';
-import { UserIdConfirmationRequired } from '../../src/config/config.ts';
 import { profiles } from '../../src/adapters/registry.ts';
 
 export function configureAgent(home: string, agentType: string) {
@@ -62,16 +61,11 @@ function configureBoundAgents(store: Storage, home: string) {
 export class PluginService extends Service {
     constructor(dataDir: string, options: ConstructorParameters<typeof Service>[1] = {}) {
         const home = options.home ?? join(dataDir, 'fixture-agent-home');
+        const fresh = !existsSync(join(dataDir, 'config.json'));
         super(dataDir, { ...options, home });
+        // These fixtures represent an installed service. Preserve saved addresses on reopen.
+        if (fresh && !this.config.value.baseUrl) this.configure({ baseUrl: 'https://fixture.invalid/api/openmem/v1' });
         configureBoundAgents(this.store, home);
-    }
-}
-
-export function changeUserId(service: Service, userId: string) {
-    try { service.configure({ userId }); }
-    catch (error) {
-        if (!(error instanceof UserIdConfirmationRequired)) throw error;
-        service.configure({ userId, confirmUserIdChange: error.change.confirmationToken });
     }
 }
 

@@ -34,7 +34,7 @@ import { createServer, type Server } from 'node:http';
     const uploads: { session: string; messages: any[]; spaces: string[] }[] = [];
     let create = async () => ({ space_id: 'automatic-space' });
     function configure() {
-      service.configure({ apiKey: 'fixture-key', historyLookback: { count: 1, unit: 'days' }, historyTurnLimit: 2 }); accountSpaces(service, 'existing', 'other-space', 'automatic-space');
+      service.configure({ baseUrl: 'https://fixture.invalid/api/openmem/v1', apiKey: 'fixture-key', historyLookback: { count: 1, unit: 'days' }, historyTurnLimit: 2 }); accountSpaces(service, 'existing', 'other-space', 'automatic-space');
       service.cloud.call = async (endpoint, input: any) => {
         if (endpoint === 'create/space') { creations++; assert.deepEqual(input, { space_name: 'project' }); return await create() as any; }
         if (endpoint === 'get/memory') return { topic_detail_list: [] } as any;
@@ -81,6 +81,76 @@ import { createServer, type Server } from 'node:http';
       async reopen() { await service.stop(); service = new PluginService(data, { home, codexRoots: [roots] }); configure(); } };
   }
 
+  test('Cursor uses the Claude directory Space on first lookup and startup, then Viewer unbinds both', async t => {
+    const f = await fixture(t);
+    await installAdapter('claude-code', { home: f.home });
+    await installAdapter('cursor-cli', { home: f.home });
+    const store = f.service.store;
+    const claude = store.bindProject('project', f.root, 'existing', f.service.config.value.baseUrl, 'claude-code');
+    const cursor = store.memory.resolve('cursor-cli', f.root);
+    assert.deepEqual(cursor?.spaceIds, ['existing']);
+    assert.notEqual(cursor!.id, claude.scopeId);
+    await f.service.createContext({agentType:'cursor-cli', nativeSessionId:'cursor', cwd:f.root, event:'turn-start', nativeTurnId:'one'});
+    assert.equal(f.creations, 0);
+    f.service.unbind(cursor!.id, 'existing');
+    for (const id of [claude.scopeId, cursor!.id]) assert.deepEqual(store.binding(id)?.spaceIds, []);
+  });
+
+  test('the same directory and Space ID on different cloud connections remain independent', async t => {
+    const f = await fixture(t);
+    const {store,config} = f.service;
+    configureAgent(f.home,'cursor-cli');
+    const first = store.bindProject('project',f.root,'existing',config.value.baseUrl,'claude-code');
+    f.service.configure({apiKey:'other-account'});
+    assert.equal(store.memory.resolve('cursor-cli',f.root),undefined);
+    const second = store.bindProject('project',f.root,'existing',config.value.baseUrl,'cursor-cli');
+    f.service.unbind(second.scopeId,'existing');
+    assert.deepEqual(store.binding(first.scopeId)?.spaceIds,['existing']);
+    assert.deepEqual(store.binding(second.scopeId)?.spaceIds,[]);
+  });
+
+  test('adding a Space schedules each directory Agent once and unbind removes both jobs', async t => {
+    const f = await fixture(t);
+    const {store,config} = f.service;
+    const a = store.bindProject('project',f.root,'existing',config.value.baseUrl,'claude-code');
+    const b = store.memory.ensure(a.id,'cursor-cli');
+    const bind = () => f.service.bindProject({root:f.root,spaceId:'other-space',agentType:'cursor-cli'});
+    await bind();
+    await bind();
+    const jobs = () => store.rows("SELECT scopeId FROM auto_history_jobs WHERE spaceId='other-space'").map(row => row.scopeId).sort();
+    assert.deepEqual(jobs(),[a.scopeId,b].sort());
+    f.service.unbind(a.scopeId,'other-space');
+    assert.deepEqual(jobs(),[]);
+  });
+
+  test('two Agents starting in the same directory share one creation and retain distinct scopes', async t => {
+    const f = await fixture(t);
+    await installAdapter('claude-code', { home: f.home });
+    await installAdapter('cursor-cli', { home: f.home });
+    const start = (agentType: string) => f.service.createContext({agentType, nativeSessionId:agentType, cwd:f.root, event:'turn-start', nativeTurnId:'one'});
+    await Promise.all([start('claude-code'), start('cursor-cli')]);
+    assert.equal(f.creations, 1);
+    const scopes = ['claude-code','cursor-cli'].map(agent => f.service.store.memory.resolve(agent, f.root));
+    assert.notEqual(scopes[0]?.id, scopes[1]?.id);
+    for (const scope of scopes) assert.deepEqual(scope?.spaceIds, ['automatic-space']);
+  });
+
+  test('another Agent can finish a saved creation receipt after restart without creating again', async t => {
+    const f = await fixture(t);
+    await installAdapter('claude-code', { home: f.home });
+    await installAdapter('cursor-cli', { home: f.home });
+    const start = (agentType: string) => f.service.createContext({agentType, nativeSessionId:agentType, cwd:f.root, event:'turn-start', nativeTurnId:'one'});
+    f.service.store.db.exec("CREATE TRIGGER fail_bind BEFORE INSERT ON auto_history_jobs BEGIN SELECT RAISE(ABORT,'fixture failure'); END");
+    await start('claude-code');
+    assert.equal(f.service.store.row('SELECT pendingSpaceId FROM bindings')?.pendingSpaceId, 'automatic-space');
+    f.service.store.db.exec('DROP TRIGGER fail_bind');
+    await f.reopen();
+    await start('cursor-cli');
+    assert.equal(f.creations, 1);
+    for (const agent of ['claude-code','cursor-cli'])
+      assert.deepEqual(f.service.store.memory.resolve(agent, f.root)?.spaceIds, ['automatic-space']);
+  });
+
   test('simultaneous sessions in one project share one durable creation and one history job', { timeout: 3000 }, async t => {
     const f = await fixture(t);
     await f.session('one', f.root, f.turn('one', f.time(-1000), false));
@@ -103,7 +173,7 @@ import { createServer, type Server } from 'node:http';
     const { store } = f.service;
     const first = f.time(100);
     const path = await f.session('one', f.root, f.turn('first', first));
-    await f.service.captureCodex(true, false);
+    await f.service.codex.flush(true);
     assert.equal(store.batches().length, 0);
     assert.equal(f.creations, 0);
 
@@ -113,7 +183,7 @@ import { createServer, type Server } from 'node:http';
     assert.equal(f.service.bindingState()[0]?.bindingStatus, 'unbound');
     const second = f.time(200);
     await appendFile(path, f.turn('second', second));
-    await f.service.captureCodex(true, false);
+    await f.service.codex.flush(true);
     await f.drain();
     const times = store.rows('SELECT message FROM traces ORDER BY id').map(row => JSON.parse(String(row.message)).chat_time);
     assert.deepEqual(times, [first, first, second, second]);
@@ -136,18 +206,17 @@ import { createServer, type Server } from 'node:http';
     assert.equal(f.service.store.rows('SELECT * FROM auto_history_jobs').length, 1);
   });
 
-  test('Viewer recovers an interrupted creation and retains the existing directory binding', async t => {
+  test('Viewer can recover a creation interrupted before a receipt even without another Agent session', async t => {
     const f = await fixture(t);
     const agentType = 'cursor-cli', root = f.root;
-    const other = f.service.store.bindProject('project', root, 'other-space', f.service.config.value.baseUrl, 'grok-build');
-    const scope = f.service.store.memory.ensure(other.id, agentType);
+    const project = f.service.store.createProject('project', root);
+    const scope = f.service.store.memory.ensure(project.id, agentType);
     f.service.store.setCreating(scope, f.service.config.value.baseUrl);
     await f.reopen();
     assert.equal(f.service.store.binding(scope)?.status, 'unbound');
     const bound = await f.service.bindProject({ agentType, root, spaceId: 'existing' });
     assert.equal(bound.scopeId, scope);
-    assert.deepEqual(f.service.store.binding(scope)?.spaceIds, ['other-space', 'existing']);
-    assert.deepEqual(f.service.store.binding(other.scopeId)?.spaceIds, ['other-space', 'existing']);
+    assert.deepEqual(f.service.store.binding(scope)?.spaceIds, ['existing']);
     assert.equal(f.creations, 0);
   });
 
@@ -272,7 +341,7 @@ import { createServer, type Server } from 'node:http';
       assert.equal(endpoint, 'create/space'); assert.deepEqual(input, { space_name: 'current-project' }); creates++;
       return { space_id: 'space' } as any;
     };
-    service.configure({ apiKey: 'fixture-key' });
+    service.configure({ baseUrl: 'https://fixture.invalid/api/openmem/v1', apiKey: 'fixture-key' });
     const directory = new DoubaoHost(home).directory;
     await mkdir(directory, { recursive: true });
     const startedAt = Date.now() - 1000;
@@ -298,7 +367,7 @@ import { createServer, type Server } from 'node:http';
     await writeFile(join(directory, 'old.jsonl'), JSON.stringify({ type: 'session', id: 'old', cwd: join(home, 'history-only'), rlmDepth: 0 }) + '\n');
     const service = new PluginService(join(home, 'data'), { home, codexRoots: [] });
     t.after(async () => { await service.stop(); await rm(home, { recursive: true, force: true }); });
-    service.configure({ apiKey: 'fixture-key' });
+    service.configure({ baseUrl: 'https://fixture.invalid/api/openmem/v1', apiKey: 'fixture-key' });
     let creates = 0;
     service.cloud.call = async (endpoint, input) => {
       assert.equal(endpoint, 'create/space'); assert.deepEqual(input, { space_name: 'current-project' }); creates++;

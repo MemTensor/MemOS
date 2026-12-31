@@ -1,6 +1,6 @@
 # Configuration: config show / get / set
 
-The local server uses dotted configuration keys. Personal and project operations share one URL, API key, and user ID. The plugin supports `--format json|text`.
+The local server retains dotted keys from the older cloud CLI. Personal and project operations share one URL, API key and current cloud username. The plugin supports `--format json|text`. Older behavior below is migration context; the current plugin contract takes precedence.
 
 | Need | Command | Required input |
 |---|---|---|
@@ -33,7 +33,7 @@ memos config get defaults.user_id
 |---|---|
 | `platform.api_key` | Cloud API key, string |
 | `platform.base_url` | Shared cloud URL, string |
-| `defaults.user_id` | Shared MemOS user ID, defaults to `memos-cli`; 1–20 ASCII letters, digits, hyphens, or underscores |
+| `defaults.user_id` | Current cloud username shared with Viewer. Use 1–20 ASCII letters, digits, underscores or hyphens. |
 | `defaults.conversation_id` | Default conversation ID, possibly empty string |
 | `defaults.framework` | Default framework attribution, possibly empty string |
 | `defaults.agent_id` | Default Agent ID, possibly empty string |
@@ -46,24 +46,22 @@ Preserve key names and existing constraints. Identity defaults are legacy config
 ## set
 
 ```sh
-memos config set defaults.user_id '<requested user ID>'
+memos config set defaults.user_id '<requested username>'
 memos config set platform.base_url '<requested service URL>'
 memos config set defaults.multi_view_enabled true
 ```
 
-For a user ID change, first run the command without a confirmation token. On `CONFIRMATION_REQUIRED`, explain that personal memories under `data.currentUserId` cannot be retrieved with `data.userId`. The old memories remain available by switching back, and existing Space bindings and project memory remain available. Wait for the user's explicit confirmation.
-
-After confirmation, run `memos config set defaults.user_id '<returned user ID>' --confirm-user-id-change '<returned confirmation token>'` using the value and token from `data`. If the proposal expires or the server returns a new confirmation, present the latest warning before proceeding.
+A rename applies to new requests immediately and preserves Space bindings. Reads only use the current username. Automatic retries of already submitted batches retain the original username. Key and value are positional arguments handled by the CLI model. Do not invent unset/reset, bulk JSON, empty-value syntax, or new keys. Correct actual type errors without assuming every setting accepts arbitrary text.
 
 On first upgrade, `~/.memos/config.yaml` contributes only credentials and identity defaults. Thereafter the server stores plugin configuration in its data directory's `config.json`. Do not bypass the CLI to rewrite files. Sensitive values remain masked.
 
 ## Environment and reloads
 
-Server environment overrides files. Replace the non-routable example domain with your service address before using cloud features. `MEMOS_BASE_URL` and `MEMOS_API_PREFIX` set the URL for all capabilities, using `MEMOS_API_KEY`. Supported defaults also include `MEMOS_CONVERSATION_ID`, `MEMOS_FRAMEWORK`, `MEMOS_AGENT_ID`, `MEMOS_APP_ID`, `MEMOS_RUN_ID`, and `MEMOS_MULTI_VIEW_ENABLED`. Set the user ID through the confirmed configuration flow. Overrides are not persisted; a running server needs a restart to read new environment values.
+New installations have no default cloud URL. Use a complete service URL for `platform.base_url`. Only Viewer appends `/api/openmem/v1` when given an origin alone. The running server reloads edits to `baseUrl` and `apiKey` in its data directory's `config.json` without restarting. Clearing the effective URL stops new cloud requests.
+
+Server environment overrides files. `MEMOS_BASE_URL` has no default. `MEMOS_API_PREFIX` defaults to `/openmem/v1` and cannot supply a missing domain. Their combined URL serves all capabilities, using `MEMOS_API_KEY`. Supported defaults also include `MEMOS_CONVERSATION_ID`, `MEMOS_FRAMEWORK`, `MEMOS_AGENT_ID`, `MEMOS_APP_ID`, `MEMOS_RUN_ID`, and `MEMOS_MULTI_VIEW_ENABLED`. `MEMOS_USER_ID` does not override the configured cloud username. Overrides are not persisted; a running server needs a restart to read new environment values.
 
 A saved value may therefore differ from a subsequent effective get/show value. Explain this possibility and inspect within the requested troubleshooting scope; do not repeatedly set it or remove environment settings unasked. Framework may also come from runtime detection.
-
-The older set operation loads and saves the entire configuration object. It does not promise a one-line disk edit or cross-process hot reload. Report what was saved and actual reload requirements.
 
 ## Results and errors
 

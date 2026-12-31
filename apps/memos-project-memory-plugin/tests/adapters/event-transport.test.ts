@@ -9,8 +9,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { sidebarFixture, PluginService } from '../helpers/configured-service.ts';
 import { createLocalServer } from '../../src/server/http.ts';
-import { captureTransfers } from '../../src/server/capture-transfer.ts';
-import { contextWorkMs } from '../../src/adapters/_shared/deadline.ts';
 import { Bridge } from '../../src/adapters/opencode-v1/extension/bridge.ts';
 import { maxBodyBytes, serviceRequest } from '../../src/adapters/_shared/client.ts';
 import { profiles } from '../../src/adapters/registry.ts';
@@ -77,27 +75,6 @@ test('each adapter transports large capture once, then a normal event, without t
 
 });
 
-test('interrupted v18 transfers expire, release disk slots and never commit stale tails', async t => {
-    const dir = mkdtempSync(join(tmpdir(), 'memos-spool-'));
-    t.mock.timers.enable({apis:['setTimeout']});
-    const spool = captureTransfers(dir, 1, () => {});
-    t.after(() => { spool.close(); rmSync(dir, {recursive:true,force:true}); });
-    const bytes = Buffer.alloc(2 * 1024 ** 2, 32), size = bytes.length;
-    const id = crypto.randomUUID(), next = crypto.randomUUID();
-    const frame = (key: string, tail = false) => spool.receive({
-        'x-memos-api-version':'18', 'x-memos-transfer':key,
-        'content-range': 'bytes ' + (tail ? size+'-'+size : '0-'+(size-1)) + '/' + (size+1)
-    }, tail ? Buffer.from('1') : bytes);
-    const first = frame(id);
-    await assert.rejects(frame(id), {status:409});
-    assert.equal(await first,size);
-    await assert.rejects(frame(next), {status:503});
-    t.mock.timers.tick(contextWorkMs+1);
-    await assert.rejects(frame(id,true), {status:409});
-    assert.equal(await frame(next),size);
-    assert.equal(await frame(next,true), ' '.repeat(size)+'1');
-});
-
 test('Pi serializes a segmented tool result before the following trace and stores each once', async t => {
     const home = mkdtempSync(join(tmpdir(),'memos-order-'));
     const service = new PluginService(home), server = createLocalServer(service);
@@ -110,7 +87,7 @@ test('Pi serializes a segmented tool result before the following trace and store
     server.listen(0,'127.0.0.1'); await once(server,'listening');
     const address = server.address(); assert.ok(address && typeof address !== 'string');
     process.env.MEMOS_PM_URL = 'http://127.0.0.1:' + address.port;
-    service.configure({apiKey:'fixture'});
+    service.configure({apiKey:'fixture', paused:true});
     service.store.bindProject('fixture',home,'space',service.config.value.baseUrl,'pi');
     const session = service.store.registerSession({agentType:'pi',nativeSessionId:'s',cwd:home});
     service.store.startTurn(session.id,'turn');

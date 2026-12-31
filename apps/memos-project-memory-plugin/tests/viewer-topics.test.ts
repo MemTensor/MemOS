@@ -46,7 +46,6 @@ test('ordered pages span Spaces and reuse overflow without re-reading earlier pa
   assert.equal(pager.page(1).total, undefined);
   assert.equal(pager.page(1).hasNext, true);
   gates[4]!.release();
-  await pager.prefetch(2);
   await pager.load(2);
   await pager.load(3);
   const pages = [1, 2, 3].map(n => pager.page(n));
@@ -60,7 +59,7 @@ test('ordered pages span Spaces and reuse overflow without re-reading earlier pa
   assert.deepEqual(calls, ['0:1', '1:1', '2:1', '3:1', '4:1', '4:2']);
 });
 
-test('first page does not wait on other Spaces; one bounded prefetch never scans the empty tail', async () => {
+test('a full page does not wait on peers and scanning the empty tail requires explicit bounded clicks', async () => {
   const gate = deferred();
   let active = 0, peak = 0, calls = 0;
   const pager = new TopicPager(spaces(90), async (id: string) => {
@@ -73,29 +72,30 @@ test('first page does not wait on other Spaces; one bounded prefetch never scans
   await pager.load(1);
   assert.equal(pager.page(1).hasNext, false);
   assert.equal(pager.page(1).total, undefined);
-  const prefetch = pager.prefetch(2);
   gate.release();
-  await prefetch;
-  const after = calls;
-  await pager.prefetch(2);
-  assert.equal(calls, after);
-  assert.ok(calls <= 6);
+  await tick();
+  assert.equal(calls, 3);
   assert.equal(peak, 3);
-  await pager.load(2);
+  for (let i = 0; i < 10 && pager.page(1).total === undefined; i++) {
+    const before = calls;
+    await pager.load(2);
+    assert.ok(calls > before && calls - before <= 9);
+  }
   assert.equal(calls, 90);
   assert.equal(pager.page(1).pages, 1);
   assert.equal(pager.page(1).total, 10);
 });
 
-test('a buffered second page avoids starting speculative reads for later pages', async () => {
+test('a second page is only consumed when requested', async () => {
   const calls: string[] = [];
   const pager = new TopicPager(spaces(8), async (id: string) => {
     calls.push(id);
     return cloud(id, 10);
   });
   await pager.load(1);
-  await pager.prefetch(2);
   assert.deepEqual(calls, ['0', '1', '2']);
+  assert.equal(pager.page(2).topic_detail_list.length, 0);
+  await pager.load(2);
   assert.equal(pager.page(2).topic_detail_list.length, 10);
   assert.equal(pager.page(3).topic_detail_list.length, 0);
 });
@@ -106,7 +106,12 @@ test('30 empty Spaces make progress once each without exhausting the account', a
     calls.push(id);
     return cloud(id, id === '30' ? 10 : 0);
   });
-  await pager.load(1, () => checked.push(pager.page(1).checked));
+  for (let n = 0; n < 4; n++) {
+    const before = calls.length;
+    await pager.load(1, () => checked.push(pager.page(1).checked));
+    assert.ok(calls.length - before <= 9);
+    if (n < 3) assert.equal(pager.page(1).checked, 9 * (n + 1));
+  }
   assert.ok(checked.includes(30));
   assert.equal(pager.page(1).topic_detail_list.length, 10);
   assert.equal(calls.length, new Set(calls).size);
@@ -128,7 +133,7 @@ test('a failed Space blocks later rows until explicit retry and preserves succes
   assert.deepEqual(calls, ['0', '1', '2', '1']);
 });
 
-test('foreground takes over an in-flight prefetch, continues across empty windows and coalesces reads', async () => {
+test('concurrent clicks share a single bounded read across empty windows', async () => {
   const calls: string[] = [], gate = deferred();
   const pager = new TopicPager(spaces(10), async (id: string) => {
     calls.push(id);
@@ -136,18 +141,17 @@ test('foreground takes over an in-flight prefetch, continues across empty window
     return cloud(id, id === '0' || id === '9' ? 10 : 0);
   });
   await pager.load(1);
-  const background = pager.prefetch(2);
   const progress: number[] = [];
   const foreground = pager.load(2, () => progress.push(pager.page(2).checked));
   const second = pager.load(2);
   gate.release();
-  await Promise.all([background, foreground, second]);
+  await Promise.all([foreground, second]);
   assert.equal(pager.page(2).total, 20);
   assert.ok(progress.length > 0);
   assert.deepEqual(calls, spaces(10).map(s => s.space_id));
 });
 
-test('prefetch failure retries only on foreground demand', async () => {
+test('failure retries only on explicit demand', async () => {
   const calls: number[] = [];
   const pager = new TopicPager(spaces(1), async (id: string, page: number) => {
     calls.push(page);
@@ -155,8 +159,7 @@ test('prefetch failure retries only on foreground demand', async () => {
     return cloud(id, 25, page);
   });
   await pager.load(1);
-  await assert.rejects(pager.prefetch(2), /timeout/);
-  await pager.prefetch(2);
+  await assert.rejects(pager.load(2), /timeout/);
   assert.deepEqual(calls, [1, 2]);
   await pager.load(2);
   assert.equal(pager.page(2).hasNext, true);
@@ -178,10 +181,20 @@ test('stop discards late results, suppresses callbacks and prevents further read
   pager.stop();
   gate.release();
   await loading;
-  await pager.prefetch(2);
   assert.equal(progress, 0);
   assert.equal(calls, 3);
   assert.equal(pager.page(1).topic_detail_list.length, 0);
+});
+
+test('only the current request window is needed when two Spaces fill the page', async () => {
+  const calls: string[] = [];
+  const pager = new TopicPager(spaces(90), async (id: string) => {
+    calls.push(id);
+    return cloud(id, 5);
+  });
+  await pager.load(1);
+  assert.deepEqual(calls, ['0', '1', '2']);
+  assert.equal(pager.page(1).topic_detail_list.length, 10);
 });
 
 test('exact, empty and partial page boundaries have accurate totals at exhaustion', async () => {

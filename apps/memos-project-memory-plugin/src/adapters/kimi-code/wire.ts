@@ -1,3 +1,4 @@
+import { encoded } from '../_shared/tool-result.ts';
 import type { Message, TraceInput } from '../types.ts';
 import { asMessage, object } from '../_shared/transcript.ts';
 
@@ -47,4 +48,10 @@ export function normalizeKimiRecord(record: TraceInput): TraceInput {
     });
   }
   return { ...record, message: clean };
+}
+
+export function kimiToolResult(raw:Record<string,unknown>,body:string) {
+  if(raw.type!=='tool.result')return;
+  const value=encoded(body);
+  if(typeof value==='string')return value;
 }

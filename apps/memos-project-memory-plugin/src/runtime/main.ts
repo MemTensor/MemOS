@@ -1,7 +1,7 @@
 import { mkdirSync, writeFileSync, readFileSync, existsSync, unlinkSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
 import { defaultDataDir } from '../config/config.ts';
-import { checkResetLock, lockOwnerAlive } from './service-state.ts';
+import { checkResetLock, lockOwnerAlive, runtimeInstanceId } from './service-state.ts';
 import { PluginService } from '../server/service.ts';
 import { createLocalServer } from '../server/http.ts';
 const directory = defaultDataDir();
@@ -50,10 +50,10 @@ server.listen(Number(process.env.MEMOS_PM_PORT ?? 0), '127.0.0.1', () => {
         throw new Error('No local address');
     const url = `http://127.0.0.1:${address.port}`;
     const activate = () => {
-        if (closing || state === 'draining') return;
+        if (state === 'draining') return;
         state = 'ready';
         const temporary = endpoint + '.' + process.pid;
-        writeFileSync(temporary, JSON.stringify({ url, pid: process.pid }), { mode: 0o600 });
+        writeFileSync(temporary, JSON.stringify({ url, pid: process.pid, instanceId:runtimeInstanceId }), { mode: 0o600 });
         const addressPath = join(directory, 'service.address.json');
         writeFileSync(addressPath + '.' + process.pid, JSON.stringify({ url }), { mode: 0o600 });
         renameSync(addressPath + '.' + process.pid, addressPath);
@@ -68,11 +68,10 @@ server.listen(Number(process.env.MEMOS_PM_PORT ?? 0), '127.0.0.1', () => {
         process.on('disconnect', () => { if (state === 'starting') close(); });
     } else activate();
 });
-let closing = false;
 const close = () => {
-    if (closing) return;
-    closing = true;
+    if (state === 'draining') return;
     state = 'draining';
+    service.beginDrain();
     // Keep both timers live while native readers exit. process.exit() itself can
     // block in Worker::JoinThread after firing the exit handlers and dropping the lock.
     const abort = setTimeout(() => {
@@ -84,9 +83,11 @@ const close = () => {
         // Leave ownership records intact. A subsequent start verifies that the owner died.
         process.kill(process.pid, 'SIGKILL');
     }, 35000);
-    const drained = new Promise<void>(resolve => server.close(() => resolve()));
-    server.closeIdleConnections();
-    void service.stop(drained, true).then(() => {
+    void server.waitForTransfers(2500).then(() => {
+        const drained = new Promise<void>(resolve => server.close(() => resolve()));
+        server.closeIdleConnections();
+        return service.stop(drained, true);
+    }).then(() => {
         clearTimeout(abort); clearTimeout(deadline);
         process.exit(0);
     }, error => {

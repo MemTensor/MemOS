@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { configureAgent, PluginService } from '../helpers/configured-service.ts';
+import { PluginService } from '../helpers/configured-service.ts';
 import type { Worker } from 'node:worker_threads';
 
 const main = fileURLToPath(new URL('../../src/runtime/main.ts', import.meta.url));
@@ -29,22 +29,17 @@ async function fixture(t: test.TestContext) {
     return { home, start };
 }
 
-test('Codex requests share listeners per worker and shutdown waits for both readers', async t => {
+test('Codex requests share listeners and shutdown waits for the reader exit', async t => {
     const { home } = await fixture(t);
     const service = new PluginService(home, { codexRoots: [join(home, 'sessions')] });
     t.after(() => service.stop());
-    configureAgent(service.store.home!, 'codex-cli');
     const calls = Array.from({ length: 16 }, () => service.codex.titles());
-    const scan = service.codex.flush(true);
-    const { readersByTask } = service.codex as unknown as { readersByTask: Map<string, Worker> };
-    const readers = [...readersByTask.values()];
-    assert.equal(readers.length, 2);
-    const counts = readers.flatMap(reader => ['message', 'error', 'exit'].map(name => reader.listenerCount(name)));
+    const reader = (service.codex as unknown as { reader: Worker }).reader;
+    const counts = ['message', 'error', 'exit'].map(name => reader.listenerCount(name));
     const replies = await Promise.all(calls);
     assert.ok(replies.every(reply => reply instanceof Map));
     await service.stop(Promise.resolve(), true);
-    await scan;
-    for (const reader of readers) assert.equal(reader.threadId, -1, 'stop resolved before Worker exit');
+    assert.equal(reader.threadId, -1, 'stop resolved before Worker exit');
     assert.ok(counts.every(count => count <= 2), 'each in-flight request attached listeners');
 });
 
@@ -60,14 +55,13 @@ test('a busy native reader cannot outlive the shutdown deadline or lose ownershi
         PluginService.prototype.start = function () {
             const db = new DatabaseSync('busy.sqlite');
             db.exec('CREATE TABLE t(id); BEGIN EXCLUSIVE');
-            const reader = new Worker(\`
+            this.codex.reader = new Worker(\`
                 const db = new (require('node:sqlite').DatabaseSync)('busy.sqlite');
                 db.exec('PRAGMA busy_timeout=10000');
                 require('node:worker_threads').parentPort.postMessage('started');
                 db.prepare('SELECT * FROM t').all();
             \`, { eval: true, execArgv: [] });
-            this.codex.readersByTask.set('history', reader);
-            reader.once('message', () => timer(() => {
+            this.codex.reader.once('message', () => timer(() => {
                 globalThis.setTimeout = (fn, ms, ...args) => timer(fn, [30000, 5000, 35000].includes(ms) ? ms / 25 : ms, ...args);
                 process.stdout.write('busy-ready\\n');
             }, 100));
@@ -175,4 +169,47 @@ test('an unreaped exited service does not prevent a cold restart', { skip: proce
             for (let i = 0; i < 100 && existsSync(lock); i++) await delay(25);
         }
     }
+});
+
+test('draining freezes background dispatch before waiting for a registered tail', {timeout:12000}, async t => {
+    const {home, start} = await fixture(t);
+    const preload = join(home,'drain.mjs');
+    await writeFile(preload, `
+        import {PluginService} from ${JSON.stringify(serviceModule)};
+        import {appendFileSync} from 'node:fs';
+        const start = PluginService.prototype.start;
+        PluginService.prototype.start = function () {
+            let draining = false;
+            const record = label => { if (draining) appendFileSync('dispatched', label + '\\n'); };
+            this.claude.flush = async () => record('capture');
+            this.uploadDue = async () => record('upload');
+            this.event = async () => ({captured:true});
+            start.call(this);
+            process.once('SIGTERM', () => {
+                draining = true;
+                this.store.onUploadQueued();
+            });
+        };
+    `);
+    const {child,exited} = start(['--import',preload,main]);
+    await once(child.stdout, 'data');
+    const {url} = JSON.parse(readFileSync(join(home,'service.json'),'utf8'));
+    const bytes = 2 * 1024 ** 2;
+    const id = crypto.randomUUID();
+    const post = (tail: boolean) => fetch(url + '/api/events', {method:'POST', headers:{
+        'Content-Type':'application/octet-stream','x-memos-api-version':'18','x-memos-transfer':id,
+        'Content-Range':'bytes '+(tail ? bytes+'-'+(bytes+1) : '0-'+(bytes-1))+'/'+(bytes+2)
+    }, body:tail?'{}':' '.repeat(bytes)});
+    const first = await post(false);
+    assert.equal(first.status, 202);
+    assert.deepEqual(await first.json(),{offset:bytes});
+    child.kill('SIGTERM');
+    await t.waitFor(async () => assert.equal((await (await fetch(url+'/api/health')).json() as {state:string}).state,'draining'));
+    await delay(1150);
+    const last = await post(true);
+    assert.equal(last.status,200);
+    assert.deepEqual(await last.json(),{captured:true});
+    assert.deepEqual(await exited, [0,null]);
+    const log = join(home, 'dispatched');
+    assert.equal(existsSync(log) ? readFileSync(log,'utf8') : '', '');
 });

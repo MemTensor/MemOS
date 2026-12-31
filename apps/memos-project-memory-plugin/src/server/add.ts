@@ -102,7 +102,7 @@ export async function addMemory(service: PluginService, body: Record<string, unk
     if (session.objectId !== scope.id) return fail('CONTEXT_MISSING', 'The current session project does not match the verified binding');
     // Keep the existing receipt table so pre-upgrade MCP tasks remain queryable.
     const insert = store.db.prepare('INSERT INTO mcp_submissions(scopeId,connectionId,spaceId,status,createdAt) VALUES(?,?,?,?,?)');
-    const update = store.db.prepare('UPDATE mcp_submissions SET taskId=?,status=? WHERE id=?');
+    const update = store.db.prepare('UPDATE mcp_submissions SET taskId=?,status=?,createdAt=coalesce(?,createdAt) WHERE id=?');
     const deliveries: Delivery[] = [];
     let singleFailure: Failure | undefined;
     for (const { id, boundAt } of targets) {
@@ -121,7 +121,7 @@ export async function addMemory(service: PluginService, body: Record<string, unk
         } else {
             try {
                 project?.assertBindings();
-                const receipt = await cloud.call<{ task_id: string }>('add/message', explicitMessageRequest(config.value.userId, session, id, messages),
+                const receipt = await cloud.call<{ task_id: string }>('add/message', explicitMessageRequest(config.value.uploadUserId, session, id, messages),
                     { scopeId: scope.id, projectId: scope.projectId, agentType, sessionId: session.id, conversationId: turn ? String(turn.id) : null, spaceId: id },
                     { beforeSend: assertCurrentContext });
                 delivery = { spaceId: id, status: 'accepted', taskId: receipt.task_id };
@@ -132,7 +132,8 @@ export async function addMemory(service: PluginService, body: Record<string, unk
                     error: failure.error.message, failure: failure.error };
             }
         }
-        update.run(delivery.status === 'accepted' ? delivery.taskId : null, delivery.status, submission);
+        update.run(delivery.status === 'accepted' ? delivery.taskId : null, delivery.status,
+            delivery.status === 'accepted' ? new Date().toISOString() : null, submission);
         deliveries.push(delivery);
     }
     if (singleFailure && isCloudStatus(singleFailure.status))

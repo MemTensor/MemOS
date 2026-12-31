@@ -1,7 +1,8 @@
+import { retentionMs } from './deliveries.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { chmodSync } from 'node:fs';
 import type { DatabaseSync } from 'node:sqlite';
-import type { CloudFailure } from '../cloud/client.ts';
+import { safeBusinessCode, type CloudFailure } from '../cloud/client.ts';
 
 export interface CloudDiagnostic extends CloudFailure {
     id: string;
@@ -42,10 +43,11 @@ export class CloudDiagnostics {
         }
         db.exec('CREATE INDEX IF NOT EXISTS cloud_diagnostic_recent ON cloud_diagnostics(lastSeenAt DESC); CREATE INDEX IF NOT EXISTS cloud_diagnostic_fingerprint ON cloud_diagnostics(fingerprint,lastSeenAt)');
     }
-    record(failure: CloudFailure) {
+    record(input: CloudFailure) {
+        const failure = { ...input, ...this.summary(input), responseBody: null };
         const fingerprint = createHash('sha256').update(JSON.stringify(failure)).digest('hex'), time = new Date().toISOString();
         const cutoff = new Date(Date.now() - 60000).toISOString();
-        const previous = this.db.prepare('SELECT id FROM cloud_diagnostics WHERE fingerprint=? AND lastSeenAt>=? ORDER BY lastSeenAt DESC LIMIT 1').get(fingerprint, cutoff);
+        const previous = this.db.prepare('SELECT id FROM cloud_diagnostics WHERE fingerprint=? AND lastSeenAt>=? AND createdAt>? ORDER BY lastSeenAt DESC LIMIT 1').get(fingerprint, cutoff, new Date(Date.now() - retentionMs).toISOString());
         if (previous) {
             this.db.prepare('UPDATE cloud_diagnostics SET lastSeenAt=?,occurrences=occurrences+1 WHERE id=?').run(time, String(previous.id)); return;
         }
@@ -53,9 +55,18 @@ export class CloudDiagnostics {
             .run(randomUUID(), fingerprint, failure.endpoint, failure.method, failure.kind, failure.message, failure.httpStatus,
                 failure.businessCode === null ? null : JSON.stringify(failure.businessCode), failure.responseBody, JSON.stringify(failure.context), time, time, failure.url ?? null, failure.reason ?? null);
     }
+    private summary(row: Pick<CloudFailure, 'kind' | 'endpoint' | 'httpStatus' | 'reason' | 'businessCode'>) {
+        const businessCode = safeBusinessCode(row.businessCode);
+        const message = 'MemOS ' + row.endpoint + ' ' + row.kind + (row.httpStatus ? ' HTTP ' + row.httpStatus : '')
+            + (businessCode !== null ? ' (code ' + businessCode + ')' : '');
+        return { businessCode, message, reason: row.reason === 'insufficient_quota' ? row.reason : undefined };
+    }
     private parse(row: Record<string, unknown>) {
         const { fingerprint: _fingerprint, ...value } = row;
-        return { ...value, businessCode: row.businessCode === null ? null : JSON.parse(String(row.businessCode)), context: JSON.parse(String(row.context)) } as unknown as CloudDiagnostic;
+        // Older databases may contain echoed conversation text, including in the message and reason.
+        const diagnostic = { ...value, businessCode: row.businessCode === null ? null : JSON.parse(String(row.businessCode)),
+            context: JSON.parse(String(row.context)) } as unknown as CloudDiagnostic;
+        return { ...diagnostic, ...this.summary(diagnostic) };
     }
     list({ endpoint = '', page = 1, size = 50 }: { endpoint?: string; page?: number; size?: number } = {}) {
         if (endpoint && !endpoints.includes(endpoint)) throw new Error('未知云服务操作');
@@ -67,10 +78,10 @@ export class CloudDiagnostics {
         return { items: rows.map(row => this.parse(row)) as Omit<CloudDiagnostic, 'responseBody'>[], total, page, size };
     }
     detail(id: string): CloudDiagnostic | undefined {
-        const row = this.db.prepare('SELECT id,fingerprint,endpoint,method,kind,message,httpStatus,businessCode,responseBody,context,createdAt,lastSeenAt,occurrences,url,reason FROM cloud_diagnostics WHERE id=?').get(id);
+        const row = this.db.prepare('SELECT id,fingerprint,endpoint,method,kind,message,httpStatus,businessCode,NULL AS responseBody,context,createdAt,lastSeenAt,occurrences,url,reason FROM cloud_diagnostics WHERE id=?').get(id);
         return row ? this.parse(row) : undefined;
     }
     export() {
-        return this.db.prepare('SELECT id,fingerprint,endpoint,method,kind,message,httpStatus,businessCode,responseBody,context,createdAt,lastSeenAt,occurrences,url,reason FROM cloud_diagnostics ORDER BY lastSeenAt DESC,rowid DESC').all().map(row => this.parse(row));
+        return this.db.prepare('SELECT id,fingerprint,endpoint,method,kind,message,httpStatus,businessCode,NULL AS responseBody,context,createdAt,lastSeenAt,occurrences,url,reason FROM cloud_diagnostics ORDER BY lastSeenAt DESC,rowid DESC').all().map(row => this.parse(row));
     }
 }

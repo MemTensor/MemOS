@@ -30,7 +30,7 @@ interface Context {
   systemPrompt: {
     context(provider: {
       name: string; order: number; required: boolean; interpolate: boolean;
-      text(context: ToolScope): string;
+      text(context: { agent?: Data; toolSet?: object }): string;
     }): () => void;
   };
   tools: {
@@ -52,17 +52,7 @@ interface SessionState {
   prepared: boolean;
   overview?: {message:Data;committed:boolean};
   toolCalls: DshToolCalls;
-  toolStep?: { agent: Data; tools: object; turn: number; context: string; mcpContext: string };
-}
-
-type ToolScope = { agent?: Data; toolSet?: object; toolStep?: object };
-
-// Desktop exposes toolStep, older hosts expose toolSet. Both must identify
-// the same host-owned snapshot if supplied together.
-function toolSnapshot({ toolStep, toolSet }: ToolScope) {
-  if (toolStep !== undefined && toolSet !== undefined && toolStep !== toolSet) return;
-  const snapshot = toolStep ?? toolSet;
-  return snapshot && typeof snapshot === 'object' ? snapshot : undefined;
+  toolStep?: { agent: Data; toolSet: object; turn: number; context: string; mcpContext: string };
 }
 
 const unavailable = retrievalNotice('UNAVAILABLE');
@@ -128,13 +118,10 @@ export function apply(ctx: Context, _config: unknown = {}, send: Send = sendEven
   };
   const removeContext = ctx.systemPrompt.context({
     name: 'memos-project-memory:retrieval', order: 220, required: true, interpolate: false,
-    text(scope) {
-      const { agent } = scope;
+    text({ agent, toolSet }) {
       if (!active || !agent) return '';
       // The host passes this same step-owned object to native and nested calls.
-      const tools = toolSnapshot(scope);
-      if (tools) proposedTools.set(agent, tools);
-      else proposedTools.delete(agent);
+      if (toolSet) proposedTools.set(agent, toolSet);
       const state = agents.get(agent);
       return state && sessions.get(agent.session?.id) === state && (state.prepared || state.text) ? withMemoryGuidance(state.text) : '';
     },
@@ -142,7 +129,7 @@ export function apply(ctx: Context, _config: unknown = {}, send: Send = sendEven
   const toolContext = (exec: Data, field: 'context' | 'mcpContext' = 'context'): string => {
     const state = sessions.get(exec.agent?.session?.id);
     const step = state?.toolStep;
-    return active && step && step.agent === exec.agent && step.tools === toolSnapshot(exec) ? step[field] : '';
+    return active && step && step.agent === exec.agent && step.toolSet === exec.toolSet ? step[field] : '';
   };
   ctx.on('memos/mcp-context', (exec: Data) => toolContext(exec, 'mcpContext'));
   // Cordis scopes both registrations to the optional shell service's lifetime.
@@ -255,10 +242,10 @@ export function apply(ctx: Context, _config: unknown = {}, send: Send = sendEven
     if (!active) return next();
     const session = payload.agent.session, state = get(session);
     const previous = state.toolStep;
-    const tools = proposedTools.get(payload.agent);
+    const toolSet = proposedTools.get(payload.agent);
     proposedTools.delete(payload.agent);
-    const step = tools && Number.isSafeInteger(payload.turn)
-      ? { agent: payload.agent, tools, turn: payload.turn, context: '', mcpContext: '' } : undefined;
+    const step = toolSet && Number.isSafeInteger(payload.turn)
+      ? { agent: payload.agent, toolSet, turn: payload.turn, context: '', mcpContext: '' } : undefined;
     state.toolStep = step;
     const isCurrent = () => active && payload.agent.session?.id === session.id && sessions.get(session.id) === state && state.toolStep === step;
     agents.set(payload.agent, state);

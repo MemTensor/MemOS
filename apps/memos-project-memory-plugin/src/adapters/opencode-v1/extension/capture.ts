@@ -1,21 +1,8 @@
-import type { Message, TraceInput } from '../../types.ts';
-import { Bridge, sendEvent, type Data, type Send } from './bridge.ts';
-import type { CreateIdentity } from '../../_shared/create-context.ts';
-import { isoTime, messagePart, object } from '../../_shared/transcript.ts';
-
-/** OpenCode-only decoration; other hosts retain the shared Bridge semantics. */
-export function captureBridge(agent: string, cwd: string, send: Send = sendEvent) {
-  const parents = new Map<string, string>();
-  const transport = Object.assign(async (event: Parameters<Send>[0]) => send({ ...event,
-    ...(parents.has(event.nativeSessionId) ? { parentNativeSessionId: parents.get(event.nativeSessionId) } : {}) }), {
-    stage: send.stage && ((event: Parameters<Send>[0]) => send.stage!({ ...event, parentNativeSessionId: parents.get(event.nativeSessionId) })),
-    activation: send.activation && ((agent: string, cwd: string, session?: string) => send.activation!(agent, cwd, session, session ? parents.get(session) : undefined)),
-    createContext: send.createContext && ((identity:CreateIdentity) => send.createContext!({ ...identity,
-      ...(parents.has(identity.nativeSessionId) ? { parentNativeSessionId: parents.get(identity.nativeSessionId) } : {}) })),
-    delivered: send.delivered,
-  });
-  return { bridge: new Bridge(agent, cwd, transport), parents };
-}
+import { messageRecords } from '../../opencode/records.ts';
+import type { TraceInput } from '../../types.ts';
+import type { Data } from './bridge.ts';
+export { captureBridge } from '../../opencode/bridge.ts';
+import { messagePart } from '../../_shared/transcript.ts';
 
 function isSummary(info: Data) {
   return info.role === 'assistant' && info.summary === true && (info.mode === 'compaction' || info.agent === 'compaction');
@@ -82,36 +69,27 @@ export function openCodeTurnOwner(agent: string) {
 }
 
 /** Project native parts to task evidence before raw or message leaves the adapter. */
-export function captureRecords(info: Data, parts: string | Data[], nativeTurnId: string): TraceInput[] {
+export function captureRecords(info: Data, parts: string | Data[], nativeTurnId: string, agent = 'opencode-v1'): TraceInput[] {
   if (!info.id || !['user', 'assistant', 'tool'].includes(info.role) || info.synthetic || info.isMeta) return [];
-  const records: TraceInput[] = [];
-  const time = info.chat_time ?? info.time?.created ?? info.timestamp;
-  const add = (sourceId: string, body: Message, sourceTime: unknown) => {
-    const chat_time = isoTime(sourceTime);
-    const message = chat_time ? { ...body, chat_time } : body;
-    records.push({sourceId, nativeTurnId, message, raw: {id: info.id, ...(info.createdAt ? {createdAt: info.createdAt} : {}), message}});
-  };
-  const call = (id: string, name: string, input: unknown, startedAt?: unknown) => {
-    if (id && name) add(`tool-call:${id}`, { role: 'assistant', content: '', tool_calls: [
-      { id, type: 'function', function: { name, arguments: typeof input === 'string' ? input : JSON.stringify(input) } },
-    ] }, startedAt);
-  };
-  const result = (id: string, output: unknown, error = false, endedAt?: unknown) => {
-    if (id) add(`tool-result:${id}`, { role: 'tool', content: (output === undefined ? '' : output) as Message['content'], tool_call_id: id, ...(error ? { isError: true } : {}) }, endedAt);
-  };
+  const { records, time, add, call, result } = messageRecords(info,nativeTurnId);
   if (info.role === 'tool') {
     result(info.tool_call_id, parts, info.isError === true, time);
     return records;
   }
   const blocks = typeof parts === 'string' ? [{ type: 'text', text: parts }] : parts;
   if (info.role === 'user') {
-    const content = blocks.filter(part => part.type === 'text' && !part.synthetic && !part.ignored && typeof part.text === 'string').map(part => part.text).join('\n');
+    const content = blocks.flatMap(part => {
+      if (part.synthetic || part.ignored) return [];
+      if (part.type === 'text' && typeof part.text === 'string') return [part.text];
+      if (agent !== 'kilo-cli' || part.type !== 'subtask' || typeof part.agent !== 'string') return [];
+      return [JSON.stringify({subtask:{agent:part.agent,
+        ...(typeof part.description === 'string' && {description:part.description}),
+        ...(typeof part.variant === 'string' && {variant:part.variant})}})];
+    }).join('\n');
     if (content.trim()) add(`message:${info.id}`, { role: 'user', content }, time);
     return records;
   }
-  // V2 stores private reasoning inline. Live events only number the visible parts.
-  const visible = Array.isArray(info.content) ? blocks.filter(part => part.type !== 'reasoning') : blocks;
-  for (const [index, part] of visible.entries()) {
+  for (const [index, part] of blocks.entries()) {
     if (part.synthetic || part.ignored) continue;
     if (part.type === 'text' && typeof part.text === 'string' && part.text.trim()) {
       add(`message:${info.id}:text:${part.id ?? index}`, messagePart({ role: 'assistant', content: part.text }, `text:${part.id ?? index}`, { role: 'assistant', content: '', id: info.id }), time);
@@ -121,8 +99,18 @@ export function captureRecords(info: Data, parts: string | Data[], nativeTurnId:
       const id = part.callID ?? part.id;
       call(id, part.tool ?? part.name, state.input, state.time?.start ?? part.time?.ran);
       const end = state.time?.end ?? part.time?.completed;
-      if (state.status === 'completed') result(id, state.output ?? state.content, false, end);
-      if (state.status === 'error' || state.status === 'failed') result(id, state.error ?? state.content, true, end);
+      if (state.status === 'completed') {
+        const output = state.output ?? state.content;
+        const attachments = attachmentTypes(state.attachments);
+        result(id, attachments ? {output,attachments} : output, false, end);
+      }
+      if (state.status === 'error' || state.status === 'failed') {
+        // Both hosts carry the running shell preview into the failure's metadata.
+        const error = state.error ?? state.content;
+        const output = state.metadata?.output;
+        const preview = typeof output === 'string' && output.trim() ? output : undefined;
+        result(id, preview ? {error,output:preview} : error, true, end);
+      }
     } else if (part.type === 'tool-call') {
       call(part.toolCallId, part.toolName, part.input, part.time?.start ?? part.timestamp ?? time);
     } else if (part.type === 'tool-result') {
@@ -133,11 +121,15 @@ export function captureRecords(info: Data, parts: string | Data[], nativeTurnId:
   return records;
 }
 
-
-/** Both OpenCode database formats keep creation and completion as separate clocks. */
-export function historyMessageTime(info: Record<string, unknown>): string | undefined {
-  return isoTime(object(info.time).created);
-}
-export function historyCompletionTime(info: Record<string, unknown>): string | undefined {
-  return isoTime(object(info.time).completed);
+// Do not resolve URLs, forward filenames or include file contents in trace evidence.
+function attachmentTypes(input: unknown) {
+  if (!Array.isArray(input) || !input.length) return;
+  const counts = new Map<string,number>();
+  for (const file of input) {
+    if (file?.type !== 'file') continue;
+    const mime = typeof file.mime === 'string' && /^(?:application\/pdf|image\/(?:jpeg|png|webp|gif)|text\/plain)$/i.test(file.mime)
+      ? file.mime.toLowerCase() : 'other';
+    counts.set(mime, (counts.get(mime) ?? 0) + 1);
+  }
+  return counts.size ? Object.fromEntries(counts) : undefined;
 }

@@ -1,27 +1,57 @@
-import { resourceRoot, sourceRuntime } from '../runtime/paths.ts';
+import { resourceRoot } from '../runtime/paths.ts';
 import { dirname } from 'node:path';
 import { captureTransfers, CaptureTransferError } from './capture-transfer.ts';
 import { restoreCapture } from '../adapters/_shared/capture-transport.ts';
 import { mcpToolContext } from '../mcp/identity.ts';
 import { executeMcpTool } from '../mcp/service.ts';
 import { createServer, type ServerResponse } from 'node:http';
-import { readFile } from 'node:fs/promises';
-import { fileURLToPath } from 'node:url';
+import { InvalidViewerAsset, loadViewerAssets, viewerAssets, viewerUnavailable } from '../runtime/viewer-assets.ts';
+import { runtimeInstanceId } from '../runtime/service-state.ts';
 import type { PluginService } from './service.ts';
 import { CaptureCapacityError } from '../storage/capture-capacity.ts';
 import type { AgentEvent } from '../adapters/types.ts';
 import { LOCAL_API_VERSION, SUPPORTED_API_VERSIONS, currentRuntimeRevision } from '../runtime/revision.ts';
 import { maxBodyBytes, PayloadTooLarge } from '../adapters/_shared/client.ts';
 import { personalMemory, adminCommand } from './personal.ts';
-import { memoryFilters, memorySpaces, memoryPage, scopedTopics, showSpace, topicScope } from './memory-browser.ts';
-import { contextWorkMs, throwIfExpired } from '../adapters/_shared/deadline.ts';
-import { unifiedUrl, UserIdConfirmationRequired } from '../config/config.ts';
+import { memoryFilters, memorySpaces, memoryPage, scopedTopics, topicScope } from './memory-browser.ts';
+import { SearchIdentity } from './search-identity.ts';
+import type { RequestBudget } from '../adapters/_shared/deadline.ts';
+import { FileBusy } from './file-io.ts';
+import { contextWorkMs, throwIfExpired, withDeadline } from '../adapters/_shared/deadline.ts';
+import { unifiedUrl } from '../config/config.ts';
 
 const maxCaptureTransfers = 16;
 const hookPosts = new Set(['/api/events', '/api/create-context', '/api/context-delivery']);
+const identityPosts = new Set(['/api/bind-context', '/api/search', '/api/mcp-bind-context', '/api/mcp-context', '/api/mcp']);
 
-export function createLocalServer(service: PluginService, lifecycle: () => string = () => 'ready') {
+export function createLocalServer(service: PluginService, lifecycle: () => string = () => 'ready', root = resourceRoot) {
     const runtimeRevision = currentRuntimeRevision();
+    let viewer = 'starting';
+    const pending = new Set<Promise<unknown>>();
+    let retryAt: number;
+    const preload = () => {
+        retryAt = Infinity;
+        return loadViewerAssets(root, pending).then(files => {
+            viewer = 'ok';
+            return files;
+        }, error => {
+            // Retry I/O on demand, never poll or reload a known-invalid release.
+            if (!(error instanceof InvalidViewerAsset || error instanceof SyntaxError) &&
+                error.code !== 'ENOENT' && error.code !== 'ENOTDIR')
+                retryAt = viewer === 'starting' ? 0 : Date.now() + 1000;
+            viewer = 'unavailable';
+            return undefined;
+        });
+    };
+    let assets = preload();
+    const viewerFiles = async (res: ServerResponse) => {
+        if (!pending.size && Date.now() >= retryAt) assets = preload();
+        const files = await assets;
+        // Only transient failures have a finite reload time. Round up to HTTP seconds.
+        const wait = retryAt - Date.now();
+        if (!files && !res.destroyed && Number.isFinite(wait) && wait > 0) res.setHeader('Retry-After', Math.ceil(wait / 1000));
+        return files;
+    };
     const transfers = captureTransfers(dirname(service.config.path), maxCaptureTransfers, () => service.store.requireCaptureSpace());
     const server = createServer(async (req, res) => {
         const json = (value: unknown, status = 200) => { res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(value)); };
@@ -31,18 +61,27 @@ export function createLocalServer(service: PluginService, lifecycle: () => strin
         if (req.headers.origin && req.headers.origin !== `http://${host}`)
             return json({ error: 'Cross-origin access denied' }, 403);
         const url = new URL(req.url ?? '/', `http://${host}`), path = url.pathname;
+        if (req.method === 'GET' && path === '/api/runtime/diagnostics') return json(service.runtimeDiagnostics());
         const business = !(req.method === 'GET' && (path === '/api/health' || !path.startsWith('/api/')));
         if (path === '/api/health') return json({ ok: true, service: 'memos-project-memory-plugin', apiVersion: LOCAL_API_VERSION,
             spaceAccessRevision: service.spaceAccess.revision, spaceAccessCheckedAt: service.spaceAccess.checkedAt,
+            projectNamesRevision: service.projectNames.revision, instanceId: runtimeInstanceId,
+            traceExpiryRevision: service.store.traceExpiryRevision,
+            capabilities: { ...service.runtimeHealth(), viewer },
             supportedApiVersions: SUPPORTED_API_VERSIONS, runtimeRevision, pid: process.pid, state: lifecycle() });
-        if (business && lifecycle() !== 'ready') { req.resume(); res.setHeader('Retry-After', '1'); return json({ error: 'Local service is upgrading; retry shortly' }, 503); }
+        const transfer = path === '/api/events' && req.method === 'POST' && req.headers['content-type'] === 'application/octet-stream'
+            && !!req.headers['x-memos-transfer'];
+        const state = lifecycle();
+        if (business && state !== 'ready' && !(state === 'draining' && transfer && transfers.continues(req.headers))) {
+            req.resume(); res.setHeader('Retry-After', '1'); return json({ error: 'Local service is upgrading; retry shortly' }, 503);
+        }
         const protocol = req.headers['x-memos-api-version'];
         if (business && protocol !== undefined && !SUPPORTED_API_VERSIONS.includes(Number(protocol))) {
             req.resume(); return json({ error: 'Local service protocol is incompatible; reload the Agent plugin' }, 426);
         }
         try {
             if (req.method === 'GET' && !path.startsWith('/api/'))
-                return await serveAsset(path, res, json);
+                return await serveAsset(path, res, json, viewerFiles, runtimeRevision);
             const match = req.headers['if-match'];
             if (req.method === 'GET' && path === '/api/memories/topic-scope') {
                 const scope = await topicScope(service, url.searchParams);
@@ -68,63 +107,73 @@ export function createLocalServer(service: PluginService, lifecycle: () => strin
             }
             let body: Record<string, any> = {};
             if (req.method !== 'GET') {
-                const transfer = path === '/api/events' && req.method === 'POST' && req.headers['content-type'] === 'application/octet-stream'
-                    ? req.headers['x-memos-transfer'] : undefined;
                 if (!transfer && !req.headers['content-type']?.startsWith('application/json'))
                     return json({ error: 'JSON required' }, 415);
-                const tooLarge = () => {
-                    // Discard the remaining stream so the sender can read the early response.
-                    req.resume();
-                    const error = new PayloadTooLarge();
-                    json({ code: error.code, error: error.message }, 413);
-                };
-                if (Number(req.headers['content-length']) > maxBodyBytes) return tooLarge();
-                const chunks: Buffer[] = [];
-                let bytes = 0;
-                for await (const chunk of req.iterator({ destroyOnReturn: false })) {
-                    bytes += chunk.length;
-                    if (bytes > maxBodyBytes) return tooLarge();
-                    chunks.push(chunk);
-                }
-                const payload = Buffer.concat(chunks, bytes);
-                const text = transfer ? await transfers.receive(req.headers, payload) : payload.toString('utf8');
+                if (Number(req.headers['content-length']) > maxBodyBytes) throw new PayloadTooLarge();
+                const text = await transfers.read(req, res, transfer);
                 if (typeof text === 'number') return json({ offset: text }, 202);
-                body = JSON.parse(text || '{}');
+                try { body = JSON.parse(text || '{}'); }
+                catch { throw new Error('Invalid JSON request body'); }
                 if (path === '/api/events') restoreCapture(body as AgentEvent);
             }
             const rawDeadline = req.headers['x-memos-deadline-at'];
-            if (hookPosts.has(path) && typeof rawDeadline === 'string') {
-                const deadlineAt = Number(rawDeadline);
+            const shell = path === '/api/codex-shell-call' || path === '/api/codex-shell-context';
+            const deadlineAt = typeof rawDeadline === 'string' && (hookPosts.has(path) || shell || identityPosts.has(path))
+                ? Number(rawDeadline) : undefined;
+            if (deadlineAt !== undefined) {
                 if (!Number.isFinite(deadlineAt)) return json({ error: 'Invalid context preparation deadline' }, 400);
-                body.deadlineAt = Math.min(deadlineAt, Date.now() + contextWorkMs);
-                throwIfExpired(body.deadlineAt);
+                if (hookPosts.has(path)) {
+                    body.deadlineAt = Math.min(deadlineAt, Date.now() + contextWorkMs);
+                    throwIfExpired(body.deadlineAt);
+                }
             }
-            await dispatchApi(service, req.method, url, body, json, req.headers['x-memos-context']);
+            // Keep search deadlines outside the strict host identity and MCP payloads.
+            const controller = shell || (deadlineAt !== undefined && identityPosts.has(path)) ? new AbortController() : undefined;
+            const cancel = () => controller?.abort();
+            if (controller) res.once('close', cancel);
+            try {
+                await dispatchApi(service, req.method, url, body, json, req.headers['x-memos-context'],
+                    { deadlineAt, signal: controller?.signal });
+            } finally {
+                if (controller) res.off('close', cancel);
+            }
         } catch (error) {
             if (res.destroyed) return;
-            if (error instanceof CaptureTransferError) return json({ error: error.message }, error.status);
+            if (!req.complete) req.resume();
+            if (error instanceof PayloadTooLarge) return json({ code: error.code, error: error.message }, 413);
+            if (error instanceof CaptureTransferError) {
+                if (error.status === 503) res.setHeader('Retry-After', '1');
+                return json({ error: error.message, code: error.status === 413 ? 'CAPTURE_TOO_LARGE' : undefined }, error.status);
+            }
+            if (error instanceof FileBusy) {
+                res.setHeader('Retry-After', '2');
+                return json({ code: error.code, error: error.message, retryable: true }, 503);
+            }
             if (error instanceof CaptureCapacityError) return json({ error: error.message }, 507);
-            if (error instanceof UserIdConfirmationRequired)
-                return json({ error: error.message, userIdChange: error.change }, 409);
             json(requestError(service, error), 400);
+        } finally {
+            transfers.finish(req);
         }
     });
     server.once('close', transfers.close);
-    return server;
+    return Object.assign(server, { waitForTransfers: transfers.waitForTransfers });
 }
 
 type JsonResponse = (value: unknown, status?: number) => void;
 
-async function serveAsset(path: string, res: ServerResponse, json: JsonResponse) {
+async function serveAsset(path: string, res: ServerResponse, json: JsonResponse,
+    assets: (res: ServerResponse) => Promise<ReadonlyMap<string, Buffer> | undefined>, revision: string) {
     const name = path === '/' ? 'index.html' : path.slice(1);
-    if (!['index.html', 'app.js', 'topic-pager.js', 'view.js', 'i18n.js', 'style.css', 'markdown-it.js'].includes(name))
-        return json({ error: 'Not found' }, 404);
-    const asset = name === 'markdown-it.js' && sourceRuntime
-        ? new URL(import.meta.resolve('markdown-it/browser'))
-        : new URL(`viewer/${name}`, resourceRoot);
-    const content = await readFile(fileURLToPath(asset));
-    res.writeHead(200, { 'Content-Type': name.endsWith('.css') ? 'text/css' : name.endsWith('.js') ? 'text/javascript' : 'text/html; charset=utf-8', 'Content-Security-Policy': "default-src 'self'; img-src 'self' data:; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'", 'Cache-Control': 'no-store' });
-    res.end(content);
+    if (!viewerAssets.some(asset => asset === name)) return json({ error: 'Not found' }, 404);
+    const content = (await assets(res))?.get(name);
+    if (res.destroyed) return;
+    const type = !content || name === 'index.html' ? 'text/html; charset=utf-8'
+        : name.endsWith('.css') ? 'text/css' : 'text/javascript';
+    const body = content ?? viewerUnavailable;
+    res.writeHead(content ? 200 : 503, { 'Content-Type': type, 'Content-Length': body.length,
+        'Content-Security-Policy': "default-src 'self'; img-src 'self' data:; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'",
+        'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'no-store', 'X-MemOS-Runtime-Revision': revision });
+    res.end(body);
 }
 
 function requestError(service: PluginService, error: unknown, spaceId?: string) {
@@ -140,8 +189,10 @@ function pagination(params: URLSearchParams) {
     };
 }
 
-async function dispatchApi(service: PluginService, method: string | undefined, url: URL, body: Record<string, any>, json: JsonResponse, hostContext?: unknown) {
+async function dispatchApi(service: PluginService, method: string | undefined, url: URL, body: Record<string, any>, json: JsonResponse,
+    hostContext?: unknown, budget: RequestBudget = {}) {
     const path = url.pathname;
+    const verification = () => budget.deadlineAt === undefined ? undefined : new SearchIdentity(budget);
     if (method === 'GET' && path === '/api/memories/access') {
         const id = url.searchParams.get('space_id'), since = Number(url.searchParams.get('since'));
         return json({ current: !!id && url.searchParams.has('since') && Number.isSafeInteger(since)
@@ -150,7 +201,7 @@ async function dispatchApi(service: PluginService, method: string | undefined, u
     if (method === 'GET' && path === '/api/memories/filters')
         return json(memoryFilters(service));
     if (method === 'GET' && path === '/api/memories/spaces')
-        return json(await memorySpaces(service));
+        return json(await memorySpaces(service, url.searchParams.get('cached') === '1'));
     if (method === 'GET' && path === '/api/memories/entries')
         return json(await memoryPage(service, url.searchParams, 'entries'));
     if (path === '/api/upload-reviews' && method === 'GET')
@@ -176,16 +227,12 @@ async function dispatchApi(service: PluginService, method: string | undefined, u
         return json(await service.unbindDialog(body));
     if (path === '/api/spaces/list' && method === 'POST')
         return json(await service.listSpaces(body, hostContext));
-    if (path === '/api/spaces/show' && method === 'POST')
-        return json(await showSpace(service, body, hostContext));
-    if (path === '/api/spaces/switch' && method === 'POST')
-        return json(await service.spaceSwitch.run(body, hostContext));
     if (path === '/api/project-spaces' && method === 'POST')
         return json(await service.projectSpacesDialog(body));
     if ((path === '/api/codex-shell-call'||path==='/api/shell-call') && method === 'POST')
-        return json(await service.shellCalls.register(body));
+        return json(await service.shellCalls.register(body, budget));
     if ((path === '/api/codex-shell-context'||path==='/api/shell-context') && method === 'POST')
-        return json(await service.shellCalls.redeem(body));
+        return json(await service.shellCalls.redeem(body, budget));
     if ((path === '/api/codex-shell-call/end'||path==='/api/shell-call/end') && method === 'POST')
         return json(service.shellCalls.end(body));
     if (method === 'POST' && (body?.agentType === 'cursor-cli' || body?.agentType === 'qwenwork-cn')) {
@@ -205,12 +252,12 @@ async function dispatchApi(service: PluginService, method: string | undefined, u
         if (path === '/api/kimi-call/end') return json(service.kimiCalls.end(body));
     }
     if (path === '/api/mcp-bind-context' && method === 'POST') {
-        const result = await service.bindMcpContext(body);
+        const result = await service.bindMcpContext(body, verification());
         if (result.code) return json({code:result.code,error:'Invalid MCP host context'}, 401);
         return json(result);
     }
     if (path === '/api/bind-context' && method === 'POST')
-        return json(await service.bindContext(body));
+        return json(await service.bindContext(body, verification()));
     if (path === '/api/config' && method === 'GET')
         return json(service.config.public());
     if (path === '/api/config/reveal-key' && method === 'POST') {
@@ -219,9 +266,9 @@ async function dispatchApi(service: PluginService, method: string | undefined, u
         return json({ apiKey: service.config.value.apiKey });
     }
     if (path === '/api/mcp-context' && method === 'POST')
-        return json(await mcpToolContext(service, body));
+        return json(await mcpToolContext(service, body, verification()));
     if (path === '/api/mcp' && method === 'POST')
-        return json(await executeMcpTool(service, body));
+        return json(await executeMcpTool(service, body, body?.name === 'search_project_memory' ? verification() : undefined));
     if (path === '/api/personal-memory' && method === 'POST')
         return json(await personalMemory(service, body));
     if (path === '/api/admin' && method === 'POST')
@@ -230,7 +277,7 @@ async function dispatchApi(service: PluginService, method: string | undefined, u
         return json({ active: await service.activation({ agentType: url.searchParams.get('agentType') ?? '', cwd: url.searchParams.get('cwd') ?? '',
             nativeSessionId: url.searchParams.get('nativeSessionId') ?? undefined, parentNativeSessionId: url.searchParams.get('parentNativeSessionId') ?? undefined }) });
     if (path === '/api/config' && method === 'PUT') {
-        if (typeof body.baseUrl === 'string' && !new URL(body.baseUrl).pathname.replace(/\/+$/, ''))
+        if (typeof body.baseUrl === 'string' && body.baseUrl.trim() && !new URL(body.baseUrl).pathname.replace(/\/+$/, ''))
             body.baseUrl = unifiedUrl(body.baseUrl, '/api/openmem/v1');
         return json(service.configure(body));
     }
@@ -240,7 +287,9 @@ async function dispatchApi(service: PluginService, method: string | undefined, u
         return json(await service.cloud.probe(body.spaceId));
     }
     if (path === '/api/projects' && method === 'GET')
-        return json(url.searchParams.has('agentType') ? await service.projects(url.searchParams.get('agentType')!, url.searchParams.get('refresh') === '1') : service.store.state().projects);
+        return json(url.searchParams.has('agentType') ? await withDeadline(Date.now() + 3000,
+            () => service.projects(url.searchParams.get('agentType')!, url.searchParams.get('refresh') === '1'))
+            .catch(error => { throw error?.name === 'TimeoutError' ? new FileBusy(service.io.paused) : error; }) : service.store.state().projects);
     if (path === '/api/projects' && method === 'POST') {
         try {
             return json(Object.hasOwn(body, 'spaceId') || Object.hasOwn(body, 'spaceName') ? await service.bindProject(body) : service.store.createProject(String(body.name ?? ''), String(body.root ?? '')));
@@ -254,8 +303,12 @@ async function dispatchApi(service: PluginService, method: string | undefined, u
         return json(await service.projectSpaces(decodeURIComponent(projectSpaces[1]!)));
     if (path === '/api/bind' && method === 'POST')
         return json(await service.bind(String(body.objectId ?? ''), String(body.spaceId ?? '')));
-    if (path === '/api/bind' && method === 'GET')
+    if (path === '/api/bind' && method === 'GET') {
+        // The first reader can use a fast rename. Slow discovery stays shared in the background.
+        const refreshed = service.projectNames.refreshIfDue();
+        if (refreshed) await withDeadline(Date.now() + 80, () => refreshed).catch(() => {});
         return json(service.bindingState());
+    }
     if (path === '/api/bind' && method === 'DELETE')
         return json(service.unbind(String(body.objectId ?? ''), String(body.spaceId ?? '')));
     if ((path === '/api/session-index' || path === '/api/overview') && method === 'GET') {
@@ -292,7 +345,7 @@ async function dispatchApi(service: PluginService, method: string | undefined, u
     if (path === '/api/search' && method === 'POST') {
         if (typeof body.context !== 'string' || !body.context.trim() || 'sessionId' in body || 'conversationId' in body)
             return json({ ok: false, status: 'CONTEXT_MISSING', data: null, error: { message: 'Retrieval requires valid context supplied by the current tool execution' } });
-        return json(await service.search(body));
+        return json(await service.search(body, verification()));
     }
     if (path.startsWith('/api/adapters')) {
         if (path === '/api/adapters/codex-cli/authorization' && method === 'GET')

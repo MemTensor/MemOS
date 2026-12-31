@@ -18,24 +18,18 @@ export function textField(value: Record<string, unknown>, ...keys: string[]): st
   return undefined;
 }
 /** Copy only metadata backed by the source message, never a tool/event identity or inferred member. */
-export function messageMetadata(message: Message, raw: unknown): Message {
+export function messageMetadata(message: Message, raw: unknown, excludedIds?: ReadonlySet<unknown>): Message {
   const row = object(raw), payload = object(row.payload), data = object(row.data);
   const item = object(payload.item);
-  const execution = [item.type, payload.type].some(type => ['CommandExecution', 'McpToolCall', 'FileChange', 'ImageView', 'WebSearch', 'SubAgentActivity'].includes(String(type))
-    || /^(?:function|custom_tool|web_search|local_shell|computer|image_generation|file_search|code_interpreter|mcp)_call(?:_output)?$/.test(String(type)));
-  const executionIds = new Set([item.id, payload.id, payload.call_id, message.tool_call_id,
-    ...(Array.isArray(message.tool_calls) ? message.tool_calls.map(call => object(call).id) : [])].filter(value => typeof value === 'string'));
-  const isMessageId = (id: unknown) => !execution || typeof id !== 'string' || !executionIds.has(id);
+  const isMessageId = (id: unknown) => !excludedIds?.has(id);
   // Old stored projections may already contain the execution ID as message.id.
   if (message.id !== undefined && !isMessageId(message.id)) {
     const { id: _executionId, ...body } = message; message = body as Message;
   }
   const sameRole = (value: Record<string, unknown>) => value.role === message.role
-    || message.role === 'tool' && value.role === 'toolResult'
-    || message.role === 'user' && value.type === 'UserMessage'
-    || message.role === 'assistant' && value.type === 'AgentMessage';
+    || message.role === 'tool' && value.role === 'toolResult';
   const sources = [object(row.message), object(data.message), ...(row.type === `${message.role}.message` ? [{ ...data, role: message.role }] : []), data, object(payload.message), object(item.message), item, payload, row]
-    .filter(value => sameRole(value) && (!value.type || ['message', 'user', 'assistant', 'tool', 'toolResult', 'UserMessage', 'AgentMessage', `${message.role}.message`].includes(String(value.type))));
+    .filter(value => sameRole(value) && (!value.type || ['message', 'user', 'assistant', 'tool', 'toolResult', `${message.role}.message`].includes(String(value.type))));
   const metadata: Record<string, unknown> = {};
   for (const key of ['id', 'chat_time', 'role_id', 'role_name']) {
     if (Object.hasOwn(message, key)) metadata[key] = message[key];
@@ -96,24 +90,6 @@ export function asMessage(raw: unknown): Message | undefined {
     const { createdAt, ...body } = row;
     return { ...body, role: row.role, content: row.content ?? '' } as Message;
   }
-  const payload = object(row.payload);
-  // Kimi Code v2 wire records (new product, distinct from legacy kimi-cli).
-  if (row.type === 'tool.result') return {role:'tool',content:JSON.stringify(row.result ?? row),tool_call_id:row.toolCallId};
-  if (row.type === 'tool.call.started') {
-    const args=row.arguments ?? row.args;
-    return {role:'assistant',content:'',tool_calls:[{id:row.toolCallId,type:'function',function:{name:row.name,arguments:typeof args==='string'?args:JSON.stringify(args)}}]};
-  }
-  if (row.type === 'content.part' && row.part) return {role:'assistant',content:[row.part]};
-  if (row.type === 'response_item') {
-    if (payload.type === 'message' && typeof payload.role === 'string') return { ...payload, role: payload.role, content: payload.content ?? '' } as Message;
-    if (payload.type === 'function_call') return { role: 'assistant', content: '', tool_calls: [{id: payload.call_id, type:'function',function:{name:payload.name,arguments:payload.arguments}}] };
-    if (payload.type === 'function_call_output') return { role: 'tool', content: typeof payload.output === 'string' ? payload.output : JSON.stringify(payload.output), tool_call_id:payload.call_id };
-  }
-  if (row.type === 'event_msg' && payload.type === 'user_message') return {role:'user',content:typeof payload.message==='string'?payload.message:JSON.stringify(payload.message)};
-  // ACP transcript source (Grok): preserve structured content, do not flatten media.
-  const update = object(row.update ?? object(row.params).update);
-  if (update.sessionUpdate === 'user_message_chunk' || update.sessionUpdate === 'agent_message_chunk') return {role:update.sessionUpdate==='user_message_chunk'?'user':'assistant',content:[update.content]};
-  if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') return {role:'tool',content:typeof update.content==='string'?update.content:JSON.stringify(update),tool_call_id:update.toolCallId};
   return undefined;
 }
 
@@ -173,4 +149,10 @@ export async function readTranscript(path: string, sourceNamespace=path): Promis
   const rows: TraceInput[] = [];
   for await (const row of transcriptRows(transcriptLines(path),sourceNamespace)) rows.push(row);
   return rows;
+}
+
+export function hookErrorMessage(error: unknown): string {
+ // JSON syntax errors may include a fragment of stdin or a transcript.
+ if (error instanceof SyntaxError) return 'Invalid JSON hook input';
+ return error instanceof Error ? error.message : String(error);
 }

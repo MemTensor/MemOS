@@ -1,8 +1,9 @@
-import { spawn } from 'node:child_process';
-import { readFile } from 'node:fs/promises';
+import { execFile, spawn } from 'node:child_process';
+import { constants } from 'node:fs';
+import { open } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { codexHost } from './host.ts';
+import { promisify } from 'node:util';
 import { installPath } from '../_shared/install-files.ts';
 import { object } from '../_shared/transcript.ts';
 
@@ -56,22 +57,33 @@ export function readHookInventory(executable: string, codexHome: string, cwd: st
 }
 
 export const codexAuthorization = {
-  async inventory(codexHome: string, cwd: string, home = homedir()): Promise<HookInventory> {
-    const host = await codexHost.resolve(home);
-    if (!host) throw new Error('Cannot locate Codex to check hook authorization');
-    return readHookInventory(host.executable, codexHome, cwd);
+  async inventory(codexHome: string, cwd: string): Promise<HookInventory> {
+    let executable = 'codex';
+    // The desktop may bundle a different version from the CLI on PATH.
+    if (process.platform === 'darwin') {
+      try {
+        const { stdout } = await promisify(execFile)('ps', ['-axo', 'comm='], { timeout: 2500, maxBuffer: 1024 * 1024 });
+        executable = stdout.split('\n').map(line => line.trim()).find(path => /\.app\/Contents\/MacOS\/codex$/.test(path)) ?? executable;
+      } catch { /* Fall back to the installed CLI; a failed query stays unverified. */ }
+    }
+    return readHookInventory(executable, codexHome, cwd);
   },
 
   async check(options: { home?: string; cwd?: string } = {}): Promise<HookAuthorization> {
     try {
       const home = options.home ?? homedir();
-      const manifest = object(JSON.parse(await readFile(join(home, '.memos-project-memory/adapters/codex-cli.json'), 'utf8')));
+      const file = await open(join(home, '.memos-project-memory/adapters/codex-cli.json'), constants.O_RDONLY | constants.O_NONBLOCK);
+      let manifest;
+      try {
+        if (!(await file.stat()).isFile()) return { status: 'unknown' };
+        manifest = object(JSON.parse(await file.readFile('utf8')));
+      } finally { await file.close(); }
       if (typeof manifest.configPath !== 'string' || manifest.installed === false) return { status: 'unknown' };
       const expected = Object.entries(object(manifest.entries)).flatMap(([eventName, group]) =>
         (Array.isArray(object(group).hooks) ? object(group).hooks as unknown[] : []).map(handler => ({ eventName, command: object(handler).command })));
       if (!expected.length || expected.some(hook => typeof hook.command !== 'string')) return { status: 'unknown' };
       const configPath = await installPath(manifest.configPath);
-      const result = await this.inventory(dirname(manifest.configPath), options.cwd ?? home, home);
+      const result = await this.inventory(dirname(manifest.configPath), options.cwd ?? home);
       if (result.data.length !== 1 || !Array.isArray(result.data[0]?.hooks) || result.data[0]?.errors?.length) return { status: 'unknown' };
       const own: HookInventory['data'][number]['hooks'] = [];
       for (const hook of result.data[0].hooks) if (typeof hook.sourcePath === 'string' && await installPath(hook.sourcePath) === configPath) own.push(hook);

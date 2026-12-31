@@ -16,7 +16,7 @@ test('prompt-bearing hooks retrieve without opening parent or child transcripts'
   t.after(() => rm(root, { recursive: true, force: true }));
   for (const [agent, events] of Object.entries(hookEvents)) {
     const name = events.find(n => /^(UserPromptSubmit|beforeSubmitPrompt|userPromptTransformed)$/.test(n));
-    if (!name) continue;
+    if (!name || agent === 'grok-build') continue; // Explicit retrieval only.
     const seen: AgentEvent[] = [];
     const output = await processHook(agent, {
       hook_event_name: name, session_id:'s', sessionId:'s', conversation_id:'s', cwd:root,
@@ -29,9 +29,25 @@ test('prompt-bearing hooks retrieve without opening parent or child transcripts'
     } });
     assert.equal(seen.length, 1, agent);
     assert.equal(seen[0]?.event, 'turn-start', agent);
-    if (agent === 'grok-build') continue; // Explicit retrieval only.
     assert.equal(seen[0]?.userInput, question, agent);
     assert.match(JSON.stringify(output), /MATCH/, agent);
+  }
+});
+
+test('file-backed submissions send only the verified current user before replay',async t=>{
+  const root=await mkdtemp(join(tmpdir(),'pm-native-submit-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const path=join(root,'source.jsonl');
+  await writeFile(path,['earlier question',question].map((content,index)=>JSON.stringify({
+    type:'user',sessionId:'native',uuid:'user-'+index,promptId:'user-'+index,message:{role:'user',content}
+  })).join('\n'));
+  for (const agent of ['qwenwork-cn','antigravity-cli']) {
+    const seen:AgentEvent[]=[];
+    await processHook(agent,{session_id:'native',sessionId:'native',cwd:root,transcript_path:path,
+      hook_event_name:agent==='antigravity-cli'?'PreInvocation':'UserPromptSubmit'},
+      {request:async event=>{seen.push(event);return {sessionId:'s',conversationId:'t',context:'',overview:''};}});
+    assert.equal(seen[0]?.userInput,question,agent);
+    assert.deepEqual(seen[0]?.records?.map(row=>row.message?.content),[question],agent);
   }
 });
 

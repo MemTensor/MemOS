@@ -7,13 +7,21 @@ import { resolveMcpContext } from '../../src/mcp/context.ts';
 import { mcpToolContext } from '../../src/mcp/identity.ts';
 import { PluginService } from '../helpers/configured-service.ts';
 
-test('the public resolver accepts every adapter’s exact identity result and pins the installed Agent',async()=>{
+test('the public resolver pins the installed Agent and enforces its MCP identity protocol',async()=>{
  for(const profile of profiles){
   const requests:any[]=[];
   const request=async(path:string,body:any)=>{requests.push({path,body});return {context:'verified'};};
   const identity={agentType:profile.id,nativeSessionId:'session',nativeTurnId:'turn'};
-  assert.equal(await resolveMcpContext(identity,profile.id,{},request),'verified',profile.id);
-  assert.equal(requests[0].body.agentType,profile.id);
+  const context=await resolveMcpContext(identity,profile.id,{},request);
+  if(profile.id==='claude-cowork'){
+   // Desktop associates a registered toolUseId with the CLI session. A caller
+   // supplying only a session and turn cannot stand in for that association.
+   assert.equal(context,'');
+   assert.equal(requests.length,0);
+  }else{
+   assert.equal(context,'verified',profile.id);
+   assert.equal(requests[0].body.agentType,profile.id);
+  }
   assert.equal(await resolveMcpContext({...identity,agentType:'another-agent'},profile.id,{},request),'');
   const before=requests.length;
   assert.equal(await resolveMcpContext({},profile.id,{},request),'');assert.equal(requests.length,before);

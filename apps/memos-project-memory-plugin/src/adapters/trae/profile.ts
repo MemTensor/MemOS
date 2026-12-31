@@ -11,3 +11,5 @@ export const profile: AdapterProfile = {
   "limitations": ["Supports the TRAE China desktop app, not TRAE CLI.", "Only host-provided session records are captured; the full conversation may be unavailable."],
   "configPath": ".trae-cn/hooks.json"
 };
+
+export const events = ['SessionStart', 'UserPromptSubmit', 'PostToolUse', 'Stop', 'Notification'];

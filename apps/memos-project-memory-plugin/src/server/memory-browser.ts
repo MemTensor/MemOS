@@ -1,13 +1,13 @@
 import { createHash } from 'node:crypto';
-import { accountSpaceList, type PersonalResult } from '../cloud/personal.ts';
-import { failure, operationFailure, ReadFailure } from '../cloud/errors.ts';
+import { accountSpaceList } from '../cloud/personal.ts';
 import { invalidResponse, verifyPage } from './memory-access.ts';
 import { profiles } from '../adapters/registry.ts';
 import { object } from '../adapters/_shared/transcript.ts';
 import type { PluginService } from './service.ts';
-import { completeSpaceList } from './space-access.ts';
 
-export async function memorySpaces(service: PluginService) {
+export async function memorySpaces(service: PluginService, useCache = false) {
+    const cached = useCache && service.spaceAccess.recentViewerSpaces();
+    if (cached) return { list: cached };
     const result = await service.listSpaces({ scope: 'account' });
     if (!result.ok) throw new Error(result.error?.message ?? 'Failed to read cloud Spaces');
     const list = accountSpaceList(result.data);
@@ -15,103 +15,14 @@ export async function memorySpaces(service: PluginService) {
     return { list: list.filter(row => !service.spaceAccess.blocked(String(object(row).space_id))) };
 }
 
-function observedUserIds(topics: Record<string, unknown>[]) {
-    const ids = new Set<string>();
-    for (const topic of topics) {
-        const entries = [topic, ...[topic.decisions, topic.experiences, topic.timeline].flatMap(value =>
-            Array.isArray(value) ? value.map(object) : [])];
-        for (const entry of entries) {
-            const values = Array.isArray(entry.user_ids) ? entry.user_ids : [entry.user_id];
-            for (const value of values) if (typeof value === 'string' && value.trim()) ids.add(value);
-        }
-    }
-    return [...ids].sort();
-}
-
-export async function readSpaceInventory(service: PluginService) {
-    // A preview reads the account inventory without reconciling local bindings.
-    const inventory = await service.personal.execute('space list', {});
-    if (!inventory.ok) throw new ReadFailure({ ...failure(inventory.status, 'Space inventory is unavailable'),
-        error: inventory.error ?? { message: 'Space inventory is unavailable' } });
-    const denied = new Map<string, string>();
-    const spaces = completeSpaceList(inventory.data, denied);
-    if (!spaces) invalidResponse('The available Space list is incomplete');
-    return { spaces, denied };
-}
-
-export async function readSpaceOverview(service: PluginService, spaceId: string, name: string, revision: number, limit = 10, signal?: AbortSignal) {
-    const accessRevision = service.spaceAccess.revision;
-    const check = () => {
-        if (revision !== service.config.revision)
-            throw new ReadFailure(failure('UNAVAILABLE', 'Cloud connection changed during the request'));
-        if (service.spaceAccess.invalidated(accessRevision, [spaceId]))
-            throw new ReadFailure(failure('FORBIDDEN', 'Space access changed during the request'));
-    };
-    check();
-    const [metadata, preview] = await Promise.all([
-        service.cloud.call('get/space', { space_id: spaceId }, {}, { signal }),
-        spaceTopicPage(service, spaceId, 1, limit, check, { signal }),
-    ]);
-    check();
-    const topics: Record<string, unknown>[] = preview.topic_detail_list;
-    return {
-        spaceId,
-        name: typeof metadata.space_name === 'string' ? metadata.space_name : name,
-        instructions: typeof metadata.instructions === 'string' ? metadata.instructions : '',
-        topicCount: preview.total,
-        topics: topics.map(topic => ({
-            id: topic.id,
-            name: typeof topic.topic_name === 'string' ? topic.topic_name : '',
-            updatedAt: typeof topic.update_time === 'string' ? topic.update_time : null,
-            summary: typeof topic.topic_summary === 'string' ? topic.topic_summary : '',
-        })),
-        observedUserIds: observedUserIds(topics),
-        boundOnThisDevice: currentBindings(service).some(binding => binding.spaceId === spaceId),
-    };
-}
-
-export async function showSpace(service: PluginService, input: Record<string, unknown>, hostContext?: unknown): Promise<PersonalResult> {
-    if (!input || typeof input !== 'object' || Object.keys(input).some(key => key !== 'target')
-        || typeof input.target !== 'string' || !input.target.trim())
-        return failure('INVALID_INPUT', 'Provide a Space ID or exact name');
-    const target = input.target.trim();
-    const revision = service.config.revision;
-    if (hostContext !== undefined && !await service.projectContext(hostContext))
-        return failure('CONTEXT_MISSING', 'The originating user turn is unavailable');
-    try {
-        const { spaces, denied } = await readSpaceInventory(service);
-        if (hostContext !== undefined && !await service.projectContext(hostContext))
-            return failure('CONTEXT_MISSING', 'The originating user turn is unavailable');
-        if (revision !== service.config.revision)
-            return failure('UNAVAILABLE', 'Cloud connection changed during the request');
-        if (denied.has(target) || spaces.has(target) && service.spaceAccess.blocked(target))
-            return failure('FORBIDDEN', 'The Space is not accessible with the current cloud connection');
-        const candidates = [...spaces].filter(([id, name]) => !service.spaceAccess.blocked(id)
-            && (spaces.has(target) ? id === target : name === target)).map(([spaceId, name]) => ({ spaceId, name }));
-        if (!candidates.length) return failure('NOT_FOUND', 'No accessible Space matches the ID or exact name');
-        if (candidates.length > 1) return { ok: true, status: 'AMBIGUOUS', data: { candidates }, error: null };
-
-        const { spaceId, name } = candidates[0]!;
-        const accessRevision = service.spaceAccess.revision;
-        const overview = await readSpaceOverview(service, spaceId, name, revision);
-        const project = hostContext === undefined ? undefined : await service.projectSpacesDialog({ context: hostContext });
-        if (project && !project.ok) return { ...project, data: null };
-        if (revision !== service.config.revision) return failure('UNAVAILABLE', 'Cloud connection changed during the request');
-        if (service.spaceAccess.invalidated(accessRevision, [spaceId]))
-            return failure('FORBIDDEN', 'Space access changed during the request');
-        return { ok: true, status: 'FOUND', data: { ...overview,
-            boundToCurrentProject: project?.data ? project.data.spaces.some(space => space.spaceId === spaceId) : null,
-        }, error: null };
-    } catch (error) {
-        return operationFailure(error, service.error(error));
-    }
-}
-
 function currentBindings(service: PluginService) {
-    return service.store.rows(`SELECT DISTINCT b.spaceId, b.boundAt, a.agentType, p.id AS projectId, p.name, p.root
+    service.store.syncCodexPrimaryRoots();
+    return service.store.rows(`SELECT DISTINCT b.spaceId, b.boundAt, a.agentType, p.id AS projectId, p.name, a.localName, p.root
         FROM bindings b JOIN project_agents a ON a.id=b.objectId JOIN projects p ON p.id=a.projectId
         WHERE b.connectionId=? AND b.spaceId IS NOT NULL AND NOT space_suspended(b.spaceId)
-        AND (a.agentType<>'codex-cli' OR p.id LIKE 'codex-project:%') AND (a.agentType<>'antigravity-app' OR p.id LIKE 'antigravity-project:%') ORDER BY p.root, p.id, a.agentType, b.spaceId`, service.store.connectionId());
+        AND p.id NOT GLOB 'codex-project:saved:*'
+        AND (a.agentType<>'codex-cli' OR p.id LIKE 'codex-project:%' OR p.id LIKE 'codex-cli-project:%')
+        AND (a.agentType<>'antigravity-app' OR p.id LIKE 'antigravity-project:%') ORDER BY p.root, p.id, a.agentType, b.spaceId`, service.store.connectionId());
 }
 
 export function memoryFilters(service: PluginService) {
@@ -121,8 +32,9 @@ export function memoryFilters(service: PluginService) {
     for (const row of currentBindings(service)) {
         const id = String(row.projectId), agent = String(row.agentType);
         agents.add(agent);
-        const project = projects.get(id) ?? { id, name: String(row.name), root: String(row.root), agent_types: [] };
+        const project = projects.get(id) ?? { id, name: String(row.localName ?? row.name), root: String(row.root), agent_types: [] };
         if (!project.agent_types.includes(agent)) project.agent_types.push(agent);
+        if (project.agent_types.length > 1) project.name = String(row.name);
         projects.set(id, project);
         spaceBindings.push({ space_id: String(row.spaceId), project_id: id, agent_type: agent });
     }
@@ -204,6 +116,44 @@ export async function topicScope(service: PluginService, params: URLSearchParams
     return { spaces, etag };
 }
 
+type TopicRead = { controller: AbortController; result: ReturnType<typeof readPage>; readers: number };
+const topicReads = new WeakMap<PluginService, Map<string, TopicRead>>();
+
+// Only pool concurrent Viewer reads. A second tab may still need a page after
+// the first tab has navigated away. Each scoped caller revalidates its own tag.
+async function viewerTopicPage(service: PluginService, params: URLSearchParams, spaceId: string, page: number, size: number,
+    signal: AbortSignal | undefined, etag?: string) {
+    const selector = { space_id: spaceId, ...dateSelector(params) };
+    if (!signal) return readPage(service, selector, page, size, spaceId);
+    signal.throwIfAborted();
+    let reads = topicReads.get(service);
+    if (!reads) topicReads.set(service, reads = new Map());
+    const key = JSON.stringify([service.store.connectionId(), service.config.revision, service.spaceAccess.revision,
+        etag, params.get('agent'), params.get('project'), selector, page, size]);
+    let read = reads.get(key);
+    if (!read) {
+        const controller = new AbortController();
+        read = { controller, result: readPage(service, selector, page, size, spaceId, controller.signal), readers: 0 };
+        reads.set(key, read);
+    }
+    read.readers++;
+    const leave = () => {
+        if (--read.readers === 0) {
+            reads.delete(key);
+            if (signal.aborted) read.controller.abort();
+        }
+    };
+    signal.addEventListener('abort', leave, { once: true });
+    try {
+        const data = await read.result;
+        signal.throwIfAborted();
+        return data;
+    } finally {
+        signal.removeEventListener('abort', leave);
+        if (!signal.aborted) leave();
+    }
+}
+
 export async function scopedTopics(service: PluginService, params: URLSearchParams, etag: string, signal: AbortSignal) {
     const { page, size } = pageRequest(params);
     const spaceId = params.get('space_id')?.trim();
@@ -214,7 +164,7 @@ export async function scopedTopics(service: PluginService, params: URLSearchPara
     const current = async () => (await topicScope(service, params))?.etag === etag;
     let data;
     try {
-        data = await readPage(service, { space_id: spaceId, ...dateSelector(params) }, page, size, spaceId, signal);
+        data = await viewerTopicPage(service, params, spaceId, page, size, signal, etag);
     } catch (error) {
         signal.throwIfAborted();
         const status = object(error).httpStatus;
@@ -231,14 +181,13 @@ export async function scopedTopics(service: PluginService, params: URLSearchPara
 
 async function accountTopics(service: PluginService, params: URLSearchParams, signal?: AbortSignal) {
     const { page, size } = pageRequest(params);
-    const dates = dateSelector(params);
     const spaceId = params.get('space_id')?.trim();
     if (spaceId === '') throw new Error('Select a Space');
     if (spaceId) {
         const matches = bindingFilter(params);
         if (matches && !currentBindings(service).some(row => row.spaceId === spaceId && matches(row)))
             return { topic_detail_list: [], total: 0, current: page, size, pages: 0 };
-        const data = await readPage(service, { space_id: spaceId, ...dates }, page, size, spaceId, signal);
+        const data = await viewerTopicPage(service, params, spaceId, page, size, signal);
         verifyPage(data.topic_detail_list, spaceId);
         return data;
     }
@@ -249,7 +198,7 @@ async function accountTopics(service: PluginService, params: URLSearchParams, si
     const access = service.spaceAccess.revision;
     const spaces = new Map(scope.spaces.map(space => [space.space_id, space]));
     const ids = [...spaces.keys()];
-    const data = await topicPage(service, ids, page, size, { dates, signal });
+    const data = await topicPage(service, ids, page, size, { dates: dateSelector(params), signal });
     if (revision !== service.config.revision || service.spaceAccess.invalidated(access, ids))
         throw new Error('Space access changed; refresh the memory list');
     return { ...data, topic_detail_list: data.topic_detail_list.map(topic => ({ ...topic, ...spaces.get(topic.space_id) })) };

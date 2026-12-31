@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
-import { sourceRow } from '../../_shared/transcript.ts';
+import { messageMetadata, sourceRow } from '../../_shared/transcript.ts';
+import { executionMessage } from '../messages.ts';
 import { guidanceStart, memoryGuidance } from '../../_shared/memory-guidance.ts';
 import { randomUUID } from 'node:crypto';
 import { userInputText } from '../../_shared/user-input.ts';
@@ -118,13 +119,33 @@ export default function extension(pi:API, send?:Send, bashFactory?:BashFactory,i
  });
  // message_end precedes persistence; agent_settled captures the final durable row.
  for(const name of ['message_end','tool_execution_start','tool_execution_end']) {
-  pi.on(name,async(event,ctx)=>{await replay(ctx);if(name==='tool_execution_end'&&typeof event.toolCallId==='string')calls.delete(callKey(ctx.sessionManager.getSessionId(),event.toolCallId));});
+  pi.on(name,async(event,ctx)=>{
+   await replay(ctx);
+   const sid=ctx.sessionManager.getSessionId(),{toolCallId,parentToolCallId,toolName}=event;
+   if(name==='message_end'||typeof toolCallId!=='string'||!toolCallId)return;
+   const end=name==='tool_execution_end';
+   if(end)calls.delete(callKey(sid,toolCallId));
+   // Nested executions have no standalone durable rows. Their live parent, never
+   // the most recent input, establishes which turn owns their arguments and result.
+   if(typeof parentToolCallId!=='string'||!parentToolCallId||typeof toolName!=='string')return;
+   const parent=calls.get(callKey(sid,parentToolCallId)),b=get(ctx);
+   if(!parent||b.turns.get(sid)!==parent.key)return;
+   const ids=seen.get(sid)!,id='nested:'+JSON.stringify([parent.key,parentToolCallId,toolCallId]);
+   const sourceId=id+(end?':end':':start');
+   if(ids.has(sourceId)||end&&(!ids.has(id+':start')||event.result===undefined))return;
+   const raw=sourceRow(event);
+   const body=executionMessage({...raw,type:name});
+   if(!body)return;
+   const nested=messageMetadata({...body,parentToolCallId},raw);
+   ids.add(sourceId);
+   await b.trace(sid,{type:name,message:nested},sourceId,nested,parent.key);
+  });
  }
- pi.on('agent_settled',async(_event,ctx)=>{
+ pi.on('agent_settled',async(event,ctx)=>{
   const b=get(ctx),sid=ctx.sessionManager.getSessionId();
   await replay(ctx);
   const key=b.turns.get(sid);
-  await b.dispatch(sid,'turn-end',undefined,key);
+  await b.dispatch(sid,'turn-end',undefined,key,undefined,event.aborted===true?'aborted':undefined);
   contexts.delete(sid);
   for(const [id,call] of calls)if(call.sid===sid)calls.delete(id);
  });

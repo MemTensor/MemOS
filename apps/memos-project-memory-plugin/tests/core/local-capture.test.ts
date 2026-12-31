@@ -202,7 +202,7 @@ test('failed automatic creation and failed recall cannot erase turns or upload p
     assert.equal(service.store.batches().length,0);
 });
 
-test('replacing a detached Space cannot inherit the earlier live batch or automatic history',async t=>{
+test('a replacement Space cannot inherit a turn in progress during unbind',async t=>{
     const {service,identity}=fixture(t);
     const {uploads,call}=captureUploads();
     service.cloud.call=call;
@@ -214,8 +214,30 @@ test('replacing a detached Space cannot inherit the earlier live batch or automa
     await service.bindProject({agentType:identity.agentType,root:identity.cwd,spaceId:'other'});
     await service.sync();
     assert.equal(service.store.rows('SELECT * FROM traces').length,2);
-    assert.equal(service.store.rows('SELECT * FROM auto_history_jobs').length,0);
+    assert.equal(service.store.row('SELECT phase FROM auto_history_jobs')?.phase,'done');
     assert.deepEqual(uploads,[]);
+});
+
+test('after A is detached only never-assigned turns go to B',async t=>{
+    const {service,identity}=fixture(t);
+    const {uploads,call}=captureUploads();
+    service.cloud.call=call;
+    const store=service.store;
+    const a=store.bindProject('A',identity.cwd,'created',service.config.value.baseUrl,identity.agentType);
+    const session=store.registerSession(identity);
+    const append=(key:string)=>{
+        const time=new Date().toISOString();
+        store.startTurn(session.id,key);
+        store.capture(session.id,['user','assistant'].map(role=>({sourceId:key+role,nativeTurnId:key,raw:{role,content:key+role,timestamp:time}})));
+        store.finalizeTurn(session.id,key,time);
+    };
+    append('owned');
+    store.unbind(a.scopeId,'created');
+    append('unassigned');
+    await service.bindProject({agentType:identity.agentType,root:identity.cwd,spaceId:'other'});
+    await service.sync();
+    assert.deepEqual(uploads.flatMap(u=>u.messages.map(m=>m.content)),['unassigneduser','unassignedassistant']);
+    assert.equal(store.row("SELECT COUNT(*) n FROM batch_deliveries WHERE spaceId='other'")?.n,1);
 });
 
 test('an offline hook without a native turn ID finishes its own prompt, never a later live prompt', async t=>{
@@ -254,12 +276,13 @@ for (const early of [true,false]) test('mixed offline prompt and unkeyed online 
     assert.deepEqual(groups[0]!.traces.map(r=>(r.message as {role:string}).role),['user','assistant']);
 });
 
-test('delayed receipts without chat_time respect a legacy pause at original ingress',async t=>{
+test('delayed receipts without chat_time respect a closed pause at original ingress',async t=>{
     const {service,identity}=fixture(t);
     const {uploads,call}=captureUploads();service.cloud.call=call;
     service.store.bindProject('A',identity.cwd,'created',service.config.value.baseUrl,identity.agentType);
-    const start=Date.now(), createdAt=new Date(start).toISOString();
-    service.config.value.uploadPauses = [{ start, end: start + 1 }];
+    service.configure({paused:true});
+    const createdAt=new Date().toISOString();
+    await new Promise(r=>setTimeout(r,10));service.configure({paused:false});
     for(const role of ['user','assistant']){
         const input=record(role);
         await service.recoverTrace({...identity,event:role==='user'?'turn-start':'turn-end',raw:{createdAt},
@@ -304,13 +327,13 @@ test('session-start creation remembers the first actual prompt while the cloud c
     assert.deepEqual(uploads.map(u=>u.messages.map(m=>m.content)),[['user text','assistant text']]);
 });
 
-test('replacement suppresses only its own backfill, then an additional target gets its normal job',async t=>{
+test('a replacement and additional Space can both scan for unassigned history',async t=>{
     const {service,identity}=fixture(t);
     const scope=service.store.bindProject('A',identity.cwd,'created',service.config.value.baseUrl,identity.agentType);
     service.store.unbind(scope.scopeId,'created');
     for(const target of ['other','third']) service['automatic'].bind(scope.scopeId,target,
         ()=>service.store.bind(scope.scopeId,target,service.config.value.baseUrl));
-    assert.deepEqual(service.store.rows('SELECT spaceId FROM auto_history_jobs').map(row=>row.spaceId),['third']);
+    assert.deepEqual(service.store.rows('SELECT spaceId FROM auto_history_jobs ORDER BY id').map(row=>row.spaceId),['other','third']);
 });
 
 test('QwenWork native tool ownership is identical after recovery',async t=>{

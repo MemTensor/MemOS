@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { accountSpaces, configureAgent, PluginService } from '../helpers/configured-service.ts';
 
-test('native ChatGPT projects isolate capture, Viewer, search, and uploads even with a shared working directory', async t => {
+test('different Desktop primaries isolate capture, Viewer, search, and uploads even when the sessions share a cwd', async t => {
     const home = await mkdtemp(join(tmpdir(), 'memos-codex-project-'));
     const roots = join(home, '.codex/sessions'), cwd = join(home, 'repo');
     await mkdir(roots, { recursive: true });
@@ -15,7 +15,9 @@ test('native ChatGPT projects isolate capture, Viewer, search, and uploads even 
     t.after(async () => { await service.stop(); db.close(); await rm(home, { recursive: true, force: true }); });
     db.exec('CREATE TABLE settings(scope TEXT, key TEXT, value TEXT, PRIMARY KEY(scope,key))');
     const put = (key: string, value: unknown) => db.prepare("INSERT OR REPLACE INTO settings VALUES('global',?,?)").run(key, JSON.stringify(value));
-    put('local-projects', { a: {name:'Design',rootPaths:[cwd]}, b: {name:'Research',rootPaths:[]} });
+    const other = join(home,'research');
+    await mkdir(cwd); await mkdir(other);
+    put('local-projects', { a: {name:'Design',rootPaths:[cwd]}, b: {name:'Research',rootPaths:[other,cwd]} });
     const assign = (a = 'a') => put('thread-project-assignments', { one:{projectKind:'local',projectId:a}, two:{projectKind:'local',projectId:'b'}, outside:{projectKind:'local',projectId:'a'} });
     assign();
     put('projectless-thread-ids', ['outside']);
@@ -45,7 +47,7 @@ test('native ChatGPT projects isolate capture, Viewer, search, and uploads even 
         ];
         await writeFile(join(roots,'rollout-'+id+'.jsonl'),events.map((event,index)=>JSON.stringify({...event,timestamp:new Date(Date.parse(at)+index).toISOString()})).join('\n')+'\n');
     }
-    await service.captureCodex(true,false);
+    await service.codex.flush(true);
     const index = await service.sessionIndex();
     const sessions = new Map(index.sessions.map(s=>[s.nativeSessionId,s]));
     assert.equal(sessions.get('one')?.projectId, a.id);

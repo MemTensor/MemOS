@@ -1,3 +1,5 @@
+import { object } from '../adapters/_shared/transcript.ts';
+import { historyLimits, shiftCalendarMonths } from '../config/config.ts';
 import { failure, operationFailure } from '../cloud/errors.ts';
 import type { PersonalResult } from '../cloud/personal.ts';
 import type { MemoryScope } from '../storage/memory-scopes.ts';
@@ -10,15 +12,22 @@ export async function taskStatus(service: PluginService, input: Record<string, u
         return failure('INVALID_INPUT', 'Provide a valid task_id');
 
     // Explicit CLI and MCP submissions share a ledger. Automatic uploads have their own receipts.
-    const receipts = service.store.rows(`SELECT scopeId,connectionId,spaceId FROM mcp_submissions
+    const cutoff = shiftCalendarMonths(new Date(),-historyLimits.months);
+    const receipts = service.store.rows(`SELECT scopeId,connectionId,spaceId,createdAt>=? AS valid FROM mcp_submissions
         WHERE taskId=? AND status='accepted'
-        UNION SELECT b.objectId,d.connectionId,d.spaceId FROM batch_deliveries d
-        JOIN batches b ON b.id=d.batchId WHERE d.taskId=?`, task_id, task_id);
+        UNION SELECT b.objectId,d.connectionId,d.spaceId,
+            coalesce(d.acceptedAt,nullif(d.enqueuedAt,0),unixepoch(b.createdAt)*1000)>=? FROM batch_deliveries d
+        JOIN batches b ON b.id=d.batchId WHERE d.taskId=?`, cutoff.toISOString(),task_id,cutoff.getTime(),task_id);
     if (!scope?.spaceIds.length || !assertBindings) {
         if (receipts.length) return failure('NOT_BOUND', 'No usable project Space binding');
-        return service.personal.execute('status', input);
+        const result = await service.personal.execute('status', input);
+        // An aged-out project receipt must not expose a project task via the personal route.
+        const payload = object(object(result.data).data);
+        if (payload.space_id || object(payload.memory_views).project)
+            return failure('NOT_BOUND', 'No usable project Space binding');
+        return result;
     }
-    const owned = receipts.filter(row => row.scopeId === scope.id && row.connectionId === scope.connectionId);
+    const owned = receipts.filter(row => row.valid && row.scopeId === scope.id && row.connectionId === scope.connectionId);
     const spaceId = owned[0]?.spaceId;
     if (owned.length !== 1 || typeof spaceId !== 'string' || !scope.spaceIds.includes(spaceId))
         return failure('OUT_OF_SCOPE', 'Task ownership could not be verified');

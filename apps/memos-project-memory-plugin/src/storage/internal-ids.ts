@@ -5,6 +5,9 @@ import type { DatabaseSync } from 'node:sqlite';
 type Kind = 'source' | 'turn' | 'connection';
 const prefixes: Record<Kind, string> = { source: 'src1_', turn: 'turn1_', connection: 'conn1_' };
 
+const idSchema = `(kind TEXT NOT NULL, key TEXT NOT NULL, originalValue TEXT NOT NULL,
+    PRIMARY KEY(kind,key))`;
+
 /** Hash the complete identity. Keep the Codex trace namespace used by source routing. */
 export function internalId(kind: Kind, value: string): string {
     if (Buffer.byteLength(value, 'utf8') <= 60) return value;
@@ -18,9 +21,7 @@ export class InternalIds {
     private hasAliases: boolean;
     constructor(db: DatabaseSync, writable: boolean) {
         this.db = db;
-        if (writable) db.exec(`CREATE TABLE IF NOT EXISTS internal_id_values(
-            kind TEXT NOT NULL, key TEXT NOT NULL, originalValue TEXT NOT NULL,
-            PRIMARY KEY(kind,key), UNIQUE(kind,originalValue))`);
+        if (writable) db.exec(`CREATE TABLE IF NOT EXISTS internal_id_values${idSchema}`);
         this.hasAliases = !!db.prepare("SELECT 1 FROM sqlite_master WHERE name='internal_id_values'").get();
         db.function('source_key', { deterministic: true }, value => value == null ? null : internalId('source', String(value)));
         db.function('turn_key', { deterministic: true }, value => value == null ? null : internalId('turn', String(value)));
@@ -42,7 +43,28 @@ export class InternalIds {
         }
         return result;
     }
+    private removeOriginalIndex() {
+        const db = this.db;
+        if (!db.prepare(`SELECT 1 FROM pragma_index_list('internal_id_values') i WHERE i.origin='u'
+            AND (SELECT group_concat(name, ',' ORDER BY seqno) FROM pragma_index_info(i.name))='kind,originalValue'`).get()) return;
+        // The key is deterministic. Keep rowids stable for the metadata pruning cursor.
+        if (db.isTransaction) return;
+        try {
+            db.exec(`BEGIN IMMEDIATE;
+                CREATE TABLE internal_id_values_new${idSchema};
+                INSERT INTO internal_id_values_new(rowid,kind,key,originalValue)
+                    SELECT rowid,kind,key,originalValue FROM internal_id_values;
+                DROP TABLE internal_id_values;
+                ALTER TABLE internal_id_values_new RENAME TO internal_id_values;
+                COMMIT`);
+        } catch (error) {
+            if (db.isTransaction) db.exec('ROLLBACK');
+            // The old schema remains usable. Retry this optional optimization on next startup.
+            process.stderr.write(`Internal ID index migration deferred: ${String(error)}\n`);
+        }
+    }
     migrate(path: string) {
+        this.removeOriginalIndex();
         const targets: Array<[string, string, Kind]> = [
             ['traces', 'sourceId', 'source'], ['codex_event_meta', 'sourceId', 'source'],
             ['codex_event_sources', 'sourceId', 'source'], ['turns', 'nativeKey', 'turn'],

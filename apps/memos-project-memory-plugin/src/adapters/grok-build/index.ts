@@ -1,5 +1,5 @@
 import { basename, dirname, isAbsolute } from 'node:path';
-import { runHook } from '../_shared/hooks.ts';
+import { runGrokHook } from './capture.ts';
 import { hostShellHook } from '../_shared/shell.ts';
 import { object, textField, transcriptLines } from '../_shared/transcript.ts';
 import { nativeToolTurn } from './identity.ts';
@@ -25,7 +25,7 @@ export async function grokToolTurn(raw:Record<string,any>,env:NodeJS.ProcessEnv=
  return owner;
 }
 
-if(import.meta.main)await runHook('grok-build',async(name,input)=>{
+if(import.meta.main)await runGrokHook(async(name,input)=>{
  const raw=object(input),command=textField(object(raw.toolInput),'command');
  if(typeof raw.toolName==='string'&&raw.toolName.startsWith('memos__')){
   const turn=/^pre_?tool_?use$/i.test(name)?await grokToolTurn(raw).catch(()=>undefined):undefined;

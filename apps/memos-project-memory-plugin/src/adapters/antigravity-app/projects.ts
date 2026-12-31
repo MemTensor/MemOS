@@ -52,6 +52,9 @@ export function antigravityProjects(home = homedir()) {
     }
     return {
         list, project, lookup, session: (id:string) => lookup(id)?.project,
-        available: () => !!statSync(database,{throwIfNoEntry:false})?.isFile(),
+        available: () => {
+            try { return !!statSync(database,{throwIfNoEntry:false})?.isFile(); }
+            catch { return false; }
+        },
     };
 }

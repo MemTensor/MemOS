@@ -1,33 +1,34 @@
+import { cursorMetadata } from '../cursor-cli/source.ts';
+import { harnessMessage } from '../deepseek-harness/history.ts';
+import { executionMessage } from '../pi/messages.ts';
+import { withoutPrimeContext } from '../prime-agent/messages.ts';
+import { codexMessage, codexMetadata } from '../codex-cli/messages.ts';
+import { normalizeClaudeMessage } from '../claude-code/server-tools.ts';
 import type { Message, TraceInput } from '../types.ts';
 import { asMessage, messageMetadata, object } from './transcript.ts';
 import { withoutReasoning } from './reasoning.ts';
+import { internalDroidRecord } from '../factory-droid/hooks.ts';
 import { internalKimiRecord, normalizeKimiRecord } from '../kimi-code/wire.ts';
-import { normalizeWorkBuddyRecord } from '../workbuddy/normalize.ts';
+import { internalClaudeRecord } from '../claude-code/compaction.ts';
+import { internalCodeBuddyRecord } from '../codebuddy-cli/hooks.ts';
+import { internalQwenWorkRecord } from '../qwenwork-cn/engine.ts';
+import { internalQwenRecord } from '../qwen-code/hooks.ts';
+import { grokMessage, internalGrokRecord } from '../grok-build/transcript.ts';
+import { internalDcodeRecord } from '../deepagents-dcode/hooks.ts';
+import { internalWorkBuddyRecord, normalizeWorkBuddyRecord, workBuddyMetadata } from '../workbuddy/normalize.ts';
 
 /** Host-generated context is not evidence of a prompt, answer or turn boundary. */
 export function isInternalTranscriptRecord(agentType: string, raw: Record<string, unknown>): boolean {
   switch (agentType) {
-    case 'claude-code':
-      return raw.type === 'api-request-blob' || raw.type === 'user' && object(raw.message).role === 'user' && raw.isCompactSummary === true;
-    case 'workbuddy':
-    case 'codebuddy-cli': {
-      const data = object(raw.providerData);
-      if (data.startsNewUserRequest === true || data.isPtlRecovery || data.isMediaBodyRecovery) return false;
-      if (agentType === 'workbuddy') return raw.type === 'message' && raw.role === 'user' && data.isCompactInternal === true;
-      const role = raw.role ?? object(raw.message).role;
-      return role === 'user' && (data.isCompactInternal === true || data.isManualCompactCommand === true && data.startsNewUserRequest === false)
-        || role === 'assistant' && data.isCompactInternal === true && data.isSummary === true;
-    }
-    case 'qwenwork-cn': {
-      const update = object(raw.update ?? object(raw.params).update);
-      return raw.isCompactSummary === true || raw.type === 'system' && raw.subtype === 'compact_boundary'
-        || ['compaction_update','compaction_summary_chunk'].includes(String(update.sessionUpdate ?? raw.type));
-    }
+    case 'claude-code': return internalClaudeRecord(raw);
+    case 'workbuddy': return internalWorkBuddyRecord(raw);
+    case 'codebuddy-cli': return internalCodeBuddyRecord(raw);
+    case 'qwenwork-cn': return internalQwenWorkRecord(raw);
+    case 'qwen-code': return internalQwenRecord(raw);
+    case 'grok-build': return internalGrokRecord(raw);
+    case 'deepagents-dcode': return internalDcodeRecord(raw);
     case 'kimi-code': return internalKimiRecord(raw);
-    case 'qwen-code': return raw.type === 'system' && raw.subtype === 'chat_compression';
-    case 'grok-build': return raw.type === 'system' && raw.subtype === 'compact_boundary';
-    case 'factory-droid': return raw.type === 'compaction_state' || raw.type === 'session_compacted';
-    case 'deepagents-dcode': return object(object(raw.message).additional_kwargs ?? raw.additional_kwargs).lc_source === 'summarization';
+    case 'factory-droid': return internalDroidRecord(raw);
     default: return false;
   }
 }
@@ -37,30 +38,18 @@ export function normalizeTaskTrace(agentType: string, record: TraceInput): Trace
   if (isInternalTranscriptRecord(agentType, object(record.raw))) return;
   if (agentType === 'workbuddy') record = normalizeWorkBuddyRecord(record);
   if (agentType === 'kimi-code') record = normalizeKimiRecord(record);
-  const raw = object(record.raw), data = object(raw.data);
-  let message: Message | undefined;
-  let sourceId = record.sourceId;
   if (agentType === 'deepseek-harness') {
-    if (typeof object(raw.message).role === 'string') {
-      message = asMessage(raw);
-    } else if (raw.type === 'tool/call') {
-      message = toolCall(data.callId, data.name, data.arguments);
-    } else if (raw.type === 'user/message') {
-      message = asMessage(data);
-    } else if (raw.type === 'assistant/message' || raw.type === 'tool/result') {
-      message = asMessage(data.message ?? data);
-    } else if (!raw.type) {
-      message = asMessage(raw);
-    } else {
-      return undefined;
-    }
-    if (message?.role === 'user' && object(message.source).kind !== 'user') return undefined;
-    if (typeof message?.id === 'string') sourceId = `message:${message.id}`;
-  } else {
-    message = record.message ?? asMessage(raw);
-    if ((agentType === 'pi' || agentType === 'prime-agent') && typeof object(raw.message).role !== 'string') message = executionMessage(raw) ?? message;
+    const native = harnessMessage(record);
+    if (!native) return;
+    record = native;
   }
+  const raw = object(record.raw);
+  let message = record.message ?? asMessage(raw);
+  if (!message && agentType === 'codex-cli') message = codexMessage(raw);
+  if (!message && agentType === 'grok-build') message = grokMessage(raw);
+  if (agentType === 'pi' || agentType === 'prime-agent') message = executionMessage(raw) ?? message;
   if (!message) return undefined;
+  if (agentType === 'claude-code' || agentType === 'claude-cowork') message = normalizeClaudeMessage(message);
   const candidates = [raw, object(raw.message), object(raw.payload), object(raw.data), message];
   const source = message.source;
   if (candidates.some(value => isInjected({ ...value, source: value.source ?? source }))) return undefined;
@@ -80,38 +69,36 @@ export function normalizeTaskTrace(agentType: string, record: TraceInput): Trace
   if (agentType === 'prime-agent' && message.role === 'user') {
     message = { ...message, content: withoutPrimeContext(message.content) };
   }
-  message = messageMetadata(message, raw);
+  message = agentType === 'codex-cli' ? codexMetadata(message,raw) : messageMetadata(message,raw);
   // Keep only source evidence needed for identity, ordering and replay. A second
   // unfiltered body in raw would bypass the same boundary applied to message.
   const retainedRaw: Record<string, unknown> = {};
   for (const key of ['type', 'id', 'uuid', 'seq', 'createdAt', 'turn_id', 'turnId', 'generation_id', 'root_turn_id', 'parent_turn_id', 'hook_event_name', 'sourceOrdinal', 'sourcePart']) {
     if (['string', 'number'].includes(typeof raw[key])) retainedRaw[key] = raw[key];
   }
+  if (['UserPromptSubmit','Stop'].includes(String(raw.hook_event_name)) && typeof (raw.message_id ?? raw.messageId) === 'string')
+    retainedRaw.message_id = raw.message_id ?? raw.messageId;
   for (const key of ['data', 'payload', 'info']) {
     const value = object(raw[key]), metadata: Record<string, unknown> = {};
     for (const field of ['type', 'id', 'turn_id', 'root_turn_id', 'parent_turn_id']) {
       if (['string', 'number'].includes(typeof value[field])) metadata[field] = value[field];
     }
+    if (agentType === 'codex-cli' && typeof value.call_id === 'string') metadata.call_id = value.call_id;
     if (typeof object(value.item).type === 'string') metadata.item = { type: object(value.item).type };
     if (Object.keys(metadata).length) retainedRaw[key] = metadata;
   }
-  if (agentType === 'cursor-cli' && typeof raw.cursorReadKey === 'string' && /^[a-f0-9]{64}$/.test(raw.cursorReadKey)) retainedRaw.cursorReadKey = raw.cursorReadKey;
+  if (agentType === 'cursor-cli') cursorMetadata(raw, retainedRaw);
   if (Array.isArray(raw.bindCallIds)) retainedRaw.bindCallIds = raw.bindCallIds.filter((id: unknown) => typeof id === 'string');
   // Keep the distinction between literal stdout and an adapter-encoded object
   // without retaining another copy of the host response.
   if (message.role === 'tool') {
-    const output = agentType === 'workbuddy' && raw.type === 'function_call_result'
-      ? raw.output : raw.tool_response ?? raw.toolResult ?? raw.tool_output;
+    const output = raw.tool_response ?? raw.toolResult ?? raw.tool_output;
     if (typeof output === 'string' || output && typeof output === 'object') retainedRaw.toolOutputKind = typeof output;
     else if (raw.toolOutputKind === 'string' || raw.toolOutputKind === 'object') retainedRaw.toolOutputKind = raw.toolOutputKind;
   }
   retainedRaw.message = message;
-  if (agentType === 'workbuddy' && typeof raw.parentId === 'string') retainedRaw.parentId = raw.parentId;
-  if (agentType === 'workbuddy') {
-    if (typeof raw.status === 'string') retainedRaw.status = raw.status;
-    if (typeof raw.workBuddyEnd === 'string') retainedRaw.workBuddyEnd = raw.workBuddyEnd;
-  }
-  return { ...record, sourceId, raw: retainedRaw, message };
+  if (agentType === 'workbuddy') workBuddyMetadata(raw, retainedRaw);
+  return { ...record, raw: retainedRaw, message };
 }
 
 export function isInjected(value: Record<string, unknown>): boolean {
@@ -133,29 +120,5 @@ function taskContent(content: unknown[]): unknown[] {
       return readable;
     }
     return part;
-  });
-}
-
-function toolCall(id: unknown, name: unknown, args: unknown): Message | undefined {
-  if (typeof id !== 'string' || typeof name !== 'string') return undefined;
-  return { role: 'assistant', content: '', tool_calls: [{ id, type: 'function', function: { name, arguments: typeof args === 'string' ? args : JSON.stringify(args) } }] };
-}
-
-/** Pi/Prime emit tool execution events outside message envelopes. */
-export function executionMessage(raw: Record<string, unknown>): Message | undefined {
-  if (raw.type === 'tool_execution_start') return toolCall(raw.toolCallId, raw.toolName, raw.args);
-  if (raw.type !== 'tool_execution_end') return undefined;
-  const result = object(raw.result);
-  const content = result.content ?? raw.result ?? '';
-  return { role: 'tool', content: typeof content === 'string' || Array.isArray(content) ? content : JSON.stringify(content), tool_call_id: raw.toolCallId,
-    ...(raw.toolName !== undefined ? { name: raw.toolName } : {}), ...(raw.args !== undefined ? { tool_input: raw.args } : {}), ...(raw.isError !== undefined ? { isError: raw.isError } : {}) };
-}
-
-function withoutPrimeContext(content: Message['content']): Message['content'] {
-  const strip = (text: string) => text.replace(/\n*<memos-project-memory-context>[\s\S]*?<\/memos-project-memory-context>/g, '');
-  if (typeof content === 'string') return strip(content);
-  return content.map(part => {
-    const block = object(part);
-    return block.type === 'text' && typeof block.text === 'string' ? { ...block, text: strip(block.text) } : part;
   });
 }

@@ -1,4 +1,4 @@
-import { readFileSync, statSync } from 'node:fs';
+import { closeSync, constants, fstatSync, openSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { profiles } from '../registry.ts';
@@ -18,11 +18,17 @@ export function captureInstallation(agentType: string, home = homedir()) {
  if (!profile) return;
  try {
   const path = manifestPath(profile,home);
-  const manifest = JSON.parse(readFileSync(path, 'utf8'));
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
+  let manifest, info;
+  try {
+   info = fstatSync(fd);
+   if (!info.isFile()) return;
+   manifest = JSON.parse(readFileSync(fd, 'utf8'));
+  } finally { closeSync(fd); }
   if (manifest && typeof manifest === 'object' && !Array.isArray(manifest)
    && Object.keys(manifest).length > 0 && manifest.installed !== false) {
    const instant = Date.parse(manifest.installedAt);
-   return { installedAt: Number.isFinite(instant) ? new Date(instant).toISOString() : statSync(path).birthtime.toISOString() };
+   return { installedAt: Number.isFinite(instant) ? new Date(instant).toISOString() : info.birthtime.toISOString() };
   }
  } catch { return; }
 }

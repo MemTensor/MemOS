@@ -1,3 +1,6 @@
+import { ClaudeProjectHeaders, type ClaudeSource } from './claude-code/projects.ts';
+import { integrations } from './registry.ts';
+import { openCodeSource, openCodeSources } from './opencode/history.ts';
 import { createReadStream, type Dirent } from 'node:fs';
 import { readdir, readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
@@ -8,16 +11,18 @@ import { createZstdDecompress } from 'node:zlib';
 import { object } from './_shared/transcript.ts';
 import { workbuddyConfigDir } from './workbuddy/paths.ts';
 import { discoverDoubaoProjects } from './doubao-work/cache.ts';
+import { qwenWorkProjects } from './qwenwork-cn/projects.ts';
 import { discoverPrimeProjects } from './prime-agent/projects.ts';
 import { grokDesktopProjects, grokSessionDirectories } from './grok-build/projects.ts';
 
 export type Project = {
   name: string;
   root: string;
+  claudeSources?: ClaudeSource[];
   hostProjectId?: string;
   workspaceKey?: string;
   workspaceFile?: boolean;
-  bindingUnavailable?: 'no-directory' | 'multiple-directories' | 'shared-directory';
+  bindingUnavailable?: import('../storage/directory-identity.ts').DirectoryIssue | 'no-directory' | 'multiple-directories' | 'shared-directory';
 };
 
 async function entries(path: string): Promise<Dirent[]> {
@@ -88,9 +93,12 @@ export const isWorkBuddyTemporaryDirectory = (path: string) =>
   /(?:^|[\\/])WorkBuddy[\\/]\d{4}(?:-\d{2}){5}(?:[\\/]|$)/u.test(path);
 
 export async function discoverProjectCatalog(agentType: string, options: { home?: string } = {}): Promise<Project[] | undefined> {
+  const adapter = integrations.get(agentType);
+  if (adapter) return adapter.projects(options.home);
+  if (agentType === 'qwenwork-cn') return qwenWorkProjects(options.home);
   if (agentType === 'grok-build') return grokDesktopProjects(options.home);
   if (agentType === 'doubao-work') return discoverDoubaoProjects(options);
-  if (agentType === 'opencode-v1' || agentType === 'opencode-v2') return openCodeProjects(options);
+  if (agentType === 'opencode-v1' || agentType === 'opencode-v2') return openCodeProjects(agentType,options);
   if (agentType !== 'workbuddy') return;
   const root = await workbuddyConfigDir(options.home);
   let db: DatabaseSync | undefined;
@@ -101,19 +109,20 @@ export async function discoverProjectCatalog(agentType: string, options: { home?
     const workspaces = new Map<string, Project>();
     for (const { path, name } of rows) if (typeof path === 'string' && isAbsolute(path) && !isWorkBuddyTemporaryDirectory(path)) {
       const root = resolve(path);
-      if (!workspaces.has(root)) workspaces.set(root, { root, name: typeof name === 'string' && name.trim() ? name.trim() : basename(root) || root });
+      if (!workspaces.has(root)) workspaces.set(root, { root, name: typeof name === 'string' ? name.trim() : '' });
     }
     return [...workspaces.values()];
   } catch { /* Older WorkBuddy versions only expose session directories. */ }
   finally { db?.close(); }
 }
 
-function openCodeProjects(options: { home?: string }): Project[] | undefined {
-  const data = options.home ? join(options.home, '.local/share') : process.env.XDG_DATA_HOME || join(homedir(), '.local/share');
+function openCodeProjects(agentType:string, options: { home?: string }): Project[] | undefined {
   let db: DatabaseSync | undefined;
   try {
-    db = new DatabaseSync(join(data, 'opencode', 'opencode.db'), { readOnly: true });
-    const table = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_v2'").get() ? 'session_v2' : 'session';
+    const source = openCodeSource(agentType,options);
+    if (!source) return [];
+    db = source.db;
+    const table = source.table;
     const sessions = db.prepare(`SELECT DISTINCT project_id,directory FROM ${table} WHERE parent_id IS NULL`).all();
     const projects: Project[] = [], known = new Set<string>(), knownRoots = new Set<string>();
     for (const row of db.prepare("SELECT id,name,worktree FROM project WHERE id<>'global' ORDER BY time_updated DESC,id").all()) {
@@ -122,7 +131,7 @@ function openCodeProjects(options: { home?: string }): Project[] | undefined {
       const differentDirectory = sessions.some(session => session.project_id === row.id && typeof session.directory === 'string' && resolve(session.directory) !== root);
       const sharedDirectory = sessions.some(session => session.project_id !== row.id && typeof session.directory === 'string' && resolve(session.directory) === root);
       const bindingUnavailable = differentDirectory ? 'multiple-directories' : sharedDirectory ? 'shared-directory' : undefined;
-      projects.push({ root, name: typeof row.name === 'string' && row.name.trim() ? row.name.trim() : basename(root), workspaceKey: row.id,
+      projects.push({ root, name: typeof row.name === 'string' ? row.name.trim() : '', workspaceKey: row.id,
         ...(bindingUnavailable ? { bindingUnavailable } : {}) });
       known.add(row.id); knownRoots.add(root);
     }
@@ -137,7 +146,7 @@ function openCodeProjects(options: { home?: string }): Project[] | undefined {
 }
 
 /** Discover existing host projects without starting agents or registering local state. */
-export async function discoverProjects(agentType: string, options: { home?: string } = {}): Promise<Project[]> {
+export async function discoverProjects(agentType: string, options: { home?: string; claudeHeaders?: ClaudeProjectHeaders } = {}): Promise<Project[]> {
   if (agentType === 'grok-build') return grokSessionDirectories(options);
   if (agentType === 'doubao-work') return discoverDoubaoProjects(options);
   if (agentType === 'prime-agent') return discoverPrimeProjects(options);
@@ -159,8 +168,7 @@ export async function discoverProjects(agentType: string, options: { home?: stri
   const fromHeaders = async (paths: string[], select: (row: Record<string, unknown>) => unknown) => {
     for (const path of paths) await fromHeader(path, select);
   };
-  // Claude and Pi group sessions by project directory. One valid header is
-  // enough to identify a directory; session enumeration belongs to history.
+  // For hosts without per-session source groups, one valid header identifies the directory.
   const fromDirectories = async (root: string, select: (row: Record<string, unknown>) => unknown) => {
     for (const entry of await entries(root)) {
       const path = join(root, entry.name);
@@ -171,7 +179,8 @@ export async function discoverProjects(agentType: string, options: { home?: stri
     }
   };
   if (agentType === 'claude-code') {
-    await fromDirectories(join(base('CLAUDE_CONFIG_DIR', '.claude'), 'projects'), row => row.cwd);
+    const paths = await files(join(base('CLAUDE_CONFIG_DIR', '.claude'), 'projects'), 1, name => name.endsWith('.jsonl'));
+    return (options.claudeHeaders ?? new ClaudeProjectHeaders()).scan(paths);
   } else if (agentType === 'qwenwork-cn') {
     await fromDirectories(join(home, '.qwenworkcn/projects'), row => row.type === 'user' ? row.cwd : undefined);
   } else if (agentType === 'copilot-cli') {
@@ -222,14 +231,7 @@ export async function discoverProjects(agentType: string, options: { home?: stri
     await fromDirectories(join(base('PI_CODING_AGENT_DIR', '.pi/agent'), 'sessions'),
       row => row.type === 'session' ? row.cwd : undefined);
   } else if (agentType === 'opencode-v1' || agentType === 'opencode-v2') {
-    const data = options.home ? join(home, '.local/share') : process.env.XDG_DATA_HOME || join(home, '.local/share');
-    let db: DatabaseSync | undefined;
-    try {
-      db = new DatabaseSync(join(data, 'opencode', 'opencode.db'), { readOnly: true });
-      const table = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='session_v2'").get() ? 'session_v2' : 'session';
-      for (const row of db.prepare(`SELECT DISTINCT directory FROM ${table}`).all()) add(row.directory);
-    } catch { /* No database, an older schema or a temporarily locked host is unavailable. */ }
-    finally { db?.close(); }
+    for (const source of openCodeSources(agentType,options,isAbsolute)) add(source.cwd);
   }
   return [...projects.values()].sort((a, b) => a.root.localeCompare(b.root));
 }

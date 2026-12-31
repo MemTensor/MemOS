@@ -1,7 +1,7 @@
 import { cloudMessages } from '../../src/cloud/message-ids.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, writeFile, appendFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, writeFile, appendFile, rm } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { dirname, join } from 'node:path';
@@ -134,7 +134,7 @@ test('Cursor preserves third-party Skill reads and uploads unresolved calls with
   }
 });
 
-test('Cursor keeps legacy pause-overlapping rounds local after upgrade and exposes them to a later history selection', async t => {
+test('Cursor keeps pause-overlapping rounds local across restart and exposes them only to a later automatic history selection', async t => {
   const f = await fixture(t);
   const nativeTimes = new Map<string, string>();
   const timed = (role: string, text: string) => {
@@ -150,14 +150,13 @@ test('Cursor keeps legacy pause-overlapping rounds local after upgrade and expos
     await f.hook('stop', { status: 'completed' }, key);
   };
   await submit('crossing');
-  const pausedAt = Date.now();
+  f.service.configure({ paused: true });
   await finish('crossing');
   await submit('paused');
   await f.hook('stop', { status: 'completed' }, 'paused');
-  const configPath = f.service.config.path;
-  await writeFile(configPath, JSON.stringify({ ...JSON.parse(await readFile(configPath, 'utf8')), paused: true,
-    uploadPauses: [{ start: pausedAt }] }));
+  await f.service.sync();
   f.restart();
+  f.service.configure({ paused: false });
   await appendFile(f.path, line(timed('assistant', 'paused answer')) + line({ type: 'turn_ended', status: 'success' }));
   await f.service.sync();
   assert.equal(f.uploads.length, 0);
@@ -199,4 +198,32 @@ test('Cursor rolls back a failed finalization including Hook replacement and ret
   assert.equal(store.batches().length, 1);
   assert.equal(store.row('SELECT id FROM cursor_receipts'), undefined);
   assert.equal(traces().filter(row => JSON.parse(String(row.raw)).hook_event_name === 'afterAgentResponse').length, 0);
+});
+
+test('legacy Cursor associates partial shell output only with an interrupted call of the same generation', async t => {
+  const f=await fixture(t);
+  await f.hook('beforeSubmitPrompt',{prompt:'shell'});
+  await appendFile(f.path,line(native('user','shell')));
+  const shell=(id:string)=>({tool_name:'Shell',tool_use_id:id,tool_input:{command:'demo'}});
+  const interrupt=(id:string)=>f.hook('postToolUseFailure',{...shell(id),error_message:'Command was aborted',is_interrupt:true});
+  const output=(id:string)=>f.hook('afterShellExecution',{tool_use_id:id,command:'demo',output:'partial-'+id});
+  await output('first');await output('first');await interrupt('first');
+  await interrupt('second');await output('second');
+  await output('ok');await f.hook('postToolUse',{...shell('ok'),tool_output:'success'});
+  await output('unused');
+  await f.hook('afterShellExecution',{command:'demo',output:'unattributed'});
+  await f.hook('afterShellExecution',{tool_use_id:'other',command:'demo',output:'stale'},'old-turn');
+  await interrupt('other');
+  await appendFile(f.path,line(native('assistant','done'))+line({type:'turn_ended',status:'success'}));
+  await f.hook('stop',{status:'completed'});await f.service.sync();
+  const messages=f.service.store.batches()[0]!.messages;
+  assert.equal(messages.flatMap(m=>m.tool_calls??[]).length,4);
+  const results=messages.filter(m=>m.role==='tool');
+  assert.equal(results.length,4);
+  for(const id of ['first','second']){
+    const result=results.find(m=>m.tool_call_id===id)!;
+    assert.ok(String(result.content).includes('partial-'+id));
+    assert.ok(String(result.content).includes('Command was aborted'));
+  }
+  assert.doesNotMatch(JSON.stringify(results),/partial-ok|unused|unattributed|stale/);
 });

@@ -1,3 +1,4 @@
+import { initializeReceiptClock } from '../../storage/auxiliary-retention.ts';
 import type { AgentEvent, TraceInput } from '../types.ts';
 import { object, readTranscript, textField } from '../_shared/transcript.ts';
 import { normalizeTaskTrace } from '../_shared/task-trace.ts';
@@ -12,6 +13,7 @@ export class ClaudeCapture {
   constructor(store: Store) {
     this.store = store;
     store.db.exec('CREATE TABLE IF NOT EXISTS claude_receipts(id TEXT PRIMARY KEY,event TEXT NOT NULL,error TEXT)');
+    initializeReceiptClock(store.db, 'claude_receipts');
   }
   close() { this.closed = true; }
   private session(nativeId: string) {
@@ -19,7 +21,7 @@ export class ClaudeCapture {
     return row ? this.store.session(String(row.id)) : undefined;
   }
   private scope(event: AgentEvent) {
-    const session = this.session(event.nativeSessionId) ?? (event.parentNativeSessionId ? this.session(event.parentNativeSessionId) : undefined);
+    const session = this.store.sessionForEvent(event) ?? (event.parentNativeSessionId ? this.session(event.parentNativeSessionId) : undefined);
     return session ? this.store.memory.localSession(session) : this.store.memory.local('claude-code', event.cwd);
   }
   private enqueue(event: AgentEvent) {
@@ -33,7 +35,7 @@ export class ClaudeCapture {
     } };
     const id = JSON.stringify([event.nativeSessionId, event.nativeTurnId ?? event.turnKey, event.event, raw.hook_event_name, raw.tool_use_id]);
     if (typeof raw.transcript_path === 'string') this.store.db.prepare("UPDATE claude_receipts SET event=json_set(event,'$.raw.transcript_path',?) WHERE json_extract(event,'$.nativeSessionId')=? AND json_extract(event,'$.raw.transcript_path') IS NULL").run(raw.transcript_path, event.nativeSessionId);
-    this.store.db.prepare('INSERT INTO claude_receipts(id,event) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET event=excluded.event').run(id, JSON.stringify(receipt));
+    this.store.db.prepare('INSERT INTO claude_receipts(id,event,receivedAt) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET event=excluded.event').run(id, JSON.stringify(receipt), new Date().toISOString());
   }
   async context(event: AgentEvent, live = true) {
     if (event.event === 'turn-start') {

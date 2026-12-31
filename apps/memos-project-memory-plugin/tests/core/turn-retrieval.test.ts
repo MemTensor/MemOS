@@ -44,6 +44,26 @@ test('a submitted input searches with the current identity and injects the exist
     assert.equal(service.store.session(result.sessionId)!.overviewDelivered, 0);
 });
 
+test('changing the cloud username invalidates same-turn recall without changing the session', async t => {
+    const { service, event } = await setup(t);
+    const calls: string[] = [];
+    service.cloud.call = async (_endpoint, input) => {
+        const name = (input as {user_id:string}).user_id;
+        calls.push(name);
+        return { content: name } as any;
+    };
+    service.configure({ uploadUserId: 'Alice' });
+    const first = await service.event(event('one', 'question'));
+    service.configure({ uploadUserId: 'Bob' });
+    const trace = await service.event({ ...event('one'), event: 'trace-available' });
+    assert.ok(!trace.context?.includes('Alice'));
+    const next = await service.event(event('one', 'question'));
+    assert.equal(next.sessionId, first.sessionId);
+    assert.equal(next.conversationId, first.conversationId);
+    assert.equal(next.context, 'Bob');
+    assert.deepEqual(calls, ['Alice', 'Bob']);
+});
+
 test('one automatic recall retries twice and retains only the last redacted error outside the prompt', async t => {
     const { service, event } = await setup(t);
     let attempts = 0;
@@ -55,7 +75,7 @@ test('one automatic recall retries twice and retains only the last redacted erro
     assert.equal(result.retrieval?.status, 'UNAVAILABLE');
     assert.equal(result.retrieval?.error?.businessCode, 50003);
     assert.equal(result.retrieval?.error?.httpStatus, 503);
-    assert.match(result.retrieval!.error!.message, /temporary failure \[REDACTED\] 3/);
+    assert.match(result.retrieval!.error!.message, /HTTP 503$/);
     assert.equal(result.context, '');
     assert.equal(result.retrieval?.content, '');
     assert.deepEqual((await service.event(event('one', 'question'))).retrieval, result.retrieval);

@@ -18,49 +18,6 @@ async function fixture(t: test.TestContext) {
   return { home, cwd: home };
 }
 
-test('Codex labels every hook and upgrades an unlabeled installation without touching other tools', async t => {
-  const options = await fixture(t);
-  const path = join(options.home, '.codex/hooks.json');
-  const manifestPath = join(options.home, '.memos-project-memory/adapters/codex-cli.json');
-  const other = { hooks: [{ type: 'command', command: 'other', statusMessage: 'Another tool' }] };
-  await writeFile(path, JSON.stringify({ hooks: { PostToolUse: [other] } }));
-  await installAdapter('codex-cli', options);
-  const labels: Record<string, string> = {
-    SessionStart: 'Loading project context',
-    UserPromptSubmit: 'Recalling relevant memories',
-    PreToolUse: 'Linking commands to the current turn',
-    PostToolUse: 'Recording tool calls and results',
-    PreCompact: 'Saving context before compaction',
-    PostCompact: 'Updating context after compaction',
-    SubagentStop: 'Recording subagent activity',
-    Interrupt: 'Saving interrupted conversation',
-    Stop: 'Recording assistant response',
-    SessionEnd: 'Finalizing session history',
-  };
-  const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
-  const config = JSON.parse(await readFile(path, 'utf8'));
-  assert.deepEqual(Object.keys(manifest.entries).sort(), Object.keys(labels).sort());
-  for (const [event, label] of Object.entries(labels)) {
-    const hook = manifest.entries[event].hooks[0];
-    assert.equal(hook.statusMessage, 'MemOS CLI · ' + label);
-    assert.deepEqual(config.hooks[event].at(-1), manifest.entries[event]);
-    delete hook.statusMessage;
-    delete config.hooks[event].at(-1).hooks[0].statusMessage;
-  }
-  await writeFile(path, JSON.stringify(config));
-  await writeFile(manifestPath, JSON.stringify(manifest));
-  await installAdapter('codex-cli', options);
-  await installAdapter('codex-cli', options);
-  const updated = JSON.parse(await readFile(path, 'utf8')).hooks;
-  for (const [event, label] of Object.entries(labels)) {
-    const original = manifest.entries[event];
-    original.hooks[0].statusMessage = 'MemOS CLI · ' + label;
-    assert.deepEqual(updated[event], event === 'PostToolUse' ? [other, original] : [original]);
-  }
-  await uninstallAdapter('codex-cli', options);
-  assert.deepEqual(JSON.parse(await readFile(path, 'utf8')).hooks, { PostToolUse: [other] });
-});
-
 test('Codex owns one stdio MCP config block alongside hooks and preserves unrelated TOML on update/uninstall', async t => {
   const options = await fixture(t), path = join(options.home, '.codex/config.toml');
   const original = '# my comment\nmodel = "host-model"\n[mcp_servers.other]\ncommand = "other-server"\n';

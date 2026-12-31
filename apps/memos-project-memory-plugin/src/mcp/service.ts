@@ -1,6 +1,8 @@
 import { readSourceMessages } from '../server/personal.ts';
 import { taskStatus } from '../server/task-status.ts';
 import { entryPage } from '../server/list.ts';
+import { FileBusy } from '../server/file-io.ts';
+import type { SearchIdentity } from '../server/search-identity.ts';
 import type { PluginService } from '../server/service.ts';
 import { object } from '../adapters/_shared/transcript.ts';
 import { contextScope, invalidResponse, projectAccess, readDetail } from '../server/memory-access.ts';
@@ -19,16 +21,16 @@ export interface McpResult {
 const fail = (status: string, message: string, data: unknown = null): McpResult => ({ ok: false, status, data, error: { message } });
 const success = (data: unknown, status = 'OK'): McpResult => ({ ok: true, status, data, error: null });
 /** All hosts share this boundary. Only verified context, eight names and business args enter. */
-export async function executeMcpTool(service: PluginService, body: Record<string, unknown>): Promise<McpResult> {
+export async function executeMcpTool(service: PluginService, body: Record<string, unknown>, search?: SearchIdentity): Promise<McpResult> {
     if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).some(key => !['name', 'arguments', 'context'].includes(key)))
         return fail('INVALID_INPUT', 'Invalid MCP request');
     const inputArgs = body.arguments === undefined ? {} : body.arguments;
     const invalid = validateMcpCall(body.name, inputArgs);
     if (invalid)
         return fail('INVALID_INPUT', invalid);
-    if (service.spaceAccess.inFlight && !await service.spaceAccess.settle())
+    if (service.spaceAccess.inFlight && !await (search ? search.wait(() => service.spaceAccess.settle()) : service.spaceAccess.settle()))
         return fail('UNAVAILABLE', 'Cloud connection changed during the request');
-    const identity = await service.mcpContext(body.context);
+    const identity = await service.mcpContext(body.context, search);
     if (!identity)
         return { ok:false, status:'CONTEXT_MISSING', data:null, error:{ message:'Valid current host context is required', code:service.contextFailure(body.context, 'mcp') } };
     const args = inputArgs as Record<string, any>, name = String(body.name);
@@ -41,15 +43,18 @@ export async function executeMcpTool(service: PluginService, body: Record<string
     if (!scope?.spaceIds.length || scope.connectionId !== service.store.connectionId())
         return fail('NOT_BOUND', 'No usable project Space binding');
     const targets = args.space_id ? [args.space_id] : args.space_ids;
-    const { assertBindings, assertCurrentContext, readOwnedMemory } = projectAccess(service, scope, () => service.mcpContext(body.context), targets);
+    const { assertBindings, assertCurrentContext, readOwnedMemory } = projectAccess(service, scope, () => service.mcpContext(body.context, search), targets);
     const isAllowedSpace = (id: unknown) => typeof id === 'string' && scope.spaceIds.includes(id);
     try {
-        await assertCurrentContext();
+        // The identity above is still current unless a binding refresh intervened.
+        if (search && !service.spaceAccess.inFlight) assertBindings();
+        else await (search ? search.wait(assertCurrentContext) : assertCurrentContext());
         if (name === 'search_project_memory') {
             const spaces: string[] = args.space_ids ?? scope.spaceIds;
             if (!spaces.every(isAllowedSpace))
                 return fail('OUT_OF_SCOPE', 'Space is outside the current project');
-            const data = await service.cloud.callRaw('search/memory', { user_id: service.config.value.userId, query: args.query, space_ids: spaces, include_memory_view: ['project'] }, {}, { beforeSend: assertCurrentContext });
+            const data = await service.cloud.callRaw('search/memory', { user_id: service.config.value.uploadUserId, query: args.query, space_ids: spaces, include_memory_view: ['project'] }, {},
+                search ? service.searchCloudBudget(search, assertCurrentContext) : { beforeSend: assertCurrentContext });
             if (service.spaceAccess.inFlight) await service.spaceAccess.settle();
             assertBindings();
             if (!data.project_detail_list || typeof data.project_detail_list !== 'object' || Array.isArray(data.project_detail_list))
@@ -116,6 +121,7 @@ export async function executeMcpTool(service: PluginService, body: Record<string
         return await taskStatus(service, args, scope, assertBindings);
     }
     catch (error) {
+        if (error instanceof FileBusy) throw error;
         return operationFailure(error, service.error(error));
     }
 }

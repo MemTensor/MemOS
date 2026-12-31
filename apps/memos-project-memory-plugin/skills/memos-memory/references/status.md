@@ -20,7 +20,7 @@ The first `completed` can mean the cloud accepted the upload. A later `running` 
 
 ## Procedure
 
-1. Keep the actual receipt, operation, and destination scope. Match multiple tasks individually; do not mix automatic-upload tasks with user-requested writes.
+1. Keep the actual receipt, operation, and destination scope. Match multiple tasks individually; do not mix automatic-upload tasks with proactive-write tasks.
 2. Poll only when later work depends on completion, the user requests waiting, or confirmation is needed. Otherwise accurately report that processing continues.
 3. Follow service retry intervals or plugin scheduling. Avoid tight loops. After a reasonable wait, retain the pending state and task ID rather than adding the material again.
 4. Report terminal failures and unknown outcomes honestly. An unknown status value is not success.

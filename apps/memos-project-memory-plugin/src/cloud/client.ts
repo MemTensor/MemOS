@@ -1,3 +1,4 @@
+import type { LookupFunction } from 'node:net';
 import { PostPool, MemoryPools } from './search-pool.ts';
 import { setTimeout as delay } from 'node:timers/promises';
 import { connectionError, type Configuration } from '../config/config.ts';
@@ -33,6 +34,15 @@ export interface CloudFailure {
     responseBody: string | null;
     context: CloudContext;
 }
+// Classify untrusted response text locally. Never copy it into errors or diagnostics.
+export function quotaFailure(...values: unknown[]): boolean {
+    return values.some(value => typeof value === 'string' && /insufficient[_ ]quota|quota[_ ](exceeded|exhausted)|insufficient balance|额度(不足|已用完|耗尽)|余额不足/i.test(value));
+}
+
+export function safeBusinessCode(value: unknown): string | number | null {
+    return (typeof value === 'number' || typeof value === 'string') && /^-?[0-9]{1,12}$/.test(String(value)) ? value : null;
+}
+
 export function redactCloudText(text: string, apiKey: string): string {
     const key = apiKey.trim().replace(/^(?:Token|Bearer)\s+/i, '');
     // A rejected upload may echo all or part of a data URI in its error description.
@@ -61,7 +71,7 @@ export function retryAfter(response: Pick<Response, 'status' | 'headers'>): numb
     if (!Number.isNaN(ms)) return Math.min(7 * 24 * 60 * 60 * 1000, Math.max(0, ms));
 }
 
-export interface CloudBudget extends RequestBudget { beforeSend?: () => Promise<void> }
+export interface CloudBudget extends RequestBudget { beforeSend?: () => Promise<void>; lookup?: LookupFunction }
 
 // One deadline covers all attempts, backoff and permission checks. Never replay writes.
 export async function searchWithRetry<T>(pool: PostPool, budget: CloudBudget, lifetime: AbortSignal, attempt: (signal: AbortSignal) => Promise<T>): Promise<T> {
@@ -82,7 +92,7 @@ export async function searchWithRetry<T>(pool: PostPool, budget: CloudBudget, li
             const transient = kind === 'network' || kind === 'timeout'
                 || kind === 'http' && [408, 429, 500, 502, 503, 504].includes(httpStatus ?? 0);
             if (retries >= 2 || !transient || signal.aborted || String(businessCode) === '40305'
-                || /insufficient[_ ]quota|quota[_ ](exceeded|exhausted)|insufficient balance|额度(不足|已用完|耗尽)|余额不足/i.test([reason, message].join(' '))) throw error;
+                || quotaFailure(reason, message)) throw error;
             // Spread retries from simultaneous turns, respecting the server's minimum delay.
             const backoff = (httpStatus === 429 ? 1000 : 100) * 2 ** retries;
             const wait = Math.max(backoff, retryAfterMs ?? 0) + Math.random() * backoff;
@@ -132,17 +142,17 @@ export class CloudClient extends MemoryPools {
         return write ? writeOnce(this.writes, budget, this.lifetime.signal, send)
             : searchWithRetry(this.searches, budget, this.lifetime.signal, send);
     }
-    private async send<T>(endpoint: string, body: unknown, context: CloudContext, budget: RequestBudget,
+    private async send<T>(endpoint: string, body: unknown, context: CloudContext, budget: CloudBudget,
         projection: 'data' | 'structured' | 'envelope', admittedSignal?: AbortSignal): Promise<T> {
         const config = { ...this.config.value }, configurationError = connectionError(config);
         if (configurationError) throw Object.assign(new Error(configurationError), { uncertain: false });
         const { apiKey } = config, request = prepareRequest(config, endpoint, body), identity = { ...context };
-        let responseBody: string | null = null, httpStatus: number | null = null, businessCode: string | number | null = null, reason: string | undefined;
+        let httpStatus: number | null = null, businessCode: string | number | null = null, reason: string | undefined;
         let retryAfterMs: number | undefined;
         const report = (kind: CloudFailure['kind'], message: string) => this.report?.({
             endpoint, method: request.method, url: redactCloudText(request.url, apiKey),
             ...(reason ? { reason } : {}), kind, message: redactCloudText(message, apiKey), httpStatus, businessCode,
-            responseBody: responseBody === null ? null : redactCloudText(responseBody, apiKey), context: identity,
+            responseBody: null, context: identity,
         });
         let dispatched = false;
         try {
@@ -152,20 +162,18 @@ export class CloudClient extends MemoryPools {
             const pool = endpoint === 'search/memory' ? this.searches
                 : endpoint === 'add/message' ? (context.batchId ? this.uploads : this.writes) : undefined;
             const response = pool
-                ? await pool.post(request.url, request.headers, request.body, signal)
+                ? await pool.post(request.url, request.headers, request.body, signal, budget.lookup)
                 : await fetch(request.url, { method: request.method, headers: request.headers, body: request.body, redirect: 'error', signal });
             httpStatus = response.status;
             retryAfterMs = retryAfter(response);
-            responseBody = await response.text();
+            const responseBody = await response.text();
             let result: Record<string, any> | undefined;
-            try { const parsed = JSON.parse(responseBody); if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) result = parsed; } catch { /* Keep non-JSON gateway responses. */ }
-            if (typeof result?.code === 'number' || typeof result?.code === 'string') businessCode = result.code;
-            if (typeof result?.reason === 'string') reason = redactCloudText(result.reason, apiKey);
-            const description = result?.message ?? result?.msg;
-            const detail = typeof description === 'string' ? ': ' + description.slice(0, 2000) : '';
-            if (!response.ok) throw new CloudRequestError('MemOS ' + endpoint + ' HTTP ' + response.status + detail, 'http');
-            if (!result || typeof result.code !== 'number') throw new CloudRequestError('MemOS ' + endpoint + ' response format is invalid', 'response');
-            if (result.code !== 0) throw new CloudRequestError('MemOS ' + endpoint + ' business error ' + result.code + detail, 'business');
+            try { const parsed = JSON.parse(responseBody); if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) result = parsed; } catch { /* Never forward gateway text. */ }
+            businessCode = safeBusinessCode(result?.code);
+            if (quotaFailure(result?.reason, result?.message, result?.msg)) reason = 'insufficient_quota';
+            if (!response.ok) throw new CloudRequestError('MemOS ' + endpoint + ' HTTP ' + response.status, 'http');
+            if (!result || typeof result.code !== 'number' || businessCode === null) throw new CloudRequestError('MemOS ' + endpoint + ' response format is invalid', 'response');
+            if (result.code !== 0) throw new CloudRequestError('MemOS ' + endpoint + ' business error ' + businessCode, 'business');
             if (!Object.hasOwn(result, 'data')) throw new CloudRequestError('MemOS ' + endpoint + ' response lacks data', 'response');
             let data: Record<string, any>;
             try { data = responseData(endpoint, result.data, projection === 'structured', body); validateResponse(endpoint, body, data); }
@@ -173,6 +181,7 @@ export class CloudClient extends MemoryPools {
             if (endpoint === 'get/status' && data.status === 'failed') report('processing', 'MemOS cloud task processing failed');
             return (projection === 'envelope' ? { ...result, data } : data) as T;
         } catch (error) {
+            if (budget.lookup && (error as NodeJS.ErrnoException)?.code === 'IO_STALLED') throw error;
             // A closed Viewer response cancels its read; it is not a cloud timeout.
             if (endpoint === 'get/memory' && budget.signal?.aborted && budget.signal.reason?.name === 'AbortError')
                 throw budget.signal.reason;

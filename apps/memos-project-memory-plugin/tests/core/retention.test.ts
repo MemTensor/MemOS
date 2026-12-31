@@ -124,27 +124,29 @@ import { Deliveries } from '../../src/storage/deliveries.ts';
       return {store,deliveries,scopeId,append,batch,finish};
   }
 
-  test('expired replay keeps fragment receipts per target and removes temporary bodies on unbind or timeout', t => {
+  test('expired replay keeps fragment receipts on its original target and scrubs uncertain bodies', t => {
       const {store,deliveries,scopeId,append,finish,batch} = fixture(t);
       Object.defineProperty(store,'uploadMaxTokens',{value:800});
       const text = '甲乙'.repeat(900), record = append('long',true,text);
       finish();
       const saved = store.row('SELECT conversationId,message FROM traces')!;
       const replay = {...record,replay:{sourceId:record.sourceId,conversationId:String(saved.conversationId),raw:{},message:JSON.parse(String(saved.message))}};
-      const queue = (space:string) => [...deliveries.sessionHistoryBatches(scopeId,space,'session',[replay],true)].filter(id=>typeof id==='string');
+      const queue = (space:string) => [...deliveries.sessionHistoryBatches(scopeId,space,'session',[replay])].filter(id=>typeof id==='string');
       const original = queue('A');
       assert.ok(original.length>2);
       const prefix = batch(original[0]!)[0]!.content;
       deliveries.update(deliveries.nextPending()!,{status:'accepted',taskId:'first'});
+      assert.equal(store.expireLiveTraces(deliveries),0,'pending fragments still need the source');
+      assert.deepEqual(queue('A'),[]);
+      for (const part of deliveries.pending()) deliveries.update(part,{status:'failed',attempts:1});
       assert.equal(store.expireLiveTraces(deliveries),1);
       const rest = queue('A');
       assert.equal(rest.flatMap(id=>batch(id)).map(message=>message.content).join(''),text.slice(prefix.length));
       assert.deepEqual(queue('A'),[]);
       store.bind(scopeId,'B','http://fixture');
       const other = queue('B');
-      assert.equal(other.flatMap(id=>batch(id)).map(message=>message.content).join(''),text);
+      assert.deepEqual(other,[]);
       store.unbind(scopeId,'B');
-      assert.ok(other.every(id=>!batch(id).length));
       for (const id of rest) {
           const target = store.row('SELECT * FROM batch_deliveries WHERE batchId=?',id)!;
           deliveries.update(target,{status:'sending',attempts:1});
@@ -165,7 +167,7 @@ import { Deliveries } from '../../src/storage/deliveries.ts';
       store.db.prepare('UPDATE traces SET message=?').run(JSON.stringify(message));
       finish();
       const replay = {...record,replay:{sourceId:record.sourceId,conversationId:String(store.row('SELECT conversationId FROM traces')!.conversationId),raw:{},message}};
-      const queue = () => [...deliveries.sessionHistoryBatches(scopeId,'A','session',[replay],true)].filter(id=>typeof id==='string');
+      const queue = () => [...deliveries.sessionHistoryBatches(scopeId,'A','session',[replay])].filter(id=>typeof id==='string');
       const [id] = queue(), pieces = independentCalls(store.batch(id!)!.messages[0]!);
       store.db.prepare('UPDATE batches SET messages=? WHERE id=?').run(JSON.stringify(pieces.slice(0,2)),id!);
       deliveries.update(deliveries.nextPending()!,{status:'accepted',taskId:'partial'});
@@ -173,22 +175,25 @@ import { Deliveries } from '../../src/storage/deliveries.ts';
       assert.deepEqual(queue().flatMap(batch),pieces.slice(2));
   });
 
-  test('cleanup releases failed replay metadata but preserves polling, frozen jobs and uncertain receipts', t => {
+  test('cleanup releases rejected and aged accepted receipts but preserves frozen jobs and uncertain receipts', t => {
       const {store,deliveries,scopeId,append,finish} = fixture(t);
-      const source = append('old',true);
-      finish();
-      const saved = store.row('SELECT conversationId,message FROM traces')!;
-      const replay = {...source,replay:{sourceId:source.sourceId,conversationId:String(saved.conversationId),raw:{},message:JSON.parse(String(saved.message))}};
+      const saved = ['A','B','C','D'].map(space=>{
+          const source=append(space,true,space,space);
+          finish(space);
+          const row=store.row('SELECT conversationId,message FROM traces WHERE sourceId=?',space)!;
+          return {...source,replay:{sourceId:space,conversationId:String(row.conversationId),raw:{},message:JSON.parse(String(row.message))}};
+      });
       store.expireLiveTraces(deliveries);
       const queue = (space:string) => {
           store.bind(scopeId,space,'http://fixture');
-          const [id] = [...deliveries.sessionHistoryBatches(scopeId,space,'session',[replay],true)].filter(id=>typeof id==='string');
+          const replay=saved.find(record=>record.sourceId===space)!;
+          const [id] = [...deliveries.sessionHistoryBatches(scopeId,space,'session',[replay])].filter(id=>typeof id==='string');
           return store.row('SELECT * FROM batch_deliveries WHERE batchId=?',id!)!;
       };
-      const failed=queue('A'), accepted=queue('B'), uncertain=queue('C'), polling=queue('D');
+      const failed=queue('A'), accepted=queue('B'), uncertain=queue('C'), received=queue('D');
       deliveries.update(failed,{status:'failed',attempts:1});
       deliveries.update(accepted,{status:'completed',taskId:'ok'});
-      deliveries.update(polling,{status:'accepted',taskId:'poll'});
+      deliveries.update(received,{status:'accepted',taskId:'receipt'});
       deliveries.update(uncertain,{status:'sending',attempts:1});
       deliveries.update(uncertain,{status:'blocked'});
       const receipts = (id:unknown) => store.row('SELECT COUNT(*) n FROM history_receipts WHERE batchId=?',String(id))!.n;
@@ -200,7 +205,8 @@ import { Deliveries } from '../../src/storage/deliveries.ts';
           SELECT objectId,spaceId,boundAt,?,100,'upload' FROM bindings WHERE objectId=? AND spaceId='B'`).run('2026-12-01',scopeId);
       store.db.prepare(`INSERT INTO auto_history_jobs(scopeId,spaceId,cutoff,windowStart,turnLimit,phase,batchId)
           SELECT objectId,spaceId,boundAt,?,100,'failed',? FROM bindings WHERE objectId=? AND spaceId='A'`).run('2026-12-01',String(failed.batchId),scopeId);
-      store.db.exec("INSERT INTO auto_history_sessions SELECT id,1,'[]' FROM auto_history_jobs");
+      store.db.prepare("INSERT INTO auto_history_sessions SELECT id,1,? FROM auto_history_jobs")
+          .run(JSON.stringify([{sessionId:'session',turnKey:'B'}]));
       t.mock.timers.tick(100*86400000);
       store.pruneMetadata();
       assert.equal(store.row('SELECT COUNT(*) n FROM auto_history_sessions')!.n,1);
@@ -211,12 +217,11 @@ import { Deliveries } from '../../src/storage/deliveries.ts';
       assert.equal(receipts(accepted.batchId),0);
       assert.equal(store.batch(String(accepted.batchId)),undefined);
       assert.equal(receipts(uncertain.batchId),1);
-      assert.equal(receipts(polling.batchId),1);
-      deliveries.update(polling,{status:'completed'});
-      store.pruneMetadata();
-      assert.equal(receipts(polling.batchId),0);
+      assert.equal(receipts(received.batchId),0);
+      assert.equal(store.batch(String(received.batchId)),undefined);
       automatic.close(); history.close();
-      assert.equal(store.isExpiredSource('pi','session','old'),true);
+      // The current installation already excludes these timed messages. The old job has released its window.
+      for (const record of saved) assert.equal(store.isExpiredSource('pi','session',record.sourceId),false);
       assert.deepEqual(store.rows('PRAGMA foreign_key_check'),[]);
   });
 
@@ -270,9 +275,9 @@ import { Deliveries } from '../../src/storage/deliveries.ts';
       for (const space of ['A','B']) {
           store.unbind(scopeId,space);
           store.bind(scopeId,space,'http://fixture');
-          const sent = [...deliveries.sessionHistoryBatches(scopeId,space,'session',[first,old,last],true)]
+          const sent = [...deliveries.sessionHistoryBatches(scopeId,space,'session',[first,old,last])]
               .filter(id=>typeof id==='string').flatMap(batch).map(m=>m.content);
-          assert.deepEqual(sent,space==='A' ? [] : ['expire-after-fan-out']);
+          assert.deepEqual(sent,[]);
       }
       assert.deepEqual(store.rows('PRAGMA foreign_key_check'),[]);
   });
@@ -287,11 +292,12 @@ import { Deliveries } from '../../src/storage/deliveries.ts';
       assert.ok(id);
       const delivery = deliveries.nextPending()!;
       deliveries.update(delivery,{status:'sending',attempts:1});
-      assert.equal(store.expireLiveTraces(deliveries),1);
-      assert.deepEqual(batch(id).map(message => message.content),['surviving']);
-      assert.equal(deliveries.isPending(delivery),false);
+      assert.equal(store.expireLiveTraces(deliveries),0,'owned in-flight history keeps its original body');
+      assert.deepEqual(batch(id).map(message => message.content),['expired','surviving']);
+      assert.equal(deliveries.isPending(delivery),true);
+      assert.equal(deliveries.ready(delivery),undefined,'in-flight body is not sent twice');
       assert.equal(store.row('SELECT acceptanceUnknown FROM batch_deliveries WHERE batchId=?',id)?.acceptanceUnknown,1);
-      assert.throws(steps,/结果待核对/);
+      assert.deepEqual(steps(),[]);
       deliveries.update(delivery,{status:'accepted',taskId:'late-receipt'});
       assert.deepEqual(steps(),[]);
       assert.equal(deliveries.accepted()[0]?.taskId,'late-receipt');
@@ -306,7 +312,7 @@ import { Deliveries } from '../../src/storage/deliveries.ts';
       const [id] = steps();
       assert.ok(id);
       const delivery = deliveries.nextPending()!;
-      deliveries.update(delivery,{status:'pending',attempts:1});
+      deliveries.update(delivery,{status:'failed',attempts:1});
       store.expireLiveTraces(deliveries);
       assert.equal(deliveries.ready(delivery),undefined);
       const [replacement] = steps();
@@ -335,7 +341,7 @@ import { Deliveries } from '../../src/storage/deliveries.ts';
       service.store.db.prepare('INSERT OR IGNORE INTO batch_traces VALUES(?,?)').run(batch.id, Number(trace.id));
       service.store.db.prepare('INSERT INTO auto_history_jobs(scopeId,spaceId,cutoff,windowStart,turnLimit) VALUES(?,?,?,?,?)').run(project.scopeId, 'space', old, old, 10);
       service.store.db.exec(`INSERT INTO auto_history_sessions SELECT id,1,'[]' FROM auto_history_jobs;
-        INSERT INTO claude_receipts VALUES('pending','{}',NULL);
+        INSERT INTO claude_receipts(id,event,error) VALUES('pending','{}',NULL);
         ALTER TABLE codex_event_meta ADD COLUMN legacyTime TEXT;
         ALTER TABLE cloud_diagnostics RENAME COLUMN lastSeenAt TO legacyTime;
         PRAGMA user_version=4`);
@@ -353,8 +359,8 @@ import { Deliveries } from '../../src/storage/deliveries.ts';
       assert.equal(service.store.capture(session.id, [input('fresh', new Date().toISOString())]), 1);
       const fresh = service.store.row('SELECT id,createdAt,message FROM traces');
       const nativeTime = new Date().toISOString();
-      const nested = { sourceId: 'nested-clock', raw: { type: 'response_item',
-          payload: { type: 'message', role: 'user', content: 'host message', createdAt: nativeTime } } };
+      const nested = { sourceId: 'nested-clock', raw: {
+          message: { role: 'user', content: 'host message', createdAt: nativeTime } } };
       assert.equal(service.store.capture(session.id, [nested]), 1);
       assert.equal(service.store.row("SELECT json_extract(message,'$.chat_time') AS time FROM traces WHERE sourceId='nested-clock'")!.time, nativeTime);
       const receiptOnly = { sourceId: 'no-source-time', raw: { createdAt: new Date().toISOString() }, message: { role: 'user', content: 'no clock' } };

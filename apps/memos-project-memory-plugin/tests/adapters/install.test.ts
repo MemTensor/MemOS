@@ -23,7 +23,7 @@ import { isNativeInstalled, prepareNative } from '../../src/adapters/_shared/nat
   }
 
   test('all registered adapters have unique identities, entry points and their required submission callback', async () => {
-    assert.equal(profiles.length, 25);
+    assert.equal(profiles.length, 26);
     assert.equal(new Set(profiles.map(profile => profile.id)).size, profiles.length);
     assert.equal(new Set(profiles.map(profile => profile.agentId)).size, profiles.length);
     for (const profile of profiles) {
@@ -44,6 +44,7 @@ import { isNativeInstalled, prepareNative } from '../../src/adapters/_shared/nat
 
   test('Representative installer families install the four formal Skills, their references and unified commands', async t => {
     const { home } = await fixture(t);
+    await writeFile(join(home,'opencode-v2'), '#!/bin/sh\necho 2.3.2\n', { mode: 0o755 });
     await writeFile(join(home,'kimi'), '#!/bin/sh\necho 2.8.1\n', { mode: 0o755 });
     const previousPath = process.env.PATH;
     process.env.PATH = home;
@@ -153,7 +154,7 @@ import { isNativeInstalled, prepareNative } from '../../src/adapters/_shared/nat
   });
 
   test('default deployment detects only the configured targets and installs complete Skills and MCP on the first run', async t => {
-    assert.deepEqual(defaultAdapterIds, ['codex-cli', 'antigravity-app', 'deepseek-harness', 'claude-code', 'cursor-cli', 'copilot-cli', 'grok-build', 'workbuddy', 'opencode-v1', 'opencode-v2', 'pi', 'prime-agent', 'doubao-work', 'qwenwork-cn', 'kimi-code']);
+    assert.deepEqual(defaultAdapterIds, ['codex-cli', 'antigravity-app', 'deepseek-harness', 'claude-code', 'cursor-cli', 'copilot-cli', 'grok-build', 'workbuddy', 'opencode-v1', 'opencode-v2', 'pi', 'prime-agent', 'doubao-work', 'qwenwork-cn', 'kimi-code', 'claude-cowork']);
     assert.equal(new Set(defaultAdapterIds).size, defaultAdapterIds.length);
     for (const commands of [[], ['codex'], ['dsh'], ['codex', 'dsh'], ['kimi']]) await t.test(commands.join('+') || 'neither host', async t => {
       const options = await fixture(t, commands);
@@ -301,9 +302,9 @@ exit 1
       assert.equal(await readFile(log, 'utf8'), 'probe\n'.repeat(index + 1));
       assert.equal(rows.find(row => row.id === 'grok-build')?.detected, true);
       const openCode = rows.filter(row => row.command === 'opencode');
-      assert.deepEqual(openCode.map(row => row.version), [version, version]);
+      assert.deepEqual(openCode.map(row => row.version), index===0 ? [version,null] : [null,version]);
       assert.deepEqual(openCode.map(row => row.support), index === 0
-        ? ['version-matched', 'unverified'] : ['unverified', 'version-matched']);
+        ? ['version-matched', 'not-detected'] : ['not-detected', 'version-matched']);
     }
   });
 
@@ -392,6 +393,26 @@ exit 1
     assert.equal(await readFile(manifest.configPath!, 'utf8'), hooks);
     await assert.rejects(stat(marker), { code: 'ENOENT' });
   });
+
+  for (const existingV1 of [false, true]) {
+    test(existingV1 ? 'dual OpenCode deployment preserves an existing v1 installation'
+      : 'dual OpenCode deployment defaults to v2 and stays stable on redeploy', async t => {
+      const options = await fixture(t, []);
+      const bin = join(options.home, 'bin');
+      await writeFile(join(bin, 'opencode'), '#!/bin/sh\necho 1.19.6\n', { mode: 0o755 });
+      if (existingV1) await installAdapter('opencode-v1', options);
+      await writeFile(join(bin, 'opencode-v2'), '#!/bin/sh\necho "opencode v2.3.2"\n', { mode: 0o755 });
+      const selected = existingV1 ? 'opencode-v1' : 'opencode-v2';
+      const skipped = existingV1 ? 'opencode-v2' : 'opencode-v1';
+      for (const expected of [existingV1 ? 'unchanged' : 'updated', 'unchanged']) {
+        const results = await deployAdapters(options);
+        assert.equal(results.find(r => r.id === selected)?.status, expected);
+        assert.equal(results.find(r => r.id === skipped)?.status, 'skipped');
+        assert.equal((await readManifest(options.home, selected)).installed, true);
+        await assert.rejects(readManifest(options.home, skipped), { code: 'ENOENT' });
+      }
+    });
+  }
 
   test('unsupported OpenCode major versions leave both integrations untouched', async t => {
     const options = await fixture(t, ['opencode']);
@@ -841,3 +862,27 @@ exit 1
     await assert.rejects(prepareNative(getProfile('opencode-v1'), options), /other OpenCode/);
   });
 }
+
+test('failure hook upgrades preserve user commands, install once and uninstall cleanly',async t=>{
+ for(const id of ['codebuddy-cli','deepagents-dcode']){
+  const home=await mkdtemp(join(tmpdir(),'pm-hook-upgrade-'));
+  t.after(()=>rm(home,{recursive:true,force:true}));
+  const options={home,cwd:home};
+  const path=join(home,'.memos-project-memory/adapters',id+'.json');
+  await installAdapter(id,options);
+  const record=JSON.parse(await readFile(path,'utf8'));
+  const config=JSON.parse(await readFile(record.configPath,'utf8'));
+  const user={hooks:[{type:'command',command:'user-hook'}]};
+  config.hooks.PostToolUseFailure=[user];
+  delete record.entries.PostToolUseFailure;
+  await writeFile(path,JSON.stringify(record));
+  await writeFile(record.configPath,JSON.stringify(config));
+  await installAdapter(id,options);await installAdapter(id,options);
+  const current=JSON.parse(await readFile(record.configPath,'utf8'));
+  assert.deepEqual(current.hooks.PostToolUseFailure[0],user);
+  assert.equal(current.hooks.PostToolUseFailure.length,2);
+  if(id==='deepagents-dcode')assert.equal(current.hooks.SubagentStart.length,1);
+  await uninstallAdapter(id,options);
+  assert.deepEqual(JSON.parse(await readFile(record.configPath,'utf8')).hooks.PostToolUseFailure,[user]);
+ }
+});

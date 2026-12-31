@@ -167,6 +167,17 @@ test('last target revoked blocks personal fallback and old-session creation, nex
     assert.equal(f.store.revokedProject(turn.agentType,turn.cwd), false);
 });
 
+test('a new Agent cannot backfill a peer’s revoked history when binding the same directory', async t => {
+    const f = fixture(t);
+    const prior = f.bind('B');
+    f.set('A');
+    await f.access.refresh();
+    assert.equal(f.store.revokedProject('qwen-code','/access'),true);
+    const next = await f.service.bindProject({root:'/access',agentType:'cursor-cli',spaceId:'A'});
+    assert.deepEqual(f.store.binding(prior)?.spaceIds,['A']);
+    assert.deepEqual(f.store.rows('SELECT scopeId FROM auto_history_jobs').map(row=>row.scopeId),[next.scopeId]);
+});
+
 test('Viewer discards in-flight Topic reads and blocks direct reads after revocation', async t => {
     const f = fixture(t);
     f.bind('B'); await f.access.check();

@@ -75,6 +75,9 @@ function renderSelectLabel(target, option) {
   if (!name) { setText(target, option?.label ?? ''); return; }
   const label = el('span', '', 'dropdown-option-label');
   label.append(el('span', name, 'dropdown-option-name'), el('small', option.getAttribute('data-option-detail'), 'dropdown-option-detail'));
+  const group = option.closest('optgroup');
+  if (group && target.classList.contains('dropdown-value'))
+    label.prepend(el('span', group.label, 'dropdown-source'));
   target.replaceChildren(label);
 }
 
@@ -107,10 +110,11 @@ export function enhanceSelect(select) {
     const inset = 8, gap = 6;
     const width = Math.min(Math.max(bounds.width, 160), window.innerWidth - inset * 2);
     const above = bounds.top - gap - inset, below = window.innerHeight - bounds.bottom - gap - inset;
-    const opensAbove = below < Math.min(menu.scrollHeight, 280) && above > below;
+    const maxHeight = menu.querySelector('.dropdown-group') ? 440 : 280;
+    const opensAbove = below < Math.min(menu.scrollHeight, maxHeight) && above > below;
     menu.style.width = `${width}px`;
     menu.style.left = `${Math.max(inset, Math.min(bounds.left, window.innerWidth - width - inset))}px`;
-    menu.style.maxHeight = `${Math.max(0, Math.min(280, opensAbove ? above : below))}px`;
+    menu.style.maxHeight = `${Math.max(0, Math.min(maxHeight, opensAbove ? above : below))}px`;
     menu.style.top = `${opensAbove ? bounds.top - gap - menu.offsetHeight : bounds.bottom + gap}px`;
   }
 
@@ -147,10 +151,25 @@ export function enhanceSelect(select) {
       node.setAttribute('role', 'option');
       node.setAttribute('aria-selected', String(option.selected));
       if (!enabled(option)) node.setAttribute('aria-disabled', 'true');
-      node.addEventListener('click', () => commit(option));
+      // Inside a label, the default click would activate the trigger again.
+      node.addEventListener('click', event => { event.preventDefault(); commit(option); });
       return { option, node };
     });
-    menu.replaceChildren(...entries.map(entry => entry.node));
+    const content = document.createDocumentFragment();
+    let parent, section;
+    for (const { option, node } of entries) {
+      const group = option.closest('optgroup');
+      if (group && group !== parent) {
+        section = el('div', '', 'dropdown-group');
+        section.setAttribute('role', 'group');
+        section.setAttribute('aria-label', group.label);
+        section.append(el('div', group.label, 'dropdown-group-label'));
+        content.append(section);
+      }
+      (group ? section : content).append(node);
+      parent = group;
+    }
+    menu.replaceChildren(content);
     const available = option => option && enabled(option);
     const target = available(previous) && entries.some(entry => entry.option === previous) ? previous
       : available(selected) ? selected : entries.find(entry => available(entry.option))?.option;
@@ -308,6 +327,14 @@ export function agentDisplayName(id, name) {
   return id === 'codex-cli' ? 'ChatGPT' : name ?? id;
 }
 
+export function directoryWarning(issue) {
+  return {
+    'directory-changed': t("原路径已被其他目录占用，请核对原绑定。"),
+    'directory-unavailable': t("原工作目录不可用，请检查位置和访问权限。"),
+    'directory-conflict': t("目录对应多个项目，请核对归属后再绑定。"),
+  }[issue];
+}
+
 export function projectBindingTable(projects, agents, openSpaces) {
   const table = el('table', '', 'binding-table'), head = el('thead'), heading = el('tr'), body = el('tbody');
   const directoryLabel = t("工作目录");
@@ -317,6 +344,7 @@ export function projectBindingTable(projects, agents, openSpaces) {
   for (const project of projects) {
     const row = el('tr'), agent = el('td'), name = el('td', project.name, 'binding-project-name'), spaces = el('td');
     if (project.root) name.append(el('small', project.root, 'mono binding-project-directory'));
+    if (project.bindingUnavailable) name.append(el('small', directoryWarning(project.bindingUnavailable), 'warning'));
     attr(agent, 'data-label', 'Agent'); attr(name, 'data-label', directoryLabel); attr(spaces, 'data-label', t("已绑定 Space"));
     agent.append(el('span', agentDisplayName(project.agentType, names.get(project.agentType)) ?? t("待识别"), 'binding-agent'));
     const count = project.spaceIds?.length ?? 0;
@@ -485,8 +513,8 @@ const traceIcons = {
   fold: 'M5 3l7 6 7-6M5 21l7-6 7 6',
 };
 
-function traceClock(time) {
-  if (!time || !Number.isFinite(Date.parse(time))) return el('time', t("原始时间缺失"));
+function traceClock(time, showMissing = true) {
+  if (!time || !Number.isFinite(Date.parse(time))) return showMissing ? el('time', t("原始时间缺失")) : null;
   const clock = el('time', dateText(time, true));
   attr(clock, 'datetime', time);
   attr(clock, 'title', dateText(time));
@@ -617,13 +645,8 @@ export function taskTurnInline(group, number, startedAt, expanded = true) {
     toggle.append(el('span', compactText(question.content), 'trace-preview'));
     break;
   }
-  const executionStates = { running: t("执行中"), completed: t("执行结束"), failed: t("执行失败"), cancelled: t("已取消"), interrupted: t("已中断") };
-  const captureStates = { catching_up: t("历史回填中"), collecting: t("采集中"), awaiting_children: t("等待子任务"), complete: t("采集完整"), incomplete: t("采集有缺口") };
-  const states = [executionStates[group.executionStatus], captureStates[group.captureStatus],
-    group.uploadStatus && statusLabel(group.uploadStatus), group.missingTime && t("缺少原始时间"),
-    group.bindingOperation && t("空间绑定操作（已脱敏）")].filter(Boolean);
-  if (states.length) toggle.append(el('span', joinText(states), 'turn-status'));
-  toggle.append(traceClock(startedAt));
+  const clock = traceClock(startedAt, false);
+  if (clock) toggle.append(clock);
   header.append(toggle);
   article.append(header, steps);
   const show = open => {

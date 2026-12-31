@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { accountSpaces, codexProject, PluginService, Store, changeUserId, reply, seedLegacyBatch } from '../helpers/configured-service.ts';
+import { accountSpaces, codexProject, PluginService, Store, reply, seedLegacyBatch } from '../helpers/configured-service.ts';
 import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import { Deliveries } from '../../src/storage/deliveries.ts';
 import { Configuration } from '../../src/config/config.ts';
@@ -14,7 +14,7 @@ import { Configuration } from '../../src/config/config.ts';
       const dir = mkdtempSync(join(tmpdir(), 'pm-deliveries-'));
       const service = new PluginService(dir, { codexRoots: [] });
       t.after(() => { service.close(); rmSync(dir, { recursive: true, force: true }); });
-      service.configure({ apiKey: 'fixture-key' });
+      service.configure({ apiKey: 'fixture-key', paused: false });
       for (const spaceId of ['A', 'B', 'C']) service.store.setSpaceDomains(service.config.value.baseUrl, spaceId, ['编程']);
       const project = service.store.bindProject('Project', '/project', 'A', service.config.value.baseUrl, 'claude-code');
       service.store.db.prepare('UPDATE agent_capture_periods SET startedAt=?').run('2026-01-01T00:00:00.000Z');
@@ -75,9 +75,11 @@ import { Configuration } from '../../src/config/config.ts';
   test('failed history target retries without resending successful Space or silently expanding to a new Space', async t => {
       t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
       const { service, project, uploads, record } = setup(t);
-      changeUserId(service, 'Alice');
-      const item = await record('history', '2026-02-01T00:00:00.000Z');
+      service.configure({ uploadUserId: 'Alice' });
+      await record('already-owned', '2026-02-01T00:00:00.000Z');
       await service.sync();
+      service.store.db.prepare("UPDATE bindings SET boundAt=? WHERE objectId=?").run('2026-03-01T00:00:00.000Z',project.scopeId);
+      const item = await record('unassigned', '2026-02-02T00:00:00.000Z');
       service.store.bind(project.scopeId, 'B', service.config.value.baseUrl);
       const call = service.cloud.call;
       let failed = 0;
@@ -85,7 +87,7 @@ import { Configuration } from '../../src/config/config.ts';
           if (path === 'add/message' && input.space_ids[0] === 'B') { failed++; throw new Error('offline'); }
           return call(path, input);
       };
-      for (const space of ['A', 'B']) [...service.deliveries.sessionHistoryBatches(project.scopeId, space, 'session', [item])];
+      for (const space of ['B', 'A']) [...service.deliveries.sessionHistoryBatches(project.scopeId, space, 'session', [item])];
       await service.sync(); assert.equal(failed, 1);
       assert.equal(service.store.row("SELECT COUNT(*) n FROM batch_deliveries WHERE spaceId='A' AND status='accepted'")?.n, 1);
       const queued = service.store.row("SELECT * FROM batch_deliveries WHERE spaceId='B'")!;
@@ -94,9 +96,9 @@ import { Configuration } from '../../src/config/config.ts';
       assert.ok(Number(queued.nextRunAt) > Date.now());
       await service.sync(); assert.equal(failed, 1);
       // A duplicate enqueue preserves the existing attempt and its retry deadline.
-      for (const space of ['A', 'B']) [...service.deliveries.sessionHistoryBatches(project.scopeId, space, 'session', [item])];
+      for (const space of ['B', 'A']) [...service.deliveries.sessionHistoryBatches(project.scopeId, space, 'session', [item])];
       assert.deepEqual(service.store.rows("SELECT * FROM batch_deliveries WHERE spaceId='B'"), [queued]);
-      changeUserId(service, 'Bob');
+      service.configure({ uploadUserId: 'Bob' });
       service.cloud.call = call;
       service.store.bind(project.scopeId, 'C', service.config.value.baseUrl);
       t.mock.timers.tick(Number(queued.nextRunAt) - Date.now() - 1);
@@ -109,18 +111,22 @@ import { Configuration } from '../../src/config/config.ts';
       assert.equal(service.store.row("SELECT COUNT(*) n FROM batch_deliveries WHERE spaceId='C'")?.n, 0);
   });
 
-  test('live claims recheck the whole turn when late evidence overlaps a legacy pause', async t => {
-      const { service, uploads, record } = setup(t);
+  test('live claims recheck the whole turn when late evidence overlaps a pause, even across multiple pauses', async t => {
+      const { service, project, uploads, record } = setup(t);
       t.mock.timers.enable({ apis: ['Date'], now: Date.now() + 100 });
       const item = await record('queued', new Date().toISOString());
       service.deliveries.queueLive();
       const [queued] = service.deliveries.pending();
       assert.ok(queued);
       t.mock.timers.tick(100);
+      service.configure({ paused: true });
       const lateTime = new Date().toISOString();
-      const start = Date.now();
-      service.config.value.uploadPauses = [{ start, end: start + 100 }, { start: start + 200, end: start + 300 }];
-      t.mock.timers.tick(400);
+      t.mock.timers.tick(100);
+      service.configure({ paused: false });
+      t.mock.timers.tick(100);
+      service.configure({ paused: true });
+      t.mock.timers.tick(100);
+      service.configure({ paused: false });
       service.store.capture(item.context.sessionId, [{ sourceId: 'late', nativeTurnId: 'queued',
           raw: { timestamp: lateTime, role: 'assistant', content: 'late answer' } }]);
       assert.equal(service.deliveries.ready(queued), undefined);
@@ -156,6 +162,26 @@ import { Configuration } from '../../src/config/config.ts';
       return { get service() { return service; }, project, calls,
           reopen() { service.close(); service = new PluginService(home, { home, codexRoots: [] }); mockCloud(); } };
   }
+
+  for (const [reason,details] of [
+      ['transport_failed',{uncertain:false}],
+      ['cloud_rejected',{httpStatus:400,businessCode:40014}],
+      ['rate_limited',{httpStatus:429}],
+      ['acceptance_unknown',{uncertain:true}],
+  ] as const) test('upload diagnostics describe the destination and omit payloads on '+reason,async t=>{
+      const {service}=fixture(t);
+      service.cloud.call=async ()=>{throw Object.assign(new Error('secret server details'),details);};
+      await service.sync();
+      const rows=service.store.rows("SELECT message FROM diagnostics WHERE message LIKE '%upload_target%'");
+      const event=rows.map(row=>JSON.parse(String(row.message))).find(row=>row.reason===reason);
+      assert.ok(event?.batchId && event.sessionId);
+      assert.deepEqual(event.spaceIds,['space']);
+      assert.deepEqual(event.currentSpaceIds,['space']);
+      assert.equal(event.cwd,'/project');
+      assert.equal(event.agentType,'qwen-code');
+      assert.equal(event.attempts,1);
+      assert.doesNotMatch(JSON.stringify(rows),/secret server details|完整正文|fixture/);
+  });
 
   test('successful acceptance is terminal locally, releases queue capacity and does not query extraction status', async t => {
       const f = fixture(t);
@@ -208,16 +234,18 @@ import { Configuration } from '../../src/config/config.ts';
       t.after(async () => { await service.stop(); await rm(home, { recursive: true, force: true }); });
       service.configure({ apiKey: 'fixture-key' });
       const uploads: any[] = [], polls: string[] = [];
+      let pauseNext = false;
       let status: (taskId: string) => Promise<any> = async () => ({ status: 'completed' });
       const cloud = async (endpoint: string, input: any): Promise<any> => {
           if (endpoint === 'get/memory') return { topic_detail_list: [] };
-          if (endpoint === 'add/message') { uploads.push(input); return { success: true, task_id: 'task-'+uploads.length, status: 'running' }; }
+          if (endpoint === 'add/message') { uploads.push(input); if (pauseNext) {pauseNext=false;service.configure({paused:true});} return { success: true, task_id: 'task-'+uploads.length, status: 'running' }; }
           if (endpoint === 'get/status') { polls.push(input.task_id); return status(input.task_id); }
           throw new Error('unexpected '+endpoint);
       };
       service.cloud.call = cloud; accountSpaces(service, 'one');
       const { id: hostProjectId } = codexProject(service.store, root, ['A', 'B', 'live']);
       return { get service() { return service; }, root, uploads, polls,
+          pauseAfterNextUpload() { pauseNext = true; },
           setStatus(next: typeof status) { status = next; },
           bind: () => service.bindProject({ hostProjectId, agentType: 'codex-cli', spaceId: 'one' }),
           async reopen() { await service.stop(); service = new PluginService(data, { home, codexRoots: [roots] }); service.cloud.call = cloud; accountSpaces(service, 'one'); },
@@ -233,17 +261,15 @@ import { Configuration } from '../../src/config/config.ts';
   test('an uncertain history batch does not block the next session after restart', async t => {
       const f=await fixture(t);
       await f.bind();
-      const canQueue = f.service.deliveries.canQueue.bind(f.service.deliveries);
-      let rejected = false;
-      t.mock.method(f.service.deliveries, 'canQueue', (...args: Parameters<Deliveries['canQueue']>) => !rejected && canQueue(...args));
       f.service.cloud.call=async () => {
-          rejected = true;
+          f.service.configure({paused:true});
           throw Object.assign(new Error('limit'),{businessCode:40305});
       };
       await f.service.sync();
       assert.equal(f.service.store.row('SELECT status FROM batch_deliveries')?.status,'blocked');
       f.service.store.db.exec("UPDATE auto_history_jobs SET phase='failed',error='legacy failure'");
       await f.reopen();
+      f.service.configure({paused:false});
       await f.service.sync();
       assert.equal(f.uploads.length,1);
       assert.equal(f.service.store.row('SELECT phase FROM auto_history_jobs')?.phase,'done');
@@ -251,22 +277,16 @@ import { Configuration } from '../../src/config/config.ts';
   });
 
   test('settling a known receipt needs no queue capacity but cannot clear an uncertain acceptance', async t => {
-      const f=await fixture(t);
-      await f.bind();
-      const next = f.service.deliveries.nextPending.bind(f.service.deliveries);
-      t.mock.method(f.service.deliveries, 'nextPending', () => f.uploads.length ? undefined : next());
-      await f.service.sync();
-      const first=f.service.store.row("SELECT * FROM batch_deliveries WHERE taskId='task-1'")!;
-      const batchId = String(first.batchId);
+      const f=await fixture(t);await f.bind();f.pauseAfterNextUpload();await f.service.sync();
+      const first=f.service.store.row('SELECT * FROM batch_deliveries')!;
       f.service.deliveries.update(first,{status:'processing-failed',processingStatus:'failed'});
       t.mock.method(f.service.deliveries,'queueUsage',()=>({targets:10000,bytes:512*1024*1024}));
       f.service.deliveries.settleAccepted();
-      const status = () => f.service.store.row('SELECT status FROM batch_deliveries WHERE batchId=?', batchId)?.status;
-      assert.equal(status(),'accepted');
+      assert.equal(f.service.store.row('SELECT status FROM batch_deliveries')?.status,'accepted');
       f.service.deliveries.update(first,{status:'processing-failed',processingStatus:'failed'});
-      f.service.store.db.prepare('UPDATE batch_deliveries SET acceptanceUnknown=1 WHERE batchId=?').run(batchId);
+      f.service.store.db.exec('UPDATE batch_deliveries SET acceptanceUnknown=1');
       f.service.deliveries.settleAccepted();
-      assert.equal(status(),'processing-failed');
+      assert.equal(f.service.store.row('SELECT status FROM batch_deliveries')?.status,'processing-failed');
       assert.equal(f.uploads.length,1);assert.deepEqual(f.polls,[]);
   });
 }
@@ -278,7 +298,7 @@ import { Configuration } from '../../src/config/config.ts';
       t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-01T12:00:00Z') });
       const dir = mkdtempSync(join(tmpdir(), 'pm-delivery-schedule-'));
       const config = new Configuration(dir);
-      config.update({ apiKey: 'fixture-key' });
+      config.update({ baseUrl: 'https://fixture.invalid/api/openmem/v1', apiKey: 'fixture-key' });
       let store = new Store(join(dir, 'memory.sqlite'), config);
       let deliveries = new Deliveries(store);
       t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
@@ -299,27 +319,15 @@ import { Configuration } from '../../src/config/config.ts';
           reopen() { store.close(); store = new Store(join(dir, 'memory.sqlite'), config); deliveries = new Deliveries(store); } };
   }
 
-  test('exact seven-day expiry removes executable work while preserving traces and live tombstones', t => {
+  test('a seven-day backlog remains executable without creating a second delivery', t => {
       const f = setup(t);
-      f.record('expire'); f.deliveries.queueLive();
+      f.record('waiting'); f.deliveries.queueLive();
       const task = f.deliveries.pending()[0]!;
-      t.mock.timers.tick(week - 1); f.deliveries.expire();
-      assert.equal(f.deliveries.pending().length, 1);
-      t.mock.timers.tick(1);
-      assert.equal(f.deliveries.ready(task), undefined);
+      t.mock.timers.tick(week + 1);
       f.deliveries.expire(); f.deliveries.queueLive();
-      assert.equal(f.deliveries.pending().length, 0);
-      assert.equal(f.store.row('SELECT status FROM batch_deliveries')?.status, 'expired');
-      assert.equal(f.store.row('SELECT status FROM batches')?.status, 'expired');
-      assert.equal(f.store.rows('SELECT id FROM traces').length, 1);
-      // A later reconstruction of the same source must not resurrect an expired delivery.
-      f.store.db.prepare("UPDATE batches SET status='pending'").run();
-      f.store.db.prepare(`INSERT INTO batches(id,sessionId,objectId,conversationId,messages,status,createdAt)
-SELECT 'reconstructed',sessionId,objectId,NULL,messages,'pending',createdAt FROM batches WHERE id=?`).run(task.batchId);
-      f.store.db.prepare("INSERT INTO batch_traces SELECT 'reconstructed',traceId FROM batch_traces WHERE batchId=?").run(task.batchId);
-      f.deliveries.queueLive();
-      assert.equal(f.store.rows('SELECT * FROM batch_deliveries').length, 1);
-      assert.equal(f.deliveries.pending().length, 0);
+      assert.equal(f.deliveries.ready(task)?.batchId,task.batchId);
+      assert.deepEqual(f.deliveries.pending().map(item=>item.batchId),[task.batchId]);
+      assert.equal(f.store.rows('SELECT id FROM traces').length,1);
   });
 
   test('restart holds interrupted sends for review past the ordinary retry deadline', t => {
@@ -409,8 +417,8 @@ SELECT 'reconstructed',sessionId,objectId,NULL,messages,'pending',createdAt FROM
       const {service, record} = await setup(t);
       const scope = service.store.memory.resolve('qwen-code', '/project')!;
       t.mock.timers.enable({apis: ['Date'], now: Date.now() + 100});
-      await record('old');
       service.unbind(scope.id, 'A');
+      await record('old');
       t.mock.timers.tick(10);
       service.store.bind(scope.id, 'A', service.config.value.baseUrl);
       const history = () => [...service.deliveries.sessionHistoryBatches(scope.id, 'A', 'old', [{nativeSessionId: 'old', sourceId: 'old'}])];

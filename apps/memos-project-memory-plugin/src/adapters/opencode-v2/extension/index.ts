@@ -1,11 +1,13 @@
 import { withMemoryGuidance } from '../../_shared/memory-guidance.ts';
 import { captureEvent } from '../../_shared/transcript.ts';
-import type { Data, Send } from '../../opencode-v1/extension/bridge.ts';
-import { captureBridge, captureRecords } from '../../opencode-v1/extension/capture.ts';
+import type { Data, Send } from '../../_shared/native-bridge.ts';
+import { captureBridge } from '../../opencode/bridge.ts';
+import { captureRecords } from './capture.ts';
 import { createNativeMcp, nativeMcpTools, type NativeMcp } from '../../_shared/native-mcp.ts';
 import { userInputText } from '../../_shared/user-input.ts';
 interface Registration {dispose():Promise<void>}
 interface Context {
+ app?:{version?:string};
  location:{directory:string};
  session:{hook(name:string,callback:(input:Data)=>Promise<void>|void):Promise<Registration>};
  tool?:{hook(name:string,callback:(input:Data)=>Promise<void>|void):Promise<Registration>;transform(callback:(editor:{add(tool:Data):void;remove(id:string):void})=>void):Promise<Registration>};
@@ -13,6 +15,8 @@ interface Context {
 }
 /** OpenCode v2 accepts a plain plugin object without a runtime SDK import. */
 export function createPlugin(send?:Send,mcp:NativeMcp=createNativeMcp('opencode-v2')){return {id:'memos-project-memory',async setup(ctx:Context){
+ const version=ctx.app?.version;
+ if(version&&version!=='unknown'&&!/^v?2\./.test(version))throw new Error('OpenCode v2 integration loaded by another major version');
  const {bridge,parents}=captureBridge('opencode-v2',ctx.location.directory,send);const controller=new AbortController();
  const admitted=new Map<string,string>();
  const owners=new Map<string,string>(),calls=new Map<string,{messageID:string;context:string}>();

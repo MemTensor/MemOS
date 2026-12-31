@@ -100,18 +100,23 @@ export class AutomaticHistory {
         this.store.db.exec('BEGIN IMMEDIATE');
         try {
             const existing = priorScope && this.store.binding(priorScope)?.spaceIds.includes(spaceId);
-            const detached = priorScope && this.store.row('SELECT detachedFrom,connectionId FROM bindings WHERE objectId=? AND spaceId IS NULL',priorScope);
+            // Binding clears revocation markers. Remember each Agent's eligibility before the write.
+            const excluded = new Set(this.store.rows(`SELECT a.id FROM project_agents a JOIN bindings b ON b.objectId=a.id
+                WHERE b.spaceId IS NULL AND (a.revokedConnection IS NOT NULL OR b.connectionId<>?)`,
+                this.store.connectionId()).map(row => row.id));
             const result = write();
-            // Attaching another target alongside an existing binding follows the configured
-            // history policy. Replacing the last detached target cannot inherit its history.
-            const scope = 'scopeId' in result ? result.scopeId : result.objectId;
-            const replacement = detached && detached.detachedFrom && (detached.detachedFrom !== spaceId || detached.connectionId !== this.store.binding(scope)?.connectionId);
-            if (!existing && backfill && !replacement) {
-                const scopeId = scope;
+            const scopeId = 'scopeId' in result ? result.scopeId : result.objectId;
+            // The manifest filters individual turns. A new connection or a revoked
+            // project still cannot acquire the old account's history.
+            if (!existing && backfill && !excluded.has(scopeId)) {
                 const binding = this.store.row('SELECT boundAt FROM bindings WHERE objectId=? AND spaceId=?', scopeId, spaceId)!;
                 const window = this.store.config!.historyWindow(String(binding.boundAt));
+                const scope = this.store.memory.get(scopeId)!;
+                const members = this.store.memory.directory({id:scope.projectId}).map(peer => peer.id).filter(id => !excluded.has(id));
                 this.store.db.prepare(`INSERT INTO auto_history_jobs(scopeId,spaceId,cutoff,windowStart,turnLimit)
-                    VALUES(?,?,?,?,?) ON CONFLICT(scopeId,spaceId) DO NOTHING`).run(scopeId,spaceId,window.cutoff,window.from,window.limit);
+                    SELECT objectId,spaceId,boundAt,?,? FROM bindings WHERE objectId IN (SELECT value FROM json_each(?))
+                    AND spaceId=? AND connectionId=? AND boundAt=? ON CONFLICT(scopeId,spaceId) DO NOTHING`)
+                    .run(window.from,window.limit,JSON.stringify(members),spaceId,scope.connectionId,window.cutoff);
             }
             this.store.db.exec('COMMIT');
             return result;
@@ -135,7 +140,12 @@ export class AutomaticHistory {
     private valid(job: Job) {
         if (this.closed || this.store.suspendedSpaces.has(job.spaceId)) return false;
         const scope = this.store.memory.get(job.scopeId);
-        return !!scope && this.store.memory.configured(scope.agentType) && !!this.store.row(`SELECT 1 FROM auto_history_jobs j JOIN bindings b
+        const issue = scope && this.store.directoryIssue(scope.projectId);
+        if (issue) {
+            this.store.uploads.report(issue,{scopeId:job.scopeId,spaceIds:[job.spaceId],jobId:job.id,status:job.phase});
+            return false;
+        }
+        return !!scope && this.store.memory.configured(scope.agentType) && !this.store.config?.value.paused && !!this.store.row(`SELECT 1 FROM auto_history_jobs j JOIN bindings b
             ON b.objectId=j.scopeId AND b.spaceId=j.spaceId AND b.boundAt=j.cutoff
             WHERE j.id=? AND b.connectionId=?`,job.id,this.store.connectionId());
     }
@@ -211,7 +221,7 @@ export class AutomaticHistory {
             skipped += part.skipped;
         }
         assertActive();
-        const steps = this.deliveries.sessionHistoryBatches(job.scopeId,job.spaceId,turns[0]!.sessionId,this.sessionRecords(job.id),true);
+        const steps = this.deliveries.sessionHistoryBatches(job.scopeId,job.spaceId,turns[0]!.sessionId,this.sessionRecords(job.id));
         const session = {position,missing:skipped,steps,startedAt};
         this.sessions.set(job.id,session);
         return session;
@@ -262,8 +272,11 @@ export class AutomaticHistory {
             } catch (error) { this.store.db.exec('ROLLBACK'); throw error; }
         } catch (error) {
             this.clearSession(job.id);
-            if (this.current === job && this.valid(job) && this.store.captureCapacity().status !== 'stopped')
+            if (this.current === job && this.valid(job) && this.store.captureCapacity().status !== 'stopped') {
+                this.store.uploads.report(job.phase === 'scan' ? 'history_scan_failed' : 'history_upload_failed',
+                    {scopeId:job.scopeId,spaceIds:[job.spaceId],jobId:job.id,status:job.deliveryStatus ?? job.phase});
                 this.store.db.prepare("UPDATE auto_history_jobs SET phase='failed',error=? WHERE id=?").run(error instanceof Error ? error.message : String(error),job.id);
+            }
         } finally {
             this.current = undefined;
             if (!this.closed && !this.store.row("SELECT 1 FROM auto_history_jobs WHERE id=? AND phase IN ('scan','upload')", job.id))

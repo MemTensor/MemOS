@@ -102,6 +102,24 @@ input,select {
   overscroll-behavior:contain;
   font:inherit;
   font-size:13px}
+.dropdown-group .dropdown-option-detail { display:block; }
+.dropdown-group .dropdown-choice { scroll-margin-block-start:32px; }
+.dropdown-value .dropdown-source ~ .dropdown-option-detail::before { content:" · "; }
+.dropdown-group-label {
+  position:sticky;
+  top:-4px;
+  z-index:1;
+  padding:6px 12px;
+  color:#5547bb;
+  background:#f5f4ff;
+  border-radius:5px;
+  font-size:12px;
+  font-weight:600}
+.dropdown-source {
+  margin-inline-end:8px;
+  color:#5547bb;
+  font-size:12px;
+  font-weight:600}
 .dropdown-choice {
   position:relative;
   min-width:0;
@@ -469,6 +487,17 @@ main {
   .pagination { gap:10px; }
   .pagination button { padding:8px 10px; font-size:13px; }
 }
+.section-retry:empty { display:none }
+.section-retry:not(:empty) { margin:8px 0; text-align:center }
+.action-error { color:#9f4c45; overflow-wrap:anywhere }
+#memories[inert] { visibility:hidden }
+.page[aria-busy="true"] :is(#project-list,#recent-sessions,#session-list,#agent-list):empty,
+:is(#memory-spaces,#memory-topics,#memory-entries)[aria-busy="true"] > .empty:empty {
+  min-height:88px;
+  border-radius:6px;
+  background:linear-gradient(#f1f3f7 0 0) 0 16px/55% 12px no-repeat,
+             linear-gradient(#f1f3f7 0 0) 0 44px/80% 12px no-repeat;
+}
 .notice {
   padding:12px 16px;
   border-radius:6px;
@@ -731,6 +760,18 @@ h1 {
   padding:17px 27px;
   border-top:1px solid #edf0f6;
   background:#fcfcff}
+@media(max-width:1000px) {
+  .project-selection { grid-template-columns:180px minmax(0,420px); }
+}
+@media(max-width:700px) {
+  .project-card-heading { padding:20px 20px 0; }
+  .project-form-body { padding:20px; }
+  .project-selection,.project-space-entry { grid-template-columns:minmax(0,1fr); }
+  .project-space-entry > button { width:100%; }
+  .project-space-tabs { display:flex; }
+  .project-space-tab { flex:1; justify-content:center; padding-inline:9px; }
+  #binding-filters { grid-template-columns:minmax(0,1fr); }
+}
 .user-id-dialog h2 { margin:0; }
 .user-id-comparison {
   display:grid;
@@ -763,18 +804,6 @@ h1 {
   overflow-wrap:anywhere;
 }
 #user-id-impact { margin:0; color:#435169; }
-@media(max-width:1000px) {
-  .project-selection { grid-template-columns:180px minmax(0,420px); }
-}
-@media(max-width:700px) {
-  .project-card-heading { padding:20px 20px 0; }
-  .project-form-body { padding:20px; }
-  .project-selection,.project-space-entry { grid-template-columns:minmax(0,1fr); }
-  .project-space-entry > button { width:100%; }
-  .project-space-tabs { display:flex; }
-  .project-space-tab { flex:1; justify-content:center; padding-inline:9px; }
-  #binding-filters { grid-template-columns:minmax(0,1fr); }
-}
 .space-detail-dialog {
   width:520px;
   max-height:min(620px,calc(100dvh - 32px));
@@ -956,10 +985,9 @@ main:has(#sessions:not([hidden])) .topbar { margin-bottom:0; }
 #sessions .trace-toggle { flex:1; gap:12px; }
 #sessions .trace-toggle strong { font-size:15px; font-weight:600; flex-shrink:0; }
 #sessions .trace-toggle .trace-preview { flex:1; color:#4f4b5c; font-size:13px; }
-#sessions .trace-toggle[aria-expanded=true] .trace-preview, #sessions .trace-toggle[aria-expanded=false] .turn-status,
+#sessions .trace-toggle[aria-expanded=true] .trace-preview,
 #sessions .trace-toggle[aria-expanded=false] + .trace-execution-toggle { display:none; }
 #sessions .trace-toggle[aria-expanded=false] time { margin-left:auto; }
-#sessions .turn-status { background:var(--accent-soft); color:#6355ad; border-radius:5px; padding:2px 8px; font-size:11.5px; }
 #sessions .trace-turn-heading .trace-execution-toggle { color:#6355ad; font-size:12.5px; gap:6px; margin-left:auto; }
 #sessions .trace-turn-heading button:hover, #sessions summary:hover { color:var(--accent); }
 #sessions .trace-turn svg { width:16px; height:16px; flex-shrink:0; }
@@ -1025,15 +1053,17 @@ main:has(#sessions:not([hidden])) .topbar { margin-bottom:0; }
 
 /* Viewer navigation and overview */
 .settings-entry { margin: auto 8px 15px; display:flex; gap:10px; align-items:center; text-align:left; background:transparent; border:0; color:#687d98; padding:12px; }
+#pause-overview.resume { background:var(--accent-soft); border-color:transparent; color:#5048da; }
+#pause-overview.resume:hover { background:#e4e1ff; filter:none; }
 #overview { container-type:inline-size; }
-.overview-strip { display:grid; grid-template-columns:minmax(0,2fr) minmax(0,3fr); gap:16px; margin-bottom:22px; }
-.runtime-status { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); align-items:center; padding:18px 0; margin:0; }
+.overview-strip { display:grid; grid-template-columns:minmax(0,46fr) minmax(0,54fr); gap:16px; margin-bottom:22px; }
+.runtime-status { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); align-items:center; padding:18px 0; margin:0; }
 .runtime-status-item { padding:0 clamp(12px,1.5vw,24px); overflow-wrap:anywhere; }
 .runtime-status-item + .runtime-status-item { border-left:1px solid var(--line); }
 .runtime-status-item small { display:block; }
 .runtime-status-item strong { display:flex; align-items:center; gap:7px; min-height:32px; font-size:14px; font-weight:550; }
 .runtime-status-item strong::before { content:''; width:7px; height:7px; flex:none; border-radius:50%; background:#6c63ff; }
-.runtime-status-item strong.warning::before { background:#cb8a39; }
+.runtime-status-item strong.warning::before,.runtime-status-item strong.paused::before { background:#cb8a39; }
 #overview .card-heading { align-items:center; padding-bottom:12px; }
 #overview .card-heading h2 { margin:0; }
 .recent-card { padding-bottom:10px; }
@@ -1162,8 +1192,15 @@ html[lang="en"] .binding-table th { white-space:normal; }
 @media(max-width:760px) {
   .topbar { flex-wrap:wrap; }
   .top-actions { margin-left:auto; }
+  .top-actions:has(#pause-overview:not([hidden])) { gap:6px; }
+  .top-actions:has(#pause-overview:not([hidden])) > button { font-size:13px; padding:8px 10px; }
 
   html[lang="en"] .nav { font-size:11px; }
+}
+
+@media(max-width:380px) {
+  .top-actions:has(#pause-overview:not([hidden])) .language-switch button { min-width:28px; padding-inline:4px; font-size:12px; }
+  .top-actions:has(#pause-overview:not([hidden])) > button { padding-inline:5px; font-size:12px; }
 }
 
 /* Browse Spaces and Topics as cards. Category records open in the Topic drawer. */

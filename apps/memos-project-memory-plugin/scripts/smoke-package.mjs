@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, readFile, readdir, mkdir } from 'node:fs/promises';
+import { mkdtemp, rm, readFile, readdir, mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { pathToFileURL } from 'node:url';
@@ -11,6 +11,11 @@ try {
  const packed=await exec('npm',['pack','--pack-destination',root,'--json']);
  const pack=JSON.parse(packed.stdout.slice(packed.stdout.indexOf('[')))[0];
  const archive=pack.filename;
+ const {current: selectedRelease}=JSON.parse(await readFile('dist/current.json','utf8'));
+ const releases=new Set(pack.files.map(file=>file.path.match(/^dist\/releases\/([^/]+)\//)?.[1]).filter(Boolean));
+ assert.deepEqual([...releases],[selectedRelease],'The package must contain only the selected release');
+ for(const name of ['markdown-it.js','markdown-it.LICENSE'])
+  assert.ok(pack.files.some(file=>file.path===`dist/releases/${selectedRelease}/viewer/${name}`),name);
  const skillFiles=pack.files.map(file=>file.path).filter(path=>path.startsWith('skills/'));
  const skillNames=['memos-admin','memos-kb','memos-memory','memos-space'];
  assert.deepEqual([...new Set(skillFiles.map(path=>path.split('/')[1]))].sort(),skillNames);
@@ -34,12 +39,24 @@ try {
  process.env.MEMOS_PM_DATA_DIR=join(root,'data');process.env.CODEX_HOME=join(root,'codex-home');delete process.env.MEMOS_PM_URL;
  const {ensureService}=await import(pathToFileURL(join(pkg,'dist/adapters/_shared/client.js')));
  const url=await ensureService();pid=JSON.parse(await readFile(join(root,'data/service.json'),'utf8')).pid;
- for(const asset of ['/','/app.js','/view.js','/i18n.js','/style.css'])assert.equal((await fetch(url+asset)).status,200);
+ for(const asset of ['/','/app.js','/view.js','/i18n.js','/style.css','/markdown-it.js'])assert.equal((await fetch(url+asset)).status,200);
  // Exercise the compiled read-only Worker from an installed package, including its relative URL.
  for(const path of ['/api/session-index','/api/overview','/api/sessions?scope=unassigned']){
   const response=await fetch(url+path);assert.equal(response.status,200);
   assert.ok(Array.isArray((await response.json()).sessions));
  }
+ // Verify the installed release can start the dedicated Codex reader using its relative child entry.
+ const {current}=JSON.parse(await readFile(join(pkg,'dist/current.json'),'utf8'));
+ assert.equal(current,selectedRelease,'Installed package must point to the selected release');
+ const {CodexSearchReader}=await import(pathToFileURL(join(pkg,'dist/releases',current,'dist/server/codex-search-reader.js')));
+ const rollouts=join(root,'rollouts');await mkdir(rollouts);
+ await writeFile(join(rollouts,'rollout-thread.jsonl'),[
+  {type:'session_meta',payload:{id:'thread',cwd:root,source:'cli'}},
+  {type:'event_msg',payload:{type:'task_started',turn_id:'turn'}}
+ ].map(event=>JSON.stringify({...event,timestamp:new Date().toISOString()})).join('\n')+'\n');
+ const reader=new CodexSearchReader([rollouts],root);
+ try {assert.equal((await reader.toolTurn('thread','turn',AbortSignal.timeout(5000)))?.cwd,root);}
+ finally {await reader.close();}
  const binDir=join(clean,'node_modules','.bin');
  assert.deepEqual(await readdir(binDir),['memos']);
  assert.deepEqual(metadata.bin,{memos:'dist/cli/index.js'});

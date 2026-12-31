@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -11,6 +11,11 @@ import type { Data } from '../../src/adapters/opencode-v1/extension/bridge.ts';
 import { HistoryService } from '../../src/server/history.ts';
 import { Store } from '../../src/storage/store.ts';
 
+function fixturePath(home:string) {
+  const dir=join(home,'.local/share/opencode');
+  mkdirSync(dir,{recursive:true});
+  return join(dir,'opencode.db');
+}
 const start = Date.parse('2026-01-02T00:00:00Z');
 const text = (value:string) => ({type:'text',text:value});
 function row(id:string, n:number, parts:Data[], parentID?:string, extra:Data={}) {
@@ -52,14 +57,15 @@ for(const agent of ['opencode-v1','kilo-cli']) test(agent+' keeps only the real 
 
 test('OpenCode SQLite resolves automatic continuation before splitting, without counting the summary as completion',t=>{
   const home=mkdtempSync(join(tmpdir(),'opencode-test-'));
-  const path=join(home,'opencode.db');
+  const path=fixturePath(home);
   const store=new Store(':memory:');
   const db=new DatabaseSync(path);
   t.after(()=>{db.close();store.close();rmSync(home,{recursive:true,force:true});});
-  db.exec('CREATE TABLE message(id TEXT, session_id TEXT, time_created INTEGER, data TEXT); CREATE TABLE part(id TEXT, message_id TEXT, time_created INTEGER, data TEXT)');
+  db.exec("CREATE TABLE session(id,directory,version);INSERT INTO session VALUES('s','/fixture','1.19.6')");
+  db.exec('CREATE TABLE message(id TEXT, session_id TEXT, time_created INTEGER, data TEXT); CREATE TABLE part(id TEXT, message_id TEXT, time_created INTEGER, data TEXT, session_id TEXT)');
   const add=({info,parts}:ReturnType<typeof row>)=>{
     db.prepare('INSERT INTO message VALUES (?,?,?,?)').run(info.id,'s',info.time.created,JSON.stringify(info));
-    parts.forEach((part,i)=>db.prepare('INSERT INTO part VALUES (?,?,?,?)').run(info.id+i,info.id,info.time.created,JSON.stringify(part)));
+    parts.forEach((part,i)=>db.prepare('INSERT INTO part VALUES (?,?,?,?,?)').run(info.id+i,info.id,info.time.created,JSON.stringify(part),'s'));
   };
   const history=new HistoryService(store,{home});
   const read=()=>[...history['openCodeTurns']({agentType:'opencode-v1',id:'scope'},{path,nativeSessionId:'s',cwd:'/fixture'},'2027-01-01')];
@@ -125,7 +131,7 @@ test('single summary hints and unmarked repeated chat prompts cannot transfer th
       assert.deepEqual(events.flatMap(e=>e.records??[]).filter(r=>r.message?.content==='answer').map(r=>r.nativeTurnId),['r']);
     }
   }
-  // The shared projection used by v2 must not apply v1-specific envelope rules.
+  // The turn owner is responsible for suppressing compaction summaries.
   assert.equal(captureRecords(summary.info,summary.parts,'u')[0].message?.content,'hidden summary');
 });
 
@@ -151,13 +157,14 @@ test('a summary alone never supplies the missing answer or a tool identity',asyn
 });
 
 test('legacy OpenCode v1 history retains user attachments and removes only internal compaction parts',t=>{
-  const home=mkdtempSync(join(tmpdir(),'opencode-legacy-')), path=join(home,'opencode.db');
+  const home=mkdtempSync(join(tmpdir(),'opencode-legacy-')), path=fixturePath(home);
   const db=new DatabaseSync(path),store=new Store(':memory:'),history=new HistoryService(store,{home});
   t.after(()=>{history.close();db.close();store.close();rmSync(home,{recursive:true,force:true});});
   const session=store.registerSession({agentType:'opencode-v1',nativeSessionId:'s',cwd:'/fixture'});
   const prior=store.startTurn(session.id,'u',false);
   store.db.prepare('INSERT INTO traces(sessionId,conversationId,sourceId,raw,message,createdAt) VALUES(?,?,?,?,?,?)')
     .run(session.id,String(prior.id),'legacy:u','{"info":{"id":"u"}}','{"role":"user","content":"previous"}',new Date(start).toISOString());
+  db.exec("CREATE TABLE session(id,directory,version);INSERT INTO session VALUES('s','/fixture','1.19.6')");
   db.exec('CREATE TABLE message(id TEXT, session_id TEXT, time_created INTEGER, data TEXT)');
   const insert=db.prepare('INSERT INTO message VALUES(?,?,?,?)');
   const file={type:'file',mime:'text/plain',filename:'notes.txt',url:'file:///fixture/notes.txt'};

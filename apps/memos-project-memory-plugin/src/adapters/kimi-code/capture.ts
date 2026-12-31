@@ -1,3 +1,4 @@
+import { userInputText } from '../_shared/user-input.ts';
 import { homedir } from 'node:os';
 import { basename, join, resolve, sep } from 'node:path';
 import { readFile, readdir } from 'node:fs/promises';
@@ -98,4 +99,18 @@ export async function kimiHook(event: AgentEvent, name: string, env: NodeJS.Proc
     if (turn.outcome) raw.status = turn.outcome;
   }
   return event;
+}
+
+export function kimiTurnId(raw:Record<string,unknown>) {
+ if(Number.isSafeInteger(raw.turn_id)&&Number(raw.turn_id)>=0)return String(raw.turn_id);
+}
+
+export function kimiPrompt(value:unknown) {
+  return typeof value==='string'||Array.isArray(value)?userInputText(value):'';
+}
+
+// Startup uses structured context. Prompt submission consumes plain text.
+export function kimiOutput(kind:AgentEvent['event'],name:string,context:string) {
+  if(kind==='session-start')return {hookSpecificOutput:{hookEventName:name,additionalContext:context}};
+  return kind==='turn-start'?context:'';
 }

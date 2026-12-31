@@ -7,7 +7,7 @@ import { resourceRoot } from './paths.ts';
 export const LOCAL_API_VERSION = 19;
 export const SUPPORTED_API_VERSIONS = [LOCAL_API_VERSION, 18];
 // Bump this before introducing a storage change that an older release cannot read.
-export const STORAGE_EPOCH = 1;
+export const STORAGE_EPOCH = 2;
 
 let revision: string | undefined;
 export function currentRuntimeRevision(): string {

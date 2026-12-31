@@ -35,6 +35,41 @@ import { PersonalCloud } from '../../src/cloud/personal.ts';
     return { calls, config, client, failures, respond(data: unknown, code = 0, status = 200, extra = {}) { response = { status, body: { code, data, ...extra } }; } };
   }
 
+  test('cloud errors keep status and retry policy without echoing response fields', async t => {
+    const f = await setup(t), personal = new PersonalCloud(f.config, e => f.failures.push(e), f.client);
+    t.after(() => { personal.close(); f.client.close(); });
+    const marker = 'private-echo-fixture';
+    const post = t.mock.method(f.client.searches, 'post', async () => Response.json({
+      code: marker, reason: marker, message: 'insufficient quota ' + marker, data: { text: marker },
+    }, { status: 429 }));
+    await assert.rejects(f.client.call('search/memory', {}), (e: any) => {
+      assert.equal(e.httpStatus, 429);
+      assert.ok(![e.message, e.cause?.message, JSON.stringify(e)].join(' ').includes(marker));
+      return true;
+    });
+    const result = await personal.execute('search', { query: 'question' });
+    assert.equal(result.error?.httpStatus, 429);
+    assert.equal(post.mock.callCount(), 2);
+    assert.equal(f.failures.length, 2);
+    assert.ok(f.failures.every(e => e.responseBody === null));
+    assert.ok(!JSON.stringify([f.failures, result]).includes(marker));
+  });
+
+  test('legacy cloud diagnostics cannot re-export echoed text', async t => {
+    const { DatabaseSync } = await import('node:sqlite');
+    const { CloudDiagnostics } = await import('../../src/storage/diagnostics.ts');
+    const db = new DatabaseSync(':memory:');
+    t.after(() => db.close());
+    const diagnostics = new CloudDiagnostics(db, ':memory:');
+    diagnostics.record({ endpoint:'get/status', method:'POST', kind:'http', message:'old', httpStatus:400,
+      businessCode:40001, responseBody:'legacy-echo', context:{} });
+    assert.ok(!JSON.stringify(db.prepare('SELECT * FROM cloud_diagnostics').all()).includes('legacy-echo'));
+    db.exec("UPDATE cloud_diagnostics SET responseBody='legacy-echo', message='legacy-echo', reason='legacy-echo'");
+    const list = diagnostics.list();
+    assert.equal(list.items[0]!.businessCode, 40001);
+    assert.ok(!JSON.stringify([list, diagnostics.detail(list.items[0]!.id), diagnostics.export()]).includes('legacy-echo'));
+  });
+
   test('search recovers on the second or third attempt, and stops at the first success', async t => {
     const { client, config } = await setup(t);
     const personal = new PersonalCloud(config, undefined, client);
@@ -61,7 +96,7 @@ import { PersonalCloud } from '../../src/cloud/personal.ts';
     const failed = await search();
     assert.equal(f.calls.length, 3);
     assert.equal(failed.error?.httpStatus, 503);
-    assert.match(failed.error!.message, /busy \[REDACTED\]/);
+    assert.match(failed.error!.message, /HTTP 503$/);
     f.respond(null, 40305, 429);
     assert.equal((await search()).ok, false);
     f.respond(null, 400, 400);

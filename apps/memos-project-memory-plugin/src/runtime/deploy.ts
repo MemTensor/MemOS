@@ -2,7 +2,6 @@ import { warn } from './deploy-log.ts';
 import { manageService } from './manage.ts';
 import { deployAdapters } from '../adapters/installer.ts';
 import { codexAuthorization } from '../adapters/codex-cli/authorization.ts';
-import { codexHookGuidance } from '../adapters/codex-cli/profile.ts';
 
 async function configureAgents() {
   const results = await deployAdapters();
@@ -21,7 +20,7 @@ async function configureAgents() {
   } else if (codex?.status === 'updated' || codex?.status === 'unchanged') {
     const { status } = await codexAuthorization.check();
     const message = status === 'active' ? 'MemOS integration is active: Hooks are enabled and trusted.'
-      : `${status === 'pending' ? 'approval pending' : 'approval unverified'}: ${codexHookGuidance}`;
+      : `${status === 'pending' ? 'approval pending' : 'approval unverified'}: Review and trust MemOS in ChatGPT under Settings → Hooks or Review hooks. In the codex command line, use /hooks. Then recheck authorization in the Viewer.`;
     process.stdout.write(`[${codex.status}] ChatGPT: ${message}\n`);
   }
 }

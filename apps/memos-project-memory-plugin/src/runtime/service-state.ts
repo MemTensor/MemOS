@@ -1,21 +1,31 @@
 import { spawnSync } from 'node:child_process';
+import { setTimeout as pause } from 'node:timers/promises';
+import { retryAfter } from '../cloud/client.ts';
 import { lstatSync, readFileSync, mkdirSync, writeFileSync, linkSync, unlinkSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { defaultDataDir } from '../config/config.ts';
 import { LOCAL_API_VERSION } from './revision.ts';
-export const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
-export interface Endpoint { url: string; pid: number }
-export interface Health { service?: string; apiVersion?: number; supportedApiVersions?: number[]; runtimeRevision?: string; pid?: number; state?: string }
-export interface Running { url: string; health: Health; managedPid?: number }
+import { viewerAssets, maxViewerAssetBytes, validViewerAsset } from './viewer-assets.ts';
+export const runtimeInstanceId = randomUUID();
+export type FileIOState = 'unknown' | 'ok' | 'busy' | 'degraded' | 'stalled' | 'recovering';
+export { pause };
+export interface Endpoint { url: string; pid: number; instanceId?: string }
+export interface Health { service?: string; apiVersion?: number; supportedApiVersions?: number[]; runtimeRevision?: string; pid?: number; state?: string;
+    instanceId?: string; capabilities?: { viewer?: string; fileIO?: FileIOState; oldestPendingMs?: number; reason?: string; capture?: string; upload?: string } }
+export interface Running { url: string; health: Health; saved?: Endpoint | null }
 export function localUrl(value: string) {
     const url = new URL(value);
-    if (!['127.0.0.1', 'localhost'].includes(url.hostname) || url.protocol !== 'http:')
+    if (!['127.0.0.1', 'localhost'].includes(url.hostname) || url.protocol !== 'http:' || url.username || url.password)
         throw new Error('The local service must use a loopback HTTP URL');
     return url.origin;
 }
 export function endpoint(): Endpoint | null {
-    try { return JSON.parse(readFileSync(join(defaultDataDir(), 'service.json'), 'utf8')) as Endpoint; }
+    try {
+        const path = join(defaultDataDir(), 'service.json'), info = lstatSync(path);
+        if (!info.isFile() || info.size > 4096 || (process.getuid && info.uid !== process.getuid())) return null;
+        return JSON.parse(readFileSync(path, 'utf8')) as Endpoint;
+    }
     catch { return null; }
 }
 export function rememberedUrl(): string | undefined {
@@ -24,15 +34,14 @@ export function rememberedUrl(): string | undefined {
     try { return localUrl(JSON.parse(readFileSync(join(defaultDataDir(), 'service.address.json'), 'utf8')).url); }
     catch { return undefined; }
 }
-export async function running(timeout = 2000): Promise<Running | null> {
+export async function running(timeout: number | AbortSignal = 2000): Promise<Running | null> {
     try {
         const saved = endpoint();
         const value = process.env.MEMOS_PM_URL || saved?.url;
         if (!value) return null;
         // Capture uses synchronous SQLite; allow a bounded busy cycle before treating the service as unavailable.
-        const url = localUrl(value), response = await fetch(url + '/api/health', { signal: AbortSignal.timeout(timeout) });
-        const health = await response.json() as Health;
-        return response.ok && health.service === 'memos-project-memory-plugin' ? { url, health, managedPid: saved?.pid } : null;
+        const url = localUrl(value), health = await probeHealth(url, timeout);
+        return { url, health, saved };
     } catch { return null; }
 }
 export function compatible(value: Running): boolean {
@@ -65,14 +74,14 @@ export function checkResetLock(directory: string) {
             if (Date.now() - info.mtimeMs >= 5000) return;
             throw new Error('清理锁尚未写入有效 PID，请在 5 秒后重试。');
         }
-        if (lockOwnerAlive(pid)) throw new Error('部署清理正在进行，暂不启动项目记忆服务。');
+        if (lockOwnerAlive(pid)) throw Object.assign(new Error('部署清理正在进行，暂不启动项目记忆服务。'), {code:'RESET_LOCKED'});
     } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     }
 }
 interface StartupOwner { pid: number; token: string; url?: string }
 /** Publish a complete owner record atomically, including the endpoint needed after a crashed restart. */
-export async function withStartupLock<T>(work: (previousUrl?: string) => Promise<T>): Promise<T> {
+export async function withStartupLock<T>(work: (previousUrl?: string) => Promise<T>, attempts = 300): Promise<T> {
     const directory = defaultDataDir();
     mkdirSync(directory, { recursive: true, mode: 0o700 });
     checkResetLock(directory);
@@ -87,7 +96,7 @@ export async function withStartupLock<T>(work: (previousUrl?: string) => Promise
         try { unlinkSync(ownerPath); } catch { }
     };
     try {
-        for (let attempt = 0; attempt < 300; attempt++) {
+        for (let attempt = 0; attempt < attempts; attempt++) {
             previousUrl = rememberedUrl() ?? previousUrl;
             const owner: StartupOwner = { pid: process.pid, token, ...(previousUrl ? { url: previousUrl } : {}) };
             // Linking a prewritten file avoids exposing an empty wx-created lock to another client.
@@ -123,11 +132,131 @@ export function managedAlive(): boolean {
     } catch { return false; }
 }
 export function startupActive(): boolean {
-    try { const owner = JSON.parse(readFileSync(join(defaultDataDir(), 'service.startup.lock'), 'utf8')); return Number.isSafeInteger(owner.pid) && owner.pid > 1 && alive(owner.pid); }
+    try {
+        const path = join(defaultDataDir(), 'service.startup.lock'), info = lstatSync(path);
+        if (!info.isFile() || info.size > 4096) return true;
+        const owner = JSON.parse(readFileSync(path,'utf8'));
+        return Number.isSafeInteger(owner.pid) && owner.pid > 1 && alive(owner.pid);
+    }
     catch { return false; }
 }
 export function requireCompatible(value: Running): string {
     if (!compatible(value)) throw new Error('Local service protocol is incompatible; reload the Agent plugin or deploy the current service. The running service was not replaced.');
     if (value.health.state && value.health.state !== 'ready') throw new Error('The local service is upgrading; retry shortly');
     return value.url;
+}
+
+/** A Viewer probe never starts a service, follows redirects, or writes application data. */
+export async function probeHealth(base: string, timeout: number | AbortSignal): Promise<Health> {
+    const signal = typeof timeout === 'number' ? AbortSignal.timeout(timeout) : timeout;
+    const response = await fetch(localUrl(base) + '/api/health', { redirect: 'error', signal });
+    if (!response.ok) throw new Error('SERVICE_UNAVAILABLE');
+    const health = await response.json() as Health;
+    if (health?.service !== 'memos-project-memory-plugin') throw new Error('SERVICE_OWNERSHIP_UNKNOWN');
+    return health;
+}
+
+// Read-only checks also support legacy endpoints. Never use this weaker check to stop a process.
+export function matchesEndpoint(value: Running): boolean {
+    if (process.env.MEMOS_PM_URL) return true;
+    const { saved, health } = value;
+    if (saved?.instanceId || health.instanceId) return ownsInstance(value);
+    return !!saved && saved.url === value.url && Number.isSafeInteger(saved.pid) && saved.pid > 1 && saved.pid === health.pid;
+}
+
+export function ownsInstance(value: Running): boolean {
+    if (process.env.MEMOS_PM_URL) return false;
+    const { saved, health } = value, id = health.instanceId;
+    if (!saved || !Number.isSafeInteger(saved.pid) || saved.pid <= 1 || saved.pid > 0x7fffffff
+        || saved.pid === process.pid || saved.pid !== health.pid || saved.url !== value.url
+        || typeof id !== 'string' || !/^[a-f0-9-]{36}$/i.test(id) || id !== saved.instanceId) return false;
+    try {
+        const lock = join(defaultDataDir(), 'service.lock'), info = lstatSync(lock);
+        if (!info.isFile() || info.size > 4096 || (process.getuid && info.uid !== process.getuid())) return false;
+        return Number(readFileSync(lock, 'utf8')) === saved.pid && alive(saved.pid);
+    } catch { return false; }
+}
+
+export function supportedNode() {
+    const [major,minor] = process.versions.node.split('.').map(Number);
+    return major! > 24 || major === 24 && minor! >= 12;
+}
+
+export class ProbeError extends Error {
+    readonly code: 'VIEWER_ASSET_INVALID' | 'VIEWER_UNAVAILABLE' | 'PROBE_TIMEOUT';
+    constructor(code: ProbeError['code'], path?: string) {
+        super(path ? code + ' ' + path : code);
+        this.code = code;
+    }
+}
+
+export function remaining(deadline: number) {
+    const ms = deadline - Date.now();
+    if (ms <= 0) throw new ProbeError('PROBE_TIMEOUT');
+    return ms;
+}
+
+export async function probeViewer(base: string, health: Health, deadline: number, progress?: (message: string) => void) {
+    const url = localUrl(base);
+    const controller = new AbortController();
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(remaining(deadline))]);
+    async function asset(name: string) {
+        const path = name === 'index.html' ? '/' : '/' + name;
+        const request = () => fetch(url + path, {redirect:'manual', signal});
+        let response = await request();
+        // Only a completed 503 is retried. A timed-out read may still occupy a file worker.
+        if (response.status === 503) {
+            const wait = retryAfter(response) ?? 100;
+            if (Date.now() + wait < deadline) {
+                progress?.('Viewer 暂忙，正在重试。');
+                progress = undefined;
+                await response.body?.cancel();
+                await pause(wait, undefined, {signal});
+                response = await request();
+            }
+        }
+        if (response.status !== 200) throw new ProbeError('VIEWER_UNAVAILABLE', path);
+        const type = response.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase();
+        const version = response.headers.get('x-memos-runtime-revision');
+        const expected = name.endsWith('.js') ? ['text/javascript','application/javascript']
+            : [name.endsWith('.css') ? 'text/css' : 'text/html'];
+        const length = response.headers.get('content-length');
+        const invalid = () => new ProbeError('VIEWER_ASSET_INVALID', path);
+        if (!expected.includes(type ?? '') || (version && version !== health.runtimeRevision)
+            || (health.instanceId && !version) || Number(length) > maxViewerAssetBytes) throw invalid();
+        const reader = response.body?.getReader();
+        if (!reader) throw invalid();
+        const decoder = new TextDecoder();
+        let bytes = 0, content = '';
+        for (;;) {
+            const part = await reader.read();
+            if (part.done) break;
+            bytes += part.value.byteLength;
+            if (bytes > maxViewerAssetBytes) throw invalid();
+            content += decoder.decode(part.value, {stream:true});
+        }
+        content += decoder.decode();
+        if (!validViewerAsset(name,content) || (length && !response.headers.has('content-encoding') && bytes !== Number(length))) throw invalid();
+        return content;
+    }
+    try {
+        const page = await asset(viewerAssets[0]);
+        const files = viewerAssets.slice(1).filter(name => health.instanceId || name === 'app.js' || page.includes(name));
+        // Older releases do not advertise asset versions. Follow their known module imports too.
+        const load = async () => {
+            while (files.length) {
+                const name = files.shift()!;
+                const body = await asset(name);
+                if (!health.instanceId && name === 'app.js') {
+                    for (const dep of viewerAssets.slice(1))
+                        if (dep !== name && !page.includes(dep) && body.includes(dep)) files.push(dep);
+                }
+            }
+        };
+        await Promise.all([load(),load()]);
+    } catch (error) {
+        if (signal.aborted) throw new ProbeError('PROBE_TIMEOUT');
+        if (error instanceof ProbeError) throw error;
+        throw new ProbeError('VIEWER_UNAVAILABLE');
+    } finally { controller.abort(); }
 }

@@ -88,7 +88,7 @@ export class PrimeCapture {
         if (turns.length) {
           const activeTurn = turns.find(turn => turn.key === snapshot.currentTurn);
           if (activeTurn && !snapshot.partial) this.observeTurn(source, activeTurn);
-          if (this.initialize && !this.store.memory.resolve('prime-agent',source.cwd)
+          if (this.initialize && !this.store.memory.resolve('prime-agent',source.cwd) && !this.store.config?.value.paused
               && (!this.store.config || !connectionError(this.store.config.value))) {
             roster ??= await this.readStatus().catch(() => []);
             const active = roster.some(row => row.sessionId === source.nativeSessionId && row.isSessionActive === true

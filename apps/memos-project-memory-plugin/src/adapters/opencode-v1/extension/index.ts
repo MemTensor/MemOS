@@ -5,9 +5,13 @@ import { captureBridge, captureRecords, internalUser, openCodeTurnOwner } from '
 import { userInputText } from '../../_shared/user-input.ts';
 import { createNativeMcp, nativeMcpTools, openCodeArgs, type NativeMcp } from '../../_shared/native-mcp.ts';
 import { routingEnvironmentKeys } from '../../_shared/native-memos-tool.ts';
-interface Input { directory:string; client?: { session:{messages(input:Data):Promise<{data?:Data[]}>} } }
+interface Input { directory:string; client?: { global?:{health?():Promise<{data?:{version?:string}}>}; session:{messages(input:Data):Promise<{data?:Data[]}>} } }
 interface ToolContext {sessionID:string;key:string;context:string;tool:string;messageID:string}
 export async function createHooks(input: Input, send?: Send, agent='opencode-v1',options:{mcp?:NativeMcp;schema?:any}={}) {
+ if(agent==='opencode-v1'&&input.client?.global?.health){
+  const version=(await input.client.global.health()).data?.version;
+  if(version&&version!=='unknown'&&!/^v?1\./.test(version))throw new Error('OpenCode v1 integration loaded by another major version');
+ }
  const mcp=options.mcp??createNativeMcp(agent);
  const {bridge,parents}=captureBridge(agent,input.directory,send);
  const calls=new Map<string,Readonly<ToolContext>>();
@@ -20,7 +24,7 @@ export async function createHooks(input: Input, send?: Send, agent='opencode-v1'
     && owner(info,parts??[])===key);
   if(messageID&&!records.some(record=>record.info.id===messageID))return;
   for(const {info,parts} of records) {
-   for(const row of captureRecords(sourceRow(info),parts??[],key))await bridge.trace(sessionID,row.raw,row.sourceId,row.message,key);
+   for(const row of captureRecords(sourceRow(info),parts??[],key,agent))await bridge.trace(sessionID,row.raw,row.sourceId,row.message,key);
   }
  }
  const tool=Object.fromEntries((agent==='opencode-v1'?nativeMcpTools:[]).map(definition=>[definition.nativeName,{
@@ -61,7 +65,7 @@ export async function createHooks(input: Input, send?: Send, agent='opencode-v1'
    if(internalUser(output.message,output.parts))return;
    const id=output.message.id??event.messageID;
    if(typeof id!=='string') throw new Error('OpenCode user message ID missing');
-   const records=captureRecords({...sourceRow(output.message),id},output.parts,id);
+   const records=captureRecords({...sourceRow(output.message),id},output.parts,id,agent);
    await bridge.turn(event.sessionID,id,records,userInputText(records[0]?.message?.content??''));
   },
   async 'experimental.chat.system.transform'(event:{sessionID?:string},output:{system:string[]}) {

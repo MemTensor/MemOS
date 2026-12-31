@@ -9,7 +9,7 @@ parentPort!.on('message', () => {
     try {
         // Keep the batched statistics on one WAL snapshot without blocking writers.
         store.db.exec('BEGIN');
-        const sessions = store.orderedSessions();
+        const sessions = store.viewerSessions();
         store.db.exec('COMMIT');
         parentPort!.postMessage({ sessions });
     } catch (error) {

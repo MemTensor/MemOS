@@ -64,6 +64,7 @@ import { PersonalCloud } from '../../src/cloud/personal.ts';
       const f = await fixture(t);
       const identity = { agentType: 'qwen-code', nativeSessionId: 'host-session', cwd: f.directory, event: 'turn-start', turnKey: 'one' };
       const { createContext: context } = await f.service.createContext(identity);
+      f.service.configure({ uploadUserId: 'Alice' });
       const search = await f.post('/api/search', { context, query: 'fact' });
       assert.equal(search.ok, true, JSON.stringify(search));
       assert.deepEqual(search.data, { content: 'Memories (1)\n- [personal memory_id="memory"] personal fact' });
@@ -71,7 +72,7 @@ import { PersonalCloud } from '../../src/cloud/personal.ts';
       assert.equal(add.ok, true, JSON.stringify(add));
       assert.equal(add.data.taskId, 'personal-task');
       for (const { body } of f.calls) {
-          assert.equal(body.user_id, 'memos-cli');
+          assert.equal(body.user_id, 'Alice');
           assert.equal('space_ids' in body, false);
           assert.equal('allow_memory_view' in body, false);
       }
@@ -116,10 +117,9 @@ import { PersonalCloud } from '../../src/cloud/personal.ts';
       const config = new Configuration(directory, { env: {}, home: directory });
       config.update({ apiKey: 'fixture-key', baseUrl: 'http://localhost/project' });
       config.value.userId = 'legacy-user';
-      const oldIdentity = connectionIdentity(config.value, config.value.userId);
+      const oldIdentity = connectionIdentity(config.value);
       const store = new Store(join(directory, 'memory.sqlite'), config, directory);
       const { scopeId } = store.bindProject('Legacy', directory, 'space', config.value.baseUrl, 'qwen-code');
-      store.db.prepare('UPDATE bindings SET connectionId=? WHERE objectId=?').run(oldIdentity, scopeId);
       assert.equal(store.binding(scopeId)!.connectionId, oldIdentity);
       store.close();
       writeFileSync(config.path, JSON.stringify(config.value));
@@ -359,6 +359,37 @@ import { PersonalCloud } from '../../src/cloud/personal.ts';
     for (const [command,input,path,body] of cases) {
       const result = await f.client.execute(command,input); assert.equal(result.ok,true,command);
       const call = f.calls.at(-1)!; assert.equal(call.method,'POST'); assert.equal(call.url,'/api/openmem/v1'+path); assert.deepEqual(call.body,body,command);
+    }
+  });
+
+  test('a rename while reading personal memory discards the prior user response', async t => {
+    const f = await setup(t);
+    f.respond(() => {
+      f.config.update({uploadUserId:'Bob', baseUrl:f.config.value.baseUrl, apiKey:f.config.value.apiKey});
+      return {status:200, body:{code:0,data:{memory_detail_list:[{memory:'prior user'}]}}};
+    });
+    const result = await f.client.execute('list',{});
+    assert.equal(result.status,'UNAVAILABLE');
+    assert.equal(result.data,null);
+    assert.equal(f.calls.length,1);
+  });
+
+  test('personal operations and fallback probe use the latest username, including delete-all', async t => {
+    const f = await setup(t);
+    f.respond(url => url.endsWith('/ping') || url.endsWith('/ping/')
+      ? {status:404,body:{code:404}} : {status:200,body:{code:0,data:{success:true,task_id:'id',message_detail_list:[]}}});
+    const conversation_id = 'test', messages = [{role:'user',content:'test'}];
+    for (const uploadUserId of ['Alice', 'Bob']) {
+      f.config.update({uploadUserId, baseUrl:f.config.value.baseUrl, apiKey:f.config.value.apiKey});
+      const start = f.calls.length;
+      for (const [command, input] of [
+        ['search',{query:'test'}], ['list',{}], ['add',{messages,conversation_id}], ['messages',{conversation_id}],
+        ['extract',{messages,conversation_id}], ['feedback',{conversation_id,feedback_content:'test'}],
+        ['chat',{conversation_id,query:'test'}], ['delete',{all:true}],
+      ] as const) assert.equal((await f.client.execute(command,input)).ok,true,command);
+      assert.ok((await f.client.probe()).ok);
+      const requests = f.calls.slice(start).filter(c => c.method === 'POST');
+      assert.deepEqual(requests.map(c => c.body.user_id), Array(9).fill(uploadUserId));
     }
   });
 

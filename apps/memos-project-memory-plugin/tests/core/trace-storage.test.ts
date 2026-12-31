@@ -56,6 +56,7 @@ for (const agent of ['pi', 'deepseek-harness', 'codex-cli']) {
         const original = stored();
         for (const row of original) store.db.prepare('UPDATE traces SET raw=? WHERE id=?')
             .run(JSON.stringify({...JSON.parse(String(row.raw)),message:JSON.parse(String(row.message))}),Number(row.id));
+        store.db.exec('PRAGMA user_version=5');
         store.close();
         store = new Store(path);
         assert.deepEqual(verify(),upload);
@@ -108,5 +109,16 @@ test('every registered agent goes through single-body SQLite storage and restore
         assert.equal(saved.content,message.content,agent);
         assert.equal(saved.chat_time,time,agent);
         assert.deepEqual((store.sessionDetail(session.id).traces[0]!.raw as any).message,saved,agent);
+        // A reread is idempotent. Equal text at the same time from another
+        // source, or from the next turn, must be retained for every profile.
+        const sibling = {...input,sourceId:'sibling',raw:{...input.raw,id:'sibling'}};
+        assert.equal(store.capture(session.id,[input,sibling]),1,agent);
+        store.startTurn(session.id,'next');
+        const next = {...input,sourceId:'next',nativeTurnId:'next',raw:{...input.raw,id:'next'}};
+        assert.equal(store.capture(session.id,[input,sibling,next]),1,agent);
+        assert.equal(store.capture(session.id,[input,sibling,next]),0,agent);
+        assert.deepEqual(store.rows(`SELECT u.nativeKey,json_extract(t.message,'$.chat_time') AS clock
+            FROM traces t JOIN turns u ON u.id=t.conversationId WHERE t.sessionId=? ORDER BY t.id`,session.id)
+            .map(row=>[row.nativeKey,row.clock]),[['t',time],['t',time],['next',time]],agent);
     }
 });

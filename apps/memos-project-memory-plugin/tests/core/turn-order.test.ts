@@ -46,9 +46,7 @@ test('late tool traces and prompt share one order in Viewer, live delivery and l
     assert.deepEqual(records.map(record=>record.sourceId),expected);
     store.bind(scopeId,'B','http://fixture');
     store.db.prepare('UPDATE bindings SET boundAt=? WHERE spaceId=?').run(at(8),'B');
-    const [id] = [...deliveries.sessionHistoryBatches(scopeId,'B','host',records)].filter(id=>typeof id==='string');
-    assert.ok(id);
-    assert.deepEqual(store.batch(id)?.messages.map(m=>m.content),expected);
+    assert.deepEqual([...deliveries.sessionHistoryBatches(scopeId,'B','host',records)],[]);
     assert.deepEqual(store.rows('SELECT message FROM traces ORDER BY id').map(row=>JSON.parse(String(row.message)).content),
         ['answer','result','question','call','intro']);
 });

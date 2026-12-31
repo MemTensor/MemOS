@@ -8,6 +8,7 @@ coverage/
 *.log
 *.tsbuildinfo
 .data/
+.memos/
 .omx/
 .DS_Store
 .env

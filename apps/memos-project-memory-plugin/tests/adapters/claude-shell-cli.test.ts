@@ -1,6 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { hostShellCommand, hostShellHook } from '../../src/adapters/_shared/shell.ts';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { exportClaudeSession } from '../../src/adapters/claude-code/hooks.ts';
 import { ShellCalls } from '../../src/server/shell-calls.ts';
 import type { Request } from '../../src/cli/run.ts';
 
@@ -61,13 +65,44 @@ test('Claude independently authorizes both Space queries after a delayed permiss
   assert.deepEqual(host.business, ['project', 'account'].map(scope => ({ body: { scope }, context: 'private-prompt-a' })));
 });
 
+test('Claude Bash does not pass a grandparent Codex tool ID to a new Codex process', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'claude-env-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const parent = { CODEX_THREAD_ID: 'outer', CODEX_TOOL_CALL_ID: 'outer-call' };
+  const file = join(dir, 'nested');
+  await exportClaudeSession(session, { ...parent, CLAUDE_ENV_FILE: file });
+  const script = await readFile(file, 'utf8');
+  assert.match(script, /^unset CODEX_TOOL_CALL_ID$/m);
+  assert.doesNotMatch(script, /outer-call|unset CODEX_THREAD_ID/);
+  const standalone = join(dir, 'standalone');
+  await exportClaudeSession(session, { CLAUDE_ENV_FILE: standalone });
+  assert.doesNotMatch(await readFile(standalone, 'utf8'), /CODEX/);
+});
+
+test('Claude under Codex redeems only its own registered call, once', async () => {
+  const host = fixture();
+  const env = { ...await host.admit(), CLAUDE_CODE_SESSION_ID: session,
+    CODEX_THREAD_ID: 'outer', CODEX_SESSION_ID: 'outer', CODEX_TOOL_CALL_ID: 'outer-call' };
+  for (const change of [{ MEMOS_PM_BIND_SESSION: undefined }, { CLAUDE_CODE_SESSION_ID: 'other' },
+    { MEMOS_PM_BIND_CONTEXT: 'foreign' }, { DSH_SESSION_ID: 'foreign' }, { MEMOS_PM_TOOL_CALL: '' }]) {
+    assert.equal((await hostShellCommand(args, { ...env, ...change }, host.request))?.status, 'CONTEXT_MISSING');
+  }
+  for (const id of ['', 'explicit']) {
+    const result = await hostShellCommand(args, { ...env, MEMOS_PM_CODEX_CALL_ID: id }, host.request);
+    assert.equal(result?.error?.code, 'CONTEXT_MISMATCH');
+  }
+  assert.equal((await hostShellCommand(args, env, host.request))?.status, 'FOUND');
+  assert.equal((await hostShellCommand(args, env, host.request))?.status, 'CONTEXT_MISSING');
+  assert.deepEqual(host.business, [{ body: { scope: 'project' }, context: 'private-prompt-a' }]);
+});
+
 test('Claude rejects session conflicts, changed arguments, expired, completed and superseded calls', async t => {
   const host = fixture();
   const env = await host.admit();
   for (const bad of [undefined, 'bad', '{}', stable.replace(session, 'other'), stable.replace(agentType, 'cursor-cli')]) {
     assert.equal((await hostShellCommand(args, { ...env, MEMOS_PM_BIND_SESSION: bad }, host.request))?.status, 'CONTEXT_MISSING');
   }
-  for (const other of [{ CODEX_THREAD_ID: 'another' }, { MEMOS_PM_BIND_CONTEXT: 'another' }, { CLAUDE_CODE_SESSION_ID: 'other' }]) {
+  for (const other of [{ MEMOS_PM_BIND_CONTEXT: 'another' }, { CLAUDE_CODE_SESSION_ID: 'other' }]) {
     assert.equal((await hostShellCommand(args, { ...env, ...other }, host.request))?.status, 'CONTEXT_MISSING');
   }
   assert.equal((await hostShellCommand(['space', 'create'], env, host.request))?.status, 'CONTEXT_MISSING');

@@ -74,7 +74,7 @@ export function desktopInput(value: unknown, name: string, home = homedir()) {
     if (name==='PreInvocation' && (!key || !prompt && !current?.prompt || current?.answer)) return;
     if (name==='Stop' && !key) return;
     // Never pass a desktop SQLite file to the shared JSONL reader.
-    return { hookEventName:name, createdAt:raw.createdAt, timestamp:raw.timestamp,
+    return { hookEventName:name, createdAt:raw.createdAt, timestamp:raw.timestamp, chat_time:raw.chat_time ?? object(raw.message).chat_time,
         event_id: key && name+':'+key,
         session_id:session, sessionId:session, cwd, turn_id:key, hook_event_name:name,
         ...(name==='PreInvocation' ? {prompt:prompt ?? current?.prompt} : {}),

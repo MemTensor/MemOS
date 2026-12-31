@@ -1,3 +1,4 @@
+import { standardEvents } from '../_shared/hook-events.ts';
 import type { AdapterProfile } from '../types.ts';
 export const profile: AdapterProfile = {
   "id": "claude-code",
@@ -13,3 +14,6 @@ export const profile: AdapterProfile = {
   "limitations": [],
   "configPath": ".claude/settings.json"
 };
+
+export const claudeBatchEvent = 'PostToolBatch';
+export const events = [...standardEvents, 'PreToolUse', 'PostToolUseFailure', claudeBatchEvent, 'SubagentStop'];

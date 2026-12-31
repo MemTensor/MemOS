@@ -174,9 +174,10 @@ test('explicit projects, concurrent sessions and late turns through local HTTP a
   const old = service.store.row("SELECT t.nativeKey FROM sessions s JOIN turns t ON t.id=s.currentTurnId WHERE s.nativeSessionId='100'");
   assert.equal(old?.nativeKey,'205');
   // The service misses the end event while down. Startup replays it from the log.
+  service.configure({paused:true});
   await closeServer(local);
   service.close();
-  await writeTranscript(home,'102',[[time,'started before restart']],[assistant('finished offline')]);
+  await writeTranscript(home,'102',[[time,'while paused']],[assistant('finished offline')]);
   await appendFile(log,lifecycle('100','201','301',true)+lifecycle('102','203','303',true));
   await appendFile(log,rename('离线时改名', 13));
   service = new PluginService(dataDir,options);
@@ -186,15 +187,16 @@ test('explicit projects, concurrent sessions and late turns through local HTTP a
   });
   await t.waitFor(()=>assert.equal(service.store.batches().length,4));
   await service.sync();
-  const offline = ['started before restart', 'finished offline'];
-  assert.deepEqual(deliveries(), [['alpha',first],['alpha',second],['alpha',offline],
-    ['alpha-copy',first],['alpha-copy',second],['alpha-copy',offline],['beta',['B first',[],'selected B','B done']]].sort());
+  assert.equal(uploads.length,5);
+  service.configure({paused:false});
+  await service.sync();
+  assert.equal(service.store.batches().filter(batch=>batch.status==='local_only').length,1);
   await appendFile(log,open('104','208','308',a,Date.now(),1));
   local = createLocalServer(service); url = await listen(local);
   assert.equal((await query('104','308','after restart')).status,'FOUND');
   await service.changeAdapter('doubao-work',true);
   assert.equal((await query('104','308','after uninstall')).status,'CONTEXT_MISSING');
-  assert.equal(uploads.length,7);
+  assert.equal(uploads.length,5);
 });
 
 test('macOS captures a delayed desktop journal without any host watch notifications', {skip:process.platform!=='darwin'},async t=>{

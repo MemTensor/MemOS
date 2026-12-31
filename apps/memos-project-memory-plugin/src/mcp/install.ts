@@ -1,3 +1,4 @@
+import { integrations } from '../adapters/registry.ts';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { packageModule } from '../runtime/paths.ts';
@@ -78,9 +79,11 @@ export async function prepareMcpInstallation(plan: InstallPlan, options: Options
         const bridge = fileURLToPath(packageModule('adapters/deepseek-harness/mcp'));
         await prepareBlockMcp(plan, path, `- insert:\n    - id: memos-mcp\n      name: ${JSON.stringify(bridge)}\n      config:\n        command: ${JSON.stringify(options.executable)}\n        args: ${JSON.stringify(args)}`);
     } else if (['opencode-v1', 'opencode-v2', 'kilo-cli'].includes(plan.id)) {
-        const candidates = plan.id === 'kilo-cli' ? ['.config/kilo/kilo.jsonc','.config/kilo/kilo.json','.config/kilo/opencode.json'] : ['.config/opencode/opencode.jsonc','.config/opencode/opencode.json'];
-        let path=options.path(candidates[1]!);
-        for(const candidate of candidates){const selected=options.path(candidate);if(await readText(selected)!==null){path=selected;break;}}
+        const root = plan.id === 'kilo-cli' ? options.path('.config/kilo')
+            : dirname(skillRoot(plan.manifest!, options.path('.config/opencode/skills')));
+        const candidates = plan.id === 'kilo-cli' ? ['kilo.jsonc','kilo.json','opencode.json'] : ['opencode.jsonc','opencode.json'];
+        let path=join(root,candidates[1]!);
+        for(const candidate of candidates){const selected=join(root,candidate);if(await readText(selected)!==null){path=selected;break;}}
         await prepareJsonMcp(plan, path, ['mcp', 'memos'], { type: 'local', command: [options.executable, ...args], enabled: !['opencode-v1','opencode-v2'].includes(plan.id) });
     } else if (plan.id === 'trae') {
         const root = process.platform === 'darwin' ? 'Library/Application Support/Trae CN' : process.platform === 'win32' ? 'AppData/Roaming/Trae CN' : '.config/Trae CN';
@@ -94,7 +97,7 @@ export async function prepareMcpInstallation(plan: InstallPlan, options: Options
         for (const candidate of paths) if (await readText(candidate) !== null) { path = candidate; break; }
         await prepareJsonMcp(plan, path, ['mcpServers', 'memos'], server);
     } else {
-        const target = jsonTargets[plan.id];
+        const target = integrations.get(plan.id)?.mcpTarget ?? jsonTargets[plan.id];
         if (!target) throw new McpConfigurationUnavailable(`MCP configuration destination for ${plan.id} still requires host-specific verification`);
         const entry = plan.id === 'pi' ? {...server,enabled:false} : plan.id === 'copilot-cli' ? { ...server, type: 'local', tools: ['*'] } : plan.id === 'prime-agent' ? primeMcpServer(server) : server;
         await prepareJsonMcp(plan, options.path(target.path), target.keys, entry);

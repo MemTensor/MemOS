@@ -41,6 +41,21 @@ async function fixture(t: test.TestContext) {
     return { home, data, env, manifests, endpoint, hook, pid, stop, options: { home, cwd: home } };
 }
 
+test('upgrading a legacy Codex installation keeps its capture start across repeated upgrades', async t => {
+    const f = await fixture(t);
+    await installAdapter('codex-cli', f.options);
+    const file = join(f.manifests, 'codex-cli.json');
+    const manifest = JSON.parse(readFileSync(file, 'utf8'));
+    delete manifest.installedAt;
+    await writeFile(file, JSON.stringify(manifest));
+    const { captureInstallation } = await import('../../src/adapters/_shared/installation.ts');
+    const start = captureInstallation('codex-cli', f.home)!.installedAt;
+    for (let i = 0; i < 2; i++) {
+        await installAdapter('codex-cli', f.options);
+        assert.equal(captureInstallation('codex-cli', f.home)!.installedAt, start);
+    }
+});
+
 test('a registered SessionEnd recovers a crashed runtime using the Agent home, even with a custom data directory', async t => {
     const f = await fixture(t);
     await installAdapter('codex-cli', f.options);

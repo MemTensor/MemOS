@@ -1,3 +1,4 @@
+import { initializeReceiptClock } from '../../storage/auxiliary-retention.ts';
 import { readTrace } from '../../storage/trace-content.ts';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
@@ -12,7 +13,7 @@ import type { Store, Session } from '../../storage/store.ts';
 import { conflict, cursorText, parseTurn, waiting, type ParsedTurn, type TurnIssue } from './turn-transcript.ts';
 import { cursorSource, cursorTranscript, cursorReadSource, CursorSourceConflict, type CursorSource } from './source.ts';
 
-type Receipt = { sessionId: string; conversationId: string; nativeSessionId: string; nativeTurnId: string; scopeId: string; enabledAt: string; submittedAt: string; path?: string; source?: CursorSource; observed?: { dev: number; ino: number; size: number }; stopped?: boolean; stoppedAt?: string; parentNativeTurnId?: string };
+type Receipt = { shellOutputs?: Array<[string,string]>; sessionId: string; conversationId: string; nativeSessionId: string; nativeTurnId: string; scopeId: string; enabledAt: string; submittedAt: string; path?: string; source?: CursorSource; observed?: { dev: number; ino: number; size: number }; stopped?: boolean; stoppedAt?: string; parentNativeTurnId?: string };
 
 type ExistingTrace = { sourceId: string; message: Message; raw: Record<string, unknown> };
 
@@ -26,6 +27,7 @@ export class CursorCapture {
     this.store = store;
     this.home = home;
     store.db.exec('CREATE TABLE IF NOT EXISTS cursor_receipts(id TEXT PRIMARY KEY,event TEXT NOT NULL,error TEXT)');
+    initializeReceiptClock(store.db, 'cursor_receipts');
   }
   close() { this.closed = true; }
   private serial<T>(work: () => Promise<T>): Promise<T> {
@@ -38,10 +40,10 @@ export class CursorCapture {
     // reading an unrelated transcript in the serialized completion queue.
     const admit = async () => {
       if (this.closed) return;
-      const known = this.store.row("SELECT id FROM sessions WHERE agentType='cursor-cli' AND nativeSessionId=?", event.nativeSessionId);
-      const parent = event.parentNativeSessionId && this.store.row("SELECT id FROM sessions WHERE agentType='cursor-cli' AND nativeSessionId=?", event.parentNativeSessionId);
-      const scope = known ? this.store.memory.localSession(this.store.session(String(known.id))!)
-        : parent ? this.store.memory.localSession(this.store.session(String(parent.id))!) : this.store.memory.local('cursor-cli', event.cwd);
+      const known = this.store.sessionForEvent(event);
+      const parent = event.parentNativeSessionId && this.store.sessionForEvent({agentType:event.agentType,nativeSessionId:event.parentNativeSessionId});
+      const scope = known && event.event !== 'turn-start' ? this.store.memory.localSession(known)
+        : parent ? this.store.memory.localSession(parent) : this.store.memory.local('cursor-cli', event.cwd);
       if (!scope) return;
       const key = event.nativeTurnId ?? event.turnKey;
       if (!known && event.event !== 'turn-start') return;
@@ -61,8 +63,8 @@ export class CursorCapture {
             const observed = object(raw.cursor_source_stat);
             if (!source && ['dev', 'ino', 'size'].every(key => Number.isSafeInteger(observed[key]) && Number(observed[key]) >= 0))
               receipt.observed = { dev: Number(observed.dev), ino: Number(observed.ino), size: Number(observed.size) };
-            this.store.db.prepare('INSERT OR IGNORE INTO cursor_receipts(id,event,error) VALUES(?,?,?)')
-              .run(String(turn.id), JSON.stringify(receipt), textField(raw, 'cursor_source_error') ?? null);
+            this.store.db.prepare('INSERT OR IGNORE INTO cursor_receipts(id,event,error,receivedAt) VALUES(?,?,?,?)')
+              .run(String(turn.id), JSON.stringify(receipt), textField(raw, 'cursor_source_error') ?? null, new Date().toISOString());
           }
         }
       }
@@ -80,6 +82,14 @@ export class CursorCapture {
           const normalized = normalizeTaskTrace('cursor-cli', record);
           const message = normalized?.message;
           if (!message || message.role === 'assistant' && !this.calls(message).length && raw.hook_event_name !== 'afterAgentResponse') return [];
+          if (raw.hook_event_name === 'afterShellExecution') {
+            if (typeof message.tool_call_id === 'string' && typeof message.content === 'string') {
+              const outputs = new Map(receipt.shellOutputs);
+              outputs.set(message.tool_call_id, message.content);
+              receipt.shellOutputs = [...outputs];
+            }
+            return [];
+          }
           if (message.role === 'user' && event.event !== 'turn-start') return [];
           return [{ ...normalized!, nativeTurnId: key, raw: { ...object(normalized!.raw), hook_event_name: raw.hook_event_name } }];
         });
@@ -289,6 +299,17 @@ export class CursorCapture {
         if (!matched) continue; // Unmatched task text must not be discarded.
         this.store.db.prepare('DELETE FROM traces WHERE id=?').run(Number(hook.id));
       }
+      // Reconcile after both callbacks have arrived, before the turn is frozen.
+      for (const [call, output] of receipt.shellOutputs ?? []) {
+        const failure = this.store.row(`SELECT id,message FROM traces WHERE sessionId=? AND conversationId=? AND batchId IS NULL
+          AND sourceId=source_key(?) AND json_extract(message,'$.status')='interrupted'
+          AND json_extract(message,'$.tool_call_id')=?`, receipt.sessionId, receipt.conversationId,
+          `hook:${receipt.nativeSessionId}:tool-result:${call}`, call);
+        if (!failure) continue;
+        const message = JSON.parse(String(failure.message)) as Message;
+        message.content = JSON.stringify({error:message.content,output});
+        this.store.db.prepare('UPDATE traces SET message=? WHERE id=?').run(JSON.stringify(message),Number(failure.id));
+      }
       if (turn.user?.chat_time) {
         this.store.db.prepare(`UPDATE traces SET message=json_set(message,'$.chat_time',?)
           WHERE sessionId=? AND conversationId=? AND batchId IS NULL AND json_extract(message,'$.role')='user'
@@ -330,7 +351,7 @@ export class CursorCapture {
       if (this.closed) return;
       if (!this.store.memory.configured('cursor-cli')) return;
       const receipt = JSON.parse(String(row.event)) as Receipt;
-      const session = this.store.session(receipt.sessionId), scope = session && this.store.memory.localSession(session);
+      const session = this.store.session(receipt.sessionId,receipt.conversationId), scope = session && this.store.memory.localSession(session);
       if (!session || !scope || scope.id !== receipt.scopeId || !this.store.memory.accepts(scope.id, receipt.submittedAt)) {
         this.store.db.prepare('DELETE FROM cursor_receipts WHERE id=?').run(String(row.id)); continue;
       }

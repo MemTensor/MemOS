@@ -1,7 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp, rm, mkdir, writeFile, readFile, readdir, copyFile} from 'node:fs/promises';
-import { tmpdir, homedir } from 'node:os';
+import {mkdtemp, rm, mkdir, writeFile, readFile} from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import {join} from 'node:path';
 import {spawn} from 'node:child_process';
 import {once} from 'node:events';
@@ -11,7 +11,7 @@ import {DatabaseSync} from 'node:sqlite';
 import { PluginService, accountSpaces, configureAgent } from '../helpers/configured-service.ts';
 import { desktopInput, desktopTurn } from '../../src/adapters/antigravity-app/conversation.ts';
 import { processHook } from '../../src/adapters/_shared/hooks.ts';
-import { appId, antigravityProjects } from '../../src/adapters/antigravity-app/projects.ts';
+import { appId } from '../../src/adapters/antigravity-app/projects.ts';
 import { installAdapter, uninstallAdapter } from '../../src/adapters/installer.ts';
 
 const ids=['11000000-0000-4000-8000-000000000001','22000000-0000-4000-8000-000000000002'];
@@ -95,36 +95,29 @@ test('desktop and CLI hooks retain their own install records in the shared confi
     assert.deepEqual(JSON.parse(await readFile(path,'utf8')),before);
 });
 
-test('local desktop catalog verification (metadata only)',{skip:!process.env.MEMOS_TEST_DESKTOP_CATALOG},async t=>{
-    const real=antigravityProjects(), projects=real.list();
-    const home=await mkdtemp(join(tmpdir(),'pm-agy-verify-'));
-    t.after(()=>rm(home,{recursive:true,force:true}));
-    const folder=join(home,'.gemini/config/projects'), data=join(home,'.gemini/antigravity');
-    await mkdir(folder,{recursive:true});await mkdir(data,{recursive:true});
-    const db=new DatabaseSync(join(data,'conversation_summaries.db'));
-    db.exec('CREATE TABLE conversation_summaries(conversation_id TEXT PRIMARY KEY, project_id TEXT)');
-    const files=await readdir(join(homedir(),'.gemini/antigravity/conversations'));
-    for(const p of projects){
-        await copyFile(join(homedir(),'.gemini/config/projects',p.id+'.json'),join(folder,p.id+'.json'));
-        for(const file of files)if(file.endsWith('.db')&&real.session(file.slice(0,-3))?.id===p.id)
-            db.prepare('INSERT INTO conversation_summaries VALUES(?,?)').run(file.slice(0,-3),p.id);
-    }
-    const service=new PluginService(join(home,'data'),{home,codexRoots:[]});
-    t.after(async()=>{await service.close();db.close();});
-    configureAgent(home,appId);service.configure({apiKey:'fixture'});accountSpaces(service,'demo-a','demo-b');
-    const catalog=await service.projects(appId,true);
-    assert.equal(catalog.length,2);assert.equal(catalog[0]!.root,catalog[1]!.root);
-    for(const [i,item] of catalog.entries()){
-        const id=item.hostProjectId!;
-        const link=await service.bindProject({agentType:appId,hostProjectId:id,spaceId:i?'demo-b':'demo-a'});
-        const chat=db.prepare('SELECT conversation_id FROM conversation_summaries WHERE project_id=?').get(id)!;
-        const turn = desktopTurn(String(chat.conversation_id));
-        assert.ok(turn?.prompt && turn.answer);
-        const scope=service.store.memory.resolve(appId,item.root,true,String(chat.conversation_id));
-        assert.equal(scope?.id,link.scopeId);
-        assert.deepEqual(scope.spaceIds,[i?'demo-b':'demo-a']);
-        console.log(item.name,id.slice(0,8),String(chat.conversation_id).slice(0,8),scope.spaceIds);
-    }
+test('desktop SQLite reads only the current visible messages and verifies the conversation identity',async t=>{
+    const home=await mkdtemp(join(tmpdir(),'pm-agy-steps-'));
+    const folder=join(home,'.gemini/antigravity/conversations');
+    await mkdir(folder,{recursive:true});
+    const session=chats[0]!;
+    const db=new DatabaseSync(join(folder,session+'.db'));
+    t.after(async()=>{db.close();await rm(home,{recursive:true,force:true});});
+    db.exec('CREATE TABLE trajectory_meta(cascade_id TEXT); CREATE TABLE steps(idx INTEGER PRIMARY KEY,step_type INTEGER,status INTEGER,step_payload BLOB)');
+    db.prepare('INSERT INTO trajectory_meta VALUES(?)').run(session);
+    const add=db.prepare('INSERT INTO steps VALUES(?,?,3,?)');
+    const text=(tag:number,value:string)=>Buffer.concat([Buffer.from([tag,Buffer.byteLength(value)]),Buffer.from(value)]);
+    const step=(tag:number,...parts:Buffer[])=>{
+        const body=Buffer.concat(parts);
+        return Buffer.concat([Buffer.from([tag,1,body.length]),body]);
+    };
+    add.run(1,14,step(154,text(18,'first')));
+    add.run(2,15,step(162,text(10,'old answer')));
+    add.run(3,14,step(154,text(10,'environment'),text(18,'新问题')));
+    assert.deepEqual(desktopTurn(session,home),{key:'antigravity:user:3',prompt:'新问题',answer:undefined});
+    add.run(4,15,step(162,text(18,'private reasoning'),text(10,'reply')));
+    assert.deepEqual(desktopTurn(session,home),{key:'antigravity:user:3',prompt:'新问题',answer:'reply'});
+    db.prepare('UPDATE trajectory_meta SET cascade_id=?').run(chats[1]!);
+    assert.equal(desktopTurn(session,home),undefined);
 });
 
 test('the desktop Hook executable resolves the sidebar membership before contacting the service',async t=>{
@@ -155,12 +148,14 @@ test('the desktop Hook executable resolves the sidebar membership before contact
     await service.bindProject({agentType:appId,hostProjectId:id!,spaceId:'test'});
     server.listen(0,'127.0.0.1');await once(server,'listening');
     const address=server.address();assert.ok(address&&typeof address!=='string');
+    const promptTime = new Date().toISOString();
+    const answerTime = new Date(Date.now()+100).toISOString();
     const run=async (conversationId:string,event:string)=>{
         const path=fileURLToPath(new URL('../../src/adapters/antigravity-app/index.ts',import.meta.url));
         const child=spawn(process.execPath,[path,event],{env:{HOME:home,PATH:process.env.PATH,MEMOS_PM_URL:'http://127.0.0.1:'+address.port,MEMOS_PM_DATA_DIR:directory},stdio:['pipe','pipe','pipe']});
         let stdout='',stderr='';
         child.stdout.on('data',part=>stdout+=part);child.stderr.on('data',part=>stderr+=part);
-        child.stdin.end(JSON.stringify({conversationId,hookEventName:event,turnId:'task',prompt:'Which project?',lastAssistantMessage:'answer'}));
+        child.stdin.end(JSON.stringify({conversationId,hookEventName:event,...(event==='PreInvocation'?{message:{chat_time:promptTime}}:{timestamp:answerTime}),turnId:'task',prompt:'Which project?',lastAssistantMessage:'answer'}));
         const [code]=await once(child,'close');assert.equal(code,0,stderr);
         return stdout;
     };
@@ -170,6 +165,8 @@ test('the desktop Hook executable resolves the sidebar membership before contact
     await run(sessionId!,'Stop');
     assert.equal(service.store.batches().length,1);
     assert.deepEqual(service.store.batches()[0]?.spaceIds,['test']);
+    const traced = service.store.rows('SELECT message FROM traces ORDER BY rowid').map(row=>JSON.parse(String(row.message)));
+    assert.deepEqual(traced.map(message=>[message.role,message.chat_time]),[['user',promptTime],['assistant',answerTime]]);
     assert.deepEqual(created,[]);
     assert.deepEqual(queries,[['test']]);
 

@@ -125,9 +125,10 @@ test('OpenCode offers native projects and retains working folders for global ses
     const db = new DatabaseSync(join(directory, 'opencode.db'));
     try {
         db.exec(`CREATE TABLE project(id TEXT,name TEXT,worktree TEXT,time_updated INTEGER);
-          CREATE TABLE session(project_id TEXT,directory TEXT,parent_id TEXT);
+          CREATE TABLE session_v2(project_id TEXT,directory TEXT,parent_id TEXT,id TEXT,version TEXT);
+          CREATE TABLE session_message(id,session_id,type,seq,time_created,data);
           INSERT INTO project VALUES('global',NULL,'/',3),('repo','Team repo','/repo',2),('solo','Solo','/solo',1);
-          INSERT INTO session VALUES('repo','/repo',NULL),('repo','/worktree',NULL),('global','/notes',NULL),('global','/subagent-temp','parent');`);
+          INSERT INTO session_v2 VALUES('repo','/repo',NULL,'a','2.3.2'),('repo','/worktree',NULL,'b','2.3.2'),('global','/notes',NULL,'c','2.3.2'),('global','/subagent-temp','parent','d','2.3.2');`);
     } finally { db.close(); }
     assert.deepEqual(await service.projects('opencode-v2'), [
         { name:'Team repo', root:'/repo', workspaceKey:'repo', bindingUnavailable:'multiple-directories' },
@@ -145,6 +146,9 @@ test('Codex project choices follow the desktop sidebar even when projects share 
     mkdirSync(codexHome, { recursive: true });
     const db = new DatabaseSync(join(codexHome, '.codex-global-state.sqlite'));
     t.after(() => db.close());
+    const initialRevision = service.projectNames.revision;
+    assert.deepEqual(await service.projects('codex-cli'), []);
+    assert.equal(service.projectNames.revision, initialRevision);
     db.exec('CREATE TABLE settings(scope TEXT, key TEXT, value TEXT, PRIMARY KEY(scope,key))');
     const put = db.prepare("INSERT OR REPLACE INTO settings VALUES('global',?,?)");
     put.run('local-projects', JSON.stringify({
@@ -153,13 +157,28 @@ test('Codex project choices follow the desktop sidebar even when projects share 
         c: { id: 'c', name: 'New Project', rootPaths: ['/new'] },
     }));
     put.run('project-order', JSON.stringify(['b', 'c', 'a']));
-    assert.deepEqual(await service.projects('codex-cli'), [
+    const expected = [
         { hostProjectId: 'b', name: 'Design', root: '/work' },
         { hostProjectId: 'c', name: 'New Project', root: '/new' },
         { hostProjectId: 'a', name: 'Research', root: '/work' },
-    ]);
+    ];
+    assert.deepEqual(await service.projects('codex-cli'), expected);
+    const revision = service.projectNames.revision;
+    db.exec('ALTER TABLE settings RENAME TO unavailable');
+    await service.projectNames.refresh();
+    assert.deepEqual(await service.projects('codex-cli'), expected);
+    assert.deepEqual(await service.projects('codex-cli', true), expected);
+    assert.equal(service.projectNames.revision, revision);
+    assert.equal(service.store.codexProjects.available(), false);
+    assert.equal(service.store.codexProjects.project('a'), undefined);
+    db.exec('ALTER TABLE unavailable RENAME TO settings');
+    for (const invalid of ['{', 'null', '{"a":{}}']) {
+        put.run('local-projects', invalid);
+        assert.deepEqual(await service.projects('codex-cli', true), expected);
+    }
     put.run('local-projects', '{}');
     assert.deepEqual(await service.projects('codex-cli', true), []);
+    assert.equal(service.projectNames.revision, revision + 1);
 });
 
 for (const alreadyBound of [false, true]) test(`resuming a legacy child session ${alreadyBound ? 'reuses' : 'initializes'} its exact project and preserves accepted parent batches`, async t => {

@@ -1,8 +1,8 @@
-import { supportsSidebarProject } from '../adapters/_shared/sidebar-project.ts';
+import { sidebarAgent } from '../adapters/_shared/sidebar-project.ts';
 import { readTrace } from './trace-content.ts';
 import { projectUploadCalls, sourceMessageId } from './upload-filter.ts';
 import { internalId } from './internal-ids.ts';
-import { connectionError } from '../config/config.ts';
+import { connectionError, historyLimits, shiftCalendarMonths } from '../config/config.ts';
 import { messageRequest, uploadBudget } from '../cloud/upload.ts';
 import { matchingReceipt, receiptRange, independentCalls, type UploadBudget, splitUploadRows, pendingUploadRows, restoreUploadFragments, uploadFragment } from '../cloud/upload-capacity.ts';
 import { uploadMessages } from '../adapters/_shared/message-content.ts';
@@ -19,6 +19,7 @@ import { orderTurnTraces } from './trace-order.ts';
 type Row = Record<string, any>;
 export type UploadTarget = { scopeId: string; spaceId: string };
 const oversizedCall = 'OVERSIZED_CALL_SKIPPED';
+const capacityError = '整轮轨迹超出保守上传容量；完整内容已保留';
 export const retentionMs = 7 * 24 * 60 * 60 * 1000;
 export function retryDelay(attempts: number, retryAfterMs = 0): number {
     return Math.max([5000, 15000, 30000, 60000, 300000, 900000][Math.min(Math.max(attempts - 1, 0), 5)]!, retryAfterMs);
@@ -76,7 +77,7 @@ function receiptLayout(row: Row, receipts: Message[]): Row[] {
             && content.slice(fragment.start,fragment.end) === receipt.content;
     }))) return parts.map(message => ({...row,message}));
     const source = readTrace(row).raw.message as Message | undefined;
-    if (!source || !Array.isArray(source.content) || !message.id) return [row];
+    if (!source || !message.id || (!Array.isArray(source.content) && source.role !== 'tool')) return [row];
     if (!message.tool_calls?.length && message.role !== 'tool') return [row];
     const original = { ...source, id: source.id ?? message.id };
     if (!isDeepStrictEqual(uploadMessages(original), [message])) return [row];
@@ -94,7 +95,7 @@ function receiptLayout(row: Row, receipts: Message[]): Row[] {
 /** One immutable batch body, with independent receipts for each destination. */
 export class Deliveries {
     private store: Store;
-    private budget(sessionId: string, spaceId: string, userId = this.store.config?.value.userId ?? '') {
+    private budget(sessionId: string, spaceId: string, userId = this.store.config?.value.uploadUserId ?? '') {
         return uploadBudget(this.store.uploadMaxTokens, userId, this.store.session(sessionId)!, spaceId);
     }
     private projectCalls<T extends Row>(rows: T[], budget: UploadBudget) {
@@ -108,7 +109,15 @@ export class Deliveries {
         store.db.exec(`CREATE TABLE IF NOT EXISTS batch_traces(batchId TEXT NOT NULL REFERENCES batches(id),traceId INTEGER NOT NULL REFERENCES traces(id),PRIMARY KEY(batchId,traceId));
 CREATE TABLE IF NOT EXISTS batch_deliveries(batchId TEXT NOT NULL REFERENCES batches(id),baseUrl TEXT NOT NULL,spaceId TEXT NOT NULL,kind TEXT NOT NULL,status TEXT NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,taskId TEXT,processingStatus TEXT,error TEXT,PRIMARY KEY(batchId,baseUrl,spaceId));
 CREATE INDEX IF NOT EXISTS late_live_traces ON traces(conversationId,sessionId) WHERE isLive=1 AND batchId IS NULL;
-CREATE INDEX IF NOT EXISTS delivery_trace ON batch_traces(traceId,batchId);`);
+CREATE INDEX IF NOT EXISTS delivery_trace ON batch_traces(traceId,batchId);
+-- A late result can remove an earlier call from an already indexed, unsent turn.
+CREATE TRIGGER IF NOT EXISTS refresh_snapshot_links AFTER UPDATE OF messageTraceIds ON batches
+WHEN NEW.messageTraceIds IS NOT NULL AND NEW.messageTraceIds IS NOT OLD.messageTraceIds
+    AND EXISTS(SELECT 1 FROM batch_traces WHERE batchId=NEW.id)
+BEGIN
+    DELETE FROM batch_traces WHERE batchId=NEW.id;
+    INSERT INTO batch_traces(batchId,traceId) SELECT DISTINCT NEW.id,value FROM json_each(NEW.messageTraceIds);
+END`);
         this.migrateConnections();
         this.migrateAcceptance();
         // Import only confirmed legacy targets. No new destination is inferred.
@@ -126,6 +135,7 @@ CREATE INDEX IF NOT EXISTS delivery_trace ON batch_traces(traceId,batchId);`);
         store.db.exec(`CREATE TABLE IF NOT EXISTS history_receipts(
             batchId TEXT NOT NULL REFERENCES batches(id) ON DELETE CASCADE, turnId TEXT NOT NULL,
             sourceKey TEXT NOT NULL, digest TEXT NOT NULL, start INTEGER NOT NULL, end INTEGER NOT NULL, temporary INTEGER NOT NULL);
+            CREATE INDEX IF NOT EXISTS receipt_turn ON history_receipts(turnId);
             CREATE INDEX IF NOT EXISTS receipt_source ON history_receipts(sourceKey,batchId);
             CREATE INDEX IF NOT EXISTS receipt_batch ON history_receipts(batchId);
             CREATE TRIGGER IF NOT EXISTS release_history_body AFTER UPDATE OF status ON batch_deliveries
@@ -174,6 +184,15 @@ CREATE INDEX IF NOT EXISTS delivery_trace ON batch_traces(traceId,batchId);`);
     }
     private migrateSchedule() {
         const columns = this.store.rows('PRAGMA table_info(batch_deliveries)');
+        if (!columns.some(column => column.name === 'acceptedAt')) {
+            // Older databases have no acceptance clock. Give existing task owners one full query window.
+            this.store.db.exec('BEGIN IMMEDIATE');
+            try {
+                this.store.db.exec('ALTER TABLE batch_deliveries ADD COLUMN acceptedAt INTEGER');
+                this.store.db.prepare("UPDATE batch_deliveries SET acceptedAt=? WHERE nullif(trim(taskId),'') IS NOT NULL").run(Date.now());
+                this.store.db.exec('COMMIT');
+            } catch (error) { this.store.db.exec('ROLLBACK'); throw error; }
+        }
         if (!columns.some(column => column.name === 'enqueuedAt')) {
             const path = this.store.row('PRAGMA database_list')?.file;
             if (path && this.store.row('SELECT 1 FROM batch_deliveries LIMIT 1')) {
@@ -199,14 +218,39 @@ CREATE INDEX IF NOT EXISTS delivery_trace ON batch_traces(traceId,batchId);`);
     expireHistoryBodies(cutoff: number) {
         // Also scrub blocked/uncertain snapshots without releasing the reservation.
         this.store.db.prepare(`UPDATE batches SET messages='[]' WHERE messages<>'[]' AND id IN (
-            SELECT d.batchId FROM batch_deliveries d WHERE d.status IN ('pending','sending','blocked') AND d.enqueuedAt<=?
+            SELECT d.batchId FROM batch_deliveries d WHERE d.status='blocked' AND d.enqueuedAt<=?
             AND EXISTS(SELECT 1 FROM history_receipts r WHERE r.batchId=d.batchId AND r.temporary=1))`).run(cutoff);
     }
+    /** One trace may own several messages. Preserve snapshot order, including repeated IDs. */
+    private snapshotRows(batch: Batch) {
+        if (!batch.messageTraceIds) return;
+        const rows = this.store.rows(`SELECT t.id,t.sessionId,t.conversationId,t.batchId,t.receivedAt,m.originSessionId,m.nativeTurnId
+            FROM json_each(?) j JOIN traces t ON t.id=j.value AND t.sessionId=?
+            LEFT JOIN codex_event_meta m ON m.traceId=t.id ORDER BY j.key`, batch.messageTraceIds, batch.sessionId);
+        if (rows.length !== batch.messages.length) return;
+        return rows.map((row, index): Row & {message: Message} => ({ ...row, message: batch.messages[index]! }));
+    }
     private sourceRows(batch: Batch): Row[] {
-        return this.store.rows(`SELECT t.*,s.nativeSessionId,m.sourceId AS canonicalSourceId,m.originSessionId,m.nativeTurnId,m.sourceOrdinal FROM traces t JOIN sessions s ON s.id=t.sessionId
+        const rows = this.store.rows(`SELECT t.*,s.nativeSessionId,m.sourceId AS canonicalSourceId,m.originSessionId,m.nativeTurnId,m.sourceOrdinal FROM traces t JOIN sessions s ON s.id=t.sessionId
 LEFT JOIN codex_event_meta m ON m.traceId=t.id WHERE t.sessionId=? AND (t.batchId=? OR t.conversationId=? OR EXISTS(SELECT 1 FROM batch_traces bt WHERE bt.batchId=? AND bt.traceId=t.id)
 OR t.conversationId IN (SELECT related.conversationId FROM traces related WHERE related.batchId=? OR EXISTS(SELECT 1 FROM batch_traces bt WHERE bt.batchId=? AND bt.traceId=related.id)))
 ORDER BY COALESCE(CASE WHEN m.traceId IS NOT NULL THEN json_extract(t.message,'$.chat_time') END,t.createdAt),m.sourceOrdinal,t.id`, batch.sessionId, batch.id, batch.conversationId, batch.id, batch.id, batch.id) as Row[];
+        if (!batch.conversationId || !rows.some(row => row.canonicalSourceId)) return rows;
+        // Legacy batches lack a message-to-trace map. Reuse the original round's causal order.
+        const selected = new Map(rows.map(row => [row.id, row]));
+        return this.store.codex.orderedRoundRecords(batch.conversationId).flatMap(row => selected.get(row.id) ?? []);
+    }
+    private projectSources(batch: Batch, rows: Row[]) {
+        const sources = rows.map((row): Row & {message: Message} => ({ ...row, message: JSON.parse(row.message), sourceId: row.canonicalSourceId ?? row.sourceId }));
+        return this.store.uploadTraces(batch.sessionId, batch.conversationId ? orderTurnTraces(sources) : sources);
+    }
+    /** Resolve old wire layouts only on a receipt miss, once per batch across all Spaces. */
+    private receiptSource(batch: Batch) {
+        let sources: Map<number, Row> | undefined;
+        return (row: Row) => {
+            sources ??= new Map(this.projectSources(batch, orderCaptured(this.sourceRows(batch))).map(source => [source.id, source]));
+            return { ...sources.get(row.id), ...row };
+        };
     }
     private replayRows(batch: Batch): Row[] {
         return this.store.rows(`SELECT turnId AS conversationId,sourceKey AS replayKey,? AS sessionId
@@ -214,7 +258,7 @@ ORDER BY COALESCE(CASE WHEN m.traceId IS NOT NULL THEN json_extract(t.message,'$
     }
     private rowsForBatch(batch: Batch): Row[] {
         const rows = this.sourceRows(batch).filter(row => !isTraceControl({ sourceId: String(row.sourceId), raw: JSON.parse(String(row.raw)), message: JSON.parse(String(row.message)) }));
-        const filtered = this.store.uploadTraces(batch.sessionId, rows.map((row): Row => ({ ...row, message: JSON.parse(row.message), sourceId: row.canonicalSourceId ?? row.sourceId })));
+        const filtered = this.store.uploadTraces(batch.sessionId, rows.map((row): Row => ({ ...row, message: JSON.parse(row.message), sourceId: row.canonicalSourceId ?? row.sourceId })), 'receipt');
         const layout = filtered.flatMap(row => receiptLayout(row,batch.messages));
         const used = this.matchMessages(layout, batch.messages, true);
         const linked = new Set(this.store.rows('SELECT traceId FROM batch_traces WHERE batchId=?', batch.id).map(row => Number(row.traceId)));
@@ -232,13 +276,27 @@ ORDER BY COALESCE(CASE WHEN m.traceId IS NOT NULL THEN json_extract(t.message,'$
         }
         const sources = this.store.uploadTraces(batch.sessionId, rows.map((row): Row => ({
             ...row, message: JSON.parse(row.message), sourceId: row.canonicalSourceId ?? row.sourceId,
-        }))).flatMap(row => receiptLayout(row,batch.messages));
+        })), 'receipt').flatMap(row => receiptLayout(row,batch.messages));
         return batch.messages.map(message => {
             const id = uploadFragment(message)?.source.id ?? message.id;
             const owner = sources.find(row => row.message.id === id)
                 ?? sources.find(row => independentCalls(row.message).some(part => part.id === id));
             if (!owner) throw new Error('待拆批消息无法定位原始轨迹，完整快照已保留');
             return { ...owner, message };
+        });
+    }
+    private uploadableSelection(batch: Batch, frozen: (Row & {message: Message})[]) {
+        const projected = this.projectSources(batch, orderCaptured(this.sourceRows(batch)));
+        // A trace may produce multiple messages, and different traces may share a host message ID.
+        const sources = new Map<string, Row>();
+        for (const row of projected.flatMap(row => receiptLayout(row, batch.messages))) {
+            for (const part of [row.message, ...independentCalls(row.message)])
+                sources.set(JSON.stringify([row.id, part.id]), row);
+        }
+        return frozen.flatMap(row => {
+            const id = uploadFragment(row.message)?.source.id ?? row.message.id;
+            const source = sources.get(JSON.stringify([row.id, id]));
+            return source ? [{ ...source, ...row }] : [];
         });
     }
     private rejectedResults(batch: Batch, current: Row) {
@@ -295,6 +353,7 @@ ORDER BY COALESCE(CASE WHEN m.traceId IS NOT NULL THEN json_extract(t.message,'$
         const original = { ...row, message: row.message as Message };
         if (!receipts.length) return [original];
         if (this.matchMessages([row],receipts).size) return [];
+        if (row.previousCodexMessage && this.matchMessages([{ ...row, message: row.previousCodexMessage }],receipts).size) return [];
         const candidates = receipts.flatMap(message => independentCalls(message));
         const layout = receiptLayout(row,candidates);
         const covered = this.matchMessages(layout,candidates);
@@ -304,53 +363,40 @@ ORDER BY COALESCE(CASE WHEN m.traceId IS NOT NULL THEN json_extract(t.message,'$
         if (this.store.row('SELECT 1 FROM batch_traces WHERE batchId=? LIMIT 1', batch.id)) return;
         for (const row of rows ?? this.rowsForBatch(batch)) this.store.db.prepare('INSERT OR IGNORE INTO batch_traces VALUES(?,?)').run(batch.id, Number(row.id));
     }
-    private projections(scopeId: string) {
-        const rows = this.store.rows(`SELECT t.id,t.sessionId,t.conversationId,t.message,t.raw,s.nativeSessionId,
-            coalesce(alias.originalValue,m.sourceId,t.sourceId) AS uploadSource,m.originSessionId,m.nativeTurnId
-            FROM traces t JOIN sessions s ON s.id=t.sessionId LEFT JOIN codex_event_meta m ON m.traceId=t.id
-            LEFT JOIN internal_id_values alias ON alias.kind='source' AND alias.key=coalesce(m.sourceId,t.sourceId)
-            WHERE s.objectId=? ORDER BY t.id`, scopeId);
-        const grouped = new Map<number, Row[]>();
-        for (const row of this.store.uploadTraces(String(rows[0]?.sessionId ?? ''), rows.map((row): Row => ({
-            ...row, ...readTrace(row), sourceId: row.uploadSource,
-        })))) {
-            const id = Number(row.id), group = grouped.get(id) ?? []; group.push(row); grouped.set(id, group);
-        }
-        return grouped;
-    }
     /** A trace and its destination identify the reservation, independent of batch layout. */
-    private pendingRow(row: Row, connectionId: string, spaceId: string, mode: 'live' | 'history' | 'automatic') {
+    private pendingRow(row: Row, connectionId: string, spaceId: string, mode: 'live' | 'history', source?: (row: Row) => Row) {
         const rows = row.replayKey ? this.store.rows(`SELECT t.digest,t.start,t.end,d.acceptanceUnknown,d.status
             FROM history_receipts t JOIN batch_deliveries d ON d.batchId=t.batchId JOIN batches b ON b.id=t.batchId
             WHERE t.sourceKey=? AND b.sessionId=? AND d.connectionId=? AND d.spaceId=?
             AND (t.targets IS NULL OR EXISTS(SELECT 1 FROM json_each(t.targets) WHERE value=json_array(d.connectionId,d.spaceId)))
             AND (d.status IN ('accepted','completed','processing-failed','pending','sending') OR d.acceptanceUnknown=1)`,
-            row.replayKey,row.sessionId,connectionId,spaceId) : this.store.rows(`SELECT b.messages,d.acceptanceUnknown,d.status FROM batch_traces t
+            row.replayKey,row.sessionId,connectionId,spaceId) : this.store.rows(`SELECT b.messages,b.messageTraceIds IS NULL AS legacy,d.acceptanceUnknown,d.status FROM batch_traces t
             JOIN batch_deliveries d ON d.batchId=t.batchId JOIN batches b ON b.id=t.batchId
             WHERE t.traceId=? AND b.sessionId=? AND d.connectionId=? AND d.spaceId=?
               AND (d.status IN ('accepted','completed','processing-failed','pending','sending')
                 OR d.acceptanceUnknown=1 OR (d.status='expired' AND ?='live'))`,Number(row.id),row.sessionId,connectionId,spaceId,mode);
-        const held = mode === 'history' && rows.some(item => item.acceptanceUnknown && item.status !== 'sending');
+        if (mode === 'history' && rows.some(item => item.acceptanceUnknown && item.status !== 'sending'))
+            this.store.uploads.report('acceptance_unknown',{sessionId:String(row.sessionId),turnId:String(row.conversationId),spaceIds:[spaceId],connectionId});
         const projections = new Map<string,Message>();
         if (row.replayKey && rows.length) {
             const original = readTrace(row).raw.message as Message | undefined;
-            const legacy = original && Array.isArray(original.content) ? uploadMessages({...original,id:original.id ?? row.message.id},true) : [];
+            const legacy = original && (Array.isArray(original.content) || original.role === 'tool')
+                ? uploadMessages({...original,id:original.id ?? row.message.id},true) : [];
             if (row.previousToolMessage) legacy.push(row.previousToolMessage);
+            if (row.previousCodexMessage) legacy.push(row.previousCodexMessage);
             for (const part of new Set<Message>([row.message,...independentCalls(row.message),...legacy]))
                 for (const layout of toolLayouts(part)) projections.set(receiptRange(layout).key, layout);
         }
         const receipts = rows.flatMap(item => {
-            if (held && item.acceptanceUnknown) return [];
             if (!row.replayKey) return JSON.parse(String(item.messages)) as Message[];
             const part = projections.get(String(item.digest));
             const matched = part && matchingReceipt(part,Number(item.start),Number(item.end));
             return matched ? [matched] : [];
         });
-        const missing = this.uncovered(row,receipts);
-        if (held && missing.length) throw new Error('此 Space 已有上传结果待核对的轨迹；已停止自动重试并保留原快照');
-        return missing;
+        const pending = this.uncovered(row,receipts);
+        return pending.length && source && rows.some(item => item.legacy) ? this.uncovered(source(row),receipts) : pending;
     }
-    request(sessionId: string, spaceId: string, messages: Message[], userId = this.store.config?.value.userId ?? '') {
+    request(sessionId: string, spaceId: string, messages: Message[], userId = this.store.config?.value.uploadUserId ?? '') {
         return messageRequest(userId, this.store.session(sessionId)!, spaceId, messages);
     }
     private time(row: Row): string {
@@ -362,31 +408,38 @@ ORDER BY COALESCE(CASE WHEN m.traceId IS NOT NULL THEN json_extract(t.message,'$
         return !!time && (granted || time >= since && this.store.memory.allows(scope,time));
     }
     /** Check the whole source turn even when this destination received only a subset of its traces. */
-    private overlapsUploadPause(batch: Batch, rows: Row[]) {
+    private uploadPause(batch: Batch, rows: Row[]): 'overlap' | 'unknown' | false {
         const pauses = this.store.config?.value.uploadPauses;
         if (!pauses?.length) return false;
         const overlaps = (first: number, last: number) =>
-            pauses.some(({ start, end }) => last >= start && first < end);
+            pauses.some(({ start, end }) => last >= start && (end === undefined || first < end));
         const turns = new Set(rows.map(row => row.conversationId).filter(Boolean));
         if (batch.conversationId) turns.add(batch.conversationId);
         for (const id of turns) {
             const turn = this.store.row('SELECT completedAt FROM turns WHERE id=?', id);
-            if (!turn) return true;
+            if (!turn) return 'unknown';
             let first = Infinity;
             let last = turn.completedAt ? Date.parse(String(turn.completedAt)) : -Infinity;
-            const sources = this.store.rows(`SELECT receivedAt,message FROM traces WHERE sessionId=? AND conversationId=?`, batch.sessionId, id);
+            const sources = this.store.rows(`SELECT coalesce(json_extract(message,'$.chat_time'),receivedAt) AS time
+                FROM traces WHERE sessionId=? AND conversationId=?`, batch.sessionId, id);
             for (const source of sources) {
-                const time = Date.parse(this.time(source));
+                const time = Date.parse(String(source.time));
                 first = Math.min(first, time);
                 last = Math.max(last, time);
             }
-            if (!Number.isFinite(first) || !Number.isFinite(last) || overlaps(first, last)) return true;
+            if (!Number.isFinite(first) || !Number.isFinite(last)) return 'unknown';
+            if (overlaps(first, last)) return 'overlap';
         }
-        return rows.some(row => {
-            if (row.conversationId) return false;
+        for (const row of rows) {
+            if (row.conversationId) continue;
             const time = Date.parse(this.time(row));
-            return !Number.isFinite(time) || overlaps(time, time);
-        });
+            if (!Number.isFinite(time)) return 'unknown';
+            if (overlaps(time, time)) return 'overlap';
+        }
+        return false;
+    }
+    private releaseLocalSnapshot(batchId: string) {
+        this.store.db.prepare("UPDATE batches SET status='local_only',messages='[]',messageTraceIds=NULL WHERE id=?").run(batchId);
     }
     queueUsage(replacing?: string) {
         // Before live fan-out the snapshot reserves its target count. Once receipts exist
@@ -407,16 +460,17 @@ ORDER BY COALESCE(CASE WHEN m.traceId IS NOT NULL THEN json_extract(t.message,'$
     }
     queueLive() {
         this.store.preparePendingUploads();
-        for (const batch of this.store.liveCandidates('blocked')) {
-            const capacityBlocked = batch.error === '整轮轨迹超出保守上传容量；完整内容已保留'
-                || batch.error?.startsWith('A tool call exceeds the token limit');
-            if (!batch.attempts && !batch.uploaded && capacityBlocked
-                && this.store.matchesConnection(batch.connectionId)
-                && !this.store.row("SELECT 1 FROM batch_deliveries WHERE batchId=? AND kind='history'", batch.id)) {
-                this.store.updateBatch(batch.id, { status: 'pending', error: null });
-                this.store.db.prepare("UPDATE batch_deliveries SET status='pending',error=NULL WHERE batchId=? AND kind='live' AND status='blocked' AND attempts=0 AND acceptanceUnknown=0")
-                    .run(batch.id);
-            }
+        // Recovery needs only metadata. The pending pass below loads eligible snapshots in order.
+        const blocked = this.store.rows(`SELECT id,connectionId FROM batches
+            WHERE status='blocked' AND uploaded=0 AND attempts=0 AND (error=? OR instr(error,?)=1)
+            AND NOT EXISTS(SELECT 1 FROM batch_deliveries d WHERE d.batchId=batches.id AND d.kind='history')`,
+            capacityError, 'A tool call exceeds the token limit');
+        for (const batch of blocked) {
+            if (!this.store.matchesConnection(String(batch.connectionId))) continue;
+            const id = String(batch.id);
+            this.store.updateBatch(id, { status: 'pending', error: null });
+            this.store.db.prepare("UPDATE batch_deliveries SET status='pending',error=NULL WHERE batchId=? AND kind='live' AND status='blocked' AND attempts=0 AND acceptanceUnknown=0")
+                .run(id);
         }
         if (this.canQueue()) {
             for (const batch of this.store.liveCandidates('deferred')) {
@@ -435,26 +489,40 @@ ORDER BY COALESCE(CASE WHEN m.traceId IS NOT NULL THEN json_extract(t.message,'$
             const session = this.store.session(batch.sessionId);
             if (session?.agentType==='workbuddy' && batch.conversationId && this.store.row(
                 "SELECT 1 FROM local_turn_state WHERE conversationId=? AND (captureStatus='incomplete' OR outcome IS NOT NULL)",batch.conversationId)) continue;
-            const scope = session && this.store.memory.forSession(session);
+            const scope = session && this.store.uploads.authorized(session,batch.objectId,batch.id);
             if (this.store.row("SELECT 1 FROM batch_deliveries WHERE batchId=? AND kind='history'", batch.id)) continue;
-            if (!scope || batch.connectionId !== scope.connectionId || session && supportsSidebarProject(session.agentType) && batch.objectId !== scope.id) {
+            if (!scope || batch.connectionId !== scope.connectionId) {
+                this.store.uploads.report(!session ? 'session_missing' : session.objectId !== batch.objectId ? 'session_project_mismatch'
+                    : this.store.revokedSession(session.agentType,session.nativeSessionId) ? 'session_revoked' : 'binding_inactive',
+                    {sessionId:batch.sessionId,batchId:batch.id,scopeId:batch.objectId,spaceIds:batch.spaceIds ?? [],connectionId:batch.connectionId});
                 if (!this.store.row('SELECT 1 FROM batch_deliveries WHERE batchId=?', batch.id))
                     this.store.updateBatch(batch.id, { status: 'local_only' });
                 continue;
             }
-            const targets = (batch.spaceIds ?? scope.spaceIds).filter(id => scope.spaceIds.includes(id));
-            const seen = new Set(this.store.rows(`SELECT spaceId FROM batch_deliveries WHERE batchId=? AND connectionId=?
-                AND (?=0 OR status<>'cancelled')`,batch.id,scope.connectionId,Number(late)).map(row => String(row.spaceId)));
+            const reservedTargets = late && batch.conversationId && this.store.row(
+                'SELECT 1 FROM local_turn_state WHERE conversationId=? AND uploadTargets IS NOT NULL',batch.conversationId)
+                ? this.store.uploads.reserved(scope.id,batch.conversationId) : batch.spaceIds;
+            const targets = (reservedTargets ?? []).filter(id => scope.spaceIds.includes(id));
+            const seen = new Set((late ? this.store.rows(`SELECT DISTINCT d.spaceId FROM traces t
+                JOIN batch_traces bt ON bt.traceId=t.id JOIN batch_deliveries d ON d.batchId=bt.batchId
+                WHERE t.conversationId=? AND d.connectionId=? AND d.kind='live' AND d.status<>'cancelled'`,
+                batch.conversationId,scope.connectionId) : this.store.rows(
+                'SELECT spaceId FROM batch_deliveries WHERE batchId=? AND connectionId=?',batch.id,scope.connectionId))
+                .map(row => String(row.spaceId)));
             if (!late && seen.size && targets.every(id => seen.has(id))) continue;
-            const rows = late ? orderCaptured(this.sourceRows(batch)) : this.rowsForBatch(batch);
-            if (this.overlapsUploadPause(batch, rows)) {
-                if (!this.store.row('SELECT 1 FROM batch_deliveries WHERE batchId=?', batch.id))
-                    this.store.updateBatch(batch.id, { status: 'local_only' });
+            const snapshot = late ? undefined : this.snapshotRows(batch);
+            const source = snapshot && this.receiptSource(batch);
+            const rows = snapshot ?? (late || batch.conversationId ? orderCaptured(this.sourceRows(batch)) : this.rowsForBatch(batch));
+            const pause = this.uploadPause(batch, rows);
+            if (pause) {
+                if (!this.store.row('SELECT 1 FROM batch_deliveries WHERE batchId=?', batch.id)) {
+                    if (!late && pause === 'overlap') this.releaseLocalSnapshot(batch.id);
+                    else this.store.updateBatch(batch.id, { status: 'local_only' });
+                }
                 continue;
             }
-            if (!late) this.indexBatch(batch, rows);
-            const sources = rows.map((row): Row => ({ ...row, message: JSON.parse(row.message), sourceId: row.canonicalSourceId ?? row.sourceId }));
-            const projected = this.store.uploadTraces(batch.sessionId, batch.conversationId ? orderTurnTraces(sources) : sources);
+            const projected = snapshot ?? this.projectSources(batch, rows);
+            if (!late) this.indexBatch(batch, projected);
             const claims: { spaceId: string; rows: Row[]; whole: boolean; budget: UploadBudget }[] = [];
             for (const spaceId of targets) {
                 if (late ? !seen.has(spaceId) : seen.has(spaceId)) continue;
@@ -467,12 +535,15 @@ ORDER BY COALESCE(CASE WHEN m.traceId IS NOT NULL THEN json_extract(t.message,'$
                 const eligible = this.projectCalls(projected,budget);
                 const missing = eligible.flatMap(row => {
                     if (late && (row.batchId || !row.isLive)) return [];
-                    return this.pendingRow(row,scope.connectionId,spaceId,'live');
+                    return this.pendingRow(row,scope.connectionId,spaceId,'live',source);
                 });
                 if (!missing.length) continue;
                 claims.push({ spaceId, budget, rows: missing, whole: !late && isDeepStrictEqual(missing.map(row => row.message), batch.messages) });
             }
             if (!claims.length) {
+                if (!seen.size) this.store.uploads.report(!targets.length ? 'binding_inactive'
+                    : !projected.length ? 'no_uploadable_messages' : projected.some(row=>!this.time(row)) ? 'message_time_missing' : 'outside_capture_window',
+                    {sessionId:batch.sessionId,batchId:batch.id,spaceIds:batch.spaceIds ?? []});
                 if (!this.store.row('SELECT 1 FROM batch_deliveries WHERE batchId=?', batch.id)) this.store.updateBatch(batch.id, {status:'local_only'});
                 continue;
             }
@@ -484,12 +555,13 @@ ORDER BY COALESCE(CASE WHEN m.traceId IS NOT NULL THEN json_extract(t.message,'$
                         original: claim.whole && parts.length === 1 && isDeepStrictEqual(rows.map(row => row.message), batch.messages) ? batch : undefined }));
                 });
             } catch (error) {
-                if (late) this.store.diagnostic('Late trace upload: ' + String(error));
-                else this.store.updateBatch(batch.id, { status: 'blocked', error: error instanceof Error ? error.message : String(error) });
+                this.store.uploads.report('split_failed',{sessionId:batch.sessionId,batchId:batch.id,spaceIds:targets});
+                if (!late) this.store.updateBatch(batch.id, { status: 'blocked', error: error instanceof Error ? error.message : String(error) });
                 continue;
             }
             const whole = plans.some(plan => plan.original);
-            const existing = this.store.row("SELECT COUNT(*) n FROM batch_deliveries WHERE batchId=? AND status IN ('pending','sending')", batch.id)!;
+            const existing = this.store.row(`SELECT COUNT(*) total, COUNT(*) FILTER (WHERE status IN ('pending','sending')) n
+                FROM batch_deliveries WHERE batchId=?`, batch.id)!;
             let originalBytes = 0;
             const bytes = plans.reduce((sum, plan) => {
                 const size = Buffer.byteLength(JSON.stringify(plan.rows.map(row => row.message)));
@@ -503,29 +575,37 @@ ORDER BY COALESCE(CASE WHEN m.traceId IS NOT NULL THEN json_extract(t.message,'$
             try {
                 for (const plan of plans)
                     this.queue(scope.id, batch.sessionId, scope.baseUrl, plan.spaceId, plan.rows, 'live', plan.original);
-                if (late) {
-                    // Link new work to its turn, keeping the original receipt and body immutable.
+                if (late || snapshot?.some(row => row.batchId === null)) {
+                    // A late trace is covered only after the split destinations are queued too.
                     this.store.db.prepare('UPDATE traces SET batchId=? WHERE sessionId=? AND conversationId=? AND isLive=1 AND batchId IS NULL')
                         .run(batch.id,batch.sessionId,batch.conversationId);
-                } else if (!whole && !Number(existing.n)) this.store.updateBatch(batch.id, {status:'local_only'});
+                }
+                if (!late && !whole && !Number(existing.n)) {
+                    // Keep the parent when any destination or part of the original snapshot was omitted.
+                    if (!existing.total && claims.length === batch.spaceIds?.length && claims.every(claim => claim.whole))
+                        this.releaseLocalSnapshot(batch.id);
+                    else this.store.updateBatch(batch.id, { status: 'local_only' });
+                }
                 this.store.db.exec('RELEASE live_parts');
             } catch (error) { this.store.db.exec('ROLLBACK TO live_parts; RELEASE live_parts'); throw error; }
         }
     }
     private queue(scopeId: string, sessionId: string, baseUrl: string, spaceId: string, rows: Row[], kind: string, original?: Batch) {
-        const messages = rows.map(row => row.message), payload = JSON.stringify(messages);
-        if (!messages.length) return undefined;
+        if (!rows.length) return undefined;
+        const messages = original?.messages ?? rows.map(row => row.message);
         const budget = this.budget(sessionId, spaceId);
         const oversized = budget.tokens(messages) > budget.limit;
-        const error = oversized ? '整轮轨迹超出保守上传容量；完整内容已保留' : null;
+        const error = oversized ? capacityError : null;
         const batchId = original?.id ?? randomUUID();
-        if (!original) this.store.db.prepare('INSERT INTO batches(id,sessionId,objectId,messages,status,error,createdAt) VALUES(?,?,?,?,?,?,?)')
-            .run(batchId, sessionId, scopeId, payload, error ? 'blocked' : 'pending', error, new Date().toISOString());
-        else this.store.db.prepare('UPDATE batches SET messages=?,status=?,error=? WHERE id=? AND attempts=0 AND uploaded=0')
-            .run(payload, error ? 'blocked' : 'pending', error, batchId);
-        for (const row of rows) {
-            if (row.replayKey) this.rememberReceipt(batchId,row,row.message);
-            else this.store.db.prepare('INSERT OR IGNORE INTO batch_traces VALUES(?,?)').run(batchId, Number(row.id));
+        // A whole turn is already stored and indexed. Each Space only needs a delivery.
+        if (!original) {
+            const traceIds = rows.some(row => row.replayKey) ? null : JSON.stringify(rows.map(row => row.id));
+            this.store.db.prepare('INSERT INTO batches(id,sessionId,objectId,messages,messageTraceIds,status,error,createdAt) VALUES(?,?,?,?,?,?,?,?)')
+                .run(batchId, sessionId, scopeId, JSON.stringify(messages), traceIds, error ? 'blocked' : 'pending', error, new Date().toISOString());
+            for (const row of rows) {
+                if (row.replayKey) this.rememberReceipt(batchId,row,row.message);
+                else this.store.db.prepare('INSERT OR IGNORE INTO batch_traces VALUES(?,?)').run(batchId, Number(row.id));
+            }
         }
         this.store.db.prepare('INSERT OR IGNORE INTO batch_deliveries(batchId,baseUrl,spaceId,kind,status,error,connectionId,enqueuedAt,nextRunAt) VALUES(?,?,?,?,?,?,?,?,?)')
             .run(batchId, baseUrl, spaceId, kind, error ? 'blocked' : 'pending', error, this.store.memory.get(scopeId)!.connectionId, Date.now(), Date.now());
@@ -533,12 +613,19 @@ ORDER BY COALESCE(CASE WHEN m.traceId IS NOT NULL THEN json_extract(t.message,'$
     }
     /** The manifest already fixes the owner, turn order and source positions. Keep at most one
      * turn of source bodies plus the current outgoing batch in the automatic upload path. */
-    *sessionHistoryBatches(scopeId: string, spaceId: string, nativeSessionId: string, catalog: Iterable<HistoryRecord>, automatic = false) {
+    *sessionHistoryBatches(scopeId: string, spaceId: string, nativeSessionId: string, catalog: Iterable<HistoryRecord>) {
         const scope = this.store.memory.get(scopeId);
-        if (!scope?.spaceIds.includes(spaceId) || !this.store.matchesConnection(scope.connectionId)) return;
-        if (this.store.revokedSession(scope.agentType, nativeSessionId)) return;
-        const owner = this.store.row('SELECT id FROM sessions WHERE objectId=? AND nativeSessionId=?', scopeId, nativeSessionId);
+        const log = (reason: string) => this.store.uploads.report(reason,{scopeId,nativeSessionId,spaceIds:[spaceId]});
+        if (!scope) return log('project_unresolved');
+        if (!scope.spaceIds.includes(spaceId)) return log('binding_inactive');
+        if (!this.store.matchesConnection(scope.connectionId)) return log('connection_changed');
+        if (this.store.revokedSession(scope.agentType, nativeSessionId)) return log('session_revoked');
+        const owner = this.store.row(`SELECT id FROM sessions WHERE agentType=? AND nativeSessionId=?
+            AND (objectId=? OR EXISTS(SELECT 1 FROM turns WHERE sessionId=sessions.id AND scopeId=?))`,
+            scope.agentType,nativeSessionId,scopeId,scopeId);
         if (!owner) {
+            log(this.store.row('SELECT 1 FROM sessions WHERE agentType=? AND nativeSessionId=?',scope.agentType,nativeSessionId)
+                ? 'session_project_mismatch' : 'session_missing');
             for (const record of catalog) {
                 if (!this.store.isExpiredSource(scope.agentType, record.nativeSessionId, record.sourceId)) throw new Error('所选历史会话缺少本地轨迹');
             }
@@ -547,7 +634,7 @@ ORDER BY COALESCE(CASE WHEN m.traceId IS NOT NULL THEN json_extract(t.message,'$
         const binding = this.store.row('SELECT boundAt FROM bindings WHERE objectId=? AND connectionId=? AND spaceId=?',
             scopeId, scope.connectionId, spaceId);
         if (binding) yield* this.packHistory(scopeId, String(owner.id), spaceId, binding.boundAt,
-            this.selectedTurnMessages(String(owner.id), nativeSessionId, catalog, String(binding.boundAt)), automatic);
+            this.selectedTurnMessages(String(owner.id), nativeSessionId, catalog, String(binding.boundAt)));
     }
 
     private historicalTurnAllowed(sessionId: string, turnId: string, cutoff: string) {
@@ -589,12 +676,12 @@ ORDER BY COALESCE(CASE WHEN m.traceId IS NOT NULL THEN json_extract(t.message,'$
         if (turn.length) yield project();
     }
 
-    private *packHistory(scopeId: string, sessionId: string, spaceId: string, boundAt: unknown, groups: Iterable<Row[]>, automatic: boolean) {
+    private *packHistory(scopeId: string, sessionId: string, spaceId: string, boundAt: unknown, groups: Iterable<Row[]>) {
         const scope = this.store.memory.get(scopeId);
         if (!scope || !this.store.matchesConnection(scope.connectionId)) return;
         const validBinding = () => typeof boundAt === 'string' && this.store.matchesConnection(scope.connectionId)
             && this.store.row('SELECT boundAt FROM bindings WHERE objectId=? AND connectionId=? AND spaceId=?', scopeId, scope.connectionId, spaceId)?.boundAt === boundAt;
-        const remaining = (row: Row) => this.pendingRow(row,scope.connectionId,spaceId,automatic ? 'automatic' : 'history');
+        const remaining = (row: Row) => this.pendingRow(row,scope.connectionId,spaceId,'history');
         let batch: Row[] = [];
         let sliceStart = performance.now();
         let firstGroup = true;
@@ -607,6 +694,13 @@ ORDER BY COALESCE(CASE WHEN m.traceId IS NOT NULL THEN json_extract(t.message,'$
             }
             firstGroup = false;
             if (!validBinding()) return;
+            const turnId = projected[0]?.conversationId;
+            if (!turnId || typeof boundAt !== 'string') continue;
+            if (this.store.session(sessionId,String(turnId))?.objectId !== scopeId) {
+                this.store.uploads.report('history_session_mismatch',{sessionId,turnId:String(turnId),scopeId,spaceIds:[spaceId]});
+                continue;
+            }
+            if (!this.store.uploads.history(String(turnId),scope.connectionId,spaceId,boundAt)) continue;
             const pending: (Row & {message:Message})[] = this.projectCalls(projected, budget).flatMap(remaining);
             // A temporary body must be independently disposable on acceptance or unbind.
             for (let start = 0, end = 0; start < pending.length; start = end) {
@@ -676,7 +770,7 @@ ORDER BY COALESCE(CASE WHEN m.traceId IS NOT NULL THEN json_extract(t.message,'$
                 const selected = new Set(linked.map(link => Number(link.traceId)));
                 const projected = this.store.uploadTraces(batch.sessionId, sources.map((source): Row => ({
                     ...source, message: JSON.parse(String(source.message)), sourceId: source.canonicalSourceId ?? source.sourceId,
-                }))).filter(source => selected.has(Number(source.id))).flatMap(row => receiptLayout(row,batch.messages));
+                })), 'receipt').filter(source => selected.has(Number(source.id))).flatMap(row => receiptLayout(row,batch.messages));
                 // A split history batch can contain only some projections of a
                 // surviving trace. Preserve the occurrences and order actually sent.
                 for (const [index, message] of this.matchMessages(projected, batch.messages, true)) {
@@ -691,7 +785,7 @@ ORDER BY COALESCE(CASE WHEN m.traceId IS NOT NULL THEN json_extract(t.message,'$
                 }
                 if (retained.length && retained.length === batch.messages.flatMap(message => uploadMessages(message)).length) continue;
             }
-            this.store.db.prepare('UPDATE batches SET messages=? WHERE id=?').run(JSON.stringify(retained), batch.id);
+            this.store.db.prepare('UPDATE batches SET messages=?,messageTraceIds=NULL WHERE id=?').run(JSON.stringify(retained), batch.id);
             for (const delivery of deliveries) {
                 // A request already attempted must never retry with a different body.
                 // Keep its certainty flag and accept late receipts on this same row.
@@ -710,14 +804,18 @@ ORDER BY COALESCE(CASE WHEN m.traceId IS NOT NULL THEN json_extract(t.message,'$
     private reviewQuery() {
         return `FROM batch_deliveries d JOIN batches b ON b.id=d.batchId AND b.connectionId=d.connectionId
             JOIN bindings target ON target.objectId=b.objectId AND target.connectionId=d.connectionId AND target.spaceId=d.spaceId
-            JOIN sessions s ON s.id=b.sessionId AND s.objectId=b.objectId
+            JOIN sessions s ON s.id=b.sessionId AND (s.objectId=b.objectId OR EXISTS(
+                SELECT 1 FROM turns u WHERE u.sessionId=s.id AND u.scopeId=b.objectId))
             WHERE d.status='blocked' AND d.acceptanceUnknown=1 AND d.connectionId=?`;
+    }
+    reviewCount() {
+        return Number(this.store.row('SELECT COUNT(*) n '+this.reviewQuery(),this.store.connectionId())!.n);
     }
     reviews(page = 1) {
         if (!Number.isSafeInteger(page) || page < 1) throw new Error('无效页码');
         const connectionId = this.store.connectionId();
         const size = 20;
-        const total = Number(this.store.row('SELECT COUNT(*) n '+this.reviewQuery(),connectionId)!.n);
+        const total = this.reviewCount();
         page = Math.min(page,Math.max(1,Math.ceil(total/size)));
         const rows = this.store.rows(`SELECT d.batchId,d.connectionId,d.spaceId,d.kind,d.error,d.enqueuedAt,d.userId,s.agentType,b.sessionId,b.messages
             ${this.reviewQuery()} ORDER BY d.enqueuedAt,d.rowid LIMIT ? OFFSET ?`,connectionId,size,(page-1)*size);
@@ -746,18 +844,19 @@ ORDER BY COALESCE(CASE WHEN m.traceId IS NOT NULL THEN json_extract(t.message,'$
                 this.update(current,{status:'completed',processingStatus:'manually-confirmed',error:null});
             } else {
                 const session = this.store.session(String(current.sessionId))!;
-                const scope = this.store.memory.forSession(session);
-                if (!config || connectionError(config) || !scope || scope.id !== current.objectId
+                const scope = this.store.uploads.authorized(session,String(current.objectId),batchId);
+                if (!config || config.paused || connectionError(config) || !scope || scope.id !== current.objectId
                     || scope.connectionId !== connectionId || !this.store.memory.configured(session.agentType))
                     throw new Error('当前连接、Agent 或项目状态不允许重传');
                 const batch = this.store.batch(batchId)!;
                 const replay = this.replayRows(batch);
-                const rows = replay.length ? replay : this.rowsForBatch(batch);
+                const snapshot = this.snapshotRows(batch);
+                const rows = snapshot ?? (replay.length ? replay : this.rowsForBatch(batch));
                 if (replay.length && Number(current.enqueuedAt) + retentionMs <= Date.now()) throw new Error('批次原始轨迹已过期');
-                const frozen = this.frozenRows(batch,rows);
+                const frozen = snapshot ?? this.frozenRows(batch,rows);
                 if (!frozen.length)
                     throw new Error('批次原始轨迹缺失或已排除');
-                if (current.kind === 'live' ? this.overlapsUploadPause(batch,rows)
+                if (current.kind === 'live' ? this.uploadPause(batch,rows)
                     || !this.store.creation.liveRowsAllowed(session.id,spaceId,scope.baseUrl,rows)
                     || frozen.some(row => !this.admitted(row,scope.id,String(current.captureStartsAt ?? current.boundAt),this.store.creation.granted(session.id,String(row.conversationId),spaceId)))
                     : frozen.some(row => !this.historicalTurnAllowed(session.id,String(row.conversationId),String(current.boundAt))))
@@ -766,7 +865,9 @@ ORDER BY COALESCE(CASE WHEN m.traceId IS NOT NULL THEN json_extract(t.message,'$
                 this.update(current,{status:'cancelled',processingStatus:'manually-rejected'});
                 this.recordLateRejection(current);
                 const budget = this.budget(session.id,spaceId);
-                const pending = this.projectCalls(frozen,budget).flatMap(row =>
+                // Restrict the original selection to messages still uploadable in their full turn.
+                const selected = replay.length ? frozen : this.uploadableSelection(batch, frozen);
+                const pending = this.projectCalls(selected,budget).flatMap(row =>
                     this.pendingRow(row,connectionId,spaceId,'live'));
                 const parts = splitUploadRows(pending,budget);
                 if (!this.queueParts(current,parts)) throw new Error('上传队列已满，请稍后重试');
@@ -787,90 +888,187 @@ ORDER BY COALESCE(CASE WHEN m.traceId IS NOT NULL THEN json_extract(t.message,'$
         }
         return true;
     }
+    /** Optional finite recovery. Run before queue restoration and on the normal maintenance tick. */
+    expireStalled(inFlight: string | null = null) {
+        const { db } = this.store;
+        const boundary = shiftCalendarMonths(new Date(), -historyLimits.months);
+        const cutoff = boundary.toISOString();
+        db.exec('BEGIN IMMEDIATE');
+        try {
+            // A child may have been enqueued much later than its frozen selection.
+            const overdue = this.store.rows(`SELECT d.* FROM batch_deliveries d
+                WHERE d.batchId IS NOT ? AND d.status<>'sending'
+                AND (d.acceptanceUnknown=1 OR d.status IN ('pending','blocked','failed','deferred')
+                    OR (d.status='accepted' AND nullif(trim(d.taskId),'') IS NULL))
+                AND (d.enqueuedAt<? OR EXISTS(SELECT 1 FROM auto_history_jobs j
+                    JOIN bindings b ON b.objectId=j.scopeId AND b.spaceId=j.spaceId AND b.connectionId=d.connectionId
+                    WHERE j.batchId=d.batchId AND j.spaceId=d.spaceId AND j.cutoff<? AND d.kind='history'))`,
+                inFlight,boundary.getTime(),cutoff);
+            let unknown = 0;
+            for (const delivery of overdue) {
+                if (delivery.acceptanceUnknown) {
+                    unknown++;
+                    db.prepare('UPDATE batch_deliveries SET acceptanceUnknown=0 WHERE batchId=? AND connectionId=? AND spaceId=?')
+                        .run(String(delivery.batchId),String(delivery.connectionId),String(delivery.spaceId));
+                }
+                this.update(delivery,{status:'expired',error:delivery.acceptanceUnknown
+                    ? '上传结果未知，已超过三个月核对期，不自动重发' : '上传任务已超过三个月恢复期'});
+            }
+            if (unknown) this.store.diagnostic(`${unknown} 项上传结果未知，已超过三个月核对期，不自动重发`);
+            const jobs = db.prepare(`DELETE FROM auto_history_jobs WHERE cutoff<?
+                AND (? IS NULL OR batchId IS NOT ?)`).run(cutoff,inFlight,inFlight);
+            db.prepare(`UPDATE batches AS b SET status='expired',messages='[]',messageTraceIds=NULL
+                WHERE coalesce((SELECT claimedAt FROM local_turn_state WHERE conversationId=b.conversationId),b.createdAt)<?
+                AND status IN ('pending','blocked','deferred','failed')
+                AND NOT EXISTS(SELECT 1 FROM batch_deliveries WHERE batchId=b.id)`).run(cutoff);
+            // [] is an existing, closed claim. NULL would authorize a fresh projection.
+            db.prepare(`UPDATE local_turn_state AS l SET uploadTargets='[]'
+                WHERE (claimedAt IS NULL OR claimedAt<?) AND json_array_length(uploadTargets)>0 AND json_extract(uploadTargets,'$[0].history') IS NULL
+                AND EXISTS(SELECT 1 FROM traces WHERE conversationId=l.conversationId AND isLive=1 AND batchId IS NULL)
+                AND NOT EXISTS(SELECT 1 FROM traces WHERE conversationId=l.conversationId AND createdAt>=?)
+                AND NOT EXISTS(SELECT 1 FROM turns WHERE id=l.conversationId AND completedAt>=?)
+                AND NOT EXISTS(SELECT 1 FROM batches WHERE conversationId=l.conversationId
+                    AND status IN ('pending','sending','deferred'))`).run(cutoff,cutoff,cutoff);
+            db.exec('COMMIT');
+            return jobs.changes>0;
+        } catch (error) { db.exec('ROLLBACK'); throw error; }
+    }
     expire() {
-        for (const delivery of this.store.rows("SELECT * FROM batch_deliveries WHERE status IN ('pending','sending','blocked','failed') AND NOT (status='blocked' AND acceptanceUnknown=1) AND enqueuedAt<=? ORDER BY enqueuedAt LIMIT 100", Date.now() - retentionMs))
+        for (const delivery of this.store.rows("SELECT * FROM batch_deliveries WHERE status IN ('blocked','failed') AND acceptanceUnknown=0 AND enqueuedAt<=? ORDER BY enqueuedAt LIMIT 100", Date.now() - retentionMs))
             this.update(delivery, { status: 'expired', error: '上传任务已超过 7 天，已过期' });
     }
     nextRun(statuses: readonly string[] = ['pending']): number | undefined {
-        const expiry = this.store.row("SELECT MIN(enqueuedAt) AS time FROM batch_deliveries WHERE status IN ('pending','sending','blocked','failed') AND NOT (status='blocked' AND acceptanceUnknown=1)")?.time;
+        const expiry = this.store.row("SELECT MIN(enqueuedAt) AS time FROM batch_deliveries WHERE status IN ('blocked','failed') AND acceptanceUnknown=0")?.time;
         let next = expiry === null || expiry === undefined ? undefined : Number(expiry) + retentionMs;
         const config = this.store.config?.value;
-        if (!statuses.length || config && connectionError(config)) return next;
+        if (!statuses.length || config && (config.paused || connectionError(config))) return next;
         const due = this.store.row(`SELECT MIN(d.nextRunAt) AS time FROM batch_deliveries d JOIN batches b ON b.id=d.batchId
 JOIN bindings binding ON binding.objectId=b.objectId AND binding.connectionId=d.connectionId AND binding.spaceId=d.spaceId
 WHERE d.status IN (${statuses.map(() => '?').join(',')}) AND b.connectionId=d.connectionId AND (? IS NULL OR d.connectionId=?)
 AND NOT space_suspended(d.spaceId)
 AND (d.status<>'accepted' OR NULLIF(TRIM(d.taskId),'') IS NOT NULL)
-AND (d.status='accepted' OR d.enqueuedAt>?)`, ...statuses, config ? this.store.connectionId() : null, config ? this.store.connectionId() : null, Date.now() - retentionMs)?.time;
+`, ...statuses, config ? this.store.connectionId() : null, config ? this.store.connectionId() : null)?.time;
         if (due !== null && due !== undefined) next = Math.min(next ?? Infinity, Number(due));
         return next;
     }
     private due(status: 'pending' | 'accepted', limit = 20): Row[] {
         const config = this.store.config?.value;
-        if (config && connectionError(config)) return [];
+        if (config && (config.paused || connectionError(config))) return [];
         return this.store.rows(`SELECT d.*,b.sessionId,b.objectId,b.messages FROM batch_deliveries d JOIN batches b ON b.id=d.batchId
 JOIN bindings binding ON binding.objectId=b.objectId AND binding.connectionId=d.connectionId AND binding.spaceId=d.spaceId
 WHERE d.status=? AND d.nextRunAt<=? AND b.connectionId=d.connectionId AND (? IS NULL OR d.connectionId=?)
 AND NOT space_suspended(d.spaceId)
 AND (d.status<>'accepted' OR NULLIF(TRIM(d.taskId),'') IS NOT NULL)
-AND (d.status='accepted' OR d.enqueuedAt>?)
-ORDER BY CASE WHEN d.status='pending' AND d.kind='live' THEN 0 ELSE 1 END,d.nextRunAt,d.enqueuedAt,b.rowid LIMIT ?`, status, Date.now(), config ? this.store.connectionId() : null, config ? this.store.connectionId() : null, Date.now() - retentionMs, limit) as Row[];
+ORDER BY CASE WHEN d.status='pending' AND d.kind='live' THEN 0 ELSE 1 END,d.nextRunAt,d.enqueuedAt,b.rowid LIMIT ?`, status, Date.now(), config ? this.store.connectionId() : null, config ? this.store.connectionId() : null, limit) as Row[];
     }
     pending() { return this.due('pending'); }
     nextPending() { return this.due('pending', 1)[0]; }
+    authorized(delivery: Row) {
+        const session = this.store.session(String(delivery.sessionId));
+        const scope = session && this.store.uploads.authorized(session,String(delivery.objectId),String(delivery.batchId));
+        const target = String(delivery.spaceId);
+        if (this.store.suspendedSpaces.has(target)) {
+            this.report(delivery,'space_suspended');
+            return false;
+        }
+        if (scope && scope.connectionId === delivery.connectionId && scope.spaceIds.includes(target)) {
+            // Unverified legacy links may describe an ancestor of the actual working directory.
+            if (session.objectId !== scope.id || session.parentNativeSessionId || sidebarAgent(scope.agentType) || session.cwd === scope.root
+                || this.store.row('SELECT 1 FROM projects WHERE id=? AND directoryKey IS NOT NULL',scope.projectId)) return true;
+        }
+        const reason = !session ? 'session_missing' : session.objectId !== delivery.objectId ? 'session_project_mismatch'
+            : !this.store.memory.configured(session.agentType) ? 'agent_disconnected'
+            : this.store.revokedSession(session.agentType,session.nativeSessionId) ? 'session_revoked'
+            : !this.store.matchesConnection(String(delivery.connectionId)) ? 'connection_changed' : scope && scope.spaceIds.includes(target) ? 'session_project_mismatch' : 'binding_inactive';
+        this.report(delivery,reason);
+        return false;
+    }
+    report(delivery: Row, reason: string) {
+        this.store.uploads.report(reason,{sessionId:String(delivery.sessionId),batchId:String(delivery.batchId),
+            scopeId:String(delivery.objectId),spaceIds:[String(delivery.spaceId)],connectionId:String(delivery.connectionId),
+            status:String(delivery.status),attempts:Number(delivery.attempts)});
+    }
     ready(delivery: Row): Row | undefined {
         const current = this.store.row(`SELECT d.*,b.sessionId,b.objectId,b.messages FROM batch_deliveries d JOIN batches b ON b.id=d.batchId
 WHERE d.batchId=? AND d.connectionId=? AND d.spaceId=? AND d.status='pending'`, delivery.batchId, delivery.connectionId, delivery.spaceId) as Row | undefined;
-        if (!current || this.store.suspendedSpaces.has(String(current.spaceId))) return undefined;
+        if (!current) return;
+        if (this.store.suspendedSpaces.has(String(current.spaceId))) {
+            this.report(current,'space_suspended');
+            return;
+        }
         if (Number(current.attempts) > 0 && Number(current.acceptanceUnknown) > 0) {
+            this.report(current,'acceptance_unknown');
             this.update(current, { status: 'blocked', error: '此前上传结果待核对；已停止自动重试并保留原快照' });
             return undefined;
         }
-        if (Number(current.enqueuedAt) + retentionMs <= Date.now()) {
-            this.update(current, { status: 'expired', error: '上传任务已超过 7 天，已过期' }); return undefined;
-        }
         const config = this.store.config?.value;
         const scope = this.store.memory.get(String(current.objectId));
-        const session = this.store.session(String(current.sessionId));
-        if (session && supportsSidebarProject(session.agentType) && this.store.memory.forSession(session)?.id !== current.objectId) {
-            this.update(current, { status: 'cancelled', error: '会话所属项目与上传目标不一致，保留原快照' });
-            return;
-        }
         if (scope && !this.store.memory.configured(scope.agentType)) {
+            this.report(current,'agent_disconnected');
             this.update(current, { status: 'cancelled', error: 'Agent 接入已断开' });
             return undefined;
         }
-        if (Number(current.nextRunAt) > Date.now() || config && connectionError(config)
-            || !this.store.matchesConnection(String(current.connectionId)) || !scope || scope.connectionId !== current.connectionId || !scope.spaceIds.includes(String(current.spaceId))) return undefined;
-        if (!session || this.store.memory.forSession(session)?.id !== scope.id) {
-            this.update(current, { status: 'cancelled', error: '会话所属项目与上传目标不一致，保留原快照' });
-            return undefined;
+        if (Number(current.nextRunAt) > Date.now() || config && (config.paused || connectionError(config))) return;
+        if (!this.store.matchesConnection(String(current.connectionId))) {
+            this.report(current,'connection_changed');
+            return;
+        }
+        if (!this.authorized(current)) {
+            this.update(current,{status:'cancelled',error:'会话所属项目与上传目标不一致，保留原快照'});
+            return;
         }
         const batch = this.store.batch(current.batchId)!;
-        if (batch.connectionId !== current.connectionId) return undefined;
+        if (batch.connectionId !== current.connectionId) {
+            this.report(current,'connection_changed');
+            return;
+        }
         const automatic = current.kind === 'history'
             && this.store.row("SELECT 1 FROM sqlite_master WHERE type='table' AND name='auto_history_jobs'")
             && this.store.row('SELECT cutoff FROM auto_history_jobs WHERE batchId=?',current.batchId);
         // Automatic snapshots index exactly the selected source traces when they are written.
         const replay = current.kind === 'history' ? this.replayRows(batch) : [];
-        const rows = replay.length ? replay : automatic ? this.store.rows(`SELECT DISTINCT t.sessionId,t.conversationId FROM batch_traces bt
-            JOIN traces t ON t.id=bt.traceId WHERE bt.batchId=?`,batch.id) : this.rowsForBatch(batch);
-        if (current.kind === 'live' && this.overlapsUploadPause(batch, rows)) {
+        const wholeTurn = current.kind === 'live' && !current.attempts && batch.conversationId;
+        const snapshot = automatic ? undefined : this.snapshotRows(batch);
+        let rows: Row[];
+        if (snapshot) rows = snapshot;
+        else if (replay.length) rows = replay;
+        else if (automatic) rows = this.store.rows(`SELECT DISTINCT t.sessionId,t.conversationId FROM batch_traces bt
+            JOIN traces t ON t.id=bt.traceId WHERE bt.batchId=?`,batch.id);
+        else rows = wholeTurn ? orderCaptured(this.sourceRows(batch)) : this.rowsForBatch(batch);
+        if (current.kind === 'live' && this.uploadPause(batch, rows)) {
             this.update(current, { status: 'cancelled' });
             return undefined;
         }
-        const keep = !current.attempts && this.rejectedResults(batch, current);
-        const retained = keep && this.frozenRows(batch, automatic && !replay.length ? this.rowsForBatch(batch) : rows).filter(keep);
-        const discarded = retained && retained.length < batch.messages.length;
+        if (current.kind === 'live' && !this.store.creation.liveRowsAllowed(batch.sessionId, String(current.spaceId), String(current.baseUrl), rows)) {
+            this.update(current, { status: 'cancelled' }); return undefined;
+        }
         const budget = this.budget(batch.sessionId, String(current.spaceId), current.userId ?? undefined);
-        if (discarded || budget.tokens(batch.messages) > budget.limit) {
+        const keep = !current.attempts && this.rejectedResults(batch, current);
+        let retained = keep && (snapshot ?? this.frozenRows(batch, automatic && !replay.length ? this.rowsForBatch(batch) : rows)).filter(keep);
+        // Legacy whole turns lack a message map. Only rebuild them before the first attempt.
+        // Repack this destination independently. Other destinations keep their frozen receipts.
+        if (wholeTurn) {
+            const binding = this.store.row('SELECT COALESCE(captureStartsAt,boundAt) AS captureStart FROM bindings WHERE objectId=? AND spaceId=? AND baseUrl=?', current.objectId, current.spaceId, current.baseUrl);
+            const projected = snapshot ?? this.projectSources(batch, rows);
+            const trigger = this.store.creation.granted(batch.sessionId,wholeTurn,String(current.spaceId));
+            if (!projected.length || !binding || !projected.every(row=>this.admitted(row,String(current.objectId),String(binding.captureStart),trigger))) {
+                this.update(current, { status: 'cancelled' });
+                return undefined;
+            }
+            if (!snapshot) {
+                retained = keep ? projected.filter(keep) : projected;
+                this.indexBatch(batch, projected);
+            }
+        }
+        const changed = retained && !isDeepStrictEqual(retained.map(row => row.message), batch.messages);
+        if (changed || budget.tokens(batch.messages) > budget.limit) {
             if (Number(current.attempts) > 0) {
                 this.update(current, {status:'blocked',error:'当前配置容量小于已尝试请求；保留原快照，请恢复容量后核对'});
                 return undefined;
             }
             // The automatic job owns the ordered manifest and can regenerate this unsent
             // batch in source order, including recovered per-message times.
-            if (automatic && !discarded && !replay.length) {
+            if (automatic && !changed && !replay.length) {
                 this.update(current, {status:'cancelled',error:null});
                 return undefined;
             }
@@ -878,7 +1076,7 @@ WHERE d.batchId=? AND d.connectionId=? AND d.spaceId=? AND d.status='pending'`, 
             try {
                 this.update(current, {status:'cancelled',error:null});
                 const lastRow = Number(this.store.row('SELECT MAX(rowid) AS id FROM batch_deliveries')?.id ?? 0);
-                const frozen = retained || this.frozenRows(batch, rows);
+                const frozen = retained || snapshot || this.frozenRows(batch, rows);
                 const parts = splitUploadRows(this.projectCalls(frozen, budget), budget);
                 if (!this.queueParts(current,parts)) {
                     this.store.db.exec('ROLLBACK TO repack; RELEASE repack');
@@ -894,34 +1092,6 @@ WHERE d.batchId=? AND d.connectionId=? AND d.spaceId=? AND d.status='pending'`, 
         const excluded = automatic && rows.some(row => !this.historicalTurnAllowed(String(row.sessionId),String(row.conversationId),String(automatic.cutoff)));
         if (excluded) {
             this.update(current, { status: 'cancelled' }); return undefined;
-        }
-        if (current.kind === 'live' && !this.store.creation.liveRowsAllowed(batch.sessionId, String(current.spaceId), String(current.baseUrl), rows)) {
-            this.update(current, { status: 'cancelled' }); return undefined;
-        }
-        if (current.kind === 'live' && !batch.attempts && batch.conversationId) {
-            // A different request may have appended content while an earlier upload awaited.
-            // Claim the latest body only at the first attempt; retries keep that body frozen.
-            const binding = this.store.row('SELECT COALESCE(captureStartsAt,boundAt) AS captureStart FROM bindings WHERE objectId=? AND spaceId=? AND baseUrl=?', current.objectId, current.spaceId, current.baseUrl);
-            const projected = this.store.uploadTraces(batch.sessionId, rows.map((row): Row => ({ ...row, message: JSON.parse(row.message), sourceId: row.canonicalSourceId ?? row.sourceId })));
-            const trigger = this.store.creation.granted(batch.sessionId,batch.conversationId,String(current.spaceId));
-            const eligible = binding && projected.every(row=>this.admitted(row,String(current.objectId),String(binding.captureStart),trigger))
-                ? this.projectCalls(projected,budget) : [];
-            if (eligible.length !== projected.length || !eligible.length) {
-                // A split from a shared snapshot adds a physical body; the target count stays unchanged.
-                const shared = this.store.row("SELECT 1 FROM batch_deliveries WHERE batchId=? AND spaceId<>? AND status IN ('pending','sending','accepted') LIMIT 1",batch.id,current.spaceId);
-                if (eligible.length && shared && !this.canQueue(0,Buffer.byteLength(JSON.stringify(eligible.map(row => row.message))))) {
-                    this.update(current, {nextRunAt: Date.now() + 60000});
-                    return undefined;
-                }
-                this.update(current, { status: 'cancelled' });
-                if (!eligible.length) return undefined;
-                const batchId = this.queue(String(current.objectId), String(current.sessionId), String(current.baseUrl), String(current.spaceId), eligible, 'live');
-                if (!batchId) return undefined;
-                this.store.db.prepare('UPDATE batch_deliveries SET enqueuedAt=? WHERE batchId=?').run(Number(current.enqueuedAt), batchId);
-                return this.ready({ ...current, batchId });
-            }
-            this.store.db.prepare('DELETE FROM batch_traces WHERE batchId=?').run(batch.id);
-            this.indexBatch(batch, rows);
         }
         return current;
     }
@@ -957,8 +1127,10 @@ WHERE d.batchId=? AND d.connectionId=? AND d.spaceId=? AND d.status='pending'`, 
         // Keep certainty independent of scheduling state across cancellation, expiry, and rebinding.
         const certainty = values.status === 'sending' ? ',acceptanceUnknown=1'
             : ['pending','failed','accepted','completed','processing-failed'].includes(values.status) ? ',acceptanceUnknown=0' : '';
-        this.store.db.prepare(`UPDATE batch_deliveries SET ${fields.map(field => field + '=?').join(',')}${certainty} WHERE batchId=? AND connectionId=? AND spaceId=?`)
-            .run(...fields.map(field => field === 'memoryIds' && Array.isArray(values[field]) ? JSON.stringify(values[field]) : values[field]), delivery.batchId, delivery.connectionId, delivery.spaceId);
+        const accepted = ['accepted','completed','processing-failed'].includes(values.status);
+        const timestamp = accepted ? ',acceptedAt=coalesce(acceptedAt,?)' : '';
+        this.store.db.prepare(`UPDATE batch_deliveries SET ${fields.map(field => field + '=?').join(',')}${certainty}${timestamp} WHERE batchId=? AND connectionId=? AND spaceId=?`)
+            .run(...fields.map(field => field === 'memoryIds' && Array.isArray(values[field]) ? JSON.stringify(values[field]) : values[field]), ...(accepted ? [Date.now()] : []), delivery.batchId, delivery.connectionId, delivery.spaceId);
         const rows = this.store.rows('SELECT * FROM batch_deliveries WHERE batchId=?', delivery.batchId) as Row[];
         const received = rows.every(row => ['accepted', 'completed', 'processing-failed'].includes(row.status));
         const status = rows.every(row => row.status === 'skipped') ? 'skipped' : rows.every(row => row.status === 'cancelled') ? 'cancelled' : rows.every(row => ['completed','skipped'].includes(row.status)) ? 'completed' : received ? rows.some(row => row.status === 'processing-failed') ? 'processing-failed' : 'accepted'

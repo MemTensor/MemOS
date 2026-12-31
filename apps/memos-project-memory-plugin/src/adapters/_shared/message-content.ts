@@ -4,8 +4,7 @@ import { object } from './transcript.ts';
 
 function toolMessage(message: Message): boolean {
   return message.role === 'tool' || message.role === 'toolResult' || message.tool_calls !== undefined && (!Array.isArray(message.tool_calls) || !!message.tool_calls.length)
-    || Array.isArray(message.content) && message.content.some(part =>
-      ['tool_use', 'tool-call', 'tool_call', 'toolCall', 'tool_result', 'tool-result', 'function_call', 'function_call_output'].includes(String(object(part).type)));
+    || Array.isArray(message.content) && message.content.some(part => callBlock(part) || resultBlock(part));
 }
 function text(value: unknown): string {
   if (typeof value === 'string') return value;
@@ -52,8 +51,11 @@ export function plainToolText(body: unknown): string | undefined {
 }
 function uploadResult(value: Record<string, unknown>, fallbackId: unknown, legacy: boolean): Message {
   const body = Object.hasOwn(value, 'content') ? value.content : Object.hasOwn(value, 'output') ? value.output : Object.hasOwn(value, 'result') ? value.result : '';
-  const failed = value.isError === true || value.is_error === true || ['failed', 'error', 'cancelled', 'canceled', 'interrupted', 'aborted'].includes(String(value.status));
-  const content = failed ? JSON.stringify({ ...(value.isError === true || value.is_error === true ? { is_error: true } : { status: value.status }), content: body })
+  const status = ['failed', 'error', 'cancelled', 'canceled', 'interrupted', 'aborted'].includes(String(value.status)) ? value.status : undefined;
+  const failed = value.isError === true || value.is_error === true || (!legacy && !status && value.success === false);
+  const exit_code = !legacy && Number.isInteger(value.exit_code) ? value.exit_code : undefined;
+  const content = failed || status || exit_code !== undefined
+    ? JSON.stringify({ ...(failed ? { is_error: true } : { status }), exit_code, content: body })
     : typeof body === 'string' ? body : (!legacy ? plainToolText(body) : undefined) ?? JSON.stringify(body);
   const id = value.tool_call_id ?? value.tool_use_id ?? value.toolCallId ?? value.call_id ?? fallbackId;
   return { role: 'tool', content, ...(id === undefined ? {} : { tool_call_id: id }),
@@ -106,4 +108,16 @@ export function uploadMessages(message: Message, legacy = false): Message[] {
   }
   return messages.map((value, index) => ({ ...value, ...metadata,
     ...(messages.length > 1 && typeof metadata.id === 'string' ? { id: `${metadata.id}:part:${index}` } : {}) }));
+}
+
+export function isAnswer(message: Message) {
+    if (message.role!=='assistant' || message.tool_calls?.length || message.phase==='commentary' || message.phase==='analysis'
+        || ['analysis','agent_event','agent_message','commentary'].includes(String(message.channel))) return false;
+    return typeof message.content==='string' ? !!message.content.trim() : !!message.content?.some(item=>
+        typeof item==='string' ? !!item.trim() : ['text','output_text'].includes(String(object(item).type)) && !!String(object(item).text ?? '').trim());
+}
+
+export function toolCall(id: unknown, name: unknown, args: unknown): Message | undefined {
+  if (typeof id !== 'string' || typeof name !== 'string') return undefined;
+  return { role: 'assistant', content: '', tool_calls: [{ id, type: 'function', function: { name, arguments: typeof args === 'string' ? args : JSON.stringify(args) } }] };
 }

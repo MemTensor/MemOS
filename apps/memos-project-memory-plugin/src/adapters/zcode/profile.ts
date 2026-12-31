@@ -13,3 +13,5 @@ export const profile: AdapterProfile = {
   "limitations": ["Use the ZCode desktop integration."],
   "configPath": ".zcode/cli/config.json"
 };
+
+export const events = ['SessionStart', 'UserPromptSubmit', 'PostToolUse', 'PostToolUseFailure', 'Stop'];

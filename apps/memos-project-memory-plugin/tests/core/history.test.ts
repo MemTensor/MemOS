@@ -47,7 +47,7 @@ import { captureUploads } from '../helpers/capture-uploads.ts';
       assert.equal(store.row("SELECT COUNT(*) n FROM traces WHERE json_type(message,'$.chat_time') IS NOT NULL")!.n, 2);
   });
 
-  for (const kind of ['live', 'history']) test(`Space receipts deduplicate ${kind} messages across rebinds without suppressing a different Space`, t => {
+  for (const kind of ['live', 'history']) test(`Space receipts deduplicate ${kind} messages across rebinds and prevent reassignment to a different Space`, t => {
       const {store, deliveries, scopeId, append, batch} = fixture(t);
       const first = Array.from({length: 10}, (_, i) => append('old-' + i, 'old ' + i, '2026-12-01T09:00:00.000Z'));
       const [accepted] = batch(first);
@@ -62,8 +62,7 @@ import { captureUploads } from '../helpers/capture-uploads.ts';
       assert.deepEqual(batch(catalog), [], 'pending receipts also prevent duplicate queueing');
       store.bind(scopeId, 'B', 'http://fixture');
       store.db.prepare('UPDATE bindings SET boundAt=? WHERE objectId=? AND spaceId=?').run('2026-12-02T00:00:00.000Z', scopeId, 'B');
-      const [other] = [...deliveries.sessionHistoryBatches(scopeId, 'B', 'session', catalog)].filter((id): id is string => typeof id === 'string');
-      assert.equal(JSON.parse(String(store.row('SELECT messages FROM batches WHERE id=?', other!)!.messages)).length, 15);
+      assert.deepEqual([...deliveries.sessionHistoryBatches(scopeId, 'B', 'session', catalog)].filter(id=>typeof id==='string'),[]);
       assert.equal(store.row('SELECT messages FROM batches WHERE id=?', accepted!)!.messages, frozen);
       assert.equal(store.row('SELECT count(*) n FROM traces')!.n, 15);
   });
@@ -84,8 +83,9 @@ import { captureUploads } from '../helpers/capture-uploads.ts';
       store.unbind(scopeId,'A');
       store.bind(scopeId,'A','http://fixture');
       store.db.prepare('UPDATE bindings SET boundAt=? WHERE objectId=?').run('2026-12-02T00:00:00.000Z',scopeId);
-      assert.throws(()=>batch([sent]),/上传结果待核对/);
-      assert.throws(()=>batch([blocked]),/上传结果待核对/);
+      assert.deepEqual(batch([sent]),[]);
+      assert.deepEqual(batch([blocked]),[]);
+      assert.ok(store.row("SELECT 1 FROM diagnostics WHERE message LIKE '%acceptance_unknown%'"));
       assert.equal(batch([retry]).length,1);
       assert.deepEqual(batch([accepted]),[]);
       assert.equal(store.row("SELECT COUNT(*) n FROM batch_deliveries WHERE status='pending'")!.n,1);
@@ -139,43 +139,6 @@ import { captureUploads } from '../helpers/capture-uploads.ts';
       await writeFile(file,changed);
       assert.equal((await restarted.materializeSelected(scopeId,selected.turns.slice(0,2),cutoff)).skipped,1);
       restarted.close();
-  });
-
-  test('Codex live and history keep the same task records across background child turns', async t => {
-      const home = await mkdtemp(join(tmpdir(),'pm-history-allowlist-'));
-      const store = new Store(':memory:'), history = new HistoryService(store,{codexRoots:[home]});
-      t.after(async()=>{history.close();store.close();await rm(home,{recursive:true,force:true});});
-      const root='/project', native=codexProject(store,root,['parent'],'P');
-      const {scopeId}=store.bindProject('P',root,'space','http://fixture','codex-cli','',false,native);
-      const stamp=(n:number)=>new Date(Date.UTC(2026,0,1,0,0,n)).toISOString();
-      const row=(type:string,payload:object,n:number)=>JSON.stringify({type,payload,ordinal:n,timestamp:stamp(n)})+'\n';
-      const msg=(role:string,content:string,n:number)=>row('response_item',{type:'message',id:content,role,content},n);
-      const start=(turn_id:string,n:number,extra={})=>row('event_msg',{type:'task_started',turn_id,root_turn_id:'root',...extra},n);
-      const end=(turn_id:string,n:number)=>row('event_msg',{type:'task_complete',turn_id},n);
-      const parent=row('session_meta',{id:'parent',cwd:root,source:'cli'},0)+start('root',1)
-          +msg('user','ask',2)+msg('assistant','answer',8)+end('root',9);
-      const child=row('session_meta',{id:'child',cwd:root,parent_thread_id:'parent',source:{subagent:{thread_spawn:{parent_thread_id:'parent'}}}},0)
-          +start('worker',1)+msg('user','work',3)+msg('assistant','result',4)+end('worker',5)
-          +start('audit',6)+row('turn_context',{turn_id:'audit',model:'codex-auto-review'},7)
-          +msg('user','private-review',8)+msg('assistant','private-result',9)+end('audit',10);
-      const files=[parent,child].map((_,i)=>join(home,'rollout-'+i+'.jsonl'));
-      await Promise.all([parent,child].map((body,i)=>writeFile(files[i]!,body)));
-      const select=()=>history.selectTurns(scopeId,stamp(0),stamp(15),10);
-      const selected=await select();
-      assert.deepEqual(selected.turns.map(t=>t.completedAt),[stamp(9)]);
-      const backfill=await history.materializeSelected(scopeId,selected.turns,stamp(15));
-      assert.equal(backfill.skipped,0);
-      assert.equal(backfill.records.length,4);
-      assert.deepEqual(backfill.records.map(r=>r.nativeSessionId),['parent','child','child','parent']);
-      const live=parseCodexRollout(child+start('hint',11,{purpose:'prompt_suggestion'})
-          +msg('user','hint',12)+row('event_msg',{type:'unknown_payload'},13),files[1]);
-      await writeFile(files[1]!,child+start('hint',11,{purpose:'prompt_suggestion'})
-          +msg('user','hint',12)+row('event_msg',{type:'unknown_payload'},13));
-      assert.deepEqual((await select()).turns.map(t=>t.digest),selected.turns.map(t=>t.digest));
-      store.applyCodexSnapshots([parseCodexRollout(parent,files[0]),live],{prepareUploads:false,requireBinding:true});
-      assert.deepEqual(store.rows("SELECT json_extract(message,'$.content') AS text FROM traces ORDER BY json_extract(message,'$.chat_time')").map(r=>r.text),
-          ['ask','work','result','answer']);
-      assert.equal(store.row('SELECT captureStatus FROM codex_rounds')?.captureStatus,'complete');
   });
 
   test('Codex subagent messages stay in the selected owner turn and preserve their original sender and time', async t => {
@@ -250,7 +213,7 @@ import { captureUploads } from '../helpers/capture-uploads.ts';
       ].map(row=>JSON.stringify(row)).join('\n'));
       t.mock.timers.enable({apis:['Date'],now:Date.parse('2025-05-01T00:00:00.000Z')});
       store.db.prepare('UPDATE turns SET completedAt=? WHERE id=?').run(time,turn.id);
-      const queue = (space:string, records:HistoryRecord[]) => [...deliveries.sessionHistoryBatches(scopeId,space,sessionId,records,true)]
+      const queue = (space:string, records:HistoryRecord[]) => [...deliveries.sessionHistoryBatches(scopeId,space,sessionId,records)]
           .filter(id=>typeof id==='string').flatMap(id=>store.batch(id)!.messages.map(message=>message.content));
       assert.deepEqual(queue('S',[{nativeSessionId:sessionId,sourceId:'workbuddy:s:message:a'}]),['expired reply']);
       deliveries.update(deliveries.nextPending()!,{status:'accepted',taskId:'native'});
@@ -262,7 +225,7 @@ import { captureUploads } from '../helpers/capture-uploads.ts';
       const replay = await history.materializeSelected(scopeId,selected.turns,time,undefined,undefined,true);
       assert.deepEqual(queue('S',replay.records),['prompt']);
       store.bind(scopeId,'other','http://fixture');
-      assert.deepEqual(queue('other',replay.records),['prompt','expired reply']);
+      assert.deepEqual(queue('other',replay.records),[]);
       assert.deepEqual(store.rows('SELECT sourceId FROM traces').map(row=>row.sourceId),['workbuddy:s:message:q']);
   });
 
@@ -360,7 +323,7 @@ import { captureUploads } from '../helpers/capture-uploads.ts';
           failNext(){failOnce=true;},async reopen(){await service.stop();service=open();mockCloud();}};
   }
 
-  test('expired native history survives restart for a new Space only, without restoring traces or retaining accepted bodies',async t=>{
+  test('expired native history retains its original Space across restarts and rebinds',async t=>{
       const f=await fixture(t,14);
       f.service.configure({historyLookback:{count:30,unit:'days'}});
       accountSpaces(f.service,'one','two');
@@ -378,12 +341,12 @@ import { captureUploads } from '../helpers/capture-uploads.ts';
       accountSpaces(f.service,'one','two');
       await f.bind('two');
       await f.service.sync();
-      assert.deepEqual(f.sent.filter(batch=>batch.space==='two').flatMap(batch=>batch.messages),original);
+      assert.deepEqual(f.sent.filter(batch=>batch.space==='two'),[]);
       for (const space of ['one','two']) {
           f.service.unbind(scopeId,space);
           await f.bind(space);
           await f.service.sync();
-          assert.equal(f.sent.filter(batch=>batch.space===space).flatMap(batch=>batch.messages).length,6);
+          assert.deepEqual(f.sent.filter(batch=>batch.space===space).flatMap(batch=>batch.messages),space==='one' ? original : []);
       }
       assert.equal(f.service.store.row('SELECT COUNT(*) n FROM traces')!.n,0);
       assert.equal(f.service.store.row("SELECT 1 FROM batches WHERE messages<>'[]'"),undefined);
@@ -426,15 +389,10 @@ import { captureUploads } from '../helpers/capture-uploads.ts';
       Reflect.deleteProperty(f.service.cloud,'call');
       const local = await listen(createLocalServer(f.service));
       f.service.start();
-      const configure = (body: Record<string, unknown>) => fetch(local+'/api/config',{method:'PUT',
-          headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
-      const preview = await configure({userId:'Alice-01'});
-      assert.equal(preview.status,409);
-      assert.equal(f.service.config.value.userId,'memos-cli');
-      const { userIdChange } = await preview.json();
-      const settings = await configure({userId:'Alice-01',confirmUserIdChange:userIdChange.confirmationToken});
+      const settings = await fetch(local+'/api/config',{method:'PUT',headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({uploadUserId:'Alice-01'})});
       assert.equal(settings.status,200);
-      assert.equal((await settings.json()).userId,'Alice-01');
+      assert.equal((await settings.json()).uploadUserId,'Alice-01');
       const response = await fetch(local+'/api/projects',{method:'POST',headers:{'Content-Type':'application/json'},
           body:JSON.stringify({hostProjectId:f.hostProjectId,agentType:'codex-cli',spaceId:'fixture'})});
       assert.equal(response.status,200,await response.text());
@@ -514,12 +472,12 @@ import { captureUploads } from '../helpers/capture-uploads.ts';
    const project=await service.bindProject({hostProjectId,spaceId:'A',agentType:'codex-cli'});
    assert.equal(service.store.row('SELECT phase FROM auto_history_jobs')?.phase,'scan');
    assert.equal(service.store.rows('SELECT id FROM traces').length,0);
+   let pauseAfterFirst = true;
    const imported: string[][] = [];
    const { call, uploads } = captureUploads();
-   const next = service.deliveries.nextPending.bind(service.deliveries);
-   t.mock.method(service.deliveries, 'nextPending', () => uploads.length ? undefined : next());
    const send: typeof call = async <T>(endpoint: string, body: unknown) => {
      if (endpoint === 'add/message') {
+       if (pauseAfterFirst) { pauseAfterFirst=false;service.configure({paused:true}); }
        const sessions = service.store.rows('SELECT nativeSessionId FROM sessions ORDER BY nativeSessionId');
        imported.push(sessions.map(row => String(row.nativeSessionId)));
      }
@@ -528,6 +486,7 @@ import { captureUploads } from '../helpers/capture-uploads.ts';
    service.cloud.call=send;
    await service.sync();
    assert.equal(uploads.length,1);assert.deepEqual(imported,[['old']]);
+   assert.equal(service.config.value.paused,true);
    assert.equal(service.store.row('SELECT phase FROM auto_history_jobs')?.phase,'upload');
    const accepted = service.store.rows("SELECT id,messages,attempts,status FROM batches WHERE uploaded=1 ORDER BY id");
    assert.equal(accepted.length,1);
@@ -535,6 +494,8 @@ import { captureUploads } from '../helpers/capture-uploads.ts';
    const manifest = service.store.rows('SELECT * FROM auto_history_sessions ORDER BY position');
    await service.stop();service=new PluginService(data,{home:dir,codexRoots:[sources]});service.cloud.call=send; accountSpaces(service, 'A','B');
    assert.deepEqual(service.store.rows('SELECT * FROM auto_history_sessions ORDER BY position'),manifest);
+   await service.sync();assert.equal(uploads.length,1);
+   service.configure({paused:false});
    await service.sync();
    assert.equal(uploads.length,4);assert.ok(uploads.every(body=>countUploadText(JSON.stringify(body))<=800));
    assert.deepEqual(uploads.map(body=>String(body.messages[0]!.content).slice(0,3)),['old','大大大','大大大','new']);
@@ -556,11 +517,11 @@ import { captureUploads } from '../helpers/capture-uploads.ts';
    await service.sync();assert.equal(uploads.length,4);
    service.unbind(project.scopeId,'B');
    await service.bindProject({hostProjectId,spaceId:'B',agentType:'codex-cli'});
-   await service.sync();assert.equal(uploads.length,8);
-   assert.ok(uploads.slice(4).every(body=>body.space_ids[0]==='B'));
+   await service.sync();assert.equal(uploads.length,4);
+   assert.ok(uploads.every(body=>body.space_ids[0]==='A'));
    const frozen=service.store.rows("SELECT id,messages,attempts,status FROM batches WHERE uploaded=1 ORDER BY id");
    await service.stop();service=new PluginService(data,{home:dir,codexRoots:[sources]});service.cloud.call=send; accountSpaces(service, 'A','B');
    await service.sync();
-   assert.equal(uploads.length,8);assert.deepEqual(service.store.rows("SELECT id,messages,attempts,status FROM batches WHERE uploaded=1 ORDER BY id"),frozen);
+   assert.equal(uploads.length,4);assert.deepEqual(service.store.rows("SELECT id,messages,attempts,status FROM batches WHERE uploaded=1 ORDER BY id"),frozen);
   });
 }

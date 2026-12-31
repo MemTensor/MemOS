@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {normalizeWorkBuddyRecord} from '../../src/adapters/workbuddy/normalize.ts';
 import {createPlugin} from '../../src/adapters/opencode-v2/extension/index.ts';
-import {captureRecords} from '../../src/adapters/opencode-v1/extension/capture.ts';
+import {captureRecords} from '../../src/adapters/opencode-v2/extension/capture.ts';
 import type {AgentEvent} from '../../src/adapters/types.ts';
 
 test('WorkBuddy source identity uses the session and native message ID independently of request ownership',()=>{

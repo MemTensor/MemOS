@@ -9,9 +9,8 @@ import { PluginService, configureAgent, accountSpaces } from '../helpers/configu
 import { createLocalServer } from '../../src/server/http.ts';
 import { request, createServer, type Server } from 'node:http';
 import { PluginService as ProductionPluginService } from '../../src/server/service.ts';
-import { memoryFilters, memoryPage } from '../../src/server/memory-browser.ts';
+import { memoryFilters, memoryPage, memorySpaces, scopedTopics, topicScope } from '../../src/server/memory-browser.ts';
 import { defaultAdapterIds } from '../../src/adapters/registry.ts';
-import { run } from '../../src/cli/run.ts';
 
 // http
 {
@@ -41,140 +40,115 @@ import { run } from '../../src/cli/run.ts';
    assert.equal((await fetch(base+'/')).status,200);
    const translations=await fetch(base+'/i18n.js');assert.equal(translations.status,200);assert.match(translations.headers.get('content-type')??'',/javascript/);
    assert.equal((await fetch(base+'/topic-pager.js')).status,200);
+   const markdown = await fetch(base+'/markdown-it.js');
+   assert.equal(markdown.status,200);
+   assert.match(markdown.headers.get('content-type') ?? '', /javascript/);
    assert.equal((await fetch(base+'/unknown.js')).status,404);
   });
 
-  test('space show previews an accessible Space without changing local bindings', async t => {
-    const { service, base, dir } = await fixture(t);
-    service.store.bindProject('Local', dir, 'local-only', service.config.value.baseUrl, 'qwen-code');
-    let inventoryComplete = true;
+  test('Viewer Space inventory reuses only a fresh complete account read and never renews authorization', async t => {
+    t.mock.timers.enable({apis:['Date'], now:Date.now()});
+    const {service,base} = await fixture(t);
+    service.configure({baseUrl:'https://mock.invalid',apiKey:'fixture'});
+    let calls = 0, rows = [{space_id:'b',space_name:'B'}, {space_id:'a',space_name:'A'}];
+    let partial = false;
     service.personal.execute = async command => {
       assert.equal(command, 'space list');
-      return { ok: true, status: 'SUCCESS', data: { code: 0, truncated: !inventoryComplete, data: [
-        { space_id: 'a', space_name: 'Shared' },
-        { space_id: 'b', space_name: 'Shared' },
-        { space_id: 'removed', space_name: 'Shared', access_status: 'denied' },
-      ] }, error: null };
+      calls++;
+      return {ok:true,status:'SUCCESS',data:{code:0,data:{list:rows,partial}},error:null};
     };
-    let scope = 'a';
-    const reads: Array<{ endpoint: string; body: unknown }> = [];
-    service.cloud.call = async <T>(endpoint: string, body: unknown) => {
-      reads.push({ endpoint, body });
-      if (endpoint === 'get/space') return { space_id: 'a', space_name: 'Shared', instructions: 'Project notes' } as T;
-      assert.equal(endpoint, 'get/memory');
-      return { total: 1, topic_detail_list: [{ id: 't', space_id: scope, topic_name: 'Refunds',
-        update_time: '2026-12-25', decisions: [{ user_ids: ['alice', 'memos-cli', 'alice'] }] }] } as T;
-    };
-    const show = (target: string, env: NodeJS.ProcessEnv = {}) => run(['space', 'show', target],
-      async (path, body, headers) => (await fetch(base + path, {
-        method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(body),
-      })).json(), env);
-    const ambiguous = await show('Shared');
-    assert.equal(ambiguous.status, 'AMBIGUOUS');
-    assert.deepEqual(ambiguous.data, { candidates: [{ spaceId: 'a', name: 'Shared' }, { spaceId: 'b', name: 'Shared' }] });
-    assert.equal((await show('removed')).status, 'FORBIDDEN');
-    assert.equal((await show('missing')).status, 'NOT_FOUND');
-    assert.equal(reads.length, 0);
-    const shown = await show('a');
-    assert.equal(shown.status, 'FOUND');
-    assert.deepEqual(shown.data, {
-      spaceId: 'a', name: 'Shared', instructions: 'Project notes',
-      topicCount: 1, topics: [{ id: 't', name: 'Refunds', updatedAt: '2026-12-25', summary: '' }],
-      observedUserIds: ['alice', 'memos-cli'], boundOnThisDevice: false, boundToCurrentProject: null,
-    });
-    assert.deepEqual(reads, [
-      { endpoint: 'get/space', body: { space_id: 'a' } },
-      { endpoint: 'get/memory', body: { space_id: 'a', page: 1, size: 10 } },
-    ]);
-    assert.deepEqual(service.store.rows('SELECT spaceId FROM bindings'), [{ spaceId: 'local-only' }]);
-    scope = 'other-space';
-    assert.equal((await show('a')).status, 'INVALID_RESPONSE');
-    inventoryComplete = false;
-    assert.equal((await show('a')).status, 'INVALID_RESPONSE');
-    assert.equal(reads.length, 4);
-
-    inventoryComplete = true;
-    scope = 'a';
-    service.store.bindProject('Local', dir, 'a', service.config.value.baseUrl, 'qwen-code');
-    const { createContext } = await service.createContext({
-      agentType: 'qwen-code', cwd: dir, nativeSessionId: 'session', nativeTurnId: 'turn', event: 'turn-start',
-    });
-    assert.ok(createContext);
-    const bound = await show('a', { MEMOS_PM_BIND_CONTEXT: createContext });
-    assert.equal(bound.status, 'FOUND');
-    assert.deepEqual(bound.data, { ...(shown.data as object), boundOnThisDevice: true, boundToCurrentProject: true });
+    const get = (query = '?cached=1') => fetch(base+'/api/memories/spaces'+query);
+    assert.deepEqual(await (await get()).json(), {list:rows});
+    const checked = service.spaceAccess.checkedAt;
+    t.mock.timers.tick(59_999);
+    assert.deepEqual(await (await get()).json(), {list:rows});
+    assert.equal(service.spaceAccess.checkedAt, checked);
+    assert.equal(calls, 1);
+    service.spaceAccess.created('new','New');
+    assert.deepEqual(await (await get()).json(), {list:[...rows,{space_id:'new',space_name:'New'}]});
+    t.mock.timers.tick(1);
+    rows = [{space_id:'a',space_name:'Renamed'}];
+    assert.deepEqual(await (await get()).json(), {list:rows});
+    assert.equal(calls, 2);
+    assert.ok(service.spaceAccess.denied('b'));
+    rows = [];
+    assert.deepEqual(await (await get('')).json(), {list:[]});
+    assert.deepEqual(await (await get()).json(), {list:[]});
+    assert.equal(calls, 3);
+    partial = true;
+    assert.equal((await get('')).status,400);
+    assert.equal((await get()).status,400);
+    assert.equal(calls, 5);
+    partial = false;
+    await service.listSpaces({scope:'account'});
+    assert.ok((await get()).ok);
+    assert.equal(calls, 6);
+    service.configure({apiKey:'changed'});
+    rows = [{space_id:'different',space_name:'Different'}];
+    assert.deepEqual(await (await get()).json(), {list:rows});
+    assert.equal(calls, 7);
   });
 
-  async function switchFixture(t: TestContext) {
-    const { service, base, dir } = await fixture(t);
-    service.configure({ apiKey: 'fixture-key' });
-    const { scopeId } = service.store.bindProject('Local', dir, 'old', service.config.value.baseUrl, 'qwen-code', 'Old');
-    service.store.bind(scopeId, 'keep', service.config.value.baseUrl, 'Keep');
-    const inventory = [
-      { space_id: 'old', space_name: 'Old' }, { space_id: 'keep', space_name: 'Keep' },
-      { space_id: 'target', space_name: 'Target' }, { space_id: 'empty', space_name: 'Empty' },
-    ];
-    let targetAllowed = true;
-    service.personal.execute = async command => {
-      assert.equal(command, 'space list');
-      return { ok: true, status: 'SUCCESS', data: { code: 0, data: inventory.map(row =>
-        row.space_id === 'target' && !targetAllowed ? { ...row, access_status: 'denied' } : row) }, error: null };
+  test('Viewer joins manual checks in flight and cannot return the old Space list during revocation', async t => {
+    const {service} = await fixture(t);
+    service.configure({baseUrl:'https://mock.invalid',apiKey:'fixture'});
+    accountSpaces(service,'a');
+    await service.spaceAccess.refresh();
+    let release!: () => void;
+    const ready = new Promise<void>(resolve => { release = resolve; });
+    let calls = 0;
+    service.personal.execute = async () => {
+      calls++;
+      await ready;
+      return {ok:true,status:'SUCCESS',data:{code:0,data:{list:[]}},error:null};
     };
-    service.cloud.call = async <T>(endpoint: string, input: unknown) => {
-      const { space_id } = input as { space_id: string };
-      if (endpoint === 'get/space') return { space_id, instructions: 'Project background' } as T;
-      assert.equal(endpoint, 'get/memory');
-      return (space_id === 'empty' ? { total: 0, topic_detail_list: [] } : {
-        total: 1, topic_detail_list: [{ id: 'topic', topic_name: 'Recent plan', user_ids: ['memos-cli'], space_id }],
-      }) as T;
-    };
-    const { createContext } = await service.createContext({
-      agentType: 'qwen-code', cwd: dir, nativeSessionId: 'switch-session', nativeTurnId: 'turn', event: 'turn-start',
-    });
-    assert.ok(createContext);
-    const command = (...args: string[]) => run(['space', 'bind', '--switch', ...args],
-      async (path, body, headers) => (await fetch(base + path, {
-        method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(body),
-      })).json(), { MEMOS_PM_BIND_CONTEXT: createContext });
-    return { service, scopeId, command, revoke: () => { targetAllowed = false; } };
-  }
-
-  test('space switch previews candidates and atomically replaces only the selected binding', async t => {
-    const { service, scopeId, command } = await switchFixture(t);
-    const preview = await command();
-    assert.equal(preview.status, 'SWITCH_PREVIEW');
-    assert.deepEqual(service.store.binding(scopeId)?.spaceIds, ['old', 'keep']);
-    const data = preview.data as any;
-    assert.deepEqual(data.currentSpaces.map((space: any) => space.spaceId), ['old', 'keep']);
-    assert.equal(data.candidates[0].instructions, 'Project background');
-    assert.equal(data.candidates[0].topics[0].name, 'Recent plan');
-    assert.equal(data.candidates[0].offerUserIdChange, true);
-    assert.deepEqual(data.candidates[0].observedUserIds, ['memos-cli']);
-    assert.equal(data.candidates[1].offerUserIdChange, false);
-    const args = ['--confirm', data.confirmationToken, '--to', 'target'];
-    assert.equal((await command(...args)).status, 'INVALID_INPUT');
-    const confirmed = await command(...args, '--from', 'old', '--user-id', 'alice');
-    assert.equal(confirmed.status, 'SWITCHED');
-    assert.deepEqual(service.store.binding(scopeId)?.spaceIds, ['keep', 'target']);
-    assert.equal(service.config.value.userId, 'alice');
-    assert.equal((confirmed.data as any).historyBackfillScheduled, true);
-    assert.equal((await command(...args, '--from', 'old')).status, 'STALE_PREVIEW');
+    const manual = service.listSpaces({scope:'account'});
+    await t.waitFor(()=>assert.ok(service.spaceAccess.inFlight));
+    const joined = memorySpaces(service, true);
+    release();
+    assert.ok((await manual).ok);
+    assert.deepEqual(await joined,{list:[]});
+    assert.equal(calls,1);
   });
 
-  test('space switch preserves the old binding if the target is denied or the write fails', async t => {
-    const { service, scopeId, command, revoke } = await switchFixture(t);
-    const preview = await command('Target');
-    assert.equal(preview.status, 'SWITCH_PREVIEW');
-    const args = ['--confirm', (preview.data as any).confirmationToken, '--to', 'target', '--from', 'old'];
-    const unavailable = t.mock.method(service.store, 'bind', () => { throw new Error('fixture write failed'); });
-    assert.equal((await command(...args)).status, 'UNAVAILABLE');
-    assert.deepEqual(service.store.binding(scopeId)?.spaceIds, ['old', 'keep']);
-    assert.equal(service.config.value.userId, 'memos-cli');
-    unavailable.mock.restore();
-    revoke();
-    service.spaceAccess.reset();
-    assert.equal((await command(...args)).ok, false);
-    assert.deepEqual(service.store.binding(scopeId)?.spaceIds, ['old', 'keep']);
+  test('Viewer shares a Topic read only while pending and cancels it when the last reader leaves', async t => {
+    const {service} = await fixture(t);
+    service.configure({baseUrl:'https://mock.invalid',apiKey:'fixture'});
+    accountSpaces(service,'a');
+    await service.spaceAccess.refresh();
+    const params = new URLSearchParams({space_id:'a'});
+    const scope = await topicScope(service,params);
+    assert.ok(scope);
+    const pending: {signal:AbortSignal;done:()=>void}[] = [];
+    service.cloud.call = async <T>(_endpoint: string, _data: unknown, _context?: unknown, options?: {signal?: AbortSignal}) => {
+      const signal = options?.signal;
+      assert.ok(signal);
+      await new Promise<void>((resolve,reject)=>{
+        pending.push({signal,done:resolve});
+        signal.addEventListener('abort',()=>reject(signal.reason),{once:true});
+      });
+      return {total:1,topic_detail_list:[{id:'row'}]} as T;
+    };
+    const start = (signal:AbortSignal, page = 1) => scopedTopics(service, new URLSearchParams({space_id:'a',page:String(page)}), scope.etag, signal);
+    const a = new AbortController(), b = new AbortController(), c = new AbortController();
+    const first = start(a.signal);
+    const other = start(b.signal);
+    const separate = start(c.signal,2);
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(pending.length,2);
+    a.abort();
+    assert.equal(pending[0]!.signal.aborted,false);
+    c.abort();
+    assert.equal(pending[1]!.signal.aborted,true);
+    pending[0]!.done();
+    await assert.rejects(first,{name:'AbortError'});
+    await assert.rejects(separate,{name:'AbortError'});
+    assert.deepEqual((await other)?.topic_detail_list,[{id:'row',space_id:'a'}]);
+    const next = start(b.signal);
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(pending.length,3);
+    pending[2]!.done();
+    assert.equal((await next)?.total,1);
   });
 
   test('Viewer scopes use local inventory and invalidate old readers on binding or access changes', async t => {

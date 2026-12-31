@@ -1,12 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { mkdtemp, mkdir, writeFile, appendFile, rm } from 'node:fs/promises';
+import { appendFileSync, writeFileSync } from 'node:fs';
+import { performance } from 'node:perf_hooks';
+import { mkdtemp, mkdir, writeFile, appendFile, rename, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Worker } from 'node:worker_threads';
+import { codexReaderVersion } from '../../src/adapters/codex-cli/types.ts';
 import { readCodexRollout } from '../../src/adapters/codex-cli/rollout.ts';
-import { accountSpaces, codexProject, PluginService } from '../helpers/configured-service.ts';
+import { codexProject, PluginService } from '../helpers/configured-service.ts';
 import { createLocalServer } from '../../src/server/http.ts';
 
 const row = (type: string, payload: object, ordinal: number) => ({ type, payload, ordinal, timestamp: new Date(Date.UTC(2026, 0, 1) + ordinal * 1000).toISOString() });
@@ -54,6 +57,7 @@ test('a Codex rollout appended after acceptance queues just the late record at i
 
 test('an appended Codex turn leaves unrelated rounds, trace ownership and batches untouched', async t => {
   const { service, sources, project } = await fixture(t, ['active', 'unrelated']);
+  service.store.db.exec("UPDATE bindings SET boundAt='2025-01-01T00:00:00.000Z'");
   const path = join(sources, 'rollout-active.jsonl');
   await writeFile(path, jsonl([meta('active', project), ...turn('first', 1)]));
   await writeFile(join(sources, 'rollout-unrelated.jsonl'), jsonl([meta('unrelated', project), ...turn('untouched', 1)]));
@@ -89,8 +93,220 @@ test('unchanged polling never fetches every persisted reader body or prepares ev
   await service.codex.flush(true);
 });
 
+for (const force of [false, true]) {
+  test(`Codex ${force ? 'forced' : 'periodic'} discovery reuses unchanged rollout headers`, async t => {
+    const { service: { codex }, sources, project } = await fixture(t, ['stable', 'active', 'new']);
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const stable = join(sources, 'rollout-stable.jsonl'), active = join(sources, 'rollout-active.jsonl');
+    const header = (path: string) => codex.sourceHeaders.find(item => item.path === path);
+    await writeFile(stable, jsonl([meta('stable', project), ...turn('first', 1)]));
+    await writeFile(active, jsonl([meta('active', project), ...turn('second', 1)]));
+    await codex.plan(false);
+    const original = header(stable), previous = header(active);
+    assert.ok(original && previous);
+
+    await appendFile(active, jsonl(turn('third', 5)));
+    const added = join(sources, 'rollout-new.jsonl');
+    await writeFile(added, jsonl([meta('new', project)]));
+    if (!force) t.mock.timers.tick(10_000);
+    await codex.plan(force);
+    assert.equal(header(stable), original);
+    assert.equal(header(added)?.id, 'new');
+    assert.equal(header(active)?.id, 'active');
+    assert.notEqual(header(active), previous);
+
+    const replacement = join(sources, 'replacement.tmp');
+    await writeFile(replacement, jsonl([meta('replacement', project)]));
+    await rename(replacement, active);
+    if (!force) t.mock.timers.tick(10_000);
+    await codex.plan(force);
+    assert.equal(header(active)?.id, 'replacement');
+    assert.equal(header(stable), original);
+  });
+
+  test(`Codex ${force ? 'forced' : 'periodic'} discovery forgets deleted child rollouts with no saved source`, async t => {
+    const { service: { codex }, sources, project } = await fixture(t, ['parent']);
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const path = join(sources, 'rollout-child.jsonl');
+    const source = { subagent: { thread_spawn: { parent_thread_id: 'parent' } } };
+    await writeFile(path, jsonl([row('session_meta', { id: 'child', cwd: project, source }, 0)]));
+    const plan = await codex.plan(false);
+    assert.equal(plan?.headers[0]?.path, path);
+    assert.deepEqual(plan?.updates, []);
+    assert.deepEqual(plan?.pending, []);
+    assert.ok(codex['headerStats'].has(path));
+
+    await rm(path);
+    if (!force) t.mock.timers.tick(10_000);
+    await codex.plan(force);
+    assert.deepEqual(codex.sourceHeaders, []);
+    assert.equal(codex['headerStats'].has(path), false);
+  });
+}
+
+test('Codex checkpoints reference only identical committed messages and preserve raw and pending evidence', async t => {
+  const {service,sources,project} = await fixture(t,['references']);
+  const path = join(sources,'rollout-references.jsonl');
+  await writeFile(path,jsonl([meta('references',project),...turn('done',1),...turn('active',10).slice(0,2)]));
+  await service.codex.flush(true);
+  const {store} = service;
+  const encoded = String(store.row('SELECT state FROM codex_sources WHERE path=?',path)!.state);
+  const [done,active] = JSON.parse(encoded).parser.snapshot.turns;
+  assert.ok(done.records.every((r:any) => !('message' in r) && r.messageHash));
+  assert.equal(active.records[0].message.role,'user');
+  const state = store.codex.restoreCheckpoint(path,encoded)!;
+  const original = (await readCodexRollout(path)).state.parser.snapshot.turns;
+  assert.deepEqual(state.parser.snapshot.turns.map(turn => turn.records),JSON.parse(JSON.stringify(original.map(turn => turn.records))));
+  assert.deepEqual(done.records.map((r:any) => r.raw),JSON.parse(JSON.stringify(original[0]!.records.map(r=>r.raw))));
+  const before = store.rows('SELECT id,message FROM traces ORDER BY id');
+  store.db.prepare("UPDATE traces SET message='{}' WHERE id=?").run(Number(before[0]!.id));
+  assert.equal(store.codex.restoreCheckpoint(path,encoded),undefined);
+  const fallback = JSON.parse(store.codex.checkpoint(state)!);
+  assert.deepEqual(fallback.parser.snapshot.turns[0].records[0].message,JSON.parse(String(before[0]!.message)));
+  store.db.prepare('UPDATE traces SET message=? WHERE id=?').run(String(before[0]!.message),Number(before[0]!.id));
+  assert.equal(store.codex.restoreCheckpoint(path+'-other',encoded),undefined);
+  await service.stop();
+  const next = new PluginService(join(sources,'..','data'),{codexRoots:[sources]});
+  t.after(()=>next.stop());
+  await appendFile(path,jsonl(turn('active',10).slice(2)));
+  await next.codex.flush(true);
+  assert.deepEqual(next.store.rows('SELECT id,message FROM traces ORDER BY id LIMIT 3'),before);
+  assert.equal(next.store.row('SELECT count(*) n FROM traces')!.n,4);
+});
+
+test('checkpoint raw references round-trip exact content without changing the live parser', async t => {
+  const {service,sources,project} = await fixture(t,['raw']);
+  const path = join(sources,'rollout-raw.jsonl');
+  const content = 'original tool and message content';
+  await writeFile(path,jsonl([meta('raw',project),...turn('done',1,content),...turn('active',10,content).slice(0,2)]));
+  await service.codex.flush(true);
+  const {store} = service;
+  const saved = () => String(store.row('SELECT state FROM codex_sources WHERE path=?',path)!.state);
+  const state = store.codex.restoreCheckpoint(path,saved())!;
+  const record = state.parser.snapshot.turns[0]!.records[0]!;
+  for (const raw of [
+    {message:{content}}, {payload:{item:{message:{content}}}},
+    {payload:{output:content,call_id:'call'}}, {payload:{content}},
+  ]) {
+    record.raw = raw;
+    const original = JSON.stringify(state);
+    const body = store.codex.checkpoint(state)!;
+    const encoded = JSON.parse(body);
+    const stored = encoded.parser.snapshot.turns;
+    assert.equal(JSON.stringify(stored[0].records[0].raw),JSON.stringify(raw).replace(JSON.stringify(content),'null'));
+    assert.deepEqual(stored[1],JSON.parse(original).parser.snapshot.turns[1]);
+    assert.equal(JSON.stringify(state),original);
+    assert.deepEqual(store.codex.restoreCheckpoint(path,body),JSON.parse(original));
+    stored[0].records[0].rawRef = 100;
+    assert.equal(store.codex.restoreCheckpoint(path,JSON.stringify(encoded)),undefined);
+  }
+  record.raw = {payload:{output:null,content:content+' ',arguments:content}};
+  const untouched = JSON.parse(store.codex.checkpoint(state)!).parser.snapshot.turns[0].records[0];
+  assert.deepEqual(untouched.raw,record.raw);
+  assert.equal(untouched.rawRef,undefined);
+});
+
+test('v15 upgrade and broken references recover without replacing an accepted batch or losing tool pairs', async t => {
+  const {service,sources,project} = await fixture(t,['upgrade'],true);
+  const path = join(sources,'rollout-upgrade.jsonl');
+  const [start,user,answer,end] = turn('first',1);
+  await writeFile(path,jsonl([meta('upgrade',project),start,user,
+    row('response_item',{type:'function_call',name:'shell',call_id:'c',arguments:'{}'},3),
+    row('response_item',{type:'function_call_output',call_id:'c',output:'long tool output for checkpoint recovery'},4),answer,end]));
+  const {store,deliveries,codex} = service;
+  store.db.exec("UPDATE bindings SET boundAt='2025-01-01T00:00:00.000Z',captureStartsAt='2025-01-01T00:00:00.000Z'");
+  await codex.flush(true);
+  deliveries.queueLive();
+  const batch = deliveries.nextPending()!;
+  deliveries.update(batch,{status:'accepted',attempts:1,taskId:'first'});
+  const saved = () => String(store.row('SELECT state FROM codex_sources WHERE path=?',path)!.state);
+  const prior = store.codex.restoreCheckpoint(path,saved())!;
+  const original = store.rows('SELECT * FROM traces ORDER BY id');
+  const frozen = store.rows('SELECT * FROM batches');
+  store.db.prepare("UPDATE codex_sources SET state=?,updatedAt='2026-01-02'").run(JSON.stringify({...prior,version:15}));
+  const apply = t.mock.method(store.codex,'apply');
+  await codex.flush(true);
+  assert.equal(apply.mock.callCount(),0);
+  assert.deepEqual(store.codex.restoreCheckpoint(path,saved()),prior);
+  const v16 = JSON.parse(saved());
+  const tool = v16.parser.snapshot.turns[0].records[2];
+  assert.equal(tool.raw.payload.output,null);
+  tool.raw = prior.parser.snapshot.turns[0]!.records[2]!.raw;
+  delete tool.rawRef;
+  v16.version = 16;
+  store.db.prepare("UPDATE codex_sources SET state=?,updatedAt='2026-01-02T01:00:00Z'").run(JSON.stringify(v16));
+  await codex.flush(true);
+  assert.equal(apply.mock.callCount(),0);
+  assert.deepEqual(store.codex.restoreCheckpoint(path,saved()),prior);
+  const invalid = JSON.parse(saved());
+  assert.equal(invalid.parser.snapshot.turns[0].records[2].raw.payload.output,null);
+  assert.ok(invalid.parser.snapshot.turns[0].records.every((r:any) => r.messageHash));
+  invalid.parser.snapshot.turns[0].records[1].traceId = -1;
+  store.db.prepare("UPDATE codex_sources SET state=?,updatedAt='2026-01-03'").run(JSON.stringify(invalid));
+  await codex.flush(true);
+  deliveries.queueLive();
+  assert.deepEqual(store.codex.restoreCheckpoint(path,saved()),prior);
+  assert.deepEqual(store.rows('SELECT * FROM traces ORDER BY id'),original);
+  assert.deepEqual(store.rows('SELECT * FROM batches'),frozen);
+  assert.equal(store.row('SELECT captureStatus FROM codex_rounds')!.captureStatus,'complete');
+  assert.equal(deliveries.pending().length,0);
+});
+
+test('upgrading reuses a stable checkpoint without reading rollout bytes and captures the next append once', async t => {
+  const { service, sources, project } = await fixture(t, ['stable']);
+  const path = join(sources, 'rollout-stable.jsonl');
+  await writeFile(path, jsonl([meta('stable', project), ...turn('first', 1)]));
+  await service.codex.flush(true);
+  const saved = service.store.row('SELECT state,updatedAt FROM codex_sources WHERE path=?', path)!;
+  const state = service.store.codex.restoreCheckpoint(path,String(saved.state))!;
+  const reopened = await readCodexRollout(path, state, undefined, () => assert.fail('read unchanged rollout bytes'));
+  assert.equal(reopened.changed, false);
+  await service.stop();
+  const next = new PluginService(join(sources, '..', 'data'), {codexRoots:[sources]});
+  t.after(() => next.stop());
+  await next.codex.flush(true);
+  assert.deepEqual(next.store.row('SELECT state,updatedAt FROM codex_sources WHERE path=?', path), saved);
+  await appendFile(path, jsonl(turn('second', 10)));
+  await next.codex.flush(true);
+  await next.codex.flush(true);
+  assert.equal(next.store.row('SELECT count(*) n FROM traces')!.n, 4);
+});
+
+test('a v14 checkpoint without collaboration survives migration without replaying its turns', async t => {
+  const {service, sources, project} = await fixture(t, ['legacy']);
+  const path = join(sources, 'rollout-legacy.jsonl');
+  await writeFile(path, jsonl([meta('legacy', project), ...turn('first', 1), turn('empty', 5)[0]]));
+  await service.codex.flush(true);
+  const legacy = service.store.codex.restoreCheckpoint(path,String(service.store.row('SELECT state FROM codex_sources')!.state))!;
+  service.store.db.prepare("UPDATE codex_sources SET state=json_remove(json_set(?,'$.version',14),'$.changedAt')").run(JSON.stringify(legacy));
+  service.store.db.exec('PRAGMA user_version=5');
+  await service.stop();
+  const next = new PluginService(join(sources, '..', 'data'), {codexRoots:[sources]});
+  t.after(() => next.stop());
+  assert.equal(next.store.row("SELECT json_extract(state,'$.version') v FROM codex_sources")!.v, 14);
+  const apply = t.mock.method(next.store.codex, 'apply');
+  await next.codex.flush(true);
+  assert.equal(apply.mock.callCount(), 0);
+  const state = next.store.codex.restoreCheckpoint(path,String(next.store.row('SELECT state FROM codex_sources')!.state))!;
+  assert.equal(state.version, codexReaderVersion);
+  await readCodexRollout(path, state, undefined, () => assert.fail('legacy fingerprint was not refreshed'));
+});
+
+test('Codex ignores archived sessions in discovery, saved paths and explicit Hooks', async t => {
+  const { service, sources, project } = await fixture(t, ['archived']);
+  const archive = join(sources, 'archived_sessions');
+  await mkdir(archive);
+  const path = join(archive, 'rollout-archived.jsonl');
+  await writeFile(path, jsonl([meta('archived', project), ...turn('old', 1)]));
+  service.store.db.prepare("INSERT INTO codex_sources(path,nativeSessionId,updatedAt) VALUES(?,'archived','2026-01-01')").run(path);
+  await service.codex.flush(true);
+  assert.equal(await service.codex.activation({agentType:'codex-cli',nativeSessionId:'archived',cwd:project,raw:{transcript_path:path}}), false);
+  assert.equal(service.store.row('SELECT count(*) n FROM traces')!.n, 0);
+  assert.equal(service.store.row('SELECT state FROM codex_sources WHERE path=?', path)!.state, null);
+});
+
 test('cold Codex recovery keeps real HTTP health probes responsive during parsing and commits', { timeout: 60000 }, async t => {
-  const { service, sources, project } = await fixture(t, ['large']);
+  const { service, sources, project } = await fixture(t, ['large', 'live']);
   await writeFile(join(sources, 'rollout-large.jsonl'), jsonl([meta('large', project),
     ...Array.from({ length: 300 }, (_, index) => turn('large-' + index, index * 4 + 1, 'x'.repeat(24000))).flat()]));
   const server = createLocalServer(service);
@@ -103,13 +319,32 @@ test('cold Codex recovery keeps real HTTP health probes responsive during parsin
     parentPort.postMessage(samples);parentPort.close()})();`, { eval: true, workerData: `http://127.0.0.1:${address.port}/api/health` });
   t.after(() => probe.terminate());
   await once(probe, 'message');
-  await service.captureCodex(true);
+  // Discovery can see a session just before its Hook arrives.
+  const live = join(sources, 'rollout-live.jsonl');
+  await writeFile(live, jsonl([meta('live', project), ...turn('live-turn', 1500).slice(0, 2)]));
+  const apply = t.mock.method(service.store.codex, 'apply');
+  const polling = service.codex.flush(true);
+  await t.waitFor(() => assert.ok(service.store.row('SELECT 1 FROM codex_rounds')), {timeout: 30000});
+  const baseline = performance.eventLoopUtilization();
+  await appendFile(live, jsonl(turn('live-turn', 1500).slice(2)));
+  const context = await service.codex.context({agentType:'codex-cli', nativeSessionId:'live', nativeTurnId:'live-turn',
+    cwd:project, event:'trace-available', records:[], raw:{transcript_path:live}});
+  assert.ok(context);
+  assert.ok(Number(service.store.row('SELECT count(*) n FROM codex_rounds')!.n) < 301, 'Hook waited for all history');
+  await polling;
+  const idle = 1 - performance.eventLoopUtilization(baseline).utilization;
+  t.diagnostic('main thread idle during commits ' + (idle * 100).toFixed(1) + '%');
+  assert.ok(idle > 0.5);
   const done = once(probe, 'message'); probe.postMessage('stop');
   const [samples] = await done as [Array<{ ms: number; ok?: boolean; error?: string }>];
   t.diagnostic(`health probes=${samples.length}, max latency=${Math.round(Math.max(...samples.map(sample => sample.ms)))}ms`);
   assert.ok(samples.length > 1);
   assert.ok(samples.every(sample => sample.ok && sample.ms < 1000), JSON.stringify(samples.filter(sample => !sample.ok || sample.ms >= 1000)));
-  assert.equal(service.store.rows('SELECT * FROM codex_rounds').length, 300);
+  assert.equal(service.store.rows('SELECT * FROM codex_rounds').length, 301);
+  assert.equal(apply.mock.callCount(), 301, 'resuming the background plan should not replay committed rounds');
+  assert.equal(service.store.row("SELECT count(*) n FROM traces WHERE conversationId=?", context.conversationId)!.n, 2);
+  await service.codex.flush(true);
+  assert.equal(apply.mock.callCount(), 301, 'the paused plan must not replace a newer checkpoint');
 });
 
 test('a binding change during background parsing preserves the local checkpoint without authorizing a new destination', async t => {
@@ -184,19 +419,24 @@ test('retention invalidates the Worker checkpoint cache and an append cannot res
   const path = join(sources, 'rollout-expiry.jsonl');
   await writeFile(path, jsonl([meta('expiry', project), ...turn('expired-turn', 1, 'EXPIRED_BODY_MARKER')]));
   await service.codex.flush(true);
+  const listing = async () => (await service.sessionIndex()).sessions.find(s => s.nativeSessionId === 'expiry');
+  assert.equal((await listing())?.turnCount, 1);
   const before = String(service.store.row('SELECT updatedAt FROM codex_sources WHERE path=?', path)!.updatedAt);
   service.store.db.exec("UPDATE traces SET createdAt='2000-01-01T00:00:00.000Z'");
   assert.equal(service.store.expireLiveTraces(service.deliveries), 2);
+  assert.equal(await listing(), undefined);
   assert.ok(String(service.store.row('SELECT updatedAt FROM codex_sources WHERE path=?', path)!.updatedAt) > before);
   await service.codex.flush(true);
   await appendFile(path, jsonl(turn('surviving-turn', 10)));
   await service.codex.flush(true);
   assert.equal(service.store.rows('SELECT * FROM traces').length, 2);
+  assert.equal((await listing())?.turnCount, 1);
   assert.doesNotMatch(String(service.store.row('SELECT state FROM codex_sources WHERE path=?', path)!.state), /EXPIRED_BODY_MARKER/);
 });
 
 test('completing a partial JSON line restores existing rounds and their upload batches, including after restart', async t => {
   const { service, sources, project } = await fixture(t, ['partial']);
+  service.store.db.exec("UPDATE bindings SET boundAt='2025-01-01T00:00:00.000Z'");
   const path = join(sources, 'rollout-partial-recovery.jsonl');
   await writeFile(path, jsonl([meta('partial', project), ...turn('one', 1), ...turn('two', 10)]));
   await service.codex.flush(true);
@@ -238,15 +478,8 @@ test('late root attribution moves an execution atomically and preserves canonica
   assert.equal(service.store.rows('SELECT * FROM traces').length, 2);
 });
 
-test('a new prompt resolves while history is blocked and the next poll reconciles its reservation', async t => {
-  const { service, sources, project } = await fixture(t, ['before-hook', 'concurrent-hook'], true);
-  accountSpaces(service, 'A');
-  service.cloud.call = async <T>(endpoint: string, input: any) => {
-    assert.equal(endpoint, 'search/memory');
-    assert.deepEqual(input.space_ids, ['A']);
-    assert.equal(input.query, 'current question');
-    return { content: 'project match' } as T;
-  };
+test('a new-session Hook arriving during capture is processed before its context returns', async t => {
+  const { service, sources, project } = await fixture(t, ['before-hook', 'concurrent-hook']);
   await writeFile(join(sources, 'rollout-before-hook.jsonl'), jsonl([meta('before-hook', project), ...turn('before', 1)]));
   await service.codex.flush(true);
   const capture = service.codex as unknown as {read(force: boolean): Promise<unknown>};
@@ -264,17 +497,14 @@ test('a new prompt resolves while history is blocked and the next poll reconcile
   await planned;
   const path = join(sources, 'rollout-concurrent-hook.jsonl');
   await writeFile(path, jsonl([meta('concurrent-hook', project), ...turn('new-hook', 10).slice(0, 2)]));
-  const result = await service.event({agentType:'codex-cli', nativeSessionId:'concurrent-hook', nativeTurnId:'new-hook', cwd:project,
-    event:'turn-start', userInput:'current question', records:[], raw:{transcript_path:path}});
-  assert.equal(result.retrieval?.status, 'FOUND');
-  assert.ok(result.context.includes('project match'));
-  const { sessionId, conversationId } = result;
-  assert.ok(conversationId);
-  const context = { sessionId, conversationId };
-  assert.equal(service.store.session(context.sessionId)!.nativeSessionId, 'concurrent-hook');
+  const hook = service.codex.context({agentType:'codex-cli', nativeSessionId:'concurrent-hook', nativeTurnId:'new-hook', cwd:project,
+    event:'turn-start', records:[], raw:{transcript_path:path}});
+  for (let i = 0; i < 1000 && !service.store.row("SELECT 1 FROM codex_receipts WHERE json_extract(event,'$.nativeSessionId')='concurrent-hook'"); i++)
+    await new Promise<void>(resolve => setImmediate(resolve));
   release(); await polling;
-  await service.codex.flush();
-  assert.deepEqual(service.store.contextForCodex('concurrent-hook', 'new-hook'), context);
+  const context = await hook;
+  assert.ok(context, 'the originating Hook must receive this new session context');
+  assert.equal(service.store.session(context.sessionId)!.nativeSessionId, 'concurrent-hook');
   assert.equal(service.store.row("SELECT status FROM codex_receipts WHERE json_extract(event,'$.nativeSessionId')='concurrent-hook'")!.status, 'processed');
 });
 
@@ -284,8 +514,6 @@ test('a warmed Hook validates only relevant sources when an unrelated directory 
   await mkdir(unrelated);
   await writeFile(join(sources, 'rollout-hook-local.jsonl'), jsonl([meta('hook-local', project), ...turn('local', 1).slice(0, 2)]));
   await service.codex.flush(true);
-  // The interactive reader has a separate directory cache from the background planner.
-  assert.equal(await service.codex.activation({agentType:'codex-cli', nativeSessionId:'hook-local', cwd:project}), true);
   const {chmod} = await import('node:fs/promises');
   await chmod(unrelated, 0);
   try {
@@ -316,10 +544,11 @@ test('host title metadata refreshes during idle capture without new Codex messag
   await writeFile(join(sources, 'rollout-title-only.jsonl'), jsonl([meta('title-only', project), ...turn('title-turn', 1)]));
   const title = (name: string, time: string) => JSON.stringify({id:'title-only', thread_name:name, updated_at:time}) + '\n';
   await writeFile(index, title('Before rename', '2026-12-13T00:00:00Z'));
-  await service.captureCodex(true);
+  await service.codex.flush(true);
+  await service.refreshSessionTitles();
   assert.equal(service.store.row("SELECT title FROM sessions WHERE nativeSessionId='title-only'")!.title, 'Before rename');
   await writeFile(index, title('After rename', '2026-12-14T00:00:00Z'));
-  await service.captureCodex(true);
+  await service.refreshSessionTitles();
   assert.equal(service.store.row("SELECT title FROM sessions WHERE nativeSessionId='title-only'")!.title, 'After rename');
 });
 
@@ -351,9 +580,9 @@ test('DSH title metadata refreshes when there is no active Codex binding', async
   const title = async (name: string, seq: number) => writeFile(join(directory, 'dsh-title.json'), JSON.stringify({
     version:7, record:{identity:{cwd:project, createdAt:Date.now()}, rows:{title:{ver:1, seq, val:name}}},
   }));
-  await title('Before rename', 1); await service.captureCodex();
+  await title('Before rename', 1); await service.refreshSessionTitles();
   assert.equal(service.store.session(session.id)!.title, 'Before rename');
-  await title('After rename', 2); await service.captureCodex();
+  await title('After rename', 2); await service.refreshSessionTitles();
   assert.equal(service.store.session(session.id)!.title, 'After rename');
 });
 
@@ -416,7 +645,7 @@ test('background polling throttles only titles, leaving explicit refresh and cap
   await service['capture']();
   assert.equal(reads.mock.callCount(),2);
   assert.equal(titles.mock.callCount(),1);
-  await service.captureCodex();
+  await service.refreshSessionTitles();
   assert.equal(titles.mock.callCount(),2);
   t.mock.timers.tick(1);
   await service['capture']();
@@ -450,22 +679,6 @@ test('Codex checks native session ownership during selection and filters all rec
   const scope = store.memory.resolve('codex-cli',project,true,sessions[0])!;
   store.unbind(scope.id,'A');
   assert.ok(await codex.plan(true));
-});
-
-test('a checkpoint that misclassified response accounting is rechecked once, even without an append', async t => {
-  const dir = await mkdtemp(join(tmpdir(), 'pm-codex-usage-'));
-  t.after(() => rm(dir, {recursive:true, force:true}));
-  const path = join(dir, 'rollout-usage.jsonl');
-  await writeFile(path, jsonl([meta('session', dir), ...turn('first', 1),
-    row('event_msg', {type:'raw_response_completed', response_id:'usage-only'}, 5)]));
-  const {state} = await readCodexRollout(path);
-  // Simulate the checkpoint saved by a reader that did not know this event.
-  state.parser.snapshot.turns[0]!.gaps = ['unknown_event:event_msg:raw_response_completed:5'];
-  const recovered = await readCodexRollout(path, state);
-  assert.equal(recovered.changed, true);
-  assert.deepEqual(recovered.snapshot.turns[0]!.gaps, []);
-  assert.deepEqual(recovered.snapshot.turns[0]!.records.map(r => r.message.content), ['first','first done']);
-  assert.equal((await readCodexRollout(path, recovered.state)).changed, false);
 });
 
 test('incremental parsing keeps pending input and late turn corrections isolated from earlier checkpoints', async t => {
@@ -553,4 +766,190 @@ test('Codex resumes an older checkpoint without copying reasoning into new round
   assert.equal(store.row('SELECT messages FROM batches WHERE id=?',original.batchId)?.messages,original.messages);
   const pending=deliveries.pending().flatMap(batch=>JSON.parse(batch.messages));
   assert.deepEqual(pending.map(m=>[m.content,m.chat_time]),['next','working','done'].map((text,i)=>[text,row('',{},[6,8,9][i]!).timestamp]));
+});
+
+for (const status of ['accepted','sending','blocked'] as const) test('Codex reader upgrade preserves ' + status + ' receipts during live and history replay',async t => {
+  const {service,sources,project,scopeId}=await fixture(t,['receipt'],true);
+  const {store,deliveries}=service;
+  store.db.exec("UPDATE bindings SET boundAt='2025-01-01T00:00:00.000Z',captureStartsAt='2025-01-01T00:00:00.000Z'");
+  const path=join(sources,'rollout-receipt.jsonl');
+  await writeFile(path,jsonl([meta('receipt',project),...turn('task',1)]));
+  await service.codex.flush(true);
+  deliveries.queueLive();
+  const original=deliveries.nextPending()!;
+  deliveries.update(original,{status:'sending',attempts:1});
+  if(status!=='sending') deliveries.update(original,{status,attempts:1});
+  const receipt=()=>store.rows('SELECT batchId,status,attempts,acceptanceUnknown FROM batch_deliveries');
+  const frozen=receipt();
+  assert.equal(frozen[0]!.acceptanceUnknown,status==='accepted'?0:1);
+  store.db.exec("UPDATE codex_sources SET state=json_set(state,'$.version',12),updatedAt='2026-01-02'");
+  await appendFile(path,jsonl([row('response_item',{type:'function_call_output',name:'browser_tabs',namespace:'agent',id:'o',output:'PRIVATE'},5)]));
+  for(let i=0;i<3;i++){await service.codex.flush(true); deliveries.queueLive();}
+  store.db.exec("UPDATE bindings SET boundAt='2026-01-02T00:00:00.000Z'");
+  const cutoff=row('',{},6).timestamp;
+  const selection=await service.history.selectTurns(scopeId,row('',{},0).timestamp,cutoff,5);
+  const history=await service.history.materializeSelected(scopeId,selection.turns,cutoff);
+  assert.equal(history.records.length,2);
+  assert.deepEqual([...deliveries.sessionHistoryBatches(scopeId,'A','receipt',history.records)].filter(id=>typeof id==='string'),[]);
+  assert.deepEqual(receipt(),frozen);
+  assert.equal(store.row('SELECT messages FROM batches WHERE id=?',original.batchId)!.messages,original.messages);
+  store.unbind(scopeId,'A');
+  await service.codex.flush(true);
+  deliveries.queueLive();
+  assert.equal(deliveries.pending().length,0);
+});
+
+for (const existing of [false, true]) test(`filtered Codex rollout persists a reusable checkpoint with ${existing ? 'a NULL' : 'no'} prior row`, async t => {
+  const { service, sources, project } = await fixture(t, ['filtered']);
+  const path = join(sources, 'rollout-filtered.jsonl');
+  const content = jsonl([meta('filtered', project), ...turn('old', 1, 'FILTERED_BODY')]);
+  await writeFile(path, content);
+  service.store.db.prepare('UPDATE agent_capture_periods SET startedAt=?').run(row('', {}, 10).timestamp);
+  if (existing) service.store.db.prepare('INSERT INTO codex_sources(path,nativeSessionId,updatedAt) VALUES(?,?,?)')
+    .run(path, 'filtered', '2026-01-01T00:00:11.000Z');
+  await service.codex.flush(true);
+  const query = 'SELECT state,updatedAt FROM codex_sources WHERE path=?';
+  const saved = service.store.row(query, path);
+  assert.ok(saved?.state);
+  assert.doesNotMatch(String(saved.state), /FILTERED_BODY/);
+  const state = JSON.parse(String(saved.state));
+  assert.equal(state.byteOffset, Buffer.byteLength(content));
+  await readCodexRollout(path, state, undefined, () => assert.fail('reread filtered bytes'));
+  await service.codex.flush(true);
+  assert.deepEqual(service.store.row(query, path), saved);
+  await service.stop();
+  const next = new PluginService(join(sources, '..', 'data'), {codexRoots:[sources]});
+  t.after(() => next.stop());
+  await next.codex.flush(true);
+  assert.deepEqual(next.store.row(query, path), saved);
+  assert.equal(next.store.row('SELECT 1 FROM codex_rounds'), undefined);
+  assert.equal(next.store.row('SELECT 1 FROM traces'), undefined);
+  assert.equal(next.store.row('SELECT 1 FROM batches'), undefined);
+  const apply = t.mock.method(next.store.codex, 'apply');
+  await appendFile(path, jsonl(turn('new', 20)));
+  await next.codex.flush(true);
+  assert.equal(apply.mock.callCount(), 1, 'empty boundaries must not schedule historical rounds');
+  await next.codex.flush(true);
+  assert.deepEqual(next.store.rows('SELECT message FROM traces ORDER BY id').map(r => JSON.parse(String(r.message)).chat_time),
+    [21, 22].map(n => row('', {}, n).timestamp));
+});
+
+test('an initialization-only checkpoint still permits a first prompt reservation after restart', async t => {
+  const { service, sources, project } = await fixture(t, ['init']);
+  const path = join(sources, 'rollout-init.jsonl');
+  await writeFile(path, jsonl([meta('init', project)]));
+  await service.codex.flush(true);
+  assert.ok(service.store.row('SELECT state FROM codex_sources WHERE path=?', path)?.state);
+  assert.equal(service.store.row('SELECT 1 FROM sessions'), undefined);
+  await service.stop();
+  const next = new PluginService(join(sources, '..', 'data'), {codexRoots:[sources]});
+  t.after(() => next.stop());
+  const context = await next.codex.context({agentType:'codex-cli', nativeSessionId:'init', nativeTurnId:'first',
+    event:'turn-start', cwd:project, raw:{transcript_path:path}});
+  assert.ok(context);
+  assert.equal(next.store.row('SELECT 1 FROM traces'), undefined);
+  await appendFile(path, jsonl(turn('first', 1)));
+  await next.codex.flush(true);
+  assert.deepEqual(next.store.contextForCodex('init','first'), context);
+  assert.equal(next.store.rows('SELECT id FROM traces').length, 2);
+});
+
+test('a targeted Codex Hook does not postpone a due poll for another session', async t => {
+  const { service: { codex, store }, sources, project } = await fixture(t, ['hook', 'poll']);
+  t.mock.timers.enable({apis: ['Date'], now: Date.UTC(2026, 1, 1)});
+  const path = join(sources, 'rollout-hook.jsonl');
+  await writeFile(path, jsonl([meta('hook', project), ...turn('first', 1)]));
+  await codex.flush(true);
+  t.mock.timers.tick(1500);
+  await writeFile(join(sources, 'rollout-poll.jsonl'), jsonl([meta('poll', project), ...turn('other', 1)]));
+  await appendFile(path, jsonl(turn('notify', 10)));
+  codex.enqueue({agentType:'codex-cli', nativeSessionId:'hook', nativeTurnId:'notify',
+    cwd:project, event:'trace-available', raw:{transcript_path:path}});
+  await codex.flush();
+  assert.equal(store.rows('SELECT * FROM codex_rounds').length, 2);
+  t.mock.timers.tick(500);
+  await codex.flush();
+  assert.ok(store.row("SELECT 1 FROM codex_rounds WHERE rootTurnId='other'"));
+});
+
+test('Codex discovers new and appended rollouts between historical commits without a Hook', async t => {
+  const { service: { codex, store }, sources, project } = await fixture(t, ['old','append','new']);
+  t.mock.timers.enable({apis: ['Date'], now: Date.UTC(2026, 1, 1)});
+  const active = join(sources, 'rollout-append.jsonl');
+  await writeFile(active, jsonl([meta('append', project), ...turn('first', 1)]));
+  await codex.flush(true);
+  await writeFile(join(sources, 'rollout-old.jsonl'), jsonl([meta('old', project), ...turn('before', 1), ...turn('after', 10)]));
+  const apply = store.codex.apply.bind(store.codex);
+  const order: string[] = [];
+  t.mock.method(store.codex, 'apply', (...args: Parameters<typeof apply>) => {
+    const result = apply(...args);
+    order.push(...result.rootIds);
+    if (order.length === 2) t.mock.timers.tick(2100); // A slow incremental pass must still resume history.
+    if (order.length === 1) {
+      appendFileSync(active, jsonl(turn('appended', 10)));
+      writeFileSync(join(sources, 'rollout-new.jsonl'), jsonl([meta('new', project), ...turn('new-turn', 1)]));
+      t.mock.timers.tick(2100);
+    }
+    return result;
+  });
+  await codex.flush(true);
+  await codex.flush(true);
+  assert.deepEqual(order, ['before', 'appended', 'new-turn', 'after']);
+  assert.equal(store.rows('SELECT id FROM traces').length, 10);
+});
+
+test('Codex splits a long discovery at session boundaries and finishes every checkpoint', async t => {
+  const ids = Array.from({length: 40}, (_, i) => 'session-' + i);
+  const { service: { codex, store }, sources, project } = await fixture(t, ids);
+  for (const id of ids) await writeFile(join(sources, 'rollout-' + id + '.jsonl'), jsonl([meta(id, project), ...turn(id, 1)]));
+  // Its parent sorts first, but the child sorts past the first batch boundary.
+  const child = row('session_meta', {id:'child', cwd:project, parent_thread_id:ids[0],
+    source:{subagent:{thread_spawn:{parent_thread_id:ids[0]}}}}, 0);
+  const start = row('event_msg', {type:'task_started', turn_id:'child-turn', root_turn_id:ids[0]}, 1);
+  await writeFile(join(sources, 'rollout-z-child.jsonl'), jsonl([child, start, ...turn('child-turn', 1).slice(1)]));
+  const worker = t.mock.method(codex as unknown as {read: typeof codex.plan}, 'read');
+  const apply = t.mock.method(store.codex, 'apply');
+  await codex.flush(true);
+  assert.ok(worker.mock.callCount() > 1);
+  assert.equal(apply.mock.callCount(), ids.length);
+  assert.equal(store.row('SELECT count(*) n FROM codex_sources WHERE state IS NOT NULL')?.n, ids.length + 1);
+  assert.equal(store.row('SELECT count(*) n FROM traces')?.n, (ids.length + 1) * 2);
+});
+
+test('a due Codex poll joining a running Hook still scans unrelated sessions', async t => {
+  const { service: { codex, store }, sources, project } = await fixture(t, ['hook', 'other']);
+  const path = join(sources, 'rollout-hook.jsonl');
+  await writeFile(path, jsonl([meta('hook', project), ...turn('first', 1)]));
+  await codex.sessionDirectory('hook');
+  await writeFile(join(sources, 'rollout-other.jsonl'), jsonl([meta('other', project), ...turn('other', 1)]));
+  codex.enqueue({agentType:'codex-cli', nativeSessionId:'hook', nativeTurnId:'first',
+    cwd:project, event:'trace-available', raw:{transcript_path:path}});
+  const hook = codex.flush(false, 'hook');
+  assert.ok(codex.pendingFlush);
+  await Promise.all([hook, codex.flush()]);
+  assert.ok(store.row("SELECT 1 FROM codex_rounds WHERE rootTurnId='other'"));
+});
+
+test('an append to a partially committed rollout preserves all roots and its final checkpoint', async t => {
+  const { service: { codex, store }, sources, project } = await fixture(t, ['same']);
+  t.mock.timers.enable({apis: ['Date'], now: Date.UTC(2026, 1, 1)});
+  const path = join(sources, 'rollout-same.jsonl');
+  await writeFile(path, jsonl([meta('same', project), ...turn('first', 1)]));
+  await codex.flush(true);
+  await appendFile(path, jsonl([...turn('before', 5), ...turn('after', 10)]));
+  const apply = store.codex.apply.bind(store.codex);
+  const order: string[] = [];
+  t.mock.method(store.codex, 'apply', (...args: Parameters<typeof apply>) => {
+    const result = apply(...args);
+    order.push(...result.rootIds);
+    if (order.length === 1) {
+      appendFileSync(path, jsonl(turn('latest', 15)));
+      t.mock.timers.tick(2100);
+    }
+    return result;
+  });
+  await codex.flush(true);
+  assert.equal(store.rows('SELECT id FROM traces').length, 8);
+  await codex.flush(true);
+  assert.deepEqual(order, ['before', 'after', 'latest']);
 });

@@ -2,6 +2,7 @@ import { readdir, readFile, writeFile, mkdir, rm, chmod, mkdtemp, rename, lstat,
 import { join, dirname, relative } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import ts from 'typescript';
+import { pathToFileURL } from 'node:url';
 
 // Each entry loads one immutable dependency graph. Only current.json selects a release.
 const staging = await mkdtemp('.dist-build-'), outputs = new Map();
@@ -75,7 +76,13 @@ try {
  await writeFile(join(staging,'compatibility.json'),JSON.stringify(compatibility));
  const hash=createHash('sha256');await hashTree(hash,staging);
  const revision=hash.digest('hex');
- await writeFile(join(staging,'release.json'),JSON.stringify({revision,storageEpoch:compatibility.storageEpoch}));
+ let viewer;
+ if(outputs.has('runtime/viewer-assets.js')){
+  const {loadViewerAssets,viewerAssetInfo,viewerAssets}=await import(pathToFileURL(join(staging,'dist/runtime/viewer-assets.js')));
+  const assets=await loadViewerAssets(pathToFileURL(staging+'/'));
+  viewer=Object.fromEntries(viewerAssets.map(name=>[name,viewerAssetInfo(assets.get(name))]));
+ }
+ await writeFile(join(staging,'release.json'),JSON.stringify({revision,storageEpoch:compatibility.storageEpoch,viewer}));
  await chmod(join(staging,'dist/cli/index.js'),0o755);
  const existing=await lstat('dist').catch(error=>{if(error.code!=='ENOENT')throw error;});
  if(existing?.isSymbolicLink())throw new Error('Build output directory must not be a symbolic link');

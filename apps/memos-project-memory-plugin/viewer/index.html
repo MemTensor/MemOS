@@ -15,19 +15,20 @@
     <button id="open-settings" type="button" class="settings-entry secondary">⚙ 设置</button>
   </aside>
   <main>
-    <header class="topbar"><div><h1 id="page-title">项目与空间</h1></div><div class="top-actions"><div class="language-switch" role="group" aria-label="界面语言"><button type="button" data-language="zh" aria-pressed="true" title="切换为中文" lang="zh-CN">CH</button><button type="button" data-language="en" aria-pressed="false" title="切换为英文" lang="en">EN</button></div><button id="refresh" class="secondary" type="button"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5"/><path d="M6.1 7a7 7 0 0 1 11.6-1L20 9M4 15l2.3 3A7 7 0 0 0 17.9 17"/></svg><span id="refresh-label">刷新</span></button></div></header>
-    <div id="notice" class="notice" role="status" aria-live="polite" hidden></div>
+    <header class="topbar"><div><h1 id="page-title">项目与空间</h1></div><div class="top-actions"><div class="language-switch" role="group" aria-label="界面语言"><button type="button" data-language="zh" aria-pressed="true" title="切换为中文" lang="zh-CN">CH</button><button type="button" data-language="en" aria-pressed="false" title="切换为英文" lang="en">EN</button></div><button id="pause-overview" class="secondary" type="button" hidden>暂停上传</button><button id="refresh" class="secondary" type="button"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5"/><path d="M6.1 7a7 7 0 0 1 11.6-1L20 9M4 15l2.3 3A7 7 0 0 0 17.9 17"/></svg><span id="refresh-label">刷新</span></button></div></header>
     <section id="overview" class="page" hidden>
       <div class="overview-strip">
         <section class="card runtime-status" aria-label="运行状态">
-          <div class="runtime-status-item"><small>本地服务</small><strong id="local-status">正在连接</strong></div>
-          <div class="runtime-status-item"><small>云连接</small><strong id="connection">正在读取</strong></div>
+          <div class="runtime-status-item"><small>本地服务</small><strong id="local-status">—</strong></div>
+          <div class="runtime-status-item"><small>云连接</small><strong id="connection">—</strong></div>
+          <div class="runtime-status-item"><small>上传状态</small><strong id="upload-status">—</strong></div>
         </section>
         <div id="metrics" class="metrics"></div>
       </div>
       <section class="card recent-card">
         <div class="card-heading"><h2>最近会话</h2><button id="all-sessions" type="button" class="text-button">查看全部 →</button></div>
         <div id="recent-sessions"></div>
+        <div id="overview-retry" class="section-retry"></div>
       </section>
     </section>
     <section id="projects" class="page">
@@ -38,11 +39,13 @@
             <button type="button" class="metric-help-toggle" aria-label="Space 绑定说明" popovertarget="project-binding-help">?</button>
             <div id="project-binding-help" class="dropdown-surface inline-help-popover" popover>
               <p>Agent 接入并配置云连接后，系统会为尚未绑定的工作目录自动创建并绑定 Space</p>
-              <p>ChatGPT 和 Antigravity App 按侧边栏项目绑定。WorkBuddy 按项目、分组或工作目录绑定。目录绑定可在同目录下共享，父子目录分别管理。</p>
+              <p>Antigravity App 按侧边栏项目独立绑定，同一目录下的不同项目也可分别管理。</p>
+              <p>如果希望不同 Agent 的工作目录在同一个 Space 中沉淀记忆、开展协作，可以选择「绑定已有 Space」</p>
             </div>
           </div>
         </div>
-        <form id="project-form">
+        <div id="project-retry" class="section-retry"></div>
+        <form id="project-form" inert>
           <div class="project-form-body">
             <div class="project-selection">
               <label>Agent<select name="agentType" required><option value="">选择 Agent</option></select></label>
@@ -61,6 +64,7 @@
                   <button type="submit" disabled><span id="project-submit-label">绑定 Space</span></button>
                 </div>
                 <p id="project-space-help" class="hint" role="status" hidden></p>
+                <p id="project-binding-result" class="hint" role="status" hidden></p>
               </div>
             </div>
           </div>
@@ -73,6 +77,7 @@
           <input id="binding-directory-name" type="search" aria-label="搜索工作目录或项目名称" placeholder="搜索工作目录或项目名称" autocomplete="off" spellcheck="false">
         </div>
         <div id="project-list"></div>
+        <div id="binding-retry" class="section-retry"></div>
         <div id="binding-pages"></div>
       </section>
     </section>
@@ -140,11 +145,12 @@
             <input id="trace-search" type="search" placeholder="搜索会话" aria-label="搜索会话">
           </div>
           <div id="session-list"></div>
+          <div id="sessions-retry" class="section-retry"></div>
         </section>
         <section class="session-content" aria-label="会话内容"><div id="session-detail" class="empty" aria-live="polite">请选择会话</div></section>
       </div>
     </section>
-    <section id="agents" class="page" hidden><div id="agent-notice" class="notice" role="status" aria-live="polite" hidden></div><div id="agent-list" class="card-grid"></div></section>
+    <section id="agents" class="page" hidden><div id="agent-notice" class="notice" role="status" aria-live="polite" hidden></div><div id="agent-list" class="card-grid"></div><div id="agents-retry" class="section-retry"></div></section>
   </main>
   <dialog id="memory-dialog" class="viewer-drawer memory-drawer" aria-labelledby="memory-entry-title">
     <div class="viewer-drawer-header"><div><p id="memory-context" class="hint"></p><h2 id="memory-entry-title" tabindex="-1">Topic 详情</h2>
@@ -169,14 +175,17 @@
         </div>
       </div>
       <form id="config-form" class="stack-form">
-        <label for="settings-base-url">接口地址<input id="settings-base-url" name="baseUrl" type="url" required autocomplete="url" spellcheck="false"></label>
+        <label for="settings-base-url">接口地址
+          <input id="settings-base-url" name="baseUrl" type="url" autocomplete="url" spellcheck="false" aria-describedby="settings-base-url-help">
+          <small id="settings-base-url-help">请先配置 MemOS 服务地址。未配置地址时，插件不会发送云端请求。</small>
+        </label>
         <div class="api-key-field">
           <label for="settings-api-key">MemOS API Key</label>
           <div><input id="settings-api-key" name="apiKey" type="password" autocomplete="new-password" spellcheck="false"><button id="toggle-api-key" type="button" class="secondary" aria-label="显示 API Key" aria-controls="settings-api-key" aria-pressed="false">显示</button><button id="clear-api-key" type="button" class="secondary" aria-label="清除 API Key">清除</button></div>
         </div>
-        <label for="settings-user-id">用户标识
-          <input id="settings-user-id" name="userId" type="text" required pattern="[A-Za-z0-9_\-]{1,20}" autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="user-id-help">
-          <small id="user-id-help">用于 MemOS 记忆读写。限 1–20 个英文字母、数字、下划线或连字符。</small>
+        <label for="settings-upload-user-id">云端用户名
+          <input id="settings-upload-user-id" name="uploadUserId" type="text" required pattern="[A-Za-z0-9_\-]{1,20}" autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="upload-user-id-help">
+          <small id="upload-user-id-help">个人记忆和项目记忆共用此用户名。改名后，新请求只用新用户名，已有 Space 绑定不变。限 1–20 个英文字母、数字、下划线或连字符。</small>
         </label>
         <h3>自动历史上传</h3>
         <div class="inline-form">
@@ -193,12 +202,12 @@
   <dialog id="user-id-dialog" class="space-create-dialog user-id-dialog" aria-labelledby="user-id-dialog-title" aria-describedby="user-id-impact">
     <form method="dialog">
       <div class="space-create-body">
-        <h2 id="user-id-dialog-title">更改用户标识</h2>
+        <h2 id="user-id-dialog-title">更改云端用户名</h2>
         <dl class="user-id-comparison">
-          <div><dt>当前标识</dt><dd id="user-id-current"></dd></div>
-          <div><dt>新标识</dt><dd id="user-id-next"></dd></div>
+          <div><dt>当前用户名</dt><dd id="user-id-current"></dd></div>
+          <div><dt>新用户名</dt><dd id="user-id-next"></dd></div>
         </dl>
-        <p id="user-id-impact">更改后，新标识将无法检索原标识下的个人记忆。切回原标识即可重新检索。</p>
+        <p id="user-id-impact">更改后，个人记忆和项目记忆将使用新用户名。已有 Space 绑定不变。</p>
       </div>
       <div class="space-create-actions">
         <button class="secondary" value="cancel" autofocus>取消</button>

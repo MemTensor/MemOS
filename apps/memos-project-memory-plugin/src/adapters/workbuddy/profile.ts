@@ -1,3 +1,4 @@
+import { standardEvents } from '../_shared/hook-events.ts';
 import type { AdapterProfile } from '../types.ts';
 
 const minimumVersion = '5.13.1';
@@ -16,3 +17,5 @@ export const profile: AdapterProfile = {
   "retention": "history",
   "limitations": [`Supports WorkBuddy desktop ${minimumVersion} or newer on macOS. Native memos uses the host Mods runtime; headless engine sessions require CBC_ENABLE_FUNCTION_HOOKS=true and process capability enabled.`]
 };
+
+export const events = [...standardEvents, 'PreToolUse', 'PostToolUseFailure', 'SubagentStop', 'FinalStop'];
