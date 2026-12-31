@@ -80,6 +80,17 @@ test('an appended Codex turn leaves unrelated rounds, trace ownership and batche
   assert.equal(service.store.rows('SELECT * FROM codex_rounds').length, 3);
 });
 
+test('Codex polling reads source metadata from a covering index', async t => {
+  const { service: { store, codex } } = await fixture(t, ['stable']);
+  const calls = t.mock.method(store, 'rows');
+  await codex.plan(false, {});
+  const query = calls.mock.calls.find(call => /FROM codex_sources\b/i.test(call.arguments[0]));
+  assert.ok(query);
+  const [sql, ...args] = query.arguments;
+  const plan = store.rows('EXPLAIN QUERY PLAN ' + sql, ...args);
+  assert.ok(plan.some(row => String(row.detail).includes('COVERING INDEX')));
+});
+
 test('unchanged polling never fetches every persisted reader body or prepares every historical upload', async t => {
   const { service, sources, project } = await fixture(t, ['stable']);
   await writeFile(join(sources, 'rollout-stable.jsonl'), jsonl([meta('stable', project), ...turn('stable-turn', 1)]));

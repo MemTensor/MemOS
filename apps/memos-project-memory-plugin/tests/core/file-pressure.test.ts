@@ -9,7 +9,18 @@ import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import { PluginService } from '../../src/server/service.ts';
 import { createLocalServer } from '../../src/server/http.ts';
+import { FileIO } from '../../src/server/file-io.ts';
 import { codexAuthorization } from '../../src/adapters/codex-cli/authorization.ts';
+
+test('background scans wait for admission to release completed reads', async () => {
+    const io = new FileIO();
+    const reads = ['capture.codex-cli', 'titles'].map(op => io.run(op, async () => {}));
+    await Promise.resolve();
+    assert.equal(io.canScan, false);
+    await Promise.all(reads);
+    assert.equal(io.canScan, true);
+    io.close();
+});
 
 test('a slow authorization lookup is shared until its real I/O settles, including after timeout', {timeout: 12000}, async t => {
     const home = mkdtempSync(join(tmpdir(), 'memos-authorization-'));

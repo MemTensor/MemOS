@@ -386,8 +386,10 @@ export class PluginService {
     // source until its work really settles, even if another reader is stuck.
     private poll(source: string, read: () => Promise<void>) {
         if (this.capturing.has(source)) return;
-        const task = this.io.run(source, read, 'poll')
-            .finally(() => this.capturing.delete(source));
+        const task = this.io.run(source, read, 'poll').finally(() => {
+            this.capturing.delete(source);
+            if (this.background === 'running') this.projectNames.refreshIfDue();
+        });
         this.capturing.set(source, task);
         void task.catch(error => {
             // A request that never reached a reader retains its cursor for the next tick.

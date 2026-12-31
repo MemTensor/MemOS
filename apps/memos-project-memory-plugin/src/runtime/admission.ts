@@ -5,6 +5,7 @@ export class Admission {
     private active = 0;
     private readonly waiting = new Set<() => void>();
 
+    get inUse() { return this.active; }
     get queued() { return this.waiting.size; }
     get backlogged() { return this.waiting.size > 0; }
 

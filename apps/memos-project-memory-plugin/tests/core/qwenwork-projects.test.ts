@@ -42,6 +42,36 @@ test('QwenWork lists custom projects once per root and names independent tasks s
     assert.equal(service.store.rows('SELECT * FROM projects').length, 0);
 });
 
+test('background project names resume at the next Agent when capture and titles fill both slots', async t => {
+    const { service, db, task } = fixture(t);
+    const { io, projectNames } = service;
+    configureAgent(service.store.home!, 'claude-code');
+    db.exec("UPDATE chats SET name='新名称'");
+    const catalog = projectNames.catalog.bind(projectNames);
+    const visited: string[] = [];
+    let release!: () => void;
+    const busy = new Promise<void>(resolve => { release = resolve; });
+    const jobs: Promise<void>[] = [];
+    t.mock.method(projectNames, 'catalog', async (id: string, refresh: boolean) => {
+        visited.push(id);
+        const result = await catalog(id, refresh);
+        if (visited.length === 1)
+            for (const op of ['capture.codex-cli', 'titles']) jobs.push(io.run(op, () => busy, 'poll'));
+        return result;
+    });
+    try {
+        await projectNames.refreshIfDue();
+        assert.equal(io.diagnostics().rejected, 0);
+        assert.equal(visited.length, 1);
+    } finally {
+        release();
+        await Promise.all(jobs);
+    }
+    await projectNames.refreshIfDue();
+    assert.deepEqual(visited.sort(), ['claude-code', agent]);
+    assert.equal(projectNames.cachedName(agent, task), '新名称');
+});
+
 test('QwenWork late title and manual rename keep raw name, binding and other Agent intact', async t => {
     const { service, db, task } = fixture(t);
     const { store } = service;

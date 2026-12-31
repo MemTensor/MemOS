@@ -89,7 +89,8 @@ export class FileIO {
     }
 
     get canScan() {
-        return !this.paused && !this.pool.backlogged && this.active.size < (this.state === 'busy' ? 1 : this.pool.limit);
+        // Admission still owns a slot while handing it to the next reader.
+        return !this.paused && !this.pool.backlogged && this.pool.inUse < (this.state === 'busy' ? 1 : this.pool.limit);
     }
 
     snapshot() {

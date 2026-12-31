@@ -139,7 +139,8 @@ export class CodexCapture extends CodexSources {
         if (isMainThread) this.store.db.exec(`CREATE TABLE IF NOT EXISTS codex_receipts(
             id TEXT PRIMARY KEY,event TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'pending',createdAt TEXT NOT NULL,error TEXT);
             CREATE TABLE IF NOT EXISTS codex_sources(
-            path TEXT PRIMARY KEY,state TEXT,nativeSessionId TEXT,error TEXT,updatedAt TEXT NOT NULL,activityAt TEXT);`);
+            path TEXT PRIMARY KEY,state TEXT,nativeSessionId TEXT,error TEXT,updatedAt TEXT NOT NULL,activityAt TEXT);
+            CREATE INDEX IF NOT EXISTS codex_sources_metadata ON codex_sources(path,nativeSessionId,error,updatedAt);`);
     }
     private store: Store;
     // Capture still reconciles the readable copies when a mirror is inaccessible.

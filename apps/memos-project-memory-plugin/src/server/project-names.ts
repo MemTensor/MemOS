@@ -12,6 +12,7 @@ export class ProjectNames {
     private readonly catalogs = new Map<string, Project[]>();
     private readonly pending = new Map<string, Promise<Project[] | undefined>>();
     private nextRefresh = 0;
+    private remaining: string[] = [];
     private refreshing?: Promise<void>;
     private closed = false;
     revision = 0;
@@ -36,12 +37,17 @@ export class ProjectNames {
     }
 
     async refresh() {
-        const agents = await this.io.run('installations', () => listInstalledAgents({ home: this.store.home }));
-        if (this.closed) return;
-        // Background discovery yields to interactive calls and never floods the shared queue.
-        for (const { agentId } of agents) {
-            if (this.closed || this.io.paused) break;
-            await this.catalog(agentId, true).catch(this.report);
+        if (!this.remaining.length) {
+            const agents = await this.io.run('installations', () => listInstalledAgents({ home: this.store.home }));
+            this.remaining = agents.map(agent => agent.agentId);
+        }
+        while (!this.closed && this.remaining.length) {
+            // Resume on the next idle tick without restarting at the first Agent.
+            if (!this.io.canScan) {
+                this.nextRefresh = 0;
+                return;
+            }
+            await this.catalog(this.remaining.shift()!, true).catch(this.report);
         }
     }
 
