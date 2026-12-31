@@ -237,7 +237,7 @@ print(res.json())
 | --- | --- | --- |
 | [MemOS Cloud plugin](./apps/MemOS-Cloud-OpenClaw-Plugin/README.md) | Recall memories before a conversation and save new messages afterward | [Dashboard](https://memos-dashboard.openmem.net/login/) · [Tutorial](https://memos-docs.openmem.net/openclaw/guide#_4-update-plugin) |
 | [memos-local-plugin 2.0](./apps/memos-local-plugin/README.md) | Local storage, hybrid retrieval, skill evolution, and a memory viewer | [Website](https://memos-claw.openmem.net/) · [Docs](./docs/en/openclaw/local_plugin.md) · [NPM](https://www.npmjs.com/package/@memtensor/memos-local-plugin) |
-| [Project Memory plugin](./apps/memos-project-memory-plugin/README.md) | Share decisions, progress, and lessons learned with links to their sources | [Setup](#project-memory) · [Decision history](./src/memos/project_memory/DECISION_STATUS.md) |
+| [Project Memory plugin](./apps/memos-cli/README.md) | Share decisions, progress, and lessons learned with links to their sources | [Setup](#project-memory) · [Decision history](./src/memos/project_memory/DECISION_STATUS.md) |
 
 #### 1. MemOS Cloud Plugin
 
@@ -330,12 +330,12 @@ Features: hybrid retrieval (FTS5 + vector), smart dedup, tiered skill evolution 
 You'll need Node.js 24.12.0 or later, npm, a MemOS service URL with Project Memory enabled, and an API key.
 
 > [!IMPORTANT]
-> During deployment, the plugin connects any agents it detects on its default list and starts recording their session traces locally. Once you configure a cloud connection, the plugin may automatically upload conversations, tool arguments, and results. By default, connecting a new Space also uploads up to 1,000 complete turns from the past 7 days. Review [data collection and uploads](./apps/memos-project-memory-plugin/README.md#数据与隐私) before installing.
+> During deployment, the plugin connects any agents it detects on its default list and starts recording their session traces locally. Once you configure a cloud connection, the plugin may automatically upload conversations, tool arguments, and results. By default, connecting a new Space also uploads up to 1,000 complete turns from the past 7 days. Review [data collection and uploads](./apps/memos-cli/README.md#数据与隐私) before installing.
 
 From the repository root on the `project-memory` branch, run the following commands.
 
 ```bash
-cd apps/memos-project-memory-plugin
+cd apps/memos-cli
 npm ci
 npm run deploy
 npm run viewer
@@ -346,7 +346,7 @@ npm run viewer
 3. In **Projects & Spaces**, select an agent and a local project. Create a Space or connect an existing one. Connect each agent separately, even when the agents use the same directory.
 4. Reload the agent and start a new session in the project directory. MemOS processes new records in the background. Open **Memories** to see the results.
 
-[Supported clients and configuration](./apps/memos-project-memory-plugin/README.md) · [Self-host Project Memory](./docker/project-memory/README.md)
+[Supported clients and configuration](./apps/memos-cli/README.md) · [Self-host Project Memory](./docker/project-memory/README.md)
 
 ## 🤝 Community
 
