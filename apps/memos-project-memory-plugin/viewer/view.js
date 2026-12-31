@@ -513,8 +513,8 @@ const traceIcons = {
   fold: 'M5 3l7 6 7-6M5 21l7-6 7 6',
 };
 
-function traceClock(time) {
-  if (!time || !Number.isFinite(Date.parse(time))) return el('time', t("原始时间缺失"));
+function traceClock(time, showMissing = true) {
+  if (!time || !Number.isFinite(Date.parse(time))) return showMissing ? el('time', t("原始时间缺失")) : null;
   const clock = el('time', dateText(time, true));
   attr(clock, 'datetime', time);
   attr(clock, 'title', dateText(time));
@@ -645,20 +645,13 @@ export function taskTurnInline(group, number, startedAt, expanded = true) {
     toggle.append(el('span', compactText(question.content), 'trace-preview'));
     break;
   }
-  const executionStates = { running: t("执行中"), completed: t("执行结束"), failed: t("执行失败"), cancelled: t("已取消"), interrupted: t("已中断") };
-  const captureStates = { catching_up: t("历史回填中"), collecting: t("采集中"), awaiting_children: t("等待子任务"), complete: t("采集完整"), incomplete: t("采集有缺口") };
-  const states = [executionStates[group.executionStatus], captureStates[group.captureStatus],
-    group.uploadStatus && statusLabel(group.uploadStatus), group.missingTime && t("缺少原始时间"),
-    group.bindingOperation && t("空间绑定操作（已脱敏）")].filter(Boolean);
-  const status = el('span', joinText(states), 'turn-status');
-  if (states.length) toggle.append(status);
-  toggle.append(traceClock(startedAt));
+  const clock = traceClock(startedAt, false);
+  if (clock) toggle.append(clock);
   header.append(toggle);
   article.append(header, steps);
   const show = open => {
     if (open && !steps.children.length) renderSteps(steps, turnEvents(traces), header);
     steps.hidden = !open;
-    status.hidden = !open && group.captureStatus !== 'incomplete';
     attr(toggle, 'aria-expanded', open);
   };
   show(expanded);

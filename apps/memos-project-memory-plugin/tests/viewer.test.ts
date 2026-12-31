@@ -118,7 +118,7 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
       { ...base, message: { ...base.message, chat_time: 'invalid' } },
       base,
     ] }, 1, '');
-    assert.deepEqual(all(card).filter(node => node.tagName === 'time').slice(1).map(node => node.text), [
+    assert.deepEqual(all(card).filter(node => node.tagName === 'time').map(node => node.text), [
       view.dateText(new Date(chat), true).toString(), view.t('原始时间缺失').toString(), view.t('原始时间缺失').toString(),
     ]);
   });
@@ -1629,7 +1629,9 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
     const session = h.state.sessions[0]!;
     const loading = h.app.openSession(session.id);
     h.requests[0]!.finish({ session, total: 2, groups: ['complete', 'incomplete'].map(captureStatus => ({
-      captureStatus, traces: [{ message: { role: 'user', content: captureStatus } }],
+      captureStatus, executionStatus: 'completed', uploadStatus: captureStatus === 'complete' ? 'local_only' : 'blocked',
+      missingTime: true, startedAt: captureStatus === 'complete' ? null : 'invalid',
+      traces: [{ message: { role: 'user', content: captureStatus } }],
     })) });
     await loading;
     const header = h.node('#session-detail').querySelector('.trace-reading-heading')!;
@@ -1649,9 +1651,11 @@ import { LOCAL_API_VERSION } from '../src/runtime/revision.ts';
     assert.equal(filter.value, 'all');
     assert.deepEqual(turns.map(turn => turn.hidden), [false, false]);
     assert.equal(turns[1]!.querySelector('.trace-toggle')!.attributes['aria-expanded'], 'false');
-    const status = turns[1]!.querySelector('.turn-status')!;
-    assert.equal(status.hidden, false);
-    assert.match(status.text, /采集有缺口/);
+    for (const turn of turns) {
+      const heading = turn.querySelector('.trace-toggle')!;
+      assert.equal(heading.querySelectorAll('.turn-status').length, 0);
+      assert.doesNotMatch(heading.text, /执行结束|采集完整|采集有缺口|仅本地保留|上传受阻|缺少原始时间|原始时间缺失/);
+    }
     filter.value = 'normal'; filter.listeners.change!();
     assert.deepEqual(turns.map(turn => turn.hidden), [false, true]);
     await toggle.click();

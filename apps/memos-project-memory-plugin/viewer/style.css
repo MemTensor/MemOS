@@ -988,7 +988,6 @@ main:has(#sessions:not([hidden])) .topbar { margin-bottom:0; }
 #sessions .trace-toggle[aria-expanded=true] .trace-preview,
 #sessions .trace-toggle[aria-expanded=false] + .trace-execution-toggle { display:none; }
 #sessions .trace-toggle[aria-expanded=false] time { margin-left:auto; }
-#sessions .turn-status { background:var(--accent-soft); color:#6355ad; border-radius:5px; padding:2px 8px; font-size:11.5px; }
 #sessions .trace-turn-heading .trace-execution-toggle { color:#6355ad; font-size:12.5px; gap:6px; margin-left:auto; }
 #sessions .trace-turn-heading button:hover, #sessions summary:hover { color:var(--accent); }
 #sessions .trace-turn svg { width:16px; height:16px; flex-shrink:0; }
