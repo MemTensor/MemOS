@@ -27,6 +27,7 @@ from memos.mem_scheduler.schemas.task_schemas import (
     RunningTaskItem,
     TaskPriorityLevel,
 )
+from memos.mem_scheduler.task_schedule_modules.base_handler import SchedulerBatchError
 from memos.mem_scheduler.task_schedule_modules.orchestrator import SchedulerOrchestrator
 from memos.mem_scheduler.task_schedule_modules.redis_queue import SchedulerRedisQueue
 from memos.mem_scheduler.task_schedule_modules.task_queue import ScheduleTaskQueue
@@ -253,12 +254,17 @@ class SchedulerDispatcher(BaseSchedulerModule):
                 finish_time = time.time()
                 self.metrics.task_failed(m.user_id, m.label, type(e).__name__)
                 if self.status_tracker:
-                    failed = self._non_deferred_messages(messages)
-                    for msg in failed:
-                        self.status_tracker.task_failed(
-                            task_id=msg.item_id, user_id=msg.user_id, error_message=str(e)
-                        )
-                    self._maybe_emit_task_completion(failed, error=e)
+                    terminal = self._non_deferred_messages(messages)
+                    for msg in terminal:
+                        if isinstance(e, SchedulerBatchError) and msg.item_id not in e.failed_ids:
+                            self.status_tracker.task_completed(
+                                task_id=msg.item_id, user_id=msg.user_id
+                            )
+                        else:
+                            self.status_tracker.task_failed(
+                                task_id=msg.item_id, user_id=msg.user_id, error_message=str(e)
+                            )
+                    self._maybe_emit_task_completion(terminal, error=e)
                 emit_monitor_event(
                     "finish",
                     m,

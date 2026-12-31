@@ -6,6 +6,10 @@ from memos.exceptions import MemOSError
 class ProjectDBError(MemOSError): ...
 
 
+class PoolCapacityError(ProjectDBError, TimeoutError):
+    """Every pool slot remained checked out for the caller's capacity budget."""
+
+
 class SpaceNotFoundError(ProjectDBError):
     """Space does not exist or does not belong to the given project."""
 

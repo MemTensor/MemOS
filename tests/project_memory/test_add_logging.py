@@ -12,12 +12,13 @@ from memos.embedders.base import log_embedding_call
 from memos.llms.openai import OpenAILLM
 from memos.project_dbs.exceptions import LeaseLostError
 from memos.project_dbs.item import AddJob, AddStage, JsonPart
+from memos.project_memory import add_merge
 from memos.project_memory.add_acceptance import AddAcceptance
 from memos.project_memory.add_commit import EpisodeFenceError
 from memos.project_memory.add_queue.steps.common import AddResult, AddStep
 from memos.project_memory.add_queue.worker import Worker
 from memos.project_memory.add_runtime import EpisodeAddRuntime
-from memos.project_memory.judge import LLMBackend, ModelError
+from memos.project_memory.judge import LLMBackend, ModelError, ModelOutputError, ModelRequestError
 
 
 NOW = datetime(2026, 1, 1, tzinfo=timezone.utc)
@@ -231,6 +232,7 @@ class FencedStep(AddStep):
         raise EpisodeFenceError("private-text")
 
 
+@pytest.mark.usefixtures("mock_add_json")
 def test_terminal_error_leaves_the_failed_fields_and_warns(job, caplog):
     step = FencedStep(Mock(), SimpleNamespace(store=Mock(schema_name="test")))
     result = step.run(job)
@@ -246,11 +248,13 @@ def test_terminal_error_leaves_the_failed_fields_and_warns(job, caplog):
     assert result.log_fields["outcome"] == "failed"
     assert result.log_fields["reason"] == "SPACE_CLEARED"
     assert "private-text" not in caplog.text
+    assert "private-text" not in str(result.error)
     warnings = [r.message for r in caplog.records if r.levelname == "WARNING"]
     assert warnings == ["Project Add job ep ends failed in stage 2 (SPACE_CLEARED)"]
 
 
 @pytest.mark.parametrize("method", ["close_open", "close_due"])
+@pytest.mark.usefixtures("mock_add_json")
 def test_episode_closure(method, events):
     cursor, store, db = Mock(), Mock(), Mock()
     store.transaction.return_value = nullcontext(cursor)
@@ -326,13 +330,13 @@ def test_runtime_model_scenes():
     assert not get_model_log_fields()
 
 
+@pytest.mark.usefixtures("mock_add_json")
 def test_close_on_accept_keeps_closed_episode_ids(events):
     store = Mock(schema_name="test")
     cursor = Mock(rowcount=1)
-    cursor.fetchall.return_value = [{"id": "sp", "project_id": "p"}]
+    cursor.fetchall.side_effect = [[{"id": "sp", "project_id": "p"}], []]
     cursor.fetchone.side_effect = [
         {"last_seq": 0, "last_turn": 0},
-        None,
         {"previous_episode_id": None},
     ]
 
@@ -346,13 +350,13 @@ def test_close_on_accept_keeps_closed_episode_ids(events):
     assert events[0]["close_reason"] == "no_conversation"
 
 
+@pytest.mark.usefixtures("mock_add_json")
 def test_close_matching_no_open_job_logs_no_closure(events):
     store = Mock(schema_name="test")
     cursor = Mock(rowcount=0)  # another request closed it first: nothing to report here
-    cursor.fetchall.return_value = [{"id": "sp", "project_id": "p"}]
+    cursor.fetchall.side_effect = [[{"id": "sp", "project_id": "p"}], []]
     cursor.fetchone.side_effect = [
         {"last_seq": 0, "last_turn": 0},
-        None,
         {"previous_episode_id": None},
     ]
 
@@ -392,13 +396,115 @@ def test_deferred_work_has_no_exception_or_failure_event(worker, job, caplog):
     worker.step.save.assert_not_called()
 
 
-def test_terminal_s4_conflict_only_names_the_prd_reason(worker, job, events):
+@pytest.mark.parametrize(
+    ("age", "previous", "terminal"), [(899, 14, False), (900, 2, False), (900, 3, True)]
+)
+def test_s4_rollback_does_not_report_a_modify_conflict(
+    worker, job, events, age, previous, terminal
+):
     from memos.project_memory.add_merge import StaleSnapshot
     from memos.project_memory.config import s4_settings
 
     job.stage = AddStage.ORGANIZE_ENTRIES
     job.attempt = s4_settings().max_retries
+    job.organize_result = JsonPart(topic_plan={"s4_started_at": NOW.timestamp() - age})
+    job.stage_events = [
+        JsonPart(
+            event="stage_done",
+            stage="organize_entries",
+            detail={"reason": "SNAPSHOT_CHANGED", "failure_phase": "partial"},
+        ),
+        JsonPart(event="stage_done", stage="organize_entries", detail={"reason": "HOT_QUEUE_WAIT"}),
+    ] + [
+        JsonPart(
+            event="stage_done", stage="organize_entries", detail={"reason": "SNAPSHOT_CHANGED"}
+        )
+        for _ in range(previous)
+    ]
     worker._retry(job, timedelta(seconds=1), True, StaleSnapshot("moved"))
-    assert worker.db.retry_job.call_args.args[2]["reason"] == "VERSION_CONFLICT_RETRY_EXHAUSTED"
+    error = worker.db.retry_job.call_args.args[2]
+    assert worker.db.retry_job.call_args.kwargs["count_attempt"] is terminal
+    if terminal:
+        assert error["reason"] == "SNAPSHOT_CHANGED" and error["attempt"] == previous + 1
+    else:
+        assert error is None
     assert "StaleSnapshot" not in str(events)
-    assert events[-1]["reason"] == "VERSION_CONFLICT_RETRY_EXHAUSTED"
+    assert events[-1]["reason"] == "SNAPSHOT_CHANGED"
+
+
+@pytest.mark.parametrize(
+    ("phase", "exception", "category"),
+    [
+        ("prepare", ModelError, "validation"),
+        ("prepare", ModelOutputError, "parse"),
+        ("prepare", ModelRequestError, "request"),
+        ("prepare", TimeoutError, "stage_timeout"),
+        ("prepare", add_merge.StaleSnapshot, "version_conflict"),
+        ("write", RuntimeError, "storage"),
+        ("write", ConnectionError, "storage"),
+    ],
+)
+def test_correlates_phase_and_task_without_saving_exception_text(
+    worker, job, phase, exception, category, caplog
+):
+    job.attempt = 1
+    if phase == "write":
+        worker.step.save.side_effect = exception("private-error")
+    else:
+        worker.step.run.side_effect = exception("private-error")
+    with caplog.at_level("INFO"):
+        worker.run_job(job)
+    (line,) = [r.message for r in caplog.records if "event=stage_issue" in r.message]
+    assert f"phase={phase}" in line and f"category={category}" in line
+    assert "stage=extract" in line and "episode_id=ep" in line and "attempt=1" in line
+    assert "task_id=task" in line and "private-" not in caplog.text
+    if worker.db.retry_job.called:
+        detail = worker.db.retry_job.call_args.args[2]
+        if issubclass(exception, ModelError):
+            assert detail["type"] == "ModelError"  # replay still recognizes the public reason
+    else:
+        detail = worker.db.fail_job.call_args.args[1]
+    assert "private-error" not in str(detail)
+
+
+def test_worker_context_follows_provider_and_resets(worker, job):
+    captures = []
+
+    def run(job):
+        captures.append(get_model_log_fields().copy())
+        return AddResult(target=AddStage.DONE)
+
+    worker.step.run.side_effect = run
+    job.attempt = 2
+    for stage in (
+        AddStage.SEGMENT,
+        AddStage.EXTRACT,
+        AddStage.ORGANIZE_TOPICS,
+        AddStage.ORGANIZE_ENTRIES,
+    ):
+        job.stage = stage
+        worker.run_job(job)
+    assert len(captures) == 4
+    for fields in captures:
+        assert fields["task_id"] == "task" and fields["episode_id"] == "ep"
+        assert fields["attempt"] == "2"
+    assert not get_model_log_fields()
+
+
+@pytest.mark.parametrize(
+    ("exc", "category"),
+    [
+        (ModelError, "validation"),
+        (ModelOutputError, "parse"),
+        (ModelRequestError, "request"),
+        (TimeoutError, "stage_timeout"),
+    ],
+)
+def test_s4_keeps_the_failure_category_in_the_durable_attempt(worker, job, exc, category):
+    job.stage = AddStage.ORGANIZE_ENTRIES
+    worker.step.run.side_effect = exc("sensitive")
+    worker.run_job(job)
+    call = worker.db.retry_job.call_args
+    assert call.args[2]["reason"] == "MODEL_CALL_FAILED"
+    assert call.kwargs["entry_run"]["category"] == category
+    assert "sensitive" not in str(call)

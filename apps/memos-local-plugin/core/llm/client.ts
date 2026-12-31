@@ -23,6 +23,7 @@ import { getHostLlmBridge } from "./host-bridge.js";
 import { buildJsonSystemHint, parseLlmJson } from "./json-mode.js";
 import { AnthropicLlmProvider } from "./providers/anthropic.js";
 import { BedrockLlmProvider } from "./providers/bedrock.js";
+import { ChatGptLlmProvider } from "./providers/chatgpt.js";
 import { GeminiLlmProvider } from "./providers/gemini.js";
 import { HostLlmProvider } from "./providers/host.js";
 import { LocalOnlyLlmProvider } from "./providers/local-only.js";
@@ -42,6 +43,8 @@ import type {
   LlmProviderName,
   LlmStreamChunk,
   ProviderCallInput,
+  ProviderCompletion,
+  ProviderRouting,
 } from "./types.js";
 
 const DEFAULT_MAX_TOKENS = 1024;
@@ -61,6 +64,10 @@ export function createLlmClientWithProvider(
   const providerChannel = `llm.${provider.name}` as const;
   const providerLog = rootLogger.child({ channel: providerChannel });
   const jsonLog = rootLogger.child({ channel: "llm.json" });
+  // ChatGPT reserves the top-level model for the compatible fallback.
+  const primaryModel = provider.name === "chatgpt" ? config.chatgpt?.model?.trim() || "auto" : config.model;
+  const hostFallbackEnabled = config.fallbackToHost && provider.name !== "host" &&
+    !(provider.name === "chatgpt" && config.chatgpt?.fallback === false);
 
   let requests = 0;
   let hostFallbacks = 0;
@@ -111,7 +118,7 @@ export function createLlmClientWithProvider(
     lastCircuitOpenStatusAt = null;
     facadeLog.warn("circuit_breaker.trip", {
       provider: provider.name,
-      model: config.model,
+      model: primaryModel,
       until: circuitOpenUntil,
       reason: circuitOpenedReason,
     });
@@ -122,7 +129,7 @@ export function createLlmClientWithProvider(
     if (circuitOpenUntil !== null) {
       facadeLog.info("circuit_breaker.close", {
         provider: provider.name,
-        model: config.model,
+        model: primaryModel,
       });
     }
     circuitOpenUntil = null;
@@ -151,7 +158,7 @@ export function createLlmClientWithProvider(
       config.onStatus({
         status: "circuit_open",
         provider: provider.name,
-        model: config.model,
+        model: primaryModel,
         message: circuitOpenedReason ?? "(unknown reason)",
         at,
         durationMs: 0,
@@ -177,17 +184,13 @@ export function createLlmClientWithProvider(
         circuitOpen: true,
         until,
         provider: provider.name,
-        model: config.model,
+        model: primaryModel,
       },
     );
   }
 
-  function canUseHostFallback(): boolean {
-    return (
-      config.fallbackToHost === true &&
-      provider.name !== "host" &&
-      getHostLlmBridge() !== null
-    );
+  function canUseHostFallback(opts?: LlmCallOptions): boolean {
+    return hostFallbackEnabled && !opts?.signal?.aborted && getHostLlmBridge() !== null;
   }
 
   /**
@@ -202,8 +205,8 @@ export function createLlmClientWithProvider(
     return lastOkAt;
   }
   /**
-   * Mark a primary-provider failure that was rescued by the host LLM
-   * bridge (yellow card). The original primary error is still kept on
+   * Mark a primary-provider failure rescued by a fallback (yellow card).
+   * The original primary error is still kept on
    * `lastError` so the viewer can show *why* fallback kicked in, and
    * `lastFallbackAt` tracks when fallback happened so the timestamp
    * comparison renders yellow instead of red.
@@ -311,7 +314,7 @@ export function createLlmClientWithProvider(
     // Overview can surface that suppression is happening.
     if (breakerIsOpen()) {
       maybeEmitCircuitOpenStatus(opts, op);
-      if (canUseHostFallback()) {
+      if (canUseHostFallback(opts)) {
         return callHostFallback(makeBreakerOpenError(), messages, input, opts, op, {
           keepBreakerOpen: true,
           notifyError: false,
@@ -323,31 +326,9 @@ export function createLlmClientWithProvider(
     const startedAt = Date.now();
     try {
       const raw = await provider.complete(messages, input, makeCtx(opts, asProviderLog(providerLog)));
-      const completion: LlmCompletion = {
-        text: raw.text,
-        provider: provider.name,
-        model: config.model,
-        finishReason: raw.finishReason,
-        usage: raw.usage,
-        servedBy: provider.name,
-        durationMs: raw.durationMs,
-      };
-      record(completion, op, messages);
-      const okAt = markOk();
-      breakerRecordSuccess();
-      notifyStatus({
-        status: "ok",
-        provider: provider.name,
-        model: config.model,
-        at: okAt,
-        durationMs: completion.durationMs,
-        op,
-        episodeId: opts?.episodeId,
-        phase: opts?.phase,
-      });
-      return { completion };
+      return { completion: recordSuccess(raw, op, messages, opts) };
     } catch (err) {
-      if (shouldFallback(err, config, provider.name)) {
+      if (canUseHostFallback(opts) && shouldFallback(err)) {
         const primaryTerminal = breakerIsTerminal(err);
         if (primaryTerminal) breakerTrip(err);
         try {
@@ -371,7 +352,7 @@ export function createLlmClientWithProvider(
           notifyStatus({
             status: "error",
             provider: provider.name,
-            model: config.model,
+            model: primaryModel,
             message: summarizeErrMessage(normalizedHostErr),
             code: normalizedHostErr.code,
             ...extractRetryDiagnostics(normalizedHostErr.details),
@@ -392,7 +373,7 @@ export function createLlmClientWithProvider(
       notifyStatus({
         status: "error",
         provider: provider.name,
-        model: config.model,
+        model: primaryModel,
         message: summarizeErrMessage(err),
         code: err instanceof MemosError ? err.code : undefined,
         ...extractRetryDiagnostics(err instanceof MemosError ? err.details : undefined),
@@ -422,7 +403,7 @@ export function createLlmClientWithProvider(
     try {
       config.onError({
         provider: provider.name,
-        model: config.model,
+        model: primaryModel,
         message: summarizeErrMessage(err),
         code: err instanceof MemosError ? err.code : undefined,
         at: Date.now(),
@@ -437,6 +418,7 @@ export function createLlmClientWithProvider(
     status: "ok" | "fallback" | "error";
     provider: string;
     model: string;
+    configuredModel?: string;
     message?: string;
     code?: string;
     at?: number;
@@ -457,6 +439,45 @@ export function createLlmClientWithProvider(
     } catch {
       /* status sink errors are non-fatal */
     }
+  }
+
+  function recordSuccess(
+    raw: ProviderCompletion,
+    op: string,
+    messages: LlmMessage[],
+    opts?: LlmCallOptions,
+  ): LlmCompletion {
+    const servedBy = raw.servedBy ?? provider.name;
+    const fallback = servedBy !== provider.name;
+    const completion: LlmCompletion = {
+      text: raw.text,
+      provider: servedBy,
+      model: raw.model ?? primaryModel,
+      finishReason: raw.finishReason,
+      usage: raw.usage,
+      servedBy,
+      durationMs: raw.durationMs,
+    };
+    record(completion, op, messages);
+    const at = fallback ? markFallback(raw.fallbackReason) : markOk();
+    breakerRecordSuccess();
+    notifyStatus({
+      status: fallback ? "fallback" : "ok",
+      provider: provider.name,
+      model: fallback ? primaryModel : completion.model,
+      ...(!fallback && primaryModel !== completion.model && { configuredModel: primaryModel }),
+      ...(fallback && {
+        fallbackProvider: servedBy,
+        fallbackModel: completion.model,
+        message: raw.fallbackReason,
+      }),
+      at,
+      durationMs: completion.durationMs,
+      op,
+      episodeId: opts?.episodeId,
+      phase: opts?.phase,
+    });
+    return completion;
   }
 
   function record(completion: LlmCompletion, op: string, messages: LlmMessage[]): void {
@@ -570,46 +591,24 @@ export function createLlmClientWithProvider(
     const start = Date.now();
     let acc = "";
     let usage: LlmCompletion["usage"];
+    let route: ProviderRouting = {};
     try {
       if (typeof provider.stream === "function") {
         for await (const chunk of provider.stream(messages, call, ctx)) {
           if (chunk.delta) acc += chunk.delta;
           if (chunk.usage) usage = chunk.usage;
+          if (chunk.done) route = chunk;
           yield chunk;
         }
       } else {
         const raw = await provider.complete(messages, call, ctx);
         acc = raw.text;
+        route = raw;
         usage = raw.usage;
         yield { delta: raw.text, done: false };
         yield { delta: "", done: true, usage };
       }
-      facadeLog.llm({
-        provider: provider.name,
-        model: config.model,
-        op: opts?.op ?? "stream",
-        ms: Date.now() - start,
-        promptTokens: usage?.promptTokens,
-        completionTokens: usage?.completionTokens,
-        totalTokens: usage?.totalTokens,
-        status: "ok",
-        prompt: messages.map((m) => `${m.role}: ${m.content.slice(0, 200)}`).join("\n"),
-        completion: acc.slice(0, 1000),
-      });
-      if (usage?.promptTokens) totalPromptTokens += usage.promptTokens;
-      if (usage?.completionTokens) totalCompletionTokens += usage.completionTokens;
-      const okAt = markOk();
-      breakerRecordSuccess();
-      notifyStatus({
-        status: "ok",
-        provider: provider.name,
-        model: config.model,
-        at: okAt,
-        durationMs: Date.now() - start,
-        op: opts?.op ?? "stream",
-        episodeId: opts?.episodeId,
-        phase: opts?.phase,
-      });
+      recordSuccess({ ...route, text: acc, usage, durationMs: Date.now() - start }, opts?.op ?? "stream", messages, opts);
     } catch (err) {
       failures++;
       const failAt = markFail(err);
@@ -619,7 +618,7 @@ export function createLlmClientWithProvider(
       notifyStatus({
         status: "error",
         provider: provider.name,
-        model: config.model,
+        model: primaryModel,
         message: summarizeErrMessage(err),
         code: err instanceof MemosError ? err.code : undefined,
         ...extractRetryDiagnostics(err instanceof MemosError ? err.details : undefined),
@@ -656,7 +655,7 @@ export function createLlmClientWithProvider(
     const completion: LlmCompletion = {
       text: res.text,
       provider: provider.name,
-      model: config.model,
+      model: primaryModel,
       finishReason: res.finishReason,
       usage: res.usage,
       servedBy: "host_fallback",
@@ -673,7 +672,7 @@ export function createLlmClientWithProvider(
     notifyStatus({
       status: "fallback",
       provider: provider.name,
-      model: config.model,
+      model: primaryModel,
       message: summarizeErrMessage(primaryErr),
       code: primaryErr instanceof MemosError ? primaryErr.code : undefined,
       ...extractRetryDiagnostics(primaryErr instanceof MemosError ? primaryErr.details : undefined),
@@ -689,7 +688,7 @@ export function createLlmClientWithProvider(
 
   const client: LlmClient = {
     provider: provider.name,
-    model: config.model,
+    model: primaryModel,
     canStream: typeof provider.stream === "function",
     complete,
     completeJson,
@@ -731,11 +730,11 @@ export function createLlmClientWithProvider(
 
   facadeLog.info("init", {
     provider: provider.name,
-    model: config.model,
+    model: primaryModel,
     temperature: config.temperature,
     timeoutMs: config.timeoutMs,
     maxRetries: config.maxRetries,
-    fallbackToHost: config.fallbackToHost,
+    fallbackToHost: hostFallbackEnabled,
     circuitBreaker: {
       enabled: breakerEnabled,
       cooldownMs: breakerCooldownMs,
@@ -761,6 +760,8 @@ export function makeProviderFor(name: LlmProviderName): LlmProvider {
       return new HostLlmProvider();
     case "local_only":
       return new LocalOnlyLlmProvider();
+    case "chatgpt":
+      return new ChatGptLlmProvider();
     default:
       throw new MemosError(ERROR_CODES.UNSUPPORTED, `Unknown llm provider: ${String(name)}`, {
         provider: name,
@@ -768,10 +769,7 @@ export function makeProviderFor(name: LlmProviderName): LlmProvider {
   }
 }
 
-function shouldFallback(err: unknown, config: LlmConfig, providerName: LlmProviderName): boolean {
-  if (!config.fallbackToHost) return false;
-  if (providerName === "host") return false; // already host
-  if (!getHostLlmBridge()) return false;
+function shouldFallback(err: unknown): boolean {
   if (!(err instanceof MemosError)) return false;
   return (
     err.code === ERROR_CODES.LLM_UNAVAILABLE ||

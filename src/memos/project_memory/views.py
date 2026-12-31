@@ -11,6 +11,9 @@ from memos.project_dbs.postgres_rows import TOPIC_FIELDS as ENTRY_FIELDS
 from memos.project_memory.types import MERGE_CARD_FIELDS
 
 
+SEARCH_WINDOW_SECONDS = 0.35
+
+
 def budget(seconds: float) -> float:
     """Scale a retrieval time budget. MEMOS_PROJECT_RETRIEVAL_TIME_SCALE defaults to 1 (production
     budgets); a remote database or embedding service in tests and evaluations may need more."""
@@ -136,6 +139,7 @@ def entry_view(kind: str, payload: dict, full: bool) -> dict:
     if full and kind in ("decision", "timeline"):
         data["sources"] = quote_sources(payload)
     if kind == "decision":
+        data["subject"] = payload.get("subject")
         if "update_time" in payload:
             data["update_time"] = payload["update_time"]
         for key in ("history", "conflicts"):
@@ -143,15 +147,19 @@ def entry_view(kind: str, payload: dict, full: bool) -> dict:
             if versions:
                 rendered = []
                 for version in sorted(versions, key=time_key):
-                    item = {k: version[k] for k in ("content", "time", "user_ids")}
+                    item = {k: version.get(k) for k in (*common, "subject")}
                     if full:
-                        item["sources"] = quote_sources(version)
-                    if key == "conflicts" and version.get("id"):
-                        item["id"] = version["id"]
+                        item["sources"] = quote_sources(version) or quote_sources(version, "source")
                     if key == "history":
                         item["reason"] = version.get("reason") or None
+                        if version.get("conflicts"):
+                            item["conflicts"] = entry_view(
+                                "decision", {"conflicts": version["conflicts"]}, full
+                            )["conflicts"]
                         if full:
-                            item["change_sources"] = quote_sources(version, "change_sources")
+                            item["change_sources"] = quote_sources(
+                                version, "change_sources"
+                            ) or quote_sources(version, "change_source")
                     rendered.append(item)
                 data[key] = rendered
     elif kind == "experience":

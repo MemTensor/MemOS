@@ -442,13 +442,13 @@ class FakeProjectDB(BaseProjectDB):
 
     def search_entries_by_embedding(
         self, cur, space_ids, query_vec, *, filters=None, top_k=None, per_topic=6,
-        topic_ids=None, entry_types=None, conversation_id=None,
+        per_unfiled_space=None, topic_ids=None, entry_types=None, conversation_id=None,
     ):  # fmt: skip
         raise NotImplementedError
 
     def search_entries_by_fulltext(
         self, cur, space_ids, query_text, *, filters=None, top_k=None, per_topic=6,
-        topic_ids=None, entry_types=None, conversation_id=None,
+        per_unfiled_space=None, topic_ids=None, entry_types=None, conversation_id=None,
     ):  # fmt: skip
         raise NotImplementedError
 

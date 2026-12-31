@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
+from contextvars import ContextVar
 from hashlib import blake2b
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
@@ -10,14 +11,48 @@ from uuid import uuid4
 from memos.project_dbs import sql
 from memos.project_dbs.exceptions import LeaseLostError
 
-from .add_store import json_value, load_episode, read_space
+from .add_merge import StaleSnapshot
+from .add_store import json_value, load_episode, lock_batch_jobs, read_space
+from .config import s4_settings
 from .entry_budget import MAX_SECONDS
+from .entry_conflicts import lock_space
+from .entry_routing import retain_pending_routes
 
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
     from memos.configs.project_db import PostgresProjectDBConfig
+
+
+_session: ContextVar[tuple[str, Any, int, int] | None] = ContextVar(
+    "formation_session", default=None
+)
+
+
+def check_formation_session(space: str, *, cur: Any | None = None) -> None:
+    """Fence pooled writes to the original backend, even if another worker now owns the key."""
+    active = _session.get()
+    if active is None:
+        # Detached work invoked directly without a scan has only its own durable lease.
+        return
+    expected, conn, pid, key = active
+    if expected != space:
+        raise StaleSnapshot("Formation session belongs to another Space")
+    if cur is None:
+        try:
+            with conn.cursor() as cursor:
+                check_formation_session(space, cur=cursor)
+        except conn.Error as exc:
+            raise StaleSnapshot("Formation session disconnected") from exc
+        return
+    # A single bigint advisory key occupies the high/low OIDs, with objsubid=1.
+    cur.execute(
+        sql.FORMATION_SESSION_HELD,
+        (pid, (key >> 32) & 0xFFFFFFFF, key & 0xFFFFFFFF),
+    )
+    if not cur.fetchone():
+        raise StaleSnapshot("Formation session lost its Space lock")
 
 
 @contextmanager
@@ -49,14 +84,18 @@ def formation_session(config: PostgresProjectDBConfig, space_id: str) -> Iterato
     ) as conn:
         conn.autocommit = True
         with conn.cursor() as cur:
-            cur.callproc("pg_try_advisory_lock", (key,))
-            (acquired,) = cur.fetchone()
+            if conn.server_version >= 140000:
+                cur.execute(sql.KEEP_FORMATION_SESSION)
+            cur.execute(sql.TRY_FORMATION_SESSION, (key,))
+            pid, acquired = cur.fetchone()
+        token = _session.set((space_id, conn, pid, key))
         try:
             yield acquired
         finally:
+            _session.reset(token)
             if acquired:
-                # Confirm release before the next caller tries the same Space.
-                with conn.cursor() as cur:
+                # A disconnected backend already released the lock. Preserve the original error.
+                with suppress(psycopg2.Error), conn.cursor() as cur:
                     cur.callproc("pg_advisory_unlock", (key,))
 
 
@@ -64,6 +103,7 @@ class FormationRun:
     def __init__(self, store: Any, plan: dict):
         self.store = store
         self.space = plan["space_id"]
+        self._batch = plan
         self.attachment = plan["attachment"]
         self.owner = self.attachment["owner"]
         self.token = str(uuid4())
@@ -90,6 +130,7 @@ class FormationRun:
         if len(members) < 2:
             return []
         parts = []
+        accepted = {}
         for eid in sorted(members):
             row = load_episode(cur, eid, lock=True)
             if not row or row["space_id"] != self.space:
@@ -104,6 +145,14 @@ class FormationRun:
             part = {
                 **plan,
                 "assignments": assignments,
+                **{
+                    field: {
+                        did: draft
+                        for did, draft in plan.get(field, {}).items()
+                        if draft["episode_id"] == eid
+                    }
+                    for field in ("s4_conflicts", "s4_committed")
+                },
                 "staged_updates": [u for u in plan["staged_updates"] if u["episode_id"] == eid],
                 "attachment": {
                     "owner": eid,
@@ -113,7 +162,9 @@ class FormationRun:
                     ],
                 },
             }
+            retain_pending_routes(part)
             _plan_view(part)
+            accepted[eid] = row["accept_time"]
             parts.append(part)
         if not parts:
             return []
@@ -125,11 +176,17 @@ class FormationRun:
                 sql.MERGE_ORGANIZE_RESULT,
                 (json_value({"formation_plan": part, "formation_run": state}), attachment["owner"]),
             )
-        return parts
+        # Split plans share one S4 handoff. Match the durable queue tie-break
+        # so a follower cannot miss its one isolated attempt before its head runs.
+        return sorted(
+            parts, key=lambda p: (accepted[p["attachment"]["owner"]], p["attachment"]["owner"])
+        )
 
     def claim(self, force: bool) -> tuple[dict | None, str | None]:
         with self.store.transaction() as cur:
-            scope = read_space(cur, self.space, lock=True)
+            scope = lock_space(cur, self.space, self.owner, "formation_claim", shared=True)
+            lock_batch_jobs(cur, self.space, self.owner, self._batch)
+            check_formation_session(self.space, cur=cur)
             owner = load_episode(cur, self.owner, lock=True)
             if not scope or not owner or owner["space_id"] != self.space:
                 return None, "FORMATION_REJECTED"
@@ -139,10 +196,17 @@ class FormationRun:
             plan = data.get("formation_plan")
             if not plan or plan["attachment"] != self.attachment:
                 return None, "FORMATION_CONFLICT"
-            now = scope["commit_clock"].timestamp()
+            cur.execute(sql.CURRENT_TIME)
+            now = cur.fetchone()["current_time"].timestamp()
+            self.claimed_at = now
             state = data.get("formation_run") or {}
             if state.get("key") != self.attachment["key"]:
                 state = {"key": self.attachment["key"], "records": {}, "failures": 0}
+            # Legacy counters mixed version conflicts, claims and provider
+            # errors. They are not evidence that an operation has timed out.
+            if state.get("reason") == "VERSION_CONFLICT" and not state.get("operation_limits"):
+                state["failures"] = 0
+            state["operation_limits"] = True
             self.state = state
             expired = bool(state.get("token"))
             if expired:
@@ -159,11 +223,11 @@ class FormationRun:
             if (
                 state["failures"] >= 2
                 and not state.get("expired")
+                and "provider_deadline" not in state
                 and state.get("reason")
                 in {
                     "PREPARE_FAILED",
                     "MODEL_CALL_FAILED",
-                    "VERSION_CONFLICT",
                     "FORMATION_REJECTED",
                 }
             ):
@@ -176,6 +240,14 @@ class FormationRun:
                         self._write(cur)
                     return None, state["reason"]
                 state.update(failures=2)
+                state.pop("provider_deadline", None)
+            if self.hot or any(not a.get("overview_done") for a in plan.get("assignments", [])):
+                cur.execute(
+                    sql.FORMATION_EDIT_READY,
+                    (self.space, self.owner, self.owner),
+                )
+                if not cur.fetchone():
+                    return None, "HOT_QUEUE_WAIT" if self.hot else "OVERVIEW_QUEUE_WAIT"
             state.pop("expired", None)
             state.update(token=self.token, until=now + MAX_SECONDS + 15)
             self._write(cur)
@@ -183,6 +255,7 @@ class FormationRun:
 
     def _check(self, cur: Any) -> None:
         cur.execute(sql.lock_add_job(), (self.owner,))
+        check_formation_session(self.space, cur=cur)
         cur.execute(
             sql.FORMATION_HELD, (self.owner, self.space, self.attachment["key"], self.token)
         )
@@ -195,9 +268,22 @@ class FormationRun:
             self.state["records"].update(delta)
             self._write(cur)
 
-    def release(self, reason: str, *, terminal: bool = False, deferred: bool = False) -> None:
+    def release(
+        self, reason: str, *, terminal: bool = False, deferred: bool = False, outage: bool = False
+    ) -> None:
         with self.store.transaction() as cur:
             self._check(cur)
+            deferred = deferred or reason in {"VERSION_CONFLICT", "HOT_QUEUE_WAIT"}
+            # A provider outage says nothing about individual inputs. Preserve
+            # the batch and its checkpoints instead of isolating its members.
+            if outage:
+                until = self.state.setdefault(
+                    "provider_deadline", self.claimed_at + s4_settings().provider_timeout_seconds
+                )
+                terminal = self.claimed_at >= until
+                deferred = not terminal
+            elif reason != "POOL_BUSY":
+                self.state.pop("provider_deadline", None)
             count = self.state["failures"] + int(not deferred)
             self.state.update(reason=reason, token=None, failures=3 if terminal else count)
             self._write(cur)
@@ -206,38 +292,32 @@ class FormationRun:
 class FormationPlanning:
     """Coordinate the model call before a persisted assignment has an owner."""
 
-    def __init__(self, store: Any, space: str, staged: list[dict], version: int):
+    def __init__(self, store: Any, space: str, staged: list[dict]):
         from .entry_checkpoint import digest
 
         self.store = store
         self.space = space
-        self.version = version
         self.owner = staged[0]["id"]
-        self.key = digest([version, sorted(ep["id"] for ep in staged)])
+        self.key = digest(sorted(ep["id"] for ep in staged))
         self.token = str(uuid4())
 
-    def claim(self, force: bool, *, prior: int = 0) -> str | None:
+    def claim(self) -> str | None:
         with self.store.transaction() as cur:
-            scope = read_space(cur, self.space, lock=True)
+            scope = read_space(cur, self.space, lock=True, shared=True)
+            check_formation_session(self.space, cur=cur)
             row = load_episode(cur, self.owner, lock=True)
-            if (
-                not scope
-                or not row
-                or scope["formation_version"] != self.version
-                or row["outcome"] != "staged"
-            ):
+            if not scope or not row or row["outcome"] != "staged":
                 return "FORMATION_CONFLICT"
             progress = row["organize_result"].get("formation_planning") or {}
-            now = scope["commit_clock"].timestamp()
+            cur.execute(sql.CURRENT_TIME)
+            now = cur.fetchone()["current_time"].timestamp()
             if progress.get("token") and progress["until"] > now:
                 return "FORMATION_RUNNING"
-            # A changed batch must not reset this owner's exhausted budget.
-            self.failures = progress.get("failures", 0) + int(bool(progress.get("token")))
-            self.failures = max(prior, self.failures)
-            if self.failures >= 3:
-                if not force:
-                    return "FORMATION_MODEL_UNAVAILABLE"
-                self.failures = 2
+            # Count abandoned calls only for this exact batch. Old singletons
+            # and a new selection must not share their retry budget.
+            self.failures = 0
+            if progress.get("key") == self.key:
+                self.failures = progress.get("failures", 0) + int(bool(progress.get("token")))
             cur.execute(
                 sql.MERGE_ORGANIZE_RESULT,
                 (
@@ -259,28 +339,52 @@ class FormationPlanning:
     def attach(self, plan: dict) -> dict:
         """Fence the planning owner, which can differ from the first assigned Episode."""
         from .add_attachment import attach_plan
-        from .add_merge import StaleSnapshot
 
         with self.store.transaction() as cur:
-            read_space(cur, self.space, lock=True)
-            cur.execute(sql.lock_add_job(), (self.owner,))
-            cur.execute(sql.PLANNING_HELD, (self.owner, self.space, self.token))
-            if not cur.fetchone():
-                raise StaleSnapshot("Formation planning lost ownership")
-            return attach_plan(cur, plan)
+            attached = attach_plan(cur, plan, planning=(self.owner, self.token))
+            check_formation_session(self.space, cur=cur)
+            return attached
 
-    def finish(self, success: bool) -> None:
-        state = (
-            {}
-            if success
-            else {
-                "formation_planning": {
-                    "key": self.key,
-                    "reason": "MODEL_CALL_FAILED",
-                    "failures": self.failures + 1,
+    def defer(self, staged: list[dict], reason: str) -> None:
+        """Rotate the entire batch once, preserving the drafts even after repeated outages."""
+        from .add_commit import _advance_formation, _fence, _staged_episodes, _write_staged_updates
+
+        changes = {
+            "space_id": self.space,
+            "staged_updates": [
+                {
+                    "episode_id": ep["id"],
+                    "expected_updated_at": ep["updated_at"],
+                    "status": "active",
+                    "attempts": ep["staged_attempts"] + 1,
+                    "reason": reason,
+                    "deferred": True,
                 }
+                for ep in staged
+            ],
+        }
+        with self.store.transaction() as cur:
+            scope = lock_space(cur, self.space, self.owner, "formation_defer", shared=True)
+            scoped = _staged_episodes(cur, changes)
+            check_formation_session(self.space, cur=cur)
+            cur.execute(sql.PLANNING_HELD, (self.owner, self.space, self.token))
+            if not scope or not cur.fetchone():
+                raise StaleSnapshot("Formation planning lost ownership")
+            for row in scoped.values():
+                _fence(scope, row["accept_time"])
+            now = scope["commit_clock"]
+            _write_staged_updates(cur, changes, scoped, {}, now)
+            _advance_formation(cur, self.space, now)
+
+    def finish(self, retry_reason: str | None = None) -> None:
+        """Release our token. Only a retryable planning error consumes the call budget."""
+        state = {}
+        if retry_reason:
+            state["formation_planning"] = {
+                "key": self.key,
+                "reason": retry_reason,
+                "failures": self.failures + int(retry_reason != "POOL_BUSY"),
             }
-        )
         with self.store.transaction() as cur:
             cur.execute(sql.lock_add_job(), (self.owner,))
             cur.execute(sql.FINISH_PLANNING, (json_value(state), self.owner, self.token))

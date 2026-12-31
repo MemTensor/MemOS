@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from memos.project_memory import config
+
 from .add_algorithm import _terms
 from .decision_evidence import decision_text
 
@@ -19,7 +21,7 @@ def entry_text(draft: dict) -> str:
 
 
 # Only a directly shared entry can be replicated. Scores alone never authorize fan-out.
-_SHARED_CONFIDENCE = 0.90
+_SHARED_CONFIDENCE = config.SHARED_ENTRY_CONFIDENCE
 
 
 _Candidates = dict[str, tuple[dict, list[dict]]]
@@ -185,6 +187,26 @@ def record_scores(plan: dict, topic_id: str, scores: dict) -> set[str]:
     collected = plan.setdefault("route_scores", {})
     # A retry for a stale header must not replace an earlier score.
     collected.setdefault(topic_id, scores)
+    return _resolve_routes(plan, pending, collected)
+
+
+def retain_pending_routes(plan: dict) -> None:
+    """A pruned or isolated plan can wait only for its surviving multi-Topic drafts."""
+    if not plan.get("pending_routes"):
+        return
+    targets = {a["topic"]["id"] for a in plan["assignments"]}
+    pending = set(plan["pending_routes"]) & entry_candidates(plan["assignments"]).keys()
+    scores = {
+        tid: {did: value for did, value in rows.items() if did in pending}
+        for tid, rows in plan.get("route_scores", {}).items()
+        if tid in targets
+    }
+    plan["route_scores"] = scores
+    # Deleting a target may itself make every remaining score available.
+    _resolve_routes(plan, pending, scores)
+
+
+def _resolve_routes(plan: dict, pending: set[str], collected: dict) -> set[str]:
     candidates = entry_candidates(plan["assignments"])
     ready = {
         did: candidate

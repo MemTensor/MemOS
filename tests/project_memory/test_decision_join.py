@@ -5,7 +5,7 @@ from unittest.mock import Mock
 import pytest
 
 from memos.project_memory.add_index import index_changeset
-from memos.project_memory.add_merge import StaleSnapshot, prepare_merge
+from memos.project_memory.add_merge import prepare_merge
 from memos.project_memory.add_store import json_value
 from memos.project_memory.decision_status import judge_batch
 from memos.project_memory.judge import Answer, ModelError
@@ -26,16 +26,17 @@ def embed(texts):
     return [[1.0, 0.0, 0.0] for _ in texts]
 
 
-def member(store, space, name, day, text):
+def member(store, space, name, day, text, *, user=None):
+    user = user or name
     plan = db.stage(store, space, name, day, text)
     draft = plan["staging_episode"]["drafts"][0]
-    draft["authors"] = [name]
+    draft["authors"] = [user]
     with store.transaction() as cur:
         cur.execute(
             """UPDATE add_jobs SET drafts=%s, user_id=%s,
             organize_result=jsonb_set(organize_result,'{task_owners,task,user_id}',%s)
             WHERE episode_id=%s""",
-            (json_value([draft]), name, json_value(name), name),
+            (json_value([draft]), user, json_value(user), name),
         )
     plan["staging_episode"] = store.load_episode(name)
     return plan
@@ -77,9 +78,7 @@ def test_confirmations_preserve_one_id_across_sessions_retries_and_replacement(
         )
     stale = prepare(c)
     db.commit(store, first)
-    with pytest.raises(StaleSnapshot):
-        db.commit(store, stale)
-    db.commit(store, prepare(c))
+    assert not db.commit(store, stale).get("entries_failed")
     with store.transaction(readonly=True) as cur:
         cur.execute("SELECT * FROM project_entries WHERE space_id=%s", (space,))
         (row,) = cur.fetchall()
@@ -127,7 +126,9 @@ def test_confirmations_preserve_one_id_across_sessions_retries_and_replacement(
 def test_same_batch_confirmation_is_not_inserted_or_embedded_twice(setup, monkeypatch):
     store, plan = _same_batch_plan(setup, monkeypatch, True, RULE, "Confirmed. " + RULE)
     hub = Mock()
-    hub.write.return_value = {"actions": [db.change("d0", "active"), join("d1", "d0")]}
+    hub.write.return_value = {
+        "actions": [dict(db.change("d0", "active"), write_type="create"), join("d1", "d0")]
+    }
     from memos.project_memory.entry_checkpoint import checkpoints
     from memos.project_memory.entry_groups import refresh_candidates
 
@@ -154,7 +155,6 @@ def test_same_batch_confirmation_is_not_inserted_or_embedded_twice(setup, monkey
         [join("n", "n")],
         [join("n", "missing")],
         [join("n", "a"), join("n", "a")],
-        [join("n", "c")],
         [db.change("a", "archived", "n"), join("n", "a")],
         [db.change("n", "active"), join("a", "n")],
         [join("n", "unselected")],
@@ -260,9 +260,8 @@ def test_reject_ambiguous_legacy_and_mixed_responses():
         assert hub.write.call_count == 2
 
 
-def test_concurrent_join_conflict_names_only_the_persisted_target(setup, monkeypatch):
+def test_concurrent_join_appends_both_confirmations(setup, monkeypatch):
     from memos.project_memory.entry_groups import refresh_candidates
-    from memos.project_memory.entry_progress import _failed_drafts
 
     monkeypatch.setenv("PROJECT_MEMORY_DECISION_SELECT", "false")
     monkeypatch.setenv("PROJECT_MEMORY_DECISION_STATUS_TOP_K", "0")
@@ -281,8 +280,144 @@ def test_concurrent_join_conflict_names_only_the_persisted_target(setup, monkeyp
 
     first, second = prepare("first"), prepare("second")
     db.commit(store, first)
-    failures = db.commit(store, second)["entries_failed"]
-    assert failures[0]["entry_ids"] == target
-    assert _failed_drafts(second, failures) == [
-        {"draft_id": "second", "kind": "decision", "reason": "version_conflict"}
+    assert not db.commit(store, second).get("entries_failed")
+    with store.transaction(readonly=True) as cur:
+        cur.execute("SELECT user_ids, extra FROM project_entries WHERE id=%s", (target[0],))
+        row = cur.fetchone()
+    assert row["user_ids"][-2:] == ["first", "second"]
+    assert row["extra"]["item_version"] == 1
+
+
+@pytest.mark.parametrize("invalid", ["cycle", "objection", "resolution", "orphan"])
+def test_unsafe_join_retries_instead_of_losing_the_ruling(invalid):
+    hub = Mock()
+    old = [
+        db.event("root", 1),
+        dict(db.event("vote", 2, 2), parent_decision_id="root"),
+        db.event("unrelated", 1),
     ]
+    new = [db.event("ruling", 3), db.event("other", 4)]
+    target = {"objection": "vote", "orphan": "past"}.get(invalid, "root")
+    if invalid == "objection":
+        old[1]["parent_decision_id"] = "missing"
+    if invalid == "orphan":
+        old.append(dict(db.event("past", 1, 1), parent_decision_id="missing"))
+    actions = [join("ruling", target), dict(db.change("other", "active"), write_type="create")]
+    if invalid == "cycle":
+        actions.append(db.change("root", "archived", "ruling"))
+    matches = None
+    if invalid == "resolution":
+        matches = {"ruling": [{"id": "root", "pending": True}]}
+    selection = (
+        {"selection": {"ruling": "matched", "ruling:root": "resolve:root.c1"}} if matches else {}
+    )
+    hub.write.side_effect = [
+        {"actions": actions, **selection},
+        {
+            **selection,
+            "actions": [
+                db.change("root", "archived", "ruling"),
+                *([db.change("vote", "archived", "ruling")] if invalid != "objection" else []),
+                dict(db.change("ruling", "active"), write_type="overwrite"),
+            ],
+        },
+    ]
+    changes = judge_batch(hub, old, new, history_matches=matches, isolate_actions=True)
+    assert hub.write.call_count == 2
+    retry = hub.write.call_args.args[2]
+    assert retry["new_decisions"] == new[:1]
+    assert "overwrite" in retry["validation_error"]
+    assert changes["other"]["status"] == changes["ruling"]["status"] == 0
+    assert changes["ruling"]["write_type"] == "overwrite"
+    assert changes["root"]["status"] == 1
+    if invalid == "objection":
+        assert "vote" not in changes
+    else:
+        assert changes["vote"]["status"] == 1
+    assert "unrelated" not in changes
+
+
+def test_join_on_objection_with_bad_selection_can_retry_as_support():
+    hub = Mock()
+    old = [db.event("root", 1), dict(db.event("vote", 2, 2), parent_decision_id="root")]
+    hub.write.side_effect = [
+        {
+            "selection": {"n": "matched", "n:vote": "join:vote.c1"},
+            "actions": [join("n", "vote")],
+        },
+        {
+            "selection": {"n": "matched", "n:root": "join:root.c1"},
+            "actions": [join("n", "vote")],
+        },
+    ]
+    changes = judge_batch(
+        hub,
+        old,
+        [db.event("n", 3)],
+        isolate_actions=True,
+        history_matches={"n": [{"id": "root", "pending": True}]},
+    )
+    assert hub.write.call_count == 2
+    assert changes["n"]["join"] == "vote"
+
+
+def test_join_new_objection_in_same_batch_requires_live_parent():
+    hub = Mock()
+    hub.write.return_value = {
+        "actions": [join("support", "vote"), db.change("vote", "conflict", "root")]
+    }
+    new = [db.event("vote", 2), db.event("support", 3)]
+    result = judge_batch(hub, [db.event("root", 1)], new)
+    assert result["support"]["join"] == "vote"
+    assert result["vote"]["status"] == 2
+
+
+@pytest.mark.parametrize("targets", [("a",), ("b", "a")])
+def test_all_join_batch_must_retry_with_a_surviving_root(targets):
+    hub = Mock()
+    new = [db.event(key, i) for i, key in enumerate("ab"[: len(targets)], 1)]
+    hub.write.side_effect = [
+        {"actions": [join(row["id"], target) for row, target in zip(new, targets, strict=True)]},
+        {"actions": [*db.active([], "a"), *[join(row["id"], "a") for row in new[1:]]]},
+    ]
+    changes = judge_batch(hub, [], new, isolate_actions=True)
+    assert hub.write.call_count == 2
+    assert changes["a"]["status"] == 0
+    if len(targets) == 2:
+        assert changes["b"] == {"join": "a"}
+
+
+@pytest.mark.parametrize(
+    ("existing", "incoming", "retry"),
+    [
+        ("Timeout 75 seconds", "Team approved 90 seconds", True),
+        ("Timeout 75 seconds", "Team approved 1.5 minutes", True),
+        ("Timeout 90 seconds", "I agree with 90000 ms", False),
+        ("Timeout 90 seconds", "I agree", False),
+        ("Timeout 90 seconds", "Keep 90 seconds, reject 75 seconds", False),
+    ],
+)
+def test_join_checks_a_single_explicit_duration_before_appending(existing, incoming, retry):
+    hub = Mock()
+    hub.write.side_effect = [
+        {"actions": [join("n", "root")]},
+        {
+            "actions": [
+                db.change("root", "archived", "n"),
+                dict(db.change("n", "active"), write_type="overwrite"),
+            ]
+        },
+    ]
+    changes = judge_batch(
+        hub,
+        [dict(db.event("root", 1), content=existing)],
+        [dict(db.event("n", 2), content=incoming)],
+        isolate_actions=True,
+    )
+    assert hub.write.call_count == (2 if retry else 1)
+    if retry:
+        assert "overwrite" in hub.write.call_args.args[2]["validation_error"]
+        assert changes["root"]["status"] == 1
+        assert changes["n"]["write_type"] == "overwrite"
+    else:
+        assert changes == {"n": {"join": "root"}}

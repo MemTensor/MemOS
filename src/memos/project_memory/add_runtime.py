@@ -4,52 +4,62 @@ Acceptance (`add_acceptance`) stores the messages and opens or closes Episodes; 
 Episodes wait in `add_jobs` at stage 1 and the Add queue (`add_queue`, one Worker per stage)
 claims and runs them stage by stage: S1 segment, S2 extract, S3 topics, S4 entries. The timer
 closes due Episodes (`close_due_episodes`) and scans for Spaces whose completed staged
-Episodes reach the count or time threshold. `flush` closes a Space's open Episodes now,
+Episodes reach the count or time threshold. Committing a cold-start staged Episode also
+wakes Formation for its Space between scans. `flush` closes a Space's open Episodes now,
 and forces Formation on ready work without waiting for the entire Space (dev and eval).
 
 The queue and the timer run only in processes with
 PROJECT_MEMORY_ADD_WORKER on (the default). Quiet-Space Formation runs one at a time per Space
-across processes, with formation_version still checked at commit.
+across processes under a session advisory lock.
 """
 
 from __future__ import annotations
 
-import os
 import threading
 import time
 
-from dataclasses import dataclass, replace
+from collections import OrderedDict
+from dataclasses import replace
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
 from memos.context.context import model_log_context
 from memos.llms.usage import EMBEDDING, expect_usage
 from memos.log import get_logger
-from memos.project_dbs.exceptions import LeaseLostError, ProjectDBError
+from memos.project_dbs.exceptions import LeaseLostError
+from memos.project_dbs.pool import is_pool_busy, wait_for_capacity
+from memos.project_memory import config
 
 from .add_acceptance import AddAcceptance
 from .add_algorithm import (
     FORMATION_BATCH_SIZE,
-    formation_due,
+    due_formation_batch,
+    formation_threshold,
     organize_staged,
-    recall_formation_candidates,
 )
-from .add_attachment import pending_formation_plans, pending_formation_spaces, refresh_topic_plan
+from .add_attachment import pending_formation_plans, pending_formation_spaces
 from .add_attachments import AttachmentParser
 from .add_commit import DraftWitnessError, EpisodeFenceError, commit_formation
-from .add_index import index_changeset
-from .add_merge import StaleSnapshot, attach_metadata, prepare_merge
+from .add_merge import StaleSnapshot
 from .add_queue import AddQueue, QueueSettings
 from .add_queue.recovery import AddRecovery
 from .add_queue.steps import EntryStep, ExtractStep, SegmentStep, StepContext, TopicStep
+from .add_queue.steps.topics import recall_topic_snapshot
 from .add_vectors import SourceVectors
+from .config import RuntimeSettings, s4_settings
 from .entry_budget import guarded
 from .entry_checkpoint import checkpoints
-from .entry_groups import refresh_candidates
-from .entry_hot import acquire, carry_deferred, queues
+from .entry_conflicts import conflict_expired, emit, retry_reason, wait_events
+from .entry_hot import acquire, queues
 from .entry_publish import prepare_entries
-from .formation_run import FormationPlanning, FormationRun, formation_session
-from .judge import ModelError
+from .entry_retry import failure_reason, request_outage
+from .formation_run import (
+    FormationPlanning,
+    FormationRun,
+    check_formation_session,
+    formation_session,
+)
+from .judge import ModelError, ModelRequestError
 
 
 if TYPE_CHECKING:
@@ -63,50 +73,31 @@ if TYPE_CHECKING:
     from .judge import ModelHub
 
 logger = get_logger(__name__)
+_PLANNING_RETRIES = config.FORMATION_PLANNING_RETRIES
 
 
-def _formation_result(results: list[dict]) -> dict[str, Any]:
+def _formation_result(results: list[dict], *, isolated: bool = False) -> dict[str, Any]:
     """Keep the last batch's status and all committed receipts, even on partial failure."""
     if len(results) == 1:
         return results[0]
     completed = [r for r in results if r["ran"]]
     if not completed:
         return results[-1]
-    # A quarantined member does not invalidate committed siblings.
-    last = next((r for r in reversed(results) if not r.get("exhausted")), completed[-1])
+    # A retrying isolated member cannot hide successful siblings. A flush
+    # over successive pages must still expose a failure on its final page.
+    last = (
+        completed[-1]
+        if isolated
+        else next((r for r in reversed(results) if not r.get("exhausted")), completed[-1])
+    )
     return {
         **last,
-        "formation_version": completed[-1]["formation_version"],
         "staged": sum(r["staged"] for r in completed),
         "topic_ids": sorted({tid for r in completed for tid in r["topic_ids"]}),
         "created_topic_ids": sorted({tid for r in completed for tid in r["created_topic_ids"]}),
         "moved": {eid: tid for r in completed for eid, tid in r["moved"].items()},
         "rejected": [item for r in completed for item in r["rejected"]],
     }
-
-
-@dataclass(frozen=True)
-class RuntimeSettings:
-    """PROJECT_MEMORY_<NAME> environment variables; the queue's are QueueSettings."""
-
-    scan_seconds: int = 60
-    formation_count: int = 5
-    formation_interval: int = 1800
-    input_budget: int = 12_000
-    experience_extra_budget: int = 2_048
-
-    @classmethod
-    def from_env(cls) -> RuntimeSettings:
-        return cls(
-            **{
-                name: type(default)(os.getenv(f"PROJECT_MEMORY_{name.upper()}", str(default)))
-                for name, default in vars(cls()).items()
-            }
-        )
-
-    def __post_init__(self) -> None:
-        if min(vars(self).values()) <= 0:
-            raise ValueError("Project memory runtime limits must be positive")
 
 
 class EpisodeAddRuntime:
@@ -134,12 +125,14 @@ class EpisodeAddRuntime:
         # Acceptance reads the database clock after locking the Spaces, so its
         # timestamps are ordered with clears even when the worker clock drifts.
         self.acceptance = AddAcceptance(store, db=db)
-        # Row vectors and turn vectors: written right after acceptance; the timer retries
-        # what is still pending.
+        # Project rows immediately. Project a Turn only once it is sealed.
+        # The timer picks up expired Turns as well as retries.
         self.vectors = SourceVectors(store, db, self.embedder, hub=hub)
         # Images and files of accepted messages: parsed in the background after acceptance
         # and, for any still pending, at the start of S2; a parse rewrites its placeholder row.
-        self.attachments = AttachmentParser(store, image=image_parser, file=file_parser)
+        self.attachments = AttachmentParser(
+            store, image=image_parser, file=file_parser, on_parsed=self.vectors.write
+        )
         self.context = StepContext(
             store,
             hub,
@@ -149,6 +142,7 @@ class EpisodeAddRuntime:
             experience_extra_budget=self.settings.experience_extra_budget,
             clock=lambda: self.now(),
             attachments=self.attachments,
+            on_cold_staged=self._notify_formation,
         )
         self.steps = [
             SegmentStep(db, self.context),
@@ -161,6 +155,8 @@ class EpisodeAddRuntime:
         self._stopped = threading.Event()
         self._thread: threading.Thread | None = None
         self._formation_thread: threading.Thread | None = None
+        self._formation_ready = threading.Condition()
+        self._formation_pending: OrderedDict[str | None, None] = OrderedDict()
         self._formation_locks: dict[str, threading.Lock] = {}
         self._backoff: dict[str, float] = {}  # space -> monotonic time Formation may run again
         self._guard = threading.Lock()
@@ -194,7 +190,8 @@ class EpisodeAddRuntime:
                 "status": "completed",
             }
         accepted = self.acceptance.accept(request)
-        self._after_commit(accepted)
+        with model_log_context(task_id=accepted.task_id):
+            self._after_commit(accepted)
         return {
             "success": True,
             "task_id": accepted.task_id,
@@ -207,7 +204,7 @@ class EpisodeAddRuntime:
         returns), then their pending attachments go to the background parser."""
         if accepted.rows:
             try:
-                self.vectors.write(accepted.rows)
+                self.vectors.write(accepted.rows, previous_turn=accepted.previous_turn)
             except Exception as exc:
                 logger.warning("Project row vectors stay pending (%s)", type(exc).__name__)
         pending = sorted(
@@ -235,6 +232,10 @@ class EpisodeAddRuntime:
         if self._thread is not None:
             return
         self._stopped.clear()
+        self._formation_thread = threading.Thread(
+            target=self._formation_scan, name="project-add-formation", daemon=True
+        )
+        self._formation_thread.start()
         self.queue.start()
         self._thread = threading.Thread(
             target=self._run_timer, name="project-add-timer", daemon=True
@@ -242,7 +243,10 @@ class EpisodeAddRuntime:
         self._thread.start()
 
     def stop(self) -> None:
-        self._stopped.set()
+        with self._formation_ready:
+            self._stopped.set()
+            self._formation_pending.clear()
+            self._formation_ready.notify_all()
         self.attachments.close()  # pending parses resume at S2
         self.queue.stop()  # waits for the jobs in hand
         if self._thread:
@@ -257,7 +261,7 @@ class EpisodeAddRuntime:
         while not self._stopped.is_set():
             try:
                 self.acceptance.close_due()
-                self._start_formation_scan()
+                self._notify_formation()
                 self.recovery.warn_if_blocked()
             except Exception as exc:
                 logger.warning("Project Add timer will retry (%s)", type(exc).__name__)
@@ -268,40 +272,88 @@ class EpisodeAddRuntime:
                 logger.warning("Project row vectors will retry (%s)", type(exc).__name__)
             self._stopped.wait(self.settings.scan_seconds)
 
-    def _start_formation_scan(self) -> None:
-        """Run quiet-Space Formation beside the timer so closing never waits on it."""
-        if self._formation_thread is not None and self._formation_thread.is_alive():
-            return
-        self._formation_thread = threading.Thread(
-            target=self._formation_scan, name="project-add-formation", daemon=True
-        )
-        self._formation_thread.start()
+    def _notify_formation(self, space_id: str | None = None) -> None:
+        """Queue a Space after S4 or a periodic scan (None), coalescing pending requests."""
+        with self._formation_ready:
+            if self._formation_thread is None or self._stopped.is_set():
+                return
+            self._formation_pending[space_id] = None
+            self._formation_ready.notify()
 
     def _formation_scan(self) -> None:
+        # Process new S4 notifications between Spaces of an ongoing periodic scan.
+        periodic: OrderedDict[str, None] = OrderedDict()
+        # Retry a contended wakeup on this thread, without blocking unrelated
+        # Spaces or consuming a model attempt. Values are (deadline, backoff).
+        busy: dict[str, tuple[float, float]] = {}
+        # A slow scan may outlive stop's join timeout. Only the current thread may dequeue.
+        while self._formation_thread is threading.current_thread():
+            with self._formation_ready:
+                if self._stopped.is_set():
+                    return
+                timeout = None
+                if busy:
+                    first = min(busy, key=lambda key: busy[key][0])
+                    timeout = busy[first][0] - time.monotonic()
+                    if timeout <= 0:
+                        self._formation_pending[first] = None
+                pending = self._formation_pending or periodic
+                if not pending:
+                    self._formation_ready.wait(timeout)
+                    continue
+                # Remove before checking: an S4 arriving during the check queues a new pass.
+                space_id, _ = pending.popitem(last=False)
+                notified = pending is self._formation_pending and space_id is not None
+                if space_id is None and periodic:
+                    # During an ongoing scan a tick advances one Space, even under S4 load.
+                    space_id, _ = periodic.popitem(last=False)
+                    notified = space_id in self._formation_pending
+                    self._formation_pending.pop(space_id, None)
+            if space_id is not None:
+                periodic.pop(space_id, None)
+                _, delay = busy.pop(space_id, (0, 0))
+                result = self._check_formation(space_id)
+                if (notified or delay) and result and result.get("reason") == "FORMATION_RUNNING":
+                    delay = min(2 * delay or 1, self.settings.scan_seconds)
+                    busy[space_id] = (time.monotonic() + delay, delay)
+            else:
+                try:
+                    periodic = self._formation_spaces()
+                except Exception as exc:
+                    logger.warning("Project Add Formation scan will retry (%s)", type(exc).__name__)
+
+    def _check_formation(self, space_id: str) -> dict[str, Any] | None:
         try:
-            self.form_due_spaces()
+            return self.form_space(space_id)
         except Exception as exc:
-            logger.warning("Project Add Formation scan will retry (%s)", type(exc).__name__)
+            # Store trouble is usually transient: retry after a few scans.
+            self._back_off(space_id, self.settings.scan_seconds * 5)
+            logger.warning(
+                "Project Add Formation for a quiet Space backs off (%s)", type(exc).__name__
+            )
+            return None
 
     # ---------- quiet-Space Formation ----------
+    def _formation_spaces(self) -> OrderedDict[str, None]:
+        # An interrupted Formation may have attached its last staged Episode already.
+        try:
+            with wait_for_capacity(s4_settings().pool_wait_seconds):
+                pending_spaces = pending_formation_spaces(self.store)
+                staged_spaces = self.store.staged_space_ids()
+        except Exception as exc:
+            if is_pool_busy(exc):
+                return OrderedDict()
+            raise
+        return OrderedDict.fromkeys([*pending_spaces, *staged_spaces])
+
     def form_due_spaces(self) -> list[dict[str, Any]]:
         """Resume interrupted Formation and run batches due by count or elapsed time."""
         results = []
-        # An interrupted Formation may have attached its last staged Episode already.
-        pending_spaces = pending_formation_spaces(self.store)
-        for space_id in dict.fromkeys([*pending_spaces, *self.store.staged_space_ids()]):
+        for space_id in self._formation_spaces():
             if self._stopped.is_set():
                 break
-            try:
-                result = self.form_space(space_id)
-            except Exception as exc:
-                # Store trouble is usually transient: retry after a few scans.
-                self._back_off(space_id, self.settings.scan_seconds * 5)
-                logger.warning(
-                    "Project Add Formation for a quiet Space backs off (%s)", type(exc).__name__
-                )
-                continue
-            if result["ran"]:
+            result = self._check_formation(space_id)
+            if result and result["ran"]:
                 results.append(result)
         return results
 
@@ -329,8 +381,8 @@ class EpisodeAddRuntime:
         """Resume pending work or organize staged Episodes. A flush covers all ready batches.
 
         A nonblocking session lock covers recovery and every page while Episode commits keep going;
-        the commit locks the Space row and rechecks every version it relies on. A forced run
-        (flush) ignores back-off and the interval, and does not age staged Episodes.
+        the commit rechecks the staged rows and lease. A forced run ignores back-off and
+        the interval. Only an exhausted batch consumes an attempt during a flush.
         """
         outcome: dict[str, Any] = {"space_id": space_id, "ran": False}
         if not force and self._backing_off(space_id):
@@ -342,7 +394,8 @@ class EpisodeAddRuntime:
             with formation_session(self.db.config, space_id) as acquired:
                 if not acquired:
                     return {**outcome, "reason": "FORMATION_RUNNING"}
-                return self._form_locked(space_id, force=force)
+                with wait_for_capacity(s4_settings().pool_wait_seconds):
+                    return self._form_locked(space_id, force=force)
         finally:
             planning.release()
 
@@ -351,42 +404,83 @@ class EpisodeAddRuntime:
         results = []
         try:
             resumed = set()
+            waiting = False
             for plan in pending_formation_plans(self.store, space_id):
                 result = self._complete_formation(plan, force=force)
                 results.append(result)
+                # Discovery order need not match edit FIFO. A later plan may
+                # be the very owner needed to unblock the current one.
+                if result.get("reason") in {"HOT_QUEUE_WAIT", "OVERVIEW_QUEUE_WAIT", "POOL_BUSY"}:
+                    waiting = True
+                    continue
                 if not result["ran"] and not result.get("exhausted"):
                     return _formation_result(results)
                 resumed.update(u["episode_id"] for u in plan["staged_updates"])
+            # Never plan a new batch over the pending assignments.
+            if waiting:
+                return _formation_result(results)
             if not force and any(r["ran"] for r in results):
+                # Recovery used this pass. A new S4 wakeup may have been
+                # the reason we resumed the older plan in the first place.
+                self._notify_formation(space_id)
                 return _formation_result(results)
 
             space = self.store.read_space(space_id)
             if space:
-                for page in self._formation_batches(space_id, resumed, force=force):
+                for page in self._formation_batches(space, resumed, force=force):
+                    if not page:
+                        results.append({**outcome, "reason": "NOT_DUE"})
+                        break
+                    check_formation_session(space_id)
                     result = self._form_batch(space, page, force=force)
                     results.append(result)
+                    if (
+                        not force
+                        and (result["ran"] or result.get("deferred"))
+                        and len(page) == FORMATION_BATCH_SIZE
+                        and space["staged_since_last_formation"]
+                        > sum(ep["awaiting_formation"] for ep in page)
+                    ):
+                        # S4 wakeups for this Space coalesce. Yield the lock and
+                        # recheck the next page without waiting for the timer.
+                        self._notify_formation(space_id)
                     if not result["ran"]:
                         if result.get("exhausted"):
                             continue
                         break
-                    # Keep the original version fence, advanced by our own commits only.
-                    space = {**space, "formation_version": result["formation_version"]}
         except StaleSnapshot:
             self._back_off(space_id, self.settings.scan_seconds * 5)
             results.append({**outcome, "reason": "FORMATION_CONFLICT"})
         except (EpisodeFenceError, DraftWitnessError):
             self._back_off(space_id)
             results.append({**outcome, "reason": "FORMATION_REJECTED"})
+        except Exception as exc:
+            if not is_pool_busy(exc):
+                raise
+            results.append({**outcome, "reason": "POOL_BUSY", "exhausted": False})
         return _formation_result(results) if results else {**outcome, "reason": "NO_STAGED"}
 
     def _formation_batches(
-        self, space_id: str, resumed: set[str], *, force: bool
+        self, space: dict, resumed: set[str], *, force: bool
     ) -> Iterator[list[dict]]:
+        """No pages means no staged work. An empty page means the queue is not due."""
+        space_id = space["id"]
         if not force:
+            now = self.now()
+            new = space["staged_since_last_formation"]
+            recent = self.store.recent_episode_count(space_id, now) if new else 0
+            early = 0 < new < formation_threshold(space, self.settings.formation_count, recent)
             if staged := self.store.read_staged(
-                space_id, limit=FORMATION_BATCH_SIZE, background=True
+                space_id, limit=FORMATION_BATCH_SIZE, background=True, prioritize_fresh=early
             ):
-                yield staged
+                yield due_formation_batch(
+                    space,
+                    staged,
+                    now,
+                    recent_episodes=recent,
+                    formation_count=self.settings.formation_count,
+                    formation_interval=self.settings.formation_interval,
+                )
             return
         # Snapshot IDs once. Moving a page changes offsets, and unclustered
         # Episodes stay at the front. Never hold a transaction across model calls.
@@ -394,119 +488,117 @@ class EpisodeAddRuntime:
         for start in range(0, len(ids), FORMATION_BATCH_SIZE):
             page = ids[start : start + FORMATION_BATCH_SIZE]
             staged = self.store.read_staged(space_id, limit=len(page), episode_ids=page)
-            # A manual retry is allowed, but never mix an exhausted input
-            # back into an otherwise healthy page.
-            held = [
-                ep
-                for ep in staged
-                if ep["organize_result"].get("formation_planning", {}).get("failures", 0) >= 3
-            ]
-            if ready := [ep for ep in staged if ep not in held]:
-                yield ready
-            for ep in held:
-                yield [ep]
+            if staged:
+                yield staged
 
-    def _form_batch(
-        self, space: dict, staged: list[dict], *, force: bool, isolated: bool = False
-    ) -> dict[str, Any]:
+    def _form_batch(self, space: dict, staged: list[dict], *, force: bool) -> dict[str, Any]:
         space_id = space["id"]
         outcome = {"space_id": space_id, "ran": False}
         now = self.now()
-        if (
-            not force
-            and not isolated
-            and not formation_due(
-                space,
-                staged,
-                now,
-                recent_episodes=self.store.recent_episode_count(space_id, now),
-                formation_count=self.settings.formation_count,
-                formation_interval=self.settings.formation_interval,
-            )
-        ):
-            return {**outcome, "reason": "NOT_DUE"}
-        intake = FormationPlanning(self.store, space_id, staged, space["formation_version"])
-        if reason := intake.claim(force, prior=2 if isolated else 0):
-            return {**outcome, "reason": reason}
-        if intake.failures >= 2 and len(staged) > 1:
-            intake.finish(True)
-            results = []
-            for episode in staged:
-                result = self._form_batch(space, [episode], force=force, isolated=True)
-                results.append(result)
-                if result["ran"]:
-                    space = {**space, "formation_version": result["formation_version"]}
-                elif not result.get("exhausted"):
-                    break
-            return _formation_result(results)
 
         def prepare():
-            candidates, titles = self.store.read_candidate_snapshot(
-                staged, recall_formation_candidates
-            )
+            candidates, titles, counts = recall_topic_snapshot(self.context, staged)
             return organize_staged(
                 self.hub,
                 staged,
                 space,
                 candidates=candidates,
                 existing_titles=titles,
+                topic_counts=counts,
                 now=now,
                 count_attempt=not force,
             )
 
-        success = False
-        try:
-            plan = guarded(prepare, lambda: None, 120)
-            if plan["formation"] is None:
-                raise ModelError("Formation unavailable")
-            if plan["assignments"]:
+        # Retry the same page under the Space lock. Each call gets a fresh
+        # deadline and lease. Only the final outcome touches the staged queue.
+        for attempt in range(_PLANNING_RETRIES + 1):
+            intake = FormationPlanning(self.store, space_id, staged)
+            if reason := intake.claim():
+                return {**outcome, "reason": reason}
+            retry_reason = None
+            try:
+                if intake.failures > _PLANNING_RETRIES:
+                    raise ModelError("Formation planning budget exhausted")
+                with model_log_context(episode_id=intake.owner, attempt=str(intake.failures)):
+                    plan = guarded(prepare, lambda: None, 120)
+                if plan["formation"] is None:
+                    raise ModelError("Formation unavailable")
+                if not plan["assignments"]:
+                    result = self._complete_formation(plan, force=force, planning=intake)
+                    if result.get("reason") == "POOL_BUSY":
+                        retry_reason = "POOL_BUSY"
+                    return result
                 plan = intake.attach(plan)
-            success = True
-        except DraftWitnessError:
-            # A missing source belongs to this input. Do not interrupt the
-            # remaining isolated attempts or the next page at the retry limit.
-            if intake.failures < 2:
-                raise
-            return {**outcome, "reason": "FORMATION_REJECTED", "exhausted": True}
-        except (ModelError, TimeoutError):
-            exhausted = intake.failures + 1 >= 3
-            if not exhausted:
-                self._back_off(space_id)
-            logger.warning("Formation planning failed attempt=%d", intake.failures + 1)
-            return {**outcome, "reason": "FORMATION_MODEL_UNAVAILABLE", "exhausted": exhausted}
-        finally:
-            intake.finish(success)
+                break
+            except Exception as exc:
+                if is_pool_busy(exc):
+                    retry_reason = "POOL_BUSY"
+                    return {**outcome, "reason": "POOL_BUSY", "exhausted": False}
+                if isinstance(exc, DraftWitnessError):
+                    reason = "FORMATION_REJECTED"
+                elif isinstance(exc, ModelError | TimeoutError):
+                    reason = "FORMATION_MODEL_UNAVAILABLE"
+                else:
+                    raise
+                logger.warning(
+                    "Formation planning failed attempt=%d reason=%s", attempt + 1, reason
+                )
+                if max(attempt, intake.failures) >= _PLANNING_RETRIES:
+                    intake.defer(staged, reason)
+                    return {**outcome, "reason": reason, "deferred": True}
+                retry_reason = reason
+            finally:
+                intake.finish(retry_reason)
         return self._complete_formation(plan, force=force)
 
-    def _prepare_formation(self, plan: dict) -> dict:
-        if plan.get("attachment"):
-            plan = refresh_topic_plan(self.store, plan, embedder=self.embedder)
-            plan = attach_metadata(self.hub, plan)
-        changeset = index_changeset(
-            prepare_merge(self.hub, plan, store=self.store, embedder=self.embedder),
-            self.embedder,
-            self.store.dim,
-            model_id=self.embedding_model_id,
-            cache=self.context.projection_cache,
-        )
-        refresh_candidates(self.store, changeset)
-        return changeset
+    def _complete_formation(
+        self, plan: dict, *, force: bool = False, planning: FormationPlanning | None = None
+    ) -> dict[str, Any]:
+        check_formation_session(plan["space_id"])
+        try:
+            with wait_for_capacity(s4_settings().pool_wait_seconds):
+                return self._run_formation(plan, force=force, planning=planning)
+        except Exception as exc:
+            if not is_pool_busy(exc):
+                raise
+            # No ownership was granted, or the database was still full at
+            # release. A later scan rechecks the actual lease in storage.
+            return {
+                "space_id": plan["space_id"],
+                "ran": False,
+                "reason": "POOL_BUSY",
+                "exhausted": False,
+            }
 
-    def _complete_formation(self, plan: dict, *, force: bool = False) -> dict[str, Any]:
+    def _run_formation(
+        self, plan: dict, *, force: bool, planning: FormationPlanning | None = None
+    ) -> dict[str, Any]:
         outcome = {"space_id": plan["space_id"], "ran": False}
+        ctx = replace(
+            self.context, embedder=self.embedder, embedding_model_id=self.embedding_model_id
+        )
         if not plan.get("attachment"):
-            committed = commit_formation(self.store, self._prepare_formation(plan))
+            if planning is None:
+                raise StaleSnapshot("Missing Formation planning claim")
+            changeset = prepare_entries(ctx, plan)
+            changeset["planning_owner"] = planning.owner
+            changeset["planning_token"] = planning.token
+            check_formation_session(plan["space_id"])
+            committed = commit_formation(self.store, changeset)
         else:
             run = FormationRun(self.store, plan)
             plan, reason = run.claim(force)
             if run.split:
                 return _formation_result(
-                    [self._complete_formation(p, force=force) for p in run.split]
+                    [self._complete_formation(p, force=force) for p in run.split], isolated=True
                 )
             if reason:
                 return {**outcome, "reason": reason, "exhausted": run.state.get("failures", 0) >= 3}
-            terminal = deferred_only = False
+            terminal = deferred_only = outage = False
             deferred = []
+            phase = "prepare"
+            run.state.pop("failure_phase", None)
+            run.state.pop("error_type", None)
             try:
                 if not acquire(
                     self.store,
@@ -517,59 +609,76 @@ class EpisodeAddRuntime:
                     plan=plan,
                     deferred=deferred,
                 ):
-                    run.release("VERSION_CONFLICT", deferred=True)
+                    run.release("HOT_QUEUE_WAIT", deferred=True)
                     return {**outcome, "reason": "FORMATION_RUNNING"}
-                with checkpoints(run.state["records"], run.persist):
+                with (
+                    model_log_context(episode_id=run.owner, attempt=str(run.state["failures"])),
+                    checkpoints(run.state["records"], run.persist),
+                ):
                     changeset = guarded(
-                        lambda: prepare_entries(
-                            replace(
-                                self.context,
-                                embedder=self.embedder,
-                                embedding_model_id=self.embedding_model_id,
-                            ),
-                            plan,
-                            self._prepare_formation,
-                            run=run,
-                        ),
+                        lambda: prepare_entries(ctx, plan, run=run, deferred=deferred),
                         lambda: None,
                         120,
                     )
                 changeset["formation_token"] = run.token
                 changeset["hot_until"] = run.hot_until
-                carry_deferred(changeset, deferred)
+                phase = "commit"
+                check_formation_session(run.space)
                 committed = commit_formation(self.store, changeset)
+                emit(wait_events(changeset, changeset.get("deferred_failures", [])))
                 if committed.get("remaining_plan"):
-                    deferred_only = bool(
-                        deferred
-                        and not committed.get("pending_overviews")
-                        and all(f.get("deferred") for f in committed["entries_failed"])
-                    )
-                    reason = (
-                        "MODEL_CALL_FAILED"
-                        if committed.get("metadata_failed") or changeset.get("model_failures")
-                        else "VERSION_CONFLICT"
-                    )
+                    reason = retry_reason(committed, committed["entries_failed"])
+                    outage = request_outage(committed["entries_failed"])
+                    deferred_only = reason in {
+                        "HOT_QUEUE_WAIT",
+                        "OVERVIEW_QUEUE_WAIT",
+                        "VERSION_CONFLICT",
+                    }
+                    if reason == "SNAPSHOT_CHANGED":
+                        terminal = (
+                            committed["snapshot_exhausted"] and not committed["entries_failed"]
+                        )
+                        deferred_only = not terminal
             except LeaseLostError:
                 return {**outcome, "reason": "FORMATION_CONFLICT"}
             except StaleSnapshot:
-                reason = "VERSION_CONFLICT"
+                reason = "SNAPSHOT_CHANGED"
+                started = run.state.setdefault(
+                    "s4_started_at", plan.get("s4_started_at", run.claimed_at)
+                )
+                retries = run.state.get("snapshot_attempts", 0)
+                run.state["snapshot_attempts"] = retries + 1
+                terminal = conflict_expired(started, run.claimed_at, retries, s4_settings())
+                deferred_only = not terminal
             except (EpisodeFenceError, DraftWitnessError):
                 reason = "FORMATION_REJECTED"
                 terminal = True
-            except (ModelError, TimeoutError):
-                reason = "MODEL_CALL_FAILED"
-            except (ConnectionError, ProjectDBError):
-                reason = "STORE_UNAVAILABLE"
             except Exception as exc:
-                logger.warning("Formation preparation failed (%s)", type(exc).__name__)
-                reason = "PREPARE_FAILED"
+                if is_pool_busy(exc):
+                    reason = "POOL_BUSY"
+                    deferred_only = True
+                else:
+                    reason = failure_reason(exc)
+                    outage = isinstance(exc, ModelRequestError)
+                    run.state.update(failure_phase=phase, error_type=type(exc).__name__)
             finally:
                 queues.release(run.space, run.token)
             if reason:
-                run.release(reason, terminal=terminal, deferred=deferred_only)
-                logger.warning(
-                    "Formation failed reason=%s attempt=%d", reason, run.state["failures"]
-                )
+                try:
+                    run.release(reason, terminal=terminal, deferred=deferred_only, outage=outage)
+                except LeaseLostError:
+                    # Only the current owner may record a retry or a failure.
+                    return {**outcome, "reason": "FORMATION_CONFLICT"}
+                if not deferred_only and not outage:
+                    logger.warning(
+                        "Formation failed reason=%s attempt=%d episode_id=%s space_id=%s phase=%s error_type=%s",
+                        reason,
+                        run.state["failures"],
+                        run.owner,
+                        run.space,
+                        phase,
+                        run.state.get("error_type"),
+                    )
                 return {**outcome, "reason": reason, "exhausted": run.state["failures"] >= 3}
         return {
             **outcome,
@@ -588,6 +697,10 @@ class EpisodeAddRuntime:
         workers and can be picked up by a later flush once staged.
         """
         closed = self.acceptance.close_open(space_id, conversation_id)
+        try:
+            self.vectors.flushed(closed)
+        except Exception as exc:
+            logger.warning("Flushed Turn vectors stay pending (%s)", type(exc).__name__)
         deadline = time.monotonic() + wait_seconds
         while True:
             pending = self.store.unfinished_episode_ids(space_id)

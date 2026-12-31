@@ -66,17 +66,15 @@ class ReviewHub(Writer):
         return {"reviews": list(reversed(reviews))}
 
 
-@pytest.mark.parametrize("lang", ["zh", "en"])
-def test_no_standalone_lookup_knowledge(lang):
-    prompt = experience.prompt({"experience_limit": "100"}, lang)
+def test_no_standalone_lookup_knowledge():
+    prompt = experience.prompt({"experience_limit": "100"})
     assert "保留能省去重复搜索" not in prompt
     assert "save repeated searches" not in prompt
-    assert ("项目知识不能单独成卡" if lang == "zh" else "No standalone project knowledge") in prompt
+    assert "No standalone project knowledge" in prompt
 
 
-@pytest.mark.parametrize("lang", ["zh", "en"])
-def test_step_verdict_only_schema(lang):
-    prompt = experience_review.prompt(lang)
+def test_step_verdict_only_schema():
+    prompt = experience_review.prompt()
     schema, _ = json.JSONDecoder().raw_decode(prompt[prompt.index('{"reviews"') :])
     assert schema["reviews"][0]["step_checks"] == [{"step": 1, "status": "supported"}]
 
@@ -172,11 +170,14 @@ def test_a_negative_step_still_rejects_the_draft(change):
         lambda rows: rows[0]["step_checks"][0].update(step=2),
     ],
 )
-def test_invalid_review_is_retryable_and_reuses_window_checkpoint(change):
+def test_invalid_review_is_retryable_and_reuses_window_checkpoint(change, caplog):
+    caplog.set_level("INFO")
     hub = ReviewHub([_draft("a", "检查响应头。", "检查响应头")], change)
     saved = []
     with pytest.raises(ModelError):
         extract_episode(hub, {"id": "ep"}, _messages(), on_window=saved.append)
+    assert f"scope={SCOPE}" in caplog.text and "field=reviews" in caplog.text
+    assert "category=validation" in caplog.text and "检查响应头" not in caplog.text
     hub.change = None
     result = extract_episode(hub, {"id": "ep"}, _messages(), checkpoint=saved[-1])
     assert len(result["drafts"]) == 1
@@ -210,7 +211,7 @@ def test_review_does_not_lose_a_clipped_source_or_reintroduce_its_full_body():
     ]
     # In storage content has already been shortened to the per-entry limit.
     draft["content"] = "检查响应头"
-    assert review_drafts(hub, [draft], rows, [], 300, "zh") == [draft]
+    assert review_drafts(hub, [draft], rows, [], 300) == [draft]
     (sent,) = hub.inputs(SCOPE)
     assert "x" * 1500 not in json.dumps(sent)
 
@@ -232,7 +233,7 @@ def test_attachment_evidence_and_review_batch_boundaries():
             "attachments": [{"text": "Check headers"}],
         }
     ]
-    assert review_drafts(hub, drafts, rows, [], 12000, "en") == drafts
+    assert review_drafts(hub, drafts, rows, [], 12000) == drafts
     assert [len(batch["drafts"]) for batch in hub.inputs(SCOPE)] == [3, 1]
     assert all(p.startswith("[system]") for p in hub.prompts)
 

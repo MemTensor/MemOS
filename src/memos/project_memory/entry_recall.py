@@ -1,13 +1,14 @@
-"""S4 条目侧召回：在一个 Space 的所有 Topic 上为每条草稿找回可能相关的条目。
+"""S4 retrieves related entries for each draft across all Topics in a Space.
 
-timeline 不召回（它只有追加）。四路召回用 RRF（k=60）融合：
-1. FTS：草稿的 content 与 quote；
-2. 向量：草稿 content 的向量（S4 有 embedder 时；没有就跳过这一路）；
-3. anchor：条目 `extra.anchor_keys` 与草稿引用的 anchor key 的交集。anchor: 开头的 key 记 3 分，
-   其余 1 分；出现次数超过 max(3, n/3) 的 key 先剔除，它在这批条目里没有区分度；
-4. 同 Topic：条目已经挂在本 Episode 归入的 Topic 下。
+Timeline events are append-only and skip retrieval. Fuse four rankings with RRF (k=60).
+1. Full-text matches for the draft content and quote.
+2. Vector similarity to the draft content when S4 has an embedder.
+3. Shared keys between extra.anchor_keys and draft citations. Keys starting with anchor:
+   score three points and other keys score one. Ignore keys occurring more than
+   max(3, n/3) times because they do not distinguish entries in this batch.
+4. Membership in a Topic assigned to the current Episode.
 
-只召回 ACTIVE 的父行条目；决策的旧结论和冲突项跟着父行（父行在召回里，子行由读取补齐）。
+Retrieve only ACTIVE parents. Load archived decisions and conflicts with their parent.
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ from collections import defaultdict
 from typing import TYPE_CHECKING, Any, Literal
 
 from memos.project_dbs import sql
+from memos.project_memory import config
 from memos.project_memory.add_evidence import anchor_keys as anchor_keys_of
 from memos.project_memory.index import fuse_rankings
 
@@ -24,8 +26,8 @@ if TYPE_CHECKING:
     from collections.abc import Iterable
 
 
-DEFAULT_LIMIT = 12
-_ANCHOR_WEIGHT = {"anchor:": 3.0}
+DEFAULT_LIMIT = config.S4_ENTRY_RECALL_LIMIT
+_ANCHOR_WEIGHT = {"anchor:": float(config.VERIFIED_ANCHOR_WEIGHT)}
 
 
 def _query_text(draft: dict) -> str:
@@ -107,7 +109,7 @@ def _anchors(
     for row in rows:
         for key in row["keys"] or []:
             counts[key] += 1
-    common = max(3, len(rows) // 3)
+    common = max(config.ANCHOR_FREQUENCY_FLOOR, len(rows) // config.ANCHOR_FREQUENCY_DIVISOR)
     scored = []
     for row in rows:
         # The SQL overlap filter returns all of the entry's keys, including unrelated ones.

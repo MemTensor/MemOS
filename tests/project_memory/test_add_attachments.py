@@ -316,3 +316,58 @@ def test_a_last_attempt_that_died_ends_failed(add_store):
     (item,), _ = _attachments(add_store)
     assert (item["status"], item["error"]) == ("failed", "exhausted")
     assert calls == []
+
+
+@pytest.mark.parametrize("reply", ['{"private-answer"', ValueError("private-provider-message")])
+def test_vision_attachment_failures_have_a_scoped_redacted_log(reply, caplog):
+    from memos.context.context import get_model_log_fields
+
+    seen = []
+
+    class Vision(_VisionLLM):
+        def generate(self, messages, **kwargs):
+            seen.append(get_model_log_fields().copy())
+            return super().generate(messages, **kwargs)
+
+    with caplog.at_level("INFO"), pytest.raises(AttachmentParseError):
+        vision_image_parser(Vision(reply))("https://example.org/private-image", "private-context")
+    assert "private-" not in caplog.text and "ImageParser" in caplog.text
+    assert seen[0]["scope"] == "attachment.image" and not get_model_log_fields()
+
+
+def test_file_download_does_not_log_signed_url(monkeypatch, caplog):
+    from memos.context.context import get_model_log_fields
+
+    def fail(url, **kwargs):
+        raise ConnectionError(url)
+
+    monkeypatch.setattr("requests.get", fail)
+    with caplog.at_level("INFO"), pytest.raises(AttachmentParseError):
+        markdown_file_parser()("https://example.org/data?query=private-url", "sample.md")
+    assert "private-" not in caplog.text and "ConnectionError" in caplog.text
+    assert not get_model_log_fields()
+
+
+def test_attachment_write_takes_conversation_before_row_like_turn_continuation(
+    add_store, monkeypatch
+):
+    from memos.project_memory import add_attachments
+
+    _accept(add_store, IMAGE, session="chat")
+    parser, _ = _parser(add_store)
+    row_id = _placeholder_id(add_store)
+    assert parser.claim(row_id, attempt=0) == 1
+    lock = add_attachments.lock_add_key
+    checked = []
+
+    def before_lock(*args):
+        # A concurrent Add can already hold the conversation lock at this point.
+        # It must still be free to invalidate the old Turn vector on the placeholder.
+        with add_store.transaction() as other:
+            other.execute("SELECT id FROM messages WHERE id=%s FOR UPDATE NOWAIT", (row_id,))
+            checked.append(other.fetchone()["id"])
+        lock(*args)
+
+    monkeypatch.setattr(add_attachments, "lock_add_key", before_lock)
+    assert parser.finish(row_id, attempt=1, fields={"status": "done"}, text="Chart")
+    assert checked == [row_id]

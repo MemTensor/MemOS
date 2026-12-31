@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
 from memos.context.context import ContextThreadPoolExecutor
+from memos.exceptions import LLMResponseParseError
 from memos.log import get_logger
 from memos.mem_scheduler.schemas.message_schemas import ScheduleMessageItem
 from memos.mem_scheduler.schemas.task_schemas import (
@@ -17,7 +18,10 @@ from memos.mem_scheduler.schemas.task_schemas import (
     MEM_READ_TASK_LABEL,
     USER_INPUT_TYPE,
 )
-from memos.mem_scheduler.task_schedule_modules.base_handler import BaseSchedulerHandler
+from memos.mem_scheduler.task_schedule_modules.base_handler import (
+    BaseSchedulerHandler,
+    SchedulerBatchError,
+)
 from memos.mem_scheduler.utils.filter_utils import transform_name_to_key
 from memos.mem_scheduler.utils.misc_utils import is_playground_api
 from memos.memories.textual.tree import TreeTextMemory
@@ -30,6 +34,8 @@ if TYPE_CHECKING:
 
 
 class MemReadMessageHandler(BaseSchedulerHandler):
+    report_batch_failures = True
+
     @property
     def expected_task_label(self) -> str:
         return MEM_READ_TASK_LABEL
@@ -41,15 +47,22 @@ class MemReadMessageHandler(BaseSchedulerHandler):
             "[DIAGNOSTIC] mem_read_handler batch_handler called. Batch size: %s", len(batch)
         )
 
+        failed_ids: set[str] = set()
         with ContextThreadPoolExecutor(max_workers=min(8, len(batch))) as executor:
-            futures = [executor.submit(self.process_message, msg) for msg in batch]
+            futures = {executor.submit(self.process_message, msg): msg for msg in batch}
             for future in concurrent.futures.as_completed(futures):
+                msg = futures[future]
                 try:
-                    future.result()
-                except Exception as e:
-                    logger.error("Thread task failed: %s", e, stack_info=True)
+                    processed = future.result()
+                except Exception:
+                    logger.exception("Thread task failed for item %s", msg.item_id)
+                    processed = False
+                if not processed:
+                    failed_ids.add(msg.item_id)
+        if failed_ids:
+            raise SchedulerBatchError(failed_ids)
 
-    def process_message(self, message: ScheduleMessageItem):
+    def process_message(self, message: ScheduleMessageItem) -> bool:
         try:
             user_id = message.user_id
             mem_cube_id = message.mem_cube_id
@@ -61,7 +74,7 @@ class MemReadMessageHandler(BaseSchedulerHandler):
                     mem_cube_id,
                     stack_info=True,
                 )
-                return
+                return False
 
             content = message.content
             user_name = message.user_name
@@ -71,7 +84,7 @@ class MemReadMessageHandler(BaseSchedulerHandler):
 
             mem_ids = json.loads(content) if isinstance(content, str) else content
             if not mem_ids:
-                return
+                return False
 
             logger.info(
                 "Processing mem_read for user_id=%s, mem_cube_id=%s, mem_ids=%s",
@@ -83,9 +96,9 @@ class MemReadMessageHandler(BaseSchedulerHandler):
             text_mem = mem_cube.text_mem
             if not isinstance(text_mem, TreeTextMemory):
                 logger.error("Expected TreeTextMemory but got %s", type(text_mem).__name__)
-                return
+                return False
 
-            self._process_memories_with_reader(
+            processed = self._process_memories_with_reader(
                 mem_ids=mem_ids,
                 user_id=user_id,
                 mem_cube_id=mem_cube_id,
@@ -98,14 +111,18 @@ class MemReadMessageHandler(BaseSchedulerHandler):
                 user_context=user_context,
             )
 
+            if not processed:
+                return False
             logger.info(
                 "Successfully processed mem_read for user_id=%s, mem_cube_id=%s",
                 user_id,
                 mem_cube_id,
             )
 
+            return True
         except Exception as e:
             logger.error("Error processing mem_read message: %s", e, stack_info=True)
+            return False
 
     def _process_memories_with_reader(
         self,
@@ -119,7 +136,7 @@ class MemReadMessageHandler(BaseSchedulerHandler):
         info: dict | None = None,
         chat_history: list | None = None,
         user_context: UserContext | None = None,
-    ) -> None:
+    ) -> bool:
         logger.info(
             "[DIAGNOSTIC] mem_read_handler._process_memories_with_reader called. mem_ids: %s, user_id: %s, mem_cube_id: %s, task_id: %s",
             mem_ids,
@@ -134,7 +151,7 @@ class MemReadMessageHandler(BaseSchedulerHandler):
                 logger.warning(
                     "mem_reader not available in scheduler, skipping enhanced processing"
                 )
-                return
+                return False
 
             # Get the original fast memory (raw chunk) items
             memory_items = []
@@ -150,7 +167,7 @@ class MemReadMessageHandler(BaseSchedulerHandler):
 
             if not memory_items:
                 logger.warning("No valid memory items found for processing")
-                return
+                return False
 
             from memos.memories.textual.tree_text_memory.organize.manager import (
                 extract_working_binding_ids,
@@ -168,6 +185,7 @@ class MemReadMessageHandler(BaseSchedulerHandler):
             info = dict(info or {})
             is_upload_skill = info.pop("is_upload_skill", False)
 
+            degraded_ids: list[str] = []
             try:
                 processed_memories = mem_reader.fine_transfer_simple_mem(
                     memory_items,
@@ -177,10 +195,13 @@ class MemReadMessageHandler(BaseSchedulerHandler):
                     chat_history=chat_history,
                     user_context=user_context,
                     is_upload_skill=is_upload_skill,
+                    on_factual_degraded=degraded_ids.append,
                 )
+            except LLMResponseParseError:
+                raise
             except Exception as e:
                 logger.warning("%s: Fail to transfer mem: %s", e, memory_items, exc_info=True)
-                return
+                return False
 
             if processed_memories and len(processed_memories) > 0:
                 flattened_memories = []
@@ -400,6 +421,13 @@ class MemReadMessageHandler(BaseSchedulerHandler):
             if bindings_to_delete:
                 delete_ids.extend(list(bindings_to_delete))
             delete_ids = list(dict.fromkeys(delete_ids))
+            if degraded_ids:
+                # Preserve the source and working bindings for skipped windows only.
+                keep = set(degraded_ids)
+                keep.update(
+                    extract_working_binding_ids([item for item in memory_items if item.id in keep])
+                )
+                delete_ids = [mid for mid in delete_ids if mid not in keep]
             if delete_ids:
                 try:
                     if getattr(mem_reader, "memory_version_switch", "off") != "on":
@@ -439,6 +467,7 @@ class MemReadMessageHandler(BaseSchedulerHandler):
             logger.info("Remove and Refresh Memories")
             logger.debug("Finished add %s memory: %s", user_id, mem_ids)
 
+            return True
         except Exception as exc:
             logger.error(
                 "Error in _process_memories_with_reader: %s",
@@ -480,6 +509,7 @@ class MemReadMessageHandler(BaseSchedulerHandler):
                     event.task_id = task_id
                     event.status = "failed"
                     self.scheduler_context.services.submit_web_logs([event])
+            return False
 
     def _try_submit_organize_task(
         self,

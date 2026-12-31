@@ -156,9 +156,140 @@ def test_review_can_still_reject_a_relocated_draft():
     assert note["reason"] == "experience_review_facts_supported"
 
 
-@pytest.mark.parametrize("kind", ["decision", "timeline"])
-def test_other_entry_types_never_relocate_a_bad_quote(kind):
-    writer = Writer(_output(kind=kind, message_id="ask"))
-    result = extract_episode(writer, {"id": "e"}, _rows(), entry_types=[kind])
+def test_decision_never_relocates_a_bad_quote():
+    writer = Writer(_output(kind="decision", message_id="ask"))
+    result = extract_episode(writer, {"id": "e"}, _rows(), entry_types=["decision"])
     assert not result["drafts"]
     assert result["draft_notes"][0]["reason"] == "quote_not_found"
+
+
+def test_timeline_falls_back_to_the_named_message_even_when_another_matches():
+    from memos.project_memory.add_commit import _assert_witnesses
+
+    messages = _rows()
+    writer = Writer(_output(kind="timeline", message_id="ask"))
+    result = extract_episode(writer, {"id": "e"}, messages, entry_types=["timeline"])
+    (draft,) = result["drafts"]
+    (ref,) = draft["source_refs"]
+    assert ref["message_id"] == "ask"
+    assert draft["sources"][0]["message_ids"] == ["ask"]
+    assert draft["quote"] == messages[0]["content"] != QUOTE
+    assert draft["evidence"] == [{"ref": ref, "quote": draft["quote"]}]
+    assert len(writer.inputs("episode.extract.timeline")) == 1
+    _assert_witnesses(None, {"id": "e", "messages": messages, "drafts": [draft]})
+
+
+def test_regenerate_unsupported_experience_without_repeating_good_siblings():
+    first = _output(content="Skip the 900 archived records.")
+    good = _output(message_id="result", quote=RESULT, content="Verify the export row count.")[
+        "drafts"
+    ][0]
+    first["drafts"].append(good)
+    retry = _output(message_id="explain", content="Inspect archived records after the dry run.")
+    retry["drafts"].append({**good, "content": "Replace the verified sibling."})
+    writer = Writer(first, retry)
+    result = _extract(writer, _rows())
+    calls = writer.inputs("episode.extract.experience")
+    assert len(calls) == 2
+    assert [item["message_id"] for item in calls[1]["validation_errors"]["drafts"]] == ["explain"]
+    assert {d["quote"]: d["content"] for d in result["drafts"]} == {
+        QUOTE: "Inspect archived records after the dry run.",
+        RESULT: good["content"],
+    }
+    assert len(result["drafts"]) == 2 and result["dropped_drafts"] == 0
+    assert len(writer.inputs("episode.review.experience")) == 1
+
+
+@pytest.mark.parametrize(
+    "repair",
+    [
+        _output(content="Skip the 800 archived records."),
+        _output(content=QUOTE),
+        _output(content=QUOTE.rstrip(".") + "!"),
+        _output(message_id="result", quote=RESULT, content="Use another message instead."),
+        {"drafts": []},
+        {"error": "malformed"},
+    ],
+)
+def test_exhausted_experience_rewrite_never_uses_the_source_as_content(repair):
+    writer = Writer(_output(content="Skip the 900 archived records."), repair)
+    result = _extract(writer, _rows())
+    assert len(writer.inputs("episode.extract.experience")) == 3
+    assert not result["drafts"] and result["dropped_drafts"] == 1
+    assert result["draft_notes"][0]["reason"] == "unsupported_experience_content"
+    assert not writer.inputs("episode.review.experience")
+
+
+_LONG_QUOTE = "Check the archived rows. " * 11 + "Use 25 counts." + " Preserve the row counts." * 11
+
+
+class _EchoFeedback(Writer):
+    """Return the exact evidence identifier requested by the retry prompt."""
+
+    def __init__(self, first, **changes):
+        super().__init__(first)
+        self.changes = changes
+
+    def write(self, scope, prompt, inputs):
+        output = super().write(scope, prompt, inputs)
+        if scope != "episode.extract.experience" or "validation_errors" not in inputs:
+            return output
+        item = inputs["validation_errors"]["drafts"][0]
+        fixed = _output(
+            message_id=item["message_id"],
+            source_path=item["source_path"],
+            quote=item["quote"],
+            content="Verify 25 counts before exporting.",
+        )
+        fixed["drafts"][0].update(self.changes)
+        return fixed
+
+
+@pytest.mark.parametrize("path", ["/content", "/attachments/0/text"])
+def test_retry_expands_exact_bounded_feedback_before_verifying_experience(path):
+    from memos.project_memory.add_commit import _assert_witnesses
+    from memos.project_memory.add_limits import LIMITS
+
+    messages = _rows()
+    text = "Notes: " + _LONG_QUOTE
+    if path == "/content":
+        messages[-1]["content"] = text
+    else:
+        messages[-1]["attachments"] = [{"status": "done", "text": text}]
+    writer = _EchoFeedback(_output(quote=_LONG_QUOTE, content="Verify 900 counts."))
+    result = _extract(writer, messages)
+    first, retry = writer.inputs("episode.extract.experience")
+    (feedback,) = retry["validation_errors"]["drafts"]
+    assert first["episode"] == retry["episode"]
+    assert len(feedback["quote"]) == LIMITS.quote < len(_LONG_QUOTE)
+    assert "25" not in feedback["quote"]
+    (draft,) = result["drafts"]
+    assert draft["content"] == "Verify 25 counts before exporting."
+    assert draft["quote"] == _LONG_QUOTE
+    (ref,) = draft["source_refs"]
+    assert ref == {"message_id": "explain", "source_path": path, "start": 7, "end": len(text)}
+    assert result["dropped_drafts"] == 0
+    _assert_witnesses(None, {"id": "e", "messages": messages, "drafts": [draft]})
+
+
+@pytest.mark.parametrize("case", ["ambiguous", "wrong_message", "wrong_field", "unsupported"])
+def test_short_feedback_never_guesses_a_span_or_bypasses_validation(case):
+    messages = _rows()
+    messages[-1]["content"] = _LONG_QUOTE
+    first = _output(quote=_LONG_QUOTE, content="Verify 900 counts.")
+    changes = {}
+    if case == "ambiguous":
+        other = _LONG_QUOTE.replace("Use 25 counts.", "Use 35 counts.")
+        messages[-1]["content"] += "\n" + other
+        first["drafts"].append(dict(first["drafts"][0], quote=other))
+    elif case == "wrong_message":
+        changes["message_id"] = "result"
+    elif case == "wrong_field":
+        changes["source_path"] = "/attachments/0/text"
+    else:
+        changes["content"] = "Verify 800 counts."
+    writer = _EchoFeedback(first, **changes)
+    result = _extract(writer, messages)
+    assert len(writer.inputs("episode.extract.experience")) == 3
+    assert not result["drafts"] and result["dropped_drafts"] == len(first["drafts"])
+    assert not writer.inputs("episode.review.experience")

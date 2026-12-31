@@ -17,6 +17,7 @@ from memos.project_dbs.item import (
     Topic,
 )
 from memos.project_dbs.lookup import execute_lookup
+from memos.project_dbs.pool import execute_search
 from memos.project_dbs.sql import _ENTRY_COLS as _ENTRY_COLS
 from memos.project_dbs.sql import _ENTRY_NAMES, _TOPIC_NAMES
 from memos.project_dbs.sql import _TOPIC_COLS as _TOPIC_COLS
@@ -64,22 +65,41 @@ def load_children(
     children: dict[str, tuple[list, list]] = {d: ([], []) for d in decision_ids}
     if not decision_ids:
         return children
-    execute_lookup(cur, sql.decision_children(schema), (list(decision_ids),))
-    for row in cur.fetchall():
+    execute_lookup(cur, sql.decision_children(schema), (list(decision_ids),), "decision_children")
+
+    def child(row):
         data = _entry_data(row)
-        card = {
+        subject = data["extra"].get("subject")
+        return data, {
+            **data["extra"],
             "id": data["id"],
+            "subject": subject if isinstance(subject, str) else None,
             "content": data["content"],
             "chat_time": data["chat_time"],
             "user_ids": data["user_ids"],
-            **data["extra"],
             "create_time": data["create_time"],
         }
+
+    archived = {}
+    for row in cur.fetchall():
+        data, card = child(row)
         history, conflicts = children[data["parent_decision_id"]]
         if data["status"] == EntryStatus.CONFLICT:
             conflicts.append(ConflictCard.model_validate(card))
         else:
-            history.append(DecisionCard.model_validate(card))
+            version = DecisionCard.model_validate(card)
+            history.append(version)
+            archived[version.id] = version
+    if archived:
+        # History points directly to the current owner, even after another swap.
+        # Objections therefore require just one more batched lookup.
+        execute_lookup(cur, sql.decision_children(schema), (list(archived),), "history_conflicts")
+        for row in cur.fetchall():
+            data, card = child(row)
+            if data["status"] == EntryStatus.CONFLICT:
+                archived[data["parent_decision_id"]].conflicts.append(
+                    ConflictCard.model_validate(card)
+                )
     return children
 
 
@@ -119,6 +139,6 @@ def load_entries_by_id(cur: Any, entry_ids: list[str], schema: str = SCHEMA) -> 
     """Entries with children, keyed by id; unknown ids are skipped."""
     if not entry_ids:
         return {}
-    cur.execute(sql.entries_by_id(schema), (list(entry_ids),))
+    execute_search(cur, "entry_details", sql.entries_by_id(schema), (list(entry_ids),))
     rows = cur.fetchall()
     return {e.id: e for e in entries_from_rows(cur, rows, with_children=True, schema=schema)}

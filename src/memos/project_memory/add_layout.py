@@ -113,6 +113,27 @@ def current_schema(cursor: Any) -> str:
 
 
 # ---------- read: models -> Add dicts ----------
+def _decision_child(card: DecisionCard | ConflictCard, seq: int) -> dict:
+    return {
+        "id": card.id,
+        "seq": seq,
+        "content": card.content,
+        **({"subject": card.subject} if card.subject else {}),
+        "time": _iso(card.chat_time),
+        "user_ids": list(card.user_ids),
+        "source": _card_source(card.source),
+        **(
+            {"sources": [_card_source(s) for s in card.member_sources]}
+            if card.confirmations
+            else {}
+        ),
+    }
+
+
+def _conflict_items(cards: list[ConflictCard]) -> list[dict]:
+    return [_decision_child(card, seq) for seq, card in enumerate(cards, 1)]
+
+
 def _decision_item(entry: Decision) -> dict:
     extra = entry.extra.model_dump(mode="json")
     sources = extra.pop("sources", [])
@@ -131,33 +152,19 @@ def _decision_item(entry: Decision) -> dict:
         "row_version": entry.version,
         "history": [
             {
-                "id": card.id,
-                "seq": seq,
-                "content": card.content,
-                "time": _iso(card.chat_time),
-                "user_ids": list(card.user_ids),
+                **_decision_child(card, seq),
                 "reason": card.reason or "",
-                "source": _card_source(card.source),
                 **(
                     {"sources": [_card_source(s) for s in card.member_sources]}
                     if card.confirmations
                     else {}
                 ),
                 "change_source": _card_source(card.change_source),
+                **({"conflicts": _conflict_items(card.conflicts)} if card.conflicts else {}),
             }
             for seq, card in enumerate(entry.history, 1)
         ],
-        "conflicts": [
-            {
-                "id": card.id,
-                "seq": seq,
-                "content": card.content,
-                "time": _iso(card.chat_time),
-                "user_ids": list(card.user_ids),
-                "source": _card_source(card.source),
-            }
-            for seq, card in enumerate(entry.conflicts, 1)
-        ],
+        "conflicts": _conflict_items(entry.conflicts),
     }
 
 
@@ -175,6 +182,8 @@ def _experience_item(entry: Experience) -> dict:
     item = {
         **extra,
         "id": entry.id,
+        # Keep the text actually read for S4's compare-and-set, even on older cards.
+        "content": entry.content,
         "time": _iso(entry.chat_time),
         "user_ids": list(entry.user_ids),
         "sources": [_experience_evidence(s) for s in extra.get("sources") or []],

@@ -243,3 +243,36 @@ def test_malformed_jev_selection_uses_model_fallback(monkeypatch, bad_choice):
     assert selected == [history("d1")] and pending["d0"][0]["pending"]
     post.assert_called_once()
     engine.generate.assert_not_called()
+
+
+def test_selector_shows_only_explicitly_cited_versions_of_the_drafts_own_candidates():
+    alias = {"id": "d0.h1", "content": "Legacy retention period.", "referenced_by": ["d2"]}
+    hidden = {"id": "d0.h2", "content": "Another change.", "referenced_by": ["d4"]}
+    unrelated = {"id": "d1.h1", "content": "Another topic.", "referenced_by": ["d2"]}
+    old = [dict(history("d0"), history=[alias, hidden]), dict(history("d1"), history=[unrelated])]
+    hub = Mock()
+    select_decisions(hub, old, [incoming("d2"), incoming("d3")], {"d2": ["d0"], "d3": ["d0", "d1"]})
+    _, state, questions = hub.judge.call_args.args
+    citing, ordinary = state["incoming"]
+    assert citing["cited_versions"] == {"d0": [alias]}
+    assert (
+        "cited_versions" not in ordinary and "d0.h2" not in str(state) and "d1.h1" not in str(state)
+    )
+    assert "d2:d0" in questions and "d2:d0.h1" not in questions
+
+
+def test_retry_without_the_citing_draft_stops_listing_its_archived_target():
+    from memos.project_memory.decision_status import judge_batch
+    from tests.project_memory.test_decision_status import change, event
+
+    alias = dict(event("d0.h1", 1, 1), referenced_by=["d1"], parent_decision_id="d0")
+    active = dict(event("d0", 2), history=[alias])
+    hub = Mock()
+    hub.write.side_effect = [
+        {"actions": [change("d1", "join", "d0.h1"), change("d2", "broken")]},
+        {"actions": [dict(change("d2", "active"), write_type="create")]},
+    ]
+    changes = judge_batch(hub, [active], [event("d1", 3), event("d2", 4)], isolate_actions=True)
+    assert changes["d1"]["join"] == "d0.h1" and changes["d2"]["write_type"] == "create"
+    assert "history" not in hub.write.call_args.args[2]["existing_decisions"][0]
+    assert active["history"] == [alias]

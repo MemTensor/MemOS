@@ -36,8 +36,8 @@ def extract(question, reply, decision_quote, progress_quote):
         ),
     ],
 )
-def test_asking_who_approved_is_neither_a_decision_nor_progress(question, reply, span):
-    assert not extract(question, reply, question, span)
+def test_asking_who_approved_does_not_authorize_decisions(question, reply, span):
+    assert [d["kind"] for d in extract(question, reply, question, span)] == ["timeline"]
 
 
 def test_mixed_message_preserves_member_commitment_and_agent_execution():
@@ -87,8 +87,7 @@ def test_question_summary_and_reanchored_answer_are_not_confirmations():
         [row("m", "member", question), row("a", "agent", reply)],
         entry_types={"decision", "timeline"},
     )
-    assert result["extract_status"] == "skipped"
-    assert not result["drafts"]
+    assert [d["kind"] for d in result["drafts"]] == ["timeline"]
 
 
 @pytest.mark.parametrize(
@@ -130,7 +129,7 @@ def test_approval_query_does_not_hide_a_verified_deployment():
     ],
 )
 def test_indirect_approver_and_clipped_text_answers(question, reply, span):
-    assert not extract(question, reply, question, span)
+    assert [d["kind"] for d in extract(question, reply, question, span)] == ["timeline"]
 
 
 @pytest.mark.parametrize(
@@ -160,7 +159,7 @@ def test_approver_in_neighboring_clause_does_not_erase_other_progress(result, fi
 @pytest.mark.parametrize("question", ["请问谁批准的", "Can you confirm who approved the release."])
 def test_explicit_lookup_without_question_mark(question):
     answer = "Pat approved the release."
-    assert not extract(question, answer, question, answer)
+    assert [d["kind"] for d in extract(question, answer, question, answer)] == ["timeline"]
 
 
 @pytest.mark.parametrize("question", ["谁定位了该问题？", "谁定制的接口？", "谁定义的字段？"])

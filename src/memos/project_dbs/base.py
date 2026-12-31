@@ -142,7 +142,8 @@ class BaseProjectDB(ABC):
     def get_entry(self, entry_id: str, *, cur: Any | None = None) -> AnyEntry | None:
         """Read an active entry or an unresolved conflict by its own ID.
 
-        Archived decision IDs resolve to the current decision. Pass cur to reuse a read snapshot.
+        Archived decisions and their objections resolve to the current decision.
+        Pass cur to reuse a read snapshot.
 
         Returns:
             The entry with its topic_id and space_id, or None if it is missing or retired.
@@ -263,13 +264,16 @@ class BaseProjectDB(ABC):
         filters: list[TopicFilter] | None = None,
         top_k: int | None = None,
         per_topic: int = 6,
+        per_unfiled_space: int | None = None,
         topic_ids: list[str] | None = None,
         entry_types: list[str] | None = None,
         conversation_id: str | None = None,
     ) -> list[EntryHit]:
         """Entry stage of retrieval: the nearest entries, at most per_topic per topic.
 
-        Decision child rows count for their decision; retired experiences are skipped.
+        Unfiled entries share one bucket per space. Its limit defaults to per_topic
+        unless per_unfiled_space is set. Decision child rows count for their decision;
+        retired experiences are skipped.
 
         Args:
             cur: Cursor of transaction(), or None for a transaction of its own.
@@ -292,6 +296,7 @@ class BaseProjectDB(ABC):
         filters: list[TopicFilter] | None = None,
         top_k: int | None = None,
         per_topic: int = 6,
+        per_unfiled_space: int | None = None,
         topic_ids: list[str] | None = None,
         entry_types: list[str] | None = None,
         conversation_id: str | None = None,
@@ -405,7 +410,8 @@ class BaseProjectDB(ABC):
         Episode.
 
         Returns:
-            At most top_k hits by ts_rank_cd, best first; [] for blank text or no space.
+            At most top_k hits ordered by lexical relevance and distinct keyword coverage.
+            Scores remain raw ts_rank_cd values. Blank text or no space returns [].
         """
 
     @abstractmethod

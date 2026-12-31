@@ -1,18 +1,19 @@
-"""生成与判定入口。
+"""Generate text and evaluate registered Jev questions.
 
-write 用业务提示词生成结果。judge 仅接受已登记的 Jev 判断，分组缺失或失败时，
-预筛返回不确定，Topic 归属和历史筛选由调用方并入业务生成请求。
+write generates content from task prompts. When a Jev group is absent or fails,
+prefilters return unsure and callers fold Topic creation, assignment and history
+selection into generation requests.
 """
 
 from __future__ import annotations
 
 import inspect
 import json
-import logging
 import os
 import re
 import time
 
+from collections import Counter
 from collections.abc import Mapping
 from copy import copy
 from dataclasses import dataclass
@@ -21,15 +22,20 @@ from typing import Any, Protocol
 
 import requests
 
-from memos.context.context import model_log_context
+from memos.context.context import get_model_log_fields, model_log_context
 from memos.llms.usage import CHAT, expect_usage
+from memos.log import get_logger
+from memos.project_dbs.exceptions import LeaseLostError
+from memos.project_memory import config
+from memos.project_memory._input_language import INPUT_TERMS
+from memos.utils import timed_stage
 
 from .config import jev_configs
 from .entry_budget import remaining
 from .prompts import JUDGE_LLM
 
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 YES, UNSURE, NO = "yes", "unsure", "no"
 ROUTE_JEV, ROUTE_LLM = "jev", "llm"
@@ -41,9 +47,14 @@ SCOPE_GROUP: dict[str, str] = {
     "episode.boundary": "segment",
     "episode.chatter": "chatter",
     "episode.assign": "topic",
+    "episode.formation.create": "topic",
     "dec.select": "merge.decision",
     "exp.relevant": "merge.experience",
 }
+TOPIC_JEV_CONFIDENCE = config.TOPIC_JEV_CONFIDENCE
+_TOPIC_CHOICE_SCOPES = {"episode.assign", "episode.formation.create"}
+_STRICT_CHOICE_SCOPES = _TOPIC_CHOICE_SCOPES | {"dec.select"}
+
 # A group whose only purpose is saving calls must not spend one when Jev cannot answer.
 PREFILTERS = {
     "episode.switch",
@@ -52,14 +63,14 @@ PREFILTERS = {
     "exp.relevant",
 }
 # Consecutive Jev failures that open a group, and how long it stays open.
-JEV_FAILURES_BEFORE_OPEN = 3
-JEV_COOLDOWN_SECONDS = 60.0
+JEV_FAILURES_BEFORE_OPEN = config.JEV_FAILURES_BEFORE_OPEN
+JEV_COOLDOWN_SECONDS = config.JEV_COOLDOWN_SECONDS
 
 
 @dataclass
 class Answer:
     question: str
-    value: str  # noul: yes|no|unsure；choice: 选项 id
+    value: str  # noul: yes, no or unsure. choice: option ID.
     reason: str = ""
     # A choice backend may report how sure it is; absent means "confident enough to use".
     confidence: float | None = None
@@ -81,7 +92,97 @@ def answered_yes(answers: Mapping[str, Answer], key: str, *, default: bool) -> b
 
 
 class ModelError(RuntimeError):
-    """模型调用失败或输出解析不了。调度层据此把任务记为失败、可重试。"""
+    """The scheduler can retry a failed call or an unparseable response."""
+
+
+class ModelRequestError(ModelError):
+    """Provider failed before returning a model response."""
+
+
+class ModelOutputError(ModelError):
+    """A returned model response cannot be decoded safely."""
+
+
+def model_failure_category(error: ModelError | TimeoutError) -> str:
+    """Summarize model errors across stages without relying on exception messages."""
+    if isinstance(error, TimeoutError):
+        return "stage_timeout"
+    if isinstance(error, ModelOutputError):
+        return "parse"
+    if isinstance(error, ModelRequestError):
+        return "request"
+    return "validation"
+
+
+def log_model_issue(
+    scope: str,
+    category: str,
+    *,
+    action: str,
+    attempt: int = 1,
+    error: Exception | None = None,
+    field: str | None = None,
+    index: int | None = None,
+    count: int | None = None,
+) -> None:
+    """Only pass code-defined labels. Never include provider messages, answers or lease tokens."""
+    ctx = get_model_log_fields()
+    fields = {
+        "task_id": ctx.get("task_id"),
+        "episode_id": ctx.get("episode_id"),
+        "attempt": ctx.get("attempt"),
+        "field": field,
+        "index": index,
+        "count": count,
+        "error_type": type(error).__name__ if error is not None else None,
+    }
+    if isinstance(error, ModelError) and error.__traceback__:
+        location = error.__traceback__
+        while location.tb_next:
+            location = location.tb_next
+        fields.update(operation=location.tb_frame.f_code.co_name, line=location.tb_lineno)
+    if isinstance(error, json.JSONDecodeError):
+        fields.update(line=error.lineno, column=error.colno)
+    status = getattr(error, "status_code", None)
+    if status is None:
+        status = getattr(getattr(error, "response", None), "status_code", None)
+    if isinstance(status, int):
+        fields["http_status"] = status
+    timed_stage.emit_now(
+        "project_add",
+        ctx.get("scene", "add"),
+        event="model_issue",
+        scope=scope,
+        category=category,
+        action=action,
+        call_attempt=attempt,
+        **{key: value for key, value in fields.items() if value is not None},
+    )
+
+
+def request_failure_category(error: Exception) -> str:
+    timeout = (
+        isinstance(error, TimeoutError | requests.Timeout)
+        or type(error).__name__ == "APITimeoutError"
+    )
+    return "request_timeout" if timeout else "request"
+
+
+def _backend_error(
+    scope: str, err: Exception, *, parsing: bool, attempt: int = 1, retry: bool = False
+) -> ModelError:
+    if parsing:
+        category = "parse"
+        # Only our own parser exceptions carry literal, content-free details.
+        detail = str(err) if isinstance(err, ModelOutputError) else type(err).__name__
+        failure = ModelOutputError(f"{scope}: {detail}")
+    else:
+        category = request_failure_category(err)
+        failure = ModelRequestError(f"{scope}: {type(err).__name__}")
+    log_model_issue(
+        scope, category, action="retry" if retry else "propagate", attempt=attempt, error=err
+    )
+    return failure
 
 
 class Backend(Protocol):
@@ -94,7 +195,7 @@ class Backend(Protocol):
     ) -> dict[str, Any] | list[dict[str, Any]]: ...
 
 
-# ── 解析 ───────────────────────────────────────────────────────────────────
+# Response parsing
 
 
 _FENCE = re.compile(r"^```(?:json)?\s*|\s*```$", re.MULTILINE)
@@ -103,29 +204,30 @@ _FENCE = re.compile(r"^```(?:json)?\s*|\s*```$", re.MULTILINE)
 def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     fields = dict(pairs)
     if len(fields) != len(pairs):
-        raise ModelError("Duplicate Decision JSON field")
+        raise ModelOutputError("Duplicate Decision JSON field")
     return fields
 
 
 def _invalid_number(value: str) -> None:
-    raise ModelError("Non-finite Decision JSON number")
+    raise ModelOutputError("Non-finite Decision JSON number")
 
 
-def _decision_json(text: str) -> dict[str, Any]:
+def _strict_json_object(text: str, scope: str) -> dict[str, Any]:
     """Never rescue a nested answer from a truncated or ambiguous write plan."""
     body = text.strip()
     if fenced := re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", body, re.DOTALL):
         body = fenced.group(1)
     result = json.loads(body, object_pairs_hook=_unique_fields, parse_constant=_invalid_number)
     if not isinstance(result, dict):
-        raise ModelError("Expected one complete Decision JSON object")
+        label = "Formation" if scope == "episode.formation" else "Decision"
+        raise ModelOutputError(f"Expected one complete {label} JSON object")
     return result
 
 
 def parse_json(text: str) -> dict[str, Any]:
-    """从模型输出里取出第一个 JSON 对象。容忍代码围栏与前后多余文字。"""
+    """Read the first JSON object, allowing fences and surrounding prose."""
     if not text:
-        raise ModelError("模型输出为空")
+        raise ModelOutputError("Empty model output")
     body = _FENCE.sub("", text.strip())
     try:
         out = json.loads(body)
@@ -149,22 +251,25 @@ def parse_json(text: str) -> dict[str, Any]:
                     except json.JSONDecodeError:
                         break
         start = body.find("{", start + 1)
-    raise ModelError(f"模型输出不是 JSON：{text[:200]}")
+    raise ModelOutputError("Model output contains no JSON object")
 
 
 def split_prompt(prompt: str) -> tuple[str, str]:
-    """Split [system]/[user] or [系统]/[用户] templates. Unmarked text is a user message."""
+    """Split current or legacy prompt markers. Treat unmarked text as a user message."""
     if prompt.startswith("[system]\n") and "\n[user]\n" in prompt:
         system, user = prompt.removeprefix("[system]\n").split("\n[user]\n", 1)
         return system.strip(), user.strip()
-    if "[用户]" in prompt:
-        sys_part, user_part = prompt.split("[用户]", 1)
-        return sys_part.replace("[系统]", "", 1).strip(), user_part.strip()
+    legacy_user = "[" + INPUT_TERMS["user_role"] + "]"
+    if legacy_user in prompt:
+        sys_part, user_part = prompt.split(legacy_user, 1)
+        return sys_part.replace(
+            "[" + INPUT_TERMS["system_role"] + "]", "", 1
+        ).strip(), user_part.strip()
     return "", prompt.strip()
 
 
 def fill(prompt: str, placeholders: dict[str, str]) -> str:
-    """只做字面替换（提示词里有 JSON 样例，不能用 str.format）。"""
+    """Replace placeholders literally so JSON examples keep their braces."""
     out = prompt
     for k, v in placeholders.items():
         out = out.replace(k, v)
@@ -180,17 +285,17 @@ def normalize_noul(v: Any) -> str:
         v = v.get("noul", v.get("value"))
     if isinstance(v, int | float) and not isinstance(v, bool):
         return (
-            YES if v >= 0.7 else NO if v <= 0.3 else UNSURE
-        )  # Jev 类后端给概率时的初值（T1 附录 B.5）
+            YES if v >= config.JEV_YES_THRESHOLD else NO if v <= config.JEV_NO_THRESHOLD else UNSURE
+        )  # Default Jev probability thresholds (T1, appendix B.5)
     s = str(v or "").strip().lower()
-    if s in ("yes", "是", "true"):
+    if s in ("yes", INPUT_TERMS["affirmative"], "true"):
         return YES
-    if s in ("no", "否", "false"):
+    if s in ("no", INPUT_TERMS["negative"], "false"):
         return NO
     return UNSURE
 
 
-# ── 后端 ───────────────────────────────────────────────────────────────────
+# Model backends
 
 
 def _generate(llm: Any, messages: list, seconds: float | None) -> str:
@@ -219,9 +324,9 @@ def _generate(llm: Any, messages: list, seconds: float | None) -> str:
 
 
 class LLMBackend:
-    """用 MemOS 已配置的大模型答判别题、做生成。"""
+    """Use the configured MemOS model for judgments and generation."""
 
-    def __init__(self, llm: Any, retries: int = 1):
+    def __init__(self, llm: Any, retries: int = config.LLM_RETRIES):
         self.llm = llm
         self.retries = retries
 
@@ -230,30 +335,45 @@ class LLMBackend:
         if system:
             messages.append({"role": "system", "content": system})
         messages.append({"role": "user", "content": user})
-        last: Exception | None = None
+        last: ModelError | None = None
         model = getattr(getattr(self.llm, "config", None), "model_name_or_path", None)
-        strict = scope in {"dec.select", "dec.status", "episode.review.experience"}
+        strict = scope in {
+            "dec.select",
+            "dec.status",
+            "episode.review.decision",
+            "episode.review.experience",
+            "episode.formation",
+        }
         # dec.select handles its own retry. Topic retries belong to the job or background scan.
         attempts = (
             1
-            if scope in {"dec.select", "episode.assign", "episode.formation"}
+            if scope
+            in {
+                "dec.select",
+                "episode.assign",
+                "episode.formation",
+                "episode.extract.timeline",
+                "episode.review.decision",
+            }
             else self.retries + 1
         )
         bounded = remaining() is not None
         if bounded:
             strict = strict or scope in {"dec.status", "episode.metadata"}
             attempts = 1
-        for _ in range(attempts):
-            remaining()
+        for attempt in range(1, attempts + 1):
+            timeout = remaining()
+            parsing = False
             try:
                 # Backends that do not meter provider usage still count as a usage-less call.
                 with (
                     model_log_context(scope=scope),
                     expect_usage(CHAT, model if isinstance(model, str) else None),
                 ):
-                    raw = _generate(self.llm, messages, remaining())
+                    raw = _generate(self.llm, messages, timeout)
+                parsing = True
                 if strict:
-                    return _decision_json(raw)
+                    return _strict_json_object(raw, scope)
                 if scope == "exp.merge":
                     result = json.loads(
                         _FENCE.sub("", raw.strip()),
@@ -261,15 +381,19 @@ class LLMBackend:
                         parse_constant=_invalid_number,
                     )
                     if not isinstance(result, list) or not result:
-                        raise ModelError("exp.merge requires a non-empty array")
+                        raise ModelOutputError("exp.merge requires a non-empty array")
                     return result
                 return parse_json(raw)
+            except LeaseLostError:
+                raise
             except Exception as e:
-                last = e
-                logger.warning(
-                    "[ProjectMemory] %s 调用失败：%s", scope, type(e).__name__ if bounded else e
+                if parsing and scope == "episode.metadata":
+                    # The overview writer owns corrective prompts, including empty replies.
+                    raise ModelOutputError("Invalid Topic overview JSON") from None
+                last = _backend_error(
+                    scope, e, parsing=parsing, attempt=attempt, retry=attempt < attempts
                 )
-        raise ModelError(f"{scope}: {last}")
+        raise last or ModelRequestError(f"{scope}: no attempt")
 
     def answer(
         self, scope: str, state: dict[str, Any], questions: dict[str, Any]
@@ -292,13 +416,14 @@ class LLMBackend:
 
 
 class JevBackend:
-    """Jev 判定服务：`judge(scope, state, questions)` 的一次 HTTP 往返。
+    """Send a single HTTP request per judge(scope, state, questions) call.
 
-    请求 `POST {url}`：`{"model", "scope", "state", "questions"}`，`questions` 与
-    `ModelHub.judge` 的入参一致。响应 `{"answers": {q: {"noul": 0..1} 或 {"choice": id}}}`，
-    也接受 `{q: 概率}` 的扁平写法。是非题的概率按 `normalize_noul` 换成三档。
+    POST model, scope, state and questions to the configured URL. Questions use the
+    ModelHub.judge format. The answers object maps each question ID to a noul
+    probability or a choice ID. A flat mapping to probabilities also works.
+    normalize_noul converts probabilities to yes, no or unsure.
 
-    Jev 只答判定题；生成固定走大模型，所以 `generate` 一律报错。
+    Jev handles judgments only. Generation always requires the LLM.
     """
 
     def __init__(
@@ -322,25 +447,30 @@ class JevBackend:
         body: dict[str, Any] = {"scope": scope, "state": state, "questions": questions}
         if self.model:
             body["model"] = self.model
+        timeout = min(self.timeout, remaining() or self.timeout)
+        parsing = False
         try:
             response = requests.post(
                 self.url,
                 json=body,
                 headers=headers,
-                timeout=min(self.timeout, remaining() or self.timeout),
+                timeout=timeout,
             )
             response.raise_for_status()
-            if scope in {"dec.select", "episode.assign"}:
+            parsing = True
+            if scope in _STRICT_CHOICE_SCOPES:
                 payload = response.json(
                     object_pairs_hook=_unique_fields, parse_constant=_invalid_number
                 )
             else:
                 payload = response.json()
+        except LeaseLostError:
+            raise
         except Exception as exc:  # network, status, non-JSON body
-            raise ModelError(f"Jev 判定失败（{scope}）：{exc}") from exc
+            raise _backend_error(scope, exc, parsing=parsing) from None
         if not isinstance(payload, dict):
-            raise ModelError(f"Jev 判定失败（{scope}）：响应不是对象")
-        if scope in {"dec.select", "episode.assign"}:
+            raise ModelError(f"Jev judgment failed for {scope}: expected a response object")
+        if scope in _STRICT_CHOICE_SCOPES:
             answers = payload.get("answers", payload)
             if not isinstance(answers, dict):
                 raise ModelError(f"{scope} expects an answer map")
@@ -352,16 +482,16 @@ class JevBackend:
                 if choice is not None and not isinstance(choice, str):
                     raise ModelError(f"{scope} expects a string choice")
                 if (
-                    scope == "episode.assign"
+                    scope in _TOPIC_CHOICE_SCOPES
                     and isinstance(answer, dict)
                     and "confidence" in answer
                     and _confidence(answer["confidence"]) is None
                 ):
-                    raise ModelError("episode.assign invalid confidence")
+                    raise ModelError(f"{scope} invalid confidence")
         return to_answers(payload, questions)
 
     def generate(self, scope, prompt, inputs, placeholders=None):
-        raise ModelError("Jev 不做生成；生成固定走大模型")
+        raise ModelError("Generation requires the LLM backend. Jev only answers judgments.")
 
 
 def _confidence(value: Any) -> float | None:
@@ -432,7 +562,7 @@ class _Breakers:
             self._state[group] = [failures, until]
         if until:
             logger.warning(
-                "[ProjectMemory] Jev 分组 %s 连续失败 %d 次，%d 秒内改走降级",
+                "[ProjectMemory] Jev group %s failed %d consecutive times. Using fallback for %d seconds.",
                 group,
                 failures,
                 int(self.cooldown),
@@ -443,18 +573,18 @@ def _warn_legacy(*prefixes: str) -> None:
     for prefix in prefixes:
         if any(key.startswith(prefix) for key in os.environ):
             logger.warning(
-                "[ProjectMemory] %s 已不再使用：判定只走 PROJECT_MEMORY_JEV_*，"
-                "生成使用 PROJECT_MEMORY_LLM_*",
+                "[ProjectMemory] Ignoring obsolete %s. Use PROJECT_MEMORY_JEV_* for judgments "
+                "and PROJECT_MEMORY_LLM_* for generation.",
                 prefix,
             )
 
 
 class ModelHub:
-    """生成走大模型，判定按 scope 选择 Jev 分组。
+    """Generate with the LLM and route judgments to a Jev group by scope.
 
-    - `llm`：大模型（`BaseLLM.generate(messages)`）；
-    - `jev`：一个后端（所有分组共用），或 `{group: backend}`；不传时按 `jev_configs()` 构建，
-      一个分组都没有就只有大模型。
+    llm implements BaseLLM.generate(messages). jev accepts one shared backend or a
+    mapping from groups to backends. By default, use jev_configs(). When no group
+    is configured, the LLM is the only backend.
     """
 
     def __init__(self, llm: Any | None = None, jev: Any | None = None):
@@ -483,7 +613,7 @@ class ModelHub:
         self._breakers = _Breakers()
         if self.jev_backends:
             logger.info(
-                "[ProjectMemory] PROJECT_MEMORY_JEV 分组 = %s",
+                "[ProjectMemory] PROJECT_MEMORY_JEV groups = %s",
                 ", ".join(
                     f"{group}:{getattr(backend, 'model', '') or 'default'}"
                     for group, backend in sorted(self.jev_backends.items())
@@ -493,7 +623,7 @@ class ModelHub:
 
     def _require(self, b: Any) -> Any:
         if b is None:
-            raise ModelError("项目记忆没有可用的大模型：插件上下文里没有 llm")
+            raise ModelError("Project memory requires an LLM in the plugin context")
         return b
 
     def _backend_for(self, group: str | None) -> Any:
@@ -535,6 +665,13 @@ class ModelHub:
                 or answers.keys() != asked.keys()
                 or any(
                     not isinstance(a, Answer)
+                    or (
+                        scope in _TOPIC_CHOICE_SCOPES
+                        and (
+                            a.question != k
+                            or (a.confidence is not None and _confidence(a.confidence) is None)
+                        )
+                    )
                     or not isinstance(a.value, str)
                     or a.value
                     not in ((YES, NO, UNSURE) if scope in PREFILTERS else asked[k]["criteria"])
@@ -544,6 +681,13 @@ class ModelHub:
                 raise ModelError(f"{scope} requires one valid answer per question")
         except ModelError as exc:
             self._breakers.record(group, False)
+            if not isinstance(exc, ModelRequestError | ModelOutputError):
+                log_model_issue(
+                    scope,
+                    "validation",
+                    action="fallback" if scope in PREFILTERS else "propagate",
+                    error=exc,
+                )
             logger.info(
                 "[ProjectMemory] jev group=%s scope=%s model=%s ok=false ms=%d",
                 group,
@@ -554,7 +698,9 @@ class ModelHub:
             if scope not in PREFILTERS:
                 raise
             logger.warning(
-                "[ProjectMemory] %s 的 Jev 预筛失败，按不确定处理 %s", scope, type(exc).__name__
+                "[ProjectMemory] Jev prefilter failed for %s. Treating as unsure (%s)",
+                scope,
+                type(exc).__name__,
             )
             return self._fallback(scope, asked)
         self._breakers.record(group, True)
@@ -574,7 +720,45 @@ class ModelHub:
         inputs: Any | None = None,
         placeholders: dict[str, str] | None = None,
     ) -> dict[str, Any] | list[dict[str, Any]]:
-        return self._require(self.llm_backend).generate(scope, prompt, inputs, placeholders)
+        result = self._require(self.llm_backend).generate(scope, prompt, inputs, placeholders)
+        if scope == "episode.extract.decision" and isinstance(result, dict):
+            # Import here because the extraction package itself depends on ModelHub.
+            from .extract import decision
+
+            drafts = result.get("drafts")
+            if isinstance(drafts, list):
+                rules = decision.expand_rules(drafts)
+                kept, rejected = decision.filter_rules(result.get("clauses"), rules)
+                # Only log fixed reason codes and counts, never the member's text.
+                for reason, count in Counter(item["reason"] for item in rejected).items():
+                    if reason in ("execution", "other"):
+                        logger.info(
+                            "[ProjectMemory] scope=%s action=filter field=clauses reason=%s count=%d",
+                            scope,
+                            reason,
+                            count,
+                        )
+                    else:
+                        log_model_issue(
+                            scope, reason, action="filter", field="clauses", count=count
+                        )
+                # Only S2 owns retries. Pass structural errors through without
+                # copying rejected text or treating execution as a failed decision.
+                errors = []
+                for item in rejected:
+                    if item["reason"] in ("execution", "other"):
+                        continue
+                    rule = rules[item["rule_index"]]
+                    mid = rule.get("message_id") if isinstance(rule, dict) else None
+                    errors.append(
+                        {
+                            "kind": decision.KIND,
+                            "reason": "clause_" + item["reason"],
+                            "message_id": mid if isinstance(mid, str) else None,
+                        }
+                    )
+                return {"drafts": kept, "clause_errors": errors} if errors else {"drafts": kept}
+        return result
 
 
 def one(answers: dict[str, Answer], q: str) -> Answer:

@@ -1,6 +1,7 @@
 """PostgreSQL-only: the messages rows — insert, pending vectors, visibility-scoped search,
 turn search and deletion with the messages they hold."""
 
+import json
 import uuid
 
 from datetime import datetime, timezone
@@ -135,6 +136,54 @@ def test_row_vector_attempts_retry_until_three(pg_db, world):
     assert ok.id not in [x.id for x in pg_db.list_pending_message_vectors(limit=10)]
 
 
+def test_message_coverage_precedes_each_limit_but_preserves_raw_score(pg_db, world):
+    search = pg_db.search_message_rows_by_fulltext
+    with pg_db.transaction() as cur:
+        cur.execute(
+            """UPDATE project_memory.messages SET content = CASE message_seq
+               WHEN 1 THEN 'cache cache cache cache' WHEN 2 THEN 'timeout'
+               WHEN 3 THEN 'cache timeout retry' ELSE 'retry' END
+               WHERE project_id = %s""",
+            (world["p"],),
+        )
+        query = "Cache timeout retry cache"
+        # Raw ts_rank_cd alone would prefer repeated occurrences of one term.
+        for spaces in ([world["a"]], [world["a"], world["b"]]):
+            hits = search(cur, spaces, query, top_k=1)
+            assert [h.row.message_seq for h in hits] == [3]
+            assert hits[0].score == pytest.approx(0.3)
+        hits = search(cur, [world["a"], world["b"]], query)
+        assert [h.row.message_seq for h in hits] == [3, 1, 2, 4]
+        assert hits[1].score == pytest.approx(0.4)
+        assert search(cur, [world["other"]], query) == []
+
+
+def test_message_identifiers_are_alternatives_and_operators_are_literal(pg_db, world):
+    with pg_db.transaction() as cur:
+        cur.execute(
+            """UPDATE project_memory.messages SET content = CASE message_seq
+               WHEN 1 THEN 'HTTP_409' WHEN 2 THEN 'HTTP status'
+               WHEN 3 THEN 'retry' ELSE '409 status' END
+               WHERE project_id = %s""",
+            (world["p"],),
+        )
+        search = pg_db.search_message_rows_by_fulltext
+        spaces = [world["a"], world["b"]]
+        assert [h.row.message_seq for h in search(cur, spaces, "HTTP_409")] == [1]
+        hits = search(cur, spaces, "HTTP_409 retry")
+        assert {h.row.message_seq for h in hits} == {1, 3}
+        assert search(cur, spaces, "missing | !absent") == []
+
+
+def test_long_unfiltered_message_input_keeps_sql_bounded():
+    from memos.project_dbs import sql
+
+    query = " ".join(f"term{i}" for i in range(500))
+    statement, params = sql.message_hits("project_memory", ["s"], query, 20, None)
+    assert params == [["s"], "project_memory.zh", query, 20]
+    assert statement.count("plainto_tsquery") == 1
+
+
 def test_search_sees_rows_inside_an_episode_of_the_space(pg_db, world):
     hits = pg_db.search_message_rows_by_fulltext(None, [world["a"]], "rollback", top_k=10)
     # Rows 1 and 2 lie in e1; row 3 is in e2; row 4 is not in space a at all.
@@ -159,7 +208,8 @@ def test_search_sees_rows_inside_an_episode_of_the_space(pg_db, world):
     assert pg_db.search_message_rows_by_fulltext(None, [world["a"]], "  ") == []
 
 
-def test_evidence_reads_only_scan_visible_ranges(pg_db, world) -> None:
+@pytest.mark.parametrize("prefer_hash", [False, True])
+def test_evidence_reads_only_scan_visible_ranges(pg_db, world, prefer_hash) -> None:
     """A small space must not pay for the rest of a long conversation on any read."""
     from memos.project_dbs import sql
 
@@ -169,6 +219,10 @@ def test_evidence_reads_only_scan_visible_ranges(pg_db, world) -> None:
             per_loop = plan["Actual Rows"] + plan.get("Rows Removed by Filter", 0)
             rows = per_loop * plan["Actual Loops"]
         return rows + sum(scanned(child) for child in plan.get("Plans", []))
+
+    def rejected(plan: dict) -> float:
+        pairs = plan.get("Rows Removed by Join Filter", 0) * plan["Actual Loops"]
+        return pairs + sum(rejected(child) for child in plan.get("Plans", []))
 
     with pg_db.transaction() as cur:
         table = "messages"
@@ -192,17 +246,48 @@ def test_evidence_reads_only_scan_visible_ranges(pg_db, world) -> None:
         )
         cur.execute(f"ANALYZE project_memory.{table}")
         counts = {}
-        for name, query in (("text", "rollback"), ("message", vec(1.0)), ("turn", vec(1.0))):
+        # A covers two ranges in this conversation, B covers just one.
+        for name, query, expected in (
+            ("text", "rollback", {"a": 3, "b": 1}),
+            ("message", vec(1.0), {"a": 3, "b": 2}),
+            ("turn", vec(1.0), {"a": 2, "b": 1}),
+        ):
+            # A hash join can win with different table statistics. Exercise
+            # that planner preference for both vector searches.
+            if prefer_hash and name == "message":
+                cur.execute("SET LOCAL enable_nestloop = off")
+                cur.execute("SET LOCAL jit = off")
+            for space, rows in expected.items():
+                statement, params = sql.message_hits(
+                    pg_db.schema, [world[space]], query, 10, None, turns=name == "turn"
+                )
+                cur.execute("EXPLAIN (ANALYZE, FORMAT JSON, TIMING OFF) " + statement, params)
+                plan = cur.fetchone()[0][0]["Plan"]
+                assert plan["Actual Rows"] == rows
+                counts[name, space] = scanned(plan)
+        # Allow for rechecking pages and fetching the final hits, independent of CPU speed.
+        assert max(counts.values()) < 100, counts
+
+        # Once the same conversation spans many Episodes, don't compare
+        # each message against every range in the conversation.
+        cur.execute(
+            """INSERT INTO project_memory.episodes
+                   (id, space_id, conversation_key, message_seq_start, message_seq_end,
+                    first_chat_time, last_chat_time)
+               SELECT 'range-' || n, %s, %s, n * 6 - 5, n * 6, now(), now()
+               FROM generate_series(2, 1000) n""",
+            (world["a"], world["c"]),
+        )
+        cur.execute("ANALYZE project_memory.episodes")
+        for turns in (False, True):
             statement, params = sql.message_hits(
-                pg_db.schema, [world["a"]], query, 10, None, turns=name == "turn"
+                pg_db.schema, [world["a"]], vec(1.0), 10, None, turns=turns
             )
             cur.execute("EXPLAIN (ANALYZE, FORMAT JSON, TIMING OFF) " + statement, params)
             plan = cur.fetchone()[0][0]["Plan"]
-            assert plan["Actual Rows"] == (2 if name == "turn" else 3)
-            counts[name] = scanned(plan)
+            assert plan["Actual Rows"] == 10
+            assert rejected(plan) < 10_000
         cur.execute("ROLLBACK TO SAVEPOINT long_conversation")
-        # Allow for rechecking pages and fetching the final hits, independent of CPU speed.
-        assert max(counts.values()) < 100, counts
 
 
 def test_evidence_deduplicates_overlapping_spaces_before_limit(pg_db, world) -> None:
@@ -228,6 +313,133 @@ def test_evidence_deduplicates_overlapping_spaces_before_limit(pg_db, world) -> 
             hits = search(cur, spaces, query, top_k=2, filters=filters)
             assert [hit.row.message_seq for hit in hits] == expected
             assert (hits[0].space_id, hits[0].episode_id) == (world["a"], f"{world['h']}_e2")
+
+
+@pytest.mark.parametrize("turns", [False, True])
+def test_message_vector_parameter_keeps_precision_and_rejects_nonfinite_values(turns) -> None:
+    from memos.project_dbs import sql
+
+    query = vec(0.123456789012345, -1e-15)
+    _, params = sql.message_hits("project_memory", ["space"], query, 10, None, turns=turns)
+    encoded = params[-2]
+    assert json.loads(encoded) == query
+    assert not any(map(str.isspace, encoded))
+    for invalid in (float("nan"), float("inf"), -float("inf")):
+        with pytest.raises(ValueError):
+            sql.message_hits("project_memory", ["space"], vec(invalid), 10, None, turns=turns)
+
+
+def test_common_terms_bound_message_dedup_without_losing_sources(pg_db, world) -> None:
+    from memos.project_dbs import sql
+
+    spaces = [world["b"], world["a"]]
+    with pg_db.transaction() as cur:
+        # The best hit is visible twice. A row matching just the common term
+        # must still fill the next slot, with the original score and Episode.
+        cur.execute(
+            """UPDATE project_memory.messages
+               SET content = CASE WHEN message_seq = 3 THEN 'common rare' ELSE 'common' END
+               WHERE project_id = %s""",
+            (world["p"],),
+        )
+        query = "common rare"
+        search = pg_db.search_message_rows_by_fulltext
+        all_hits = search(cur, spaces, query, top_k=10)
+        assert [h.row.message_seq for h in all_hits] == [3, 1, 2, 4]
+        assert (all_hits[0].space_id, all_hits[0].episode_id) == (world["a"], f"{world['h']}_e2")
+        assert search(cur, spaces, query, top_k=2) == all_hits[:2]
+
+        statement, params = sql.message_hits(pg_db.schema, spaces, query, 2, None)
+        cur.execute("EXPLAIN (ANALYZE, FORMAT JSON, TIMING OFF) " + statement, params)
+        stack = [cur.fetchone()[0][0]["Plan"]]
+        dedup_rows = []
+        while stack:
+            node = stack.pop()
+            if node["Node Type"] == "Unique":
+                dedup_rows.append(node["Plans"][0]["Actual Rows"])
+            stack.extend(node.get("Plans", []))
+        assert dedup_rows == [2 * len(spaces)]
+
+
+def test_fulltext_keeps_cross_project_ties_in_original_order(pg_db, world) -> None:
+    # Different projects can have identical conversation, chunk and rank.
+    # Compare a finite scope with the unrestricted search over the same rows.
+    spaces = [world["a"], world["other"]]
+    with pg_db.transaction() as cur:
+        cur.execute("SAVEPOINT tied_projects")
+        cur.execute(
+            """INSERT INTO project_memory.episodes
+                (id, space_id, conversation_key, message_seq_start, message_seq_end,
+                 first_chat_time, last_chat_time)
+                VALUES (%s, %s, %s, 1, 40, now(), now())""",
+            (world["h"] + "_other", world["other"], world["c"]),
+        )
+        cur.execute(
+            """UPDATE project_memory.episodes SET message_seq_end = 40
+               WHERE space_id = %s AND message_seq_start = 3""",
+            (world["a"],),
+        )
+        cur.execute("DELETE FROM project_memory.messages WHERE project_id = %s", (world["p"],))
+        for project in (world["p"], "other_" + world["h"]):
+            pg_db.insert_messages(
+                cur, [row(project, world["c"], i, "shared") for i in range(1, 41)]
+            )
+        search = pg_db.search_message_rows_by_fulltext
+        for k in (3, 4, 7, 9):
+            expected = search(cur, None, "shared", top_k=k)
+            assert len(expected) == k
+            assert search(cur, spaces, "shared", top_k=k) == expected
+        cur.execute("ROLLBACK TO SAVEPOINT tied_projects")
+
+
+def test_vector_search_scores_each_visible_row_once_across_spaces(pg_db, world) -> None:
+    from memos.project_dbs import sql
+
+    with pg_db.transaction() as cur:
+        cur.execute(
+            """UPDATE project_memory.messages SET embedding = %s::vector,
+                   turn_embedding = %s::vector WHERE project_id = %s""",
+            (str(vec(1.0)), str(vec(1.0)), world["p"]),
+        )
+        # Count calls to the distance expression without relying on plan node names
+        # or wall time. Both spaces cover row 3, but its vector is stored only once.
+        cur.execute("SAVEPOINT scoring")
+        cur.execute("CREATE TEMP SEQUENCE scored")
+        for turns in (False, True):
+            cur.execute("ALTER SEQUENCE pg_temp.scored RESTART")
+            statement, params = sql.message_hits(
+                pg_db.schema, [world["b"], world["a"]], vec(1.0), 10, None, turns=turns
+            )
+            counted = statement.replace(
+                "%s::vector", "(CASE WHEN nextval('pg_temp.scored') > 0 THEN %s::vector END)"
+            )
+            cur.execute(counted, params)
+            assert len(cur.fetchall()) == (2 if turns else 4)
+            cur.execute("SELECT last_value FROM pg_temp.scored")
+            assert cur.fetchone()[0] == 4
+        cur.execute("ROLLBACK TO SAVEPOINT scoring")
+
+
+def test_vector_search_chooses_best_visible_turn_row_before_limit(pg_db, world) -> None:
+    spaces = [world["b"], world["a"]]
+    with pg_db.transaction() as cur:
+        # Partially backfilled and inconsistent legacy Turns still use the best
+        # visible vector. The first row in a Turn need not be its best match.
+        cur.execute(
+            """UPDATE project_memory.messages SET turn_embedding = CASE message_seq
+                    WHEN 1 THEN %s::vector WHEN 2 THEN %s::vector WHEN 4 THEN %s::vector END
+               WHERE project_id = %s""",
+            (str(vec(0.0, 1.0)), str(vec(1.0)), str(vec(0.8, 0.6)), world["p"]),
+        )
+        for scope in (spaces, None):
+            hits = pg_db.search_turns_by_embedding(cur, scope, vec(1.0), top_k=2)
+            assert [(h.row.message_seq, h.space_id) for h in hits] == [
+                (2, world["a"]),
+                (4, world["b"]),
+            ]
+            assert [h.score for h in hits] == pytest.approx([1.0, 0.8])
+        hits = pg_db.search_turns_by_embedding(cur, [world["a"]], vec(1.0), top_k=1)
+        assert [h.row.message_seq for h in hits] == [2]
 
 
 def test_turn_search_returns_one_hit_per_turn_seq(pg_db, world):

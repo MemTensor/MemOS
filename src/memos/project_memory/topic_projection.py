@@ -8,6 +8,7 @@ from memos.project_dbs.evidence import source_records
 from .add_entry_fields import experience_retired, experience_status
 from .add_evidence import timeline_order
 from .add_layout import experience_card
+from .decision_evidence import decision_subject
 from .index import Decision, Entry, Experience, Topic
 from .types import time_key
 
@@ -16,16 +17,18 @@ def _iso(value: Any) -> str:
     return value.isoformat() if isinstance(value, datetime) else str(value or "")
 
 
-def _statement(item: dict, *keys: str) -> dict:
-    data = {
+def _statement(item: dict) -> dict:
+    return {
         "content": item.get("content") or "",
         "time": _iso(item.get("time")),
         # Confirmed decisions can keep multiple sources after archival.
         "sources": source_records(item) or source_records(item, "source"),
         "user_ids": list(item.get("user_ids") or []),
     }
-    data.update({key: item[key] for key in keys if item.get(key) is not None})
-    return data
+
+
+def _decision_statement(item: dict) -> dict:
+    return {"id": item.get("id"), "subject": decision_subject(item), **_statement(item)}
 
 
 def _decision_order(item: dict) -> tuple:
@@ -51,18 +54,20 @@ def entry_snapshot(kind: str, item: dict) -> Entry | None:
     if kind == "decision":
         return Decision.model_validate(
             {
-                "id": item["id"],
-                **_statement(item, "update_time"),
+                **_decision_statement(item),
+                "update_time": item.get("update_time"),
                 "user_labels": item.get("user_labels") or {},
                 "history": [
                     {
-                        **_statement(h, "reason"),
+                        **_decision_statement(h),
+                        "reason": h.get("reason"),
+                        "conflicts": [_decision_statement(c) for c in h.get("conflicts") or []],
                         "change_sources": source_records(h, "change_source")
                         or source_records(h, "change_sources"),
                     }
                     for h in item.get("history") or []
                 ],
-                "conflicts": [_statement(c, "id") for c in item.get("conflicts") or []],
+                "conflicts": [_decision_statement(c) for c in item.get("conflicts") or []],
             }
         )
     if kind == "experience":

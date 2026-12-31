@@ -1,5 +1,5 @@
 """Bound the post-commit wait for row and turn vectors. The timer and the fast path
-claim the same turns. A slow owner may finish after Add returns, but a dropped connection
+claim row and Turn work independently. A slow owner may finish after Add returns, but a dropped connection
 or an idle transaction timeout releases its claims and prevents late writes.
 """
 
@@ -15,6 +15,7 @@ from memos.log import get_logger
 from memos.project_dbs import sql
 from memos.project_dbs.item import Message
 from memos.project_dbs.message_rows import rebuild_messages
+from memos.project_memory import config
 
 from .add_turns import EMBED_CHARS, embed_mode, turn_skeleton
 from .prompts import OUTPUT_LANGUAGE
@@ -30,7 +31,9 @@ if TYPE_CHECKING:
 
 
 logger = get_logger(__name__)
-MAX_ATTEMPTS = 3
+MAX_ATTEMPTS = config.VECTOR_ATTEMPTS
+# Each row holds one transaction-scoped advisory lock, even in a very long Turn.
+ROW_BATCH_SIZE = config.VECTOR_ROW_BATCH_SIZE
 TurnKey = tuple[str, str, int]
 _TURN_SUMMARY_PROMPT = (
     """[system]
@@ -68,11 +71,24 @@ class SourceVectors:
         capacity = getattr(store.pool, "maxconn", 8) if embedder else 8
         self._slots = BoundedSemaphore(max(1, min(4, capacity // 2)))
 
-    def write(self, rows: Sequence[Message]) -> None:
+    def write(self, rows: Sequence[Message], *, previous_turn: int | None = None) -> None:
         if self.embedder is None or not rows:
             return
         keys = sorted({(row.project_id, row.conversation_key, row.turn_seq) for row in rows})
-        self._submit(keys, foreground=True)
+        if previous_turn is not None:
+            keys.insert(0, (rows[0].project_id, rows[0].conversation_key, previous_turn))
+        row_ids = [row.id for row in rows if row.embed_status != "skipped"]
+        self._submit(keys, row_ids, foreground=True)
+
+    def flushed(self, episode_ids: list[str]) -> None:
+        """A flush can seal a Turn without submitting any new rows."""
+        if not episode_ids or self.embedder is None:
+            return
+        with self.store.transaction(readonly=True) as cur:
+            cur.execute(sql.FLUSHED_TURN_KEYS, (episode_ids,))
+            keys = [_key(row) for row in cur.fetchall()]
+        if keys:
+            self._submit(keys, [], foreground=True)
 
     def backlog(self) -> dict:
         """Count retryable row and turn projections, not copies of a turn vector."""
@@ -80,30 +96,36 @@ class SourceVectors:
             cur.execute(sql.VECTOR_BACKLOG, {"max": MAX_ATTEMPTS})
             return dict(cur.fetchone())
 
-    def backfill(self, limit: int = 100) -> int:
+    def backfill(self, limit: int = config.VECTOR_BACKFILL_TURNS) -> int:
         """Retry up to limit turns, including their pending individual rows."""
         if self.embedder is None:
             return 0
         with self.store.transaction(readonly=True) as cur:
             cur.execute(sql.PENDING_VECTOR_KEYS, {"max": MAX_ATTEMPTS, "limit": limit})
-            keys = [_key(row) for row in cur.fetchall()]
+            work = cur.fetchall()
+        keys = [_key(row) for row in work]
         if not keys:
             return 0
-        done = self._submit(keys, foreground=False)
+        row_ids = [rid for row in work for rid in row["row_ids"] or ()]
+        done = self._submit(keys, row_ids, foreground=False)
         logger.info("Project vector backfill done=%d backlog=%s", done, self.backlog())
         return done
 
-    def _submit(self, keys: list[TurnKey], *, foreground: bool) -> int:
+    def _submit(self, keys: list[TurnKey], row_ids: list[str], *, foreground: bool) -> int:
         if not self._slots.acquire(blocking=False):
             return 0
         future: Future[int] = Future()
 
         def run() -> None:
+            done = 0
             try:
-                done = self._fill(keys, foreground=foreground)
+                # Commit searchable rows before any Turn summary or embedding.
+                for start in range(0, len(row_ids), ROW_BATCH_SIZE):
+                    batch = row_ids[start : start + ROW_BATCH_SIZE]
+                    done += self._fill_rows(batch, foreground=foreground)
+                done += self._fill_turns(keys, foreground=foreground)
             except Exception as exc:
                 logger.warning("Project vectors stay pending (%s)", type(exc).__name__)
-                done = 0
             finally:
                 self._slots.release()
             future.set_result(done)
@@ -114,55 +136,81 @@ class SourceVectors:
             self._slots.release()
             raise
         try:
-            return future.result(timeout=0.25 if foreground else 30)
+            return future.result(
+                timeout=config.VECTOR_FOREGROUND_SECONDS
+                if foreground
+                else config.VECTOR_BACKGROUND_SECONDS
+            )
         except TimeoutError:
             # The owner can still finish. The timer skips it until commit or expiry.
             return 0
 
-    def _fill(self, keys: list[TurnKey], *, foreground: bool) -> int:
+    def _fill_rows(self, row_ids: list[str], *, foreground: bool) -> int:
+        with self.store.transaction() as cur:
+            cur.execute(sql.VECTOR_TIMEOUTS)
+            cur.execute(sql.CLAIM_VECTOR_ROWS, (row_ids,))
+            claimed = [row["id"] for row in cur.fetchall()]
+            if not claimed:
+                return 0
+            cur.execute(sql.READ_PENDING_ROWS, (claimed, MAX_ATTEMPTS))
+            rows = [Message.model_validate(row) for row in cur.fetchall()]
+            if not rows:
+                return 0
+            vectors = self._vectors([_row_text(row) for row in rows], isolate=not foreground)
+            # Turn updates change xmin even when the row input is still identical.
+            # A removed or replaced row must never receive its old embedding.
+            cur.execute(sql.LOCK_ROW_INPUTS, (claimed,))
+            current = {r["id"]: (r["prefix"], r["content"]) for r in cur.fetchall()}
+            results = {
+                row.id: vector
+                for row, vector in zip(rows, vectors, strict=True)
+                if current.get(row.id) == (row.prefix, row.content)
+            }
+            self.db.set_message_vectors(cur, results)
+        return sum(v is not None for v in results.values())
+
+    def _fill_turns(self, keys: list[TurnKey], *, foreground: bool) -> int:
         with self.store.transaction() as cur:
             cur.execute(sql.VECTOR_TIMEOUTS)
             cur.execute(sql.CLAIM_VECTOR_TURNS, _columns(keys))
             claimed = [_key(row) for row in cur.fetchall()]
             if not claimed:
                 return 0
-            params = _columns(claimed)
-            cur.execute(sql.READ_VECTOR_ROWS, params)
+            cur.execute(sql.READ_VECTOR_ROWS, (*_columns(claimed), MAX_ATTEMPTS))
             rows = cur.fetchall()
             versions = _versions(rows)
             groups: dict[TurnKey, list[dict]] = {}
-            pending = {}
-            turns = {}
             for row in rows:
-                key = _key(row)
-                groups.setdefault(key, []).append(row)
-                if (
-                    row["embed_status"] in ("pending", "failed")
-                    and row["embed_attempt"] < MAX_ATTEMPTS
-                ):
-                    pending[row["id"]] = key
-                if row["turn_embed_status"] != "done" and row["turn_embed_attempt"] < MAX_ATTEMPTS:
-                    turns[key] = None
-            if not pending and not turns:
+                groups.setdefault(_key(row), []).append(row)
+            turns = [
+                key
+                for key, group in groups.items()
+                if not any(r["embed_status"] == "pending" for r in group)
+            ]
+            if not turns:
                 return 0
-
-            texts = [_row_text(Message.model_validate(r)) for r in rows if r["id"] in pending]
-            row_vectors = self._vectors(texts, isolate=not foreground)
-            summaries = [self._turn_text(rebuild_messages(groups[key])) for key in turns]
-            turn_vectors = self._vectors(summaries, isolate=not foreground)
+            # A continuation invalidates the old vector even if both fragments
+            # are blank. Only the complete Turn can tell whether it needs a vector.
+            summaries = {}
+            for key in turns:
+                text = self._turn_text(rebuild_messages(groups[key]))
+                if text:
+                    summaries[key] = text
+            turn_vectors = self._vectors(list(summaries.values()), isolate=not foreground)
 
             # Do not hold row locks over provider calls. Discard a whole turn if any
             # fragment was replaced, removed or appended while the model was running.
-            cur.execute(sql.LOCK_VECTOR_VERSIONS, params)
+            cur.execute(sql.LOCK_VECTOR_VERSIONS, _columns(turns))
             current = _versions(cur.fetchall())
             valid = {key for key in versions if versions[key] == current.get(key)}
-            by_row = {
-                rid: v for rid, v in zip(pending, row_vectors, strict=True) if pending[rid] in valid
+            empty = [key for key in turns if key in valid and key not in summaries]
+            if empty:
+                cur.execute(sql.SKIP_EMPTY_TURN_VECTORS, _columns(empty))
+            by_turn = {
+                key: v for key, v in zip(summaries, turn_vectors, strict=True) if key in valid
             }
-            by_turn = {key: v for key, v in zip(turns, turn_vectors, strict=True) if key in valid}
-            self.db.set_message_vectors(cur, by_row)
             self.db.set_turn_vectors(cur, by_turn, MAX_ATTEMPTS)
-        done = sum(v is not None for v in (*by_row.values(), *by_turn.values()))
+        done = sum(v is not None for v in by_turn.values())
         if done:
             oldest = min(r["accept_time"] for r in rows if _key(r) in valid)
             logger.info(
@@ -175,12 +223,15 @@ class SourceVectors:
     def _turn_text(self, messages: list[dict]) -> str:
         """The text a Turn's vector is made from: a model summary in `summary` mode, else the
         rule skeleton (the default). A failed summary falls back to the skeleton."""
+        skeleton = turn_skeleton(messages)
+        if not skeleton:
+            return ""
         if embed_mode(self.mode) == "summary" and self.hub is not None:
             try:
                 result = self.hub.write(
                     "turn.summary",
                     _TURN_SUMMARY_PROMPT,
-                    placeholders={"{turn}": turn_skeleton(messages, for_prompt=True)},
+                    placeholders={"{turn}": skeleton},
                 )
                 text = str(result.get("turn_summary") or result.get("summary") or "").strip()
                 if text:
@@ -189,7 +240,7 @@ class SourceVectors:
                 logger.warning(
                     "Project turn summary failed (%s); using the skeleton", type(exc).__name__
                 )
-        return turn_skeleton(messages)[:EMBED_CHARS]
+        return skeleton[:EMBED_CHARS]
 
     def _vectors(self, texts: list[str], *, isolate: bool) -> list[list[float] | None]:
         """Only split input errors on the timer. Never fan out a service outage."""
@@ -199,7 +250,7 @@ class SourceVectors:
         if not texts:
             return []
         try:
-            vectors = _vectors(self.embedder, texts, self.store.dim)
+            vectors = _vectors(self.embedder, texts, self.store.dim, scope="embedding.source")
             return [vector_values(vector) for vector in vectors]
         except Exception as exc:
             logger.warning("Project vector batch of %d failed (%s)", len(texts), type(exc).__name__)

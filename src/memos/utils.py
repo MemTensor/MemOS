@@ -5,6 +5,7 @@ import traceback
 from contextlib import ContextDecorator
 from typing import Any
 
+from memos.context.context import get_model_log_fields
 from memos.log import get_logger
 
 
@@ -172,8 +173,12 @@ def timed_with_status(
                 return result
             except Exception as e:
                 exc_type = type(e)
-                stack_info = "".join(traceback.format_stack()[:-1])
-                exc_message = f"{stack_info}{traceback.format_exc()}"
+                if "scope" in get_model_log_fields():
+                    # API exceptions may echo the full request, response or credentials.
+                    exc_message = "redacted"
+                else:
+                    stack_info = "".join(traceback.format_stack()[:-1])
+                    exc_message = f"{stack_info}{traceback.format_exc()}"
                 success_flag = False
 
                 if fallback is not None and callable(fallback):

@@ -15,8 +15,14 @@ from memos.configs.llm import LLMConfigFactory
 from memos.configs.mem_reader import SimpleStructMemReaderConfig
 from memos.context.context import ContextThreadPoolExecutor
 from memos.embedders.factory import EmbedderFactory
+from memos.exceptions import LLMResponseParseError
 from memos.llms.factory import LLMFactory
 from memos.mem_reader.base import BaseMemReader
+from memos.mem_reader.factual_json import (
+    FactualJSONExhaustedError,
+    needs_factual_quote_repair,
+    parse_factual_json,
+)
 
 
 if TYPE_CHECKING:
@@ -119,6 +125,8 @@ def _build_node(idx, message, info, source_info, llm, parse_json_result, embedde
         if not chunk_res:
             logger.warning(f"[Parse] Failed to parse result: {raw}")
             return None
+    except LLMResponseParseError:
+        raise
     except Exception as e:
         logger.error(f"[Parse] Exception during JSON parsing: {e}")
         return None
@@ -263,10 +271,12 @@ class SimpleStructMemReader(BaseMemReader, ABC):
             return None
 
     def _safe_parse(self, text: str | None) -> dict | None:
-        if not text:
+        if text is None:
             return None
         try:
             return parse_json_result(text)
+        except LLMResponseParseError:
+            raise
         except Exception:
             logger.warning("[LLM] JSON parse failed")
             return None
@@ -289,9 +299,11 @@ class SimpleStructMemReader(BaseMemReader, ABC):
         messages = [{"role": "user", "content": prompt}]
 
         response_text = self._safe_generate(messages)
+        if response_text is not None and needs_factual_quote_repair(self.llm):
+            return parse_factual_json(response_text, self.llm, messages)
         response_json = self._safe_parse(response_text)
 
-        if not response_json:
+        if response_json is None:
             # NOTE: the key MUST be ``"memory list"`` (with a space) — the
             # downstream consumers in ``_process_chat_data`` /
             # ``_process_transfer_chat_data`` read via
@@ -405,7 +417,10 @@ class SimpleStructMemReader(BaseMemReader, ABC):
             logger.debug("Using unified Fine Mode")
             chat_read_nodes = []
             for w in windows:
-                resp = self._get_llm_response(w["text"], custom_tags)
+                try:
+                    resp = self._get_llm_response(w["text"], custom_tags)
+                except FactualJSONExhaustedError:
+                    continue
                 for m in resp.get("memory list", []):
                     try:
                         memory_type = (
@@ -432,7 +447,12 @@ class SimpleStructMemReader(BaseMemReader, ABC):
         self, raw_node: TextualMemoryItem, custom_tags: list[str] | None = None, **kwargs
     ):
         raw_memory = raw_node.memory
-        response_json = self._get_llm_response(raw_memory, custom_tags)
+        try:
+            response_json = self._get_llm_response(raw_memory, custom_tags)
+        except FactualJSONExhaustedError:
+            if on_degraded := kwargs.get("on_factual_degraded"):
+                on_degraded(raw_node.id)
+            return []
 
         user_context: UserContext | None = kwargs.get("user_context")
         ctx_kwargs: dict[str, Any] = {}
@@ -702,6 +722,8 @@ class SimpleStructMemReader(BaseMemReader, ABC):
                     res_memory = future.result()
                     if res_memory is not None:
                         memory_list.append(res_memory)
+                except LLMResponseParseError:
+                    raise
                 except Exception as e:
                     logger.error(f"Task failed with exception: {e}")
                     logger.error(traceback.format_exc())
@@ -776,6 +798,8 @@ class SimpleStructMemReader(BaseMemReader, ABC):
                     res_memory = future.result()
                     if res_memory is not None:
                         memory_list.append(res_memory)
+                except LLMResponseParseError:
+                    raise
                 except Exception as e:
                     logger.error(f"Task failed with exception: {e}")
                     logger.error(traceback.format_exc())
@@ -966,6 +990,8 @@ class SimpleStructMemReader(BaseMemReader, ABC):
                     node = future.result()
                     if node:
                         doc_nodes.append(node)
+                except LLMResponseParseError:
+                    raise
                 except Exception as e:
                     tqdm.write(f"[ERROR] {e}")
                     logger.error(f"[DocReader] Future task failed: {e}")

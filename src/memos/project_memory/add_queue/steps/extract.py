@@ -17,6 +17,7 @@ from __future__ import annotations
 from datetime import timedelta
 from typing import Any
 
+from memos.log import get_logger
 from memos.project_dbs import sql
 from memos.project_dbs.exceptions import LeaseLostError
 from memos.project_dbs.item import AddJob, AddStage, JsonPart
@@ -39,6 +40,8 @@ from .common import (
     set_organize_result,
 )
 
+
+logger = get_logger(__name__)
 
 # An Episode whose attachments are still parsing is re-delivered this long after S2.
 ATTACHMENT_RETRY_SECONDS = timedelta(seconds=30)
@@ -103,6 +106,7 @@ class ExtractStep(AddStep):
             experience_extra_budget=self.ctx.experience_extra_budget,
             checkpoint=checkpoint,
             on_window=persist,
+            last_attempt=last_attempt(job),
         )
         warnings = list(data.get("warnings") or [])
         summary = result["episode_summary"] or None
@@ -129,6 +133,16 @@ class ExtractStep(AddStep):
             warnings.append("EVIDENCE_EMBEDDING_UNAVAILABLE")
             vector = None
         notes = result.get("draft_notes") or []
+        for note in notes:
+            if "fallback" in note and note["reason"].startswith("summary_"):
+                logger.warning(
+                    "Project Episode summary episode_id=%s window=%s reason=%s fallback=%s embedding=%s",
+                    job.episode_id,
+                    note.get("window"),
+                    note["reason"],
+                    note["fallback"],
+                    embedding_status,
+                )
         data["anchors"] = result["anchors"]
         # No window (no messages) leaves nothing to record about windowing.
         data["extract"] = (
@@ -147,8 +161,12 @@ class ExtractStep(AddStep):
             if result["windows_done"]
             else None
         )
-        # Staged Episodes have no messages when they later reach Formation.
-        if result["drafts"] and (sample := latest_user_sample(episode["messages"])):
+        # Staged Episodes reach Formation without messages. Even a window with no drafts
+        # can supply the user's language to a later Agent-only Episode.
+        sample = result.get("user_language_sample")
+        if sample is None:
+            sample = latest_user_sample(episode["messages"])
+        if data["extract"] and sample:
             data["extract"]["user_language_sample"] = sample
         data["warnings"] = [*warnings, *(f"DRAFT_{note['reason'].upper()}" for note in notes)]
         set_organize_result(job, jsonable(data))

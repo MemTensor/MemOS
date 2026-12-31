@@ -1,4 +1,4 @@
-"""抽取：摘要与三类条目各自一次调用、各自的提示词与重试。"""
+"""Extract the summary and each entry type with independent prompts, calls and retries."""
 
 from .episode import extract_episode, extraction_prompt
 

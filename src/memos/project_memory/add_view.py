@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 from memos.project_dbs import sql
 from memos.project_dbs.item import AddStage
-from memos.project_dbs.postgres_writer import forget_topics
+from memos.project_dbs.postgres_writer import forget_topics, remove_topics
 
 from .add_attachment import reconcile_formation_plans
 from .add_store import json_value, record_event, stage_name
@@ -82,7 +82,7 @@ class RelationalProjectView:
             schema = self.store.schema_name
             cursor.execute(sql.lock_space(schema, exclusive=True), (space_id,))
             if cursor.fetchone() is None:
-                raise LookupError("Space 不存在")
+                raise LookupError("Space not found")
             # Match clear_space's lock order. A timestamp in the SELECT ... FOR UPDATE
             # list can be evaluated before the wait, missing failures during it.
             cursor.execute(sql.lock_space_jobs(schema), (space_id,))
@@ -93,15 +93,9 @@ class RelationalProjectView:
         """Delete topics by ID in whichever space they are; entries cascade and detached
         Formation work aimed at them is dropped. Unknown IDs are ignored. Returns the deleted
         IDs."""
-        if not topic_ids:
-            return []
-        with self.store.transaction() as cursor:
-            cursor.execute(
-                sql.REMOVE_TOPICS,
-                (list(topic_ids),),
-            )
-            removed = cursor.fetchall()
-            forget_topics(cursor, [row["id"] for row in removed], self.store.schema_name)
-            for space_id in sorted({row["space_id"] for row in removed}):
-                reconcile_formation_plans(cursor, space_id)
-            return sorted(row["id"] for row in removed)
+        return remove_topics(
+            self.store.transaction,
+            topic_ids,
+            self.store.schema_name,
+            reconcile=reconcile_formation_plans,
+        )

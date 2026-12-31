@@ -214,7 +214,7 @@ def test_general_conventions_keep_original_scores_and_tool_candidates():
     result = store.search_messages(scope, query, None, 1, 0.45, filters)
     assert [item["message_id"] for item in result] == [1]
     db.search_message_rows_by_fulltext.assert_called_once_with(
-        "cursor", ["s"], query, top_k=20, filters=filters
+        "cursor", ["s"], "conventions current parser follow edit", top_k=20, filters=filters
     )
 
 
@@ -230,7 +230,6 @@ def test_policy_focus_uses_only_the_requested_subject():
 
 def test_focused_search_preserves_scope_and_falls_back_on_timeout():
     from contextlib import nullcontext
-    from threading import Barrier
     from types import SimpleNamespace
     from unittest.mock import Mock, call
 
@@ -251,11 +250,9 @@ def test_focused_search_preserves_scope_and_falls_back_on_timeout():
     )
     filters = [object()]
     query = "Current conventions for build tools"
-    started = Barrier(2, timeout=2)
 
     def search_text(cur, spaces, text, **kwargs):
-        started.wait()
-        if text != query:
+        if text == "build tools":
             raise QueryAbortedError("timed out")
         return [SimpleNamespace(row=row, score=0.2)]
 
@@ -265,13 +262,13 @@ def test_focused_search_preserves_scope_and_falls_back_on_timeout():
         result = store.search_messages(Scope("p", ("s",)), query, None, 5, 0.45, filters)
     finally:
         store.close()
+    db.transaction.assert_called_once()
     assert [item["message_id"] for item in result] == ["first"]
     db.search_message_rows_by_fulltext.assert_has_calls(
         [
-            call("cursor", ["s"], query, top_k=20, filters=filters),
-            call("cursor", ["s"], "for build tools", top_k=20, filters=filters),
+            call("cursor", ["s"], "conventions current build tools", top_k=20, filters=filters),
+            call("cursor", ["s"], "build tools", top_k=20, filters=filters),
         ],
-        any_order=True,
     )
 
 

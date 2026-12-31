@@ -99,7 +99,10 @@ def test_formation_recalls_immediate_predecessor_and_the_receipt_follows_its_top
                 user_id="member",
                 space_ids=["space-a"],
                 session_id="session",
-                messages=[{"message_id": task_id, "role": "user", "content": "Check the result."}],
+                messages=[
+                    {"message_id": task_id, "role": "user", "content": "Check the result."},
+                    {"role": "assistant", "content": "Checked."},
+                ],
             )
         ).closed_episode_ids
         return eid
@@ -154,18 +157,30 @@ def test_formation_recalls_immediate_predecessor_and_the_receipt_follows_its_top
     assert direct["id"] == "prior-topic"
     assert direct["recall"]["previous"]
     writer = Mock()
-    # One Formation round: the staged Episode names the Topic its predecessor was moved to.
+    # The previous Topic is recalled, then must still pass the ordinary S3 gate.
+    next(t for t in topics if t["id"] == "prior-topic")["deliverable"] = "Database caching"
     writer.write.side_effect = [
+        {"clusters": [], "remain_staged": [{"episode_id": staged_id, "reason": "existing_work"}]},
         {
-            "clusters": [
-                {"episode_ids": [staged_id], "topic_id": "prior-topic", "same_deliverable": True}
+            "attachments": [
+                {
+                    "topic_id": "prior-topic",
+                    "same_deliverable": True,
+                    "relationship": "same_work",
+                    "positive_basis": "previous_episode",
+                    "independently_deliverable": False,
+                    "affects_existing_decisions": True,
+                }
             ]
-        }
+        },
     ]
     plan = organize_staged(
         writer, [staged], {"id": "space-a"}, topics, now=datetime.now(timezone.utc)
     )
-    assert [args.args[0] for args in writer.write.call_args_list] == ["episode.formation"]
+    assert [args.args[0] for args in writer.write.call_args_list] == [
+        "episode.formation",
+        "episode.assign",
+    ]
     existing = writer.write.call_args_list[0].args[2]["existing_topics"]
     assert {row["id"]: row["episode_ids"] for row in existing}["prior-topic"] == [staged_id]
     (assignment,) = plan["assignments"]
@@ -206,3 +221,40 @@ def test_an_installed_zh_configuration_is_used_without_zhparser():
         with store.transaction() as cursor:
             cursor.execute(f'DROP SCHEMA "{schema}" CASCADE')
         store.pool.closeall()
+
+
+def test_space_write_fence_locks_only_space_and_skips_formation_count(add_store):
+    from psycopg2.errors import LockNotAvailable
+
+    from memos.project_memory.add_store import read_space
+
+    with add_store.transaction() as cur:
+        cur.execute("INSERT INTO spaces(id, project_id, space_name) VALUES ('s', 'project', 'S')")
+    with add_store.transaction() as cur:
+        row = read_space(cur, "s", lock=True)
+        assert row["commit_clock"] and row["clear_time"] is None
+        with pytest.raises(LockNotAvailable), add_store.transaction() as other:
+            other.execute("SELECT id FROM spaces WHERE id='s' FOR UPDATE NOWAIT")
+        # Even a read of an empty add_jobs takes ACCESS SHARE until transaction end.
+        cur.execute(
+            "SELECT 1 FROM pg_locks WHERE pid=pg_backend_pid() AND relation='add_jobs'::regclass"
+        )
+        assert not cur.fetchone()
+    assert add_store.read_space("s")["staged_since_last_formation"] == 0
+
+
+def test_shared_space_fence_allows_formation_clock_but_excludes_clear(add_store):
+    from psycopg2.errors import LockNotAvailable
+
+    from memos.project_memory.add_store import read_space
+
+    with add_store.transaction() as cur:
+        cur.execute("INSERT INTO spaces(id, project_id, space_name) VALUES ('s', 'project', 'S')")
+    with add_store.transaction() as cur:
+        row = read_space(cur, "s", lock=True, shared=True)
+        assert row["commit_clock"] and "staged_since_last_formation" not in row
+        with add_store.transaction() as other:
+            other.execute("SET LOCAL lock_timeout='300ms'")
+            other.execute("UPDATE spaces SET last_formation_time=now() WHERE id='s'")
+        with pytest.raises(LockNotAvailable), add_store.transaction() as other:
+            other.execute("SELECT id FROM spaces WHERE id='s' FOR UPDATE NOWAIT")

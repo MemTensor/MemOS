@@ -211,6 +211,7 @@ def status_reply(inputs, action="active"):
             {
                 "id": row["id"],
                 "action": action if target else "active",
+                **({} if target else {"write_type": "create"}),
                 "target_id": target,
                 "reason": "confirmed",
             }

@@ -16,8 +16,8 @@ chunk rules of add_chunks; a row never spans two messages:
 
 The rows of a field cover all of it ([0, len) in code points; the blank text between two
 windows goes to the earlier row), so joining them without their overlaps gives the field back
-(`memos.project_dbs.message_rows`). A blank field has no row, and a message without any row (a
-system message, or nothing left once injected blocks were removed) takes no turn.
+(`memos.project_dbs.message_rows`). Only system messages take no turn. A message
+with no other fields retains a blank content row so its task can be tracked.
 """
 
 from __future__ import annotations
@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from memos.project_dbs.item import Message, MessageAttachment
+from memos.project_memory import config
 
 from .add_chunks import (
     _DIFF_FILE,
@@ -73,12 +74,10 @@ def new_row_id() -> str:
 
 
 def produces_rows(message: Mapping[str, Any]) -> bool:
-    """Whether a message is stored: not a system message, and some text, call or attachment
-    is left once injected blocks were removed."""
-    if message.get("role") == "system":
-        return False
-    return bool(
-        (message.get("content") or "").strip()
+    """Every valid non-system message has a row, including a silent tool reply."""
+    return message.get("role") != "system" and bool(
+        message.get("role") == "tool"
+        or message.get("content")
         or message.get("tool_calls")
         or message.get("attachments")
     )
@@ -165,7 +164,11 @@ def _tool_windows(
         embed = start == 0 or end == len(text)
         while error and error.start() < end:
             # Keep a marker and the start of its diagnostic together on very long lines.
-            if start < error.start() and end < len(text) and error.end() + 64 > end:
+            if (
+                start < error.start()
+                and end < len(text)
+                and error.end() + config.ROW_ERROR_CONTEXT_CHARS > end
+            ):
                 cut = error.start()
                 if "\n" not in text[cut:end] and count(text[start:cut]) <= settings.tool_tokens:
                     end = cut
@@ -349,7 +352,7 @@ def message_rows(
         call = (calls or {}).get(call_id) or own.get(call_id) or {}
         extra = {"tool_name": (call.get("function") or {}).get("name"), "tool_call_id": call_id}
         # Bound even a pathological tool name, reserving space for the diagnostic.
-        parts = tuple(part[:512] for part in _tool_parts(dict(call)))
+        parts = tuple(part[: config.ROW_TOOL_PART_CHARS] for part in _tool_parts(dict(call)))
         prefix = " | ".join((rows.time, "tool", *parts))
         windows = _tool_windows(text, settings, count, parts, prefix)
     elif _has_code(text):
@@ -357,6 +360,9 @@ def message_rows(
     else:
         prefix = " | ".join(part for part in (rows.time, message["role"]) if part)
         windows = _dialog_windows(text, settings, count, prefix)
+    if not windows and not own and not message.get("attachments"):
+        kind = "tool" if message["role"] == "tool" else "dialog"
+        windows = [(0, len(text), kind, (), "skipped")]
     rows.add("/content", text, windows, **extra)
     for index, call in enumerate(message.get("tool_calls") or []):
         function = call.get("function") or {}

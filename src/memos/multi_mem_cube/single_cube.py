@@ -133,7 +133,9 @@ class SingleCubeView(MemCubeView):
         return memories_result
 
     @timed
-    def feedback_memories(self, feedback_req: APIFeedbackRequest) -> dict[str, Any]:
+    def feedback_memories(
+        self, feedback_req: APIFeedbackRequest, *, project_id: str | None = None
+    ) -> dict[str, Any]:
         target_session_id = feedback_req.session_id or "default_session"
         if feedback_req.async_mode == "async":
             try:
@@ -145,6 +147,12 @@ class SingleCubeView(MemCubeView):
                     mem_cube_id=self.cube_id,
                     mem_cube=self.naive_mem_cube,
                     label=MEM_FEEDBACK_TASK_LABEL,
+                    user_context=UserContext(
+                        user_id=feedback_req.user_id,
+                        mem_cube_id=self.cube_id,
+                        session_id=target_session_id,
+                        project_id=project_id,
+                    ),
                     content=feedback_req_str,
                     timestamp=datetime.utcnow(),
                 )
@@ -170,6 +178,7 @@ class SingleCubeView(MemCubeView):
                 corrected_answer=feedback_req.corrected_answer,
                 task_id=feedback_req.task_id,
                 info=feedback_req.info,
+                project_id=project_id,
             )
             self.logger.info(f"[Feedback memories result:] {feedback_result}")
         return feedback_result

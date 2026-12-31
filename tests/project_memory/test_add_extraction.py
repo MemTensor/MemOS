@@ -13,7 +13,8 @@ class Writer:
     a kind call takes the drafts of that kind. `retries` answer later calls of any scope, in
     order, so a summary repair does not consume the drafts' answers."""
 
-    def __init__(self, output, *retries):
+    def __init__(self, output, *retries, decision_rewrite=None):
+        self.decision_rewrite = decision_rewrite
         self.answers = (output, *retries)
         self.calls = []
         self.prompts = []
@@ -38,6 +39,13 @@ class Writer:
         self.prompts.append(prompt)
         if scope == "episode.review.experience":
             return review_reply(inputs)
+        if scope == "episode.review.decision":
+            return {
+                "reviews": [
+                    {"id": item["id"], "standalone": True, "content": self.decision_rewrite}
+                    for item in inputs["candidates"]
+                ]
+            }
         index = self.served.get(scope, 0)
         self.served[scope] = index + 1
         return self._answer(scope, index)
@@ -258,7 +266,7 @@ def test_a_reworded_quote_requires_extraction_repair_not_rejudgment():
 
 
 @pytest.mark.parametrize("duration", ["500ms", "600ms"])
-def test_only_a_missing_value_uses_the_original_quote(duration):
+def test_only_a_missing_value_requires_regeneration(duration):
     message = row("one", "user", "超时时间设成 500 毫秒。", role_id="alice")
     output = {
         "episode_summary": "超时时间",
@@ -273,12 +281,11 @@ def test_only_a_missing_value_uses_the_original_quote(duration):
 
     result = extract_episode(judge, {"id": "e"}, [message])
 
-    (draft,) = result["drafts"]
     if duration == "500ms":
-        assert draft["content"] == "超时时间设为 500ms"
+        assert result["drafts"][0]["content"] == "超时时间设为 500ms"
     else:
-        assert draft["content"] == draft["quote"]
-        assert any(note["reason"] == "content_replaced_by_quote" for note in result["draft_notes"])
+        assert not result["drafts"]
+        assert result["draft_notes"][0]["reason"] == "decision_review_failed"
     assert not any("witnessed" in scope for scope, *_ in judge.asked)
 
 
@@ -398,7 +405,10 @@ def test_extraction_prompt_keeps_stated_reasons_and_guides_timeline_and_experien
     prompt = decision_instructions
     assert ("stated rationale in content") in prompt
     assert "withdrawn" in prompt
-    assert "保留可执行的判断、排查顺序、有效做法和有证据的反例" in prompt
+    assert (
+        "Keep actionable decisions, diagnostic sequences, effective methods and supported counterexamples"
+        in prompt
+    )
 
 
 def _restated_decision(context):
@@ -417,7 +427,8 @@ def _restated_decision(context):
     }
 
 
-def test_agent_reply_citing_the_member_cannot_become_their_decision():
+def test_agent_reply_citing_the_member_cannot_become_their_decision(caplog):
+    caplog.set_level("INFO")
     member = row("ask", "user", "dry-run 报告出来了，export 在月报里用不上。")
     reply = row(
         "reply", "assistant", "看了报告：月报用不上 export，那份拷贝不再恢复，也不往 ledger 搬。"
@@ -426,6 +437,8 @@ def test_agent_reply_citing_the_member_cannot_become_their_decision():
     result = extract_episode(writer, {"id": "episode"}, [member, reply], entry_types=["decision"])
     assert result["drafts"] == []
     assert result["draft_notes"][0]["reason"] == "decision_not_from_member"
+    events = [r.message for r in caplog.records if "scope=episode.extract.decision" in r.message]
+    assert len(events) == 1 and "action=skip" in events[0] and "count=1" in events[0]
     assert len(writer.inputs("episode.extract.decision")) == 1
 
 
@@ -535,9 +548,8 @@ def test_draft_never_stores_a_path_token_absent_from_the_witness():
         }
     )
     result = extract_episode(writer, {"id": "episode"}, [row("one", "user", "改用 src/store.py")])
-    (draft,) = result["drafts"]
-    assert draft["content"] == "改用 src/store.py"
-    assert "src/cache.py" not in json.dumps(result["drafts"], ensure_ascii=False)
+    assert not result["drafts"]
+    assert "src/cache.py" in result["draft_notes"][0]["unwitnessed"]
 
 
 @pytest.mark.parametrize(
@@ -574,11 +586,14 @@ def test_retries_invalid_summary_and_keeps_verified_drafts(summary, reason):
         assert feedback["unwitnessed"] == ["safe_bulk_insert/upsert"]
 
 
-def test_extraction_summary_leads_with_every_requested_deliverable():
+def test_extraction_summary_distinguishes_current_work_from_reference_material():
     from memos.project_memory.add_extraction import _EXTRACT
 
     assert "Start with the requested deliverable" in _EXTRACT
-    assert "Name every independent requirement" in _EXTRACT
+    assert "reference_only" in _EXTRACT
+    assert "Do not enumerate decisions" in _EXTRACT
+    assert "Avoid role narration" in _EXTRACT
+    assert "running_summary" in _EXTRACT
     assert "retain original identifiers" in _EXTRACT
 
 
@@ -599,7 +614,7 @@ def test_path_tokens_still_need_their_own_boundaries(claimed, source):
     assert unwitnessed_tokens(claimed, source)
 
 
-def test_summary_stays_empty_when_repairs_exhausted():
+def test_exhausted_summary_repairs_publish_neither_quote_nor_draft_text():
     quote = "重试次数改为 10，接口 api/v10，另记 3 次"
     writer = Writer(
         {
@@ -648,7 +663,11 @@ def test_same_turn_agent_reply_witnesses_a_normalized_value(context, kept):
     member = row("ask", "user", "月报的月初月末按东八区算，别用 UTC。", role_id="lin")
     reply = row("reply", "assistant", "report.ts 切月份时按 UTC+8 算月初月末，不再用 UTC。")
     drafts = extract_episode(
-        writer := Writer(_timezone_decision(context)), {"id": "e"}, [member, reply]
+        writer := Writer(
+            _timezone_decision(context), decision_rewrite="东八区为月报的月份边界时区，不使用 UTC。"
+        ),
+        {"id": "e"},
+        [member, reply],
     )["drafts"]
     assert bool(drafts) is kept
     if kept:
@@ -720,9 +739,12 @@ def test_example_value_from_the_same_turn_reply_keeps_the_decision():
             }
         ],
     }
-    (draft,) = extract_episode(Writer(output), {"id": "e"}, [member, reply])["drafts"]
-    # A later example is not part of the member's original naming requirement.
-    assert draft["content"] == member["content"]
+    rewritten = "月报按月份命名并保存至 reports 目录。"
+    (draft,) = extract_episode(
+        Writer(output, decision_rewrite=rewritten), {"id": "e"}, [member, reply]
+    )["drafts"]
+    assert draft["content"] == rewritten
+    assert draft["quote"] == member["content"]
     assert not draft["agent_citations"]
     assert draft["source_refs"][0]["message_id"] == "ask"
 
@@ -925,6 +947,9 @@ def test_a_long_episode_is_windowed_and_the_previous_window_passes_carry():
     assert summaries[0]["window"] == {"index": 1, "total": 2}
     assert summaries[1]["window"]["carry"] == {"unresolved": ["是否采用 x"]}
     assert summaries[1]["running_summary"] == "先按 x 做"
+    assert "state the rule itself" not in summaries[0].get("briefing", "")
+    assert "state the rule itself" in summaries[1]["briefing"]
+    assert all("briefing" not in payload for payload in writer.inputs("episode.extract.decision"))
     assert [d["source_refs"][0]["message_id"] for d in result["drafts"]] == ["m1", "m5"]
     assert result["episode_summary"] == "先按 x 做，再看后续"
     assert result["windows_done"] == 2
@@ -1007,10 +1032,10 @@ def test_the_extraction_prompts_explain_every_card_field_and_render_their_limits
         "signal",
         "status",
     ):
-        assert f"- {name}（" in prompt, name
+        assert f"- {name} (" in prompt, name
     for value in ("test / build / review / user / none", "verified", "failed_attempt", "candidate"):
         assert value in prompt
-    assert f"content 最多 {LIMITS.experience} 字" in prompt
+    assert f"Limit content to {LIMITS.experience} units" in prompt
     assert f"Content limit for timeline is {LIMITS.timeline} units" in prompt
     assert f"Limit content to {LIMITS.decision} words" in prompt
 
@@ -1209,7 +1234,10 @@ def test_an_empty_summary_is_repaired_only_when_the_window_drafted():
         ("episode.extract.decision", "drafts", "schema"),
     ],
 )
-def test_extraction_retries_only_the_lane_that_returned_an_invalid_schema(scope, field, feedback):
+def test_extraction_retries_only_the_lane_that_returned_an_invalid_schema(
+    scope, field, feedback, caplog
+):
+    caplog.set_level("INFO")
     statement = "The team agreed to cap the connection pool at 16."
     valid = {
         "episode_summary": statement,
@@ -1234,6 +1262,8 @@ def test_extraction_retries_only_the_lane_that_returned_an_invalid_schema(scope,
     first, repaired = writer.inputs(scope)
     assert "validation_errors" not in first
     assert feedback in repaired["validation_errors"]
+    assert f"scope={scope}" in caplog.text and f"field={field}" in caplog.text
+    assert "action=retry" in caplog.text and statement not in caplog.text
     other = "episode.extract.decision" if scope == "episode.summary" else "episode.summary"
     assert len(writer.inputs(other)) == 1
 
@@ -1424,7 +1454,7 @@ def test_space_decision_still_checks_identifiers(identifier):
     }
     writer = Writer({"episode_summary": quote, "drafts": [item]})
     result = extract_episode(writer, {"id": "e"}, [row("m", "user", quote)])
-    assert result["drafts"][0]["content"] == quote
+    assert not result["drafts"]
     assert result["draft_notes"][0]["unwitnessed"] == [identifier]
 
 
@@ -1713,7 +1743,14 @@ def _tool_explanation(mid, content, role="assistant", **kwargs):
 
 def _window_size(inputs):
     return len(
-        json.dumps([inputs["prior"], inputs["episode"]], ensure_ascii=False, separators=(",", ":"))
+        json.dumps(
+            [
+                inputs.get("prior", inputs.get("reference_only", {}).get("messages", [])),
+                inputs["episode"],
+            ],
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
     )
 
 
@@ -1739,7 +1776,7 @@ def test_experience_budget_protects_only_tool_explanations_and_reuses_retry_inpu
     assert [r["id"] for r in exp["episode"]] == ["u", "a", "b", "c", "d"]
     assert exp["episode"][1]["content"] == "a" * 300
     protected = exp["episode"][2]["content"]
-    assert 511 <= len(protected) <= 512 and protected.count("…[省略]…") == 1
+    assert 511 <= len(protected) <= 512 and protected.count("…[omitted]…") == 1
     assert 0 < len(base["episode"][1]["content"]) < 300
     assert exp["episode"][3:] == base["episode"][3:]
     assert exp["episode"][1] is not base["episode"][1]
@@ -1779,7 +1816,7 @@ def test_experience_budget_counts_escaped_increment_latest_first_per_window():
         )
         assert exp["episode"][-1]["content"] == expected
         assert 76 <= _window_size(exp) - _window_size(base) <= 80
-        assert exp["episode"][-1]["content"].count("…[省略]…") == 1
+        assert exp["episode"][-1]["content"].count("…[omitted]…") == 1
 
 
 def test_experience_budget_preserves_longer_base_and_does_not_restore_removed_rows():

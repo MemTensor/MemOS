@@ -13,7 +13,9 @@ from typing import TYPE_CHECKING
 
 from memos.log import get_logger
 from memos.project_dbs import sql
+from memos.project_dbs.exceptions import LeaseLostError
 from memos.project_dbs.postgres_writer import experience_content
+from memos.project_memory import config
 
 from .add_entry_fields import experience_retired
 from .add_layout import child_key, experience_card, vector_values
@@ -21,7 +23,7 @@ from .decision_evidence import decision_text
 from .entry_budget import remaining
 from .entry_checkpoint import digest
 from .index import fuse_rankings
-from .judge import ModelError
+from .judge import ModelError, ModelRequestError, log_model_issue, request_failure_category
 
 
 if TYPE_CHECKING:
@@ -50,11 +52,27 @@ def _vector_literal(vector: list[float], dimension: int) -> str:
     return "[" + ",".join(map(str, values)) + "]"
 
 
-def _vectors(embedder: Callable, texts: list[str], dimension: int) -> list[str]:
-    vectors = embedder(texts)
-    if len(vectors) != len(texts):
-        raise ValueError("Embedding provider returned the wrong batch size")
-    return [_vector_literal(vector, dimension) for vector in vectors]
+class _InvalidEmbeddingError(ValueError):
+    """A provider response failed validation. Keep ValueError for input batch isolation."""
+
+
+def _vectors(embedder: Callable, texts: list[str], dimension: int, *, scope: str) -> list[str]:
+    try:
+        vectors = embedder(texts)
+    except LeaseLostError:
+        raise
+    except Exception as exc:
+        log_model_issue(
+            scope, request_failure_category(exc), action="propagate", error=exc, count=len(texts)
+        )
+        raise
+    try:
+        if len(vectors) != len(texts):
+            raise ValueError("Embedding provider returned the wrong batch size")
+        return [_vector_literal(vector, dimension) for vector in vectors]
+    except (TypeError, ValueError, OverflowError) as exc:
+        log_model_issue(scope, "validation", action="propagate", error=exc, count=len(texts))
+        raise _InvalidEmbeddingError("Invalid embedding batch") from None
 
 
 def _stored_summary(
@@ -80,20 +98,30 @@ def summary_vector(embedder: Callable | None, summary: str | None, dimension: in
     if embedder is None or not summary:
         return None
     try:
-        return _vectors(embedder, [summary], dimension)[0]
-    except Exception as exc:
-        raise ModelError("Project evidence embedding unavailable") from exc
+        return _vectors(embedder, [summary], dimension, scope="embedding.summary")[0]
+    except LeaseLostError:
+        raise
+    except _InvalidEmbeddingError:
+        raise ModelError("Invalid summary embedding") from None
+    except Exception:
+        raise ModelRequestError("Project evidence embedding unavailable") from None
 
 
-def topic_item_content(kind: str, item: dict) -> str:
-    """Derive the stored content used by the vector repair write guard."""
+def topic_item_content(kind: str, item: dict, *, repair: bool = False) -> str:
+    """Only unchanged rows may supply the previous projection for a vector repair."""
     if kind != "experience":
         return item.get("content") or ""
-    return experience_content(experience_card(item))
+    return experience_content(
+        experience_card(item),
+        manual_content=item.get("manual_content"),
+        stored_content=item.get("content") if repair else None,
+    )
 
 
-def embedding_text(kind: str, item: dict) -> str:
-    return decision_text(item) if kind == "decision" else topic_item_content(kind, item)
+def embedding_text(kind: str, item: dict, *, repair: bool = False) -> str:
+    if kind == "decision":
+        return decision_text(item)
+    return topic_item_content(kind, item, repair=repair)
 
 
 def ranked_topics(
@@ -101,13 +129,13 @@ def ranked_topics(
     episode: dict,
     embedder: Callable[[list[str]], list[list[float]]] | None = None,
     *,
-    limit: int = 20,
+    limit: int = config.TOPIC_RECALL_LIMIT,
     model_id: str | None = None,
     on_computed: Callable[[str], None] | None = None,
 ) -> tuple[list[tuple[float, dict]], bool]:
     """Rank the Space's Topic overviews using PostgreSQL text and vector indexes."""
     summary = str(episode.get("episode_summary") or "")
-    terms = list(dict.fromkeys(re.findall(r"\w+", summary)))[:20]
+    terms = list(dict.fromkeys(re.findall(r"\w+", summary)))[: config.TOPIC_QUERY_TERMS]
     if not terms:
         return [], embedder is None
     query = " OR ".join(terms)
@@ -125,9 +153,9 @@ def ranked_topics(
                 on_computed(vector)
     space = episode["space_id"]  # the whole Space: Add does not narrow by domain
     # The shared topics.search_tsv is generated with the schema's text search configuration.
-    config = getattr(store, "text_search_config", "simple")
+    text_config = getattr(store, "text_search_config", "simple")
     with store.transaction(readonly=True) as cursor:
-        cursor.execute(sql.RANK_TOPICS_TEXT, (space, config, query, config, query, limit))
+        cursor.execute(sql.RANK_TOPICS_TEXT, (space, text_config, query, text_config, query, limit))
         lexical = cursor.fetchall()
         semantic = []
         if vector is not None:
@@ -148,7 +176,7 @@ def projection_key(text: str, model_id: str | None, dimension: int) -> str | Non
     return digest([PROJECTION_VERSION, model_id, dimension, text])
 
 
-PROJECTION_BATCH_SIZE = 128
+PROJECTION_BATCH_SIZE = config.PROJECTION_BATCH_SIZE
 
 
 class ProjectionCache:
@@ -170,10 +198,13 @@ class ProjectionCache:
         with self._lock:
             if previous := self._rows.pop(key, None):
                 self._size -= len(previous[1])
-            self._rows[key] = (monotonic() + 1200, vector)
+            self._rows[key] = (monotonic() + config.PROJECTION_CACHE_SECONDS, vector)
             self._size += len(vector)
             # Vector literals are ASCII. Bound both payload bytes and key overhead.
-            while self._size > 32 * 1024 * 1024 or len(self._rows) > 2048:
+            while (
+                self._size > config.PROJECTION_CACHE_BYTES
+                or len(self._rows) > config.PROJECTION_CACHE_ITEMS
+            ):
                 self._size -= len(self._rows.popitem(last=False)[1][1])
 
 
@@ -200,7 +231,7 @@ def _project(
     for start in range(0, len(pending), PROJECTION_BATCH_SIZE):
         remaining()
         batch = pending[start : start + PROJECTION_BATCH_SIZE]
-        vectors = _vectors(embedder, batch, dimension)
+        vectors = _vectors(embedder, batch, dimension, scope="embedding.projection")
         for text, vector in zip(batch, vectors, strict=True):
             ready[text] = vector
             if cache and text in keys:
@@ -225,7 +256,12 @@ def index_changeset(
     batch = out.get("decision_batch")
     if batch:
         for key, row in batch["rows"].items():
-            if key in batch.get("joins", {}) or key in batch.get("joined_replays", {}):
+            # A stored join target can change or disappear before commit.
+            # Same-batch joins never need a standalone fallback vector.
+            target = batch.get("joins", {}).get(key)
+            if (target and target not in batch["snapshot"]) or key in batch.get(
+                "joined_replays", {}
+            ):
                 continue
             if key not in batch["snapshot"] and not row.get("embedding"):
                 texts.append(decision_text(row))
@@ -244,6 +280,7 @@ def index_changeset(
         ):
             basis = {}
         keys = basis.get("projection_keys") or {}
+        originals = {row["id"]: row for row in basis.get("experiences") or []}
         edit.update(embedding_model_id=model_id, item_embeddings={})
         edit.pop("embedding", None)
         if not edit.get("topicless") and not edit.get("overview_done"):
@@ -278,7 +315,8 @@ def index_changeset(
             if kind == "decision" and batch and not refresh:
                 continue
             for item in topic.get(field) or []:
-                text = embedding_text(kind, item)
+                unchanged = kind == "experience" and originals.get(item["id"]) == item
+                text = embedding_text(kind, item, repair=unchanged)
                 retired = item.get("archived") or (
                     kind == "experience" and experience_retired(item)
                 )
@@ -307,6 +345,8 @@ def index_changeset(
         return out
     try:
         vectors = _project(out, embedder, texts, dimension, model_id, cache)
+    except LeaseLostError:
+        raise
     except Exception as exc:
         remaining()  # let cancellation and deadline failures reach the Worker
         logger.warning("Project memory projection embedding unavailable (%s)", type(exc).__name__)

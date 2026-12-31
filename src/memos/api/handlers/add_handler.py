@@ -94,7 +94,9 @@ class AddHandler(BaseHandler):
                     async_mode=add_req.async_mode,
                     info=add_req.info,
                 )
-                process_record = cube_view.feedback_memories(feedback_req)
+                process_record = cube_view.feedback_memories(
+                    feedback_req, project_id=add_req.project_id
+                )
 
                 self.logger.info(
                     f"[ADDFeedbackHandler] Final feedback results count={len(process_record)}"

@@ -15,8 +15,23 @@ from .experience import CONF_MIN
 from .types import EXP_CANDIDATE
 
 
-# Experience history items keep only these keys (ExperienceCardVersion in the shared schema).
-EXPERIENCE_VERSION_FIELDS = ("version", "card", "time", "commit_key")
+# Sources are append-only: keep a prefix length rather than copying the full list at
+# each revision. A missing field on a legacy snapshot means it cannot be reconstructed.
+EXPERIENCE_VERSION_FIELDS = (
+    "version",
+    "card",
+    "time",
+    "commit_key",
+    "revision_id",
+    "parent_revision_id",
+    "source",
+    "source_count",
+    "exp_status",
+    "user_ids",
+    "confidence",
+    "signal",
+    "last_supported_at",
+)
 
 
 def experience_status(item: dict[str, Any]) -> str:
@@ -47,10 +62,9 @@ def experience_conversation_id(item: dict[str, Any]) -> str:
 def experience_version(entry: dict[str, Any], **override: Any) -> dict[str, Any]:
     """One history item in the document's shape: the earlier card and when it held."""
     item = {
-        "version": entry.get("version"),
+        **{k: entry.get(k) for k in EXPERIENCE_VERSION_FIELDS},
         "card": entry.get("card") or {},
         "time": entry.get("time") or entry.get("created_at"),
-        "commit_key": entry.get("commit_key"),
         **override,
     }
     return {key: item[key] for key in EXPERIENCE_VERSION_FIELDS if item.get(key) is not None}

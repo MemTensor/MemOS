@@ -7,18 +7,13 @@ import json
 import re
 
 from datetime import datetime, timedelta, timezone
-from typing import TYPE_CHECKING, Any
+from typing import Any
 from uuid import NAMESPACE_URL, uuid5
 from zoneinfo import ZoneInfoNotFoundError
 
 from memos.exceptions import MemOSError
 
-from .add_injection import is_memory_tool, strip_injection
 from .views import default_timezone
-
-
-if TYPE_CHECKING:
-    from collections.abc import Callable
 
 
 # RFC 3339 date-time (ISO 8601 profile): date, `T` / `t` / space, time to seconds, an optional
@@ -114,7 +109,7 @@ def parse_chat_time(value: Any, now: datetime) -> datetime:
     """chat_time as a UTC datetime: an RFC 3339 date-time to seconds, with an optional
     fraction (milliseconds or finer; beyond microseconds is truncated), naive ones in
     PROJECT_MEMORY_NAIVE_TZ; missing means the acceptance time. Anything else (a date, a
-    relative phrase such as "昨天", a number) is 422 INVALID_PARAM."""
+    relative phrase such as "yesterday", a number) is 422 INVALID_PARAM."""
     if value is None or value == "":
         return now
     try:
@@ -192,9 +187,7 @@ def _tool_calls(value: Any, position: int) -> list[dict[str, Any]] | None:
             raise AddRequestError(
                 "INVALID_PARAM", "tool call requires id, name and string arguments"
             )
-        calls.append(
-            {**call, "function": {**function, "arguments": strip_injection(function["arguments"])}}
-        )
+        calls.append({**call, "function": dict(function)})
     _reject_nul(calls, "tool_calls", position)
     return calls
 
@@ -205,41 +198,12 @@ def _raw_part(value: Any) -> bool:
     return isinstance(value, dict) and "role" not in value and isinstance(value.get("type"), str)
 
 
-def _strip_tool_replies(
-    messages: list[dict[str, Any]],
-    reply_names: dict[str, Any],
-    prior_tools: Callable[[list[str]], dict[str, str]] | None,
-) -> None:
-    # Match against prior calls in the same order as the row writer. A standalone
-    # reply may carry its tool name directly. An empty reply produces no text row.
-    calls: dict[str, str] = {}
-    unmatched = []
-    for message in messages:
-        if message["role"] == "tool":
-            call_id = message["tool_call_id"]
-            name = calls.get(call_id, reply_names[message["message_id"]])
-            if is_memory_tool(name):
-                message["content"] = ""
-            elif not name and message["content"]:
-                unmatched.append(message)
-        if message["role"] == "assistant":
-            for call in message["tool_calls"] or []:
-                calls[call["id"]] = call["function"]["name"]
-    if unmatched and prior_tools is not None:
-        earlier = prior_tools(sorted({m["tool_call_id"] for m in unmatched}))
-        for message in unmatched:
-            if is_memory_tool(earlier.get(message["tool_call_id"])):
-                message["content"] = ""
-
-
 def normalize_turns(
     raw_messages: Any,
     task_id: str,
     now: datetime,
-    *,
-    prior_tools: Callable[[list[str]], dict[str, str]] | None = None,
 ) -> list[list[dict[str, Any]]]:
-    """Normalize one request into one Turn while retaining the original message boundaries.
+    """Normalize a batch for acceptance, which assigns Turns across request boundaries.
 
     Sort fully timed requests by chat_time with input order as the tie-breaker.
     Preserve whole turns when only some messages have timestamps. Tool calls stay
@@ -250,7 +214,6 @@ def normalize_turns(
     messages: list[dict[str, Any]] = []
     missing_times: set[str] = set()
     message_ids: set[str] = set()
-    reply_names = {}
     for position, raw in enumerate(raw_messages):
         if _raw_part(raw):
             continue
@@ -282,10 +245,10 @@ def normalize_turns(
             "attachments": attachments,
             "chat_time": parse_chat_time(raw.get("chat_time"), now),
         }
-        if role == "tool":
-            if not isinstance(message["tool_call_id"], str) or not message["tool_call_id"]:
-                raise AddRequestError("INVALID_PARAM", "tool message requires tool_call_id")
-            reply_names[message_id] = raw.get("name") or raw.get("tool_name")
+        if role == "tool" and (
+            not isinstance(message["tool_call_id"], str) or not message["tool_call_id"]
+        ):
+            raise AddRequestError("INVALID_PARAM", "tool message requires tool_call_id")
         if (
             role != "tool"
             and not message["content"]
@@ -296,12 +259,6 @@ def normalize_turns(
             # succeed without printing anything, and an empty output is still a valid reply.
             raise AddRequestError("INVALID_PARAM", "message content cannot be empty")
         message["tool_calls"] = _tool_calls(message["tool_calls"], position)
-        output = role == "tool" or (role == "assistant" and text.startswith("[输出]"))
-        if len(texts) > 1 and "team_memory" in text.lower() and "</team_memory" not in text.lower():
-            # An unclosed injection in one text part cannot consume its siblings.
-            message["content"] = "\n".join(strip_injection(t, output=output) for t in texts)
-        else:
-            message["content"] = strip_injection(text, output=output)
         for field in ("message_id", "tool_call_id", "attachments"):
             _reject_nul(message[field], field, position)
         if role != "tool":
@@ -329,8 +286,6 @@ def normalize_turns(
             )
         )
         messages = [message for turn in turns for message in turn]
-    if reply_names:
-        _strip_tool_replies(messages, reply_names, prior_tools)
     return [messages]
 
 

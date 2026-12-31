@@ -14,7 +14,7 @@ import uuid
 from collections.abc import Generator
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 
 from memos.configs.project_db import PostgresProjectDBConfig
 from memos.dependency import require_python_package
@@ -53,7 +53,7 @@ from memos.project_dbs.item import (
 )
 from memos.project_dbs.lookup import execute_lookup, lookup_stage
 from memos.project_dbs.message_rows import rebuild_messages
-from memos.project_dbs.pool import ProjectConnectionPool, statement_ms
+from memos.project_dbs.pool import ProjectConnectionPool, checkout, execute_search, statement_ms
 from memos.project_dbs.postgres_rows import (
     attach_entries,
     entries_from_rows,
@@ -61,8 +61,8 @@ from memos.project_dbs.postgres_rows import (
     topic_from_row,
 )
 from memos.project_dbs.postgres_writer import (
-    forget_topics,
     refresh_topic_ranks,
+    remove_topics,
     tuple_cursor,
     write_change_set,
 )
@@ -239,6 +239,56 @@ def json_value(value: Any) -> Any:
     return Json(value)
 
 
+class EntryCandidate(NamedTuple):
+    """A scoped match before fetching the entry and its decision history."""
+
+    topic_id: str | None
+    entry_id: str
+    score: float
+    space_id: str
+    entry_type: str
+
+
+class SearchSavepoints:
+    """Batch consecutive top-level reads on one dedicated transaction cursor.
+
+    A successful read can release its savepoint with the next BEGIN. Commit or
+    rollback closes the last one. Call finish before reusing the cursor elsewhere.
+    """
+
+    def __init__(self, cur: Any) -> None:
+        self.cur = cur
+        self.previous: str | None = None
+
+    def finish(self) -> None:
+        if self.previous is not None:
+            execute_search(self.cur, "release", sql.END_READ, (self.previous,))
+            self.previous = None
+
+    @contextmanager
+    def read(self, timeout_ms: float) -> Generator[None, None, None]:
+        from psycopg2 import DataError, OperationalError
+
+        timeout = f"{statement_ms(timeout_ms)}ms"
+        previous = self.previous
+        if previous is None:
+            execute_search(self.cur, "savepoint", sql.BEGIN_READ, (timeout,))
+            previous, _ = self.cur.fetchone()
+        else:
+            execute_search(self.cur, "savepoint", sql.NEXT_READ, (previous, timeout))
+        self.previous = None
+        try:
+            yield
+        except (DataError, OperationalError) as exc:
+            execute_search(self.cur, "rollback", sql.ABORT_READ)
+            raise QueryAbortedError(str(exc)) from exc
+        except BaseException:
+            execute_search(self.cur, "rollback", sql.ABORT_READ)
+            raise
+        else:
+            self.previous = previous
+
+
 class PostgresProjectDB(BaseProjectDB):
     @require_python_package(
         import_name="psycopg2",
@@ -280,7 +330,7 @@ class PostgresProjectDB(BaseProjectDB):
     @contextmanager
     def _tx(self) -> Generator[Any, None, None]:
         """One transaction per block: commit on success, rollback on error."""
-        conn = self.pool.getconn()
+        conn = checkout(self.pool)
         try:
             with conn, conn.cursor() as cur:
                 yield cur
@@ -302,37 +352,27 @@ class PostgresProjectDB(BaseProjectDB):
     def transaction(
         self, timeout_ms: float | None = None, *, snapshot: bool = True
     ) -> Generator[Any, None, None]:
-        conn = self.pool.getconn()
+        conn = checkout(self.pool)
         try:
             with conn, conn.cursor() as cur:
                 lookup_stage("setup")
-                if snapshot:  # one snapshot for every statement of the block
+                timeout = statement_ms(timeout_ms)
+                if timeout is not None:
+                    setup = f"{sql.REPEATABLE_READ}; " if snapshot else ""
+                    execute_search(cur, "setup", setup + sql.SET_TIMEOUT, (f"{timeout}ms",))
+                elif snapshot:
                     cur.execute(sql.REPEATABLE_READ)
-                if (timeout := statement_ms(timeout_ms)) is not None:
-                    cur.execute(sql.SET_TIMEOUT, (f"{timeout}ms",))
                 yield cur
         finally:
             self.pool.putconn(conn)
 
     @contextmanager
     def savepoint(self, cur: Any, timeout_ms: float) -> Generator[None, None, None]:
-        from psycopg2 import DataError, OperationalError
-
         with tuple_cursor(cur) as cur:
-            cur.execute(sql.READ_TIMEOUT)
-            (previous,) = cur.fetchone()
-            timeout = statement_ms(timeout_ms)
-            cur.execute(sql.savepoint(sql.DB_SAVEPOINT))
-            cur.execute(sql.SET_TIMEOUT, (f"{timeout}ms",))
-            try:
+            block = SearchSavepoints(cur)
+            with block.read(timeout_ms):
                 yield
-            except (DataError, OperationalError) as e:
-                cur.execute(sql.rollback_to(sql.DB_SAVEPOINT))
-                raise QueryAbortedError(str(e)) from e
-            finally:
-                # RELEASE keeps a SET LOCAL made inside the savepoint: restore the timeout.
-                cur.execute(sql.release(sql.DB_SAVEPOINT))
-                cur.execute(sql.SET_TIMEOUT, (previous,))
+            block.finish()
 
     def _check_extensions(self) -> None:
         required = required_extensions(self.config.text_search_parser)
@@ -402,7 +442,7 @@ class PostgresProjectDB(BaseProjectDB):
     def search_spaces(self, space_ids: list[str]) -> tuple[set[str], bool]:
         """Validate every space and check content in one statement snapshot."""
         with self.transaction(snapshot=False) as cur:
-            cur.execute(sql.search_spaces(self.schema), (space_ids,))
+            execute_search(cur, "validate", sql.search_spaces(self.schema), (space_ids,))
             rows = cur.fetchall()
         if not space_ids or {row[0] for row in rows} != set(space_ids):
             raise SpaceNotFoundError("Space not found")
@@ -482,7 +522,7 @@ class PostgresProjectDB(BaseProjectDB):
         return Page[AnyEntry](items=items, total=total, page=page, size=size)
 
     def _topics_by_id(self, cur: Any, topic_ids: list[str], with_entries: bool) -> dict:
-        execute_lookup(cur, sql.topics_by_id(self.schema), (list(topic_ids),))
+        execute_lookup(cur, sql.topics_by_id(self.schema), (list(topic_ids),), "topic_details")
         topics = {row[0]: topic_from_row(row) for row in cur.fetchall()}
         if topics and with_entries:
             execute_lookup(
@@ -505,7 +545,7 @@ class PostgresProjectDB(BaseProjectDB):
 
     def get_entry(self, entry_id: str, *, cur: Any | None = None) -> AnyEntry | None:
         with self._cursor(cur) as cur:
-            # Only archived IDs redirect. Search exposes conflicts as individual decisions.
+            # Live conflicts have their own details. Historical ones resolve via the owner.
             execute_lookup(cur, sql.get_entry(self.schema), (entry_id, int(EntryStatus.ACTIVE)))
             rows = cur.fetchall()
             if not rows and entry_id.startswith("decision_"):
@@ -537,32 +577,37 @@ class PostgresProjectDB(BaseProjectDB):
         if expected_update_time.tzinfo is None:
             raise ValueError("expected_update_time must be timezone-aware")
         with self._tx() as cur:
-            # The conflicts go only when the decision was updated.
+            # Rank refresh writes all member Topics. Take them before the Decision,
+            # in the same order as publication, even for a shared Decision.
+            target = (decision_id, int(EntryStatus.ACTIVE), expected_update_time)
+            cur.execute(sql.decision_topic_ids(self.schema), target)
+            scope = cur.fetchone()
+            if scope is None:
+                raise UpdateConflictError(
+                    f"Decision {decision_id} changed since {expected_update_time.isoformat()}"
+                )
+            cur.execute(sql.lock_rank_topics(self.schema), scope)
+            locked = {row[0] for row in cur.fetchall()}
             cur.execute(
                 sql.update_decision(self.schema),
-                (content, embedding, decision_id, int(EntryStatus.ACTIVE), expected_update_time,
-                 int(EntryStatus.CONFLICT)),
-            )  # fmt: skip
+                (content, embedding, *target, int(EntryStatus.CONFLICT)),
+            )
             row = cur.fetchone()
-            if row is None:
+            # A move can add a Topic while we wait without changing the content
+            # timestamp. Roll back rather than take more Topic locks after the Entry.
+            if row is None or not locked.issuperset(row[0] or []):
                 raise UpdateConflictError(
                     f"Decision {decision_id} changed since {expected_update_time.isoformat()}"
                 )
             refresh_topic_ranks(cur, list(row[0] or []), self.schema)  # its open conflicts are gone
 
     def delete_topics(self, topic_ids: list[str]) -> None:
-        if not topic_ids:
-            return
-        with self._tx() as cur:
-            # An entry or Episode can belong to several Topics: a deleted Topic is taken out of
-            # the array, and a row left with no Topic is removed (children follow their decision).
-            forget_topics(cur, list(topic_ids), self.schema)
-            cur.execute(sql.delete_topics(self.schema), (list(topic_ids),))
+        remove_topics(self._tx, topic_ids, self.schema)
 
     def clear_space(self, space_id: str) -> None:
         with self._tx() as cur:
-            # FOR UPDATE waits for in-flight write_change_set (FOR KEY SHARE) and Add
-            # acceptance (FOR SHARE) on this space.
+            # FOR UPDATE waits for write_change_set and Add acceptance, both of which hold
+            # FOR KEY SHARE on this space.
             if not self._lock_space(cur, space_id, exclusive=True):
                 raise SpaceNotFoundError(f"Space not found: {space_id}")
             self._lock_space_jobs(cur, space_id)
@@ -605,7 +650,7 @@ class PostgresProjectDB(BaseProjectDB):
             self.schema, space_ids, query, filters, top_k, conversation_id
         )
         with self._cursor(cur) as cur:
-            cur.execute(statement, params)
+            execute_search(cur, "topic_vector" if semantic else "topic_fulltext", statement, params)
             rows = cur.fetchall()
         return [
             SearchHit(
@@ -654,7 +699,11 @@ class PostgresProjectDB(BaseProjectDB):
         topic_ids: list[str] | None,
         entry_types: list[str] | None,
         conversation_id: str | None,
-    ) -> list[EntryHit]:
+        min_score: float | None = None,
+        _candidates_only: bool = False,
+        *,
+        per_unfiled_space: int | None = None,
+    ) -> list[EntryHit] | list[EntryCandidate]:
         """The entry stage of retrieval: ACTIVE entries and decision child rows in the scope
         (and topic_ids when given), a child folded into its decision, the best measure per
         (topic, entry), at most per_topic entries per topic; ties put the topics of
@@ -671,13 +720,27 @@ class PostgresProjectDB(BaseProjectDB):
             topic_ids,
             entry_types,
             conversation_id,
+            candidates_only=_candidates_only,
+            per_unfiled_space=per_unfiled_space,
         )
         with self._cursor(cur) as cur:
-            cur.execute(statement, params)
+            execute_search(cur, "entry_vector" if semantic else "entry_fulltext", statement, params)
             rows = cur.fetchall()
-            # TODO(perf): each lane loads its entries (with children) in full; an entry hit by
-            # both lanes loads twice, and vector hits under the caller's threshold are loaded
-            # only to be dropped. The SQL store loaded the final hits once.
+            # Filter after the per-topic and global limits. The winning score may
+            # come from a child, not the Decision whose details we are loading.
+            if semantic and min_score is not None:
+                rows = [row for row in rows if 1 - row[2] >= min_score]
+            if _candidates_only:
+                return [
+                    EntryCandidate(
+                        None if topic_id.startswith("unfiled:") else topic_id,
+                        entry_id,
+                        1 - measure if semantic else measure,
+                        space_id,
+                        entry_type,
+                    )
+                    for topic_id, entry_id, measure, space_id, entry_type in rows
+                ]
             entries = load_entries_by_id(cur, [row[1] for row in rows], self.schema)
         return [
             EntryHit(
@@ -714,15 +777,19 @@ class PostgresProjectDB(BaseProjectDB):
         filters: list[TopicFilter] | None = None,
         top_k: int | None = None,
         per_topic: int = 6,
+        per_unfiled_space: int | None = None,
         topic_ids: list[str] | None = None,
         entry_types: list[str] | None = None,
         conversation_id: str | None = None,
-    ) -> list[EntryHit]:
+        min_score: float | None = None,
+        _candidates_only: bool = False,
+    ) -> list[EntryHit] | list[EntryCandidate]:
         if self._no_entries(space_ids, top_k, per_topic, topic_ids, entry_types):
             return []
         return self._search_entries(
             cur, query_vec, space_ids, filters, top_k, per_topic, topic_ids,
-            entry_types, conversation_id,
+            entry_types, conversation_id, min_score, _candidates_only,
+            per_unfiled_space=per_unfiled_space,
         )  # fmt: skip
 
     def search_entries_by_fulltext(
@@ -734,16 +801,18 @@ class PostgresProjectDB(BaseProjectDB):
         filters: list[TopicFilter] | None = None,
         top_k: int | None = None,
         per_topic: int = 6,
+        per_unfiled_space: int | None = None,
         topic_ids: list[str] | None = None,
         entry_types: list[str] | None = None,
         conversation_id: str | None = None,
-    ) -> list[EntryHit]:
+        _candidates_only: bool = False,
+    ) -> list[EntryHit] | list[EntryCandidate]:
         text = query_text.strip()
         if not text or self._no_entries(space_ids, top_k, per_topic, topic_ids, entry_types):
             return []
         return self._search_entries(
             cur, text, space_ids, filters, top_k, per_topic, topic_ids, entry_types,
-            conversation_id,
+            conversation_id, _candidates_only=_candidates_only, per_unfiled_space=per_unfiled_space,
         )  # fmt: skip
 
     # ---------- retrieval reads: Episodes, messages, Turns ----------
@@ -758,7 +827,9 @@ class PostgresProjectDB(BaseProjectDB):
         semantic = not isinstance(query, str)
         statement, params = sql.search_episodes(self.schema, space_ids, query, top_k, filters)
         with self._cursor(cur) as cur:
-            cur.execute(statement, params)
+            execute_search(
+                cur, "episode_vector" if semantic else "episode_fulltext", statement, params
+            )
             rows = cur.fetchall()
         return [
             EpisodeHit(episode=_episode(row[:-1]), score=1 - row[-1] if semantic else row[-1])
@@ -807,7 +878,8 @@ class PostgresProjectDB(BaseProjectDB):
             self.schema, space_ids, query, top_k, filters, turns=turns
         )
         with self._cursor(cur) as cur:
-            cur.execute(statement, params)
+            operation = "message_fulltext" if isinstance(query, str) else "message_vector"
+            execute_search(cur, "turn_vector" if turns else operation, statement, params)
             rows = cur.fetchall()
         return [_hit(row) for row in rows]
 
@@ -1117,8 +1189,7 @@ class PostgresProjectDB(BaseProjectDB):
         """All state changes require an unexpired lease on this exact job and stage."""
         # A row lock alone does not change its tuple version. PostgreSQL may have
         # evaluated the UPDATE predicate before waiting, while the lease was live.
-        if job.stage in (AddStage.EXTRACT, AddStage.ORGANIZE_ENTRIES):
-            cur.execute(sql.lock_add_job(self.schema), (job.episode_id,))
+        cur.execute(sql.lock_add_job(self.schema), (job.episode_id,))
         cur.execute(statement, (*params, job.episode_id, int(job.stage), job.lease_token))
         if cur.rowcount == 0:
             raise LeaseLostError(f"Job {job.episode_id} is no longer held in stage {job.stage}")
@@ -1141,13 +1212,12 @@ class PostgresProjectDB(BaseProjectDB):
         if AddStage(target_stage) <= job.stage:
             raise ValueError(f"A job moves forward: {job.stage} -> {target_stage}")
         values = _job_values(job)
-        # Match acceptance's conversation/Space lock order. S3 and S4 write under the
-        # exclusive Space gate also taken by Formation, so acquire it before the job.
+        # Space lifecycle before Job, matching clear/delete. S3 serializes queue
+        # registration only on the Topics selected by the current Episode.
         with self._cursor(cur) as cur:
             if job.stage == AddStage.SEGMENT:
                 self._lock_add_conversation(cur, job.conversation_key)
-            exclusive = job.stage in (AddStage.ORGANIZE_TOPICS, AddStage.ORGANIZE_ENTRIES)
-            self._lock_space(cur, job.space_id, exclusive=exclusive)
+            self._lock_space(cur, job.space_id)
             # Check the lease before any business write and lock the job before its Episode.
             self._update_held_job(
                 cur,
@@ -1196,10 +1266,11 @@ class PostgresProjectDB(BaseProjectDB):
         if job.stage == AddStage.ORGANIZE_ENTRIES and entry_run and "s4_attempt_limit" in entry_run:
             entry_run = dict(entry_run)
             budget = entry_run.pop("s4_attempt_limit")
-        elif job.stage == AddStage.ORGANIZE_ENTRIES and job.organize_result:
-            retry = job.organize_result.model_dump(mode="json").get("retry") or {}
-            budget = max(1, budget - int(retry.get("round") or 0))
         with self._tx() as cur:
+            if not count_attempt and entry_run and entry_run.get("reason") == "POOL_BUSY":
+                self._update_held_job(cur, job, sql.release_for_pool(self.schema), (delay,))
+                self._record_release(cur, job, None, entry_run, count_attempt=False)
+                return
             self._update_held_job(
                 cur,
                 job,
@@ -1239,6 +1310,8 @@ class PostgresProjectDB(BaseProjectDB):
         }
         if not count_attempt:
             detail.pop("error", None)
+            if detail["reason"] == "POOL_BUSY":
+                detail["next_stage"] = "pool_wait"
         cur.execute(
             sql.job_event(self.schema),
             ("stage_done", label, job.attempt, json_value(detail), job.episode_id),

@@ -57,7 +57,7 @@ def test_reject_history_selected_only_for_a_different_draft():
         status.judge_batch(hub, old, new, history_matches={"x": [{"id": "a"}], "y": [{"id": "b"}]})
 
 
-def test_displaced_conflict_can_follow_only_the_correct_retained_scope():
+def test_displaced_conflict_stays_with_archived_rule_after_a_split():
     hub = Mock()
     hub.judge.return_value = {"a": Answer("a", "yes")}
     response = _partial("a", "x")
@@ -68,10 +68,9 @@ def test_displaced_conflict_can_follow_only_the_correct_retained_scope():
     new = [_event("x", 2, NEW)]
     parts = {}
     changes = status.judge_batch(hub, old, new, retained=parts)
-    assert parts[changes["conflict"]["target_id"]]["old_id"] == "a"
-    conflict["parent_decision_id"] = "b"
-    with pytest.raises(ModelError, match="displaced"):
-        status.judge_batch(hub, old, new, retained={})
+    assert parts["R1"]["old_id"] == "a"
+    assert set(changes) == {"a", "x"}
+    hub.write.assert_called_once()
 
 
 def test_no_history_still_judges_every_incoming_decision_together():
@@ -172,7 +171,7 @@ def test_real_store_judges_first_add_then_selects_history_and_skips_replay(setup
         return index_changeset(prepare_merge(hub, plan, store=store, embedder=embed), embed, 3)
 
     hub.judge.side_effect = screen
-    hub.write.return_value = {"actions": [db.change("d0", "active")]}
+    hub.write.return_value = {"actions": [dict(db.change("d0", "active"), write_type="create")]}
     first = prepare(db.stage(store, space, "first", 1, OLD))
     hub.judge.assert_not_called()
     hub.write.assert_called_once()
@@ -212,7 +211,7 @@ def test_invalid_partial_plan_retries_once_without_committing_partial_state():
     assert hub.write.call_count == 2
     assert "partial_replacements" in hub.write.call_args.args[2]["validation_error"]
     assert "Correct the previous validation error" in hub.write.call_args.args[1]
-    assert '"partial_replacements":[]' in hub.write.call_args.args[1]
+    assert "partial_replacements" in hub.write.call_args.args[1]
 
 
 def test_retry_preserves_split_after_mixed_replacement_actions():
@@ -390,7 +389,8 @@ def test_status_screens_its_own_candidates_in_one_generation(mode):
     assert len(llm.calls) == 1 and "history_candidates" in str(llm.calls[0])
     system = llm.calls[0][0]["content"]
     assert "missing entry" not in system
-    assert "history_matches and selection" in system
+    assert "history_matches" in system and "history_candidates" in system
+    assert '"selection"' not in system
     assert len(jev.calls) == int(mode in ("timeout", "malformed"))
 
 

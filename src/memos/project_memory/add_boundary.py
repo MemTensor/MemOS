@@ -6,7 +6,7 @@ Two decisions live here:
   closes comes from M02: idle or maximum wait, Turn count, input volume and a Turn that does not
   continue the range.
 - **A work switch** (`judge_segment`). S1 (segment) asks one yes/no question per Turn of a closed
-  Episode (one Add request is one Turn), comparing it with the Turn before it. A switch splits
+  Episode, comparing it with the Turn before it. A switch splits
   the Episode before that Turn, so an Episode never holds two pieces of work.
 
 S1 asks one further question, `continues`: does the Episode's first Turn continue the previous
@@ -18,15 +18,16 @@ default applies and no model is called.
 
 from __future__ import annotations
 
-import logging
 import os
 
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
+from memos.project_memory import config
+
 from .add_extraction import _shorten
-from .judge import NO, YES, ModelError
+from .judge import NO, YES, ModelError, log_model_issue, model_failure_category
 
 
 if TYPE_CHECKING:
@@ -34,8 +35,6 @@ if TYPE_CHECKING:
 
     from .judge import ModelHub
 
-
-logger = logging.getLogger(__name__)
 
 # Stated once in the material; each question only names the Turn it asks about.
 _RULE = """A work item is a feature, API, setting, rule, document or analysis deliverable.
@@ -57,18 +56,15 @@ _CONTINUES = """Under `rule`, does the first `turn` continue the work in `previo
 Answer yes for continuation, no for a clear switch, unsure if unclear.
 Rely on previous.summary and use `topic_name` only to identify the object."""
 
-_MEMBER_CHARS = 1200
-_AGENT_CHARS = 400
-
 
 @dataclass(frozen=True)
 class CloseRules:
     """When an Episode closes. M01 stores messages; M02 owns every threshold."""
 
-    idle_seconds: int = 15 * 60
-    wait_seconds: int = 30 * 60
-    max_turns: int = 8
-    max_characters: int = 12_000 * 2
+    idle_seconds: int = config.EPISODE_IDLE_SECONDS
+    wait_seconds: int = config.EPISODE_WAIT_SECONDS
+    max_turns: int = config.EPISODE_MAX_TURNS
+    max_characters: int = config.EPISODE_MAX_TOKENS * config.CHARS_PER_TOKEN
 
     def __post_init__(self) -> None:
         if min(self.idle_seconds, self.wait_seconds, self.max_turns, self.max_characters) <= 0:
@@ -77,10 +73,15 @@ class CloseRules:
     @classmethod
     def from_env(cls) -> CloseRules:
         return cls(
-            idle_seconds=int(os.getenv("PROJECT_MEMORY_EPISODE_IDLE_SECONDS", str(15 * 60))),
-            wait_seconds=int(os.getenv("PROJECT_MEMORY_EPISODE_WAIT_SECONDS", str(30 * 60))),
-            max_turns=int(os.getenv("PROJECT_MEMORY_EPISODE_MAX_TURNS", "8")),
-            max_characters=2 * int(os.getenv("PROJECT_MEMORY_EPISODE_MAX_TOKENS", "12000")),
+            idle_seconds=int(
+                os.getenv("PROJECT_MEMORY_EPISODE_IDLE_SECONDS", str(cls.idle_seconds))
+            ),
+            wait_seconds=int(
+                os.getenv("PROJECT_MEMORY_EPISODE_WAIT_SECONDS", str(cls.wait_seconds))
+            ),
+            max_turns=int(os.getenv("PROJECT_MEMORY_EPISODE_MAX_TURNS", str(cls.max_turns))),
+            max_characters=config.CHARS_PER_TOKEN
+            * int(os.getenv("PROJECT_MEMORY_EPISODE_MAX_TOKENS", str(config.EPISODE_MAX_TOKENS))),
         )
 
     def close_due(self, accept_time: datetime, now: datetime) -> datetime:
@@ -122,7 +123,7 @@ class Boundary:
 
 @dataclass(frozen=True)
 class Switch:
-    """New Turns of one Add that start another piece of work (indexes into the request)."""
+    """Indexes of Turns that start another piece of work in the judged sequence."""
 
     starts: tuple[int, ...] = ()
     judged: bool = False
@@ -131,8 +132,8 @@ class Switch:
 def turn_text(turn: dict[str, Any]) -> dict[str, str]:
     """A Turn's member words and Agent reply, shortened for the judge."""
     return {
-        "member": _shorten(str(turn.get("member") or ""), _MEMBER_CHARS),
-        "agent": _shorten(str(turn.get("agent") or ""), _AGENT_CHARS),
+        "member": _shorten(str(turn.get("member") or ""), config.SEGMENT_MEMBER_CHARS),
+        "agent": _shorten(str(turn.get("agent") or ""), config.SEGMENT_AGENT_CHARS),
     }
 
 
@@ -200,7 +201,7 @@ def judge_switch(
         answers = hub.judge("episode.switch", switch_input(turns, previous_turn), questions)
         return parse_switch(answers, turns, previous_turn)
     except ModelError as exc:
-        logger.warning("Project Episode switch judgment failed (%s); keeping one Episode", exc)
+        log_model_issue("episode.switch", model_failure_category(exc), action="fallback", error=exc)
         return Switch()
 
 
@@ -279,7 +280,8 @@ def judge_segment(
         answers = hub.judge(scope, state, questions)
         switch = parse_switch(answers, fresh, before)
         boundary = parse_continuation(answers, previous)
-    except ModelError:
+    except ModelError as exc:
+        log_model_issue(scope, model_failure_category(exc), action="fallback", error=exc)
         return Switch(), unjudged(previous)
     if previous and getattr(answers.get("continues"), "reason", "") == "jev_unavailable":
         boundary = unjudged(previous)

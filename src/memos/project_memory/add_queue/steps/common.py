@@ -27,6 +27,7 @@ from memos.llms.usage import meter_usage
 from memos.log import get_logger
 from memos.project_dbs import sql
 from memos.project_dbs.item import AddOutcome, AddStage, JsonPart, add_outcome
+from memos.project_memory import config
 from memos.project_memory.add_commit import DraftWitnessError, EpisodeFenceError
 from memos.project_memory.add_index import ProjectionCache
 from memos.project_memory.add_queue.base_step import BaseStep, StepResult
@@ -71,14 +72,15 @@ class StepContext:
     hub: ModelHub | None
     embedder: Callable[[list[str]], list[list[float]]] | None = None
     embedding_model_id: str | None = None
-    input_budget: int = 12_000
+    input_budget: int = config.RuntimeSettings.input_budget
     clock: Callable[[], datetime] = _utcnow
     # Parses attachments still pending when S2 starts (add_attachments.ensure_attachments).
     attachments: AttachmentParser | None = None
-    experience_extra_budget: int = 2_048
+    experience_extra_budget: int = config.RuntimeSettings.experience_extra_budget
     projection_cache: ProjectionCache = field(
         default_factory=ProjectionCache, compare=False, repr=False
     )
+    on_cold_staged: Callable[[str], None] | None = None
 
     @property
     def dim(self) -> int:
@@ -94,6 +96,7 @@ class AddResult(StepResult):
     retry: RetryLater | None = None
     run_ms: int = 0
     usage: list[dict[str, Any]] = field(default_factory=list)
+    after_commit: Callable[[], None] | None = None
 
 
 def organize_result(job: AddJob) -> dict[str, Any]:
@@ -203,7 +206,7 @@ class AddStep(BaseStep):
         reason = _terminal_reason(error)
         logger.warning("Project Add job %s ends failed in stage %s (%s)", job.episode_id,
                        int(job.stage), reason)  # fmt: skip
-        return AddResult(target=AddStage.DONE, error=stage_error(job, reason, str(error)))
+        return AddResult(target=AddStage.DONE, error=stage_error(job, reason, type(error).__name__))
 
     def _events(
         self,
@@ -217,6 +220,7 @@ class AddStep(BaseStep):
         error: str | None = None,
         reason: str | None = None,
         finished: bool = False,
+        failure_fields: dict[str, Any] | None = None,
     ) -> None:
         stage = stage_name(job.stage)
         token = job.lease_token
@@ -237,6 +241,7 @@ class AddStep(BaseStep):
                 "error": error,
                 "applied": True,
                 "usage": usage,
+                **(failure_fields or {}),
             },
         )
         if finished:
@@ -263,6 +268,8 @@ class AddStep(BaseStep):
         }
         if reason:
             result.log_fields["reason"] = reason
+        failure_fields = result.data.get("failure_fields", {})
+        result.log_fields.update(failure_fields)
         self._events(
             cur,
             job,
@@ -272,4 +279,5 @@ class AddStep(BaseStep):
             usage=result.usage,
             reason=reason,
             finished=done,
+            failure_fields=failure_fields,
         )

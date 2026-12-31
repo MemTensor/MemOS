@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from memos.project_dbs import sql
 from memos.project_dbs.item import AddStage
 from memos.project_memory.add_queue import Worker
 from memos.project_memory.add_runtime import EpisodeAddRuntime
@@ -202,7 +203,7 @@ def test_topic_clear_covers_legacy_job_failing_while_clear_waits(store, project_
     with ThreadPoolExecutor(1) as pool:
         with store.transaction() as cur:
             # An in-flight acceptance holds this Space lock until commit.
-            cur.execute("SELECT id FROM spaces WHERE id='test' FOR SHARE")
+            cur.execute(sql.LOCK_ACCEPTANCE_SPACES, (["test"],))
             clear = pool.submit(view.clear_space_topics, "test")
             deadline = time.monotonic() + 5
             while True:

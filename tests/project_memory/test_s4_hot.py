@@ -29,3 +29,13 @@ def test_multiple_targets_never_partially_acquired():
     assert not q.enter("s", "b", "t2", ["x", "y"], entries)
     assert q.enter("s", "a", "t1", ["x"], entries)
     assert q.enter("s", "z", "t3", ["y"], [("z", "t3", ["y"])])
+
+
+def test_published_sibling_is_not_held_by_a_still_live_claim():
+    q = HotQueues(8)
+    assert q.enter("s", "one", "t1", ["x", "y"], [("one", "t1", ["x", "y"])])
+    order = [("one", "t1", ["y"]), ("two", "t2", ["x", "y"])]
+    assert q.enter("s", "two", "t2", ["x"], order)
+    assert not q.enter("s", "two", "t2", ["y"], order)
+    q.release("s", "t1")
+    assert q.held("s", "t2") == ["x"]
