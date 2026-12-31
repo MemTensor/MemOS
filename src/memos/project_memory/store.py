@@ -32,7 +32,6 @@ from memos.project_dbs.item import (
     TopicFilter,
 )
 from memos.project_dbs.lookup import execute_lookup, lookup_stage
-from memos.project_dbs.message_rows import message_rank_terms
 from memos.project_dbs.pool import db_context, db_deadline, execute_search, wait_for_capacity
 from memos.project_dbs.postgres import EntryCandidate, PostgresProjectDB, SearchSavepoints
 from memos.project_dbs.postgres_rows import load_entries_by_id
@@ -42,7 +41,6 @@ from memos.project_memory.add_store import add_cursor, task_at
 from memos.project_memory.index import Vector, terms
 from memos.project_memory.message_keywords import (
     chinese_extractor,
-    coverage_bonus,
     message_fulltext_query,
 )
 from memos.project_memory.search_ranking import (
@@ -938,8 +936,6 @@ def _row_messages(
     limit: int,
     query: str,
     trace=None,
-    *,
-    keywords: tuple[str, ...] = (),
 ) -> list[dict]:
     """Choose original fragments that cover different parts of the query."""
     best = {}
@@ -971,8 +967,6 @@ def _row_messages(
                 trace[before[index][1].id].reason = "policy_filter"
     frequency = Counter(word for _, _, words in candidates.values() for word in words & query_words)
     weights = {word: 1 / count for word, count in frequency.items()}
-    # Compute once per candidate, outside the iterative diversity pass.
-    bonuses = {i: coverage_bonus(row.content, keywords) for i, (_, row, _) in candidates.items()}
     covered: set[str] = set()
     selected = []
     emitted: set[tuple[str, str]] = set()
@@ -985,7 +979,7 @@ def _row_messages(
             gain = sum(weights[word] for word in sorted(overlap - covered))
             novelty = gain / (1 + gain)
             source = 0.06 if row.role in {"user", "tool"} else 0
-            return score + bonuses[index] + 0.32 * novelty + source - 0.24 * similarity[index]
+            return score + 0.32 * novelty + source - 0.24 * similarity[index]
 
         index = policy.pop(0) if policy else max(candidates, key=priority)
         score, row, words = candidates.pop(index)
@@ -1048,7 +1042,7 @@ def _rank_episodes(lexical, semantic, limit, threshold, state):
     ]
 
 
-def _rank_messages(lexical, semantic, limit, threshold, query, state, turns=(), *, keywords):
+def _rank_messages(lexical, semantic, limit, threshold, query, state, turns=()):
     candidates = {}
     for hits, lane in ((lexical, "text"), (semantic, "vector"), (turns, "turn")):
         for rank, hit in enumerate(hits or (), 1):
@@ -1062,9 +1056,9 @@ def _rank_messages(lexical, semantic, limit, threshold, query, state, turns=(), 
     ordered = rank_candidates(candidates, threshold)
     hits = [(c.score, c.item) for c in ordered if c.score >= threshold]
     if state.ranking is None:
-        return _row_messages(hits, limit, query, keywords=keywords)
+        return _row_messages(hits, limit, query)
     trace = {c.item.row.id: CandidateTrace.capture(c, rank) for rank, c in enumerate(ordered, 1)}
-    selected = _row_messages(hits, limit, query, trace, keywords=keywords)
+    selected = _row_messages(hits, limit, query, trace)
     state.ranking = list(trace.values())
     return selected
 
@@ -1461,7 +1455,6 @@ class RetrievalStore:
         top_k = max(20, limit * 3)
         # Extract before checkout. Policy selection and final ranking need the full query.
         keywords = message_fulltext_query(query)
-        rank_terms = message_rank_terms(keywords)
         focus = message_fulltext_query(_policy_focus(query))
         if focus == keywords:
             focus = ""
@@ -1492,7 +1485,6 @@ class RetrievalStore:
                     query,
                     reads.state,
                     turns,
-                    keywords=rank_terms,
                 )
 
             if any(result is not None for result in text):
